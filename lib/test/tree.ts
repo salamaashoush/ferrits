@@ -291,15 +291,22 @@ export class TestAssert {
     this.counted();
     this.owner.snapshots = this.owner.snapshots + 1;
     const key = `${this.owner.name} ${this.owner.snapshots}`;
-    const bad = compare(this.owner.file, key, JSON.stringify(value, null, 2));
-    if (bad !== "") { assert.fail(bad); }
+    const serialised = JSON.stringify(value, null, 2);
+    const found = compare(this.owner.file, key, serialised);
+    if (found.missing !== "") { assert.fail(found.missing); }
+    // Between newlines, which is how the entry sits in the file and so what
+    // node compares: its `actual` reads `'\n{\n  "a": 1\n}\n'`. The message
+    // is then `strictEqual`'s over two strings, emitted at this call.
+    assert.strictEqual("\n" + serialised + "\n", "\n" + found.had + "\n");
   }
 
   /// The same against a file the call names.
   fileSnapshot<T>(value: T, path: string): void {
     this.counted();
-    const bad = compareFile(path, JSON.stringify(value, null, 2));
-    if (bad !== "") { assert.fail(bad); }
+    const serialised = JSON.stringify(value, null, 2);
+    const found = compareFile(path, serialised);
+    if (found.missing !== "") { assert.fail(found.missing); }
+    assert.strictEqual(serialised, found.had);
   }
 }
 

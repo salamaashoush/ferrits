@@ -103,12 +103,25 @@ impl<'a> Builder<'a> {
         Ok(o)
     }
 
+    /// Whether the walk that follows lays every field on a line of its own and
+    /// sorts what it can, which is how node renders the two sides of a
+    /// comparison and not how it renders anything else.
+    fn assert_expand(&mut self, on: bool) {
+        let rv = self.rt_call(
+            "ts_ins_expand",
+            vec![Operand::Const(Const::Bool(on))],
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(rv));
+    }
+
     /// The failure path of a comparison: build node's message from the two
     /// inspected values and throw it. Control does not come back.
     fn assert_fail_cmp(
         &mut self,
         which: i64,
-        scalars: bool,
+        kinds: i64,
         actual: Operand,
         expected: Operand,
         message: Operand,
@@ -117,7 +130,7 @@ impl<'a> Builder<'a> {
             "ts_assert_fail_cmp",
             vec![
                 Operand::Const(Const::Int(which)),
-                Operand::Const(Const::Int(i64::from(scalars))),
+                Operand::Const(Const::Int(kinds)),
                 actual,
                 expected,
                 message,
@@ -142,21 +155,39 @@ impl<'a> Builder<'a> {
         let (ok, bad) = (self.fresh(), self.fresh());
         self.terminate(Term::If { cond, then: ok, else_: bad });
         self.start(bad);
-        // Whether node prints the two on one line depends in part on neither
-        // being an object, which is a question about the types rather than
-        // about the text `runtime/assert.c` is handed. It is answered here,
-        // where the types are.
-        let scalars = sides
-            .as_ref()
-            .is_some_and(|(l, r)| scalar(l.ty.inner()) && scalar(r.ty.inner()));
+        // What the message needs to know about the two values and cannot read
+        // out of their renderings: whether each is something JavaScript calls
+        // an object, which decides whether they go on one line, and whether
+        // each is a string, whose quotes node takes back off the length it
+        // measures. Both are questions about the types, so they are answered
+        // here and `runtime/assert.h` numbers them.
+        let kinds = sides.as_ref().map_or(0, |(l, r)| {
+            let bit = |on: bool, k: i64| if on { k } else { 0 };
+            bit(scalar(l.ty.inner()), 1)
+                | bit(scalar(r.ty.inner()), 2)
+                | bit(is_str(l.ty.inner()), 4)
+                | bit(is_str(r.ty.inner()), 8)
+        });
+        // Node inspects the two sides of a comparison with `compact: false`
+        // and `sorted: true`, which is not the layout `console.log` uses. The
+        // flag goes off between the second walk and the throw, so nothing
+        // downstream of a caught assertion sees it left on.
         let (a, b) = match sides {
-            Some((l, r)) => (
-                self.assert_inspect(l.o, &l.ty, l.repr)?,
-                self.assert_inspect(r.o, &r.ty, r.repr)?,
-            ),
+            Some((l, r)) => {
+                self.assert_expand(true);
+                // `maxArrayLength: Infinity`, node's for this call: an
+                // assertion on a long array is diffed whole rather than
+                // stopping at a hundred and counting the rest.
+                let cap = std::mem::replace(&mut self.ins_max_array, i64::MAX);
+                let a = self.assert_inspect(l.o, &l.ty, l.repr)?;
+                let b = self.assert_inspect(r.o, &r.ty, r.repr)?;
+                self.ins_max_array = cap;
+                self.assert_expand(false);
+                (a, b)
+            }
             None => (Operand::Const(Const::Undef), Operand::Const(Const::Undef)),
         };
-        self.assert_fail_cmp(which, scalars, a, b, message);
+        self.assert_fail_cmp(which, kinds, a, b, message);
         self.start(ok);
         Ok(())
     }
@@ -893,6 +924,12 @@ impl<'a> Builder<'a> {
 
 /// Whether a value of this type is a primitive, which is what decides the
 /// layout node gives a failed comparison of two of them.
+/// Whether a value of this type is a string, which is the question node asks
+/// to take the quotes back off the length it measures the short form against.
+fn is_str(t: &Ty) -> bool {
+    matches!(t, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+}
+
 fn scalar(t: &Ty) -> bool {
     matches!(
         t,

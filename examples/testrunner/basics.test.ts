@@ -23,6 +23,16 @@ test("a test that throws", () => {
   throw new Error("thrown from the body");
 });
 
+// A structural difference, which node reports as a line diff between the two
+// values inspected with `compact: false` and `sorted: true`. `testrunner.sh`
+// compares the block byte for byte, so this is where that is pinned.
+test("a structural difference", () => {
+  assert.deepStrictEqual(
+    { name: "acme", port: 80, tags: ["a", "b"] },
+    { name: "acme", port: 443, tags: ["a", "b"] },
+  );
+});
+
 describe("a suite", () => {
   before(() => { console.log("suite before"); });
   after(() => { console.log("suite after"); });

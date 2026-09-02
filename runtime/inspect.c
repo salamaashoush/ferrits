@@ -27,6 +27,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum { INS_OBJECT = 0, INS_ARRAY = 1, INS_MAP = 2, INS_SET = 3 };
@@ -376,6 +377,34 @@ static int flat_mode;
 
 void ts_ins_flat(int32_t on) { flat_mode = on; }
 
+// `assert`'s failures inspect with `compact: false` and `sorted: true`, which
+// is a layout of its own and not the one `console.log` uses: every object and
+// array goes on several lines whatever its width, arrays are never grouped
+// into columns, and anything that is not an array has its entries in the order
+// their rendered text sorts. Node's own `inspectValue` in
+// `internal/assert/assertion_error.js` is where those two options come from,
+// and the reason for them is the line diff underneath: a diff wants one field
+// to a line, and two objects written in different orders are the same object.
+static int expand_mode;
+
+void ts_ins_expand(int32_t on) { expand_mode = on; }
+
+// The comparison `Array.prototype.sort` makes with no argument, which is over
+// the rendered text of each entry rather than over the key it came from. That
+// is why `'10': 4` sorts before `'2': 5`.
+//
+// By bytes, which is what `ts_str_cmp` and so every string comparison in this
+// runtime does. It is code point order, and JavaScript's is UTF-16 code unit
+// order; the two differ only above the basic plane, and differing there is a
+// property of this runtime's string ordering rather than of this sort.
+static int ent_cmp(const void *a, const void *b) {
+  const Entry *x = a, *y = b;
+  size_t n = x->len < y->len ? x->len : y->len;
+  int r = memcmp(arena.data + x->off, arena.data + y->off, n);
+  if (r) return r < 0 ? -1 : 1;
+  return x->len == y->len ? 0 : (x->len < y->len ? -1 : 1);
+}
+
 // node's `isBelowBreakLength`, including its `breakLength === Infinity` branch:
 // with no limit the only thing that forces a break is an entry that already
 // contains one.
@@ -543,9 +572,16 @@ static size_t render(Frame *f, size_t indent, char **out) {
   }
 
   int grouped = 0;
-  if (f->kind == INS_ARRAY && n > 6) {
+  if (!expand_mode && f->kind == INS_ARRAY && n > 6) {
     grouped = group_array(f, indent);
     n = ents_n - first;
+  }
+  // node sorts an array's *indexed* entries never and its string-keyed ones
+  // always; nothing here gives an array a string key, so the kind answers it.
+  // A map and a set are objects to this question, which is what puts
+  // `Set(3) { 1, 2, 3 }` in order however the program filled it.
+  if (expand_mode && f->kind != INS_ARRAY && n > 1) {
+    qsort(ents + first, n, sizeof ents[0], ent_cmp);
   }
 
   size_t widest = 0;
@@ -553,8 +589,9 @@ static size_t render(Frame *f, size_t indent, char **out) {
 
   // `ctx.currentDepth - recurseTimes < ctx.compact`, the rule that keeps
   // `{ a: { b: { c: 1 } } }` on one line and breaks a shallower object that is
-  // merely wide.
-  if (f->depth < INS_COMPACT && !grouped) {
+  // merely wide. `compact: false` is not a number, so under it node never
+  // reaches this at all and every frame takes the form below.
+  if (!expand_mode && f->depth < INS_COMPACT && !grouped) {
     size_t start = n + indent + 1 + f->pre_len + f->base_len + 10;
     if (below_break(first, n, start) && !has_newline(first, n)) {
       char *buf = scratch_for(widest + n * 2 + f->pre_len + f->base_len + 8);

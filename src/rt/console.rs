@@ -26,6 +26,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `console.table` inspects each cell with no line-break budget, which is
     // node's `breakLength: Infinity` for that call.
     rt("ts_ins_flat", "void", &["i32"], Flag::NOUNWIND),
+    // `assert` inspects with `compact: false` and `sorted: true`, so that the
+    // line diff under a failure has one field to a line and does not read two
+    // objects written in different orders as different.
+    rt("ts_ins_expand", "void", &["i32"], Flag::NOUNWIND),
     // The table itself: the compiler names the columns, having the shape of
     // the rows, and this measures and draws.
     rt("ts_table_begin", "void", &[], Flag::NOUNWIND),

@@ -6,9 +6,11 @@
 // itself, which is the same boundary `JSON.stringify` draws.
 //
 // The messages are node's, which is what makes them worth asserting on: a test
-// runner reports them and a snapshot sees them. The one that is not is a
-// structural difference, where node prints a line diff and this prints both
-// values; `ROADMAP.md` names it.
+// runner reports them and a snapshot sees them. That includes the line diff
+// under a structural difference, which is node's own Myers diff over the two
+// values inspected with `compact: false` and `sorted: true`. What is still
+// this compiler's rather than node's is how deep the inspection goes:
+// `ROADMAP.md` names it.
 // bun-diverges: bun's `assert.ok(false)` says `false == true` where node quotes
 // the source of the call, which is what this compiler does too.
 import assert from "node:assert";
@@ -73,26 +75,45 @@ threw("message under strictEqual", () => assert.strictEqual(1, 2, "counts differ
 threw("message under equal", () => assert.equal(1, 2, "counts differ"));
 
 
-// A failure whose message embeds an object. Node inspects those with
-// `compact: false` and `sorted: true`, which is a layout of its own rather than
-// the one `console.log` uses, and where the two values differ it prints a line
-// diff between them. Neither is written here, so only the refusal is compared;
-// `ROADMAP.md` names both.
-function refused(label: string, f: () => void): void {
-  try {
-    f();
-    console.log(label, "-> no throw");
-  } catch (e) {
-    console.log(label, "->", (e as Error).name);
-  }
-}
-refused("deepStrictEqual objects", () => assert.deepStrictEqual({ a: 1 }, { a: 2 }));
-refused("deepStrictEqual arrays", () => assert.deepStrictEqual([1, 2], [1, 3]));
-refused("deepStrictEqual nested", () =>
+// A failure whose message embeds an object, where node inspects both sides
+// with `compact: false` and `sorted: true` and prints a line diff between the
+// two renderings.
+threw("deepStrictEqual objects", () => assert.deepStrictEqual({ a: 1 }, { a: 2 }));
+threw("deepStrictEqual arrays", () => assert.deepStrictEqual([1, 2], [1, 3]));
+threw("deepStrictEqual nested", () =>
   assert.deepStrictEqual({ a: { b: 1 } }, { a: { b: 2 } }));
-refused("partial", () =>
+threw("deepStrictEqual sizes", () => assert.deepStrictEqual({ a: 1, b: 2 }, { a: 1 }));
+threw("deepStrictEqual array grows", () => assert.deepStrictEqual([1], [1, 2, 3]));
+threw("deepStrictEqual strings", () => assert.deepStrictEqual({ s: "one" }, { s: "two" }));
+threw("partial", () =>
   assert.partialDeepStrictEqual({ a: 1, b: 2 }, { a: 2 }));
-refused("notDeepStrictEqual", () => assert.notDeepStrictEqual({ a: 1 }, { a: 1 }));
+threw("partial nested", () =>
+  assert.partialDeepStrictEqual({ a: { b: 1, c: 2 } }, { a: { b: 9 } }));
+threw("notDeepStrictEqual", () => assert.notDeepStrictEqual({ a: 1 }, { a: 1 }));
+
+// The fields are sorted on their rendered text, so two objects written in
+// different orders diff as one object rather than as five changed lines.
+threw("sorted fields", () => assert.deepStrictEqual({ z: 1, a: 2 }, { a: 2, z: 3 }));
+
+// A run of identical lines longer than five collapses to `...`, and node says
+// above the block that it did.
+threw("six the same", () => assert.deepStrictEqual(
+  { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 },
+  { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 99 }));
+threw("seven the same", () => assert.deepStrictEqual(
+  { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 },
+  { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 99 }));
+threw("eight the same", () => assert.deepStrictEqual(
+  { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 },
+  { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 99 }));
+
+// Two values that each fit on a line go on one line where they are short
+// enough, less the quotes a string rendering added, and stacked otherwise with
+// a caret under the first character that differs.
+threw("six characters", () => assert.strictEqual("abcdef", "ghijkl"));
+threw("stacked strings", () => assert.strictEqual("abcdefghij", "abcdefghik"));
+threw("stacked numbers", () => assert.strictEqual(123456789, 987654321));
+threw("one is a prefix", () => assert.strictEqual("abcdefghij", "abcdefgh"));
 
 // `assert.strict`, which is the same surface with the loose two made strict.
 assert.strict.strictEqual(1, 1);

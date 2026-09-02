@@ -20,6 +20,18 @@ enum {
   TS_ASSERT_STRICT_EQUAL_OBJECT = 9
 };
 
+// What the compiler knows about the two values that this file cannot see in
+// their renderings: whether each is something JavaScript calls an object, and
+// whether each is a string. Node asks the first to decide whether the two go
+// on one line and the second to take the quotes back off the length it
+// measures, and a rendering says nothing about either.
+enum {
+  TS_ASSERT_ACTUAL_PRIMITIVE = 1,
+  TS_ASSERT_EXPECTED_PRIMITIVE = 2,
+  TS_ASSERT_ACTUAL_STRING = 4,
+  TS_ASSERT_EXPECTED_STRING = 8
+};
+
 // What `throws` and `rejects` report, in the order the same file passes them.
 enum {
   TS_ASSERT_MISSING_EXCEPTION = 0,
@@ -30,7 +42,7 @@ enum {
 };
 
 [[noreturn]] void ts_assert_fail(TsString *message, TsString *fallback);
-[[noreturn]] void ts_assert_fail_cmp(int32_t op, int32_t scalars, TsString *actual,
+[[noreturn]] void ts_assert_fail_cmp(int32_t op, int32_t kinds, TsString *actual,
                                      TsString *expected, TsString *message);
 [[noreturn]] void ts_assert_if_error(TsString *shown);
 [[noreturn]] void ts_assert_fail_match(int32_t negated, TsString *input, TsString *pattern,

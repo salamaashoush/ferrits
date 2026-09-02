@@ -275,6 +275,14 @@ pub struct Builder<'a> {
     unwind_entry: Vec<BlockId>,
     /// Handler pops and finally blocks owed by the enclosing `try`s.
     cleanups: Vec<Cleanup<'a>>,
+    /// How many elements of an array the emitted inspection walks before it
+    /// stops and counts the rest.
+    ///
+    /// node's `maxArrayLength`, which is 100 for `console.log` and unbounded
+    /// for the two sides of an assertion. A field rather than another
+    /// parameter beside `depth`, because the walk reads it in one place and
+    /// threading it through every recursion would say it at twelve.
+    pub(in crate::build) ins_max_array: i64,
     /// Top-level functions used as values, each of which needs a closure
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,

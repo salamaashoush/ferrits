@@ -28,6 +28,7 @@ impl<'a> Builder<'a> {
             into_ret_slot: None,
             unwind: Vec::new(),
             unwind_entry: Vec::new(),
+            ins_max_array: 100,
             fn_thunks: std::collections::BTreeSet::new(),
             discard: false,
             bound_envs: HashMap::default(),

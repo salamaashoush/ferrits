@@ -358,8 +358,8 @@ impl<'a> Builder<'a> {
                 if let Some(p) = prim {
                     self.ins_named_base(p.name(), len.clone())?;
                 }
-                // `maxArrayLength: 100`, and the count of what was left out.
-                let cap = Operand::Const(Const::Int(100));
+                // `maxArrayLength`, and the count of what was left out.
+                let cap = Operand::Const(Const::Int(self.ins_max_array));
                 let over = self.into_temp(
                     RValue::Binary(BinOp::Gt, len.clone(), cap.clone()),
                     Ty::Bool,

@@ -59,6 +59,23 @@ headings() {
     grep -E '^(test at |✖ |  [A-Za-z]+ ?(\[[A-Z_]+\])?: )' || true
 }
 
+# What an assertion said, without the stack under it.
+#
+# Every line of the failure block that is not a frame, not the `{` that opens
+# the properties node prints after the frames, and not one of those
+# properties. What is left is the message: the headline, the `+ actual -
+# expected` legend and the diff, which is node's own Myers diff over the two
+# values and is compared here byte for byte.
+messages() {
+  sed -n '/^✖ failing tests:$/,$p' |
+    sed -E '/^      at /d
+            /^  \} \{$/d
+            /^    [a-zA-Z]+: /d
+            /^  \}$/d
+            /^      \.\.\. [0-9]+ lines matching/d' |
+    grep -vE '^(test at |✖ )' || true
+}
+
 # ------------------------------------------------------------------- spec
 
 "$NODE" --no-warnings --test $SERIAL "$DIR" 2>&1 | norm > "$work/node.spec"
@@ -80,6 +97,14 @@ if ! diff -u <(headings < "$work/node.spec") <(headings < "$work/ours.spec") > "
   fail=1
 else
   echo "ok    spec: every failure is reported under node's own heading"
+fi
+
+if ! diff -u <(messages < "$work/node.spec") <(messages < "$work/ours.spec") > "$work/d"; then
+  echo "FAIL  what a failing assertion said differs from node"
+  head -40 "$work/d"
+  fail=1
+else
+  echo "ok    spec: every assertion message, including the diff, is node's"
 fi
 
 if [ "$node_code" != "$ours_code" ]; then

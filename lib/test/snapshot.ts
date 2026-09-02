@@ -137,33 +137,47 @@ export function pathFor(file: string): string {
   return resolvePath(file);
 }
 
-/// The comparison, or the write. Answers the message where it failed and the
-/// empty string where it did not, so the caller decides how to throw.
-export function compare(file: string, key: string, serialised: string): string {
+/// What a snapshot lookup found.
+///
+/// `had` is what to compare the value against, and the caller does the
+/// comparing: node's message for a mismatch is `strictEqual`'s over the two
+/// texts, which the compiler emits at the call and which no string built here
+/// could match. `missing` is the one failure this decides on its own, there
+/// being nothing to compare against and no instruction to write one.
+export type Found = { had: string; missing: string };
+
+/// The comparison's other side, or the write.
+///
+/// A write answers the value itself, so the comparison that follows passes:
+/// under `--test-update-snapshots` there is nothing left to disagree with.
+export function compare(file: string, key: string, serialised: string): Found {
   const s = store(pathFor(file));
   const had = s.get(key);
   if (updating() || had === null) {
     if (had === null && !updating()) {
-      return `Snapshot "${key}" does not exist. Run with --test-update-snapshots to create it`;
+      return {
+        had: serialised,
+        missing: `Snapshot "${key}" does not exist. Run with --test-update-snapshots to create it`,
+      };
     }
     s.set(key, serialised);
-    return "";
+    return { had: serialised, missing: "" };
   }
-  if (had === serialised) { return ""; }
-  return `Expected values to be strictly deep-equal:\n+ actual - expected\n\n+ ${serialised}\n- ${had}\n`;
+  return { had, missing: "" };
 }
 
 /// `fileSnapshot`, which node keeps in a file the call names rather than in
 /// the one beside the test.
-export function compareFile(path: string, serialised: string): string {
+export function compareFile(path: string, serialised: string): Found {
   if (updating() || !fs.existsSync(path)) {
     if (!fs.existsSync(path) && !updating()) {
-      return `Snapshot file "${path}" does not exist. Run with --test-update-snapshots to create it`;
+      return {
+        had: serialised,
+        missing: `Snapshot file "${path}" does not exist. Run with --test-update-snapshots to create it`,
+      };
     }
     fs.writeFileSync(path, serialised);
-    return "";
+    return { had: serialised, missing: "" };
   }
-  const had = fs.readFileSync(path, "utf8");
-  if (had === serialised) { return ""; }
-  return `Expected values to be strictly deep-equal:\n+ actual - expected\n\n+ ${serialised}\n- ${had}\n`;
+  return { had: fs.readFileSync(path, "utf8"), missing: "" };
 }

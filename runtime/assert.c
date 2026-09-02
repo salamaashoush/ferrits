@@ -17,6 +17,7 @@
 #include "text.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 // The message is built once and thrown, so the buffer is scratch that keeps
@@ -52,46 +53,319 @@ static const char *headline(int32_t op) {
   }
 }
 
-// Whether node prints the two values on one line.
+// ------------------------------------------------------------- the line diff
 //
-// `assertion_error.js` asks three things: that both render on one line, that
-// the two together are at most twelve characters, and that neither is an
-// object. The last is the compiler's answer rather than this file's, because a
-// rendering is text and says nothing about what it came from. The zero case is
-// node's own exception to it: `0` and `-0` are `===` to each other, so the
-// short form would read as a contradiction.
-static int short_form(int32_t scalars, TsString *a, TsString *b) {
-  if (!scalars) return 0;
-  if (a->len + b->len > 12) return 0;
-  if (memchr(ts_str_flatten(a), '\n', (size_t)a->len)) return 0;
-  if (memchr(ts_str_flatten(b), '\n', (size_t)b->len)) return 0;
-  int za = a->len == 1 && ts_str_flatten(a)[0] == '0';
-  int zb = b->len == 1 && ts_str_flatten(b)[0] == '0';
-  int na = a->len == 2 && memcmp(ts_str_flatten(a), "-0", 2) == 0;
-  int nb = b->len == 2 && memcmp(ts_str_flatten(b), "-0", 2) == 0;
-  if ((za && nb) || (na && zb)) return 0;
-  return 1;
+// node's `internal/assert/myers_diff.js`, which is what turns two inspected
+// values into the block a failure prints. The values arrive here already
+// rendered, by the walk the compiler emitted at the call site with
+// `ts_ins_expand` on: `compact: false` and `sorted: true`, so every field is
+// on a line of its own and two objects written in different orders render
+// alike. Without that a diff has nothing to line up.
+//
+// What is not built is the coloured form node writes to a terminal, and with
+// it the terminal's width; with no colours the width the caret below is
+// measured against is node's own 80.
+
+enum { DIFF_DELETE = -1, DIFF_NOP = 0, DIFF_INSERT = 1, DIFF_NONE = -2 };
+
+// How many identical lines node prints before it starts collapsing them.
+#define DIFF_NOP_KEEP 5
+#define DIFF_MAX_TERMINAL 80
+
+typedef struct {
+  const char *p;
+  size_t n;
+} Line;
+
+typedef struct {
+  Line *v;
+  size_t n, cap;
+} Lines;
+
+typedef struct {
+  int op;
+  Line value;
+} Step;
+
+// Scratch that keeps its capacity, the same argument the message buffer above
+// makes: a suite that fails does this a few times and one that passes never
+// does.
+static Lines side_a, side_b;
+static Step *steps;
+static size_t steps_n, steps_cap;
+static int32_t *diff_v;
+static size_t diff_v_cap;
+static int32_t *diff_trace;
+static size_t diff_trace_cap;
+// The diff block, built before the header because whether any lines were
+// collapsed is written above it.
+static TsBuf block;
+
+static void *xgrow(void *p, size_t n) {
+  void *q = realloc(p, n);
+  if (!q) trap("out of memory building an assertion message");
+  return q;
 }
 
-// What node writes under the headline for a comparison that failed.
+static void lines_push(Lines *l, const char *p, size_t n) {
+  if (l->n == l->cap) {
+    l->cap = l->cap ? l->cap * 2 : 32;
+    l->v = xgrow(l->v, l->cap * sizeof *l->v);
+  }
+  l->v[l->n].p = p;
+  l->v[l->n].n = n;
+  l->n++;
+}
+
+// `String.prototype.split('\n')`: a trailing newline gives a final empty line
+// and an empty string gives one empty line.
+static void lines_of(Lines *l, TsString *s) {
+  l->n = 0;
+  const char *d = ts_str_flatten(s);
+  size_t n = (size_t)s->len;
+  size_t start = 0;
+  for (size_t i = 0; i <= n; i++) {
+    if (i == n || d[i] == '\n') {
+      lines_push(l, d + start, i - start);
+      start = i + 1;
+    }
+  }
+}
+
+static void steps_push(int op, Line value) {
+  if (steps_n == steps_cap) {
+    steps_cap = steps_cap ? steps_cap * 2 : 64;
+    steps = xgrow(steps, steps_cap * sizeof *steps);
+  }
+  steps[steps_n].op = op;
+  steps[steps_n].value = value;
+  steps_n++;
+}
+
+// node's `areLinesEqual`. The comma disparity is what stops the last field of
+// an object reading as changed when the only difference is the field that
+// follows it: `a: 1,` and `a: 1` are one line written under two neighbours.
+static int lines_equal(Line a, Line b, int commas) {
+  if (a.n == b.n && (a.n == 0 || memcmp(a.p, b.p, a.n) == 0)) return 1;
+  if (!commas) return 0;
+  if (a.n + 1 == b.n && b.p[b.n - 1] == ',' && (a.n == 0 || memcmp(a.p, b.p, a.n) == 0))
+    return 1;
+  if (b.n + 1 == a.n && a.p[a.n - 1] == ',' && (b.n == 0 || memcmp(a.p, b.p, b.n) == 0))
+    return 1;
+  return 0;
+}
+
+static int ends_with_comma(Line l) { return l.n && l.p[l.n - 1] == ','; }
+
+// The backtrack half of Myers, which walks the recorded frontiers backwards
+// and answers the edit script in reverse. Reverse because that is the order it
+// is discovered in, and the printer reads it from the end.
+static void diff_backtrack(size_t levels, size_t width, size_t max, int commas) {
+  // Signed throughout: the diagonal below the first is `prev_y == -1`, and
+  // read as an unsigned quantity that is the largest number there is, so the
+  // loop under it never ran and the leading run of identical lines was lost.
+  long x = (long)side_a.n, y = (long)side_b.n;
+  steps_n = 0;
+  for (size_t l = levels; l-- > 0;) {
+    long level = (long)l;
+    const int32_t *v = diff_trace + (size_t)level * width;
+    long diagonal = x - y;
+    long prev_diagonal;
+    if (diagonal == -level
+        || (diagonal != level
+            && v[diagonal - 1 + (long)max] < v[diagonal + 1 + (long)max])) {
+      prev_diagonal = diagonal + 1;
+    } else {
+      prev_diagonal = diagonal - 1;
+    }
+    long prev_x = v[prev_diagonal + (long)max];
+    long prev_y = prev_x - prev_diagonal;
+
+    while (x > prev_x && y > prev_y) {
+      // Where the two agreed only up to a comma, the line kept is whichever
+      // has one: node takes the expected side when the actual has none, so
+      // the block reads as one object rather than as two.
+      Line keep = side_a.v[x - 1];
+      if (commas && !ends_with_comma(keep)) keep = side_b.v[y - 1];
+      steps_push(DIFF_NOP, keep);
+      x--;
+      y--;
+    }
+    if (level > 0) {
+      if (x > prev_x) {
+        steps_push(DIFF_INSERT, side_a.v[--x]);
+      } else {
+        steps_push(DIFF_DELETE, side_b.v[--y]);
+      }
+    }
+  }
+}
+
+// node's `myersDiff`. The frontier of every level is kept so the backtrack can
+// walk it, which is what makes memory rather than time the bound on this.
+static void diff_lines(int commas) {
+  size_t max = side_a.n + side_b.n;
+  size_t width = 2 * max + 1;
+  if (diff_v_cap < width) {
+    diff_v_cap = width;
+    diff_v = xgrow(diff_v, diff_v_cap * sizeof *diff_v);
+  }
+  memset(diff_v, 0, width * sizeof *diff_v);
+
+  for (size_t level = 0; level <= max; level++) {
+    size_t need = (level + 1) * width;
+    if (diff_trace_cap < need) {
+      diff_trace_cap = need * 2;
+      diff_trace = xgrow(diff_trace, diff_trace_cap * sizeof *diff_trace);
+    }
+    memcpy(diff_trace + level * width, diff_v, width * sizeof *diff_v);
+
+    for (long diagonal = -(long)level; diagonal <= (long)level; diagonal += 2) {
+      long offset = diagonal + (long)max;
+      int32_t before = diff_v[offset - 1];
+      int32_t after = diff_v[offset + 1];
+      size_t x = (diagonal == -(long)level || (diagonal != (long)level && before < after))
+                     ? (size_t)after
+                     : (size_t)before + 1;
+      size_t y = (size_t)((long)x - diagonal);
+      while (x < side_a.n && y < side_b.n
+             && lines_equal(side_a.v[x], side_b.v[y], commas)) {
+        x++;
+        y++;
+      }
+      diff_v[offset] = (int32_t)x;
+      if (x >= side_a.n && y >= side_b.n) {
+        diff_backtrack(level + 1, width, max, commas);
+        return;
+      }
+    }
+  }
+}
+
+static void block_line(const char *prefix, Line l) {
+  tsi_buf_put(&block, prefix, strlen(prefix));
+  tsi_buf_put(&block, l.p, l.n);
+  tsi_buf_put(&block, "\n", 1);
+}
+
+// node's `printMyersDiff`: the script in forward order, with a run of
+// identical lines longer than five collapsed to `...` and the one before the
+// change kept either way. Answers whether anything was collapsed, which the
+// caller says above the block.
+static int build_block(void) {
+  tsi_buf_reset(&block);
+  int skipped = 0;
+  size_t nop = 0;
+  for (size_t i = steps_n; i-- > 0;) {
+    int op = steps[i].op;
+    int previous = i + 1 < steps_n ? steps[i + 1].op : DIFF_NONE;
+    if (previous == DIFF_NOP && op != previous) {
+      if (nop == DIFF_NOP_KEEP + 1) {
+        block_line("  ", steps[i + 1].value);
+      } else if (nop == DIFF_NOP_KEEP + 2) {
+        block_line("  ", steps[i + 2].value);
+        block_line("  ", steps[i + 1].value);
+      } else if (nop >= DIFF_NOP_KEEP + 3) {
+        tsi_buf_put(&block, "...\n", 4);
+        block_line("  ", steps[i + 1].value);
+        skipped = 1;
+      }
+      nop = 0;
+    }
+    if (op == DIFF_INSERT) {
+      block_line("+ ", steps[i].value);
+    } else if (op == DIFF_DELETE) {
+      block_line("- ", steps[i].value);
+    } else {
+      if (nop < DIFF_NOP_KEEP) block_line("  ", steps[i].value);
+      nop++;
+    }
+  }
+  // `trimEnd`, which takes the newline the last line ended on.
+  while (block.len && (block.data[block.len - 1] == '\n' || block.data[block.len - 1] == ' '
+                       || block.data[block.len - 1] == '\t'
+                       || block.data[block.len - 1] == '\r')) {
+    block.len--;
+  }
+  return skipped;
+}
+
+// Whether node prints the two values on one line.
 //
-// The short form is exact. The long one is node's own layout for two values
-// that each render on one line; where either is longer than that node runs a
-// line diff over the two renderings instead, which is the divergence
-// `ROADMAP.md` names.
-static void body(int32_t scalars, TsString *a, TsString *b) {
-  if (short_form(scalars, a, b)) {
-    put("\n\n");
-    put_str(a);
-    put(" !== ");
-    put_str(b);
-    put("\n");
+// `getSimpleDiff` measures the two renderings less the quotes a string
+// rendering added, which is why `'abcdef'` against `'ghijkl'` is short and
+// `123456789` against `987654321` is not. The zero case is node's own
+// exception to it: `0` and `-0` are `===` to each other, so the short form
+// would read as a contradiction.
+static int short_form(int32_t kinds, Line a, Line b) {
+  size_t len = a.n + b.n;
+  if (kinds & TS_ASSERT_ACTUAL_STRING) len -= 2;
+  if (kinds & TS_ASSERT_EXPECTED_STRING) len -= 2;
+  if (len > 12) return 0;
+  int za = a.n == 1 && a.p[0] == '0';
+  int zb = b.n == 1 && b.p[0] == '0';
+  int na = a.n == 2 && memcmp(a.p, "-0", 2) == 0;
+  int nb = b.n == 2 && memcmp(b.p, "-0", 2) == 0;
+  return !((za || na) && (zb || nb));
+}
+
+// node's `getStackedDiff`: the two on lines of their own, and under them a
+// caret at the first character that differs. The caret is for two strings
+// only, and not for a difference in the first three characters, which is the
+// quote and two more and needs no pointing at.
+static void stacked_form(int32_t kinds, Line a, Line b) {
+  put("\n+ actual - expected\n\n");
+  put("+ ");
+  tsi_buf_put(&out, a.p, a.n);
+  put("\n- ");
+  tsi_buf_put(&out, b.p, b.n);
+  put("\n");
+  int strings = (kinds & TS_ASSERT_ACTUAL_STRING) && (kinds & TS_ASSERT_EXPECTED_STRING);
+  if (!strings || a.n + b.n > DIFF_MAX_TERMINAL) return;
+  // node walks the actual side, so a difference past its end is one the loop
+  // never reaches and there is no caret for it.
+  size_t at = a.n;
+  for (size_t i = 0; i < a.n; i++) {
+    if (i >= b.n || a.p[i] != b.p[i]) {
+      at = i;
+      break;
+    }
+  }
+  if (at >= a.n || at < 3) return;
+  tsi_buf_reserve(&out, at + 4);
+  memset(out.data + out.len, ' ', at + 2);
+  out.len += at + 2;
+  put("^\n");
+}
+
+// What node writes under the headline for a comparison that failed, which is
+// `createErrDiff` in three shapes: the two values on one line where both are
+// short and at least one is not an object, the two stacked where they are
+// longer than that, and a line diff where either takes more than a line.
+static void body(int32_t kinds, TsString *a, TsString *b) {
+  lines_of(&side_a, a);
+  lines_of(&side_b, b);
+  int primitive = (kinds & (TS_ASSERT_ACTUAL_PRIMITIVE | TS_ASSERT_EXPECTED_PRIMITIVE)) != 0;
+  if (side_a.n == 1 && side_b.n == 1 && primitive) {
+    if (short_form(kinds, side_a.v[0], side_b.v[0])) {
+      put("\n\n");
+      tsi_buf_put(&out, side_a.v[0].p, side_a.v[0].n);
+      put(" !== ");
+      tsi_buf_put(&out, side_b.v[0].p, side_b.v[0].n);
+      put("\n");
+      return;
+    }
+    stacked_form(kinds, side_a.v[0], side_b.v[0]);
     return;
   }
-  put("\n+ actual - expected\n\n+ ");
-  put_str(a);
-  put("\n- ");
-  put_str(b);
+  // The comma disparity is asked of the actual side alone, which is what node
+  // asks.
+  diff_lines(!(kinds & TS_ASSERT_ACTUAL_PRIMITIVE));
+  int skipped = build_block();
+  put("\n+ actual - expected");
+  if (skipped) put("\n... Skipped lines");
+  put("\n\n");
+  tsi_buf_put(&out, block.data, block.len);
   put("\n");
 }
 
@@ -100,7 +374,7 @@ static void body(int32_t scalars, TsString *a, TsString *b) {
   raise();
 }
 
-[[noreturn]] void ts_assert_fail_cmp(int32_t op, int32_t scalars, TsString *actual,
+[[noreturn]] void ts_assert_fail_cmp(int32_t op, int32_t kinds, TsString *actual,
                                      TsString *expected, TsString *message) {
   // Two references that hold the same thing. Node tells this from an ordinary
   // `strictEqual` failure by comparing the values again; the renderings are
@@ -157,7 +431,7 @@ static void body(int32_t scalars, TsString *a, TsString *b) {
     default:
       if (message) put_str(message);
       else put(headline(op));
-      body(scalars, actual, expected);
+      body(kinds, actual, expected);
       break;
   }
   raise();
