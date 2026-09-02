@@ -108,6 +108,11 @@ tui: build
     ./benchmarks/tui/golden.sh --rc-check
     ./benchmarks/tui/golden.sh --sanitize
 
+[doc("The pixel gate for `tsllvm:gfx`; skips where there is no display")]
+gfx: build
+    ./benchmarks/gfx/golden.sh
+    ./benchmarks/gfx/golden.sh --rc-check
+
 [doc("What one frame costs; needs a quiet machine to mean anything")]
 tui-bench:
     ./benchmarks/tui/bench.sh
@@ -202,7 +207,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance types reproducible rc runtime _linux verify values sanitize tui
+ready: clippy abi test conformance types reproducible rc runtime _linux verify values sanitize tui gfx
     @echo "ready"
 
 [doc("Delete build output")]

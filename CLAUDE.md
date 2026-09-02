@@ -5,8 +5,10 @@ files are per-area prompts carrying decisions already made and traps already
 paid for: read the one covering what you are changing before designing against
 it. `NEXT-CRYPTO.md` is the current one: the rest of `node:crypto`, `crypto.subtle`,
 `node:tls`, `node:https`, `node:http2` and `node:zlib`, over the BoringSSL that
-is already vendored and measured. `NEXT-TUI.md` is the newest area and the one
-that introduced the `tsllvm:` namespace below.
+is already vendored and measured. `NEXT-TUI.md` introduced the `tsllvm:`
+namespace below, and `NEXT-GFX.md` is the newest area: raylib, rlgl and raygui
+bound whole, where the binding is **generated** from the C headers rather than
+written, and where the generator is the file to change.
 
 ## The compatibility contract
 

@@ -328,6 +328,89 @@ clusters, which drew `U+26A0 U+FE0F` at width 1, a ZWJ family at 6 and a skin
 tone at 4 against the 2 that kitty, foot, wezterm and ghostty all render;
 termpaint gets the same three wrong, so there was no library to copy from.
 
+## Graphics
+
+`import { window, draw, frame, input, Key } from "tsllvm:gfx"` is raylib 6.1,
+rlgl and raygui: windowing, input, 2D and 3D drawing, textures, fonts, models,
+audio, shaders and 61 immediate-mode UI controls.
+
+```ts
+import { window, draw, frame, mouse, Vector2, RAYWHITE, RED } from "tsllvm:gfx";
+
+window.open(900, 560, "hello");
+await frame(() => {
+  draw.clear(RAYWHITE);
+  draw.circle(mouse.position, 24, RED);
+});
+```
+
+**841 entry points, 783 of them generated.** raylib passes structs by value and
+more than half its surface takes or returns one, over 35 struct types, while
+the runtime table's whole vocabulary is `ptr`, `double`, `i64` and `void`. So
+`runtime/vendor/raylib/genshim.py` reads the three headers once and writes the
+C wrappers, both Rust tables and the TypeScript over them from that one parse;
+`just abi` then proves 2,567 members and 2,123 helpers agree about arity. A
+value struct of eight fields or fewer is flattened into scalar arguments and a
+bigger one travels through a `Float64Array` window; a `Color` is one `i64` as
+`0xRRGGBBAA`; a struct holding a pointer is boxed and travels as a handle, and
+the boxes are remembered so that an interior pointer such as `model.meshes[0]`
+survives being passed to the `unload` its type names.
+
+Three layers. `tsllvm:gfx` is the shape: the noun comes first
+(`texture.draw(at)`, `window.width`, `music.playing`), what varies goes in an
+options bag rather than in five function names, and a raygui control **answers
+its new value** instead of writing through an `int *`. `tsllvm:gfx/raylib` is
+the same capability under raylib's own C names, one function per entry point,
+so an example ports across a line at a time. `tsllvm:gfx/raw/core` and its
+seven siblings are the table underneath both, and are reachable rather than
+hidden.
+
+`Vector2`, `Vector3`, `Matrix`, `Color` and `Rectangle` are ordinary TypeScript
+classes in `lib/gfx/math.ts`, not compiler builtins. That is measured rather
+than assumed: 5,000,000 iterations, `--release`, minimum of fifteen runs.
+
+```
+vec.ts     a.add(b).scale(0.5)      3.6 ms
+flat.ts    only a.x / a.y reads     4.0
+scalar.ts  no class at all          4.0
+```
+
+with zero allocations inside the loop in all three, because the escape analysis
+puts every intermediate on the stack. A row in `ty::BUILTINS` carries a
+`dup`/`drop` pair, which would have made each of them a counted heap object:
+slower than this, and about 280 exhaustive match arms besides.
+
+**The frame loop does not block and is not paced by a timer.** raylib's own
+loop blocks in the driver until the monitor's next vblank, which would make
+every socket wait a whole frame; pacing with `setTimeout` instead caps the rate
+at a number somebody picked, and it clamps to a whole millisecond, so 144 Hz
+asking for 6.94 ms gets 7 and 240 Hz loses 17% of its frames. So the deadline
+comes from `getMonitorRefreshRate` and the wait is `epoll` on the event loop's
+own descriptors with what is left of the frame as its timeout: an arriving byte
+wins immediately, a timer due sooner fires on time, and the frame wins
+otherwise. A `fetch` in flight while a game renders completes at its own
+latency.
+
+Dead code is stripped, `--release`, stripped:
+
+```
+no gfx at all               44,080 bytes    libm, libc
+window and a circle        905,112          + libGL, libX11, the X client stack
+the same plus 3D and audio 1,077,016        + 116 miniaudio symbols
+```
+
+miniaudio is 3.9 MB of header and none of it reaches a program that opens no
+audio device. `libGL` and `libX11` are the driver and the display server and
+cannot be vendored; a program with no `ts_gfx_` call in it links neither, so
+compiling a command-line program does not require a display.
+
+`examples/gfx/` has a physics toy, a todo application whose model, view and
+controller are genuinely apart over raygui, and Tetris with particles and eight
+sound effects — none of which is a file. Every one is a WAV the program writes
+byte by byte and hands to raylib's own decoder, so the example runs from a
+clone with no assets beside it. `NEXT-GFX.md` is the rest of it: what is
+refused and why, and which traps have already been paid for.
+
 ## WebAssembly
 
 `import * as m from "./add.wasm"` reads the module and compiles it. The bytes
