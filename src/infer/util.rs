@@ -3,12 +3,27 @@
 
 use super::*;
 
+/// How many diagnostics one run reports before it stops collecting.
+///
+/// Twenty is what a reader wants: past that the tail is uncovered by the head
+/// and says nothing. It is the wrong number for measuring how far a package is
+/// from compiling, though, because a file at the cap hides what is behind it
+/// and the count stops moving while the work does. `TSLLVM_MAX_ERRORS` is for
+/// that and for nothing a program should depend on.
+fn max_errors() -> usize {
+    use std::sync::OnceLock;
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("TSLLVM_MAX_ERRORS").ok().and_then(|v| v.parse().ok()).unwrap_or(20)
+    })
+}
+
 impl<'a> Infer<'a> {
     pub(super) fn err(&mut self, span: Span, msg: impl Into<String>) {
         if self.quiet {
             return;
         }
-        if self.errors.len() < 20 {
+        if self.errors.len() < max_errors() {
             let file = self.file;
             self.errors.push(Error { file, span, msg: msg.into() });
         }
