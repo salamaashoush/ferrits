@@ -452,25 +452,42 @@ void ts_bytes_truncate(TsArray *a, int64_t len) {
 
 static const char HEX[] = "0123456789abcdef";
 
-TsString *ts_bytes_to_hex(TsArray *a) {
-  if (a->len > INT64_MAX / 2) trap("hex string is too long");
-  int64_t n = a->len * 2;
+// The value of a hex digit and one more, so that zero is "not one of them" and
+// the table can be a constant rather than something a constructor fills. A
+// table rather than three range tests: the decode asks it twice a byte, and
+// both `Buffer.from(s, "hex")` and `Uint8Array.fromHex` ask through here, so
+// there is one alphabet rather than two copies of it.
+#define H(c, v) [c] = (v) + 1
+static const unsigned char HEX_ORD1[256] = {
+    H('0', 0),  H('1', 1),  H('2', 2),  H('3', 3),  H('4', 4),  H('5', 5),
+    H('6', 6),  H('7', 7),  H('8', 8),  H('9', 9),  H('a', 10), H('b', 11),
+    H('c', 12), H('d', 13), H('e', 14), H('f', 15), H('A', 10), H('B', 11),
+    H('C', 12), H('D', 13), H('E', 14), H('F', 15),
+};
+#undef H
+
+int tsi_hex_ord(unsigned char c) { return (int)HEX_ORD1[c] - 1; }
+
+// Over a pointer and a length rather than over an array, so that a `Buffer`'s
+// `toString` can name a range of one without copying it out first.
+TsString *tsi_hex_of(const char *d, int64_t len) {
+  if (len > INT64_MAX / 2) trap("hex string is too long");
+  int64_t n = len * 2;
   char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
-  for (int64_t i = 0; i < a->len; i++) {
-    unsigned char c = (unsigned char)a->data[i];
-    out[i * 2] = HEX[c >> 4];
-    out[i * 2 + 1] = HEX[c & 15];
+  // Both digits as one sixteen-bit store rather than two byte stores, which is
+  // where a third of this went. Little-endian, so the high nibble is the low
+  // half of the pair.
+  for (int64_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)d[i];
+    uint16_t pair = (uint16_t)((unsigned char)HEX[c >> 4] |
+                               (uint16_t)(unsigned char)HEX[c & 15] << 8);
+    memcpy(out + i * 2, &pair, 2);
   }
   out[n] = 0;
   return tsi_str_known(out, n, n);
 }
 
-static int hex_val(unsigned char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
+TsString *ts_bytes_to_hex(TsArray *a) { return tsi_hex_of(a->data, a->len); }
 
 TsArray *ts_bytes_from_hex(TsString *s) {
   const char *d = ts_str_flatten(s);
@@ -479,8 +496,8 @@ TsArray *ts_bytes_from_hex(TsString *s) {
   if (s->len % 2 != 0) tsi_throw_named("SyntaxError", "String should have an even number of characters");
   TsArray *out = ts_array_new(1, s->len / 2, NULL);
   for (int64_t i = 0; i < s->len; i += 2) {
-    int hi = hex_val((unsigned char)d[i]);
-    int lo = hex_val((unsigned char)d[i + 1]);
+    int hi = tsi_hex_ord((unsigned char)d[i]);
+    int lo = tsi_hex_ord((unsigned char)d[i + 1]);
     if (hi < 0 || lo < 0) {
       ts_array_drop(out);
       tsi_throw_named("SyntaxError", "String contains an invalid character");
@@ -495,10 +512,12 @@ static const char B64_STD[] =
 static const char B64_URL[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-TsString *ts_bytes_to_base64(TsArray *a, int32_t url, int32_t omit_padding) {
+// The same split as `tsi_hex_of`, and for the same caller.
+TsString *tsi_base64_of(const char *d, int64_t len, int32_t url,
+                        int32_t omit_padding) {
   const char *tbl = url ? B64_URL : B64_STD;
-  if (a->len > (INT64_MAX - 4) / 4 * 3) trap("encoded string is too long");
-  int64_t whole = a->len / 3, rest = a->len % 3;
+  if (len > (INT64_MAX - 4) / 4 * 3) trap("encoded string is too long");
+  int64_t whole = len / 3, rest = len % 3;
   // The padded length, and then what the last group gives back when the
   // padding is left off. `base64url` still pads unless it is asked not to,
   // which is the pair of options behaving independently.
@@ -507,11 +526,11 @@ TsString *ts_bytes_to_base64(TsArray *a, int32_t url, int32_t omit_padding) {
   char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
   char *o = out;
   int64_t i = 0;
-  while (i < a->len) {
+  while (i < len) {
     uint32_t v = 0;
     int have = 0;
-    for (; have < 3 && i < a->len; have++, i++) {
-      v |= (uint32_t)(unsigned char)a->data[i] << (16 - 8 * have);
+    for (; have < 3 && i < len; have++, i++) {
+      v |= (uint32_t)(unsigned char)d[i] << (16 - 8 * have);
     }
     *o++ = tbl[v >> 18 & 63];
     *o++ = tbl[v >> 12 & 63];
@@ -528,6 +547,10 @@ TsString *ts_bytes_to_base64(TsArray *a, int32_t url, int32_t omit_padding) {
   }
   *o = 0;
   return tsi_str_known(out, n, n);
+}
+
+TsString *ts_bytes_to_base64(TsArray *a, int32_t url, int32_t omit_padding) {
+  return tsi_base64_of(a->data, a->len, url, omit_padding);
 }
 
 static int b64_index(unsigned char c, int url) {

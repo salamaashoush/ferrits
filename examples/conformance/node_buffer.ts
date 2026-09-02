@@ -106,3 +106,31 @@ console.log("imported", ImportedBuffer.from("hi").toString());
 // `<Buffer 01 02>`, which is not what a `Uint8Array` writes.
 console.log(Buffer.from("ab"), Buffer.alloc(3));
 console.log(new Uint8Array(2));
+
+// `toString` over a range, which node clamps rather than counting a negative
+// from the end the way `slice` does. This used to slice the range out first
+// and so answered the last three bytes for `-3`.
+const ranged = Buffer.from("héllo wörld", "utf8");
+console.log(ranged.toString("utf8", -3), ranged.toString("utf8", 1, 4));
+console.log(ranged.toString("hex", 0, 3), ranged.toString("base64", 0, 4));
+console.log(JSON.stringify(ranged.toString("utf8", 4, 2)), ranged.toString("hex", 100));
+console.log(ranged.toString("latin1", 0, 3), ranged.toString("utf16le", 0, 4));
+
+// A sequence that is not valid UTF-8 takes the forgiving decode, and a byte
+// order mark is kept where `TextDecoder` would strip one. The fast path above
+// them answers only for bytes that are already valid.
+const invalid = Buffer.alloc(6);
+invalid[0] = 0xff;
+invalid[1] = 0x61;
+invalid[2] = 0xc3;
+invalid[3] = 0x28;
+invalid[4] = 0xe2;
+invalid[5] = 0x82;
+console.log(JSON.stringify(invalid.toString("utf8")), invalid.toString("utf8").length);
+const marked = Buffer.alloc(5);
+marked[0] = 0xef;
+marked[1] = 0xbb;
+marked[2] = 0xbf;
+marked[3] = 0x68;
+marked[4] = 0x69;
+console.log(JSON.stringify(marked.toString("utf8")), marked.toString("utf8").length);

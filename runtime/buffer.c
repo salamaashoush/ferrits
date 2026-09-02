@@ -11,6 +11,10 @@
 #include <string.h>
 
 TsString *ts_bytes_to_base64(TsArray *a, int32_t url, int32_t omit_padding);
+// The two encoders over a pointer and a length, so that a range of a `Buffer`
+// is named rather than copied out.
+TsString *tsi_base64_of(const char *d, int64_t len, int32_t url, int32_t omit);
+TsString *tsi_hex_of(const char *d, int64_t len);
 void ts_bytes_truncate(TsArray *a, int64_t len);
 TsString *ts_bytes_to_hex(TsArray *a);
 TsArray *ts_bytes_slice(TsArray *a, double from, double to);
@@ -123,12 +127,9 @@ static int b64_ord(unsigned char c) {
   return -1;
 }
 
-static int hex_ord(unsigned char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
+// One alphabet for both spellings of the decode, in `bytes.c` beside the
+// encoder's table.
+int tsi_hex_ord(unsigned char c);
 
 // Node's decode, which is not the Infra standard's and not ES2026's: anything
 // outside the alphabet is skipped rather than refused, and both alphabets are
@@ -170,8 +171,8 @@ static TsArray *from_hex(TsString *s) {
   TsArray *out = ts_array_new(1, n, NULL);
   int64_t written = 0;
   for (int64_t i = 0; i + 1 < s->len; i += 2) {
-    int hi = hex_ord((unsigned char)d[i]);
-    int lo = hex_ord((unsigned char)d[i + 1]);
+    int hi = tsi_hex_ord((unsigned char)d[i]);
+    int lo = tsi_hex_ord((unsigned char)d[i + 1]);
     if (hi < 0 || lo < 0) break;
     out->data[written++] = (char)(hi << 4 | lo);
   }
@@ -284,51 +285,71 @@ static TsString *utf16_decode(const char *d, int64_t n) {
   return tsi_str_from_buf(buf, (size_t)units * 4 + 1, (int64_t)(o - buf), u16);
 }
 
-static TsString *utf8_decode(TsArray *a) {
+static TsString *utf8_decode_at(const char *d, int64_t n) {
+  // Valid UTF-8 is a string's own bytes, and `tsi_utf8_measure` answers the
+  // UTF-16 length in the pass that decides validity, so the whole decode is
+  // one measure and one copy. That is what a `Buffer` round trip is nearly all
+  // of: the forgiving path below allocates a label, a decoder and the string,
+  // and drops two of them again, for every call.
+  int64_t u16 = tsi_utf8_measure(d, (size_t)n);
+  if (u16 >= 0) {
+    char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+    if (n > 0) memcpy(out, d, (size_t)n);
+    out[n] = 0;
+    return tsi_str_known(out, n, u16);
+  }
   // The Encoding Standard's forgiving decode, which replaces an invalid
   // sequence rather than refusing it. `ignoreBOM` is set because node keeps a
   // byte order mark where `TextDecoder` strips one.
+  TsArray *a = ts_array_new(1, n, NULL);
+  if (n > 0) memcpy(a->data, d, (size_t)n);
   TsString *label = ts_str_new_lit("utf-8");
   void *c = ts_decoder_new(label, 0, 1);
   TsString *out = ts_decoder_decode(c, a, 0);
   ts_coder_drop(c);
   ts_str_drop(label);
+  ts_array_drop(a);
   return out;
+}
+
+// The range `toString` was given, clamped the way node clamps it: a NaN or a
+// negative is zero and past the end is the end. Not the way `slice` clamps
+// one, which counts a negative from the end -- this used to go through
+// `ts_bytes_slice` and did exactly that, so `b.toString("utf8", -3)` answered
+// the last three bytes where node answers the whole buffer.
+//
+// Reading the range here rather than slicing it out is also what keeps
+// `b.toString()` from copying every byte to look at them once.
+static int64_t buf_bound(double v, int64_t len) {
+  if (!(v >= 0)) return 0;
+  if (v > (double)len) return len;
+  return (int64_t)v;
 }
 
 TsString *ts_buf_to_str(TsArray *a, TsString *enc, double start, double end) {
   int id = enc_of(enc);
-  TsArray *part = ts_bytes_slice(a, start, end);
-  const char *d = part->data;
-  int64_t n = part->len;
-  TsString *out;
+  int64_t s = buf_bound(start, a->len);
+  int64_t e = buf_bound(end, a->len);
+  const char *d = a->data + s * a->elem_size;
+  int64_t n = e > s ? (e - s) * a->elem_size : 0;
   switch (id) {
     case ENC_LATIN1:
-      out = byte_decode(d, n, 0);
-      break;
+      return byte_decode(d, n, 0);
     case ENC_ASCII:
-      out = byte_decode(d, n, 1);
-      break;
+      return byte_decode(d, n, 1);
     case ENC_UTF16LE:
-      out = utf16_decode(d, n);
-      break;
+      return utf16_decode(d, n);
     case ENC_HEX:
-      out = ts_bytes_to_hex(part);
-      break;
+      return tsi_hex_of(d, n);
     case ENC_BASE64:
-      out = ts_bytes_to_base64(part, 0, 0);
-      break;
+      return tsi_base64_of(d, n, 0, 0);
     case ENC_BASE64URL:
       // Node writes `base64url` without padding, where the ES2026 method pads
       // unless it is asked not to.
-      out = ts_bytes_to_base64(part, 1, 1);
-      break;
+      return tsi_base64_of(d, n, 1, 1);
     default:
-      out = utf8_decode(part);
-      break;
+      return utf8_decode_at(d, n);
   }
-  ts_array_drop(part);
-  return out;
 }
 
 // ------------------------------------------------------------------- making
