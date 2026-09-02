@@ -1724,6 +1724,23 @@ fn rewrite_block(
     // Not one the terminator also read: there the local's old value is what
     // dies, the call having written over it, and releasing twice would give
     // back the result as well.
+    // The mirror of `term_last`: a terminator that hands its value on gives
+    // away the reference it read, and where the local is still live afterwards
+    // that reference has to be a fresh one. Only a `throw` whose `try` is in
+    // this same frame can be both, a `return` leaving nothing live behind it.
+    // Without the dup the catch releases what it was handed and the local's own
+    // release then gives back a block that has already gone:
+    // `const e = new Error(""); try { throw e } catch {} e.message` is the
+    // shape, and `--rc-check` calls it a drop of an object whose count is
+    // already negative.
+    let mut term_dup: Vec<LocalId> = Vec::new();
+    if !terminator_borrows(&body.blocks[b as usize].term) {
+        for l in term_reads.iter().copied() {
+            if counted(body, l) && live.contains(&l) && !term_dup.contains(&l) {
+                term_dup.push(l);
+            }
+        }
+    }
     let mut term_made: Vec<LocalId> = Vec::new();
     if let Some(w) = terminator_writes(&body.blocks[b as usize].term) {
         if counted(body, w) && !live.contains(&w) && !term_last.contains(&w) {
@@ -1751,6 +1768,13 @@ fn rewrite_block(
     }
 
     let mut out: Vec<Stmt> = Vec::new();
+    // `out` is built backwards and reversed at the end, so what goes in first
+    // runs last: immediately before the terminator, which is where the
+    // reference it hands on has to exist.
+    for l in term_dup {
+        let span = body.blocks[b as usize].span;
+        out.push(Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(l))), span));
+    }
     let stmts = std::mem::take(&mut body.blocks[b as usize].stmts);
 
     let n = stmts.len();

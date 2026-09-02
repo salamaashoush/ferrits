@@ -105,6 +105,33 @@ function rethrowing(): string {
   }
 }
 
+// The value that was thrown, still named after the catch. A `throw` hands its
+// reference to whoever catches it, so a local that is read again afterwards
+// needs one of its own: without it a bare `catch` releases what it was given
+// and the local's own release then gives back a block that has already gone.
+// `--rc-check` calls that a drop of an object whose count is already negative,
+// and the plain build reads freed memory and says nothing.
+function thrownAndKept(): string {
+  const held = new Error("kept");
+  try {
+    throw held;
+  } catch {
+    // Nothing binds it here, which is the shape that failed.
+  }
+  return held.message + ":" + held.message.length;
+}
+
+// The same value read from inside the handler, where the caught reference and
+// the local are both live at once.
+function thrownAndCompared(): boolean {
+  const held = new Error("same");
+  try {
+    throw held;
+  } catch (caught) {
+    return caught === held;
+  }
+}
+
 // Several frames deep, each holding something, so every one of them runs a pad.
 function deep(n: number): string {
   const mine = "level " + n;
@@ -125,6 +152,8 @@ console.log(sortThrows([5, 3, 1, 7, 2]));
 console.log(sortThrows([5, 3, 9, 1, 7, 2]));
 console.log(throughFinally());
 console.log(rethrowing());
+console.log(thrownAndKept());
+console.log(thrownAndCompared());
 try {
   deep(4);
 } catch (e) {
