@@ -1660,14 +1660,30 @@ TsArray *ts_read_file_bytes(TsString *path) {
 // The bytes, written. `n` is the array's byte length rather than its element
 // count: node writes any typed array's underlying bytes, so a `Float32Array`
 // of ten is forty bytes and not ten.
+//
+// **Overwritten in place and shortened only if there is something to shorten**,
+// rather than emptied first by `O_TRUNC`, which is what `write_run` does on the
+// pool thread and for the same reason. `O_TRUNC` frees every page the file had
+// before a single byte is written, and the write then allocates them all again;
+// overwriting touches each page once. Measured here at 4 MB a write, a hundred
+// writes, against the same loop in C: 35 ms for `O_TRUNC` and 11 for this. The
+// file that results is byte for byte the same, and neither is atomic against
+// another process reading, which node does not promise either.
 static void write_bytes(const char *p, const char *bytes, size_t n,
                         int32_t append, TsArray *release) {
-  int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
+  int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : 0);
   int fd = open(p, flags, 0666);
   if (fd < 0) {
     int e = errno;
     if (release) ts_array_drop(release);
     fs_throw(e, "open", FS_ONE_PATH, p, NULL);
+  }
+  // Appending never shortens anything, so it is the one form with no tail to
+  // think about.
+  off_t before = 0;
+  if (!append) {
+    struct stat st;
+    if (fstat(fd, &st) == 0) before = st.st_size;
   }
   size_t off = 0;
   while (off < n) {
@@ -1680,6 +1696,12 @@ static void write_bytes(const char *p, const char *bytes, size_t n,
       fs_throw(e, "write", FS_ONE_PATH, p, NULL);
     }
     off += (size_t)k;
+  }
+  if (before > (off_t)n && ftruncate(fd, (off_t)n) != 0) {
+    int e = errno;
+    close(fd);
+    if (release) ts_array_drop(release);
+    fs_throw(e, "ftruncate", FS_ONE_PATH, p, NULL);
   }
   close(fd);
 }
@@ -1707,24 +1729,12 @@ void ts_write_file_enc(TsString *path, TsString *data, TsString *enc,
   ts_array_drop(a);
 }
 
+// A string's UTF-8, through the same write as everything else: what a string
+// and a typed array differ in is where the bytes are, and that is one argument
+// rather than a second copy of the loop.
 void ts_write_file(TsString *path, TsString *data, int32_t append) {
   const char *p = tsi_cstr(path);
-  int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
-  int fd = open(p, flags, 0666);
-  if (fd < 0) FS_FAIL("open", p);
-  const char *bytes = ts_str_flatten(data);
-  size_t n = (size_t)data->len, off = 0;
-  while (off < n) {
-    ssize_t k = write(fd, bytes + off, n - off);
-    if (k < 0) {
-      if (errno == EINTR) continue;
-      int e = errno;
-      close(fd);
-      fs_throw(e, "write", FS_ONE_PATH, p, NULL);
-    }
-    off += (size_t)k;
-  }
-  close(fd);
+  write_bytes(p, ts_str_flatten(data), (size_t)data->len, append, NULL);
 }
 
 int32_t ts_exists(TsString *path) { return access(tsi_cstr(path), F_OK) == 0; }

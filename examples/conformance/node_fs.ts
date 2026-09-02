@@ -62,6 +62,24 @@ fs.writeFileSync(bin, "48656c6c6f", "hex");
 console.log(fs.readFileSync(bin, "utf8"));
 fs.appendFileSync(bin, "IQ==", "base64");
 console.log(fs.readFileSync(bin, "utf8"));
+
+// A write is an overwrite in place followed by a truncation, rather than an
+// `O_TRUNC` that empties the file first: the second frees every page before a
+// byte is written and the write then allocates them all again. What that makes
+// worth checking is the shortening, which `O_TRUNC` got for nothing and this
+// has to do: every one of these is shorter than what it replaces, and the last
+// is longer again.
+fs.writeFileSync(bin, "aaaaaaaaaaaaaaaaaaaa");
+fs.writeFileSync(bin, "bb");
+console.log(fs.statSync(bin).size, JSON.stringify(fs.readFileSync(bin, "utf8")));
+fs.writeFileSync(bin, new Uint8Array([1]));
+console.log(fs.statSync(bin).size, fs.readFileSync(bin)[0]);
+fs.writeFileSync(bin, "");
+console.log(fs.statSync(bin).size);
+fs.appendFileSync(bin, "xyz");
+console.log(fs.statSync(bin).size, JSON.stringify(fs.readFileSync(bin, "utf8")));
+fs.writeFileSync(bin, "longer than xyz again");
+console.log(fs.statSync(bin).size, JSON.stringify(fs.readFileSync(bin, "utf8")));
 fs.unlinkSync(bin);
 
 const st = fs.statSync(join(base, "f.txt"));
