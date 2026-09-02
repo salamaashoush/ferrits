@@ -66,3 +66,38 @@ pub fn data<'a>(
     b.start(join);
     Ok((RValue::Use(Operand::Copy(Place::Local(out))), of, Repr::F64))
 }
+
+/// `addEventListener(type, callback, { once })`.
+///
+/// The options are read here rather than passed on because what the runtime is
+/// handed is a flag: an object it would have to look a field up in is a shape
+/// this side already knows. `once` is the whole of what the standard's third
+/// argument may carry here, and each of the other three is refused by name
+/// where it is written: `capture` and `passive` describe a tree there is none
+/// of, and `signal` wants an `AbortSignal` this surface has no other use for.
+pub fn add_listener<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let target = cx.receiver(b)?;
+    let args = &cx.call.arguments;
+    let mut lowered = Vec::new();
+    for i in 0..2 {
+        let Some(e) = args.get(i).and_then(|a| a.as_expression()) else {
+            return err(
+                b.file,
+                cx.span,
+                "`addEventListener` takes the name and the listener".to_string(),
+            );
+        };
+        let (rv, ty, repr) = b.expr(e)?;
+        lowered.push(b.materialise(rv, ty, repr));
+    }
+    let opts = args.get(2).and_then(|a| a.as_expression());
+    if let Some(e) = opts {
+        b.reject_unknown_options(e, &["once"], "addEventListener", cx.span)?;
+    }
+    let once = b.literal_flag(opts, "once", cx.span)?;
+    let mut call = vec![target];
+    call.append(&mut lowered);
+    call.push(Operand::Const(Const::Bool(once)));
+    let rv = b.rt_call("ts_target_add", call, Ty::Void, Repr::Int);
+    Ok((rv, Ty::Void, Repr::Int))
+}

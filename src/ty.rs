@@ -431,6 +431,20 @@ pub enum Ty {
     CloseEvent,
     /// `ErrorEvent`, which carries a message and the `Error` behind it.
     ErrorEvent,
+    /// `CustomEvent`, whose `detail` is whatever the program put in it and so
+    /// is an `unknown`. Node types it `any`; `unknown` is the same value and
+    /// says what is actually known about it, which is that it has to be
+    /// narrowed before it can be read.
+    CustomEvent,
+    /// The open-set emitter: `addEventListener`, `removeEventListener` and
+    /// `dispatchEvent` over names nothing knows in advance.
+    ///
+    /// Every other emitter here has a closed set, so `src/api/event.rs`
+    /// resolves each listener's signature from the name at the call. This one
+    /// cannot, and does not have to: the standard says a listener takes one
+    /// `Event` whatever the name is, so the open set costs nothing and a
+    /// program that wants more narrows with `instanceof`.
+    EventTarget,
     /// `new WebSocketServer({ port })`, which is the `ws` package's shape and
     /// the one a WebSocket program in node is written against. It is an
     /// `http.Server` with a hook on its upgrade rather than a second server,
@@ -1076,6 +1090,8 @@ impl std::fmt::Display for Ty {
             Ty::MessageEvent => f.write_str("MessageEvent"),
             Ty::CloseEvent => f.write_str("CloseEvent"),
             Ty::ErrorEvent => f.write_str("ErrorEvent"),
+            Ty::CustomEvent => f.write_str("CustomEvent"),
+            Ty::EventTarget => f.write_str("EventTarget"),
             Ty::ServerSentEvents => f.write_str("ServerSentEvents"),
             Ty::EventSource => f.write_str("EventSource"),
             Ty::Blob => f.write_str("Blob"),
@@ -1220,6 +1236,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::MessageEvent, Some("MessageEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::CloseEvent, Some("CloseEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::ErrorEvent, Some("ErrorEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
+    b(Ty::CustomEvent, Some("CustomEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
+    b(Ty::EventTarget, Some("EventTarget.prototype"), ("ts_target_dup", "ts_target_drop"), "@ts_elem_target"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     b(Ty::Timeout, Some("Timeout.prototype"), ("ts_timeout_dup", "ts_timeout_drop"), "@ts_elem_timeout"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
@@ -1300,6 +1318,24 @@ pub fn builtin_named(name: &str) -> Option<Ty> {
 /// Equality, with the one subtyping JavaScript has here: node's `Buffer` is a
 /// subclass of `Uint8Array`, so a `Buffer` is an instance of both and a
 /// `Uint8Array` is an instance of only the one it is.
+/// The helper that answers `ev instanceof CustomEvent` and the other three.
+///
+/// One `TsEvent` serves five surfaces, so which of them a value is, is a field
+/// on it rather than its type: a listener registered with `addEventListener`
+/// on an `EventTarget` is handed an `Event` whatever was dispatched, and this
+/// is how it asks. A named helper per surface rather than the number in that
+/// field, so `abi-check` holds each of them against the runtime instead of a
+/// constant written twice.
+pub fn event_subtype_test(named: &Ty) -> Option<&'static str> {
+    match named {
+        Ty::MessageEvent => Some("ts_event_is_message"),
+        Ty::CloseEvent => Some("ts_event_is_close"),
+        Ty::ErrorEvent => Some("ts_event_is_error"),
+        Ty::CustomEvent => Some("ts_event_is_custom"),
+        _ => None,
+    }
+}
+
 pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
     if let (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8)) = (m, named) {
         return true;

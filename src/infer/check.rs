@@ -579,6 +579,12 @@ impl<'a> Infer<'a> {
             // Nothing goes the other way: a `Uint8Array` has no `readUInt32BE`
             // and answering one would be a member that is not there.
             (Ty::TypedArray(crate::ty::Prim::U8B), Ty::TypedArray(crate::ty::Prim::U8)) => true,
+            // The four event surfaces are each an `Event`, which is what makes
+            // `dispatchEvent(new CustomEvent(...))` compile and what a
+            // listener's parameter is declared as. Nothing goes the other way:
+            // an `Event` has no `detail`, and `instanceof` is how a listener
+            // asks which one it was handed.
+            (g, Ty::Event) if crate::ty::event_subtype_test(g).is_some() => true,
             (Ty::Class(a), Ty::Class(b)) => Self::derives_from(&self.a, a, b),
             // A member of a union is a value of it. Nothing goes the other
             // way: which member a union holds is not known until it narrows.

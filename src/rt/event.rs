@@ -1,7 +1,8 @@
 //! The Web platform's event objects, which is what `addEventListener` and the
-//! `on*` setters hand a listener.
+//! `on*` setters hand a listener, and the `EventTarget` they are dispatched
+//! at.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_event_dup", "void", &["ptr"], Flag::NOUNWIND),
@@ -25,4 +26,28 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_event_was_clean", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_message", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_error", "ptr", &["ptr"], Flag::NOUNWIND),
+    // Both hold an `unknown`, so a program that reaches either has to hand the
+    // runtime that encoding first: `Flag::UNKNOWN` is what says so.
+    rt("ts_event_detail", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    // Which of the five surfaces an event is. One `TsEvent` serves all of
+    // them, so a listener an `EventTarget` handed an `Event` has no other way
+    // to ask, and `instanceof` is where it does.
+    rt("ts_event_is_message", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_is_close", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_is_error", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_is_custom", "i32", &["ptr"], Flag::NOUNWIND),
+    // The two a program constructs itself. `bubbles` and `cancelable` are
+    // stored rather than answered constant, `preventDefault` doing nothing
+    // without the second and `dispatchEvent` answering whether it did.
+    rt("ts_event_new", "ptr", &["ptr", "i32", "i32"], Flag::NOUNWIND),
+    rt("ts_custom_event_new", "ptr", &["ptr", "i32", "i32", "ptr"],
+       f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    // The open-set emitter. `dispatchEvent` calls the program's listeners, so
+    // it is the one here that can unwind.
+    rt("ts_target_new", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_target_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_target_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_target_add", "void", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_target_remove", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_target_dispatch", "i32", &["ptr", "ptr"], Flag::NONE),
 ];

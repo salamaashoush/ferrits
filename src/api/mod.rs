@@ -440,6 +440,8 @@ macro_rules! t {
     ($r:expr, MessageEvent) => { Ty::MessageEvent };
     ($r:expr, CloseEvent) => { Ty::CloseEvent };
     ($r:expr, ErrorEvent) => { Ty::ErrorEvent };
+    ($r:expr, CustomEvent) => { Ty::CustomEvent };
+    ($r:expr, EventTarget) => { Ty::EventTarget };
     // What a listener taking a failure is handed. The program's own `Error`,
     // which is the one the runtime lays out from `ts_set_error_layout`.
     ($r:expr, Error) => { Ty::Class("Error".into()) };
@@ -1169,12 +1171,13 @@ fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
         // the runtime a double where the value is a counted pointer, which is
         // IR that verifies and then reads the wrong eight bytes.
         Ty::TypedArray(p) if p.is_big() => &["BigIntArray.prototype"],
-        // The three event subclasses, each of which is an `Event` as well:
+        // The four event subclasses, each of which is an `Event` as well:
         // `type` is declared once and `code` is a `CloseEvent`'s alone, which
         // is the same structure the typed array widths have.
         Ty::MessageEvent => &["MessageEvent.prototype", "Event.prototype"],
         Ty::CloseEvent => &["CloseEvent.prototype", "Event.prototype"],
         Ty::ErrorEvent => &["ErrorEvent.prototype", "Event.prototype"],
+        Ty::CustomEvent => &["CustomEvent.prototype", "Event.prototype"],
         _ => &[],
     }
 }

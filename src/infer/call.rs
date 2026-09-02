@@ -571,6 +571,53 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// `new CustomEvent`'s options, whose `detail` is whatever the program put
+    /// in it and whose other two are flags. One checker rather than two calls,
+    /// because the values have different types and every other options object
+    /// here has one.
+    fn custom_event_options(&mut self, e: &'a Expression<'a>) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                "`new CustomEvent` options have to be written out here, as `{ detail: x }`",
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), "`new CustomEvent` options take no spread");
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), "`new CustomEvent` options take a plain name");
+                continue;
+            };
+            match name.as_ref() {
+                "detail" => {
+                    self.tc_expr(&p.value, Some(&Ty::Unknown));
+                }
+                // Written out as `true` or `false`, which is what every
+                // options flag here asks: the lowering reads the answer at
+                // compile time and hands the runtime a bit.
+                "bubbles" | "cancelable" => {
+                    if !matches!(p.value, Expression::BooleanLiteral(_)) {
+                        self.err(
+                            e.span(),
+                            format!("`{name}` has to be written as `true` or `false` here"),
+                        );
+                    }
+                }
+                other => self.err(
+                    e.span(),
+                    format!(
+                        "`new CustomEvent` has no `{other}` option; it takes detail, \
+                         bubbles and cancelable"
+                    ),
+                ),
+            }
+        }
+    }
+
     /// The same, for options whose values are strings.
     fn check_str_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
         let Expression::ObjectExpression(o) = e else {
@@ -1175,6 +1222,38 @@ impl<'a> Infer<'a> {
                 self.err(n.span, "`new Blob` takes its parts and its options");
             }
             return Ty::Blob;
+        }
+        // `new EventTarget()`, `new Event(type, { bubbles, cancelable })` and
+        // `new CustomEvent(type, { detail, ... })`.
+        //
+        // The three are globals in node rather than exports of `node:events`,
+        // which is what `MODULE_CLASSES` says of them, so a program writes
+        // them without importing anything.
+        if cname == "EventTarget" {
+            if !n.arguments.is_empty() {
+                self.err(n.span, "`new EventTarget` takes nothing");
+            }
+            return Ty::EventTarget;
+        }
+        if cname == "Event" || cname == "CustomEvent" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    self.check_assign(e.span(), &got, &Ty::Str);
+                }
+                None => self.err(n.span, format!("`new {cname}` needs the name it fires under")),
+            }
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                if cname == "CustomEvent" {
+                    self.custom_event_options(e);
+                } else {
+                    self.check_flag_options(e, &["bubbles", "cancelable"], "new Event");
+                }
+            }
+            if n.arguments.len() > 2 {
+                self.err(n.span, format!("`new {cname}` takes a name and its options"));
+            }
+            return if cname == "Event" { Ty::Event } else { Ty::CustomEvent };
         }
         // `new WebSocket(url)` and `new WebSocket(url, protocol)`. Node's
         // second argument is a string or a list of them; one is taken here and

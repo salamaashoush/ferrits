@@ -990,6 +990,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::WebSocket
         | Ty::WsServer
         | Ty::Event
+        | Ty::CustomEvent
+        | Ty::EventTarget
         | Ty::MessageEvent
         | Ty::CloseEvent
         | Ty::ErrorEvent

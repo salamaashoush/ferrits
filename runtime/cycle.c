@@ -50,6 +50,7 @@
 #include "rt.h"
 
 #include "collections.h"
+#include "event.h"
 
 // One entry per layout the walk can reach, written by the emitter.
 //
@@ -100,6 +101,16 @@ static inline int is_array(const TsCounted *h) {
   return (h->kind & TS_KIND_MASK) == TS_OBJ_ARRAY;
 }
 
+// The second value the runtime lays out that the walk goes through, and the
+// reason for it: an `EventTarget`'s registrations hold closures, and a
+// listener that captured the target it was registered on is the cycle every
+// emitter makes. The four builtin emitters answer that cycle by releasing
+// their lists when the socket closes; the standard gives an `EventTarget` no
+// such moment, so this is the answer for one.
+static inline int is_target(const TsCounted *h) {
+  return (h->kind & TS_KIND_MASK) == TS_OBJ_TARGET;
+}
+
 // An array, as its count. The two share their first two fields by
 // construction, which is what the alignment warning cannot see.
 static inline TsArray *as_array(const TsCounted *h) {
@@ -118,6 +129,7 @@ static int traceable(const TsCounted *h) {
     const TsArray *a = as_array(h);
     return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner;
   }
+  if (is_target(h)) return 1;
   return entry_of(h) != NULL;
 }
 
@@ -157,6 +169,10 @@ static void children(TsCounted *h, TsVisit visit) {
           tsi_child_of(ts_load_ptr(a->data + i * a->elem_size), a->eops->child);
       if (c) visit(c);
     }
+    return;
+  }
+  if (is_target(h)) {
+    tsi_target_trace(h, visit);
     return;
   }
   const TsTraceEntry *e = entry_of(h);
@@ -309,6 +325,10 @@ static void release_white(TsCounted *h) {
     }
     return;
   }
+  if (is_target(h)) {
+    tsi_target_release(h);
+    return;
+  }
   const TsTraceEntry *e = entry_of(h);
   if (e && e->release) e->release(h);
 }
@@ -322,6 +342,10 @@ static void release_white(TsCounted *h) {
 static void free_white(TsCounted *h) {
   if (is_array(h)) {
     tsi_array_free_blocks(as_array(h));
+    return;
+  }
+  if (is_target(h)) {
+    tsi_target_free(h);
     return;
   }
   free_block(h);

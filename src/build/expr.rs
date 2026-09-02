@@ -482,6 +482,16 @@ impl<'a> Builder<'a> {
             (Ty::Shape(_), Ty::Union(_)) | (Ty::Union(_), Ty::Shape(_)) => {
                 (rv, want.clone(), wr)
             }
+            // One `TsEvent` under five surfaces, so an `Event` narrowed to the
+            // one `instanceof` proved it is, is the same pointer: what changes
+            // is which members may be read off it. Widening back is the same
+            // move, and both cross the same counting pair.
+            (w, Ty::Event) if crate::ty::event_subtype_test(w).is_some() => {
+                (rv, want.clone(), wr)
+            }
+            (Ty::Event, g) if crate::ty::event_subtype_test(g).is_some() => {
+                (rv, want.clone(), wr)
+            }
             (Ty::Opt(inner, _), got) if !got.is_opt() => {
                 if !crate::ty::opt_boxed(inner) {
                     // A number's absence is a NaN, so the value is the value:
@@ -2007,6 +2017,15 @@ impl<'a> Builder<'a> {
         let members = self.a.tagged_members(&of);
         let v = self.materialise(rv, t.clone(), r);
         let Some(members) = members else {
+            // One `TsEvent` under five surfaces, so which one a value declared
+            // `Event` is, is a field on it rather than its type. This is the
+            // one builtin whose `instanceof` is a call.
+            if of == Ty::Event {
+                if let Some(helper) = crate::ty::event_subtype_test(named) {
+                    let rv = self.rt_call(helper, vec![v], Ty::Bool, Repr::Int);
+                    return Ok((rv, Ty::Bool, Repr::Int));
+                }
+            }
             // Nothing tagged, so the declared type settles it. The value is
             // still read, because the left of an `instanceof` may be a call.
             let yes = crate::ty::is_builtin_instance(&of, named);

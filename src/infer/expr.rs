@@ -2599,6 +2599,18 @@ impl<'a> Infer<'a> {
                         None => self.path_ty(&b.left),
                     };
                     let of = cur.inner().clone();
+                    // One `TsEvent` under five surfaces, so a value declared
+                    // `Event` may be any of them and the test is a read of the
+                    // event rather than a constant. Only the true branch says
+                    // anything: ruling one of five out leaves four, which is
+                    // not a type here.
+                    if of == Ty::Event && crate::ty::event_subtype_test(&named).is_some() {
+                        if !positive {
+                            return Vec::new();
+                        }
+                        let prev = self.narrowed.insert(key.clone(), named);
+                        return vec![(key, prev)];
+                    }
                     // A described box holds its type rather than being one of
                     // the tags, so the test proves it outright the way it does
                     // for a class, and the branch that failed proves nothing:

@@ -114,6 +114,14 @@ impl Cyclic {
             Ty::Fn(_) => {
                 self.id.contains_key(&FieldOwner::Closure).then_some(CHILD_OBJECT)
             }
+            // An `EventTarget` holds its registrations and each of those holds
+            // a closure, so the walk goes through one exactly as it goes
+            // through an array: the value is the runtime's own layout and its
+            // count is its first field. There is no node for it, the walk
+            // passing through rather than stopping.
+            Ty::EventTarget => {
+                self.id.contains_key(&FieldOwner::Closure).then_some(CHILD_HEAD)
+            }
             _ => None,
         }
     }
@@ -336,7 +344,9 @@ impl Graph<'_> {
             // the whole program rather than about the type, so the edge goes
             // to the one closure node and its edges are every environment
             // worth walking.
-            Ty::Fn(_) if self.has_closures => push(FieldOwner::Closure, out),
+            Ty::Fn(_) | Ty::EventTarget if self.has_closures => {
+                push(FieldOwner::Closure, out)
+            }
             Ty::Union(u) => {
                 if let Some(info) = self.a.unions.get(*u as usize) {
                     for (_, sh) in &info.members {

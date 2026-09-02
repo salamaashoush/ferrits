@@ -1,11 +1,17 @@
-// The Web platform's event objects: what `addEventListener` and the `on*`
-// setters hand a listener, as against the positional arguments `on` hands one.
+// The Web platform's event objects and the thing they are dispatched at.
 //
-// One struct under four surfaces. `Event`, `MessageEvent`, `CloseEvent` and
-// `ErrorEvent` differ in which fields are filled rather than in what a value
-// is, which is the same argument that gives `Hash` and `Hmac` one `TsHash`;
-// the type checker is what keeps a `CloseEvent`'s `code` off a `MessageEvent`,
-// and it does that at compile time from the surface the listener declared.
+// One struct under five surfaces. `Event`, `MessageEvent`, `CloseEvent`,
+// `ErrorEvent` and `CustomEvent` differ in which fields are filled rather than
+// in what a value is, which is the same argument that gives `Hash` and `Hmac`
+// one `TsHash`; the type checker is what keeps a `CloseEvent`'s `code` off a
+// `MessageEvent`, and it does that at compile time from the surface the
+// listener declared.
+//
+// `TsEventTarget` is the open-set half. Every other emitter here has a closed
+// set of names, so `src/api/event.rs` resolves each listener's signature at
+// compile time and `runtime/emitter.c` keeps a list per event; an
+// `EventTarget` is dispatched at with a name nothing knows in advance, so its
+// registrations carry the name and a listener always takes one `Event`.
 //
 // None of this owns a descriptor or leaves work on the loop.
 #ifndef TS_EVENT_H
@@ -33,5 +39,48 @@ TsEvent *tsi_message_event(int32_t data_kind, void *data, TsString *origin,
 TsEvent *tsi_close_event(int32_t code, TsString *reason, int32_t clean);
 // `error` is the program's own `Error`, or NULL where it declares none.
 TsEvent *tsi_error_event(TsString *message, void *error);
+
+// `new Event(type, { bubbles, cancelable })` and `new CustomEvent(type, {
+// detail })`, which are the two a program constructs itself. The flags are
+// stored rather than answered constant, because `preventDefault` does nothing
+// on an event that is not cancelable and `dispatchEvent` answers whether it
+// did anything.
+TsEvent *ts_event_new(TsString *type, int32_t bubbles, int32_t cancelable);
+TsEvent *ts_custom_event_new(TsString *type, int32_t bubbles,
+                             int32_t cancelable, void *detail);
+void *ts_event_detail(TsEvent *e);
+// The name it fired under, without a reference: what `dispatchEvent` matches
+// registrations against, and it holds the event for the whole walk.
+TsString *tsi_event_type(TsEvent *e);
+
+// Which of the five surfaces an event is, for the one place its type cannot
+// say: a listener an `EventTarget` handed an `Event` asking with `instanceof`.
+int32_t ts_event_is_message(TsEvent *e);
+int32_t ts_event_is_close(TsEvent *e);
+int32_t ts_event_is_error(TsEvent *e);
+int32_t ts_event_is_custom(TsEvent *e);
+
+typedef struct TsEventTarget TsEventTarget;
+
+TsEventTarget *ts_target_new(void);
+void ts_target_dup(void *p);
+void ts_target_drop(void *p);
+extern const TsElemOps ts_elem_target;
+
+// `addEventListener` deduplicates on the pair, which the standard requires and
+// `on` does not: registering one function twice for one name registers it
+// once. `removeEventListener` matches the same pair and takes the first.
+void ts_target_add(TsEventTarget *t, TsString *type, void *cb, int32_t once);
+void ts_target_remove(TsEventTarget *t, TsString *type, void *cb);
+// Answers what the standard's `dispatchEvent` answers: false where a
+// cancelable event had `preventDefault` called on it, true otherwise.
+int32_t ts_target_dispatch(TsEventTarget *t, TsEvent *ev);
+
+// The collector's three, for the one runtime value besides an array that it
+// walks. A registration holds a closure, and a listener that captured the
+// target it is registered on is the cycle every emitter makes.
+void tsi_target_trace(void *p, TsVisit visit);
+void tsi_target_release(void *p);
+void tsi_target_free(void *p);
 
 #endif

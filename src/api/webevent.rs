@@ -1,5 +1,6 @@
-//! The Web platform's event objects: `Event`, `MessageEvent`, `CloseEvent` and
-//! `ErrorEvent`.
+//! The Web platform's event objects: `Event`, `MessageEvent`, `CloseEvent`,
+//! `ErrorEvent` and `CustomEvent`, and the `EventTarget` they are dispatched
+//! at.
 //!
 //! These are what `addEventListener` and the `on*` setters hand a listener,
 //! against the positional arguments `on` hands one. Both spellings reach the
@@ -14,10 +15,18 @@
 //! box holds and wraps the value under that member's tag, which is control
 //! flow and so a `CustomProp` lowering.
 //!
-//! **What is not built is what needs a tree.** `target`, `currentTarget`,
-//! `composedPath`, `stopPropagation` and the rest describe an event travelling
-//! through a DOM, and there is none here; `target` is also the one that needs
-//! `EventTarget` to be a type, which `NEXT-WEB.md` item 2 is about.
+//! **What is not built is what needs a tree.** `composedPath`,
+//! `stopPropagation` and the rest describe an event travelling through a DOM,
+//! and there is none here. `target` and `currentTarget` are refused for a
+//! second reason that outlives the first: one `TsEvent` serves five surfaces,
+//! so what a socket's `open` fired on is a `WebSocket` and what
+//! `dispatchEvent` fired is an `EventTarget`, and a property that answered
+//! both would be a union of every emitter there is.
+//!
+//! `EventTarget` is the open-set half of `src/api/event.rs`. There the name at
+//! the call decides the listener's signature, which needs a closed set; here
+//! the standard fixes the signature instead, so the set may be open and a
+//! listener always takes one `Event`.
 
 use super::*;
 
@@ -48,8 +57,11 @@ members! {
         // header exports it, nothing else in the runtime having needed one;
         // it is also the only member here whose value an example cannot pin.
         prop timeStamp() -> Num = Lower::Todo;
-        // What the event fired on, which is an `EventTarget` in node and has
-        // no type here until there is one.
+        // What the event fired on, and what is currently running its
+        // listeners. Both are an `EventTarget` in node, and here one event
+        // object serves every emitter: a socket's `open` fired on a
+        // `WebSocket` and a dispatched one on an `EventTarget`, so answering
+        // either means a union over every emitter this compiler has.
         prop target() -> Void = Lower::Todo;
         prop currentTarget() -> Void = Lower::Todo;
         // The tree walk, and there is no tree: an event here is delivered to
@@ -82,6 +94,29 @@ members! {
         // Whether the close handshake finished, rather than the connection
         // dropping under it. 1006 is the code that says it did not.
         prop wasClean() -> Bool = Lower::Rt("ts_event_was_clean", &[Recv]);
+    }
+
+    "CustomEvent.prototype" {
+        // Whatever the program put in it, which is an `unknown` rather than
+        // node's `any`: the same value, said honestly, and narrowable with
+        // `typeof` or `instanceof` before it is read.
+        prop detail() -> Unknown = Lower::Rt("ts_event_detail", &[Recv]);
+    }
+
+    "EventTarget.prototype" {
+        // The third argument is the options object, and `once` is the whole of
+        // what it may carry here: `capture` and `passive` describe a tree
+        // there is none of, and `signal` wants an `AbortSignal` on a surface
+        // that has no other use for one. Each is refused where it is written,
+        // by name.
+        opt2 addEventListener(Str, (Fn(Event) -> Void), _) -> Void =
+            Lower::Custom(crate::build::lower::webevent::add_listener);
+        fn removeEventListener(Str, (Fn(Event) -> Void)) -> Void =
+            Lower::Rt("ts_target_remove", &[Recv, At(0), At(1)]);
+        // False where a cancelable event had `preventDefault` called on it and
+        // true otherwise, which is the standard's answer and node's.
+        fn dispatchEvent(Event) -> Bool =
+            Lower::Rt("ts_target_dispatch", &[Recv, At(0)]);
     }
 
     "ErrorEvent.prototype" {

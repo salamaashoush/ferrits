@@ -1810,6 +1810,82 @@ impl<'a> Builder<'a> {
         Ok(Operand::Const(Const::Undef))
     }
 
+    /// Every key an options object carries that this member does not take.
+    ///
+    /// A member declaring `_` has its options read here rather than by the
+    /// checker, so this is where a name it does not know is refused. Saying
+    /// which names there are is the difference between an error a reader can
+    /// act on and one that restates the source.
+    pub(in crate::build) fn reject_unknown_options(
+        &mut self,
+        e: &'a Expression<'a>,
+        allowed: &[&str],
+        what: &str,
+        span: Span,
+    ) -> R<()> {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return err(
+                self.file,
+                span,
+                format!(
+                    "the options have to be written out at the call here, as `{{ {}: true }}`",
+                    allowed[0]
+                ),
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(self.file, span, format!("`{what}` options take no spread"));
+            };
+            let Some(name) = p.key.static_name() else {
+                return err(self.file, span, format!("`{what}` options take a plain name"));
+            };
+            if !allowed.contains(&name.as_ref()) {
+                return err(
+                    self.file,
+                    span,
+                    format!(
+                        "`{what}` has no `{name}` option; it takes {}",
+                        allowed.join(" and ")
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// An options key whose value is whatever the program put there, boxed
+    /// into the `unknown` that describes it.
+    ///
+    /// `CustomEvent`'s `detail` is the one, and node types it `any`. The box
+    /// is what makes `unknown` honest rather than a hole: a program narrows it
+    /// with `typeof` or `instanceof` before it reads anything.
+    pub(in crate::build) fn described_option(
+        &mut self,
+        arg: Option<&'a Expression<'a>>,
+        key: &str,
+        span: Span,
+    ) -> R<Operand> {
+        let Some(e) = arg else { return Ok(Operand::Const(Const::Undef)) };
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return err(
+                self.file,
+                span,
+                format!("the options have to be written out at the call here, as `{{ {key}: x }}`"),
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            if p.key.static_name().is_none_or(|n| n != key) {
+                continue;
+            }
+            let (rv, ty, repr) = self.expr(&p.value)?;
+            let (rv, ty, repr) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
+            return Ok(self.materialise(rv, ty, repr));
+        }
+        Ok(Operand::Const(Const::Undef))
+    }
+
     pub(in crate::build) fn literal_flag(
         &mut self,
         arg: Option<&'a Expression<'a>>,

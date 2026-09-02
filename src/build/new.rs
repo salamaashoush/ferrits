@@ -316,6 +316,62 @@ impl<'a> Builder<'a> {
             self.used_rt.insert("ts_async_resource_new");
             return Ok((rv, Ty::AsyncResource, Repr::F64));
         }
+        // `new EventTarget()`, `new Event(type, { bubbles, cancelable })` and
+        // `new CustomEvent(type, { detail, bubbles, cancelable })`.
+        //
+        // The flags have to be written out at the call, which every options
+        // object here asks: what the runtime is handed is two `i32`s rather
+        // than an object it would have to read fields out of.
+        if cname == "EventTarget" {
+            let rv = self.rt_call_pure("ts_target_new");
+            self.used_rt.insert("ts_target_new");
+            return Ok((rv, Ty::EventTarget, Repr::F64));
+        }
+        if cname == "Event" || cname == "CustomEvent" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(
+                    self.file,
+                    n.span,
+                    format!("`new {cname}` needs the name it fires under"),
+                );
+            };
+            let (rv, ty, repr) = self.expr(e)?;
+            let name = self.materialise(rv, ty, repr);
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let bubbles = self.literal_flag(opts, "bubbles", n.span)?;
+            let cancelable = self.literal_flag(opts, "cancelable", n.span)?;
+            let flags = vec![
+                Operand::Const(Const::Bool(bubbles)),
+                Operand::Const(Const::Bool(cancelable)),
+            ];
+            if cname == "Event" {
+                let mut args = vec![name];
+                args.extend(flags);
+                let rv = self.rt_call("ts_event_new", args, Ty::Event, Repr::F64);
+                return Ok((rv, Ty::Event, Repr::F64));
+            }
+            // Node answers `null` for an event whose options named no
+            // `detail`, rather than `undefined`, and a program comparing
+            // against either can tell.
+            let detail = match self.described_option(opts, "detail", n.span)? {
+                Operand::Const(Const::Undef) => {
+                    let (rv, ty, repr) = self.convert(
+                        RValue::Use(Operand::Const(Const::Null)),
+                        Ty::Null,
+                        Repr::F64,
+                        &Ty::Unknown,
+                        Repr::F64,
+                    );
+                    self.materialise(rv, ty, repr)
+                }
+                written => written,
+            };
+            let mut args = vec![name];
+            args.extend(flags);
+            args.push(detail);
+            let rv = self.rt_call("ts_custom_event_new", args, Ty::CustomEvent, Repr::F64);
+            return Ok((rv, Ty::CustomEvent, Repr::F64));
+        }
         // `new Blob(parts, { type })`. Which of the three helpers this is comes
         // from the array's element type, which the checker settled: a runtime
         // that had to work it out would need the element's tag, and an array of

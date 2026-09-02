@@ -2466,6 +2466,8 @@ impl<'a> Infer<'a> {
                     "MessageEvent" => return Ty::MessageEvent,
                     "CloseEvent" => return Ty::CloseEvent,
                     "ErrorEvent" => return Ty::ErrorEvent,
+                    "CustomEvent" => return Ty::CustomEvent,
+                    "EventTarget" => return Ty::EventTarget,
                     "WebSocketServer" => return Ty::WsServer,
                     "ServerSentEvents" => return Ty::ServerSentEvents,
                     "EventSource" => return Ty::EventSource,
