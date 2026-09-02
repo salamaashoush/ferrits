@@ -21,6 +21,7 @@ export { Clear, Dialog } from "./dialog.ts";
 export { Block, BorderSet, Borders, Widget, wrap } from "./block.ts";
 export { Edit, Rope, TextBuffer, UndoStack, View, advance, countCells } from "./rope.ts";
 export { Dir, Splits } from "./split.ts";
+export { Icons, Tree, TreeNode } from "./tree.ts";
 export {
   C, Highlighter, Json, Language, Markdown, Rust, States, Theme, Tok, Tokens,
   TypeScript,

@@ -11,12 +11,15 @@
 // that would have fought a dispatcher for it: `d`, `w` and `2` are three keys
 // that mean nothing apart and one operation together, and no framework can
 // know that on the library's behalf.
-import { graphemes } from "tsllvm:tui";
+import { widthOf } from "tsllvm:tui";
 import { Rect } from "./geometry.ts";
 import { Color, Style } from "./style.ts";
 import { Surface, Event } from "./surface.ts";
-import { TextBuffer, View } from "./rope.ts";
-import { Highlighter, Theme, defaultTheme, paint } from "./syntax.ts";
+import { TextBuffer, View, countCells } from "./rope.ts";
+import { Highlighter, Markdown, Theme, defaultTheme, languageOf, paint } from "./syntax.ts";
+import { Dir, Splits } from "./split.ts";
+import { CommandLine } from "./input.ts";
+import { Menu, MenuBar, MenuItem } from "./menu.ts";
 
 export const Mode = {
   normal: 0,
@@ -1271,4 +1274,609 @@ function widthAt(b: TextBuffer, row: number, col: number): number {
   const cells = b.cells(row);
   if (col >= cells.length) return 1;
   return b.columnOf(row, col + 1) - b.columnOf(row, col);
+}
+
+// ------------------------------------------------------------------ files
+
+/// A document with a name, and whether it has been changed since it was read.
+export class Doc {
+  name: string;
+  buffer: TextBuffer;
+  /// The undo depth the last write happened at, which is how "modified" is
+  /// decided without keeping a second copy of the text to compare against.
+  saved: number;
+
+  constructor(name: string, text: string) {
+    this.name = name;
+    this.buffer = new TextBuffer(text);
+    this.saved = 0;
+  }
+
+  get modified(): boolean {
+    return this.buffer.undo.depth !== this.saved;
+  }
+
+  marksaved(): void {
+    this.saved = this.buffer.undo.depth;
+  }
+}
+
+// ----------------------------------------------------------------- the app
+
+/// The editor: windows over documents, a menu bar, a command line and the
+/// modes.
+///
+/// **It does no file I/O.** `read`, `write` and `quit` are functions the
+/// program supplies, because `lib/tui/` has no business importing `node:fs`
+/// and because that is what lets a recorded scene drive the same editor over
+/// documents that were never on a disk.
+export class Editor {
+  splits: Splits;
+  docs: Doc[];
+  /// The document each window is showing, and where that window is looking.
+  windows: Map<string, number>;
+  views: Map<string, View>;
+  panes: Map<string, Pane>;
+  current: string;
+  vim: Vim;
+  command: CommandLine;
+  bar: MenuBar;
+  message: string;
+  /// The last `/` search, for `n` and `N`.
+  search: string;
+  searchBack: boolean;
+  running: boolean;
+  theme: Theme;
+  showNumbers: boolean;
+  relativeNumbers: boolean;
+
+  read: (path: string) => string | undefined;
+  write: (path: string, text: string) => boolean;
+
+  #nextWindow: number;
+
+  constructor(docs: Doc[]) {
+    this.docs = docs.length > 0 ? docs : [new Doc("[No Name]", "")];
+    this.splits = new Splits("w0");
+    this.windows = new Map<string, number>();
+    this.views = new Map<string, View>();
+    this.panes = new Map<string, Pane>();
+    this.current = "w0";
+    this.vim = new Vim();
+    this.command = new CommandLine();
+    this.message = "";
+    this.search = "";
+    this.searchBack = false;
+    this.running = true;
+    this.theme = defaultTheme();
+    this.showNumbers = true;
+    this.relativeNumbers = false;
+    this.#nextWindow = 1;
+    this.read = (_path: string) => undefined;
+    this.write = (_path: string, _text: string) => false;
+    this.bar = new MenuBar(
+      ["File", "Edit", "View", "Window"],
+      [
+        new Menu([
+          MenuItem.withHint("Write", ":w"),
+          MenuItem.withHint("Write and quit", ":wq"),
+          MenuItem.separator(),
+          MenuItem.withHint("Next buffer", ":bn"),
+          MenuItem.withHint("Quit", ":q"),
+        ]),
+        new Menu([
+          MenuItem.withHint("Undo", "u"),
+          MenuItem.withHint("Redo", "ctrl-r"),
+          MenuItem.separator(),
+          MenuItem.withHint("Yank line", "yy"),
+          MenuItem.withHint("Put", "p"),
+        ]),
+        new Menu([
+          MenuItem.withHint("Line numbers", ":set nu"),
+          MenuItem.withHint("Relative", ":set rnu"),
+        ]),
+        new Menu([
+          MenuItem.withHint("Split", ":sp"),
+          MenuItem.withHint("Vertical split", ":vs"),
+          MenuItem.withHint("Close", ":q"),
+          MenuItem.withHint("Balance", "ctrl-w ="),
+        ]),
+      ],
+    );
+    this.#attach("w0", 0);
+  }
+
+  #attach(id: string, doc: number): void {
+    const d = this.docs[doc]!;
+    const v = new View(d.buffer);
+    const h = new Highlighter(languageOf(d.name) ?? Markdown);
+    const p = new Pane(v, h);
+    p.theme = this.theme;
+    p.numbers = this.showNumbers;
+    p.relative = this.relativeNumbers;
+    this.windows.set(id, doc);
+    this.views.set(id, v);
+    this.panes.set(id, p);
+  }
+
+  get doc(): Doc {
+    return this.docs[this.windows.get(this.current) ?? 0]!;
+  }
+  get view(): View {
+    return this.views.get(this.current)!;
+  }
+  get pane(): Pane {
+    return this.panes.get(this.current)!;
+  }
+
+  // -------------------------------------------------------------- input
+
+  /// One key. The order is the whole of the design: a modal editor's `:` and
+  /// its menu bar are two things that take the keyboard away from the modes,
+  /// and which of them has it is a question only the program can answer.
+  key(e: Event): boolean {
+    if (!e.isKey) return false;
+    if (this.bar.isOpen) {
+      if (e.name === "enter") {
+        const item = this.bar.menu?.chosen;
+        this.bar.close();
+        if (item !== undefined) this.#menuItem(item.label);
+        return true;
+      }
+      if (this.bar.onKey(e)) return true;
+    }
+    if (this.vim.mode === Mode.command) {
+      if (e.name === "escape") {
+        this.command.close();
+        this.vim.mode = Mode.normal;
+        return true;
+      }
+      if (e.name === "enter") {
+        const text = this.command.submit();
+        this.vim.mode = Mode.normal;
+        if (this.command.prompt === ":") this.#run(text);
+        else this.#find(text, this.command.prompt === "?");
+        return true;
+      }
+      return this.command.onKey(e);
+    }
+    if (e.binding === "alt-m") {
+      this.bar.openAt(0);
+      return true;
+    }
+    if (e.binding === "ctrl-w") {
+      this.#pendingWindow = true;
+      return true;
+    }
+    if (this.#pendingWindow) {
+      this.#pendingWindow = false;
+      this.#window(e);
+      return true;
+    }
+    if (this.vim.mode === Mode.normal && e.ch === "n" && this.search !== "") {
+      this.#next(this.searchBack);
+      return true;
+    }
+    if (this.vim.mode === Mode.normal && e.ch === "N" && this.search !== "") {
+      this.#next(!this.searchBack);
+      return true;
+    }
+    const used = this.vim.key(e, this.view);
+    if (this.vim.wantsCommand !== "" || this.vim.mode === Mode.command) {
+      const p = this.vim.wantsCommand;
+      this.command.open(p === "/" || p === "?" ? p : ":", p === "/" || p === "?" ? "" : p);
+      this.vim.wantsCommand = "";
+    }
+    if (this.vim.message !== "") {
+      this.message = this.vim.message;
+      this.vim.message = "";
+    }
+    return used;
+  }
+
+  #pendingWindow: boolean = false;
+
+  /// The `ctrl-w` family, which is the one place a key means a window and not
+  /// a motion.
+  #window(e: Event): void {
+    const ch = e.ch;
+    const v = this.view;
+    const area = this.splits.area(this.current);
+    const at = this.pane.body(area);
+    const x = at.x + Math.max(0, v.col - v.scrollX);
+    const y = at.y + Math.max(0, v.row - v.scrollY);
+    if (ch === "h" || e.name === "left") this.#go(this.splits.neighbour(this.current, Dir.left, x, y));
+    else if (ch === "l" || e.name === "right") this.#go(this.splits.neighbour(this.current, Dir.right, x, y));
+    else if (ch === "k" || e.name === "up") this.#go(this.splits.neighbour(this.current, Dir.up, x, y));
+    else if (ch === "j" || e.name === "down") this.#go(this.splits.neighbour(this.current, Dir.down, x, y));
+    else if (ch === "w") this.#go(this.splits.next(this.current));
+    else if (ch === "W" || ch === "p") this.#go(this.splits.prev(this.current));
+    else if (ch === "s") this.split(true);
+    else if (ch === "v") this.split(false);
+    else if (ch === "c" || ch === "q") this.closeWindow();
+    else if (ch === "o") this.splits.only(this.current);
+    else if (ch === "=") this.splits.balance();
+    else if (ch === "+") this.splits.resize(this.current, true, 1);
+    else if (ch === "-") this.splits.resize(this.current, true, -1);
+    else if (ch === ">") this.splits.resize(this.current, false, 1);
+    else if (ch === "<") this.splits.resize(this.current, false, -1);
+  }
+
+  #go(id: string): void {
+    if (id !== "" && this.splits.has(id)) this.current = id;
+  }
+
+  mouse(e: Event): boolean {
+    if (!e.isMouse) return false;
+    const picked = this.bar.onMouse(e);
+    if (picked !== undefined) {
+      this.#menuItem(picked.label);
+      return true;
+    }
+    if (this.bar.isOpen) return true;
+    const hit = this.splits.at(e.x, e.y);
+    if (hit === "") return false;
+    if (e.isPress) this.current = hit;
+    const p = this.panes.get(hit);
+    if (p === undefined) return false;
+    return p.onMouse(e, this.splits.area(hit));
+  }
+
+  #menuItem(label: string): void {
+    if (label === "Write") this.#run("w");
+    else if (label === "Write and quit") this.#run("wq");
+    else if (label === "Quit") this.#run("q");
+    else if (label === "Next buffer") this.#run("bn");
+    else if (label === "Undo") this.doc.buffer.undoStep();
+    else if (label === "Redo") this.doc.buffer.redoStep();
+    else if (label === "Yank line") this.#run("y");
+    else if (label === "Put") this.#run("put");
+    else if (label === "Line numbers") this.#run("set nu");
+    else if (label === "Relative") this.#run("set rnu");
+    else if (label === "Split") this.split(true);
+    else if (label === "Vertical split") this.split(false);
+    else if (label === "Close") this.closeWindow();
+    else if (label === "Balance") this.splits.balance();
+  }
+
+  // ------------------------------------------------------------ windows
+
+  split(vertical: boolean): void {
+    const id = `w${this.#nextWindow}`;
+    this.#nextWindow++;
+    if (!this.splits.split(this.current, vertical, id)) return;
+    this.#attach(id, this.windows.get(this.current) ?? 0);
+    // The new window starts where the old one was looking, which is what
+    // `:sp` does and what starting at the top of the file would not.
+    const from = this.views.get(this.current)!;
+    const to = this.views.get(id)!;
+    to.row = from.row;
+    to.col = from.col;
+    to.scrollY = from.scrollY;
+    this.current = id;
+  }
+
+  closeWindow(): void {
+    if (this.splits.count <= 1) {
+      this.running = false;
+      return;
+    }
+    const gone = this.current;
+    const next = this.splits.next(gone);
+    if (!this.splits.close(gone)) return;
+    this.windows.delete(gone);
+    this.views.delete(gone);
+    this.panes.delete(gone);
+    this.current = this.splits.has(next) ? next : this.splits.windows[0]!;
+  }
+
+  /// A document shown in the current window, opened if it is not already one.
+  open(name: string, text: string): void {
+    let at = -1;
+    for (let i = 0; i < this.docs.length; i++) if (this.docs[i]!.name === name) at = i;
+    if (at < 0) {
+      this.docs.push(new Doc(name, text));
+      at = this.docs.length - 1;
+    }
+    this.#attach(this.current, at);
+  }
+
+  // ----------------------------------------------------------- searching
+
+  #find(pattern: string, back: boolean): void {
+    if (pattern !== "") {
+      this.search = pattern;
+      this.searchBack = back;
+    }
+    this.#next(back);
+  }
+
+  /// A literal search and not a pattern, which is a gap and not a decision: a
+  /// pattern built at run time is one this compiler cannot compile, so a
+  /// regular expression here would have to be interpreted and there is no
+  /// interpreter. `NEXT-TUI.md` says what it would take.
+  #next(back: boolean): void {
+    const b = this.doc.buffer;
+    const v = this.view;
+    const n = b.rows;
+    if (this.search === "") return;
+    for (let k = 1; k <= n; k++) {
+      const row = ((back ? v.row - k : v.row + k) % n + n) % n;
+      const at = back ? b.line(row).lastIndexOf(this.search) : b.line(row).indexOf(this.search);
+      if (at >= 0) {
+        v.row = row;
+        v.col = countCells(b.line(row).slice(0, at));
+        v.focus();
+        this.message = "";
+        return;
+      }
+    }
+    // The line the cursor is already on, after the cursor.
+    const here = b.line(v.row).indexOf(this.search, 0);
+    if (here >= 0) {
+      v.col = countCells(b.line(v.row).slice(0, here));
+      v.focus();
+      return;
+    }
+    this.message = `not found: ${this.search}`;
+  }
+
+  // ----------------------------------------------------------- commands
+
+  /// The `:` line. Everything a program can be asked to do that is not a
+  /// keystroke.
+  #run(line: string): void {
+    const text = line.trim();
+    if (text === "") return;
+    const force = text.endsWith("!");
+    const body = force ? text.slice(0, text.length - 1) : text;
+    const space = body.indexOf(" ");
+    const verb = space < 0 ? body : body.slice(0, space);
+    const rest = space < 0 ? "" : body.slice(space + 1).trim();
+    const b = this.doc.buffer;
+
+    if (verb !== "" && verb.charCodeAt(0) >= 48 && verb.charCodeAt(0) <= 57) {
+      const row = Math.max(0, Math.min(b.rows - 1, Number(verb) - 1));
+      this.view.row = row;
+      this.view.col = 0;
+      this.view.focus();
+      return;
+    }
+    if (verb === "w" || verb === "write" || verb === "wq" || verb === "x") {
+      const name = rest === "" ? this.doc.name : rest;
+      if (this.write(name, b.value)) {
+        this.doc.name = name;
+        this.doc.marksaved();
+        this.message = `"${name}" written`;
+        if (verb === "wq" || verb === "x") this.closeWindow();
+      } else {
+        this.message = `cannot write "${name}"`;
+      }
+      return;
+    }
+    if (verb === "q" || verb === "quit") {
+      if (this.doc.modified && !force && this.#lastWindowOn(this.doc)) {
+        this.message = "no write since last change (add ! to override)";
+        return;
+      }
+      this.closeWindow();
+      return;
+    }
+    if (verb === "qa" || verb === "qall") {
+      this.running = false;
+      return;
+    }
+    if (verb === "e" || verb === "edit") {
+      if (rest === "") {
+        this.message = "which file?";
+        return;
+      }
+      const got = this.read(rest);
+      if (got === undefined) {
+        this.message = `cannot read "${rest}"`;
+        return;
+      }
+      this.open(rest, got);
+      this.message = `"${rest}" ${this.doc.buffer.rows} lines`;
+      return;
+    }
+    if (verb === "sp" || verb === "split" || verb === "vs" || verb === "vsplit") {
+      this.split(verb === "sp" || verb === "split");
+      if (rest !== "") {
+        const got = this.read(rest);
+        if (got !== undefined) this.open(rest, got);
+        else this.message = `cannot read "${rest}"`;
+      }
+      return;
+    }
+    if (verb === "bn" || verb === "bnext" || verb === "bp" || verb === "bprev") {
+      const at = this.windows.get(this.current) ?? 0;
+      const by = verb.startsWith("bn") ? 1 : -1;
+      this.#attach(this.current, (at + by + this.docs.length) % this.docs.length);
+      this.message = this.doc.name;
+      return;
+    }
+    if (verb === "ls" || verb === "buffers") {
+      const names: string[] = [];
+      for (let i = 0; i < this.docs.length; i++) {
+        names.push(`${i + 1}${this.docs[i]!.modified ? "+" : " "} ${this.docs[i]!.name}`);
+      }
+      this.message = names.join("  ");
+      return;
+    }
+    if (verb === "set") {
+      this.#set(rest);
+      return;
+    }
+    if (verb === "noh" || verb === "nohlsearch") {
+      this.search = "";
+      this.message = "";
+      return;
+    }
+    if (verb === "reg" || verb === "registers") {
+      const parts: string[] = [];
+      for (const name of this.vim.registers.names) {
+        parts.push(`"${name} ${JSON.stringify(this.vim.registers.get(name))}`);
+      }
+      this.message = parts.join("  ");
+      return;
+    }
+    if (verb === "s" || verb === "%s" || body.startsWith("%s") || body.startsWith("s/")) {
+      this.#substitute(body);
+      return;
+    }
+    this.message = `not an editor command: ${verb}`;
+  }
+
+  #lastWindowOn(doc: Doc): boolean {
+    let n = 0;
+    for (const id of this.splits.windows) {
+      if (this.docs[this.windows.get(id) ?? 0] === doc) n++;
+    }
+    return n <= 1;
+  }
+
+  #set(what: string): void {
+    const on = !what.startsWith("no");
+    const name = on ? what : what.slice(2);
+    if (name === "nu" || name === "number") this.showNumbers = on;
+    else if (name === "rnu" || name === "relativenumber") this.relativeNumbers = on;
+    else {
+      this.message = `unknown option: ${what}`;
+      return;
+    }
+    for (const p of this.panes.values()) {
+      p.numbers = this.showNumbers;
+      p.relative = this.relativeNumbers;
+    }
+  }
+
+  /// `:s/old/new/` and `:%s/old/new/g`, over literal text.
+  #substitute(body: string): void {
+    const all = body.startsWith("%");
+    const rule = all ? body.slice(1) : body;
+    if (!rule.startsWith("s") || rule.length < 2) return;
+    const sep = rule[1]!;
+    const parts = rule.slice(2).split(sep);
+    if (parts.length < 2) {
+      this.message = "usage: :s/old/new/";
+      return;
+    }
+    const from = parts[0]!;
+    const to = parts[1]!;
+    const flags = parts.length > 2 ? parts[2]! : "";
+    const every = flags.includes("g");
+    if (from === "") return;
+    const b = this.doc.buffer;
+    const first = all ? 0 : this.view.row;
+    const last = all ? b.rows - 1 : this.view.row;
+    let hits = 0;
+    let lines = 0;
+    b.undo.begin();
+    for (let row = first; row <= last && row < b.rows; row++) {
+      const line = b.line(row);
+      const next = every ? line.split(from).join(to) : replaceFirst(line, from, to);
+      if (next === line) continue;
+      hits += every ? line.split(from).length - 1 : 1;
+      lines++;
+      b.replace(row, 0, row, b.columns(row), next);
+    }
+    b.undo.commit();
+    this.view.row = Math.min(this.view.row, b.rows - 1);
+    this.view.col = 0;
+    this.view.focus();
+    this.message = hits === 0 ? `not found: ${from}` : `${hits} substitutions on ${lines} lines`;
+  }
+
+  // ------------------------------------------------------------ drawing
+
+  render(s: Surface): void {
+    const area = s.area;
+    if (area.h < 3) return;
+    const barArea = new Rect(area.x, area.y, area.w, 1);
+    const bottom = new Rect(area.x, area.bottom - 1, area.w, 1);
+    const body = new Rect(area.x, area.y + 1, area.w, area.h - 2);
+
+    this.splits.layout(body);
+    for (const gap of this.splits.separators) {
+      s.sub(gap).fill(gap.w === 1 ? "│" : "─", Style.fore(Color.darkGrey));
+    }
+    for (const id of this.splits.windows) {
+      const at = this.splits.area(id);
+      const pane = this.panes.get(id);
+      if (pane === undefined) continue;
+      const focused = id === this.current;
+      const text = new Rect(at.x, at.y, at.w, Math.max(0, at.h - 1));
+      const want = focused ? this.vim.scrollWanted : "";
+      if (want !== "") {
+        pane.place(want, text);
+        this.vim.scrollWanted = "";
+      }
+      pane.render(s.sub(text), focused, this.vim.mode);
+      this.#status(s.sub(new Rect(at.x, at.bottom - 1, at.w, 1)), id, focused);
+    }
+
+    this.bar.render(s.sub(barArea));
+    this.#bottom(s.sub(bottom));
+    this.bar.renderMenu(s);
+  }
+
+  #status(s: Surface, id: string, focused: boolean): void {
+    const doc = this.docs[this.windows.get(id) ?? 0]!;
+    const v = this.views.get(id)!;
+    const style = focused
+      ? Style.fore(Color.black).on(Color.cyan)
+      : Style.fore(Color.grey).on(Color.darkGrey);
+    s.fill(" ", style);
+    const left = ` ${doc.name}${doc.modified ? " [+]" : ""}`;
+    const lang = this.panes.get(id)!.highlighter.language.name;
+    const right = `${lang}  ${v.row + 1}:${v.col + 1}  ${percent(v.row, doc.buffer.rows)} `;
+    s.textIn(0, 0, s.area.w, left, style);
+    const w = widthOf(right);
+    if (w + widthOf(left) < s.area.w) s.textIn(s.area.w - w, 0, w, right, style);
+  }
+
+  #bottom(s: Surface): void {
+    if (this.vim.mode === Mode.command && this.command.active) {
+      this.command.render(s);
+      return;
+    }
+    const mode = modeName(this.vim.mode);
+    const style =
+      this.vim.mode === Mode.insert
+        ? Style.fore(Color.green).bold()
+        : this.vim.mode === Mode.visual || this.vim.mode === Mode.visualLine
+          ? Style.fore(Color.magenta).bold()
+          : Style.fore(Color.cyan).bold();
+    let x = s.text(0, 0, ` ${mode} `, style);
+    x += s.text(x, 0, ` ${this.message}`, Style.fore(Color.grey));
+    // What has been typed and not yet resolved, which is the only feedback a
+    // modal editor gives that a key was seen at all.
+    if (this.vim.typed !== "") {
+      const w = widthOf(this.vim.typed);
+      s.textIn(s.area.w - w - 1, 0, w, this.vim.typed, Style.fore(Color.yellow));
+    }
+  }
+
+  /// Where the terminal's own cursor belongs, or -1 across.
+  cursorAt(): number[] {
+    if (this.vim.mode === Mode.command && this.command.active) {
+      return [-1, -1];
+    }
+    if (this.vim.mode !== Mode.insert && this.vim.mode !== Mode.replace) return [-1, -1];
+    const at = this.splits.area(this.current);
+    const pane = this.pane;
+    return this.view.cursorAt(pane.body(new Rect(at.x, at.y, at.w, Math.max(0, at.h - 1))));
+  }
+}
+
+function percent(row: number, rows: number): string {
+  if (rows <= 1) return "All";
+  return `${Math.floor((row * 100) / (rows - 1))}%`;
+}
+
+function replaceFirst(line: string, from: string, to: string): string {
+  const at = line.indexOf(from);
+  if (at < 0) return line;
+  return line.slice(0, at) + to + line.slice(at + from.length);
 }
