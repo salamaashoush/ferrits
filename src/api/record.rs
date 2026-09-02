@@ -189,6 +189,20 @@ records! {
     // `width()` and `height()` answer, which termbox has already updated.
     TuiEvent { type: Str, name: Str, ch: Str, mods: Num, button: Str, x: Num, y: Num }
 
+    // What a `FileHandle`'s positioned four answer: the count, and the buffer
+    // the bytes went into or came out of. Node hands back the caller's own
+    // object rather than a copy, so `(await fh.read(b, 0, 8, 0)).buffer === b`.
+    //
+    // Five records for four members because the field names differ with the
+    // direction and the plural differs with the call, and `write` of a string
+    // answers the string it wrote. A record is found by its name, so each
+    // spelling is one of its own.
+    FhRead { bytesRead: Num, buffer: Buffer }
+    FhReadv { bytesRead: Num, buffers: [Buffer] }
+    FhWrite { bytesWritten: Num, buffer: Buffer }
+    FhWriteText { bytesWritten: Num, buffer: Str }
+    FhWritev { bytesWritten: Num, buffers: [Buffer] }
+
     // `resolveSoa`, which answers one record rather than an array of them.
     //
     // `type` is here and is always `undefined`, which is not a guess: node's
@@ -336,11 +350,19 @@ pub fn layout(r: &Record) -> Result<String, String> {
             // surface. `CryptoKeyPair` is what wanted this: `generateKey`
             // answers two keys and node's shape is the object holding them.
             t if crate::ty::builtin(t).is_some() => "ptr",
+            // An array, at any element type, and a typed array at any width.
+            // Both are a `TsArray *` and both release through `ts_array_drop`,
+            // which is one rule whatever they hold: the payload's own
+            // operations travel on the array rather than in the layout.
+            // `FileHandle.read` is what wanted this, node handing the caller's
+            // own buffer back beside the count.
+            Ty::Array(_) | Ty::TypedArray(_) => "ptr",
             other => {
                 return Err(format!(
-                    "`{}.{}` is a {other}, which a record may not hold: only \
-                     `Str`, `Num` and `Opt<Str>` have a width and a counting \
-                     rule the C side can be checked against",
+                    "`{}.{}` is a {other}, which a record may not hold: only a \
+                     number, a string, an optional string, an array, a builtin \
+                     object and another record have a width and a counting rule \
+                     the C side can be checked against",
                     r.name, f.name
                 ))
             }

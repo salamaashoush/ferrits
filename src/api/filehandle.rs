@@ -46,15 +46,29 @@ members! {
         fn datasync() -> (Promise<Void>) =
             Lower::Rt("ts_fh_sync", &[Recv, Const(B(true))]);
 
-        // Declared and not built. `read` and `write` answer
-        // `{ bytesRead, buffer }` and `{ bytesWritten, buffer }`, and only the
-        // compiler lays an object type out: the runtime cannot build one it
-        // was not given. The stream pair and `readLines` need a stream, which
-        // is a surface of its own.
-        fn read(Self) -> (Promise<Num>) = Lower::Todo;
-        fn write(Self) -> (Promise<Num>) = Lower::Todo;
-        fn readv(Self) -> (Promise<Num>) = Lower::Todo;
-        fn writev(Self) -> (Promise<Num>) = Lower::Todo;
+        // The positioned four. Each answers the count and the buffer the
+        // bytes went into or came out of, which is a record: the runtime is
+        // handed the counting operations for a layout the compiler owns and
+        // writes the two fields, exactly as `statfs` does.
+        //
+        // `offset` is where in the buffer to start, `length` how much, and
+        // `position` where in the file, `null` meaning wherever the descriptor
+        // is. The two defaults are node's: the whole of the buffer from the
+        // offset, and the current position.
+        // All four are `Custom` because their defaults are not constants the
+        // table can spell: the length defaults to what is left of the buffer
+        // past the offset, and the position defaults to `null`, which is
+        // wherever the descriptor is rather than a number. A string and a
+        // buffer also take their arguments in different orders, which is
+        // node's shape rather than a choice here.
+        opt1 read(Buffer, Num, Num, (Null<Num>)) -> _ from read_ty =
+            Lower::Custom(crate::build::lower::fs::fh_moved);
+        opt1 write(_, _, _, (Null<Num>)) -> _ from write_ty =
+            Lower::Custom(crate::build::lower::fs::fh_moved);
+        opt1 readv([Buffer], (Null<Num>)) -> _ from readv_ty =
+            Lower::Custom(crate::build::lower::fs::fh_moved);
+        opt1 writev([Buffer], (Null<Num>)) -> _ from writev_ty =
+            Lower::Custom(crate::build::lower::fs::fh_moved);
         fn createReadStream() -> (Promise<Void>) = Lower::Todo;
         fn createWriteStream() -> (Promise<Void>) = Lower::Todo;
         fn readLines() -> (Promise<Void>) = Lower::Todo;
@@ -76,4 +90,34 @@ fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     super::fs::write_data_at(r, 0, "writeFile")?;
     Ok(Ty::Promise(Box::new(Ty::Void)))
+}
+
+/// `{ bytesRead, buffer }` and its three siblings, in a promise.
+fn read_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    moved(r, "FhRead")
+}
+
+fn readv_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    moved(r, "FhReadv")
+}
+
+fn writev_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    moved(r, "FhWritev")
+}
+
+/// Which of the two `write` is, which is what its first argument says: a
+/// string answers the string it wrote and bytes answer the buffer.
+fn write_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(t) = r.args().first() else {
+        return Err("`write` needs something to write".into());
+    };
+    match t.inner() {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => moved(r, "FhWriteText"),
+        Ty::TypedArray(_) => moved(r, "FhWrite"),
+        other => Err(format!("`write` takes a string or a buffer, got `{other}`")),
+    }
+}
+
+fn moved(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(super::record::ty(r, name)?)))
 }

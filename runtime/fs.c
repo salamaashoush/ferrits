@@ -234,6 +234,41 @@ typedef struct {
   double type;
 } TsRecStatFs;
 
+// ------------------------------------------- positioned reads and writes
+//
+// What a `FileHandle`'s `read`, `write`, `readv` and `writev` answer: the
+// count, and the buffer it went into or came out of. Node hands the caller's
+// own object back rather than a copy, so
+// `(await fh.read(b, 0, 8, 0)).buffer === b`, and the record holds a reference
+// to it for exactly that reason.
+//
+// Alphabetical, which is the layout order and not node's enumeration order.
+// `src/api/record.rs` carries the other one, and `abi-check` compares the two.
+typedef struct {
+  TsArray *buffer;
+  double bytesRead;
+} TsRecFhRead;
+
+typedef struct {
+  TsArray *buffers;
+  double bytesRead;
+} TsRecFhReadv;
+
+typedef struct {
+  TsArray *buffer;
+  double bytesWritten;
+} TsRecFhWrite;
+
+typedef struct {
+  TsString *buffer;
+  double bytesWritten;
+} TsRecFhWriteText;
+
+typedef struct {
+  TsArray *buffers;
+  double bytesWritten;
+} TsRecFhWritev;
+
 // ------------------------------------------------------------------ Dirent
 //
 // What `readdir` answers under `withFileTypes`. Three things: the name, the
@@ -1523,6 +1558,207 @@ TsPromise *ts_fh_read_file_enc(TsFileHandle *h, TsString *enc) {
     f->enc = enc;
   }
   return fs_start(f, fh_read_run, read_bytes_done);
+}
+
+// Defined with the synchronous scatter-gather pair further down and used by
+// both, so that there is one place that turns an array of buffers into an
+// `iovec` list.
+static int iov_of(TsArray *bufs, struct iovec *v, int max);
+
+// The offset and length a positioned read or write was given, in node's own
+// words: it checks the offset against the whole safe-integer range and the
+// length against what is left of the buffer, and says which of the two failed
+// and what it saw. The synchronous pair goes through this too, so the eight
+// calls cannot word the same failure differently.
+static void tsi_check_range(TsArray *buf, double offset, double length) {
+  int64_t cap = buf ? buf->len * buf->elem_size : 0;
+  char saw[40];
+  char msg[160];
+  // The number as JavaScript writes it, which is what node prints: `1e+21`
+  // rather than the twenty-two digits `%f` would give.
+  TsString *n = ts_num_to_str(!(offset >= 0) || offset > 9007199254740991.0
+                                  ? offset
+                                  : length);
+  snprintf(saw, sizeof saw, "%s", tsi_cstr(n));
+  ts_str_drop(n);
+  if (!(offset >= 0) || offset > 9007199254740991.0) {
+    snprintf(msg, sizeof msg,
+             "The value of \"offset\" is out of range. It must be >= 0 && <= "
+             "9007199254740991. Received %s",
+             saw);
+    tsi_throw_named("RangeError", msg);
+  }
+  int64_t left = cap - (int64_t)offset;
+  if (!(length >= 0) || length > (double)left) {
+    snprintf(msg, sizeof msg,
+             "The value of \"length\" is out of range. It must be <= %lld. "
+             "Received %s",
+             (long long)left, saw);
+    tsi_throw_named("RangeError", msg);
+  }
+}
+
+// The four positioned calls. Each is one syscall on a pool thread, and the
+// record the completion builds holds the caller's own buffer: the reference is
+// taken on the loop thread, where taking one is safe.
+//
+// `a` is the offset into the buffer, `b` the length, `c` the position in the
+// file, and `len` comes back holding what the syscall moved. `c < 0` is node's
+// `null`: wherever the descriptor is, rather than a fixed offset.
+static void fh_pread_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  int64_t off = (int64_t)f->a;
+  int64_t want = (int64_t)f->b;
+  ssize_t n;
+  for (;;) {
+    n = f->c < 0 ? read(f->descriptor, f->bytes->data + off, (size_t)want)
+                 : pread(f->descriptor, f->bytes->data + off, (size_t)want,
+                         (off_t)f->c);
+    if (n >= 0) break;
+    if (errno == EINTR) continue;
+    fs_fail(f, "read", FS_BARE);
+    return;
+  }
+  f->len = n;
+}
+
+static void fh_pwrite_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  int64_t off = (int64_t)f->a;
+  int64_t want = (int64_t)f->b;
+  const char *base =
+      f->payload ? f->payload->data + off : f->bytes->data + off;
+  ssize_t n;
+  for (;;) {
+    n = f->c < 0 ? write(f->descriptor, base, (size_t)want)
+                 : pwrite(f->descriptor, base, (size_t)want, (off_t)f->c);
+    if (n >= 0) break;
+    if (errno == EINTR) continue;
+    fs_fail(f, "write", FS_BARE);
+    return;
+  }
+  f->len = n;
+}
+
+// Reading the inner buffers' pointers is reading bytes, which is what a pool
+// thread is allowed to do with a counted value; the outer array is held for
+// the length of the work and holds them.
+static void fh_readv_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  struct iovec v[64];
+  int n = iov_of(f->bytes, v, 64);
+  ssize_t got = f->c < 0 ? readv(f->descriptor, v, n)
+                         : preadv(f->descriptor, v, n, (off_t)f->c);
+  if (got < 0) {
+    fs_fail(f, "read", FS_BARE);
+    return;
+  }
+  f->len = got;
+}
+
+static void fh_writev_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (fh_closed(f)) return;
+  struct iovec v[64];
+  int n = iov_of(f->bytes, v, 64);
+  ssize_t put = f->c < 0 ? writev(f->descriptor, v, n)
+                         : pwritev(f->descriptor, v, n, (off_t)f->c);
+  if (put < 0) {
+    fs_fail(f, "write", FS_BARE);
+    return;
+  }
+  f->len = put;
+}
+
+#define FH_MOVED_DONE(fn, rec, field, count, src, dup)                        \
+  static void fn(TsWork *w) {                                                 \
+    FsWork *f = (FsWork *)w;                                                  \
+    if (!fs_rejected(f)) {                                                    \
+      rec *r = ts_alloc((int64_t)sizeof *r);                                  \
+      r->field = f->src;                                                      \
+      if (f->src) dup(f->src);                                                \
+      r->count = (double)f->len;                                              \
+      tsi_promise_settle_ptr(f->promise, r);                                  \
+    }                                                                         \
+    ts_promise_drop(f->promise);                                              \
+    fs_free(f);                                                               \
+  }
+
+FH_MOVED_DONE(fh_read_done, TsRecFhRead, buffer, bytesRead, bytes, ts_array_dup)
+FH_MOVED_DONE(fh_readv_done, TsRecFhReadv, buffers, bytesRead, bytes, ts_array_dup)
+FH_MOVED_DONE(fh_write_done, TsRecFhWrite, buffer, bytesWritten, bytes, ts_array_dup)
+FH_MOVED_DONE(fh_writev_done, TsRecFhWritev, buffers, bytesWritten, bytes,
+              ts_array_dup)
+FH_MOVED_DONE(fh_write_text_done, TsRecFhWriteText, buffer, bytesWritten,
+              payload, ts_str_dup)
+
+static TsPromise *fh_moved(TsFileHandle *h, TsArray *buf, double offset,
+                           double length, double position,
+                           const TsElemOps *ops, void (*run)(TsWork *),
+                           void (*done)(TsWork *)) {
+  tsi_check_range(buf, offset, length);
+  FsWork *f = fh_work(h, tsi_promise_for(ops));
+  int64_t off = (int64_t)offset;
+  int64_t want = (int64_t)length;
+  ts_array_dup(buf);
+  f->bytes = buf;
+  f->a = (double)off;
+  f->b = (double)want;
+  f->c = position;
+  return fs_start(f, run, done);
+}
+
+TsPromise *ts_fh_read(TsFileHandle *h, TsArray *buf, double offset,
+                      double length, double position, const TsElemOps *ops) {
+  return fh_moved(h, buf, offset, length, position, ops, fh_pread_run,
+                  fh_read_done);
+}
+
+TsPromise *ts_fh_write(TsFileHandle *h, TsArray *buf, double offset,
+                       double length, double position, const TsElemOps *ops) {
+  return fh_moved(h, buf, offset, length, position, ops, fh_pwrite_run,
+                  fh_write_done);
+}
+
+// A string is written whole, its UTF-8 bytes being what node writes for the
+// default encoding and the only one this spells.
+TsPromise *ts_fh_write_text(TsFileHandle *h, TsString *data, double position,
+                            const TsElemOps *ops) {
+  FsWork *f = fh_work(h, tsi_promise_for(ops));
+  if (data) {
+    ts_str_flatten(data);
+    ts_str_dup(data);
+    f->payload = data;
+  }
+  f->a = 0;
+  f->b = data ? (double)data->len : 0;
+  f->c = position;
+  return fs_start(f, fh_pwrite_run, fh_write_text_done);
+}
+
+static TsPromise *fh_vector(TsFileHandle *h, TsArray *bufs, double position,
+                            const TsElemOps *ops, void (*run)(TsWork *),
+                            void (*done)(TsWork *)) {
+  FsWork *f = fh_work(h, tsi_promise_for(ops));
+  if (bufs) {
+    ts_array_dup(bufs);
+    f->bytes = bufs;
+  }
+  f->c = position;
+  return fs_start(f, run, done);
+}
+
+TsPromise *ts_fh_readv(TsFileHandle *h, TsArray *bufs, double position,
+                       const TsElemOps *ops) {
+  return fh_vector(h, bufs, position, ops, fh_readv_run, fh_readv_done);
+}
+
+TsPromise *ts_fh_writev(TsFileHandle *h, TsArray *bufs, double position,
+                        const TsElemOps *ops) {
+  return fh_vector(h, bufs, position, ops, fh_writev_run, fh_writev_done);
 }
 
 static void fh_write_run(TsWork *w) {
@@ -3423,10 +3659,9 @@ void ts_fsync_sync(double fd, int32_t data_only) {
 // node's `null`: read from wherever the descriptor is.
 double ts_read_sync(double fd, TsArray *into, double offset, double length,
                     double position) {
+  tsi_check_range(into, offset, length);
   int64_t off = (int64_t)offset;
   int64_t want = (int64_t)length;
-  if (!into || off < 0 || want < 0 || off + want > into->len)
-    tsi_throw_named("RangeError", "the range is outside the buffer");
   ssize_t n;
   for (;;) {
     n = position < 0 ? read((int)fd, into->data + off, (size_t)want)
@@ -3441,10 +3676,9 @@ double ts_read_sync(double fd, TsArray *into, double offset, double length,
 
 double ts_write_sync(double fd, TsArray *from, double offset, double length,
                      double position) {
+  tsi_check_range(from, offset, length);
   int64_t off = (int64_t)offset;
   int64_t want = (int64_t)length;
-  if (!from || off < 0 || want < 0 || off + want > from->len)
-    tsi_throw_named("RangeError", "the range is outside the buffer");
   ssize_t n;
   for (;;) {
     n = position < 0 ? write((int)fd, from->data + off, (size_t)want)

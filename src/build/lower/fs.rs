@@ -611,3 +611,101 @@ fn fh_write_or_append<'a>(
         }
     }
 }
+
+/// A `FileHandle`'s positioned four: `read`, `write`, `readv` and `writev`.
+///
+/// One lowering because the defaults are the same question four times and
+/// none of them is a constant. The length is what is left of the buffer past
+/// the offset, the position is node's `null` for wherever the descriptor is,
+/// and `write` of a string takes its position where `write` of a buffer takes
+/// its offset. Each answers a record, so each is handed the counting
+/// operations the compiler emitted for the layout it fills.
+pub fn fh_moved<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    // The same pair the table's `Ops` would have passed: a `Promise` is a
+    // container here, so the operations are the record's own.
+    let mut carried = cx.ty.inner();
+    while let Ty::Promise(inner) | Ty::Array(inner) = carried {
+        carried = inner.inner();
+    }
+    let ops = Operand::Const(Const::ElemOps(carried.clone()));
+    let Some(data) = arg_at(&cx, 0) else {
+        return err(b.file, cx.span, format!("`{}` needs a buffer", cx.name()));
+    };
+    let vector = matches!(cx.name(), "readv" | "writev");
+    if vector {
+        let want = Ty::Array(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)));
+        let (rv, t, r) = b.expr_as(data, &want, Repr::F64)?;
+        let bufs = b.materialise(rv, t, r);
+        let at = position_at(b, &cx, 1)?;
+        let helper = if cx.name() == "readv" { "ts_fh_readv" } else { "ts_fh_writev" };
+        let rv = b.rt_call(helper, vec![recv, bufs, at, ops], cx.ty.clone(), Repr::F64);
+        return Ok((rv, cx.ty, Repr::F64));
+    }
+    // `write(string, position, encoding)`. UTF-8 is node's default and the
+    // only spelling here, a `TsString` already holding those bytes; any other
+    // would be a re-encode this call has nowhere to put.
+    if cx.name() == "write" && is_string(b, data) {
+        if arg_at(&cx, 2).is_some() {
+            return err(
+                b.file,
+                cx.span,
+                "`write` writes a string as UTF-8 here, which is node's default and                  the only encoding a `TsString` already holds",
+            );
+        }
+        let (rv, t, r) = b.expr_as(data, &Ty::Str, Repr::F64)?;
+        let text = b.materialise(rv, t, r);
+        let at = position_at(b, &cx, 1)?;
+        let rv =
+            b.rt_call("ts_fh_write_text", vec![recv, text, at, ops], cx.ty.clone(), Repr::F64);
+        return Ok((rv, cx.ty, Repr::F64));
+    }
+    let want = Ty::TypedArray(crate::ty::Prim::U8B);
+    let (rv, t, r) = b.expr_as(data, &want, Repr::F64)?;
+    let buf = b.materialise(rv, t, r);
+    let offset = match arg_at(&cx, 1) {
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        None => Operand::Const(Const::F64(0f64.to_bits())),
+    };
+    // What is left of the buffer past the offset, which is node's default and
+    // is why this is not a constant in the table.
+    let length = match arg_at(&cx, 2) {
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        None => {
+            let len = b.into_temp(RValue::Len(buf.clone()), Ty::Num, Repr::Int);
+            let len = b.coerce(len, Ty::Num, Repr::Int, Repr::F64);
+            b.into_temp(
+                RValue::Binary(BinOp::Sub, len, offset.clone()),
+                Ty::Num,
+                Repr::F64,
+            )
+        }
+    };
+    let at = position_at(b, &cx, 3)?;
+    let helper = if cx.name() == "read" { "ts_fh_read" } else { "ts_fh_write" };
+    let rv = b.rt_call(
+        helper,
+        vec![recv, buf, offset, length, at, ops],
+        cx.ty.clone(),
+        Repr::F64,
+    );
+    Ok((rv, cx.ty, Repr::F64))
+}
+
+/// Where in the file, with node's `null` for wherever the descriptor is.
+fn position_at<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
+    let Some(e) = arg_at(cx, i) else {
+        return Ok(Operand::Const(Const::F64((-1f64).to_bits())));
+    };
+    if matches!(e.without_parentheses(), Expression::NullLiteral(_)) {
+        return Ok(Operand::Const(Const::F64((-1f64).to_bits())));
+    }
+    let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+    Ok(b.materialise(rv, t, r))
+}

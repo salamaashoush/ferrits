@@ -109,4 +109,22 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_fh_chown", "ptr", &["ptr", "double", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_fh_utimes", "ptr", &["ptr", "double", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_fh_sync", "ptr", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The positioned four. Each answers a record, so each is handed the
+    // counting operations the compiler emitted for it, and each checks the
+    // range before the work starts, which is a `RangeError` and so unwinds.
+    rt(
+        "ts_fh_read",
+        "ptr",
+        &["ptr", "ptr", "double", "double", "double", "ptr"],
+        Flag::LOOP,
+    ),
+    rt(
+        "ts_fh_write",
+        "ptr",
+        &["ptr", "ptr", "double", "double", "double", "ptr"],
+        Flag::LOOP,
+    ),
+    rt("ts_fh_write_text", "ptr", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_readv", "ptr", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fh_writev", "ptr", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
 ];

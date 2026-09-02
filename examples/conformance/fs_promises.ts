@@ -318,6 +318,49 @@ console.log("handle wrote bytes:", (await readFile(dir + "/handle.bin")).length)
 await rm(dir + "/handle.bin");
 await rm(dir + "/handle.txt");
 
+// The positioned four. Each answers the count and the buffer the bytes went
+// into or came out of, and the buffer is the caller's own object rather than a
+// copy, which is what `=== written` below is asking.
+const posPath = dir + "/positioned.bin";
+const posW = await open(posPath, "w");
+const written = Buffer.from("abcdefgh");
+const put = await posW.write(written, 0, 8, 0);
+console.log("wrote:", put.bytesWritten, put.buffer === written);
+const putv = await posW.writev([Buffer.from("ij"), Buffer.from("kl")], 8);
+console.log("wrotev:", putv.bytesWritten, putv.buffers.length);
+// A string is written whole at a position, which is node's other argument
+// order, and the record holds the string it wrote.
+const puts = await posW.write("mno");
+console.log("wrote text:", puts.bytesWritten, puts.buffer);
+await posW.close();
+
+const posR = await open(posPath, "r");
+const into = Buffer.alloc(8);
+const got = await posR.read(into, 0, 8, 0);
+console.log("read:", got.bytesRead, got.buffer === into, got.buffer.toString("utf8"));
+// The length defaults to what is left of the buffer past the offset, and the
+// position to wherever the descriptor is.
+const half = Buffer.alloc(4);
+console.log("read default:", (await posR.read(half)).bytesRead, half.toString("utf8"));
+const parts = [Buffer.alloc(2), Buffer.alloc(2)];
+const gotv = await posR.readv(parts, 8);
+console.log(
+  "readv:",
+  gotv.bytesRead,
+  gotv.buffers.length,
+  parts[0]!.toString("utf8"),
+  parts[1]!.toString("utf8"),
+);
+// A range outside the buffer is node's own `ERR_OUT_OF_RANGE`, in its words,
+// and the synchronous pair says the same thing because it is the same check.
+try {
+  await posR.read(Buffer.alloc(2), 0, 9, 0);
+} catch (e) {
+  console.log("range:", (e as Error).name, (e as Error).message);
+}
+await posR.close();
+await rm(posPath);
+
 // The same eight numbers, promised.
 const vfs = await statfs(dir);
 console.log("statfs:", JSON.stringify(Object.keys(vfs)));
