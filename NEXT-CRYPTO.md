@@ -67,10 +67,17 @@ a record that cannot hold what node's object holds.
   everywhere are properties beside it, which is surface node does not have.
 - `zlib`'s brotli and zstd families, each a second library with a second
   format.
-- `http2`'s cleartext server, node's event-shaped one, and its three settings
-  helpers, which answer an object holding a boolean that a record cannot. An
-  HTTP/2 response whose body is a stream is a 501 rather than a body cut off
-  partway: it needs nghttp2's deferred data provider.
+- `http2`'s cleartext server and node's event-shaped one. An HTTP/2 response
+  whose body is a stream is a 501 rather than a body cut off partway: it needs
+  nghttp2's deferred data provider.
+- `http2.getPackedSettings` and `getUnpackedSettings`, which are the same eight
+  fields through nghttp2's `pack_settings_payload` and a round trip rather than
+  a constant. `getDefaultSettings` is built and is the worked example for both:
+  what blocked all three was being read as a record, and a record's fields are
+  every one eight bytes so that C can lay one out without knowing the shape.
+  Two of these eight are booleans, so the object is interned at the call and
+  built there instead, which is what `Promise.withResolvers` already does with
+  a shape the table cannot spell either.
 - `tls.getPeerCertificate`, an object of eighteen fields several of which are
   certificates themselves, and `renegotiate`, which TLS 1.3 does not have and
   this build's floor is 1.2.

@@ -7,7 +7,7 @@
 // then `data`, the status arrives as a pseudo-header in an object, and the
 // server answers by calling `respond` and then `end`. The output has to be
 // identical, which is what pins the semantics against a real engine.
-import { createSecureServer, connect } from "node:http2";
+import { createSecureServer, connect, getDefaultSettings } from "node:http2";
 import type { ClientHttp2Session, ServerHttp2Stream } from "node:http2";
 import type { AddressInfo } from "node:net";
 
@@ -136,6 +136,9 @@ function ask(method: string, path: string, body?: Uint8Array): Promise<{
 }
 
 const one = await ask("GET", "/hello");
+const defaults = getDefaultSettings();
+console.log("defaults:", JSON.stringify(defaults));
+
 console.log("get:", one.status, one.type, "|", one.text);
 
 const posted = await ask("POST", "/echo", enc.encode("payload"));

@@ -678,7 +678,7 @@ pub mod gfx;
 mod globals;
 mod globalthis;
 mod http;
-mod http2;
+pub mod http2;
 mod https;
 mod intl;
 mod iterator;

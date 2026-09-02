@@ -12,7 +12,7 @@
 // stream, and `test.sh` requires the two to print the same thing.
 import { readFileSync } from "node:fs";
 import { listen, createSecureContext } from "node:tls";
-import { serve, connect } from "node:http2";
+import { serve, connect, getDefaultSettings } from "node:http2";
 
 const CERT = `-----BEGIN CERTIFICATE-----
 MIIDJzCCAg+gAwIBAgIUZ02/OJKpt0f+GX5IzlsIFyG//cswDQYJKoZIhvcNAQEL
@@ -63,6 +63,14 @@ wIP7C3aoW4wBm2nUHr1UF+OVlTNLZDjBLLWEQNL5VH+lpR+EoRv8xSI8Lh181n1L
 POXvJD7TtmDdRTg91hRiKg==
 -----END PRIVATE KEY-----`;
 
+
+// The protocol's own defaults, which every session starts from and which node
+// reports whatever its own sessions then submit. Eight fields, six numbers and
+// two booleans, so it is an object built at the call rather than a record: a
+// record's fields are all eight bytes so the runtime can lay one out without
+// knowing the shape.
+const defaults = getDefaultSettings();
+console.log("defaults:", JSON.stringify(defaults));
 
 const enc = new TextEncoder();
 

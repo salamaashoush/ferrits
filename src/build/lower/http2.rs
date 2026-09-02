@@ -10,6 +10,42 @@
 use super::super::*;
 use super::Cx;
 
+/// `http2.getDefaultSettings()`, which is eight constants in an object.
+///
+/// The shape is the one the checker interned, found by its id rather than made
+/// again: a second one would be a second layout for a type the program already
+/// has, and the field offsets are alphabetical while the values here are in
+/// node's enumeration order, so each is placed by the name it was declared
+/// under rather than by where it sits in the list.
+pub fn default_settings<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Ty::Shape(shape) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`http2.getDefaultSettings` answers with an object");
+    };
+    let sh = b.a.shapes[shape as usize].clone();
+    let mut fields: Vec<(usize, Operand)> = Vec::new();
+    for (name, v) in crate::api::http2::DEFAULT_SETTINGS {
+        let Some((at, f)) = sh.field(name) else {
+            return err(b.file, cx.span, format!("the settings object has no `{name}`"));
+        };
+        let o = match v {
+            crate::api::http2::Setting::Num(n) => match f.repr {
+                Repr::Int => Operand::Const(Const::Int(*n as i64)),
+                Repr::F64 => Operand::Const(Const::F64(n.to_bits())),
+            },
+            crate::api::http2::Setting::Bool(t) => Operand::Const(Const::Bool(*t)),
+        };
+        fields.push((at, o));
+    }
+    fields.sort_by_key(|(i, _)| *i);
+    let rv = RValue::Object {
+        shape,
+        fields: fields.into_iter().map(|(_, o)| o).collect(),
+        present: u32::MAX,
+        spread: Vec::new(),
+    };
+    Ok((rv, cx.ty.clone(), cx.repr))
+}
+
 pub fn connect<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(host) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`http2.connect` needs a host");

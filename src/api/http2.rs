@@ -25,6 +25,48 @@
 
 use super::*;
 
+/// The eight settings node reports, in its enumeration order, which is what
+/// `console.log` and `JSON.stringify` print.
+///
+/// The values are the protocol's defaults from RFC 9113 section 6.5.2, plus
+/// the two node adds for `maxHeaderSize` and `enableConnectProtocol`.
+pub const DEFAULT_SETTINGS: &[(&str, Setting)] = &[
+    ("headerTableSize", Setting::Num(4096.0)),
+    ("enablePush", Setting::Bool(true)),
+    ("initialWindowSize", Setting::Num(65535.0)),
+    ("maxFrameSize", Setting::Num(16384.0)),
+    ("maxConcurrentStreams", Setting::Num(4_294_967_295.0)),
+    ("maxHeaderSize", Setting::Num(65535.0)),
+    ("maxHeaderListSize", Setting::Num(65535.0)),
+    ("enableConnectProtocol", Setting::Bool(false)),
+];
+
+/// One default, which is a number or a boolean and nothing else.
+#[derive(Clone, Copy)]
+pub enum Setting {
+    Num(f64),
+    Bool(bool),
+}
+
+impl Setting {
+    pub fn ty(self) -> Ty {
+        match self {
+            Setting::Num(_) => Ty::Num,
+            Setting::Bool(_) => Ty::Bool,
+        }
+    }
+}
+
+fn default_settings_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    use crate::infer::Field;
+    use crate::ty::Repr;
+    let fields = DEFAULT_SETTINGS
+        .iter()
+        .map(|(n, v)| Field { name: (*n).into(), ty: v.ty(), repr: Repr::F64 })
+        .collect();
+    Ok(Ty::Shape(r.intern_shape(fields)))
+}
+
 members! {
     "http2" {
         // `connect(authority)`, where the authority is the host and port a URL
@@ -50,12 +92,22 @@ members! {
         // upgrade dance on top of that, which is a second protocol path.
         opt0 createServer(Opts, Str) -> _ = Lower::Todo;
         opt0 createSecureServer(Opts, Str) -> _ = Lower::Todo;
-        // These three are an object of seven settings, one of which is a
-        // boolean. A record here holds strings, numbers and pointers, so no
-        // one of them can be that object, and the settings a session actually
-        // uses are the ones `runtime/http2.c` submits rather than anything a
-        // program hands over.
-        opt0 getDefaultSettings() -> _ = Lower::Todo;
+        // The protocol's own defaults, which is what the specification says
+        // they are and not what a session here submits: `runtime/http2.c`
+        // raises two of them, and node reports the same defaults whatever its
+        // sessions do.
+        //
+        // Not a record, though it is an object with a fixed field list: a
+        // record's fields are all eight bytes so that C can lay one out
+        // without knowing the shape, and two of these are booleans. Interned
+        // at the call and built there instead, which is what
+        // `Promise.withResolvers` already does with a shape the table cannot
+        // spell either.
+        fn getDefaultSettings() -> _ from default_settings_ty =
+            Lower::Custom(crate::build::lower::http2::default_settings);
+        // The other two are the same eight fields through nghttp2's
+        // `pack_settings_payload`, which is a round trip rather than a
+        // constant: a program hands over a subset and gets the wire form back.
         opt1 getPackedSettings(Opts) -> Bytes = Lower::Todo;
         fn getUnpackedSettings(Bytes) -> _ = Lower::Todo;
     }
