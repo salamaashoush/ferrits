@@ -298,9 +298,11 @@ faces; both are in the gate.
 
 ## Where to go next
 
-- **VR.** `BeginVrStereoMode`, `LoadVrStereoConfig` and the rest are bound and
-  reachable through `tsllvm:gfx/raylib`, and have no shape above them. Nothing
-  here has a headset to check one against, which is the only reason.
+- **A lens profile.** `VrStereo` is shaped and checked -- raylib's stereo mode
+  needs no headset, and the gate draws one cube once and finds it in both eyes
+  -- but the barrel distortion a headset's lenses need is a shader, and a lens
+  profile belongs to a device rather than to a binding. raylib ships one with
+  its examples; this carries no copy.
 - **A compute shader.** `rlLoadShaderProgramCompute`, `rlComputeShaderDispatch`
   and the shader storage buffers are all bound; `gl` has no shape over them
   because nothing here has needed one yet.

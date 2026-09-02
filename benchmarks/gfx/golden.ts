@@ -20,7 +20,8 @@ import { closeSync, openSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import {
   window, draw, Canvas, Image, Texture, Camera, Font, TextBuffer,
-  Camera3D, Model, Mesh, Material, Animation, Shader, gl, draw3d, collide3d,
+  Camera3D, Model, Mesh, Material, Animation, Shader, VrStereo, gl, draw3d,
+  collide3d,
   audio, Stream, Wave, Music, Sound,
   Vector2, Rectangle, Color, Matrix, Vector3, Ray, BoundingBox,
   RED, GREEN, BLUE, WHITE, BLACK, BLANK, MaterialMapIndex,
@@ -873,6 +874,33 @@ void main() { finalColor = gl_FrontFacing ? vec4(0, 1, 0, 1) : vec4(1, 0, 0, 1);
   wave.unload();
   coil.unload();
   model.unload();
+}
+
+// Stereo, which needs no headset: raylib's VR mode is a pair of projections
+// and a viewport each, so what it draws on an ordinary display is the
+// side-by-side image, and one object drawn once has to appear in both halves.
+{
+  const vr = VrStereo.forDevice(VrStereo.hmd());
+  check("a stereo config has an eye each",
+        `${vr.projection.length},${vr.viewOffset.length}`, "2,2");
+  const model = Model.fromMesh(Mesh.cube(1, 1, 1));
+  const px = render(() => {
+    vr.render(() => eye.view(() => model.draw(new Vector3(0, 0, 0), { tint: RED })));
+  });
+  let left = 0;
+  let right = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (at(px, x, y).r > 100) { if (x < W / 2) left++; else right++; }
+    }
+  }
+  check("one object drawn once appears in the left eye", `${left > 20}`, "true");
+  check("and in the right", `${right > 20}`, "true");
+  // The two eyes see the same object from the same distance, so the areas
+  // match; what differs is where in each half it sits.
+  check("and covers the same area in both", `${left}`, `${right}`);
+  model.unload();
+  vr.unload();
 }
 
 // ============================================================== the pixels

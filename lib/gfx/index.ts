@@ -73,8 +73,8 @@ export { audio, Sound, Music, Wave, Stream } from "./sound";
 export type { PlayOptions } from "./sound";
 
 export {
-  Camera, Camera3D, Model, Mesh, Material, Animation, draw3d, collide3d,
-  Projection,
+  Camera, Camera3D, Model, Mesh, Material, Animation, VrStereo, draw3d,
+  collide3d, Projection,
 } from "./scene";
 export type { DrawModelOptions, MeshData } from "./scene";
 

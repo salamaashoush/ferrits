@@ -143,6 +143,61 @@ export class Camera3D {
   }
 }
 
+/// Two eyes rather than one: the scene drawn twice into half the window each,
+/// with the lens distortion a headset needs applied on the way out.
+///
+/// It needs no headset to run. raylib's stereo mode is a pair of projections
+/// and a barrel distortion, so what it produces on an ordinary display is the
+/// side-by-side image a phone-in-a-holder viewer wants, and that is also what
+/// makes it checkable: the left half and the right half differ by the eye
+/// separation and by nothing else.
+///
+///     const vr = VrStereo.forDevice(VrStereo.hmd());
+///     const distort = Shader.load("distortion.vs", "distortion.fs");
+///     canvas.render(() => vr.render(() => camera.view(() => scene())));
+///     distort.use(() => canvas.draw(screen));
+///
+/// The distortion shader is the program's: raylib ships one with its examples
+/// and this layer does not carry a copy, because a lens profile belongs to a
+/// headset and not to a binding. Without one the two halves are undistorted,
+/// which is correct for a viewer with no lenses in it.
+export class VrStereo {
+  readonly raw: T.VrStereoConfig;
+  constructor(raw: T.VrStereoConfig) { this.raw = raw; }
+
+  /// The configuration for a device: its screen, its lenses and the distance
+  /// between the wearer's eyes.
+  static forDevice(device: T.VrDeviceInfo): VrStereo {
+    return new VrStereo(core.loadVrStereoConfig(device));
+  }
+
+  /// A device description that is somebody's headset rather than nobody's:
+  /// raylib's own simulator numbers, which are an HD screen at 2160x1200 and
+  /// the lens profile its examples use. Somewhere to start from, and every
+  /// field is writable.
+  static hmd(): T.VrDeviceInfo {
+    return new T.VrDeviceInfo(
+      2160, 1200, 0.133793, 0.0669, 0.041, 0.07, 0.07,
+      [1, 0.22, 0.24, 0], [0.996, -0.004, 1.014, 0]);
+  }
+
+  /// Where each eye is looking, as the projection and the view offset the
+  /// stereo pass uses. What a program computing its own matrices needs.
+  get projection(): Matrix[] { return this.raw.projection; }
+  get viewOffset(): Matrix[] { return this.raw.viewOffset; }
+
+  begin(): void { core.beginVrStereoMode(this.raw); }
+  end(): void { core.endVrStereoMode(); }
+  /// Draw the body once, into both eyes.
+  render(fn: () => void): void {
+    core.beginVrStereoMode(this.raw);
+    fn();
+    core.endVrStereoMode();
+  }
+
+  unload(): void { core.unloadVrStereoConfig(this.raw); }
+}
+
 export interface DrawModelOptions {
   scale?: number;
   tint?: Color;
