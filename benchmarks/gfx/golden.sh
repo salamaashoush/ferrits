@@ -11,9 +11,25 @@
 # It needs a display, because a GL context does. On a machine without one this
 # skips rather than fails: the alternative is a gate that nobody can run in CI
 # and that therefore stops being run anywhere.
+#
+# `--no-pixels` runs everything that needs no screen and stops before the three
+# programs that do. That is what `just ready` asks for: those three open a
+# window, because a GL context needs one whether or not anything is drawn where
+# a person can see it, and a gate that puts three windows on the desktop of
+# whoever is committing is one they will stop running. `just gfx` is the whole
+# of it and is meant to be asked for.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+
+# Taken out of the arguments rather than passed on: everything after this goes
+# to the compiler, which is how `--rc-check` reaches it.
+pixels=1
+args=()
+for a in "$@"; do
+  if [ "$a" = "--no-pixels" ]; then pixels=0; else args+=("$a"); fi
+done
+set -- ${args+"${args[@]}"}
 
 out_err=$(mktemp); trap 'rm -f "$out_err"' EXIT
 
@@ -55,10 +71,18 @@ echo "$out" | grep -vE '^ok  ' | grep -vE '^$'
 echo "$out" | grep -q '^math: ok$'
 echo "ok    $(echo "$out" | grep -c '^ok  ') maths identities hold"
 
-if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+if [ "$pixels" = 0 ]; then
+  echo 'gfx: the checks that need no screen; `just gfx` is the one that draws'
+
+  skip_pixels=1
+elif [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
   echo "gfx: no display, skipping the pixel gate"
-  exit 0
+  skip_pixels=1
+else
+  skip_pixels=0
 fi
+
+if [ "$skip_pixels" = 0 ]; then
 
 out=$("$BIN" run "$@" benchmarks/gfx/golden.ts 2>&1) || {
   echo "$out"
@@ -88,6 +112,8 @@ out=$("$BIN" run "$@" benchmarks/gfx/interact.ts 2>&1) || {
 }
 echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
 echo "$out" | grep -q '^interact: ok$'
+
+fi
 
 # And the examples still type-check. They are the only programs written against
 # the shaped layer rather than the table, so a signature that changes under

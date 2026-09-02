@@ -128,10 +128,25 @@ tui: build
     ./benchmarks/tui/golden.sh --rc-check
     ./benchmarks/tui/golden.sh --sanitize
 
-[doc("The pixel gate for `tsllvm:gfx`; skips where there is no display")]
+# Three of the programs here open a window, because a GL context needs one
+# whether or not anything is drawn where a person can see it. So this is asked
+# for rather than run before every commit: `ready` takes `_gfx` below, which is
+# everything that needs no screen, and this is the whole of it.
+#
+# `coexist.ts` is a second reason to keep it out of the way. It asserts wall
+# clock, that a fetch answers inside a frame and a 16 ms timer keeps up, and a
+# machine running the rest of the gate is not the machine that claim is about.
+# `bench`, `tui-bench`, `memory` and `soak` are out of `ready` for the same
+# reason.
+[doc("The pixel gate for `tsllvm:gfx`; opens windows, skips with no display")]
 gfx: build
     ./benchmarks/gfx/golden.sh
     ./benchmarks/gfx/golden.sh --rc-check
+
+# What the gate takes: the allocation claim, the maths identities and every
+# example type-checked. None of it needs a screen and none of it is about time.
+_gfx: build
+    ./benchmarks/gfx/golden.sh --no-pixels
 
 [doc("What one frame costs; needs a quiet machine to mean anything")]
 tui-bench:
@@ -227,7 +242,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance types testrunner reproducible rc runtime _linux verify values sanitize tui gfx
+ready: clippy abi test conformance types testrunner reproducible rc runtime _linux verify values sanitize tui _gfx
     @echo "ready"
 
 [doc("Delete build output")]
