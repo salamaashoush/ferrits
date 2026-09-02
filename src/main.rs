@@ -256,6 +256,9 @@ fn main() {
     // module apart. Off by default because per-function sections are worth
     // 1,520,176 bytes on a program that only hashes.
     let mut fips_module = false;
+    // The platform this build is for. `None` is the machine it runs on, which
+    // is every build that does not say otherwise.
+    let mut target: Option<String> = None;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -274,6 +277,7 @@ fn main() {
             "--release" => release = true,
             "--emit-mir" => emit_mir = true,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = Some(a.clone()),
+            "--target" => target = it.next().cloned(),
             "-o" => output = it.next().map(PathBuf::from),
             "-h" | "--help" => return usage(),
             // The first non-flag is the source; anything after it in `run`
@@ -305,6 +309,9 @@ fn main() {
     let lto = lto.unwrap_or(release);
 
     let Some(input) = input else { return usage() };
+    // Settled before anything is loaded, so a triple this compiler has not
+    // built for is a sentence rather than a link error after a compile.
+    let tc = Toolchain::select(target);
 
     let allocator = Allocator::default();
     let (graph, load_errors) = loader::load(&input, &allocator);
@@ -453,6 +460,18 @@ fn main() {
         return;
     }
 
+    // raylib is not in a cross build's archive, its own headers belonging to
+    // the window system rather than to any compiler. Said here, where the
+    // program that reached it is still the subject and before 449 translation
+    // units are compiled for a link that cannot happen.
+    if let Some(t) = &tc.target {
+        if ir.contains("@ts_gfx_") {
+            fail(&format!(
+                "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
+            ));
+        }
+    }
+
     // `run` builds into a cache directory so repeated runs do not litter the
     // source tree.
     let exe = match (&output, run) {
@@ -508,7 +527,7 @@ fn main() {
     if lto {
         cflags.push("-flto".into());
     }
-    let runtime = runtime_objects(&cflags, &opt, sanitize, sanitize_flags, fips_module);
+    let runtime = runtime_objects(&cflags, &opt, sanitize, sanitize_flags, fips_module, &tc);
 
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.
@@ -519,9 +538,9 @@ fn main() {
     if lto {
         asm_flags.push("-flto".into());
     }
-    let object = program_object(&ll, &ir, &asm_flags);
+    let object = program_object(&ll, &ir, &asm_flags, &tc);
 
-    let mut cc = Command::new(clang());
+    let mut cc = tc.command(false);
     cc.args(&asm_flags);
     let status = cc
         .arg(&object)
@@ -556,7 +575,11 @@ fn main() {
         // Linked statically on Linux, because loading it is 285 microseconds
         // of dynamic relocation before `main` and a command-line program's
         // whole run is under a millisecond.
-        .args(if cfg!(target_os = "macos") {
+        //
+        // Under zig the C++ library is libc++, which it carries for every
+        // target it knows; libstdc++ belongs to the machine and there is no
+        // copy of it for another one.
+        .args(if tc.cross() || cfg!(target_os = "macos") {
             vec!["-lc++".to_string()]
         } else {
             vec![
@@ -573,7 +596,11 @@ fn main() {
         // program that reaches C++ fails to link with "defined in discarded
         // section". Dead stripping is a size argument and `--sanitize` is not
         // a size build, so it simply does not apply there.
-        .args(match (cfg!(target_os = "macos"), sanitize) {
+        //
+        // Which flag it is follows the target rather than the host: a cross
+        // build here only ever names an ELF platform, so it takes the ELF
+        // spelling whichever machine asked for it.
+        .args(match (!tc.cross() && cfg!(target_os = "macos"), sanitize) {
             (_, true) => &[][..],
             (true, false) => &["-Wl,-dead_strip", "-Wl,-dead_strip_dylibs"][..],
             (false, false) => &["-Wl,--gc-sections", "-Wl,--as-needed"][..],
@@ -694,11 +721,12 @@ fn warm_cache() {
     // default build wants `-O1` objects and `--release` wants `-O3` bitcode,
     // and paying for one of them on the first real build is exactly what this
     // command exists to avoid.
+    let tc = Toolchain::select(None);
     let dev = base_cflags("-O1");
-    let _ = runtime_objects(&dev, "-O1", false, &[], false);
+    let _ = runtime_objects(&dev, "-O1", false, &[], false, &tc);
     let mut cflags = base_cflags("-O3");
     cflags.push("-flto".into());
-    let objects = runtime_objects(&cflags, "-O3", false, &[], false);
+    let objects = runtime_objects(&cflags, "-O3", false, &[], false, &tc);
     eprintln!(
         "runtime unpacked to {} in {:.2}s, and built in {:.2}s",
         dir.display(),
@@ -747,6 +775,10 @@ fn abi_check() {
         } else {
             flags.push("-std=c++20");
         }
+        // This machine's compiler, never a target's: what is being checked is
+        // that the runtime's C surface and the table the emitter writes its
+        // `declare` lines from describe the same ABI, and both are this
+        // build's.
         let out = Command::new(clang())
             .args(&flags)
             .args(vendor_include())
@@ -796,23 +828,117 @@ fn clang() -> String {
     std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into())
 }
 
-/// Where the compiler actually is, so a toolchain upgrade invalidates the
-/// cached runtime objects.
+/// Which compiler drives a build, and what it is building for.
 ///
-/// A bare name is resolved the way the shell resolves it. Hashing the name
-/// alone would leave a build linking objects an older clang produced, which is
-/// a miscompile rather than a stale timestamp.
-fn clang_path() -> PathBuf {
-    let name = clang();
-    let p = PathBuf::from(&name);
-    if p.components().count() > 1 {
-        return p;
+/// Everything without `--target` is the machine's own clang building for the
+/// machine, which is every build this project did before cross-compilation and
+/// is what the gates measure. A target that is not this machine needs the
+/// target's headers and its libc, and clang carries neither: `zig cc` carries
+/// both, for every platform it knows, in one download. So the flag selects the
+/// driver rather than the driver being a setting of its own.
+///
+/// `zig cc` is not the default and is not faster. Measured on the same module
+/// at `-O1`, clang 22 assembles it in 249 ms and zig's clang 21 in 330. What
+/// it is, is the only one of the two that can answer for another platform.
+#[derive(Clone)]
+struct Toolchain {
+    /// The command and the arguments in front of whatever a compile writes:
+    /// `["clang"]`, or `["zig", "cc"]` for a target.
+    cc: Vec<String>,
+    /// The same for a unit that is C++. `zig cc` carries no C++ standard
+    /// library headers, so `ada.cpp` fails on `#include <memory>` under it and
+    /// `zig c++` is what has them.
+    cxx: Vec<String>,
+    /// The triple a build asked for, where it asked for one.
+    target: Option<String>,
+}
+
+impl Toolchain {
+    /// The driver for a target, or the host's clang where there is none.
+    ///
+    /// A triple this compiler has not built for is refused by name rather than
+    /// attempted: what a wrong sysroot produces is a link error a page long,
+    /// several layers below anything the person who asked for it wrote.
+    fn select(target: Option<String>) -> Toolchain {
+        let Some(t) = target else {
+            let cc = vec![clang()];
+            return Toolchain { cxx: cc.clone(), cc, target: None };
+        };
+        // Only what has been built and run. `NEXT-CLI.md` and `README.md`
+        // carry what each of the others is missing; the messages here say it
+        // where a person asking for one will read it.
+        if !t.contains("-linux-gnu") {
+            let why = if t.contains("musl") {
+                "musl declares neither `arc4random_buf` nor `mallinfo2`, which `math.c`, `wasi.c` and `sys.c` call"
+            } else if t.contains("macos") || t.contains("darwin") || t.contains("ios") {
+                "the raylib units need the macOS SDK's frameworks, which no compiler bundles"
+            } else if t.contains("windows") {
+                "`statx`, `arc4random_buf` and the poller are POSIX, and there is no win32 arm behind them"
+            } else {
+                "this compiler builds `<arch>-linux-gnu` and nothing else yet"
+            };
+            fail(&format!("--target {t}: {why}"));
+        }
+        if which(&PathBuf::from("zig")).is_none() {
+            fail(&format!(
+                "--target {t} needs zig on the path: it carries the target's headers and libc, and clang carries neither"
+            ));
+        }
+        Toolchain {
+            cc: vec!["zig".into(), "cc".into()],
+            cxx: vec!["zig".into(), "c++".into()],
+            target: Some(t),
+        }
+    }
+
+    /// Whether this is building for something other than the machine it runs
+    /// on, which is the question the raylib units and the link flags ask.
+    fn cross(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// A command with the driver and the target already on it. `cxx` picks the
+    /// C++ driver, which only matters under zig.
+    fn command(&self, cxx: bool) -> Command {
+        let argv = if cxx { &self.cxx } else { &self.cc };
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..]);
+        if let Some(t) = &self.target {
+            c.arg("-target").arg(t);
+        }
+        c
+    }
+
+    /// Everything a cache key has to cover about the toolchain: which programs
+    /// they are, where they are, and what they were asked to build for.
+    ///
+    /// The path and its stamp rather than the name alone, because a name
+    /// resolved to a newer compiler is a build linking objects an older one
+    /// produced, which is a miscompile rather than a stale timestamp.
+    fn hash_into(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        for argv in [&self.cc, &self.cxx] {
+            argv.hash(h);
+            let p = which(&PathBuf::from(&argv[0])).unwrap_or_else(|| PathBuf::from(&argv[0]));
+            p.hash(h);
+            if let Ok(m) = std::fs::metadata(&p) {
+                m.len().hash(h);
+                if let Ok(t) = m.modified() {
+                    t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).ok().hash(h);
+                }
+            }
+        }
+        self.target.hash(h);
+    }
+}
+
+/// Where a program actually is, resolved the way the shell resolves it.
+fn which(name: &Path) -> Option<PathBuf> {
+    if name.components().count() > 1 {
+        return name.is_file().then(|| name.to_path_buf());
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|d| d.join(&name))
-        .find(|c| c.is_file())
-        .unwrap_or(p)
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|c| c.is_file())
 }
 
 /// The runtime, compiled once per distinct set of flags and reused after that.
@@ -833,6 +959,7 @@ fn runtime_objects(
     sanitize: bool,
     sanitize_flags: &[&str],
     fips_module: bool,
+    tc: &Toolchain,
 ) -> Vec<PathBuf> {
     let sources = locate_runtime();
     let vendored = locate_vendor();
@@ -1032,6 +1159,18 @@ fn runtime_objects(
     for (i, p) in boringssl_asm.iter().enumerate() {
         units.push(Unit::new(p, BORINGSSL_ASM[i], &bssl_asm_flags));
     }
+    // raylib reaches the window system's own headers, `X11/Xlib.h` on Linux
+    // and Cocoa on macOS, and those belong to the machine rather than to any
+    // compiler: zig bundles a libc for every target it knows and no target's
+    // X11. So a cross build leaves them out, and `gl_libraries` refuses a
+    // program that reaches one by name rather than letting the link say it
+    // eight hundred symbols later.
+    if tc.cross() {
+        units.retain(|u| {
+            let n = u.obj.as_str();
+            !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
+        });
+    }
 
     // Two caches, split by whether anyone here edits the source.
     //
@@ -1043,8 +1182,8 @@ fn runtime_objects(
     // is what makes the split sound rather than merely convenient.
     let (vendor_units, own_units): (Vec<&Unit>, Vec<&Unit>) =
         units.iter().partition(|u| u.vendored);
-    let vendor_dir = object_key(&vendor_units, "v");
-    let own_dir = object_key(&own_units, "p");
+    let vendor_dir = object_key(&vendor_units, "v", tc);
+    let own_dir = object_key(&own_units, "p", tc);
 
     // One archive rather than a list of objects, because the linker pulls a
     // member out of an archive only when something still needs it. A hello
@@ -1072,8 +1211,8 @@ fn runtime_objects(
     // every later build answers from, and 55 MB apiece is what made an
     // unswept directory here 64 GB.
     sweep_stale(&cache_root().join("archives"), ARCHIVE_STALE);
-    let vendor_dir = object_cache(vendor_dir, &vendor_units);
-    let own_dir = object_cache(own_dir, &own_units);
+    let vendor_dir = object_cache(vendor_dir, &vendor_units, tc);
+    let own_dir = object_cache(own_dir, &own_units, tc);
     let staging = cache.with_extension(format!("{}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&staging) {
         fail(&format!("creating {}: {e}", staging.display()));
@@ -1117,21 +1256,14 @@ fn runtime_objects(
 /// the same bytes and the rename settles which copy stays; what a lock would
 /// save is one duplicated assembly, and what it would cost is every build in
 /// every worktree waiting out a directory some cancelled run left behind.
-fn program_object(ll: &Path, ir: &str, flags: &[String]) -> PathBuf {
+fn program_object(ll: &Path, ir: &str, flags: &[String], tc: &Toolchain) -> PathBuf {
     use std::hash::{Hash, Hasher};
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    // The same three parts `object_cache` keys on and for the same reason: a
-    // toolchain upgrade has to move the key, or a build links an object an
-    // older clang produced.
-    let cc = clang_path();
-    cc.hash(&mut h);
-    if let Ok(m) = std::fs::metadata(&cc) {
-        m.len().hash(&mut h);
-        if let Ok(t) = m.modified() {
-            t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).ok().hash(&mut h);
-        }
-    }
+    // The same parts `object_key` covers and for the same reason: a toolchain
+    // upgrade has to move the key, or a build links an object an older clang
+    // produced.
+    tc.hash_into(&mut h);
     flags.hash(&mut h);
     ir.len().hash(&mut h);
     ir.hash(&mut h);
@@ -1153,7 +1285,8 @@ fn program_object(ll: &Path, ir: &str, flags: &[String]) -> PathBuf {
     }
 
     let staging = dir.join(format!("{key}.{}.o", std::process::id()));
-    let status = Command::new(clang())
+    let status = tc
+        .command(false)
         .args(flags)
         .arg("-c")
         .arg(ll)
@@ -1209,6 +1342,10 @@ struct Unit {
     obj: String,
     flags: Vec<String>,
     vendored: bool,
+    /// The unit is C++, so it takes the C++ driver. Only `zig cc` and
+    /// `zig c++` are different programs; clang is one either way and reads the
+    /// suffix itself.
+    cxx: bool,
 }
 
 impl Unit {
@@ -1222,6 +1359,10 @@ impl Unit {
             // project's own, so the list cannot answer this and the directory
             // can.
             vendored: src.components().any(|c| c.as_os_str() == "vendor"),
+            cxx: matches!(
+                src.extension().and_then(|e| e.to_str()),
+                Some("cc") | Some("cpp") | Some("cxx")
+            ),
         }
     }
 }
@@ -1238,18 +1379,11 @@ impl Unit {
 /// first. The archive's name is made of these two keys and nothing else, so it
 /// is knowable before a single object exists, and the objects are only ever
 /// wanted to make one.
-fn object_key(units: &[&Unit], tag: &str) -> PathBuf {
+fn object_key(units: &[&Unit], tag: &str, tc: &Toolchain) -> PathBuf {
     use std::hash::{Hash, Hasher};
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let cc = clang_path();
-    cc.hash(&mut h);
-    if let Ok(m) = std::fs::metadata(&cc) {
-        m.len().hash(&mut h);
-        if let Ok(t) = m.modified() {
-            t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).ok().hash(&mut h);
-        }
-    }
+    tc.hash_into(&mut h);
     for u in units {
         u.obj.hash(&mut h);
         u.flags.hash(&mut h);
@@ -1283,7 +1417,7 @@ fn object_key(units: &[&Unit], tag: &str) -> PathBuf {
 /// Reached only when the archive made of them is missing, which is what makes
 /// the lock below rare: on a machine that has built this runtime once, every
 /// later build answers from the archive and never comes here at all.
-fn object_cache(cache: PathBuf, units: &[&Unit]) -> PathBuf {
+fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
     if units.iter().all(|u| cache.join(&u.obj).is_file()) {
         return cache;
     }
@@ -1383,7 +1517,8 @@ fn object_cache(cache: PathBuf, units: &[&Unit]) -> PathBuf {
             done(running.remove(0));
         }
         let u = units[i];
-        match Command::new(clang())
+        match tc
+            .command(u.cxx)
             .args(&u.flags)
             .args(vendor_include())
             .arg("-c")
@@ -2239,6 +2374,14 @@ OPTIONS
                   node's own --test-reporter (spec, tap, dot or junit),
                   --test-name-pattern, --test-only, --test-concurrency,
                   --test-timeout, --test-shard and --test-update-snapshots
+    --target <triple>
+                  build for another platform, which needs zig on the path: it
+                  carries that platform's headers and libc and clang carries
+                  neither. `<arch>-linux-gnu`, and pin the glibc where the
+                  machine it will run on is older, as in
+                  aarch64-linux-gnu.2.39. Any other triple is refused by name.
+                  Without it the build is this machine's own clang, which is
+                  what every gate measures and what is faster
     --release     build for shipping: -O3 and cross-module inlining. The
                   default is -O1 without either, which builds 7.8x faster and
                   measures the same at run time
