@@ -52,7 +52,7 @@ export * from "./math";
 // The frame loop. `frame` is the one to reach for; see `./loop.ts` for why it
 // is paced against the display rather than by a timer, and how it shares the
 // thread with promises and sockets.
-export { frame, requestAnimationFrame, frameLoop, setFps, fps } from "./loop";
+export { frame, requestAnimationFrame, frameLoop, setFps, setDisplayFps, fps } from "./loop";
 export type { FrameFn } from "./loop";
 
 export { window, MonitorInfo } from "./window";

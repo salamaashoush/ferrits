@@ -32,3 +32,13 @@ out=$("$BIN" run "$@" benchmarks/gfx/golden.ts 2>&1) || {
 # not this project's; what matters is the checks and the verdict.
 echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
 echo "$out" | grep -q '^golden: ok$'
+
+# And the frame loop, which is a claim about time rather than about pixels: a
+# window drawing at the display's rate while a socket, a timer and a fetch all
+# go on beside it. It fails where the loop starves any of them.
+out=$("$BIN" run "$@" examples/gfx/coexist.ts 2>&1) || {
+  echo "$out"
+  exit 1
+}
+echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
+echo "$out" | grep -q '^coexist: ok$'

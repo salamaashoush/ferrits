@@ -59,8 +59,14 @@ export type FrameFn = (dt: number) => void;
 
 // The frame deadline, in the same milliseconds `performance.now` counts.
 let nextFrame = 0;
-// Milliseconds a frame is allowed to take, or 0 for "as fast as it will go".
-let budget = 0;
+// Milliseconds a frame is allowed to take.
+//
+// Three states, not two. `-1` is "nothing has asked", which means the monitor's
+// own refresh rate and is the default; `0` is uncapped, which is what
+// `setFps(0)` means and what a benchmark wants; anything else is the interval.
+// It was two states first, and `setFps(0)` then quietly meant the display rate
+// while the documentation said it meant uncapped.
+let budget = -1;
 let queued: FrameFn[] = [];
 // The promise every caller of `frame` or `frameLoop` is waiting on. One, not
 // one each: they are all waiting for the same loop to end, and handing back a
@@ -68,8 +74,8 @@ let queued: FrameFn[] = [];
 // returned before the first frame had been drawn.
 let running: Promise<void> | null = null;
 
-/// Frames per second. `0` is uncapped; leaving it alone means the monitor's
-/// own refresh rate, read once the window is open.
+/// Frames per second. `0` is uncapped, which is what a benchmark wants; leave
+/// it alone for the monitor's own refresh rate, which is what a game wants.
 ///
 /// Not `setTargetFPS`, which is raylib's and makes `endDrawing` sleep: that
 /// sleep is inside the driver where the event loop cannot be pumped.
@@ -77,9 +83,15 @@ export function setFps(fps: number): void {
   budget = fps > 0 ? 1000 / fps : 0;
 }
 
-/// The rate frames are being paced at, which is the monitor's unless `setFps`
-/// said otherwise.
+/// Back to the monitor's rate, whatever `setFps` said.
+export function setDisplayFps(): void {
+  budget = -1;
+}
+
+/// The rate frames are being paced at: the monitor's unless `setFps` said
+/// otherwise, and `0` where it said uncapped.
 export function fps(): number {
+  if (budget === 0) return 0;
   return budget > 0 ? 1000 / budget : displayRate();
 }
 
@@ -98,6 +110,7 @@ function displayRate(): number {
 }
 
 function displayBudget(): number {
+  if (budget === 0) return 0;
   return budget > 0 ? budget : 1000 / displayRate();
 }
 

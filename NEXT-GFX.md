@@ -124,6 +124,22 @@ budget ran at four thousand with the physics standing still.
 `FLAG_VSYNC_HINT` is off by default for the first reason above. A program that
 wants the driver to pace it can still set it.
 
+`setFps` has **three** states and not two: unset is the monitor's rate, `0` is
+uncapped, and anything else is the interval. It was two first, and `setFps(0)`
+then quietly meant the display rate while the documentation said it meant
+uncapped. Measured on a 60 Hz display:
+
+```
+default       60.0 fps       the monitor's own rate, exactly
+setFps(240)  240   fps       4.17 ms, which setTimeout could not express
+setFps(0)     48,402 fps     as fast as the GPU will clear a window
+```
+
+And `examples/gfx/coexist.ts`, which is the claim rather than the rate: 60.0
+fps while a `setInterval(16)` fires 188 times against 187 expected and a
+`fetch` over a local socket completes in **0.2 ms**. A loop blocking in the
+swap would have answered that in a frame.
+
 ## Traps already paid for
 
 - **`takeScreenshot` inside a frame** sees the background colour and nothing
@@ -178,10 +194,6 @@ default build is sized for a demo.
 
 - **`GenImageFontAtlas` and `LoadFontData`**, the build-your-own-atlas path.
   Both need a contiguous `GlyphInfo *` that the boxing scheme does not produce.
-- **A golden-pixel gate.** node has no `tsllvm:gfx`, so `conformance.sh` cannot
-  see any of it. Rendering to a `Canvas` with no window on screen and hashing
-  the pixels is the gate this area is missing, and `benchmarks/gfx/` is where
-  it should go.
 - **Wayland natively.** GLFW's Wayland backend needs `wayland-scanner` and the
   protocol XML at build time, which is a code generator this project would have
   to carry and run. X11 through XWayland is what a Wayland session gives a

@@ -33,9 +33,10 @@ export interface WindowOptions {
   /// size. On a 4K screen at 200% this is the difference between crisp and not.
   highDpi?: boolean;
   fullscreen?: boolean;
-  /// Frames per second, or `0` for the monitor's own refresh rate, which is
-  /// the default. This is `./loop.ts`'s pacing and not raylib's `SetTargetFPS`,
-  /// which sleeps inside the driver where the event loop cannot be pumped.
+  /// Frames per second. Leave it out for the monitor's own refresh rate, which
+  /// is the default, or give `0` for uncapped. This is `./loop.ts`'s pacing and
+  /// not raylib's `SetTargetFPS`, which sleeps inside the driver where the
+  /// event loop cannot be pumped.
   fps?: number;
 }
 
