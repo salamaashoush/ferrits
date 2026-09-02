@@ -1089,16 +1089,24 @@ impl<'a> Infer<'a> {
                 let Ty::Class(name) = self.ty_at(m.object.node_id()).inner().clone() else {
                     return None;
                 };
-                let info = self.a.classes.get(&name)?;
-                if info.polymorphic {
-                    return None;
-                }
+                self.a.classes.get(&name)?;
                 // The written name is not the member a call to a method with
                 // type parameters of its own reaches; see `call_target`.
                 if self.a.call_target.contains_key(&(self.scope, c.node_id())) {
                     return None;
                 }
-                info.methods.get(m.property.name.as_str()).map(|s| s.ll_name.clone())
+                // The same question the builder asks before it emits a direct
+                // call: how many implementations of *this member* a receiver of
+                // this type could reach. A hierarchy is not the obstacle, an
+                // override is, and a widget library is a hierarchy in which
+                // almost nothing is overridden. Both halves read `method_impls`
+                // so neither can decide a call the other did not.
+                let member = VSlot::Method(m.property.name.as_str().to_string());
+                let impls = Self::method_impls(&self.a, &name, &member);
+                match impls.len() {
+                    1 => Some(impls[0].clone()),
+                    _ => None,
+                }
             }
             _ => None,
         }
