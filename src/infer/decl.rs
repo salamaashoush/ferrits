@@ -894,7 +894,7 @@ impl<'a> Infer<'a> {
         // Which interface extends which, collected while the bodies are read
         // and resolved afterwards: a base may be declared below the interface
         // that extends it, so nothing here can assume an order.
-        let mut bases: Vec<(u32, Vec<String>, Span)> = Vec::new();
+        let mut bases: Vec<(u32, Vec<&'a TSInterfaceHeritage<'a>>, Span)> = Vec::new();
         for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
             // The reservation `declare_types` made for an alias that names
             // itself. It has no `extends` and no merging to do, both of which
@@ -960,27 +960,12 @@ impl<'a> Infer<'a> {
             if d.extends.is_empty() {
                 continue;
             }
-            let mut names = Vec::new();
-            for h in &d.extends {
-                match (&h.type_name, &h.type_arguments) {
-                    (TSTypeName::IdentifierReference(id), None) => {
-                        names.push(id.name.as_str().to_string());
-                    }
-                    // A generic base needs the arguments bound before its
-                    // fields exist at all, which is `instantiate`'s job and
-                    // takes a type reference this clause is not one of.
-                    _ => self.err(
-                        h.span,
-                        "a base with type arguments is not supported here; \
-                         `interface B extends A` is",
-                    ),
-                }
-            }
-            bases.push((idx, names, d.span));
+            bases.push((idx, d.extends.iter().collect::<Vec<_>>(), d.span));
         }
-        for (idx, names, span) in &bases {
+        for (idx, clauses, span) in &bases {
             let mut seen = vec![*idx];
-            self.inherit(*idx, names, *span, file, &bases, &mut seen);
+            let clauses = clauses.clone();
+            self.inherit(*idx, &clauses, *span, file, &bases, &mut seen);
         }
     }
 
@@ -998,16 +983,38 @@ impl<'a> Infer<'a> {
     fn inherit(
         &mut self,
         idx: u32,
-        names: &[String],
+        clauses: &[&'a TSInterfaceHeritage<'a>],
         span: Span,
         file: usize,
-        bases: &[(u32, Vec<String>, Span)],
+        bases: &[(u32, Vec<&'a TSInterfaceHeritage<'a>>, Span)],
         seen: &mut Vec<u32>,
     ) {
         let mut fields = self.a.shapes[idx as usize].fields.clone();
         let own_keys = self.a.shapes[idx as usize].keys.clone();
         let mut keys: Vec<String> = Vec::new();
-        for name in names {
+        for h in clauses {
+            let TSTypeName::IdentifierReference(id) = &h.type_name else {
+                self.err(h.span, "a base has to name an interface");
+                continue;
+            };
+            let name = id.name.as_str().to_string();
+            let name = &name;
+            // A base carrying arguments has no fields until they are bound, so
+            // it is built rather than looked up. `instantiate` reserves its
+            // layout before it fills one, so a cycle through one answers the
+            // reservation rather than recurring, and its own bases are merged
+            // there. That is why this is the whole of the generic case.
+            if let Some(a) = &h.type_arguments {
+                let written: Vec<&'a TSType<'a>> = a.params.iter().collect();
+                let built = self.instantiate(name, h.span, &written, file as FileId);
+                let Ty::Shape(base) = *built.inner() else {
+                    self.err(h.span, format!("`{name}` is not an interface, so it is not a base"));
+                    continue;
+                };
+                let inherited = self.a.shapes[base as usize].clone();
+                Self::merge_base(self, &mut fields, &mut keys, &inherited, name, span);
+                continue;
+            }
             let Some(&base) = self.shape_by_name[file].get(name.as_str()) else {
                 self.err(span, format!("`{name}` is not an interface in this file"));
                 continue;
@@ -1018,32 +1025,14 @@ impl<'a> Infer<'a> {
             }
             // The base first, so that a chain three deep contributes the whole
             // of itself rather than the half it had reached.
-            if let Some((_, base_names, base_span)) = bases.iter().find(|(i, ..)| *i == base) {
+            if let Some((_, base_clauses, base_span)) = bases.iter().find(|(i, ..)| *i == base) {
                 seen.push(base);
-                let base_names = base_names.clone();
-                self.inherit(base, &base_names, *base_span, file, bases, seen);
+                let base_clauses = base_clauses.clone();
+                self.inherit(base, &base_clauses, *base_span, file, bases, seen);
                 seen.pop();
             }
             let inherited = self.a.shapes[base as usize].clone();
-            for f in &inherited.fields {
-                match fields.iter().find(|own| own.name == f.name) {
-                    Some(own) if own.ty != f.ty => self.err(
-                        span,
-                        format!(
-                            "`{}` is `{}` here and `{}` in `{name}`, and one layout has one \
-                             slot for a name",
-                            f.name, own.ty, f.ty
-                        ),
-                    ),
-                    Some(_) => {}
-                    None => fields.push(f.clone()),
-                }
-            }
-            for k in &inherited.keys {
-                if !keys.contains(k) {
-                    keys.push(k.clone());
-                }
-            }
+            Self::merge_base(self, &mut fields, &mut keys, &inherited, name, span);
         }
         for k in own_keys {
             if !keys.contains(&k) {
@@ -1054,6 +1043,51 @@ impl<'a> Infer<'a> {
         let sh = &mut self.a.shapes[idx as usize];
         sh.fields = fields;
         sh.keys = keys;
+    }
+
+    /// One base's fields and keys folded into what the interface has so far.
+    ///
+    /// A name in both has to be the same type, because one layout has one slot
+    /// for a name; TypeScript asks only that the two be compatible.
+    fn merge_base(
+        me: &mut Self,
+        fields: &mut Vec<Field>,
+        keys: &mut Vec<String>,
+        inherited: &Shape,
+        name: &str,
+        span: Span,
+    ) {
+        for f in &inherited.fields {
+            match fields.iter().find(|own| own.name == f.name) {
+                // A derived interface may say something narrower about a name
+                // the base already has, which is what `check: "less_than"`
+                // over `check: string` is and what TypeScript asks for: the
+                // member has to be assignable to the base's. One slot still
+                // holds it, so the layout question is whether the two are held
+                // the same way, and the answer is the derived type because it
+                // is the one every value of this interface has.
+                Some(own)
+                    if own.ty != f.ty
+                        && !(own.repr == f.repr && own.ty.assignable_to(&f.ty)) =>
+                {
+                    me.err(
+                        span,
+                        format!(
+                            "`{}` is `{}` here and `{}` in `{name}`, and one layout has one \
+                             slot for a name",
+                            f.name, own.ty, f.ty
+                        ),
+                    )
+                }
+                Some(_) => {}
+                None => fields.push(f.clone()),
+            }
+        }
+        for k in &inherited.keys {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
     }
 
     /// Whether every member of a signature list was written as a method,
@@ -1883,19 +1917,27 @@ impl<'a> Infer<'a> {
     /// instantiating again. That reservation is what makes
     /// `CommandDef<T>` holding a `Record<string, CommandDef<unknown>>`
     /// terminate.
-    fn instantiate(&mut self, name: &str, r: &'a TSTypeReference<'a>, home: FileId) -> Ty {
+    /// A generic alias or interface, instantiated for the arguments written
+    /// at a use.
+    ///
+    /// The span and the arguments are parameters rather than a type reference,
+    /// because an `extends` clause is the other syntax for the same thing and
+    /// is not a `TSTypeReference`.
+    fn instantiate(
+        &mut self,
+        name: &str,
+        span: Span,
+        written: &[&'a TSType<'a>],
+        home: FileId,
+    ) -> Ty {
         // The tables are the declaring file's and the arguments are this
         // file's. `bind_type_args` already keeps those apart, resolving a
         // default or a constraint in `g.file` and what was written at the use
         // wherever it was written.
         let file = home as usize;
-        let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
-            Some(a) => a.params.iter().collect(),
-            None => Vec::new(),
-        };
 
         if let Some(g) = self.generic_aliases[file].get(name).cloned() {
-            let Some(args) = self.bind_type_args(r.span, name, g.file, &g.params, &written)
+            let Some(args) = self.bind_type_args(span, name, g.file, &g.params, written)
             else {
                 return Ty::Num;
             };
@@ -1954,7 +1996,7 @@ impl<'a> Infer<'a> {
             }
             if self.alias_depth + 1 >= ALIAS_DEPTH {
                 self.err(
-                    r.span,
+                    span,
                     format!(
                         "`{name}` expands into itself: a generic alias is a rewrite \
                          rather than a layout, so one that names itself has no answer \
@@ -1977,7 +2019,7 @@ impl<'a> Infer<'a> {
         };
         let params: Vec<crate::infer::TypeParam<'a>> =
             d.type_parameters.as_ref().map(|ps| type_params_of(ps)).unwrap_or_default();
-        let Some(args) = self.bind_type_args(r.span, name, from, &params, &written) else {
+        let Some(args) = self.bind_type_args(span, name, from, &params, written) else {
             return Ty::Num;
         };
         let key: Vec<Ty> =
@@ -1990,7 +2032,7 @@ impl<'a> Infer<'a> {
             return self.a.shape_ty(*i);
         }
         if self.type_params.len() > 32 {
-            self.err(r.span, format!("`{name}` instantiates itself without end"));
+            self.err(span, format!("`{name}` instantiates itself without end"));
             return Ty::Num;
         }
         let idx = self.a.shapes.len() as u32;
@@ -2005,19 +2047,32 @@ impl<'a> Infer<'a> {
         });
         self.instantiations.insert(id.clone(), idx);
         self.a.shape_origin.insert(idx, (name.to_string(), id.2));
-        if !d.extends.is_empty() {
-            self.err(d.span, "interface `extends` is not supported");
-        }
         // The body names types in its own file's scope, which is not the
         // scope of whoever wrote the arguments.
         let save = self.file;
         self.file = from;
         self.type_params.push(args);
+        // The bases, resolved here rather than refused. Inside the scope the
+        // arguments were pushed into, because `interface Check<T> extends
+        // Base<T>` binds its own `T` into the base, which is the whole reason
+        // a generic base could not be read in the declaration pass beside the
+        // plain ones: the arguments do not exist until there is a use.
+        let inherited = self.inherited_fields(&d.extends, from);
         let value = self.index_value(&d.body.body);
         let built = match value {
             Some(v) => Some(Ty::Dict(Box::new(v))),
             None => {
-                let mut fields = self.signature_fields(&d.body.body);
+                let own = self.signature_fields(&d.body.body);
+                // The base first, which is the order the declaration reads in
+                // and the order `{ ...base, ...own }` enumerates in. A name
+                // the derived interface declares again is the derived one's.
+                let mut fields = inherited;
+                for f in own {
+                    match fields.iter().position(|b: &Field| b.name == f.name) {
+                        Some(i) => fields[i] = f,
+                        None => fields.push(f),
+                    }
+                }
                 let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
                 fields.sort_by(layout_cmp);
                 let sh = &mut self.a.shapes[idx as usize];
@@ -2029,6 +2084,53 @@ impl<'a> Infer<'a> {
         self.type_params.pop();
         self.file = save;
         built.unwrap_or_else(|| self.a.shape_ty(idx))
+    }
+
+    /// The fields an `extends` clause list contributes, in the order written.
+    ///
+    /// Read as types rather than looked up by name, which is what lets a base
+    /// carry arguments and lets one live in another file: `$ZodCheck<T>` and an
+    /// imported `$ZodType` are both a type reference and neither is a name in
+    /// this file's interface table. A clause that does not resolve to a layout
+    /// contributes nothing and says so once.
+    fn inherited_fields(
+        &mut self,
+        extends: &'a [TSInterfaceHeritage<'a>],
+        home: FileId,
+    ) -> Vec<Field> {
+        let mut out: Vec<Field> = Vec::new();
+        for h in extends {
+            let TSTypeName::IdentifierReference(id) = &h.type_name else {
+                self.err(h.span, "a base has to name an interface");
+                continue;
+            };
+            let written: Vec<&'a TSType<'a>> = match &h.type_arguments {
+                Some(a) => a.params.iter().collect(),
+                None => Vec::new(),
+            };
+            let base = if written.is_empty() {
+                match self.shape_by_name[home as usize].get(id.name.as_str()) {
+                    Some(i) => self.a.shape_ty(*i),
+                    None => self.instantiate(id.name.as_str(), h.span, &written, home),
+                }
+            } else {
+                self.instantiate(id.name.as_str(), h.span, &written, home)
+            };
+            let Ty::Shape(bi) = *base.inner() else {
+                self.err(
+                    h.span,
+                    format!("`{}` is not an interface, so it is not a base", id.name),
+                );
+                continue;
+            };
+            for f in self.a.shapes[bi as usize].fields.clone() {
+                match out.iter().position(|b: &Field| b.name == f.name) {
+                    Some(i) => out[i] = f,
+                    None => out.push(f),
+                }
+            }
+        }
+        out
     }
 
     /// The arguments a use gives a generic declaration, filled out with the
@@ -2753,7 +2855,11 @@ impl<'a> Infer<'a> {
             if self.generic_aliases[file].contains_key(&n)
                 || self.generic_shapes[file].contains_key(&n)
             {
-                return self.instantiate(&n, r, home);
+                let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
+                    Some(a) => a.params.iter().collect(),
+                    None => Vec::new(),
+                };
+                return self.instantiate(&n, r.span, &written, home);
             }
             if let Some(k) = self.a.enum_scope[file].get(&n) {
                 return self.a.enums[k].ty();
