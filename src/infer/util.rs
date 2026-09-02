@@ -37,10 +37,14 @@ impl<'a> Infer<'a> {
     /// table knows all three. Saying which turns an error a reader has to
     /// investigate into one they can act on.
     ///
-    /// It answers `Ty::Never` rather than `Ty::Num` so that the name does not
-    /// then produce a second error at every use. A `number` that is not one is
-    /// how `serve` reported four errors of which three were about `number`,
-    /// and only the first was real.
+    /// It answers `Ty::Error` so that the name does not then produce a second
+    /// error at every use. A `number` that is not one is how `serve` reported
+    /// four errors of which three were about `number`, and only the first was
+    /// real. `Ty::Never` was the answer between those two and absorbs half of
+    /// it: nothing is a `never`, so it goes anywhere a value is wanted, and it
+    /// is still a type a program writes, so `throw` and `if` and `keyof` each
+    /// have something to say about one. Hono's four `throw PATH_ERROR`s
+    /// reported six sites that way.
     pub(super) fn undefined(&mut self, span: Span, name: &str) -> Ty {
         if let Some(module) = crate::api::exported_by(name) {
             self.err(
@@ -49,7 +53,7 @@ impl<'a> Infer<'a> {
                     "`{name}` is not defined. It is `node:{module}`'s: `import {{ {name} }} from \"node:{module}\"`"
                 ),
             );
-            return Ty::Never;
+            return Ty::Error;
         }
         if crate::api::has_surface(name) {
             self.err(
@@ -58,7 +62,7 @@ impl<'a> Infer<'a> {
                     "`{name}` is a type here rather than a value: there is no `{name}` to call or read, only values that are one"
                 ),
             );
-            return Ty::Never;
+            return Ty::Error;
         }
         // A misspelling, where something in the table is close enough that
         // naming it is a help rather than a guess. One edit in three
@@ -86,7 +90,7 @@ impl<'a> Infer<'a> {
             Some((_, c)) => self.err(span, format!("`{name}` is not defined. Did you mean `{c}`?")),
             None => self.err(span, format!("`{name}` is not defined")),
         }
-        Ty::Never
+        Ty::Error
     }
 
     /// Runs a pass over every file in dependency order. `file` is what the

@@ -1328,7 +1328,12 @@ impl<'a> Infer<'a> {
             Statement::ThrowStatement(t) => {
                 let ty = self.tc_expr(&t.argument, None);
                 if !ty.is_ptr() {
-                    self.err(t.span, format!("cannot throw a `{}`; throw an object", self.a.show(&ty)));
+                    if ty != Ty::Error {
+                        self.err(
+                            t.span,
+                            format!("cannot throw a `{}`; throw an object", self.a.show(&ty)),
+                        );
+                    }
                 }
             }
             Statement::TryStatement(t) => {
@@ -1465,7 +1470,9 @@ impl<'a> Infer<'a> {
     pub(super) fn tc_cond(&mut self, e: &'a Expression<'a>) {
         let t = self.tc_expr(e, None);
         if !(matches!(t, Ty::Bool | Ty::Num | Ty::Str) || t.is_opt() || t.is_ptr()) {
-            self.err(e.span(), format!("`{}` is not usable as a condition", self.a.show(&t)));
+            if t != Ty::Error {
+                self.err(e.span(), format!("`{}` is not usable as a condition", self.a.show(&t)));
+            }
         }
     }
 

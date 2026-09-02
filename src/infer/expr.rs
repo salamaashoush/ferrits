@@ -680,7 +680,12 @@ impl<'a> Infer<'a> {
                 }
                 let lt = self.tc_expr(&l.left, hint);
                 if !(matches!(lt, Ty::Bool | Ty::Num | Ty::Str) || lt.is_opt() || lt.is_ptr()) {
-                    self.err(l.left.span(), format!("`{}` is not usable as a condition", self.a.show(&lt)));
+                    if lt != Ty::Error {
+                        self.err(
+                            l.left.span(),
+                            format!("`{}` is not usable as a condition", self.a.show(&lt)),
+                        );
+                    }
                 }
                 // The left operand of `??` and the true branch of `||` have
                 // already been tested, so the result cannot be nullish there.
@@ -2480,6 +2485,10 @@ impl<'a> Infer<'a> {
             // again at every use is how one undefined name produced four
             // errors, three of them about the recovery type.
             (Ty::Never, _) => Ty::Never,
+            // The same, for a construct already refused. It answers itself so
+            // that a declaration nobody could resolve reports once rather than
+            // at every read of the name it bound.
+            (Ty::Error, _) => Ty::Error,
             (t, _) => {
                 self.err(m_span, format!("`{}` has no property `{prop}`", self.a.show(t)));
                 Ty::Num

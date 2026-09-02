@@ -3071,13 +3071,13 @@ impl<'a> Infer<'a> {
             // again at every use is how one undefined name produced four
             // errors, three of them about the recovery type rather than about
             // anything the program wrote.
-            if matches!(recv, Ty::Never) {
+            if matches!(recv, Ty::Never | Ty::Error) {
                 for a in &c.arguments {
                     if let Some(e) = a.as_expression() {
                         self.tc_expr(e, None);
                     }
                 }
-                return Ty::Never;
+                return recv;
             }
 
             // Methods whose result type comes from a callback have to type the
@@ -3901,17 +3901,24 @@ impl<'a> Infer<'a> {
         // reported for. Reporting a second here is how one undefined name
         // produced four errors, three of them about the recovery type rather
         // than about anything the program wrote.
-        if matches!(callee.inner(), Ty::Never) {
+        if matches!(callee.inner(), Ty::Never | Ty::Error) {
             for a in &c.arguments {
                 if let Some(e) = a.as_expression() {
                     self.tc_expr(e, None);
                 }
             }
-            return Ty::Never;
+            // The callee's own answer, so a call on something already refused
+            // stays refused rather than becoming a `never` the next operation
+            // has something to say about: `throw Symbol()` reported that the
+            // `Symbol` was not a value and then that a `never` cannot be
+            // thrown, and only the first was the program's.
+            return callee.inner().clone();
         }
         let Ty::Fn(ft) = callee.inner().clone() else {
-            self.err(c.span, format!("`{callee}` is not callable"));
-            return Ty::Num;
+            if *callee.inner() != Ty::Error {
+                self.err(c.span, format!("`{callee}` is not callable"));
+            }
+            return Ty::Error;
         };
         // `f?.(x)` is the callee itself being the optional link, so a nullish
         // one is the answer rather than an error, and the answer is then
