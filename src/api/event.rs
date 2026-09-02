@@ -291,6 +291,10 @@ pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event) -> Ty {
             self.0.sum_of(&members).map_or(Ty::Void, Ty::Sum)
         }
         fn settled_union(&mut self, v: Ty) -> Ty { v }
+        // A listener's parameters are the event's, so neither the receiver nor
+        // what an argument proves is a question any of them asks.
+        fn recv(&self) -> &Ty { &Ty::Void }
+        fn proves(&self, _: usize) -> Option<Ty> { None }
     }
     let mut r = Built(a);
     Ty::Fn(Box::new(crate::ty::FnTy { params: (e.params)(&mut r), ret: Ty::Void }))

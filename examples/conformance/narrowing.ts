@@ -202,4 +202,42 @@ const rich = new Rich();
 console.log(carried(rich), carried(new Message()));
 rich.payload = "abcd";
 console.log(carried(rich));
+
+// A predicate handed to `filter`, which is the one place a guard proves
+// something about a value nobody wrote down. `tsc` answers `string[]` here and
+// this answered the `(string | number)[]` it was called on, so the program
+// below type-checked there and not here, which the contract calls a bug in the
+// same way as the reverse.
+function isText(v: string | number): v is string {
+  return typeof v === "string";
+}
+function isCount(v: string | number): v is number {
+  return typeof v === "number";
+}
+const mixedValues: (string | number)[] = ["a", 1, "bb", 22, "ccc"];
+console.log(mixedValues.filter(isText).map((s) => s.toUpperCase()).join(","));
+console.log(mixedValues.filter(isCount).map((n) => n * 2).join(","));
+
+// The same over an `unknown`, whose members are the six the box records.
+function isWord(v: unknown): v is string {
+  return typeof v === "string";
+}
+const anything: unknown[] = ["x", 1, true, "yy"];
+console.log(anything.filter(isWord).map((s) => s.length).join(","));
+
+// A callback that is not a guard leaves the type alone, and so does a class
+// hierarchy: a subclass sits in a base's slot unchanged, so there is no tag to
+// come out from under.
+console.log(mixedValues.filter((v) => typeof v === "string").length);
+class Shape2 {
+  sides: number = 0;
+}
+class Square extends Shape2 {
+  override sides: number = 4;
+}
+function isSquare(s: Shape2): s is Square {
+  return s instanceof Square;
+}
+const shapes: Shape2[] = [new Shape2(), new Square(), new Square()];
+console.log(shapes.filter(isSquare).length, shapes.filter(isSquare)[0]?.sides);
 export {};

@@ -181,6 +181,18 @@ pub trait Ret {
     fn intern_sum(&mut self, members: Vec<Ty>) -> Ty;
     /// The union `allSettled` answers an array of.
     fn settled_union(&mut self, value: Ty) -> Ty;
+    /// What the method was called on, or `void` where it was called on
+    /// nothing: a static and a module function have no receiver.
+    fn recv(&self) -> &Ty;
+    /// What a `true` from the function at argument `n` proves about its first
+    /// parameter, where that function declares a type predicate.
+    ///
+    /// `xs.filter(isStr)` is what wanted it. Neither the argument's type nor
+    /// its name says that `isStr` is a guard: the predicate travels on the
+    /// signature, the binding or the class table depending on how the function
+    /// was written, and this is the one question a rule has to ask of all
+    /// three at once.
+    fn proves(&self, n: usize) -> Option<Ty>;
 }
 
 /// The result as a function of what was written at the call.

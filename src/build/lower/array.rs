@@ -1080,19 +1080,33 @@ impl<'a> Builder<'a> {
                         self.terminate(Term::Goto(after));
                     }
                     "filter" => {
+                        // The kept element goes in at the answer's own element
+                        // type, which a callback declaring `v is T` makes
+                        // narrower than the receiver's: what comes out from
+                        // under the tag is the member, and copying the eight
+                        // bytes of the cell instead would put a tagged pointer
+                        // in an array whose release reads it as the member.
                         let slot = self.slot_temp(
-                            elem_ty.clone(),
-                            elem_repr,
+                            out_elem.clone(),
+                            out_repr,
                             &Operand::Copy(Place::Local(out)),
                         );
                         let call = self.rt_call(
                             "ts_array_push_slot",
                             vec![Operand::Copy(Place::Local(out))],
+                            out_elem.clone(),
+                            out_repr,
+                        );
+                        let (kept, kt, kr) = self.convert(
+                            RValue::Use(item),
                             elem_ty,
                             elem_repr,
+                            &out_elem,
+                            out_repr,
                         );
+                        let kept = self.materialise(kept, kt, kr);
                         self.emit(StmtKind::Assign(Place::Local(slot), call));
-                        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(item)));
+                        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(kept)));
                         self.terminate(Term::Goto(after));
                     }
                     "some" | "every" => {

@@ -17,6 +17,14 @@ struct RetCtx<'x, 'a> {
     /// rather than from the types, because a literal is typed `string` unless
     /// something asked for the narrower type.
     names: Vec<Option<String>>,
+    /// What the method was called on. `void` where nothing was: a static and a
+    /// module function have no receiver, and a rule that needs one says so.
+    recv: Ty,
+    /// What a `true` from each argument proves, where that argument is a
+    /// function declaring a type predicate. Read from the source for the same
+    /// reason the names are: which of three places carries the guard depends
+    /// on how the function was written, not on its type.
+    proves: Vec<Option<Ty>>,
 }
 
 /// The name an expression writes: itself where it is a string, or its `name`
@@ -64,6 +72,12 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     }
     fn settled_union(&mut self, value: Ty) -> Ty {
         self.inf.settled_union(value)
+    }
+    fn recv(&self) -> &Ty {
+        &self.recv
+    }
+    fn proves(&self, n: usize) -> Option<Ty> {
+        self.proves.get(n).cloned().flatten()
     }
 }
 use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON, UNDEFINED_JSON};
@@ -741,7 +755,14 @@ impl<'a> Infer<'a> {
         // parameters is a record and a record is interned rather than named.
         let want = {
             let mut cx =
-                RetCtx { inf: self, args: Vec::new(), type_args: Vec::new(), names: Vec::new() };
+                RetCtx {
+                    inf: self,
+                    args: Vec::new(),
+                    type_args: Vec::new(),
+                    names: Vec::new(),
+                    recv: Ty::Void,
+                    proves: Vec::new(),
+                };
             crate::api::event::listener_ty(&mut cx, ev)
         };
         if let Some(e) = c.arguments[1].as_expression() {
@@ -2314,12 +2335,43 @@ impl<'a> Infer<'a> {
         m: &'static crate::api::Member,
         c: &'a CallExpression<'a>,
     ) -> Option<Ty> {
+        self.ret_rule_on(m, c, &Ty::Void)
+    }
+
+    /// The same, for a method, whose rule may need what it was called on.
+    /// `filter` is the one: what it answers is the receiver's own type unless
+    /// the callback proves something narrower.
+    pub(super) fn ret_rule_on(
+        &mut self,
+        m: &'static crate::api::Member,
+        c: &'a CallExpression<'a>,
+        recv: &Ty,
+    ) -> Option<Ty> {
         let rule = m.ret_from?;
+        // A callback is typed against what the member declares it takes, or a
+        // lambda written at the call has nothing to infer its parameters from.
+        //
+        // Two limits on that. Only a callback: every other argument is typed
+        // without a hint, which is what keeps a string literal narrow enough
+        // for `written_name` to read the name out of it. And only where the
+        // callback's declared *result* says something, because `_` there is
+        // the table saying it has nothing true to write, and a rule reading
+        // what the body answers would be handed the `void` the hint imposed:
+        // `als.run(store, () => n)` is what that broke.
+        let want = (m.params)(recv);
+        let hinted = |t: &Ty| match t {
+            Ty::Fn(f) => f.ret != Ty::Void,
+            _ => false,
+        };
         let args: Vec<Ty> = c
             .arguments
             .iter()
             .filter_map(|a| a.as_expression())
-            .map(|e| self.tc_expr(e, None))
+            .enumerate()
+            .map(|(i, e)| {
+                let hint = want.get(i).filter(|t| hinted(t)).cloned();
+                self.tc_expr(e, hint.as_ref())
+            })
             .collect();
         let type_args = match &c.type_arguments {
             Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
@@ -2331,8 +2383,19 @@ impl<'a> Infer<'a> {
             .filter_map(|a| a.as_expression())
             .map(written_name)
             .collect();
+        let proves: Vec<Option<Ty>> = c
+            .arguments
+            .iter()
+            .filter_map(|a| a.as_expression())
+            .map(|e| {
+                self.callee_predicate(e)
+                    .filter(|p| !p.asserts && !p.bare && p.param == 0)
+                    .map(|p| p.ty)
+            })
+            .collect();
         let answer = {
-            let mut cx = RetCtx { inf: self, args, type_args, names };
+            let mut cx =
+                RetCtx { inf: self, args, type_args, names, recv: recv.clone(), proves };
             rule(&mut cx)
         };
         Some(match answer {
@@ -2358,6 +2421,8 @@ impl<'a> Infer<'a> {
                 args: Vec::new(),
                 type_args: Vec::new(),
                 names: Vec::new(),
+                recv: Ty::Void,
+                proves: Vec::new(),
             };
             rule(&mut cx)
         };
@@ -3322,7 +3387,7 @@ impl<'a> Infer<'a> {
                 // what it answers is what the rule computes. The static half
                 // and the module half both consult this and the method half
                 // did not, so `socket.address()` typed as `void`.
-                if let Some(t) = self.ret_rule(member, c) {
+                if let Some(t) = self.ret_rule_on(member, c, &recv) {
                     return if make_opt { t.opt() } else { t };
                 }
                 let n = c.arguments.len();

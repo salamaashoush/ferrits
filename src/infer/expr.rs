@@ -3058,7 +3058,7 @@ impl<'a> Infer<'a> {
     /// Three shapes carry one: a `function` declaration, whose `FnSig` holds
     /// it; a closure in a variable, where the binding does; and a method,
     /// where the class's own table does.
-    fn callee_predicate(&mut self, callee: &'a Expression<'a>) -> Option<Predicate> {
+    pub(super) fn callee_predicate(&mut self, callee: &'a Expression<'a>) -> Option<Predicate> {
         match callee {
             Expression::Identifier(id) => {
                 if let Some(p) =

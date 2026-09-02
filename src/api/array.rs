@@ -63,11 +63,37 @@ members! {
             Lower::Custom(crate::build::lower::array::method);
 
         fn forEach((Fn(Elem, Num) -> Void)) -> Void = Lower::Custom(crate::build::lower::array::method);
-        fn filter((Fn(Elem, Num) -> Bool)) -> Self = Lower::Custom(crate::build::lower::array::method);
+        fn filter((Fn(Elem, Num) -> Bool)) -> _ from filter_ty =
+            Lower::Custom(crate::build::lower::array::method);
         fn findIndex((Fn(Elem, Num) -> Bool)) -> Num = Lower::Custom(crate::build::lower::array::method);
         fn findLastIndex((Fn(Elem, Num) -> Bool)) -> Num = Lower::Custom(crate::build::lower::array::method);
         fn some((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
         fn every((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
         opt0 sort((Fn(Elem, Elem) -> Num)) -> Self = Lower::Custom(crate::build::lower::array::method);
     }
+}
+
+/// `xs.filter(p)`, which is the receiver's own type unless `p` says otherwise.
+///
+/// A callback declaring `v is T` proves `T` of every element it kept, which is
+/// what `tsc` answers and what makes `xs.filter(isStr)` a `string[]` rather
+/// than the `(string | number)[]` it was called on. Rejecting that program is a
+/// bug in the same way accepting one `tsc` rejects is.
+///
+/// Only where the proved type is a member of what the array holds. A predicate
+/// about something else entirely is not a narrowing of this array, and
+/// answering an array of it would be a lie about what the payload contains.
+fn filter_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let recv = r.recv().clone();
+    let Ty::Array(elem) = recv.inner() else { return Ok(recv) };
+    let Some(proved) = r.proves(0) else { return Ok(recv) };
+    // Only where the elements are tagged. A class hierarchy is not: a
+    // `Derived` sits in a `Base` slot unchanged, so narrowing the array's type
+    // would say the payload is something the release reads differently while
+    // nothing about the bytes moved.
+    let tagged = matches!(elem.inner(), Ty::Sum(_) | Ty::Unknown);
+    if !tagged || proved == **elem {
+        return Ok(recv);
+    }
+    Ok(Ty::Array(Box::new(proved)))
 }
