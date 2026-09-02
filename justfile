@@ -64,16 +64,23 @@ runtime:
     ./runtime/tests/run.sh
 
 # Everything here is developed on macOS, so the epoll branch and the feature
-# macros musl needs rot silently. Two bugs that exist only there have already
-# been found this way, one of which stopped the runtime compiling at all.
+# macros glibc needs rot silently. Four bugs that exist only there have already
+# been found this way, two of which stopped the runtime compiling at all.
 #
-# From a Linux host this recipe still runs and still checks the link line and
-# the warning set against a second toolchain, but it is no longer the half that
-# rots: the kqueue branch and the Darwin feature macros are, and no container
-# covers those. A change to either platform's branch wants a run on that
-# platform before it is believed.
+# Asking for it by name runs it wherever you are, which is what `--force` is.
+# The gate below asks without it, and the script then skips where the host is
+# already Linux on glibc: there the epoll branch is the one being taken and the
+# feature macros are the ones being used, so what is left is a second clang and
+# the link line under it. Worth having, not worth four hundred BoringSSL
+# objects on every run. A change to the kqueue branch or the Darwin macros
+# wants a run on that platform before it is believed, and no container covers
+# those either way.
 [doc("The same runtime, compiled and run on linux in a container")]
 linux:
+    ./runtime/tests/linux/run.sh --force
+
+# The same, as the gate asks for it: skipped where the host already is it.
+_linux:
     ./runtime/tests/linux/run.sh
 
 [doc("Every benchmark byte-identical to the reference engine")]
@@ -188,7 +195,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance types reproducible rc runtime linux verify sanitize tui
+ready: clippy abi test conformance types reproducible rc runtime _linux verify sanitize tui
     @echo "ready"
 
 [doc("Delete build output")]

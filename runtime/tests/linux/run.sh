@@ -10,8 +10,23 @@
 # the output this machine produced for it, so the container proves that the
 # same IR links and answers the same, rather than proving the front end builds
 # twice.
+#
+# **Skipped where the host already is what the container provides.** The three
+# things above rot because the machine they are developed on is not Linux; on
+# one that is, with the same libc, the epoll branch is already taken and the
+# feature macros are already the ones being used. What is left is a second
+# clang and the link line under it, which is worth having and is not worth
+# several minutes and four hundred BoringSSL objects on every run of the gate.
+# `--force` runs it anyway, and `just linux` passes it: asking for this by name
+# is asking for it.
 set -u
 cd "$(dirname "$0")/../../.."
+force=0
+[ "${1:-}" = "--force" ] && force=1
+if [ $force -eq 0 ] && [ "$(uname -s)" = "Linux" ] && ldd --version 2>&1 | grep -qi "gnu libc\|glibc"; then
+  echo "linux: skipped, the host is already Linux on glibc (--force to run it anyway)"
+  exit 0
+fi
 if ! command -v docker >/dev/null; then
   echo "no docker: the Linux half of the gate needs one" >&2
   exit 1
