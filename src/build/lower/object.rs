@@ -15,6 +15,9 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
+        if prop == "hasOwn" {
+            return self.object_has_own(c, ty, repr);
+        }
         // The same list under the other name; see the note in `src/api/object.rs`.
         let prop = if prop == "getOwnPropertyNames" { "keys" } else { prop };
         let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
@@ -100,44 +103,8 @@ impl<'a> Builder<'a> {
             .filter_map(|k| shape.fields.iter().position(|f| &f.name == k))
             .collect();
         if prop == "keys" {
-            // Where the layout records which properties were written, the
-            // answer is not a constant: `Object.keys({ y: 2 } as { x?: number;
-            // y: number })` is `["y"]`, and only the object knows. Everything
-            // else keeps the constant array, which is most objects.
-            let owner = FieldOwner::Shape(idx);
-            if self.presence_of(&owner).is_some() {
-                let Some(base) = o.local() else {
-                    return err(self.file, c.span, "this object is not supported yet in the MIR builder");
-                };
-                let arr = self.into_temp(
-                    RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: vec![] },
-                    ty.clone(),
-                    Repr::F64,
-                );
-                for &i in &order {
-                    let name = self.intern(&shape.fields[i].name);
-                    let name = Operand::Const(Const::Str(name));
-                    let Some(cond) = self.is_present(base, &owner, i as u32) else { continue };
-                    let then_b = self.fresh();
-                    let join = self.fresh();
-                    self.terminate(Term::If { cond, then: then_b, else_: join });
-                    self.start(then_b);
-                    self.push_onto(&arr, name, &Ty::Str);
-                    self.terminate(Term::Goto(join));
-                    self.start(join);
-                }
-                return Ok((RValue::Use(arr), ty, Repr::F64));
-            }
-            let mut items = Vec::new();
-            for &i in &order {
-                let s = self.intern(&shape.fields[i].name);
-                items.push(Operand::Const(Const::Str(s)));
-            }
-            return Ok((
-                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
-                ty,
-                Repr::F64,
-            ));
+            let rv = self.shape_keys(&o, idx, &order, &shape, ty.clone(), c.span)?;
+            return Ok((rv, ty, Repr::F64));
         }
         let Some(base) = o.local() else {
             return err(self.file, c.span, "this object is not supported yet in the MIR builder");
@@ -268,6 +235,150 @@ impl<'a> Builder<'a> {
             ),
         }
     }
+
+    /// `Object.hasOwn(o, k)`.
+    ///
+    /// Three answers, and which one depends on what the layout can say. A
+    /// record is a table and answers at run time. A layout that records which
+    /// of its properties were written answers from that word. Everything else
+    /// is decided here: the field list is fixed, so a name written out is a
+    /// constant and a name computed is a search of a constant list.
+    fn object_has_own(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (Some(oe), Some(ke)) = (
+            c.arguments.first().and_then(|a| a.as_expression()),
+            c.arguments.get(1).and_then(|a| a.as_expression()),
+        ) else {
+            return err(self.file, c.span, "`Object.hasOwn` takes an object and a property name");
+        };
+        let (rv, at, ar) = self.expr(oe)?;
+        let o = self.materialise(rv, at.clone(), ar);
+        if let Ty::Dict(_) = at.inner() {
+            let (krv, kt, kr) = self.expr_as(ke, &Ty::Str, Repr::F64)?;
+            let key = self.materialise(krv, kt, kr);
+            let (kn, ks) = self.map_key(key, &Ty::Str);
+            let slot = self.into_temp(
+                self.rt_call_args("ts_map_slot", vec![o, kn, ks]),
+                Ty::Undef,
+                Repr::F64,
+            );
+            self.used_rt.insert("ts_map_slot");
+            return Ok((
+                RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            ));
+        }
+        let Ty::Shape(idx) = at.inner().clone() else {
+            return err(
+                self.file,
+                c.span,
+                format!("`Object.hasOwn` over {at} is not supported yet in the MIR builder"),
+            );
+        };
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(self.file, c.span, "unknown object layout");
+        };
+        let owner = FieldOwner::Shape(idx);
+        // A name written out picks the field here, and the only thing left to
+        // ask is whether this object was given one.
+        if let Expression::StringLiteral(lit) = ke {
+            let Some(i) = shape.fields.iter().position(|f| f.name == lit.value.as_str()) else {
+                return Ok((
+                    RValue::Use(Operand::Const(Const::Bool(false))),
+                    Ty::Bool,
+                    Repr::Int,
+                ));
+            };
+            let Some(base) = o.local() else {
+                return err(self.file, c.span, "this object is not supported yet in the MIR builder");
+            };
+            return match self.is_present(base, &owner, i as u32) {
+                Some(cond) => Ok((RValue::Use(cond), Ty::Bool, Repr::Int)),
+                None => Ok((
+                    RValue::Use(Operand::Const(Const::Bool(true))),
+                    Ty::Bool,
+                    Repr::Int,
+                )),
+            };
+        }
+        // A computed name is the same question asked of the list `Object.keys`
+        // answers, which is where the enumeration order and the presence word
+        // are already handled. The object was evaluated once, above, and the
+        // list is built from that value rather than from the expression again.
+        if shape.key_conflict {
+            return err(
+                self.file,
+                c.span,
+                "`Object.hasOwn` needs one property order, and this layout was written with more than one",
+            );
+        }
+        let order: Vec<usize> = shape
+            .keys
+            .iter()
+            .filter_map(|k| shape.fields.iter().position(|f| &f.name == k))
+            .collect();
+        let list_ty = Ty::Array(Box::new(Ty::Str));
+        let list = self.shape_keys(&o, idx, &order, &shape, list_ty.clone(), c.span)?;
+        let list = self.materialise(list, list_ty, Repr::F64);
+        let (krv, kt, kr) = self.expr_as(ke, &Ty::Str, Repr::F64)?;
+        let key = self.materialise(krv, kt, kr);
+        let rv = self.rt_call("ts_str_array_has", vec![list, key], Ty::Bool, Repr::Int);
+        let _ = (ty, repr);
+        Ok((rv, Ty::Bool, Repr::Int))
+    }
+
+    /// The names a layout enumerates, in JavaScript's order.
+    ///
+    /// Where the layout records which properties were written, the answer is
+    /// not a constant: `Object.keys({ y: 2 } as { x?: number; y: number })` is
+    /// `["y"]`, and only the object knows. Everything else keeps the constant
+    /// array, which is most objects.
+    fn shape_keys(
+        &mut self,
+        o: &Operand,
+        idx: u32,
+        order: &[usize],
+        shape: &crate::infer::Shape,
+        ty: Ty,
+        span: Span,
+    ) -> R<RValue> {
+        let owner = FieldOwner::Shape(idx);
+        if self.presence_of(&owner).is_some() {
+            let Some(base) = o.local() else {
+                return err(self.file, span, "this object is not supported yet in the MIR builder");
+            };
+            let arr = self.into_temp(
+                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: vec![] },
+                ty,
+                Repr::F64,
+            );
+            for &i in order {
+                let name = self.intern(&shape.fields[i].name);
+                let name = Operand::Const(Const::Str(name));
+                let Some(cond) = self.is_present(base, &owner, i as u32) else { continue };
+                let then_b = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond, then: then_b, else_: join });
+                self.start(then_b);
+                self.push_onto(&arr, name, &Ty::Str);
+                self.terminate(Term::Goto(join));
+                self.start(join);
+            }
+            return Ok(RValue::Use(arr));
+        }
+        let mut items = Vec::new();
+        for &i in order {
+            let s = self.intern(&shape.fields[i].name);
+            items.push(Operand::Const(Const::Str(s)));
+        }
+        Ok(RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items })
+    }
+
 }
 
 pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

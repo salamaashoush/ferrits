@@ -32,3 +32,23 @@ const rec = { b: 1, a: 2, c: 3 };
 console.log(Object.getOwnPropertyNames(rec).join(","));
 console.log(Object.keys(rec).join(","));
 console.log(Object.getOwnPropertyNames(rec).length === Object.keys(rec).length);
+
+// `Object.hasOwn`, which a layout answers three ways. A name written out is
+// decided at compile time from the field list; a name computed is a search of
+// that list; and a layout with an optional property carries a word saying
+// which of them this object was actually given, so neither answer is a
+// constant there.
+console.log(Object.hasOwn(rec, "a"), Object.hasOwn(rec, "z"));
+const which = "b";
+console.log(Object.hasOwn(rec, which), Object.hasOwn(rec, which + "b"));
+
+const partial: { x?: number; y: number } = { y: 2 };
+const whole: { x?: number; y: number } = { x: 1, y: 2 };
+console.log(Object.hasOwn(partial, "x"), Object.hasOwn(partial, "y"));
+console.log(Object.hasOwn(whole, "x"), Object.hasOwn(whole, "y"));
+const key = "x";
+console.log(Object.hasOwn(partial, key), Object.hasOwn(whole, key));
+
+// A record's entries are its properties, so it answers from its table.
+const table: Record<string, number> = { one: 1, two: 2 };
+console.log(Object.hasOwn(table, "one"), Object.hasOwn(table, "three"));
