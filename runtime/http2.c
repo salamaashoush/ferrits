@@ -25,6 +25,7 @@
 
 #include <nghttp2/nghttp2.h>
 
+#include <stdio.h>
 #include <string.h>
 
 extern const TsElemOps ts_elem_watch;
@@ -1116,4 +1117,41 @@ TsPromise *ts_http2_server_close(H2Server *srv) {
 
 double ts_http2_server_port(H2Server *srv) {
   return ts_watch_port(srv->listener);
+}
+
+// `http2.getPackedSettings`, which is six bytes an entry: a big-endian id and
+// a big-endian value.
+//
+// The entries are settled by the compiler, which reads the names where they
+// are written and hands over one value per entry in id order, so there is no
+// object to walk here and no name to recognise. What crosses with each value
+// is the range node accepts for it and the name the program wrote, which is
+// what the message needs; `src/api/http2.rs` holds both, and holding them
+// again here would be the second list that predicate exists to prevent.
+TsArray *ts_http2_settings_new(double count) {
+  return ts_array_new(1, (int64_t)count * 6, NULL);
+}
+
+void ts_http2_settings_put(TsArray *buf, double at, double id, double value,
+                           double min, double max, TsString *name) {
+  // Node truncates rather than rejecting a fraction: `{ headerTableSize: 1.5 }`
+  // packs the one. The range is checked against the value as written, so 1.5
+  // under a floor of 16384 is still out of range.
+  if (!(value >= min) || !(value <= max)) {
+    TsString *shown = ts_num_to_str(value);
+    char msg[160];
+    snprintf(msg, sizeof msg, "Invalid value for setting \"%s\": %s",
+             tsi_bytes(name), tsi_bytes(shown));
+    ts_str_drop(shown);
+    tsi_throw_named("RangeError", msg);
+  }
+  uint8_t *p = (uint8_t *)buf->data + (size_t)at * 6;
+  uint16_t i = (uint16_t)id;
+  uint32_t v = (uint32_t)value;
+  p[0] = (uint8_t)(i >> 8);
+  p[1] = (uint8_t)i;
+  p[2] = (uint8_t)(v >> 24);
+  p[3] = (uint8_t)(v >> 16);
+  p[4] = (uint8_t)(v >> 8);
+  p[5] = (uint8_t)v;
 }

@@ -28,4 +28,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_http2_server_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http2_server_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http2_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // `getPackedSettings`, which touches no session: the buffer is the right
+    // length because the compiler counted the entries, and each entry is
+    // written where it belongs rather than appended. `put` raises, being where
+    // a value outside node's range for that setting is refused.
+    rt("ts_http2_settings_new", "ptr", &["double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_http2_settings_put", "void",
+       &["ptr", "double", "double", "double", "double", "double", "ptr"],
+       f(Flag::NONE, Flag::LOOP)),
 ];

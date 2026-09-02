@@ -25,44 +25,92 @@
 
 use super::*;
 
-/// The eight settings node reports, in its enumeration order, which is what
-/// `console.log` and `JSON.stringify` print.
+/// The eight settings node names, in its enumeration order, which is what
+/// `console.log` and `JSON.stringify` print for `getDefaultSettings`.
 ///
-/// The values are the protocol's defaults from RFC 9113 section 6.5.2, plus
-/// the two node adds for `maxHeaderSize` and `enableConnectProtocol`.
-pub const DEFAULT_SETTINGS: &[(&str, Setting)] = &[
-    ("headerTableSize", Setting::Num(4096.0)),
-    ("enablePush", Setting::Bool(true)),
-    ("initialWindowSize", Setting::Num(65535.0)),
-    ("maxFrameSize", Setting::Num(16384.0)),
-    ("maxConcurrentStreams", Setting::Num(4_294_967_295.0)),
-    ("maxHeaderSize", Setting::Num(65535.0)),
-    ("maxHeaderListSize", Setting::Num(65535.0)),
-    ("enableConnectProtocol", Setting::Bool(false)),
+/// One list rather than three. The packing order is by `id` and not this one,
+/// and the defaults are RFC 9113 section 6.5.2's plus the two node adds; a
+/// second table holding either would be the mistake `crypto::is_secret` exists
+/// to remember.
+pub const SETTINGS: &[Setting] = &[
+    Setting::num("headerTableSize", 1, 4096.0, 0.0, 4_294_967_295.0),
+    Setting::bool("enablePush", 2, true),
+    Setting::num("initialWindowSize", 4, 65535.0, 0.0, 2_147_483_647.0),
+    Setting::num("maxFrameSize", 5, 16384.0, 16384.0, 16_777_215.0),
+    Setting::num("maxConcurrentStreams", 3, 4_294_967_295.0, 0.0, 4_294_967_295.0),
+    Setting::num("maxHeaderSize", 6, 65535.0, 0.0, 4_294_967_295.0),
+    Setting::num("maxHeaderListSize", 6, 65535.0, 0.0, 4_294_967_295.0),
+    Setting::bool("enableConnectProtocol", 8, false),
 ];
+
+/// One setting: the name a program writes, the id it travels under, what the
+/// protocol says it is when nobody set it, and the range node accepts.
+///
+/// The range is measured against node 26 rather than read out of the RFC, and
+/// the two disagree: `initialWindowSize` stops at 2^31-1 where every other
+/// number here runs to 2^32-1, and `maxFrameSize` starts at 16384 rather than
+/// at zero. A value outside it is node's `ERR_HTTP2_INVALID_SETTING_VALUE`.
+///
+/// `maxHeaderSize` and `maxHeaderListSize` share id 6. That is node's own
+/// aliasing: it packs one entry for the two and warns on the process where an
+/// object wrote both.
+#[derive(Clone, Copy)]
+pub struct Setting {
+    pub name: &'static str,
+    pub id: u16,
+    pub default: Value,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl Setting {
+    const fn num(name: &'static str, id: u16, default: f64, min: f64, max: f64) -> Setting {
+        Setting { name, id, default: Value::Num(default), min, max }
+    }
+
+    const fn bool(name: &'static str, id: u16, default: bool) -> Setting {
+        Setting { name, id, default: Value::Bool(default), min: 0.0, max: 1.0 }
+    }
+
+    pub fn ty(&self) -> Ty {
+        self.default.ty()
+    }
+}
 
 /// One default, which is a number or a boolean and nothing else.
 #[derive(Clone, Copy)]
-pub enum Setting {
+pub enum Value {
     Num(f64),
     Bool(bool),
 }
 
-impl Setting {
+impl Value {
     pub fn ty(self) -> Ty {
         match self {
-            Setting::Num(_) => Ty::Num,
-            Setting::Bool(_) => Ty::Bool,
+            Value::Num(_) => Ty::Num,
+            Value::Bool(_) => Ty::Bool,
         }
     }
+}
+
+/// The settings an object may write, in the order they go on the wire, which
+/// is by id: node packs `{ maxFrameSize, enablePush }` as id 2 then id 5.
+pub fn by_id() -> Vec<&'static Setting> {
+    let mut v: Vec<&Setting> = SETTINGS.iter().collect();
+    v.sort_by_key(|s| s.id);
+    v
+}
+
+pub fn setting(name: &str) -> Option<&'static Setting> {
+    SETTINGS.iter().find(|s| s.name == name)
 }
 
 fn default_settings_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     use crate::infer::Field;
     use crate::ty::Repr;
-    let fields = DEFAULT_SETTINGS
+    let fields = SETTINGS
         .iter()
-        .map(|(n, v)| Field { name: (*n).into(), ty: v.ty(), repr: Repr::F64 })
+        .map(|s| Field { name: s.name.into(), ty: s.ty(), repr: Repr::F64 })
         .collect();
     Ok(Ty::Shape(r.intern_shape(fields)))
 }
@@ -105,11 +153,39 @@ members! {
         // spell either.
         fn getDefaultSettings() -> _ from default_settings_ty =
             Lower::Custom(crate::build::lower::http2::default_settings);
-        // The other two are the same eight fields through nghttp2's
-        // `pack_settings_payload`, which is a round trip rather than a
-        // constant: a program hands over a subset and gets the wire form back.
-        opt1 getPackedSettings(Opts) -> Bytes = Lower::Todo;
-        fn getUnpackedSettings(Bytes) -> _ = Lower::Todo;
+        // The wire form of a subset, which is six bytes an entry in id order
+        // and not the order the object wrote them. The names are written out
+        // at the call, so which entries there are is settled at compile time
+        // and only the values cross.
+        opt1 getPackedSettings(Opts) -> Bytes from packed_ty =
+            Lower::Custom(crate::build::lower::http2::pack_settings);
+        // The round trip back, which is refused rather than gapped, and not
+        // for the reason it looks like. Which of the eight the object has is
+        // answerable: a shape whose every field is optional carries a presence
+        // word, `infer::tracks_presence` gives it one, and the runtime can
+        // decide the word.
+        //
+        // What is not answerable is the *order*. Node walks the payload and
+        // assigns as it goes, so the key order is the order the entries came
+        // on the wire: `getUnpackedSettings` of id 5 then id 1 answers
+        // `["maxFrameSize", "headerTableSize"]` and of id 1 then id 5 the
+        // other way round. A shape's field order is fixed when it is interned,
+        // and `Object.keys`, `console.log` and `JSON.stringify` all print it,
+        // so one interned order would be a wrong answer for every payload not
+        // written in that one. RFC 9113 puts no order on the entries, so an
+        // out-of-order payload is ordinary rather than hostile.
+        //
+        // A dictionary keeps insertion order and would answer that, but its
+        // values are two types here, `enablePush` being a boolean where the
+        // rest are numbers, and a union is not a type this compiler has.
+        fn getUnpackedSettings(Bytes) -> _ = Lower::Refused(
+            "node walks the payload and assigns as it goes, so the key order is \
+             the order the entries arrived: id 5 before id 1 answers \
+             `[\"maxFrameSize\", \"headerTableSize\"]` and the reverse payload \
+             answers the reverse. A shape's field order is fixed when it is \
+             interned and `Object.keys` prints it, so no one order is node's \
+             for every payload. `getPackedSettings` is the direction that has \
+             an answer");
     }
 
     "Http2SecureServer.prototype" {
@@ -186,4 +262,37 @@ fn session_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         }
     }
     Ok(Ty::Promise(Box::new(Ty::Http2Session)))
+}
+
+/// What `getPackedSettings` takes, which is an object writing any of the eight
+/// and nothing else. The check is here rather than in the lowering because a
+/// member declaring `Opts` and having no rule has its argument checked against
+/// `unknown`, which widens the object and everything in it.
+fn packed_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(arg) = r.args().first() else {
+        return Ok(Ty::TypedArray(crate::ty::Prim::U8B));
+    };
+    let Ty::Shape(i) = arg.inner() else {
+        return Err(format!(
+            "`getPackedSettings` takes its settings as an object written out at \
+             the call, and this is a `{arg}`"
+        ));
+    };
+    for f in r.fields_of(*i) {
+        let Some(s) = setting(&f.name) else {
+            return Err(format!(
+                "`{}` is not one of the eight settings HTTP/2 has: they are {}",
+                f.name,
+                SETTINGS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+            ));
+        };
+        let want = s.ty();
+        if f.ty.inner() != &want {
+            return Err(format!(
+                "`{}` is a `{want}`, and this is a `{}`",
+                f.name, f.ty
+            ));
+        }
+    }
+    Ok(Ty::TypedArray(crate::ty::Prim::U8B))
 }

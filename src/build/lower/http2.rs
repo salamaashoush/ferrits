@@ -23,16 +23,16 @@ pub fn default_settings<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
     };
     let sh = b.a.shapes[shape as usize].clone();
     let mut fields: Vec<(usize, Operand)> = Vec::new();
-    for (name, v) in crate::api::http2::DEFAULT_SETTINGS {
-        let Some((at, f)) = sh.field(name) else {
-            return err(b.file, cx.span, format!("the settings object has no `{name}`"));
+    for s in crate::api::http2::SETTINGS {
+        let Some((at, f)) = sh.field(s.name) else {
+            return err(b.file, cx.span, format!("the settings object has no `{}`", s.name));
         };
-        let o = match v {
-            crate::api::http2::Setting::Num(n) => match f.repr {
-                Repr::Int => Operand::Const(Const::Int(*n as i64)),
+        let o = match s.default {
+            crate::api::http2::Value::Num(n) => match f.repr {
+                Repr::Int => Operand::Const(Const::Int(n as i64)),
                 Repr::F64 => Operand::Const(Const::F64(n.to_bits())),
             },
-            crate::api::http2::Setting::Bool(t) => Operand::Const(Const::Bool(*t)),
+            crate::api::http2::Value::Bool(t) => Operand::Const(Const::Bool(t)),
         };
         fields.push((at, o));
     }
@@ -152,4 +152,142 @@ fn tls_options<'a>(
         }
     }
     Ok((ca, reject))
+}
+
+/// `http2.getPackedSettings(settings)`, which is six bytes an entry.
+///
+/// Which entries there are is settled here and not at runtime, whichever way
+/// the object arrived: written out at the call, its properties are read where
+/// they are written and nothing is built; passed as a value, its layout still
+/// names the settings and only the values are loaded. `getDefaultSettings()`
+/// straight into this is the second, and it is the call node's own
+/// documentation makes first.
+///
+/// The order is by id and not the order the object wrote them, which is what
+/// node's packer does and what a peer reading the payload expects.
+///
+/// `maxHeaderSize` and `maxHeaderListSize` are one entry, id 6, carrying
+/// `maxHeaderSize` where an object wrote both. That is node's own rule and the
+/// bytes are node's; what is not reproduced is the process warning node prints
+/// where the two differ, which is the divergence `ROADMAP.md` names.
+///
+/// The range check is the runtime's, because a value need not be a literal,
+/// and the limits travel with it rather than living in a second table in C:
+/// `api::http2::SETTINGS` is the one list.
+pub fn pack_settings<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let out = Ty::TypedArray(crate::ty::Prim::U8B);
+    // Each entry as the setting it is and where its value comes from: an
+    // expression the call wrote, or a field of the object it was handed.
+    enum From<'a> {
+        Wrote(&'a Expression<'a>),
+        Field { base: LocalId, shape: u32, index: u32, ty: Ty, repr: Repr },
+    }
+    let mut written: Vec<(&'static crate::api::http2::Setting, From<'a>)> = Vec::new();
+    if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        if let Expression::ObjectExpression(o) = e.without_parentheses() {
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return err(b.file, cx.span, "`getPackedSettings`' settings are named, not spread");
+                };
+                let Some(name) = p.key.static_name() else {
+                    return err(b.file, cx.span, "a setting's name has to be written out");
+                };
+                let Some(s) = crate::api::http2::setting(&name) else {
+                    return err(b.file, cx.span, format!("`{name}` is not one of HTTP/2's settings"));
+                };
+                written.push((s, From::Wrote(&p.value)));
+            }
+        } else {
+            let (rv, sty, sr) = b.expr(e)?;
+            let src = b.materialise(rv, sty.clone(), sr);
+            let Ty::Shape(si) = sty.inner().clone() else {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!("`getPackedSettings` takes an object of settings, and this is a `{sty}`"),
+                );
+            };
+            let Some(sh) = b.a.shapes.get(si as usize).cloned() else {
+                return err(b.file, cx.span, "unknown object layout");
+            };
+            let Some(base) = src.local() else {
+                return err(b.file, cx.span, "the settings object has to be in a local");
+            };
+            for (j, f) in sh.fields.iter().enumerate() {
+                let Some(s) = crate::api::http2::setting(&f.name) else {
+                    return err(
+                        b.file,
+                        cx.span,
+                        format!("`{}` is not one of HTTP/2's settings", f.name),
+                    );
+                };
+                written.push((
+                    s,
+                    From::Field {
+                        base,
+                        shape: si,
+                        index: j as u32,
+                        ty: f.ty.clone(),
+                        repr: f.repr,
+                    },
+                ));
+            }
+        }
+    }
+    // Node packs one entry for the two names that share id 6, carrying
+    // `maxHeaderSize` where an object wrote both.
+    if written.iter().any(|(s, _)| s.name == "maxHeaderSize") {
+        written.retain(|(s, _)| s.name != "maxHeaderListSize");
+    }
+    // By id, which is the order on the wire: `{ maxFrameSize, enablePush }`
+    // goes out as id 2 then id 5 whichever way round it was written.
+    written.sort_by_key(|(s, _)| s.id);
+
+    let n = written.len() as f64;
+    let buf = b.rt_call(
+        "ts_http2_settings_new",
+        vec![Operand::Const(Const::F64(n.to_bits()))],
+        out.clone(),
+        Repr::F64,
+    );
+    let buf = b.into_temp(buf, out.clone(), Repr::F64);
+    for (at, (s, from)) in written.iter().enumerate() {
+        let want = s.ty();
+        let (rv, got, gr) = match from {
+            From::Wrote(e) => {
+                let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+                (rv, t, r)
+            }
+            From::Field { base, shape, index, ty, repr } => (
+                RValue::Load(Place::Field {
+                    base: *base,
+                    index: *index,
+                    owner: FieldOwner::Shape(*shape),
+                }),
+                ty.clone(),
+                *repr,
+            ),
+        };
+        // A boolean crosses as the one or the zero the wire carries, which is
+        // also the range this entry is checked against.
+        let (rv, t, r) = b.convert(rv, got, gr, &Ty::Num, Repr::F64);
+        let v = b.materialise(rv, t, r);
+        let name = Operand::Const(Const::Str(b.intern(s.name)));
+        let call = b.rt_call(
+            "ts_http2_settings_put",
+            vec![
+                buf.clone(),
+                Operand::Const(Const::F64((at as f64).to_bits())),
+                Operand::Const(Const::F64(f64::from(s.id).to_bits())),
+                v,
+                Operand::Const(Const::F64(s.min.to_bits())),
+                Operand::Const(Const::F64(s.max.to_bits())),
+                name,
+            ],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
+    }
+    Ok((RValue::Use(buf), out, Repr::F64))
 }
