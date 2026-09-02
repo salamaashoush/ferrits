@@ -275,6 +275,23 @@ impl Analysis {
         self.tagged_slots(of)?.into_iter().find(|(t, _, _)| t == member).map(|(_, s, g)| (s, g))
     }
 
+    /// Whether one member of a tagged type has a field of this name.
+    ///
+    /// A member that is not an object has no fields, which is the answer for
+    /// the `string` half of `string | { a: number }` rather than a reason to
+    /// give up on the test.
+    pub fn member_has_field(&self, m: &Ty, name: &str) -> bool {
+        match m {
+            Ty::Shape(i) => {
+                self.shapes.get(*i as usize).is_some_and(|s| s.field(name).is_some())
+            }
+            Ty::Class(c) => {
+                self.classes.get(c).is_some_and(|ci| ci.field(name).is_some())
+            }
+            _ => false,
+        }
+    }
+
     /// The members of anything held as a tagged cell.
     ///
     /// A `Sum`'s are an entry in `sums` and an `unknown`'s are a constant, and

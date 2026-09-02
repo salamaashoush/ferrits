@@ -1253,6 +1253,52 @@ impl<'a> Infer<'a> {
                 }
                 _ => false,
             },
+            // `` S extends `${infer H}.${string}` ``, which is a pattern over
+            // the text of a literal type rather than over a shape. The value
+            // has to be one known string: `string` itself has no text to split,
+            // and answering the true arm for it would bind `H` to a guess.
+            //
+            // Each hole takes the shortest run that lets the literal after it
+            // line up, and the last one takes what is left, which is how
+            // TypeScript reads the same pattern.
+            TSType::TSTemplateLiteralType(t) => {
+                let Ty::StrLit(s) = got.inner() else { return false };
+                let mut rest = s.as_str();
+                let Some(after) = rest.strip_prefix(t.quasis[0].value.raw.as_str()) else {
+                    return false;
+                };
+                rest = after;
+                let mut caught: Vec<&str> = Vec::new();
+                for i in 0..t.types.len() {
+                    let sep = t.quasis[i + 1].value.raw.as_str();
+                    if sep.is_empty() && i + 1 == t.types.len() {
+                        caught.push(rest);
+                        rest = "";
+                        continue;
+                    }
+                    if sep.is_empty() {
+                        // Two holes with nothing between them: where one ends
+                        // and the next begins is not decidable, so this is not
+                        // a pattern with one answer.
+                        return false;
+                    }
+                    let Some(at) = rest.find(sep) else { return false };
+                    caught.push(&rest[..at]);
+                    rest = &rest[at + sep.len()..];
+                }
+                if !rest.is_empty() {
+                    return false;
+                }
+                // The holes bind only once the whole pattern has lined up, so
+                // a failed match leaves nothing behind for the false arm.
+                for (hole, text) in t.types.iter().zip(&caught) {
+                    let piece = Ty::StrLit((*text).to_string());
+                    if !self.infer_match(hole, &piece, out) {
+                        return false;
+                    }
+                }
+                true
+            }
             TSType::TSTupleType(t) => {
                 let Ty::Tuple(items) = got.inner() else { return false };
                 let items = items.clone();
@@ -4488,6 +4534,7 @@ fn has_infer(t: &TSType<'_>) -> bool {
         TSType::TSInferType(_) => true,
         TSType::TSParenthesizedType(p) => has_infer(&p.type_annotation),
         TSType::TSArrayType(a) => has_infer(&a.element_type),
+        TSType::TSTemplateLiteralType(t) => t.types.iter().any(has_infer),
         // Through a rest as well: `[...infer R]` puts the only `infer` in the
         // pattern where `as_ts_type` does not reach, and missing it sent the
         // conditional down the plain comparison instead of the match.

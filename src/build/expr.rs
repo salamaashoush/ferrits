@@ -1361,6 +1361,53 @@ impl<'a> Builder<'a> {
                         Repr::Int,
                     ));
                 }
+                // A sum carries the same question in its tag rather than in a
+                // header word, so the test is over the tags of the members
+                // that have the property. The members are the whole of what a
+                // cell may hold, so a property none of them has is `false`
+                // outright and one all of them have is `true`.
+                Ty::Sum(_) => {
+                    let of = ot.inner().clone();
+                    let members = self.a.tagged_members(&of).unwrap_or_default();
+                    let hits: Vec<u8> = members
+                        .iter()
+                        .filter(|m| self.a.member_has_field(m, &name))
+                        .filter_map(|m| self.a.slot_of(&of, m).map(|(_, t)| t))
+                        .collect();
+                    if hits.is_empty() {
+                        return Ok((
+                            RValue::Use(Operand::Const(Const::Bool(false))),
+                            Ty::Bool,
+                            Repr::Int,
+                        ));
+                    }
+                    let tag = self.into_temp(RValue::SumTag(subject), Ty::Num, Repr::Int);
+                    let mut acc: Option<Operand> = None;
+                    for t in hits {
+                        let one = self.into_temp(
+                            RValue::Binary(
+                                BinOp::Eq,
+                                tag.clone(),
+                                Operand::Const(Const::Int(i64::from(t))),
+                            ),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        acc = Some(match acc {
+                            None => one,
+                            Some(prev) => self.into_temp(
+                                RValue::Binary(BinOp::BitOr, prev, one),
+                                Ty::Bool,
+                                Repr::Int,
+                            ),
+                        });
+                    }
+                    return Ok((
+                        RValue::Use(acc.expect("one member")),
+                        Ty::Bool,
+                        Repr::Int,
+                    ));
+                }
                 _ => return err(self.file, b.span, format!("`in` is not defined for `{ot}`")),
             };
             return Ok((

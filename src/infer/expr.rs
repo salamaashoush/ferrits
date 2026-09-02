@@ -64,7 +64,45 @@ impl<'a> Infer<'a> {
         if !matches!(hint.inner(), Ty::Sum(_) | Ty::Unknown) {
             return None;
         }
-        self.a.tagged_members(hint.inner())?.into_iter().find(want)
+        let members = self.a.tagged_members(hint.inner())?;
+        // Several object members and one literal: the keys it wrote are what
+        // says which of them it is going to be. Taking the first meant
+        // `{ b: "s" }` in an `A | B` was typed against `A`'s layout, which
+        // reads as a missing property rather than as the other member.
+        if let Expression::ObjectExpression(o) = e {
+            let keys: Vec<String> = o
+                .properties
+                .iter()
+                .filter_map(|p| match p {
+                    ObjectPropertyKind::ObjectProperty(prop) => {
+                        crate::infer::decl::prop_name(&prop.key)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let fields = |m: &Ty| match m {
+                Ty::Shape(i) => self.a.shapes.get(*i as usize),
+                _ => None,
+            };
+            // The member whose field list is exactly what was written, and
+            // failing that the one that has room for all of it, which is what
+            // an optional field on a member allows.
+            let exact = members.iter().find(|m| {
+                fields(m).is_some_and(|s| {
+                    s.fields.len() == keys.len()
+                        && keys.iter().all(|k| s.field(k).is_some())
+                })
+            });
+            let covers = || {
+                members.iter().find(|m| {
+                    fields(m).is_some_and(|s| keys.iter().all(|k| s.field(k).is_some()))
+                })
+            };
+            if let Some(m) = exact.or_else(covers) {
+                return Some(m.clone());
+            }
+        }
+        members.into_iter().find(want)
     }
 
     fn tc_expr_inner(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
@@ -1291,7 +1329,10 @@ impl<'a> Infer<'a> {
                     // members that have the property are the ones a `true`
                     // leaves, which is the same narrowing the discriminant
                     // gives and is why `in` is a test rather than a constant.
-                    Ty::Union(_) => {
+                    // A sum answers from its tag for the same reason: which
+                    // member is in the cell decides whether the property is
+                    // there, and that is the narrowing `narrow_in` reads.
+                    Ty::Union(_) | Ty::Sum(_) => {
                         if string_literal(&b.left).is_none() {
                             self.err(
                                 b.span,
@@ -2884,6 +2925,20 @@ impl<'a> Infer<'a> {
             Some(t) => t.clone(),
             None => self.path_ty(target),
         };
+        // A sum has no discriminant field to read, so which member is in the
+        // cell is what the tag says and `"a" in x` is a question the tag
+        // answers. The members that have the property are the ones a `true`
+        // leaves, which is the set every other test over a tagged cell keeps.
+        if matches!(cur.inner(), Ty::Sum(_)) {
+            let of = cur.inner().clone();
+            let members = self.a.tagged_members(&of)?;
+            let with: Vec<Ty> = members
+                .iter()
+                .filter(|m| self.a.member_has_field(m, name))
+                .cloned()
+                .collect();
+            return self.narrow_shape(target, keep, move |m| with.contains(m));
+        }
         let Ty::Union(u) = cur.inner() else { return None };
         let info = self.a.unions.get(*u as usize)?.clone();
         let left: Vec<(String, u32)> = info
