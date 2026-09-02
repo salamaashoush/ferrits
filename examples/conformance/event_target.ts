@@ -94,3 +94,38 @@ console.log("absent", new CustomEvent("q").detail === null);
 const quiet = new EventTarget();
 quiet.removeEventListener("nothing", (): void => {});
 console.log("quiet", quiet.dispatchEvent(new Event("nothing")));
+
+// The rest of `Event`: what a dispatch window can be seen to do, and what the
+// constructor was told. `eventPhase` is `AT_TARGET` while the listeners are
+// running and `NONE` either side of that, there being no tree to capture or
+// bubble through; `isTrusted` is false for an event a program built.
+const box = new EventTarget();
+const built = new Event("phase");
+console.log(built.eventPhase, built.isTrusted, built.composed, built.timeStamp >= 0);
+box.addEventListener("phase", (e) => console.log("inside:", e.eventPhase, e.isTrusted));
+box.addEventListener("phase", () => console.log("and the second"));
+box.dispatchEvent(built);
+console.log("outside:", built.eventPhase);
+
+// `stopImmediatePropagation` stops the walk before the next listener on this
+// object, which is the whole of what it can stop here. `dispatchEvent` still
+// answers true: nothing called `preventDefault`.
+const halted = new EventTarget();
+const stopper = new Event("halt");
+halted.addEventListener("halt", (e) => {
+  console.log("first");
+  e.stopImmediatePropagation();
+});
+halted.addEventListener("halt", () => console.log("never"));
+console.log(halted.dispatchEvent(stopper));
+
+// `stopPropagation` stops nothing, the walk it would have stopped being over
+// other objects' listeners.
+const walked = new EventTarget();
+walked.addEventListener("walk", (e) => e.stopPropagation());
+walked.addEventListener("walk", () => console.log("still runs"));
+walked.dispatchEvent(new Event("walk"));
+
+// The three flags the constructor takes, each written out.
+const flagged = new Event("flags", { bubbles: true, cancelable: true, composed: true });
+console.log(flagged.bubbles, flagged.cancelable, flagged.composed);

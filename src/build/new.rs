@@ -367,9 +367,11 @@ impl<'a> Builder<'a> {
             let opts = n.arguments.get(1).and_then(|a| a.as_expression());
             let bubbles = self.literal_flag(opts, "bubbles", n.span)?;
             let cancelable = self.literal_flag(opts, "cancelable", n.span)?;
+            let composed = self.literal_flag(opts, "composed", n.span)?;
             let flags = vec![
                 Operand::Const(Const::Bool(bubbles)),
                 Operand::Const(Const::Bool(cancelable)),
+                Operand::Const(Const::Bool(composed)),
             ];
             if cname == "Event" {
                 let mut args = vec![name];

@@ -674,7 +674,8 @@ static void ws_emit_error(TsWs *w, const char *msg) {
   // moment one did.
   void *err = tsi_error_new(msg);
   WsEvent e = {.w = w, .bytes = NULL, .bin = 0, .error = err};
-  tsi_emit1_at(&w->on_error, err, ws_error_event, ws_event_drop, &e);
+  tsi_emit1_at(&w->on_error, err, ws_error_event, ws_event_drop,
+               tsi_event_phase, &e);
 }
 
 // The terminal state, which is where the listener lists go back.
@@ -712,7 +713,7 @@ static void ws_finish(TsWs *w) {
     ts_str_dup(reason);
     WsEvent e = {.w = w, .bytes = NULL, .bin = 0, .error = NULL};
     tsi_emit_close_at(&w->on_close, (double)w->close_code, reason,
-                      ws_close_event, ws_event_drop, &e);
+                      ws_close_event, ws_event_drop, tsi_event_phase, &e);
     ts_str_drop(reason);
     if (!w->close_reason) ts_str_drop(reason);
   }
@@ -909,7 +910,7 @@ static void ws_later(TsWs *w, TsArray *bytes, int32_t kind, int32_t bin) {
 static void ws_emit_message(TsWs *w, TsArray *bytes, int bin) {
   WsEvent e = {.w = w, .bytes = bytes, .bin = bin, .error = NULL};
   tsi_emit_data_at(&w->on_message, bytes, bin != 0, ws_message_event,
-                   ws_event_drop, &e);
+                   ws_event_drop, tsi_event_phase, &e);
 }
 
 static void ws_deliver(TsWs *w, const unsigned char *p, size_t n, int bin) {
@@ -1591,7 +1592,8 @@ static int ws_check_response(TsWs *w, size_t *used) {
   }
   w->state = WS_OPEN;
   WsEvent open = {.w = w, .bytes = NULL, .bin = 0, .error = NULL};
-  tsi_emit0_at(&w->on_open, ws_open_event, ws_event_drop, &open);
+  tsi_emit0_at(&w->on_open, ws_open_event, ws_event_drop, tsi_event_phase,
+               &open);
   return 1;
 }
 
@@ -1809,7 +1811,8 @@ void tsi_ws_start(void *p) {
   TsWs *w = p;
   if (w->state == WS_CLOSED) return;
   WsEvent open = {.w = w, .bytes = NULL, .bin = 0, .error = NULL};
-  tsi_emit0_at(&w->on_open, ws_open_event, ws_event_drop, &open);
+  tsi_emit0_at(&w->on_open, ws_open_event, ws_event_drop, tsi_event_phase,
+               &open);
   if (w->acc_len) ws_parse(w);
   ws_pump(w);
 }

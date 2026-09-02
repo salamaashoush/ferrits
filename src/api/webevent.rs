@@ -53,10 +53,28 @@ members! {
             Lower::Rt("ts_event_default_prevented", &[Recv]);
         fn preventDefault() -> Void = Lower::Rt("ts_event_prevent_default", &[Recv]);
 
-        // `performance.now()` at construction. The clock is `sys.c`'s and no
-        // header exports it, nothing else in the runtime having needed one;
-        // it is also the only member here whose value an example cannot pin.
-        prop timeStamp() -> Num = Lower::Todo;
+        // `performance.now()` at construction, which is the one member here
+        // whose value an example cannot pin.
+        prop timeStamp() -> Num = Lower::Rt("ts_event_time_stamp", &[Recv]);
+        // `NONE` outside a dispatch and `AT_TARGET` inside one, which are the
+        // only two an event here is ever in: the phase is about a tree and
+        // there is none, so nothing is ever capturing or bubbling.
+        prop eventPhase() -> Num = Lower::Rt("ts_event_phase_of", &[Recv]);
+        // Whether the platform fired this or a program constructed it, which
+        // is node's rule exactly.
+        prop isTrusted() -> Bool = Lower::Rt("ts_event_is_trusted", &[Recv]);
+        // What the constructor was told. It decides nothing here, saying
+        // whether the event would cross a shadow boundary, and answering what
+        // was written is still what a program sees.
+        prop composed() -> Bool = Lower::Rt("ts_event_composed", &[Recv]);
+        // The first stops nothing, the walk it would have stopped being over
+        // other objects' listeners and there being no tree to reach them
+        // through; the second stops the walk before the next listener on this
+        // object, which is exactly what the standard says of it.
+        fn stopPropagation() -> Void =
+            Lower::Rt("ts_event_stop_propagation", &[Recv]);
+        fn stopImmediatePropagation() -> Void =
+            Lower::Rt("ts_event_stop_immediate", &[Recv]);
         // What the event fired on, and what is currently running its
         // listeners. Both are an `EventTarget` in node, and here one event
         // object serves every emitter: a socket's `open` fired on a
@@ -66,11 +84,6 @@ members! {
         prop currentTarget() -> Void = Lower::Todo;
         // The tree walk, and there is no tree: an event here is delivered to
         // one object's listeners and to nothing else.
-        prop eventPhase() -> Num = Lower::Todo;
-        prop composed() -> Bool = Lower::Todo;
-        prop isTrusted() -> Bool = Lower::Todo;
-        fn stopPropagation() -> Void = Lower::Todo;
-        fn stopImmediatePropagation() -> Void = Lower::Todo;
         fn composedPath() -> Void = Lower::Todo;
     }
 

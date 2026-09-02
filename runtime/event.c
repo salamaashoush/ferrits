@@ -34,6 +34,24 @@ struct TsEvent {
   // `dispatchEvent` answers whether it did.
   int32_t bubbles;
   int32_t cancelable;
+  // `composed` travels the same way and decides nothing here: it says whether
+  // an event would cross a shadow boundary, and there is no tree to cross.
+  // Answering what the constructor was told is still what a program sees.
+  int32_t composed;
+  // Whether the platform fired this or a program constructed it. Node's rule
+  // exactly: `new Event("x").isTrusted` is false and the `abort` an
+  // `AbortController` fires is true.
+  int32_t trusted;
+  // `NONE` outside a dispatch and `AT_TARGET` inside one. There is no tree, so
+  // those are the only two an event here is ever in.
+  int32_t phase;
+  // Set by `stopImmediatePropagation`, which is the one of the two that does
+  // anything here: the walk stops before the next listener on the same object.
+  // `stopPropagation` is about a tree there is none of.
+  int32_t stopped;
+  // `performance.now()` at construction, which is what node reports and the
+  // only member here whose value an example cannot pin.
+  double time_stamp;
   // An error, and the program's own `Error` behind it.
   TsString *message;
   void *error;
@@ -129,6 +147,10 @@ TsEvent *tsi_error_event(TsString *message, void *error) {
 
 // The two a program constructs itself, whose name is a value rather than a
 // literal the runtime wrote.
+// The clock `performance.now()` reads, which is `sys.c`'s and which no header
+// exports: nothing else in the runtime has needed one.
+double ts_perf_now(void);
+
 static TsEvent *event_of(TsString *type, int32_t which) {
   TsEvent *e = ts_alloc((int64_t)sizeof(TsEvent));
   memset(e, 0, sizeof *e);
@@ -137,24 +159,74 @@ static TsEvent *event_of(TsString *type, int32_t which) {
   e->which = which;
   e->type = type ? type : ts_str_new_lit("");
   if (type) ts_str_dup(type);
+  // Trusted by default, because every builder but the two a program calls is
+  // the platform firing one. `ts_event_new` and `ts_custom_event_new` clear it.
+  e->trusted = 1;
+  e->time_stamp = ts_perf_now();
   return e;
 }
 
-TsEvent *ts_event_new(TsString *type, int32_t bubbles, int32_t cancelable) {
+TsEvent *ts_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
+                      int32_t composed) {
   TsEvent *e = event_of(type, EV_PLAIN);
   e->bubbles = bubbles ? 1 : 0;
   e->cancelable = cancelable ? 1 : 0;
+  e->composed = composed ? 1 : 0;
+  e->trusted = 0;
   return e;
 }
 
 TsEvent *ts_custom_event_new(TsString *type, int32_t bubbles,
-                             int32_t cancelable, void *detail) {
+                             int32_t cancelable, int32_t composed,
+                             void *detail) {
   TsEvent *e = event_of(type, EV_CUSTOM);
   e->bubbles = bubbles ? 1 : 0;
   e->cancelable = cancelable ? 1 : 0;
+  e->composed = composed ? 1 : 0;
+  e->trusted = 0;
   e->detail = detail;
   if (detail) tsi_unknown_ops->dup(detail);
   return e;
+}
+
+// ------------------------------------------------------- the dispatch window
+//
+// What `eventPhase` and `stopImmediatePropagation` are about, and the only
+// thing either needs: an event is `AT_TARGET` while its listeners are running
+// and `NONE` otherwise, and a listener that stops the walk is a flag the walk
+// reads before the next one.
+//
+// One function rather than three because the emitter takes it as a hook and
+// is not allowed to know what an event is: `TSI_EV_ENTER` opens the window,
+// `TSI_EV_LEAVE` closes it, and `TSI_EV_STOPPED` asks whether to go on.
+int32_t tsi_event_phase(void *p, int32_t what) {
+  TsEvent *e = p;
+  if (!e) return 0;
+  switch (what) {
+    case TSI_EV_ENTER:
+      e->phase = 2;
+      e->stopped = 0;
+      return 0;
+    case TSI_EV_LEAVE:
+      e->phase = 0;
+      return 0;
+    default:
+      return e->stopped;
+  }
+}
+
+double ts_event_time_stamp(TsEvent *e) { return e ? e->time_stamp : 0; }
+double ts_event_phase_of(TsEvent *e) { return e ? (double)e->phase : 0; }
+int32_t ts_event_is_trusted(TsEvent *e) { return e ? e->trusted : 0; }
+int32_t ts_event_composed(TsEvent *e) { return e ? e->composed : 0; }
+
+// There is no tree, so this stops nothing and says so by doing nothing. Node's
+// answer for an event dispatched at one object is the same: the walk it would
+// have stopped is over listeners on other objects, and there are none.
+void ts_event_stop_propagation(TsEvent *e) { (void)e; }
+
+void ts_event_stop_immediate(TsEvent *e) {
+  if (e) e->stopped = 1;
 }
 
 // ------------------------------------------------------------ the accessors
@@ -377,11 +449,16 @@ int32_t ts_target_dispatch(TsEventTarget *t, TsEvent *ev) {
       if (e->once) e->spent = 1;
     }
     t->walking++;
+    tsi_event_phase(ev, TSI_EV_ENTER);
     for (int i = 0; i < taken; i++) {
       if (es[i]->off) continue;
       TsClosureRef *c = cbs[i];
       ((void (*)(void *, void *))c->code)(c->env, ev);
+      // `stopImmediatePropagation` stops the walk before the next listener on
+      // the same object, which is the whole of what it can stop here.
+      if (tsi_event_phase(ev, TSI_EV_STOPPED)) break;
     }
+    tsi_event_phase(ev, TSI_EV_LEAVE);
     t->walking--;
     for (int i = 0; i < taken; i++) ts_closure_drop(cbs[i]);
     if (es != inline_es) free(es);

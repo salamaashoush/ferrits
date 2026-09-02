@@ -664,7 +664,7 @@ impl<'a> Infer<'a> {
                 // Written out as `true` or `false`, which is what every
                 // options flag here asks: the lowering reads the answer at
                 // compile time and hands the runtime a bit.
-                "bubbles" | "cancelable" => {
+                "bubbles" | "cancelable" | "composed" => {
                     if !matches!(p.value, Expression::BooleanLiteral(_)) {
                         self.err(
                             e.span(),
@@ -676,7 +676,7 @@ impl<'a> Infer<'a> {
                     e.span(),
                     format!(
                         "`new CustomEvent` has no `{other}` option; it takes detail, \
-                         bubbles and cancelable"
+                         bubbles, cancelable and composed"
                     ),
                 ),
             }
@@ -1350,7 +1350,7 @@ impl<'a> Infer<'a> {
                 if cname == "CustomEvent" {
                     self.custom_event_options(e);
                 } else {
-                    self.check_flag_options(e, &["bubbles", "cancelable"], "new Event");
+                    self.check_flag_options(e, &["bubbles", "cancelable", "composed"], "new Event");
                 }
             }
             if n.arguments.len() > 2 {

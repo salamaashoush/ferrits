@@ -45,9 +45,16 @@ TsEvent *tsi_error_event(TsString *message, void *error);
 // stored rather than answered constant, because `preventDefault` does nothing
 // on an event that is not cancelable and `dispatchEvent` answers whether it
 // did anything.
-TsEvent *ts_event_new(TsString *type, int32_t bubbles, int32_t cancelable);
+TsEvent *ts_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
+                      int32_t composed);
 TsEvent *ts_custom_event_new(TsString *type, int32_t bubbles,
-                             int32_t cancelable, void *detail);
+                             int32_t cancelable, int32_t composed,
+                             void *detail);
+
+// What `tsi_event_phase` is being asked. The emitter takes it as a hook and
+// never learns what an event is, so the three questions are one function.
+enum { TSI_EV_ENTER = 1, TSI_EV_LEAVE = 0, TSI_EV_STOPPED = -1 };
+int32_t tsi_event_phase(void *event, int32_t what);
 void *ts_event_detail(TsEvent *e);
 // The name it fired under, without a reference: what `dispatchEvent` matches
 // registrations against, and it holds the event for the whole walk.

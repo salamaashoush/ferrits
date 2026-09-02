@@ -12,6 +12,16 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_event_cancelable", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_default_prevented", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_prevent_default", "void", &["ptr"], Flag::NOUNWIND),
+    // The five the dispatch window and the constructor decide. `stopPropagation`
+    // is a no-op here and is still a member, because a program that calls one
+    // and gets a refusal has to be rewritten for nothing: there is no tree, so
+    // the walk it would have stopped does not exist.
+    rt("ts_event_time_stamp", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_phase_of", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_is_trusted", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_composed", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_stop_propagation", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_stop_immediate", "void", &["ptr"], Flag::NOUNWIND),
     // Which of `data`'s three is in the box, and the three readers. The switch
     // is the compiler's, in `build::lower::event_obj::data`: it is the side
     // that knows the tags the sum hands its members.
@@ -39,8 +49,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The two a program constructs itself. `bubbles` and `cancelable` are
     // stored rather than answered constant, `preventDefault` doing nothing
     // without the second and `dispatchEvent` answering whether it did.
-    rt("ts_event_new", "ptr", &["ptr", "i32", "i32"], Flag::NOUNWIND),
-    rt("ts_custom_event_new", "ptr", &["ptr", "i32", "i32", "ptr"],
+    rt("ts_event_new", "ptr", &["ptr", "i32", "i32", "i32"], Flag::NOUNWIND),
+    rt("ts_custom_event_new", "ptr", &["ptr", "i32", "i32", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::UNKNOWN)),
     // The open-set emitter. `dispatchEvent` calls the program's listeners, so
     // it is the one here that can unwind.

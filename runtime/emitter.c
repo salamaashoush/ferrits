@@ -195,13 +195,22 @@ static void call_one(void *cb, void *const *args, int32_t n) {
       TsClosureRef *c = cbs[i];                                                \
       (void)c;                                                                 \
       if (event_of && kinds[i] == TS_SHAPE_EVENT) {                            \
-        if (!event) event = event_of(ctx);                                     \
+        if (!event) {                                                          \
+          event = event_of(ctx);                                               \
+          if (event_phase) event_phase(event, 1);                              \
+        }                                                                      \
         ((void (*)(void *, void *))c->code)(c->env, event);                     \
+        /* `stopImmediatePropagation`, which stops the plain listeners too:  */ \
+        /* they are the same object's, and the standard stops all of them.   */ \
+        if (event_phase && event_phase(event, -1)) break;                      \
         continue;                                                              \
       }                                                                        \
       call;                                                                    \
     }                                                                          \
-    if (event) event_drop(event);                                              \
+    if (event) {                                                               \
+      if (event_phase) event_phase(event, 0);                                  \
+      event_drop(event);                                                       \
+    }                                                                          \
     for (int i = 0; i < taken; i++) ts_closure_drop(cbs[i]);                   \
     if (cbs != inline_cbs) free(cbs);                                          \
     if (kinds != inline_shapes) free(kinds);                                   \
@@ -224,15 +233,15 @@ TSI_EMIT_SHAPE(tsi_emit_close_at,
 // event for. One walk under all of them, so a rule cannot hold in one and not
 // in the other.
 void tsi_emit_data(TsListener **head, void *bytes, bool binary) {
-  tsi_emit_data_at(head, bytes, binary, NULL, NULL, NULL);
+  tsi_emit_data_at(head, bytes, binary, NULL, NULL, NULL, NULL);
 }
 
 void tsi_emit_close(TsListener **head, double code, void *reason) {
-  tsi_emit_close_at(head, code, reason, NULL, NULL, NULL);
+  tsi_emit_close_at(head, code, reason, NULL, NULL, NULL, NULL);
 }
 
 void tsi_emit(TsListener **head, void *const *args, int32_t n) {
-  tsi_emit_at(head, args, n, NULL, NULL, NULL);
+  tsi_emit_at(head, args, n, NULL, NULL, NULL, NULL);
 }
 
 void tsi_emit0(TsListener **head) { tsi_emit(head, NULL, 0); }
@@ -240,9 +249,9 @@ void tsi_emit0(TsListener **head) { tsi_emit(head, NULL, 0); }
 void tsi_emit1(TsListener **head, void *arg) { tsi_emit(head, &arg, 1); }
 
 void tsi_emit0_at(TsListener **head, TS_EMIT_HOOKS) {
-  tsi_emit_at(head, NULL, 0, event_of, event_drop, ctx);
+  tsi_emit_at(head, NULL, 0, event_of, event_drop, event_phase, ctx);
 }
 
 void tsi_emit1_at(TsListener **head, void *arg, TS_EMIT_HOOKS) {
-  tsi_emit_at(head, &arg, 1, event_of, event_drop, ctx);
+  tsi_emit_at(head, &arg, 1, event_of, event_drop, event_phase, ctx);
 }

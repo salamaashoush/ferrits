@@ -109,9 +109,15 @@ int32_t tsi_listen_shapes(const TsListener *head);
 // because what the object is differs per event, and the walk is this file's
 // because its rules do not.
 //
-// `TS_EMIT_HOOKS` is that triple, spelled once.
-#define TS_EMIT_HOOKS \
-  void *(*event_of)(void *ctx), void (*event_drop)(void *event), void *ctx
+// `event_phase` opens and closes the window an event is `AT_TARGET` in, and is
+// asked between listeners whether one of them stopped the walk. It is a hook
+// for the same reason the other two are: this file does not know what an event
+// is, and a direct call would make every emitter link the file that does.
+//
+// `TS_EMIT_HOOKS` is that set, spelled once.
+#define TS_EMIT_HOOKS                                                         \
+  void *(*event_of)(void *ctx), void (*event_drop)(void *event),              \
+      int32_t (*event_phase)(void *event, int32_t what), void *ctx
 
 void tsi_emit_at(TsListener **head, void *const *args, int32_t n,
                  TS_EMIT_HOOKS);
