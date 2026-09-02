@@ -63,6 +63,11 @@ static int tui_hover = 0;
 // leaves the alternate screen up, the cursor hidden and the tty in raw mode:
 // the shell that gets it back is unusable and the user has to type `reset`
 // blind. termbox installs no such hook, and this is the whole of the fix.
+// Whether `DECSCUSR` has been sent, so the shape can be put back on the way
+// out and not otherwise: a program that never asked should not have its
+// terminal's cursor reset either.
+static int tui_cursor_styled = 0;
+
 static void tsi_tui_restore(void) {
   if (tui_open) {
     tui_open = 0;
@@ -72,6 +77,13 @@ static void tsi_tui_restore(void) {
     if (tui_hover) {
       tb_send("\x1b[?1003l", 8);
       tui_hover = 0;
+    }
+    // A cursor left as a bar is a shell whose cursor is a bar afterwards, and
+    // nothing else puts it back: `DECSCUSR` is not one of the modes termbox
+    // saved on the way in, because termbox has never heard of it.
+    if (tui_cursor_styled) {
+      tb_send("\x1b[0 q", 5);
+      tui_cursor_styled = 0;
     }
     tb_shutdown();
   }
@@ -308,6 +320,28 @@ void ts_tui_set_input_mode(TsString *mode, TsString *mouse) {
 void ts_tui_set_cursor(double x, double y) { tb_set_cursor((int)x, (int)y); }
 
 void ts_tui_hide_cursor(void) { tb_hide_cursor(); }
+
+// The shape of the terminal's own cursor: `DECSCUSR`, which termbox does not
+// model because it has one cursor and no opinion about what it looks like.
+//
+// A modal editor needs it. The shape is how a person tells insert from normal
+// without reading a status line, and it is the one piece of feedback that is
+// where they are already looking. It goes through termbox's own output buffer
+// rather than to the descriptor, or it would land in the middle of a frame.
+void ts_tui_set_cursor_style(TsString *style) {
+  const char *s = tsi_cstr(style);
+  int n = 0;
+  if (strcmp(s, "block") == 0) n = 2;
+  else if (strcmp(s, "block-blink") == 0) n = 1;
+  else if (strcmp(s, "underline") == 0) n = 4;
+  else if (strcmp(s, "underline-blink") == 0) n = 3;
+  else if (strcmp(s, "bar") == 0) n = 6;
+  else if (strcmp(s, "bar-blink") == 0) n = 5;
+  char buf[16];
+  int len = snprintf(buf, sizeof buf, "\x1b[%d q", n);
+  if (len > 0) tb_send(buf, (size_t)len);
+  tui_cursor_styled = n != 0;
+}
 
 // ------------------------------------------------------------------ events
 //

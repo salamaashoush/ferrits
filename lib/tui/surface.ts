@@ -14,6 +14,7 @@ import {
   setCell,
   setCellCode,
   setCursor,
+  setCursorStyle,
   setInputMode,
   shutdown,
   width,
@@ -306,6 +307,17 @@ export class Terminal {
   }
   noCursor(): void {
     hideCursor();
+  }
+
+  /// What the cursor looks like: `"block"`, `"bar"`, `"underline"`, each with
+  /// a `-blink` form, and `"default"` for whatever the terminal had.
+  ///
+  /// Sent to the terminal rather than drawn, so it is the real cursor that
+  /// changes shape. Not every terminal obeys it and none reports whether it
+  /// did, which is why a program that cares also shows the mode somewhere a
+  /// person can read.
+  cursorStyle(style: "block" | "block-blink" | "underline" | "underline-blink" | "bar" | "bar-blink" | "default"): void {
+    setCursorStyle(style);
   }
 
   /// Blocks until something arrives.

@@ -124,6 +124,13 @@ members! {
 
         fn setCursor(Num, Num) -> Void = Lower::Rt("ts_tui_set_cursor", &[At(0), At(1)]);
         fn hideCursor() -> Void = Lower::Rt("ts_tui_hide_cursor", &[]);
+        // The shape of the cursor, which termbox does not model: it has one
+        // cursor and no opinion about what it looks like. A modal editor needs
+        // it, because the shape is how a person tells insert from normal
+        // without reading a status line. Put back on the way out, and only
+        // where a program asked for one at all.
+        fn setCursorStyle(CursorStyle) -> Void =
+            Lower::Rt("ts_tui_set_cursor_style", &[At(0)]);
 
         // Blocks until something arrives. A TUI's loop is render, present,
         // wait, which is what this is; `peekEvent` is the same question with a

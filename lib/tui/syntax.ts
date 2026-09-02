@@ -548,10 +548,12 @@ export class States {
   /// `lines` is asked for the rows it needs in one call rather than one at a
   /// time, which on a rope is one walk instead of one descent a line.
   at(row: number, version: number, lines: (from: number, to: number) => string[]): number {
-    if (version !== this.#version) {
-      this.#version = version;
-      this.#known = 0;
-    }
+    // The version is remembered and **not** acted on. Throwing the frontier
+    // away whenever the document changed meant a keystroke at line 2,500
+    // rescanned 2,500 lines to find the state at the top of the window, once
+    // per frame: the edit is where the states stop being right, and
+    // `invalidate` is what says where that was.
+    this.#version = version;
     if (row <= 0) return S_NORMAL;
     if (row <= this.#known) return this.#ends[row - 1] ?? S_NORMAL;
     const from = this.#known;

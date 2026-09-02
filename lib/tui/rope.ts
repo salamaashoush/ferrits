@@ -410,6 +410,13 @@ export class TextBuffer {
   #cacheVersion: number[];
   #cacheCells: string[][];
   #cacheNext: number;
+  /// The lowest row changed since anything last looked, or -1 for none.
+  ///
+  /// A highlighter's line states are right above an edit and unknown below it,
+  /// and this is the only thing that knows which row that was. Without it the
+  /// only safe answer is "from the top", which is a scan of everything above
+  /// the window on every keystroke.
+  #dirty: number;
 
   constructor(text: string) {
     this.#rope = new Rope(text);
@@ -424,6 +431,7 @@ export class TextBuffer {
     this.#cacheVersion = [];
     this.#cacheCells = [];
     this.#cacheNext = 0;
+    this.#dirty = 0;
     for (let i = 0; i < CACHE; i++) {
       this.#cacheRow.push(-1);
       this.#cacheVersion.push(-1);
@@ -439,6 +447,22 @@ export class TextBuffer {
   }
   get version(): number {
     return this.#version;
+  }
+
+  /// The lowest row changed since `clearDirty`, or -1 where nothing has been.
+  get dirtyFrom(): number {
+    return this.#dirty;
+  }
+
+  /// Everything that watches this buffer has caught up. Called once a frame by
+  /// whoever owns the buffer, and not by a view: two windows on one document
+  /// both have to see the same answer before it is thrown away.
+  clearDirty(): void {
+    this.#dirty = -1;
+  }
+
+  #touch(row: number): void {
+    if (this.#dirty < 0 || row < this.#dirty) this.#dirty = row;
   }
   get rows(): number {
     return this.#rope.lines;
@@ -466,6 +490,7 @@ export class TextBuffer {
   set value(next: string) {
     this.#rope = new Rope(next);
     this.#version++;
+    this.#dirty = 0;
     this.#row = Math.min(this.#row, this.rows - 1);
     this.#col = Math.min(this.#col, this.columns(this.#row));
     this.#anchorRow = -1;
@@ -682,6 +707,7 @@ export class TextBuffer {
     if (built.length === 1 && r0 === r1) this.#rope.setLine(r0, built[0]!);
     else this.#rope.replace(r0, r1 + 1, built);
     this.#version++;
+    this.#touch(r0);
     this.#undo.record(new Edit(r0, c0, removed, text, this.#row, this.#col));
     this.#anchorRow = -1;
     if (parts.length === 1) {
@@ -833,6 +859,7 @@ export class TextBuffer {
     if (built.length === 1 && r0 === end) this.#rope.setLine(r0, built[0]!);
     else this.#rope.replace(r0, end + 1, built);
     this.#version++;
+    this.#touch(r0);
     this.#anchorRow = -1;
     if (parts.length === 1) {
       this.#row = r0;

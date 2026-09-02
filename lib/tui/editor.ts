@@ -1199,6 +1199,11 @@ export class Pane {
     if (v.row + keep >= v.scrollY + area.h) v.scrollY = v.row + keep - area.h + 1;
     v.reveal(new Rect(body.x, body.y, body.w, body.h));
 
+    // Where the document changed is where the line states stop being right,
+    // and nowhere above it. Without this a keystroke at line 2,500 rescanned
+    // every line above the window to find the state at the top of it.
+    const dirty = b.dirtyFrom;
+    if (dirty >= 0) this.highlighter.invalidate(dirty);
     const rows = Math.min(area.h, b.rows - v.scrollY);
     this.highlighter.window(v.scrollY, rows < 0 ? 0 : rows, b.version, (a, z) => b.slice(a, z));
 
@@ -1348,6 +1353,10 @@ export class Editor {
   write: (path: string, text: string) => boolean;
 
   #nextWindow: number;
+  /// Where the last frame put the command line, so the cursor can be placed on
+  /// it without the caller having to work the layout out a second time.
+  #bottomRow: number;
+  #width: number;
 
   constructor(docs: Doc[]) {
     this.docs = docs.length > 0 ? docs : [new Doc("[No Name]", "")];
@@ -1370,6 +1379,8 @@ export class Editor {
     this.onExplorer = false;
     this.shellCommand = "/bin/sh";
     this.#nextWindow = 1;
+    this.#bottomRow = 0;
+    this.#width = 80;
     this.read = (_path: string) => undefined;
     this.write = (_path: string, _text: string) => false;
     this.bar = new MenuBar(
@@ -1893,6 +1904,8 @@ export class Editor {
     const barArea = new Rect(area.x, area.y, area.w, 1);
     const bottom = new Rect(area.x, area.bottom - 1, area.w, 1);
     const body = new Rect(area.x, area.y + 1, area.w, area.h - 2);
+    this.#bottomRow = bottom.y;
+    this.#width = area.w;
 
     let rest = body;
     if (this.explorer.visible) {
@@ -1936,6 +1949,10 @@ export class Editor {
       pane.render(s.sub(text), focused, this.vim.mode);
       this.#status(s.sub(new Rect(at.x, at.bottom - 1, at.w, 1)), id, focused);
     }
+
+    // After every window, because two of them can be on one document and both
+    // have to see where it changed before the mark is cleared.
+    for (let i = 0; i < this.docs.length; i++) this.docs[i]!.buffer.clearDirty();
 
     this.bar.render(s.sub(barArea));
     this.#bottom(s.sub(bottom));
@@ -1991,10 +2008,24 @@ export class Editor {
     }
   }
 
+  /// What shape the terminal's own cursor should be.
+  ///
+  /// The shape is how a person tells insert from normal without reading the
+  /// status line, and it is the one piece of feedback that is where they are
+  /// already looking. Vim's own three: a bar while inserting, an underline
+  /// while replacing, a block otherwise.
+  get cursorShape(): "bar" | "block" | "underline" {
+    if (this.vim.mode === Mode.insert) return "bar";
+    if (this.vim.mode === Mode.replace) return "underline";
+    if (this.vim.mode === Mode.command) return "bar";
+    return "block";
+  }
+
   /// Where the terminal's own cursor belongs, or -1 across.
   cursorAt(): number[] {
     if (this.vim.mode === Mode.command && this.command.active) {
-      return [-1, -1];
+      // The `:` line, which is the one place the cursor is not in a window.
+      return this.command.cursorAt(new Rect(0, this.#bottomRow, this.#width, 1));
     }
     const shell = this.shells.get(this.current);
     if (shell !== undefined && !this.onExplorer) {

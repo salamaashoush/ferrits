@@ -53,6 +53,9 @@ if (process.env.TSLLVM_NERD_FONT === "1" || term === "WezTerm" || term === "ghos
 }
 
 const t = new Terminal().open("hover");
+// The cursor's shape follows the mode, and only when it changes: sending
+// `DECSCUSR` every frame is bytes a remote session pays for nothing.
+let shape: "bar" | "block" | "underline" | "" = "";
 // A terminal pane needs a real cursor and the editor asks for one where it
 // wants it, so the frame ends by placing or hiding it rather than by leaving
 // whatever the last widget did.
@@ -61,6 +64,11 @@ while (editor.running) {
   // it one frame late.
   editor.poll();
   t.draw((s: Surface) => editor.render(s));
+  const want = editor.cursorShape;
+  if (want !== shape) {
+    t.cursorStyle(want);
+    shape = want;
+  }
   const at = editor.cursorAt();
   if (at[0]! >= 0) t.cursor(at[0]!, at[1]!);
   else t.noCursor();

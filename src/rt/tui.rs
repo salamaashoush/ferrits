@@ -29,4 +29,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_tui_invalidate", "void", &[], Flag::NOUNWIND),
     rt("ts_tui_set_cursor", "void", &["double", "double"], Flag::NOUNWIND),
     rt("ts_tui_hide_cursor", "void", &[], Flag::NOUNWIND),
+    rt("ts_tui_set_cursor_style", "void", &["ptr"], Flag::NOUNWIND),
 ];

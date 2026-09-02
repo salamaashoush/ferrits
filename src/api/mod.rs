@@ -388,6 +388,18 @@ macro_rules! t {
     };
     // Whether a lone escape is a key of its own or a modifier on the next one.
     ($r:expr, InputMode) => { Ty::StrSet(vec!["alt".into(), "esc".into()]) };
+    // `DECSCUSR`. Sorted, because `StrSet` holds its members that way.
+    ($r:expr, CursorStyle) => {
+        Ty::StrSet(vec![
+            "bar".into(),
+            "bar-blink".into(),
+            "block".into(),
+            "block-blink".into(),
+            "default".into(),
+            "underline".into(),
+            "underline-blink".into(),
+        ])
+    };
     // How much of the mouse to ask the terminal for. Sorted, because `StrSet`
     // holds its members that way.
     ($r:expr, MouseMode) => {
