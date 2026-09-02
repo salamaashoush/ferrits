@@ -48,15 +48,32 @@ function walk(n: Names): string {
 }
 console.log(walk(new Names()), walk(new Loud()));
 
-// An `async` generator method is the same machine, stepped a promise at a time.
+// An `async` generator method is the same machine, stepped a promise at a time,
+// and `[Symbol.asyncIterator]` is what `for await` reads it under. A class may
+// declare both members, and each loop takes the one it asked for; a class with
+// only the sync one is still walked by `for await`, which awaits each value.
 class Feed {
-  async *tick(n: number): AsyncGenerator<number> {
-    for (let i = 0; i < n; i++) yield i;
+  constructor(private n: number) {}
+  async *tick(): AsyncGenerator<number> {
+    for (let i = 0; i < this.n; i++) yield i;
   }
+  async *[Symbol.asyncIterator](): AsyncGenerator<number> {
+    yield* this.tick();
+  }
+}
+class Both {
+  *[Symbol.iterator](): Generator<string> { yield "sync"; }
+  async *[Symbol.asyncIterator](): AsyncGenerator<string> { yield "async"; }
 }
 async function main(): Promise<void> {
   let total = 0;
-  for await (const v of new Feed().tick(3)) total += v;
+  for await (const v of new Feed(3).tick()) total += v;
+  for await (const v of new Feed(3)) total += v;
   console.log(total);
+  const which: string[] = [];
+  for (const s of new Both()) which.push(s);
+  for await (const s of new Both()) which.push(s);
+  for await (const s of new Names()) which.push(s);
+  console.log(which.join(","));
 }
 main();

@@ -45,7 +45,7 @@ use fill::Empty;
 // `infer::x`, so the module tree is not what callers see.
 pub use call::compression_format;
 pub use closure::LamBody;
-pub use decl::{ITERATOR, field_name, is_integral, is_param_property, prop_name, symbolic};
+pub use decl::{ASYNC_ITERATOR, ITERATOR, field_name, is_integral, is_param_property, prop_name, symbolic};
 pub use expr::MATH_INTEGRAL;
 
 pub struct Error {

@@ -4846,8 +4846,8 @@ impl<'a> Infer<'a> {
 /// A member whose name is not known until the program runs has no slot to be
 /// at, so the one computed name this compiler reads is the one whose slot is
 /// settled by what it says.
-pub(super) const COMPUTED_NAME: &str =
-    "computed method names are not supported, other than `[Symbol.iterator]`";
+pub(super) const COMPUTED_NAME: &str = "computed method names are not supported, other than \
+     `[Symbol.iterator]` and `[Symbol.asyncIterator]`";
 
 /// The number an array-index-like key names, if it is one.
 fn key_index(s: &str) -> Option<u64> {
@@ -5157,24 +5157,33 @@ pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
         PropertyKey::StringLiteral(s) => Some(s.value.as_str().to_string()),
-        // `[Symbol.iterator]`, and only that one. A symbol is not a value
-        // here, so this is not a computed name being evaluated: it is the one
-        // spelling the specification gives a member whose slot is known, read
-        // off the expression the way `compression_format` reads its own. The
-        // name it takes is the specification's `@@iterator`, which no
-        // identifier and no string key can collide with.
+        // The two well-known symbols a loop reads, and only those. A symbol is
+        // not a value here, so this is not a computed name being evaluated: it
+        // is the spelling the specification gives a member whose slot is
+        // known, read off the expression the way `compression_format` reads
+        // its own. The names they take are the specification's `@@iterator`
+        // and `@@asyncIterator`, which no identifier and no string key can
+        // collide with.
         //
         // Every other computed name is refused, and has to be: a member whose
         // name is not known until the program runs has no slot to be at.
-        PropertyKey::StaticMemberExpression(m) => (m.object.is_specific_id("Symbol")
-            && m.property.name == "iterator")
-            .then(|| ITERATOR.to_string()),
+        PropertyKey::StaticMemberExpression(m) if m.object.is_specific_id("Symbol") => {
+            match m.property.name.as_str() {
+                "iterator" => Some(ITERATOR.to_string()),
+                "asyncIterator" => Some(ASYNC_ITERATOR.to_string()),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
 /// The name `[Symbol.iterator]` is declared and looked up under.
 pub const ITERATOR: &str = "@@iterator";
+
+/// The same for `[Symbol.asyncIterator]`, which is what `for await` reaches
+/// for first and what a class holding a source rather than a snapshot writes.
+pub const ASYNC_ITERATOR: &str = "@@asyncIterator";
 
 pub fn is_integral(v: f64) -> bool {
     v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 && v.is_finite()

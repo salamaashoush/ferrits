@@ -807,12 +807,17 @@ impl<'a> Infer<'a> {
         })
     }
 
-    /// The `[Symbol.iterator]` a class declares, where it is a generator this
+    /// The iteration member a class declares, where it is a generator this
     /// loop can drive. A member under that name that is not one is no answer:
     /// what a `for...of` needs is a state machine to step.
-    pub(super) fn iterator_of(&self, class: &str) -> Option<&FnSig> {
-        let sig = self.a.classes.get(class)?.methods.get(crate::infer::ITERATOR)?;
-        (sig.is_generator && !sig.is_async && sig.params.is_empty()).then_some(sig)
+    ///
+    /// `r#async` picks which name and which kind of generator, and the caller
+    /// asks for the async one only under `for await`. A class that declares
+    /// both is walked by the one the loop asked for, which is what node does.
+    pub(super) fn iterator_of(&self, class: &str, r#async: bool) -> Option<&FnSig> {
+        let name = if r#async { crate::infer::ASYNC_ITERATOR } else { crate::infer::ITERATOR };
+        let sig = self.a.classes.get(class)?.methods.get(name)?;
+        (sig.is_generator && sig.is_async == r#async && sig.params.is_empty()).then_some(sig)
     }
 
     /// Whether a value declares anything at all under this name, in whatever
@@ -1180,24 +1185,42 @@ impl<'a> Infer<'a> {
                     // the loop binds, and the loop drives the generator it
                     // answers with exactly as it drives one written as a
                     // `function*`.
-                    Ty::Class(c) => match self.iterator_of(c) {
-                        Some(sig) => sig.yields.clone(),
-                        None => {
-                            let why = if self.a.classes.get(c).is_some_and(|ci| {
-                                ci.methods.contains_key(crate::infer::ITERATOR)
-                            }) {
-                                "whose `[Symbol.iterator]` is not a `Generator<T>` of no \
-                                 arguments, which is the only shape this walks"
-                            } else {
-                                "which has no `[Symbol.iterator]`"
-                            };
-                            self.err(
-                                s.right.span(),
-                                format!("`for...of` cannot walk a `{c}`, {why}"),
-                            );
-                            Ty::Num
+                    // `for await` reads `[Symbol.asyncIterator]` where the
+                    // class has one and falls back to the sync member
+                    // otherwise, awaiting each value it hands over, which is
+                    // what node does with a sync iterable in that loop.
+                    Ty::Class(c) => {
+                        let a = s.r#await.then(|| self.iterator_of(c, true)).flatten();
+                        match a.or_else(|| self.iterator_of(c, false)) {
+                            Some(sig) => sig.yields.clone(),
+                            None => {
+                                let ci = self.a.classes.get(c);
+                                let has = |n: &str| {
+                                    ci.is_some_and(|ci| ci.methods.contains_key(n))
+                                };
+                                let why = if !s.r#await
+                                    && has(crate::infer::ASYNC_ITERATOR)
+                                    && !has(crate::infer::ITERATOR)
+                                {
+                                    "whose only iteration member is \
+                                     `[Symbol.asyncIterator]`, which `for await...of` walks \
+                                     and a plain `for...of` cannot"
+                                } else if has(crate::infer::ITERATOR)
+                                    || has(crate::infer::ASYNC_ITERATOR)
+                                {
+                                    "whose iteration member is not a generator of no \
+                                     arguments, which is the only shape this walks"
+                                } else {
+                                    "which has no `[Symbol.iterator]`"
+                                };
+                                self.err(
+                                    s.right.span(),
+                                    format!("`for...of` cannot walk a `{c}`, {why}"),
+                                );
+                                Ty::Num
+                            }
                         }
-                    },
+                    }
                     Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
                     // The same pairs a `Map` walks, and for the same reason:
                     // a query is a list of name and value.
