@@ -799,6 +799,28 @@ impl<'a> Infer<'a> {
                         );
                         continue;
                     }
+                    // `type Tree = { v: number; kids: Tree[] }` is the same
+                    // declaration as the `interface Tree` beside it, and only
+                    // the interface worked: a name is reserved before its body
+                    // is read, so the field naming it finds the reservation,
+                    // where an alias expanded its own body until the depth
+                    // bound stopped it. Reserved here for the same reason and
+                    // filled in `define_types`.
+                    //
+                    // Only where it names itself. An alias that does not is
+                    // interned by its fields, so `type A = { x: number }` and
+                    // `type B = { x: number }` are one layout and one offset,
+                    // which is what makes them assignable to each other.
+                    if matches!(&d.type_annotation, TSType::TSTypeLiteral(_))
+                        && names_itself(&d.type_annotation, &name)
+                    {
+                        let idx = self.a.shapes.len() as u32;
+                        self.a
+                            .shapes
+                            .push(Shape { name: Some(name.clone()), ..Default::default() });
+                        self.shape_by_name[file].insert(name, idx);
+                        continue;
+                    }
                     self.aliases[file].insert(name, (self.file, &d.type_annotation));
                 }
                 _ => {}
@@ -813,6 +835,23 @@ impl<'a> Infer<'a> {
         // that extends it, so nothing here can assume an order.
         let mut bases: Vec<(u32, Vec<String>, Span)> = Vec::new();
         for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            // The reservation `declare_types` made for an alias that names
+            // itself. It has no `extends` and no merging to do, both of which
+            // belong to the interface below.
+            if let Statement::TSTypeAliasDeclaration(d) = stmt {
+                let name = d.id.name.as_str();
+                let TSType::TSTypeLiteral(lit) = &d.type_annotation else { continue };
+                let Some(idx) = self.shape_by_name[file].get(name).copied() else { continue };
+                let methods = Self::all_methods(&lit.members);
+                let mut fields = self.signature_fields(&lit.members);
+                let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
+                fields.sort_by(layout_cmp);
+                let sh = &mut self.a.shapes[idx as usize];
+                sh.iface = methods;
+                sh.fields = fields;
+                sh.keys = keys;
+                continue;
+            }
             let Statement::TSInterfaceDeclaration(d) = stmt else { continue };
             // A generic one has no layout until something asks for it with
             // arguments, and `instantiate` builds it then.
@@ -5165,6 +5204,28 @@ fn has_infer(t: &TSType<'_>) -> bool {
         TSType::TSIntersectionType(i) => i.types.iter().any(has_infer),
         _ => false,
     }
+}
+
+/// Whether a type's body names one particular type, which for an alias's own
+/// name means the alias is recursive.
+fn names_itself(t: &TSType<'_>, name: &str) -> bool {
+    struct Finder<'n> {
+        name: &'n str,
+        found: bool,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for Finder<'_> {
+        fn visit_ts_type_reference(&mut self, it: &TSTypeReference<'a>) {
+            if let TSTypeName::IdentifierReference(id) = &it.type_name {
+                if id.name == self.name {
+                    self.found = true;
+                }
+            }
+            oxc_ast_visit::walk::walk_ts_type_reference(self, it);
+        }
+    }
+    let mut f = Finder { name, found: false };
+    oxc_ast_visit::Visit::visit_ts_type(&mut f, t);
+    f.found
 }
 
 pub(super) fn type_params_of<'a>(
