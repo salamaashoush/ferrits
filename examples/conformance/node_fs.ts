@@ -126,6 +126,37 @@ fs.writeFileSync(join(base, "w/x/y/three.txt"), "");
 console.log(fs.readdirSync(join(base, "w"), { recursive: true }).join(","));
 console.log(fs.readdirSync(join(base, "w/x/y"), { recursive: true }).join(","));
 
+// `cpSync` with `recursive`, which is a whole tree rather than one file: the
+// modes come across, a symbolic link is remade as a link rather than followed,
+// and the walk is breadth first. That last one is observable through
+// `errorOnExist`, which reports the first destination it meets.
+fs.mkdirSync(join(base, "tree/a/b"), { recursive: true });
+fs.writeFileSync(join(base, "tree/one.txt"), "1");
+fs.writeFileSync(join(base, "tree/a/two.txt"), "2");
+fs.writeFileSync(join(base, "tree/a/b/three.txt"), "3");
+fs.symlinkSync(join(base, "tree/one.txt"), join(base, "tree/link"));
+fs.chmodSync(join(base, "tree/one.txt"), 0o751);
+fs.cpSync(join(base, "tree"), join(base, "copy"), { recursive: true });
+console.log(fs.readdirSync(join(base, "copy"), { recursive: true }).sort().join(","));
+console.log((fs.statSync(join(base, "copy/one.txt")).mode & 0o777).toString(8));
+console.log(fs.lstatSync(join(base, "copy/link")).isSymbolicLink());
+console.log(JSON.stringify(fs.readFileSync(join(base, "copy/a/b/three.txt"), "utf8")));
+// Without it, node's own error rather than the syscall's.
+try {
+  fs.cpSync(join(base, "tree"), join(base, "copy2"));
+} catch (e) {
+  console.log((e as Error).message.replaceAll(base, "<dir>"));
+}
+// And `errorOnExist`, which a symbolic link is not subject to: node replaces
+// one whatever the flags say.
+try {
+  fs.cpSync(join(base, "tree"), join(base, "copy"),
+            { recursive: true, errorOnExist: true, force: false });
+} catch (e) {
+  console.log((e as Error).message.replaceAll(base, "<dir>"));
+}
+// An option this does not read is a compile error naming it, not one dropped.
+
 // `{ withFileTypes: true }`, which answers a `Dirent` each rather than a name.
 // The kind comes back with the entry, so asking one costs nothing beyond the
 // name; a `Stats` for each would be a syscall per entry.

@@ -64,7 +64,12 @@ members! {
         // for a reflink so that no bytes move at all.
         opt2 copyFileSync(Str, Str, Num) -> Void =
             Lower::Rt("ts_copy_file", &[At(0), At(1), AtOr(2, F(0.0))]);
-        fn cpSync(Str, Str) -> Void = Lower::Rt("ts_cp", &[At(0), At(1)]);
+        // `recursive` is what makes this more than `copyFileSync`: without it a
+        // directory is node's own error, and with it the tree is walked. The
+        // flags are read at the call, and an option this does not read is
+        // refused by name rather than accepted and dropped.
+        opt2 cpSync(Str, Str, Opts) -> Void =
+            Lower::Custom(crate::build::lower::fs::cp);
         fn chmodSync(Str, Num) -> Void = Lower::Rt("ts_chmod", &[At(0), At(1)]);
         fn chownSync(Str, Num, Num) -> Void =
             Lower::Rt("ts_chown", &[At(0), At(1), At(2), Const(B(false))]);

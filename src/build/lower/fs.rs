@@ -228,6 +228,71 @@ fn stat_or_lstat<'a>(
     Ok((rv, out, cx.repr))
 }
 
+/// The keys `cpSync` reads. An options object naming anything else is refused,
+/// because the alternative is an option written and silently dropped: `filter`
+/// is a callback the runtime would have to call back into TypeScript for, and
+/// `preserveTimestamps` and `dereference` are behaviours this does not have.
+const CP_OPTIONS: &[&str] = &["recursive", "force", "errorOnExist"];
+
+/// `cpSync(from, to, { recursive, force, errorOnExist })`.
+pub fn cp<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let from = path_of(b, &cx, cx.name())?;
+    let Some(te) = arg_at(&cx, 1) else {
+        return err(b.file, cx.span, "`cpSync` needs somewhere to copy to");
+    };
+    let (rv, t, r) = b.expr_as(te, &Ty::Str, Repr::F64)?;
+    let to = b.materialise(rv, t, r);
+    let opts = arg_at(&cx, 2);
+    only_options(b, opts, CP_OPTIONS, cx.span)?;
+    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
+    // Node overwrites unless told not to, so this one defaults to on.
+    let force = b.literal_flag_opt(opts, "force", cx.span)?.unwrap_or(true);
+    let exists = b.literal_flag(opts, "errorOnExist", cx.span)?;
+    let rv = b.rt_call(
+        "ts_cp",
+        vec![
+            from,
+            to,
+            Operand::Const(Const::Bool(recursive)),
+            Operand::Const(Const::Bool(force)),
+            Operand::Const(Const::Bool(exists)),
+        ],
+        Ty::Void,
+        Repr::Int,
+    );
+    Ok((rv, Ty::Void, Repr::Int))
+}
+
+/// Refuse an option this member does not read, by name.
+///
+/// An options bag is `Opts`, which is `unknown` to the checker, so nothing
+/// above this notices a key that is written and never looked at. Node acts on
+/// every one of its own, so accepting and dropping one is a divergence that
+/// looks like the program working.
+fn only_options<'a>(
+    b: &mut Builder<'a>,
+    opts: Option<&'a Expression<'a>>,
+    known: &[&str],
+    span: Span,
+) -> R<()> {
+    let Some(Expression::ObjectExpression(o)) = opts.map(|e| e.without_parentheses())
+    else {
+        return Ok(());
+    };
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+        let Some(name) = p.key.static_name() else { continue };
+        if !known.contains(&name.as_ref()) {
+            return err(
+                b.file,
+                span,
+                format!("`{name}` is not an option this reads; it takes {}", known.join(", ")),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `mkdir(path, { recursive, mode })` and `rm(path, { recursive, force })`,
 /// promised. The flags are read at the call for the reason the sync half's
 /// are: each picks between behaviours the runtime has.

@@ -24,7 +24,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_access", "void", &["ptr", "double"], Flag::NONE),
     rt("ts_rename", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_copy_file", "void", &["ptr", "ptr", "double"], Flag::NONE),
-    rt("ts_cp", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_cp", "void", &["ptr", "ptr", "i32", "i32", "i32"], Flag::NONE),
     rt("ts_stat", "ptr", &["ptr", "i32", "i32"], Flag::NONE),
     rt("ts_chmod", "void", &["ptr", "double"], Flag::NONE),
     rt("ts_chown", "void", &["ptr", "double", "double", "i32"], Flag::NONE),

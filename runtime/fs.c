@@ -336,7 +336,16 @@ TS_ELEM_OPS(ts_elem_fh, TsFileHandle, ts_fh_dup, ts_fh_drop);
 // How an error message names what it was doing. Node prints the path for most
 // syscalls, both paths for the two that take two, and no path at all for a
 // failed `read`, which is the shape a directory hits.
-enum FsForm { FS_ONE_PATH, FS_TWO_PATHS, FS_BARE, FS_RM_DIR, FS_CP_DIR, FS_CLOSED };
+enum FsForm {
+  FS_ONE_PATH,
+  FS_TWO_PATHS,
+  FS_BARE,
+  FS_RM_DIR,
+  FS_CP_DIR,
+  FS_CP_EXISTS,
+  FS_CP_CYCLE,
+  FS_CLOSED
+};
 
 // Which of those two, as `src/api/fs_promises.rs` numbers them.
 enum { TS_ON_DIR_RM = 1, TS_ON_DIR_CP = 2 };
@@ -472,9 +481,20 @@ static int fs_rejected(FsWork *f) {
       break;
     case FS_CP_DIR:
       snprintf(msg, sizeof msg,
-               "Path is a directory: cp returned EISDIR (%s is a directory "
-               "(not copied)) %s",
-               f->path, f->path);
+               "Recursive option not enabled, cannot copy a directory: %s/",
+               f->path);
+      break;
+    // `errorOnExist` with `force` off, which is node's own error rather than
+    // a syscall's: nothing failed, the caller asked to be told.
+    case FS_CP_EXISTS:
+      snprintf(msg, sizeof msg,
+               "[ERR_FS_CP_EEXIST]: Target already exists: cp returned EEXIST "
+               "(%s already exists)",
+               f->dest);
+      break;
+    case FS_CP_CYCLE:
+      snprintf(msg, sizeof msg, "cannot overwrite %s with %s", f->path,
+               f->dest);
       break;
     default:
       snprintf(msg, sizeof msg, "%s: %s, %s '%s'", code, text, f->call, f->path);
@@ -1602,9 +1622,21 @@ TsPromise *ts_fh_sync(TsFileHandle *h, int32_t data_only) {
       break;
     case FS_CP_DIR:
       snprintf(msg, sizeof msg,
-               "Path is a directory: cp returned EISDIR (%s is a directory "
-               "(not copied)) %s",
-               path, path);
+               "Recursive option not enabled, cannot copy a directory: %s/",
+               path);
+      break;
+    case FS_CP_EXISTS:
+      snprintf(msg, sizeof msg,
+               "[ERR_FS_CP_EEXIST]: Target already exists: cp returned EEXIST "
+               "(%s already exists)",
+               dest ? dest : path);
+      break;
+    // A link in the destination pointing at somewhere the source is inside of.
+    // Replacing it would put the copy under its own source, which is a cycle,
+    // so node refuses it by name and so does this.
+    case FS_CP_CYCLE:
+      snprintf(msg, sizeof msg, "cannot overwrite %s with %s", path,
+               dest ? dest : "");
       break;
     default:
       snprintf(msg, sizeof msg, "%s: %s, %s '%s'", code, text, call, path);
@@ -2277,14 +2309,194 @@ void ts_copy_file(TsString *from, TsString *to, double mode) {
   close(out);
 }
 
+// One entry of a tree that is not a directory: a symbolic link is remade as a
+// link rather than followed, and anything else is copied with its mode.
+//
+// Answers 0, or an errno having left `*form` saying which of node's own errors
+// this is. `errorOnExist` is not a syscall failing; it is the caller asking to
+// be told.
+static int cp_one(const char *from, const char *to, const struct stat *st,
+                  int force, int eexist, char *bad, size_t bad_n, char *bad2,
+                  size_t bad2_n, enum FsForm *form) {
+  struct stat there;
+  int exists = lstat(to, &there) == 0;
+  // A link is remade rather than copied, and **neither `force` nor
+  // `errorOnExist` applies to one**: node replaces an existing link whatever
+  // either says, and only refuses the one case where replacing it would put
+  // the copy inside its own source.
+  if (S_ISLNK(st->st_mode)) {
+    char target[4096];
+    ssize_t n = readlink(from, target, sizeof target - 1);
+    if (n < 0) {
+      snprintf(bad, bad_n, "%s", from);
+      return errno;
+    }
+    target[n] = 0;
+    if (exists && S_ISLNK(there.st_mode)) {
+      char had[4096];
+      ssize_t m = readlink(to, had, sizeof had - 1);
+      if (m >= 0) {
+        had[m] = 0;
+        if (!strcmp(had, target)) return 0;
+        // The destination's link points at a directory the source is inside
+        // of, so following it would copy the tree into itself.
+        size_t k = strlen(had);
+        if (k > 0 && !strncmp(target, had, k) && target[k] == '/') {
+          snprintf(bad, bad_n, "%s", had);
+          snprintf(bad2, bad2_n, "%s", target);
+          *form = FS_CP_CYCLE;
+          return EINVAL;
+        }
+      }
+    }
+    if (exists) unlink(to);
+    if (symlink(target, to) != 0) {
+      snprintf(bad, bad_n, "%s", to);
+      return errno;
+    }
+    return 0;
+  }
+  if (exists && eexist) {
+    snprintf(bad, bad_n, "%s", to);
+    *form = FS_CP_EXISTS;
+    return EEXIST;
+  }
+  if (exists && !force) return 0;
+  int in = open(from, O_RDONLY | O_CLOEXEC);
+  if (in < 0) {
+    snprintf(bad, bad_n, "%s", from);
+    return errno;
+  }
+  int out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st->st_mode & 0777);
+  if (out < 0) {
+    int e = errno;
+    close(in);
+    snprintf(bad, bad_n, "%s", to);
+    return e;
+  }
+  int e = copy_bytes(in, out, st->st_size) != 0 ? errno : 0;
+  // A destination that already existed keeps the mode it had unless it is set
+  // here, which is what `open` with a mode does and does not.
+  if (!e) fchmod(out, st->st_mode & 0777);
+  close(in);
+  close(out);
+  if (e) snprintf(bad, bad_n, "%s", to);
+  return e;
+}
+
+// A pair of directories still to walk. The queue makes the walk **breadth
+// first**, which is node's: with two destinations already present, one at the
+// top level and one below it, node reports the shallow one. Recursing into a
+// directory as it is met would report the deep one, and `errorOnExist` is
+// where that shows.
+typedef struct {
+  char *from;
+  char *to;
+} CpPair;
+
+static int cp_tree(const char *root_from, const char *root_to, int force,
+                   int eexist, char *bad, size_t bad_n, char *bad2,
+                   size_t bad2_n, enum FsForm *form) {
+  CpPair *queue = malloc(sizeof *queue);
+  if (!queue) return ENOMEM;
+  queue[0].from = strdup(root_from);
+  queue[0].to = strdup(root_to);
+  size_t n = 1, cap = 1, at = 0;
+  int err = queue[0].from && queue[0].to ? 0 : ENOMEM;
+  while (!err && at < n) {
+    const char *from = queue[at].from;
+    const char *to = queue[at].to;
+    struct stat st;
+    if (lstat(from, &st) != 0) {
+      snprintf(bad, bad_n, "%s", from);
+      err = errno;
+      break;
+    }
+    if (mkdir(to, st.st_mode & 0777) != 0 && errno != EEXIST) {
+      snprintf(bad, bad_n, "%s", to);
+      err = errno;
+      break;
+    }
+    size_t count = 0;
+    DirEntry *names = dir_entries(from, &count, &err);
+    if (!names) {
+      snprintf(bad, bad_n, "%s", from);
+      break;
+    }
+    for (size_t i = 0; i < count && !err; i++) {
+      char a[4096];
+      char b[4096];
+      snprintf(a, sizeof a, "%s/%s", from, names[i].name);
+      snprintf(b, sizeof b, "%s/%s", to, names[i].name);
+      struct stat es;
+      if (lstat(a, &es) != 0) {
+        snprintf(bad, bad_n, "%s", a);
+        err = errno;
+        break;
+      }
+      if (S_ISDIR(es.st_mode)) {
+        if (n == cap) {
+          size_t next = cap * 2;
+          CpPair *bigger = realloc(queue, next * sizeof *bigger);
+          if (!bigger) {
+            err = ENOMEM;
+            break;
+          }
+          queue = bigger;
+          cap = next;
+        }
+        queue[n].from = strdup(a);
+        queue[n].to = strdup(b);
+        if (!queue[n].from || !queue[n].to) {
+          err = ENOMEM;
+          break;
+        }
+        n++;
+        continue;
+      }
+      err = cp_one(a, b, &es, force, eexist, bad, bad_n, bad2, bad2_n, form);
+    }
+    entries_free(names, count);
+    at++;
+  }
+  for (size_t i = 0; i < n; i++) {
+    free(queue[i].from);
+    free(queue[i].to);
+  }
+  free(queue);
+  return err;
+}
+
 // `cpSync` stats first, so a directory is refused the way node refuses it
-// rather than however `open` happens to fail.
-void ts_cp(TsString *from, TsString *to) {
+// rather than however `open` happens to fail, and copied the way node copies
+// it where `recursive` says to.
+void ts_cp(TsString *from, TsString *to, int32_t recursive, int32_t force,
+           int32_t error_on_exist) {
   const char *a = tsi_cstr(from);
+  char b[4096];
+  snprintf(b, sizeof b, "%s", tsi_cstr(to));
   struct stat st;
   if (lstat(a, &st) != 0) FS_FAIL("lstat", a);
-  if (S_ISDIR(st.st_mode)) fs_throw(EISDIR, "cp", FS_CP_DIR, a, NULL);
-  ts_copy_file(from, to, 0);
+  if (S_ISDIR(st.st_mode) && !recursive) {
+    fs_throw(EISDIR, "cp", FS_CP_DIR, a, NULL);
+  }
+  if (!S_ISDIR(st.st_mode) && !recursive) {
+    ts_copy_file(from, to, 0);
+    return;
+  }
+  char bad[4096] = {0};
+  enum FsForm form = FS_ONE_PATH;
+  char bad2[4096] = {0};
+  int err = S_ISDIR(st.st_mode)
+                ? cp_tree(a, b, force, error_on_exist, bad, sizeof bad, bad2,
+                          sizeof bad2, &form)
+                : cp_one(a, b, &st, force, error_on_exist, bad, sizeof bad,
+                         bad2, sizeof bad2, &form);
+  if (err) {
+    if (form == FS_CP_EXISTS) fs_throw(err, "cp", FS_CP_EXISTS, a, bad);
+    if (form == FS_CP_CYCLE) fs_throw(err, "cp", FS_CP_CYCLE, bad, bad2);
+    fs_throw(err, "cp", FS_ONE_PATH, bad[0] ? bad : a, NULL);
+  }
 }
 
 // `throwIfNoEntry: false` answers nothing for a path that is not there, which
