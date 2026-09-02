@@ -66,9 +66,23 @@ members! {
         fn parseArgs(Str) -> Str = Lower::Todo;
         fn parseEnv(Str) -> Str = Lower::Todo;
         fn getCallSites() -> Str = Lower::Todo;
-        fn getSystemErrorName(Num) -> Str = Lower::Todo;
-        fn getSystemErrorMessage(Num) -> Str = Lower::Todo;
-        fn getSystemErrorMap() -> Str = Lower::Todo;
+        // The same libuv table `fs` throws from, answered rather than raised.
+        // Node numbers an entry by the negative of its `errno`, so `-2` is
+        // `ENOENT`, and the fourteen the resolver invents carry libuv's own
+        // number instead. A value that is not a negative integer is a
+        // `RangeError` in node's words and an unknown one answers
+        // `Unknown system error -999` rather than refusing, which is what node
+        // answers for both members.
+        fn getSystemErrorName(Num) -> Str =
+            Lower::Rt("ts_uv_error_text", &[At(0), Const(B(false))]);
+        fn getSystemErrorMessage(Num) -> Str =
+            Lower::Rt("ts_uv_error_text", &[At(0), Const(B(true))]);
+        // The whole list, keyed the way node keys it. The value is a
+        // two-element array rather than a tuple because a tuple is a layout
+        // the compiler owns and the runtime has never seen one; node's is an
+        // array too, so `Array.isArray` agrees.
+        fn getSystemErrorMap() -> (Map<Num, [Str]>) =
+            Lower::Rt("ts_uv_error_map", &[]);
         fn aborted(Str, Str) -> Str = Lower::Todo;
         fn transferableAbortController() -> Str = Lower::Todo;
         fn transferableAbortSignal(Str) -> Str = Lower::Todo;

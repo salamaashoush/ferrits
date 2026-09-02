@@ -55,7 +55,12 @@ typedef struct {
   const char *text;
 } UvError;
 
+// Node's whole list, which `util.getSystemErrorMap()` answers and which is
+// where these came from. Guarded where the platform may not have the macro:
+// four of them are Linux's alone, and a row for a number that does not exist
+// would collide with whatever else has it.
 static const UvError uv_errors[] = {
+    {E2BIG, "E2BIG", "argument list too long"},
     {EACCES, "EACCES", "permission denied"},
     {EADDRINUSE, "EADDRINUSE", "address already in use"},
     {EADDRNOTAVAIL, "EADDRNOTAVAIL", "address not available"},
@@ -104,6 +109,68 @@ static const UvError uv_errors[] = {
     {ETIMEDOUT, "ETIMEDOUT", "connection timed out"},
     {ETXTBSY, "ETXTBSY", "text file is busy"},
     {EXDEV, "EXDEV", "cross-device link not permitted"},
+    // The rest of node's list, in the order the numbers fall rather than
+    // alphabetically: each was read off `getSystemErrorMap()` and the text is
+    // libuv's rather than `strerror`'s, the same way as above.
+    {ENOEXEC, "ENOEXEC", "exec format error"},
+    {EFAULT, "EFAULT", "bad address in system call argument"},
+    {ENOTTY, "ENOTTY", "inappropriate ioctl for device"},
+    {ERANGE, "ERANGE", "result too large"},
+    {EPROTO, "EPROTO", "protocol error"},
+    {EILSEQ, "EILSEQ", "illegal byte sequence"},
+    {EPROTOTYPE, "EPROTOTYPE", "protocol wrong type for socket"},
+    {ENOPROTOOPT, "ENOPROTOOPT", "protocol not available"},
+    {ESOCKTNOSUPPORT, "ESOCKTNOSUPPORT", "socket type not supported"},
+    {ENOTSUP, "ENOTSUP", "operation not supported on socket"},
+    {ENETDOWN, "ENETDOWN", "network is down"},
+    {EISCONN, "EISCONN", "socket is already connected"},
+    {ESHUTDOWN, "ESHUTDOWN", "cannot send after transport endpoint shutdown"},
+    {EHOSTDOWN, "EHOSTDOWN", "host is down"},
+#ifdef EUNATCH
+    {EUNATCH, "EUNATCH", "protocol driver not attached"},
+#endif
+#ifdef ENODATA
+    {ENODATA, "ENODATA", "no data available"},
+#endif
+#ifdef ENONET
+    {ENONET, "ENONET", "machine is not on the network"},
+#endif
+#ifdef EREMOTEIO
+    {EREMOTEIO, "EREMOTEIO", "remote I/O error"},
+#endif
+#ifdef EFTYPE
+    {EFTYPE, "EFTYPE", "inappropriate file type or format"},
+#endif
+};
+
+// The five libuv has that no `errno` does, and the resolver's own set. Their
+// numbers are libuv's own rather than a negated `errno`, so they are a list
+// apart: nothing here answers one from a syscall, and what reads them is
+// `util.getSystemErrorMap` and the two lookups beside it.
+typedef struct {
+  int value;
+  const char *code;
+  const char *text;
+} UvOwn;
+
+static const UvOwn uv_own[] = {
+    {-3000, "EAI_ADDRFAMILY", "address family not supported"},
+    {-3001, "EAI_AGAIN", "temporary failure"},
+    {-3002, "EAI_BADFLAGS", "bad ai_flags value"},
+    {-3003, "EAI_CANCELED", "request canceled"},
+    {-3004, "EAI_FAIL", "permanent failure"},
+    {-3005, "EAI_FAMILY", "ai_family not supported"},
+    {-3006, "EAI_MEMORY", "out of memory"},
+    {-3007, "EAI_NODATA", "no address"},
+    {-3008, "EAI_NONAME", "unknown node or service"},
+    {-3009, "EAI_OVERFLOW", "argument buffer overflow"},
+    {-3010, "EAI_SERVICE", "service not available for socket type"},
+    {-3011, "EAI_SOCKTYPE", "socket type not supported"},
+    {-3013, "EAI_BADHINTS", "invalid value for hints"},
+    {-3014, "EAI_PROTOCOL", "resolved protocol is unknown"},
+    {-4080, "ECHARSET", "invalid Unicode character"},
+    {-4094, "UNKNOWN", "unknown error"},
+    {-4095, "EOF", "end of file"},
 };
 
 void tsi_uv_error(int err, const char **code, const char **text) {
@@ -115,6 +182,87 @@ void tsi_uv_error(int err, const char **code, const char **text) {
   }
   *code = "UNKNOWN";
   *text = "unknown error";
+}
+
+// ------------------------------------------------- the error list as a value
+//
+// `util.getSystemErrorName`, `getSystemErrorMessage` and `getSystemErrorMap`,
+// which are the table above answered rather than thrown. Node numbers an entry
+// by the negative of its `errno`, so `-2` is `ENOENT`; the ones libuv invents
+// carry their own negative number and are the second list.
+//
+// A value that is not negative is a `RangeError` in node's words, and one that
+// is negative and unknown is `Unknown system error -999` rather than a refusal:
+// node answers that string for both members.
+static int uv_lookup(double err, const char **code, const char **text) {
+  for (size_t i = 0; i < sizeof uv_own / sizeof *uv_own; i++) {
+    if ((double)uv_own[i].value != err) continue;
+    *code = uv_own[i].code;
+    *text = uv_own[i].text;
+    return 1;
+  }
+  for (size_t i = 0; i < sizeof uv_errors / sizeof *uv_errors; i++) {
+    if ((double)-uv_errors[i].err != err) continue;
+    *code = uv_errors[i].code;
+    *text = uv_errors[i].text;
+    return 1;
+  }
+  return 0;
+}
+
+static void uv_want_negative(double err) {
+  if (err < 0 && err == trunc(err)) return;
+  TsString *n = ts_num_to_str(err);
+  char msg[160];
+  snprintf(msg, sizeof msg,
+           "The value of \"err\" is out of range. It must be a negative integer. "
+           "Received %s",
+           tsi_cstr(n));
+  ts_str_drop(n);
+  tsi_throw_named("RangeError", msg);
+}
+
+// `want_text` picks which half of the row the caller asked for, so two members
+// are one walk of one table.
+TsString *ts_uv_error_text(double err, int32_t want_text) {
+  uv_want_negative(err);
+  const char *code;
+  const char *text;
+  if (!uv_lookup(err, &code, &text)) {
+    char msg[64];
+    TsString *n = ts_num_to_str(err);
+    snprintf(msg, sizeof msg, "Unknown system error %s", tsi_cstr(n));
+    ts_str_drop(n);
+    return ts_str_new_lit(msg);
+  }
+  return ts_str_new_lit(want_text ? text : code);
+}
+
+// The whole list as a `Map`, keyed the way node keys it and holding the pair
+// as a two-element array. An array rather than a tuple because a tuple is a
+// layout the compiler owns and the runtime has never seen one.
+//
+// The value's counting pair is named here rather than passed: `Arg::Ops` reads
+// the operations off the *result*, which for this member is the map, and what
+// the entries need is an array's. Every value in it is one, whatever it holds,
+// so there is nothing per-program to say.
+TsMap *ts_uv_error_map(void) {
+  TsMap *m = ts_map_new(0, NULL, &ts_elem_array);
+  for (size_t i = 0; i < sizeof uv_errors / sizeof *uv_errors; i++) {
+    // The pair the map owns: the array arrives with one reference and the
+    // slot takes it, so nothing here drops one.
+    TsArray *pair = ts_array_new(8, 2, &ts_elem_str);
+    ((TsString **)(void *)pair->data)[0] = ts_str_new_lit(uv_errors[i].code);
+    ((TsString **)(void *)pair->data)[1] = ts_str_new_lit(uv_errors[i].text);
+    *ts_map_insert(m, (double)-uv_errors[i].err, NULL) = (uint64_t)(uintptr_t)pair;
+  }
+  for (size_t i = 0; i < sizeof uv_own / sizeof *uv_own; i++) {
+    TsArray *pair = ts_array_new(8, 2, &ts_elem_str);
+    ((TsString **)(void *)pair->data)[0] = ts_str_new_lit(uv_own[i].code);
+    ((TsString **)(void *)pair->data)[1] = ts_str_new_lit(uv_own[i].text);
+    *ts_map_insert(m, (double)uv_own[i].value, NULL) = (uint64_t)(uintptr_t)pair;
+  }
+  return m;
 }
 
 // -------------------------------------------------------------------- stat

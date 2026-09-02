@@ -129,3 +129,21 @@ console.log(util.types.isDate(m), util.types.isMap(d), util.types.isRegExp(d));
 console.log(util.types.isTypedArray(new Uint8Array(2)), util.types.isUint8Array(new Uint8Array(1)));
 console.log(util.types.isPromise(Promise.resolve(1)), util.types.isMapIterator(m.keys()));
 console.log(util.types.isSharedArrayBuffer(d), util.types.isWeakMap(m));
+
+// The libuv error list, which is the same table `fs` throws from and which
+// `util` answers rather than raises. Node numbers an entry by the negative of
+// its `errno`, and the fourteen the resolver invents carry libuv's own number.
+console.log(util.getSystemErrorName(-2), util.getSystemErrorName(-1), util.getSystemErrorName(-13));
+console.log(util.getSystemErrorMessage(-2), "|", util.getSystemErrorMessage(-1));
+console.log(util.getSystemErrorName(-3008), util.getSystemErrorMessage(-4095));
+// An unknown negative answers rather than refusing, and anything else is a
+// RangeError in node's words.
+console.log(util.getSystemErrorName(-999));
+try {
+  util.getSystemErrorName(0);
+} catch (e) {
+  console.log((e as Error).name, (e as Error).message);
+}
+const errors = util.getSystemErrorMap();
+console.log(errors.size, errors.get(-2)!.join(","), errors.get(-3000)!.join(","));
+console.log(Array.isArray(errors.get(-1)), errors.get(-999));
