@@ -42,4 +42,19 @@ if (typeof c === "number") {
   console.log("tuple", c[0]);
 }
 
+// Indexing a union, which `tsc` reads as the union of what each member
+// answers. Where every member is an array and they agree about the element
+// there is one read behind it: an array and a `RegExpMatchArray` are the same
+// `TsArray`, `runtime/regex.c` putting one first, so which member the cell
+// holds says nothing the load has to know. A union of records is the same
+// question with a tag switch behind it and stays refused by name.
+function pick(s: string, split: boolean, i: number): string {
+  const both = split ? s.split(",") : (s.match(/a(b)/) ?? ["none"]);
+  return both[i] ?? "?";
+}
+
+console.log(pick("x,y,z", true, 2), pick("x,y,z", true, 9));
+console.log(pick("cab", false, 0), pick("cab", false, 1), pick("cab", false, 9));
+console.log(pick("zz", false, 0), pick("zz", false, 1));
+
 export {};

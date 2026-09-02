@@ -2306,9 +2306,45 @@ impl<'a> Infer<'a> {
                     e.opt()
                 }
             }
+            // Indexing a union, which `tsc` reads as the union of what each
+            // member answers. Only where every member is an array and they
+            // agree about the element: those are the ones with a single read
+            // behind them, an array and a `RegExpMatchArray` being the same
+            // `TsArray`, so the tag says nothing the load has to know. A union
+            // of records is the same question with a switch behind it and is
+            // refused by name until it has one.
+            Ty::Sum(u) => {
+                let members = self.a.sums[*u as usize].members.clone();
+                let elems: Vec<Ty> = members
+                    .iter()
+                    .map(|m| match m {
+                        Ty::Array(e) => Some(((**e).clone(), false)),
+                        Ty::MatchResult => Some((Ty::Str, true)),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|v| {
+                        let opt = v.iter().any(|(_, o)| *o)
+                            || !(self.unchecked_index || self.a.unchecked.contains(&node));
+                        v.into_iter()
+                            .map(|(e, _)| if opt { e.opt() } else { e })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match elems.first() {
+                    Some(first) if elems.iter().all(|e| e == first) => first.clone(),
+                    _ => {
+                        self.err(
+                            m.span,
+                            format!("cannot index into `{}`", self.a.show(obj.inner())),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
             other => {
                 self.err(m.span, format!("cannot index into `{}`", self.a.show(other)));
-                Ty::Num
+                Ty::Error
             }
         };
         if m.optional && obj.is_opt() { base.opt() } else { base }

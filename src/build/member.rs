@@ -739,6 +739,28 @@ impl<'a> Builder<'a> {
         let (o, ot, _or) = recv;
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        // A union whose members are all arrays, which the checker types as the
+        // element they agree on. Which member the cell holds does not change
+        // the read: an array and a `RegExpMatchArray` are the same `TsArray`,
+        // `runtime/regex.c` putting one first, so the tag says nothing the
+        // load has to know and the value is read out at a member's own type
+        // and indexed there.
+        if let Ty::Sum(u) = ot.inner() {
+            let members = self.a.sums[*u as usize].members.clone();
+            let all_arrays = !members.is_empty()
+                && members.iter().all(|m| matches!(m, Ty::Array(_) | Ty::MatchResult));
+            let member = members
+                .iter()
+                .find(|m| matches!(m, Ty::Array(_)))
+                .or_else(|| members.first())
+                .cloned();
+            if let (true, Some(member)) = (all_arrays, member) {
+                let (rv, t, r) =
+                    self.convert(RValue::Use(o), ot.clone(), Repr::F64, &member, Repr::F64);
+                let v = self.materialise(rv, t.clone(), r);
+                return self.index_on((v, t, Repr::F64), index, node, span);
+            }
+        }
         // A record is keyed by strings, so the index goes in as one rather
         // than through the integer path every other indexable type takes.
         if let Ty::Dict(v) = ot.inner() {
