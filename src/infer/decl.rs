@@ -2798,16 +2798,33 @@ impl<'a> Infer<'a> {
                     match &r.type_arguments {
                         Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
                         _ => {
-                            // `unknown` was tried here for the streams, whose
-                            // `lib.dom` declarations all default their
-                            // parameter to `any`. It resolves and then accepts
-                            // nothing: `new ReadableStream` carries `Uint8Array`
-                            // or `string` chunks here, so the annotation named a
-                            // type no value has and the refusal moved a line
-                            // later and stopped naming the construct.
                             me.err(r.span, format!("`{n}` needs a type argument"));
                             Ty::Error
                         }
+                    }
+                };
+                // The same, for a name whose own declaration gives the
+                // parameter a default. Every stream in `lib.dom` does, so a
+                // bare `ReadableStream` is a type `tsc` accepts and this
+                // refused.
+                //
+                // The default is a chunk type rather than `unknown`, which is
+                // where this went wrong once. `unknown` is what
+                // `NEXT-GENERICS.md` settles an unconstrained `= any` on, and
+                // it resolves here to a stream no value can be: the two chunk
+                // types a stream carries are `Uint8Array` and `string`, so the
+                // annotation named a type nothing satisfies and the refusal
+                // moved a line later and stopped naming the construct.
+                //
+                // Narrowing `any` is sound whichever of them is picked, `any`
+                // being `tsc`'s top and its bottom at once, so what decides is
+                // which one the platform means. `Response.body` is a
+                // `ReadableStream<Uint8Array>` and so is what `new Response`
+                // takes, so bytes it is; a stream of strings is written out.
+                let arg_default = |me: &mut Self, i: usize, or: Ty| -> Ty {
+                    match &r.type_arguments {
+                        Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
+                        _ => or,
                     }
                 };
                 // A parameter in scope stands for whatever the instantiation
@@ -2971,25 +2988,25 @@ impl<'a> Infer<'a> {
                     "Server" => return Ty::Server,
                     "Request" => return Ty::Request,
                     "Response" => return Ty::Response,
-                    "ReadableStream" => return Ty::ReadableStream(Box::new(arg(self, 0))),
+                    "ReadableStream" => return Ty::ReadableStream(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8)))),
                     "ReadableStreamDefaultReader" => {
-                        return Ty::StreamReader(Box::new(arg(self, 0)))
+                        return Ty::StreamReader(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
                     }
                     "ReadableStreamDefaultController" => {
-                        return Ty::StreamController(Box::new(arg(self, 0)))
+                        return Ty::StreamController(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
                     }
-                    "WritableStream" => return Ty::WritableStream(Box::new(arg(self, 0))),
+                    "WritableStream" => return Ty::WritableStream(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8)))),
                     "WritableStreamDefaultWriter" => {
-                        return Ty::StreamWriter(Box::new(arg(self, 0)))
+                        return Ty::StreamWriter(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
                     }
                     "WritableStreamDefaultController" => return Ty::WritableController,
                     "TransformStream" => {
-                        let i = arg(self, 0);
-                        let o = arg(self, 1);
+                        let i = arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8));
+                        let o = arg_default(self, 1, Ty::TypedArray(crate::ty::Prim::U8));
                         return Ty::TransformStream(Box::new(i), Box::new(o));
                     }
                     "TransformStreamDefaultController" => {
-                        return Ty::TransformController(Box::new(arg(self, 0)))
+                        return Ty::TransformController(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
                     }
                     "TextDecoderStream" => return Ty::TextDecoderStream,
                     "TextEncoderStream" => return Ty::TextEncoderStream,

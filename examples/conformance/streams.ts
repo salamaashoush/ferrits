@@ -249,4 +249,44 @@ one.releaseLock();
 await endless.cancel();
 console.log("cancel reached the source:", stopped);
 
+// A stream named without a type argument, which every stream in `lib.dom`
+// allows: `ReadableStream<R = any>` and the six beside it. The default here is
+// `Uint8Array` rather than the `unknown` an unconstrained `= any` reads as
+// elsewhere, because a stream's chunk type is a representation and the two a
+// stream carries are bytes and strings; `unknown` resolves to a stream no
+// value can be, so the annotation names a type nothing satisfies and the
+// refusal moves a line later. Bytes are what `Response.body` is and what
+// `new Response` takes.
+async function countBytes(bare: ReadableStream): Promise<number> {
+  const reader: ReadableStreamDefaultReader = bare.getReader();
+  let n = 0;
+  for (;;) {
+    const step = await reader.read();
+    if (step.done) {
+      break;
+    }
+    n = n + step.value!.length;
+  }
+  return n;
+}
+
+const bare = new ReadableStream({
+  start(c): void {
+    c.enqueue(new Uint8Array([1, 2, 3]));
+    c.enqueue(new Uint8Array([4]));
+    c.close();
+  },
+});
+console.log("bare stream bytes:", await countBytes(bare));
+
+const bareBody = new Response(
+  new ReadableStream({
+    start(c): void {
+      c.enqueue(new Uint8Array([104, 105]));
+      c.close();
+    },
+  }),
+);
+console.log("bare stream body:", await bareBody.text());
+
 export {};
