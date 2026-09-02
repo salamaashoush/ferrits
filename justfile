@@ -87,6 +87,13 @@ _linux:
 verify:
     ./benchmarks/verify.sh
 
+# Timings need a quiet machine and this does not: what it asserts is that
+# `a.add(b).scale(k)` asked the runtime for nothing, which is deterministic and
+# is the whole of why it runs in the time raw scalars do.
+[doc("Value-style code allocates nothing")]
+values:
+    ./benchmarks/values/run.sh
+
 # node has no `tsllvm:tui`, so `conformance.sh` cannot see this surface at all
 # and the gate has to be built. What it holds is the bytes: a renderer that
 # draws the right thing while emitting six times as many of them is a
@@ -195,7 +202,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance types reproducible rc runtime _linux verify sanitize tui
+ready: clippy abi test conformance types reproducible rc runtime _linux verify values sanitize tui
     @echo "ready"
 
 [doc("Delete build output")]
