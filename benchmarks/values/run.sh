@@ -7,17 +7,23 @@
 # the only one that allocated it was 3.6x the other two, which is the whole
 # reason this directory exists.
 #
+# `written` is the rest of what a geometry library looks like once it is more
+# than two links: a branch in the answer, a method that hands on to another, a
+# static, an answer that may be absent, and a getter. Each of those was a body
+# that allocated after `chained` stopped, and the row exists so that none of
+# them quietly starts again.
+#
 # The timings are printed and the allocation counts are asserted, because a
 # timing needs a quiet machine and a count does not: a change can get faster
 # and still allocate, and on a loaded machine the reverse reads the same. The
 # count is the runtime's own, from `--stats`, so it is what actually ran rather
 # than what the IR could have reached.
 #
-# A `grep -c 'call ptr @ts_alloc'` over the module reads two for `chained` and
-# not zero. Those two are in `Vector2.add` and `Vector2.scale` themselves,
-# which nothing in this program calls: every call site here takes the `.out`
-# variant instead, and the ordinary body is still emitted for the call sites
-# that cannot. Nothing reaches them, which is what the runtime count says.
+# A `grep -c 'call ptr @ts_alloc'` over the module does not read zero for
+# `chained` or `written`. What it counts is the ordinary body of each method,
+# which is still emitted for the call sites that cannot hand storage over and
+# which nothing in these programs calls: every call site here takes the `.out`
+# variant instead. Nothing reaches them, which is what the runtime count says.
 #
 # Every number here is a `--release` build; `benchmarks/run.sh` says why.
 #
@@ -50,7 +56,7 @@ objects() { # <exe> -> count
 
 printf "%-10s %8s %8s %8s %10s   %s\n" case tsllvm bun node allocs checks
 fail=0
-for b in chained fields scalars; do
+for b in chained written fields scalars; do
   f=benchmarks/values/$b.ts
   $T "$f" -o "$work/e" >/dev/null 2>&1 || { printf "%-10s %8s\n" "$b" "COMPILE"; fail=1; continue; }
   $T --stats "$f" -o "$work/s" >/dev/null 2>&1 || { printf "%-10s %8s\n" "$b" "COMPILE"; fail=1; continue; }
