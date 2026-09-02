@@ -13,9 +13,9 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **266** built
+- **270** built
 - **28** declared and refused by name
-- **167** refused, and not in the API table at all
+- **163** refused, and not in the API table at all
 - **295** on a type that does not exist here
 - **52** known to the checker, no probe could call them
 - 808 members in all
@@ -32,7 +32,7 @@ What no probe here can see is a member this compiler accepts and gets
 wrong. That is `./test.sh` and `./conformance.sh`, and it is why a member
 built for the first time needs an example beside it.
 
-## ES2026 — 8 of 16 built
+## ES2026 — 12 of 16 built
 
 ### Array.fromAsync — 0 of 1
 
@@ -64,12 +64,12 @@ built for the first time needs an example beside it.
 - `Uint8Array.prototype.setFromBase64` built
 - `Uint8Array.prototype.setFromHex` built
 
-### Upsert — 0 of 4
+### Upsert — 4 of 4
 
-- `Map.prototype.getOrInsert` undeclared
-- `Map.prototype.getOrInsertComputed` undeclared
-- `WeakMap.prototype.getOrInsert` undeclared
-- `WeakMap.prototype.getOrInsertComputed` undeclared
+- `Map.prototype.getOrInsert` built
+- `Map.prototype.getOrInsertComputed` built
+- `WeakMap.prototype.getOrInsert` built
+- `WeakMap.prototype.getOrInsertComputed` built
 
 ## ES2027 — 0 of 258 built
 
@@ -364,14 +364,12 @@ is not there yet, with the sentence the compiler answers with.
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
 - `groupBy` undeclared — `Map.groupBy` is not supported
 
-### Map.prototype — 8 built, 0 declared, 2 undeclared, 2 no type, 2 unclear
+### Map.prototype — 10 built, 0 declared, 0 undeclared, 2 no type, 2 unclear
 
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `clear` unclear — cannot declare a variable of type void
 - `forEach` unclear — `forEach` takes 1..1 argument(s), got 0
-- `getOrInsert` undeclared — `Map<string, number>` has no method `getOrInsert`
-- `getOrInsertComputed` undeclared — `Map<string, number>` has no method `getOrInsertComputed`
 
 ### Math — 45 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
 
@@ -924,11 +922,9 @@ is not there yet, with the sentence the compiler answers with.
 ### Uint8ClampedArray.prototype — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### WeakMap.prototype — 4 built, 0 declared, 2 undeclared, 1 no type, 0 unclear
+### WeakMap.prototype — 6 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `getOrInsert` undeclared — `Map<object, number>` has no method `getOrInsert`
-- `getOrInsertComputed` undeclared — `Map<object, number>` has no method `getOrInsertComputed`
 
 ### WeakRef.prototype — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 

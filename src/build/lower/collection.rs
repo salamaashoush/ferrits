@@ -548,6 +548,85 @@ impl<'a> Builder<'a> {
         RValue::Use(Operand::Copy(Place::Local(out)))
     }
 
+    /// `getOrInsert` and `getOrInsertComputed`, which are one lowering.
+    ///
+    /// The shape is `map_read`'s with the missing arm storing instead of
+    /// answering `undefined`, and the difference between the two members is
+    /// only what that arm has to build.
+    ///
+    /// What is *not* conditional is the argument. `m.getOrInsert(k, f())`
+    /// calls `f` whether or not the key is there, because JavaScript evaluates
+    /// arguments before the call and this is a method rather than syntax; only
+    /// `getOrInsertComputed`'s callback is deferred, and it is deferred by
+    /// being a function rather than by anything here. So `made` is built
+    /// before the branch and the callback is invoked inside it.
+    pub(in crate::build) fn map_get_or_insert(
+        &mut self,
+        recv: Operand,
+        kn: Operand,
+        ks: Operand,
+        key: Option<Operand>,
+        vty: &Ty,
+        made: Operand,
+        computed: bool,
+        ty: Ty,
+        repr: Repr,
+    ) -> RValue {
+        let held = crate::rc::runtime_counts(vty);
+        let (slot_ty, slot_repr) =
+            if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
+        let slot = self.slot_temp(slot_ty, slot_repr, &recv);
+        let call =
+            self.rt_call("ts_map_slot", vec![recv.clone(), kn.clone(), ks.clone()], Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        let out = self.temp(ty.clone(), repr);
+        let found = self.into_temp(
+            RValue::Binary(
+                BinOp::Ne,
+                Operand::Copy(Place::Local(slot)),
+                Operand::Const(Const::Undef),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let hit = self.fresh();
+        let miss = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: found, then: hit, else_: miss });
+
+        // Present, so the stored value is what comes back and nothing is
+        // written: an upsert that overwrote would be a `set` with extra steps.
+        self.start(hit);
+        let v = if held {
+            self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64)
+        } else {
+            let bits = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
+            self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64)
+        };
+        let (conv, _, _) = self.convert(RValue::Use(v), vty.clone(), Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), conv));
+        self.terminate(Term::Goto(join));
+
+        // Absent. `getOrInsertComputed` calls its callback with the key here,
+        // which is the whole of why it exists: the value is the expensive one
+        // a program did not want to build for a key it already had.
+        self.start(miss);
+        let value = if computed {
+            let args = key.map(|k| vec![k]).unwrap_or_default();
+            let rv = self.indirect_call(Callee::Closure(made), args, vty.clone(), Repr::F64);
+            self.into_temp(rv, vty.clone(), Repr::F64)
+        } else {
+            made
+        };
+        self.map_store(recv, kn, ks, vty, Some(value.clone()));
+        let (conv, _, _) = self.convert(RValue::Use(value), vty.clone(), Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), conv));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        RValue::Use(Operand::Copy(Place::Local(out)))
+    }
+
     /// Map and Set share one hash table in the runtime; a Set is a Map whose
     /// values are never read. A key arrives as a number and a string, only one
     /// of which is live, because the table hashes whichever the map was made
@@ -573,7 +652,10 @@ impl<'a> Builder<'a> {
         // Only the members whose first argument is a key. `forEach`'s is a
         // function, and building it here as well as in its own arm defined the
         // same lambda twice, which is IR that does not assemble.
-        let takes_key = matches!(prop, "get" | "set" | "add" | "has" | "delete");
+        let takes_key = matches!(
+            prop,
+            "get" | "set" | "add" | "has" | "delete" | "getOrInsert" | "getOrInsertComputed"
+        );
         let key = match c.arguments.first().and_then(|a| a.as_expression()) {
             Some(e) if takes_key => {
                 let (rv, t, r) = self.expr_as(e, &kty, Repr::F64)?;
@@ -621,6 +703,45 @@ impl<'a> Builder<'a> {
                     return err(self.file, span, "`get` needs a key");
                 };
                 Ok((self.map_read(recv, kn, ks, &vty, ty.clone(), repr), ty, repr))
+            }
+            "getOrInsert" | "getOrInsertComputed" => {
+                let Some((kn, ks)) = key else {
+                    return err(self.file, span, format!("`{prop}` needs a key"));
+                };
+                let computed = prop == "getOrInsertComputed";
+                let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                    return err(
+                        self.file,
+                        span,
+                        format!(
+                            "`{prop}` needs {}",
+                            if computed { "a callback" } else { "a value" }
+                        ),
+                    );
+                };
+                // The callback takes the key, which is the key as the program
+                // wrote it rather than either half of the pair the table
+                // hashes on.
+                let want = if computed {
+                    Ty::Fn(Box::new(crate::ty::FnTy::new(vec![kty.clone()], vty.clone())))
+                } else {
+                    vty.clone()
+                };
+                let (rv, t, r) = self.expr_as(e, &want, Repr::F64)?;
+                let made = self.materialise(rv, t, r);
+                let key_arg = if computed {
+                    let Some(ke) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        return err(self.file, span, format!("`{prop}` needs a key"));
+                    };
+                    let (krv, kt, kr) = self.expr_as(ke, &kty, Repr::F64)?;
+                    Some(self.materialise(krv, kt, kr))
+                } else {
+                    None
+                };
+                let out = self.map_get_or_insert(
+                    recv, kn, ks, key_arg, &vty, made, computed, ty.clone(), repr,
+                );
+                Ok((out, ty, repr))
             }
             "delete" => {
                 let Some((kn, ks)) = key else {

@@ -77,3 +77,46 @@ for (const text of ["AQIDA", "AQIDAB", "AQIDABC"]) {
 }
 console.log("loose    ", Uint8Array.fromBase64("AQIDAB").join(","));
 console.log("set part ", decode(4, (a) => a.setFromBase64("AQIDA", { lastChunkHandling: "stop-before-partial" })));
+
+// The upsert pair. Neither overwrites: a key already there answers what it
+// holds, which is what separates these from `set`. `getOrInsertComputed` is
+// the one that matters for cost, its callback running only where there was
+// nothing to answer with.
+const counts = new Map<string, number>();
+console.log("insert   ", counts.getOrInsert("a", 1), counts.getOrInsert("a", 99), counts.size);
+
+let built = 0;
+function tally(k: string): number {
+  built++;
+  return k.length;
+}
+console.log("computed ", counts.getOrInsertComputed("bb", tally), built);
+console.log("again    ", counts.getOrInsertComputed("bb", tally), built);
+console.log("fresh    ", counts.getOrInsertComputed("ccc", tally), built);
+console.log("entries  ", [...counts.entries()].map(([k, v]) => `${k}=${v}`).join(" "));
+
+// The value is an ordinary argument, so it is built whether or not it is used.
+// Only the callback is deferred, and it is deferred by being a function.
+let made = 0;
+function value(): number {
+  made++;
+  return 7;
+}
+counts.getOrInsert("a", value());
+console.log("eager    ", made, counts.get("a"));
+
+// The idiom the proposal is for: one lookup where the pair was two, and the
+// empty array allocated only for a key that did not have one.
+const grouped = new Map<string, string[]>();
+for (const word of ["ant", "ape", "bee", "bat", "cow"]) {
+  grouped.getOrInsertComputed(word[0] ?? "", () => []).push(word);
+}
+console.log("grouped  ", [...grouped.entries()].map(([k, v]) => `${k}:${v.join("/")}`).join(" "));
+
+// `WeakMap` reaches the same two members, a weak table being a strong one
+// here. A record key is compared by identity, which is what makes this work.
+type Handle = { id: number };
+const seen = new WeakMap<Handle, string>();
+const handle: Handle = { id: 1 };
+console.log("weak     ", seen.getOrInsert(handle, "first"), seen.getOrInsert(handle, "second"));
+console.log("weak calc", seen.getOrInsertComputed({ id: 2 }, (k) => `made ${k.id}`));

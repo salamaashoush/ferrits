@@ -11,6 +11,15 @@ use super::*;
 members! {
     "Map.prototype" {
         fn get(Key) -> (Opt<Val>) = Lower::Custom(crate::build::lower::collection::method);
+        // ES2026's upsert pair, which `WeakMap` reaches through this same
+        // surface because a weak table is a strong one here. Neither
+        // overwrites: a key already there answers what it holds, and only
+        // `getOrInsertComputed` leaves its value unbuilt until it knows there
+        // is nothing to answer with.
+        fn getOrInsert(Key, Val) -> Val =
+            Lower::Custom(crate::build::lower::collection::method);
+        fn getOrInsertComputed(Key, (Fn(Key) -> Val)) -> Val =
+            Lower::Custom(crate::build::lower::collection::method);
         fn set(Key, Val) -> Self = Lower::Custom(crate::build::lower::collection::method);
         fn has(Key) -> Bool = Lower::Custom(crate::build::lower::collection::method);
         fn delete(Key) -> Bool = Lower::Custom(crate::build::lower::collection::method);
