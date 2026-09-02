@@ -59,10 +59,10 @@ members are Temporal.
 
 ```
  272  built
-  30  declared and refused by name
- 159  refused, and not in the API table at all
- 295  on a type that does not exist here
-  52  known to the checker, no probe could call them
+ 125  declared and refused by name
+ 157  refused, and not in the API table at all
+ 199  on a type that does not exist here
+  55  known to the checker, no probe could call them
  808  members in all
 
 ES2026    13 of 16 built

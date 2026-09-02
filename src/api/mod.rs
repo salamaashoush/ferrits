@@ -708,6 +708,7 @@ use Lit::Str as S;
 use Lit::Undef as U;
 
 mod array;
+mod atomics;
 mod arraybuffer;
 mod wasi;
 mod wasm;
@@ -721,6 +722,7 @@ mod child_process;
 mod console;
 pub mod crypto;
 mod dataview;
+mod dispose;
 mod date;
 mod dgram;
 mod diagnostics_channel;
@@ -786,6 +788,7 @@ mod zlib;
 /// match. Nothing here depends on the order.
 static TABLES: &[&[Member]] = &[
     array::MEMBERS,
+    atomics::MEMBERS,
     arraybuffer::MEMBERS,
     wasi::MEMBERS,
     wasm::MEMBERS,
@@ -800,6 +803,7 @@ static TABLES: &[&[Member]] = &[
     crypto::MEMBERS,
     dataview::MEMBERS,
     date::MEMBERS,
+    dispose::MEMBERS,
     dgram::MEMBERS,
     diagnostics_channel::MEMBERS,
     dns::MEMBERS,
@@ -1244,6 +1248,23 @@ pub fn setter_on(recv: &Ty, name: &str) -> Option<&'static Member> {
 /// one back rather than leaking a second copy.
 pub fn surface_name(name: &str) -> Option<&'static str> {
     surfaces().get(name).copied()
+}
+
+/// The name, where it is a namespace holding surfaces rather than a surface.
+///
+/// `Temporal` is the one this exists for: the table has `Temporal.Now` and the
+/// eight classes under it and nothing at `Temporal` itself, so a walk looking
+/// for a surface of that name finds none and every member under it reads as a
+/// type used as a value. `Math` and `JSON` are surfaces in their own right and
+/// answer `None` here, which is what keeps them on the path they already take.
+pub fn namespace_root(name: &str) -> Option<&'static str> {
+    if surfaces().contains(name) {
+        return None;
+    }
+    surfaces()
+        .iter()
+        .find(|s| s.len() > name.len() && s.as_bytes()[name.len()] == b'.' && s.starts_with(name))
+        .map(|s| &s[..name.len()])
 }
 
 /// Whether the table names this surface at all.

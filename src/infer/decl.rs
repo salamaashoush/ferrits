@@ -769,6 +769,24 @@ impl<'a> Infer<'a> {
         if let Some(Dep::Builtin(m)) = self.module_of(e) {
             return Some(m);
         }
+        // A global namespace that is not a module. The walk above bottoms out
+        // on a builtin module, which `crypto.subtle` reaches through
+        // `node:crypto`; `Temporal` is not one, so `Temporal.Now.instant()`
+        // had no base case and answered that `Temporal` is a type rather than
+        // naming the member it was waiting on. Only where the table holds
+        // something under the name and nothing at it, so `Math` and `JSON`
+        // keep the path they already take.
+        if let Expression::Identifier(id) = e {
+            // A name the program bound to a variable of its own is that
+            // variable, which is the rule `class_value` and `builtin_value`
+            // follow for the same reason.
+            let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
+            if !shadowed {
+                if let Some(ns) = crate::api::namespace_root(id.name.as_str()) {
+                    return Some(ns);
+                }
+            }
+        }
         let Expression::StaticMemberExpression(m) = e else { return None };
         let base = self.namespace_of(&m.object)?;
         crate::api::surface_name(&format!("{base}.{}", m.property.name))

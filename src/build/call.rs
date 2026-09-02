@@ -2355,6 +2355,20 @@ impl<'a> Builder<'a> {
         if let Some(Dep::Builtin(m)) = self.module_of(e) {
             return Some(m);
         }
+        // The same base case `src/infer/decl.rs::namespace_of` takes, and it
+        // has to be the same one: the two walk one table and a chain the
+        // checker accepted has to be a chain this finds. `Temporal` is a
+        // global namespace rather than a module, so without this the checker
+        // named the member and the builder answered that `Temporal` is not
+        // supported, which is the disagreement the pairing exists to prevent.
+        if let Expression::Identifier(id) = e {
+            let shadowed = self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
+            if !shadowed {
+                if let Some(ns) = crate::api::namespace_root(id.name.as_str()) {
+                    return Some(ns);
+                }
+            }
+        }
         let Expression::StaticMemberExpression(m) = e else { return None };
         let base = self.namespace_of(&m.object)?;
         crate::api::surface_name(&format!("{base}.{}", m.property.name))

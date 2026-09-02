@@ -14,10 +14,10 @@ global functions are each built with no row in it, and a grep reports all
 three as missing.
 
 - **272** built
-- **30** declared and refused by name
-- **159** refused, and not in the API table at all
-- **295** on a type that does not exist here
-- **52** known to the checker, no probe could call them
+- **125** declared and refused by name
+- **157** refused, and not in the API table at all
+- **199** on a type that does not exist here
+- **55** known to the checker, no probe could call them
 - 808 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -36,7 +36,7 @@ built for the first time needs an example beside it.
 
 ### Array.fromAsync — 0 of 1
 
-- `Array.fromAsync` undeclared
+- `Array.fromAsync` declared
 
 ### Error.isError — 1 of 1
 
@@ -48,8 +48,8 @@ built for the first time needs an example beside it.
 
 ### JSON.parse source text access — 0 of 2
 
-- `JSON.rawJSON` undeclared
-- `JSON.isRawJSON` undeclared
+- `JSON.rawJSON` declared
+- `JSON.isRawJSON` declared
 
 ### Math.sumPrecise — 1 of 1
 
@@ -75,25 +75,25 @@ built for the first time needs an example beside it.
 
 ### Atomics.pause — 0 of 1
 
-- `Atomics.pause` no-type
+- `Atomics.pause` declared
 
 ### Explicit Resource Management — 0 of 12
 
 - `Symbol.dispose` no-type
 - `Symbol.asyncDispose` no-type
-- `DisposableStack.prototype.use` no-type
-- `DisposableStack.prototype.adopt` no-type
-- `DisposableStack.prototype.defer` no-type
-- `DisposableStack.prototype.move` no-type
-- `DisposableStack.prototype.dispose` no-type
-- `AsyncDisposableStack.prototype.use` no-type
-- `AsyncDisposableStack.prototype.adopt` no-type
-- `AsyncDisposableStack.prototype.defer` no-type
-- `AsyncDisposableStack.prototype.move` no-type
-- `AsyncDisposableStack.prototype.disposeAsync` no-type
+- `DisposableStack.prototype.use` declared
+- `DisposableStack.prototype.adopt` declared
+- `DisposableStack.prototype.defer` declared
+- `DisposableStack.prototype.move` declared
+- `DisposableStack.prototype.dispose` declared
+- `AsyncDisposableStack.prototype.use` declared
+- `AsyncDisposableStack.prototype.adopt` declared
+- `AsyncDisposableStack.prototype.defer` declared
+- `AsyncDisposableStack.prototype.move` declared
+- `AsyncDisposableStack.prototype.disposeAsync` declared
 - `using` (written out) undeclared — computed method names are not supported, other than `[Symbol.iterator]` and `[Symbol.asyncIterator]`
 - `await using` (written out) undeclared — computed method names are not supported, other than `[Symbol.iterator]` and `[Symbol.asyncIterator]`
-- `new SuppressedError` (written out) no-type — unknown class `SuppressedError`
+- `new SuppressedError` (written out) declared — `SuppressedError` is declared but not implemented yet
 
 ### Joint Iteration — 0 of 2
 
@@ -102,7 +102,69 @@ built for the first time needs an example beside it.
 
 ### Temporal — 0 of 243
 
-185 no-type, 57 undeclared, 1 unclear.
+122 no-type, 61 declared, 57 undeclared, 3 unclear.
+
+- `Temporal.Duration.compare` declared
+- `Temporal.Duration.from` declared
+- `Temporal.Duration.prototype.Symbol(Symbol.toStringTag)` declared
+- `Temporal.Duration.prototype.abs` declared
+- `Temporal.Duration.prototype.add` declared
+- `Temporal.Duration.prototype.blank` declared
+- `Temporal.Duration.prototype.days` declared
+- `Temporal.Duration.prototype.hours` declared
+- `Temporal.Duration.prototype.microseconds` declared
+- `Temporal.Duration.prototype.milliseconds` declared
+- `Temporal.Duration.prototype.minutes` declared
+- `Temporal.Duration.prototype.months` declared
+- `Temporal.Duration.prototype.nanoseconds` declared
+- `Temporal.Duration.prototype.negated` declared
+- `Temporal.Duration.prototype.round` declared
+- `Temporal.Duration.prototype.seconds` declared
+- `Temporal.Duration.prototype.sign` declared
+- `Temporal.Duration.prototype.subtract` declared
+- `Temporal.Duration.prototype.toJSON` declared
+- `Temporal.Duration.prototype.toLocaleString` declared
+- `Temporal.Duration.prototype.toString` declared
+- `Temporal.Duration.prototype.total` declared
+- `Temporal.Duration.prototype.valueOf` declared
+- `Temporal.Duration.prototype.weeks` declared
+- `Temporal.Duration.prototype.with` declared
+- `Temporal.Duration.prototype.years` declared
+- `Temporal.Instant.compare` declared
+- `Temporal.Instant.from` declared
+- `Temporal.Instant.fromEpochMilliseconds` declared
+- `Temporal.Instant.fromEpochNanoseconds` declared
+- `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` declared
+- `Temporal.Instant.prototype.add` declared
+- `Temporal.Instant.prototype.epochMilliseconds` declared
+- `Temporal.Instant.prototype.epochNanoseconds` declared
+- `Temporal.Instant.prototype.equals` declared
+- `Temporal.Instant.prototype.round` declared
+- `Temporal.Instant.prototype.since` declared
+- `Temporal.Instant.prototype.subtract` declared
+- `Temporal.Instant.prototype.toJSON` declared
+- `Temporal.Instant.prototype.toLocaleString` declared
+- `Temporal.Instant.prototype.toString` declared
+- `Temporal.Instant.prototype.toZonedDateTimeISO` declared
+- `Temporal.Instant.prototype.until` declared
+- `Temporal.Instant.prototype.valueOf` declared
+- `Temporal.Now.instant` declared
+- `Temporal.Now.plainDateISO` declared
+- `Temporal.Now.plainDateTimeISO` declared
+- `Temporal.Now.plainTimeISO` declared
+- `Temporal.Now.timeZoneId` declared
+- `Temporal.Now.zonedDateTimeISO` declared
+- `Temporal.PlainDate.compare` declared
+- `Temporal.PlainDate.from` declared
+- `Temporal.PlainDateTime.compare` declared
+- `Temporal.PlainDateTime.from` declared
+- `Temporal.PlainMonthDay.from` declared
+- `Temporal.PlainTime.compare` declared
+- `Temporal.PlainTime.from` declared
+- `Temporal.PlainYearMonth.compare` declared
+- `Temporal.PlainYearMonth.from` declared
+- `Temporal.ZonedDateTime.compare` declared
+- `Temporal.ZonedDateTime.from` declared
 
 ## Every surface
 
@@ -119,10 +181,10 @@ is not there yet, with the sentence the compiler answers with.
 
 - `message` unclear — `AggregateError` is only produced by `Promise.any` here; declare a                  class of your own to construct one directly
 
-### Array — 3 built, 0 declared, 1 undeclared, 0 no type, 1 unclear
+### Array — 3 built, 1 declared, 0 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
-- `fromAsync` undeclared — `Array.fromAsync` is not supported
+- `fromAsync` declared — `Array.fromAsync` is declared and not built yet
 
 ### Array.prototype — 33 built, 0 declared, 2 undeclared, 2 no type, 3 unclear
 
@@ -143,34 +205,34 @@ is not there yet, with the sentence the compiler answers with.
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `resize` unclear — `resize` takes 1..1 argument(s), got 0
 
-### AsyncDisposableStack.prototype — 0 built, 0 declared, 0 undeclared, 8 no type, 0 unclear
+### AsyncDisposableStack.prototype — 0 built, 8 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `Symbol(Symbol.asyncDispose)` no-type — unknown class `AsyncDisposableStack`
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `AsyncDisposableStack`
-- `adopt` no-type — unknown class `AsyncDisposableStack`
-- `defer` no-type — unknown class `AsyncDisposableStack`
-- `disposeAsync` no-type — unknown class `AsyncDisposableStack`
-- `disposed` no-type — unknown class `AsyncDisposableStack`
-- `move` no-type — unknown class `AsyncDisposableStack`
-- `use` no-type — unknown class `AsyncDisposableStack`
+- `Symbol(Symbol.asyncDispose)` declared — `AsyncDisposableStack` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` declared — `AsyncDisposableStack` is declared but not implemented yet
+- `adopt` declared — `AsyncDisposableStack` is declared but not implemented yet
+- `defer` declared — `AsyncDisposableStack` is declared but not implemented yet
+- `disposeAsync` declared — `AsyncDisposableStack` is declared but not implemented yet
+- `disposed` declared — `AsyncDisposableStack` is declared but not implemented yet
+- `move` declared — `AsyncDisposableStack` is declared but not implemented yet
+- `use` declared — `AsyncDisposableStack` is declared but not implemented yet
 
-### Atomics — 0 built, 0 declared, 0 undeclared, 15 no type, 0 unclear
+### Atomics — 0 built, 14 declared, 0 undeclared, 0 no type, 1 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Atomics` is not defined
-- `add` no-type — `Atomics` is not defined
-- `and` no-type — `Atomics` is not defined
-- `compareExchange` no-type — `Atomics` is not defined
-- `exchange` no-type — `Atomics` is not defined
-- `isLockFree` no-type — `Atomics` is not defined
-- `load` no-type — `Atomics` is not defined
-- `notify` no-type — `Atomics` is not defined
-- `or` no-type — `Atomics` is not defined
-- `pause` no-type — `Atomics` is not defined
-- `store` no-type — `Atomics` is not defined
-- `sub` no-type — `Atomics` is not defined
-- `wait` no-type — `Atomics` is not defined
-- `waitAsync` no-type — `Atomics` is not defined
-- `xor` no-type — `Atomics` is not defined
+- `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
+- `add` declared — `Atomics.add` is declared and not built yet
+- `and` declared — `Atomics.and` is declared and not built yet
+- `compareExchange` declared — `Atomics.compareExchange` is declared and not built yet
+- `exchange` declared — `Atomics.exchange` is declared and not built yet
+- `isLockFree` declared — `Atomics.isLockFree` is declared and not built yet
+- `load` declared — `Atomics.load` is declared and not built yet
+- `notify` declared — `Atomics.notify` is declared and not built yet
+- `or` declared — `Atomics.or` is declared and not built yet
+- `pause` declared — `Atomics.pause` is declared and not built yet
+- `store` declared — `Atomics.store` is declared and not built yet
+- `sub` declared — `Atomics.sub` is declared and not built yet
+- `wait` declared — `Atomics.wait` is declared and not built yet
+- `waitAsync` declared — `Atomics.waitAsync` is declared and not built yet
+- `xor` declared — `Atomics.xor` is declared and not built yet
 
 ### BigInt — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -201,9 +263,9 @@ is not there yet, with the sentence the compiler answers with.
 - `toString` undeclared — `boolean` has no method `toString`
 - `valueOf` undeclared — `boolean` has no method `valueOf`
 
-### DataView — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
+### DataView — 0 built, 0 declared, 1 undeclared, 0 no type, 0 unclear
 
-- `BYTES_PER_ELEMENT` no-type — `DataView` is a type here rather than a value: there is no `DataView` to call or read, only values that are one
+- `BYTES_PER_ELEMENT` undeclared — `DataView.BYTES_PER_ELEMENT` is not supported
 
 ### DataView.prototype — 13 built, 0 declared, 2 undeclared, 1 no type, 10 unclear
 
@@ -255,16 +317,16 @@ is not there yet, with the sentence the compiler answers with.
 - `toTimeString` undeclared — `Date` has no method `toTimeString`
 - `toUTCString` undeclared — `Date` has no method `toUTCString`
 
-### DisposableStack.prototype — 0 built, 0 declared, 0 undeclared, 8 no type, 0 unclear
+### DisposableStack.prototype — 0 built, 8 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `Symbol(Symbol.dispose)` no-type — unknown class `DisposableStack`
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `DisposableStack`
-- `adopt` no-type — unknown class `DisposableStack`
-- `defer` no-type — unknown class `DisposableStack`
-- `dispose` no-type — unknown class `DisposableStack`
-- `disposed` no-type — unknown class `DisposableStack`
-- `move` no-type — unknown class `DisposableStack`
-- `use` no-type — unknown class `DisposableStack`
+- `Symbol(Symbol.dispose)` declared — `DisposableStack` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` declared — `DisposableStack` is declared but not implemented yet
+- `adopt` declared — `DisposableStack` is declared but not implemented yet
+- `defer` declared — `DisposableStack` is declared but not implemented yet
+- `dispose` declared — `DisposableStack` is declared but not implemented yet
+- `disposed` declared — `DisposableStack` is declared but not implemented yet
+- `move` declared — `DisposableStack` is declared but not implemented yet
+- `use` declared — `DisposableStack` is declared but not implemented yet
 
 ### Error — 1 built, 1 declared, 3 undeclared, 0 no type, 0 unclear
 
@@ -351,11 +413,11 @@ is not there yet, with the sentence the compiler answers with.
 - `map` unclear — `map` needs a callback
 - `windows` undeclared — `IterableIterator<number>` has no method `windows`
 
-### JSON — 2 built, 0 declared, 2 undeclared, 0 no type, 1 unclear
+### JSON — 2 built, 2 declared, 0 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
-- `isRawJSON` undeclared — `JSON.isRawJSON` is not supported
-- `rawJSON` undeclared — `JSON.rawJSON` is not supported
+- `isRawJSON` declared — `JSON.isRawJSON` is declared and not built yet
+- `rawJSON` declared — `JSON.rawJSON` is declared and not built yet
 
 ### Map — 0 built, 0 declared, 1 undeclared, 0 no type, 1 unclear
 
@@ -555,9 +617,9 @@ is not there yet, with the sentence the compiler answers with.
 - `trimLeft` undeclared — `string` has no method `trimLeft`
 - `trimRight` undeclared — `string` has no method `trimRight`
 
-### SuppressedError.prototype — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
+### SuppressedError.prototype — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `message` no-type — unknown class `SuppressedError`
+- `message` declared — `SuppressedError` is declared but not implemented yet
 
 ### Symbol — 0 built, 2 declared, 0 undeclared, 15 no type, 0 unclear
 
@@ -591,11 +653,11 @@ is not there yet, with the sentence the compiler answers with.
 
 - `message` no-type — unknown class `SyntaxError`
 
-### Temporal — 0 built, 0 declared, 8 undeclared, 1 no type, 1 unclear
+### Temporal — 0 built, 0 declared, 8 undeclared, 0 no type, 2 unclear
 
 - `Duration` undeclared — `Temporal.Duration` is not supported
 - `Instant` undeclared — `Temporal.Instant` is not supported
-- `Now` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `Now` unclear — `Temporal.Now` is a namespace rather than a value
 - `PlainDate` undeclared — `Temporal.PlainDate` is not supported
 - `PlainDateTime` undeclared — `Temporal.PlainDateTime` is not supported
 - `PlainMonthDay` undeclared — `Temporal.PlainMonthDay` is not supported
@@ -604,76 +666,76 @@ is not there yet, with the sentence the compiler answers with.
 - `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
 - `ZonedDateTime` undeclared — `Temporal.ZonedDateTime` is not supported
 
-### Temporal.Duration — 0 built, 0 declared, 0 undeclared, 2 no type, 0 unclear
+### Temporal.Duration — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `from` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `compare` declared — `Temporal.Duration.compare` is declared and not built yet
+- `from` declared — `Temporal.Duration.from` is declared and not built yet
 
-### Temporal.Duration.prototype — 0 built, 0 declared, 0 undeclared, 24 no type, 0 unclear
+### Temporal.Duration.prototype — 0 built, 24 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `abs` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `add` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `blank` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `days` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `hours` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `microseconds` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `milliseconds` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `minutes` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `months` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `nanoseconds` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `negated` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `round` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `seconds` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `sign` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `subtract` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `toJSON` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `toLocaleString` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `toString` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `total` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `valueOf` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `weeks` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `with` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `years` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `Symbol(Symbol.toStringTag)` declared — `Temporal.Duration.from` is declared and not built yet
+- `abs` declared — `Temporal.Duration.from` is declared and not built yet
+- `add` declared — `Temporal.Duration.from` is declared and not built yet
+- `blank` declared — `Temporal.Duration.from` is declared and not built yet
+- `days` declared — `Temporal.Duration.from` is declared and not built yet
+- `hours` declared — `Temporal.Duration.from` is declared and not built yet
+- `microseconds` declared — `Temporal.Duration.from` is declared and not built yet
+- `milliseconds` declared — `Temporal.Duration.from` is declared and not built yet
+- `minutes` declared — `Temporal.Duration.from` is declared and not built yet
+- `months` declared — `Temporal.Duration.from` is declared and not built yet
+- `nanoseconds` declared — `Temporal.Duration.from` is declared and not built yet
+- `negated` declared — `Temporal.Duration.from` is declared and not built yet
+- `round` declared — `Temporal.Duration.from` is declared and not built yet
+- `seconds` declared — `Temporal.Duration.from` is declared and not built yet
+- `sign` declared — `Temporal.Duration.from` is declared and not built yet
+- `subtract` declared — `Temporal.Duration.from` is declared and not built yet
+- `toJSON` declared — `Temporal.Duration.from` is declared and not built yet
+- `toLocaleString` declared — `Temporal.Duration.from` is declared and not built yet
+- `toString` declared — `Temporal.Duration.from` is declared and not built yet
+- `total` declared — `Temporal.Duration.from` is declared and not built yet
+- `valueOf` declared — `Temporal.Duration.from` is declared and not built yet
+- `weeks` declared — `Temporal.Duration.from` is declared and not built yet
+- `with` declared — `Temporal.Duration.from` is declared and not built yet
+- `years` declared — `Temporal.Duration.from` is declared and not built yet
 
-### Temporal.Instant — 0 built, 0 declared, 0 undeclared, 4 no type, 0 unclear
+### Temporal.Instant — 0 built, 4 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `from` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `fromEpochMilliseconds` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `fromEpochNanoseconds` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `compare` declared — `Temporal.Instant.compare` is declared and not built yet
+- `from` declared — `Temporal.Instant.from` is declared and not built yet
+- `fromEpochMilliseconds` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `fromEpochNanoseconds` declared — `Temporal.Instant.fromEpochNanoseconds` is declared and not built yet
 
-### Temporal.Instant.prototype — 0 built, 0 declared, 0 undeclared, 14 no type, 0 unclear
+### Temporal.Instant.prototype — 0 built, 14 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `add` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `epochMilliseconds` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `epochNanoseconds` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `equals` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `round` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `since` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `subtract` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `toJSON` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `toLocaleString` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `toString` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `toZonedDateTimeISO` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `until` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `valueOf` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `Symbol(Symbol.toStringTag)` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `add` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `epochMilliseconds` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `epochNanoseconds` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `equals` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `round` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `since` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `subtract` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `toJSON` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `toLocaleString` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `toString` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `toZonedDateTimeISO` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `until` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `valueOf` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
 
-### Temporal.Now — 0 built, 0 declared, 0 undeclared, 7 no type, 0 unclear
+### Temporal.Now — 0 built, 6 declared, 0 undeclared, 0 no type, 1 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `instant` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `plainDateISO` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `plainDateTimeISO` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `plainTimeISO` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `timeZoneId` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `zonedDateTimeISO` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
+- `instant` declared — `Temporal.Now.instant` is declared and not built yet
+- `plainDateISO` declared — `Temporal.Now.plainDateISO` is declared and not built yet
+- `plainDateTimeISO` declared — `Temporal.Now.plainDateTimeISO` is declared and not built yet
+- `plainTimeISO` declared — `Temporal.Now.plainTimeISO` is declared and not built yet
+- `timeZoneId` declared — `Temporal.Now.timeZoneId` is declared and not built yet
+- `zonedDateTimeISO` declared — `Temporal.Now.zonedDateTimeISO` is declared and not built yet
 
-### Temporal.PlainDate — 0 built, 0 declared, 0 undeclared, 2 no type, 0 unclear
+### Temporal.PlainDate — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `from` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `compare` declared — `Temporal.PlainDate.compare` is declared and not built yet
+- `from` declared — `Temporal.PlainDate.from` is declared and not built yet
 
 ### Temporal.PlainDate.prototype — 0 built, 0 declared, 0 undeclared, 32 no type, 0 unclear
 
@@ -710,10 +772,10 @@ is not there yet, with the sentence the compiler answers with.
 - `year` no-type — unknown class `Temporal.PlainDate`
 - `yearOfWeek` no-type — unknown class `Temporal.PlainDate`
 
-### Temporal.PlainDateTime — 0 built, 0 declared, 0 undeclared, 2 no type, 0 unclear
+### Temporal.PlainDateTime — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `from` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `compare` declared — `Temporal.PlainDateTime.compare` is declared and not built yet
+- `from` declared — `Temporal.PlainDateTime.from` is declared and not built yet
 
 ### Temporal.PlainDateTime.prototype — 0 built, 0 declared, 0 undeclared, 39 no type, 0 unclear
 
@@ -757,9 +819,9 @@ is not there yet, with the sentence the compiler answers with.
 - `year` no-type — unknown class `Temporal.PlainDateTime`
 - `yearOfWeek` no-type — unknown class `Temporal.PlainDateTime`
 
-### Temporal.PlainMonthDay — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
+### Temporal.PlainMonthDay — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `from` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `from` declared — `Temporal.PlainMonthDay.from` is declared and not built yet
 
 ### Temporal.PlainMonthDay.prototype — 0 built, 0 declared, 0 undeclared, 11 no type, 0 unclear
 
@@ -775,10 +837,10 @@ is not there yet, with the sentence the compiler answers with.
 - `valueOf` no-type — unknown class `Temporal.PlainMonthDay`
 - `with` no-type — unknown class `Temporal.PlainMonthDay`
 
-### Temporal.PlainTime — 0 built, 0 declared, 0 undeclared, 2 no type, 0 unclear
+### Temporal.PlainTime — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `from` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `compare` declared — `Temporal.PlainTime.compare` is declared and not built yet
+- `from` declared — `Temporal.PlainTime.from` is declared and not built yet
 
 ### Temporal.PlainTime.prototype — 0 built, 0 declared, 0 undeclared, 18 no type, 0 unclear
 
@@ -801,10 +863,10 @@ is not there yet, with the sentence the compiler answers with.
 - `valueOf` no-type — unknown class `Temporal.PlainTime`
 - `with` no-type — unknown class `Temporal.PlainTime`
 
-### Temporal.PlainYearMonth — 0 built, 0 declared, 0 undeclared, 2 no type, 0 unclear
+### Temporal.PlainYearMonth — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `from` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `compare` declared — `Temporal.PlainYearMonth.compare` is declared and not built yet
+- `from` declared — `Temporal.PlainYearMonth.from` is declared and not built yet
 
 ### Temporal.PlainYearMonth.prototype — 0 built, 0 declared, 0 undeclared, 22 no type, 0 unclear
 
@@ -831,10 +893,10 @@ is not there yet, with the sentence the compiler answers with.
 - `with` no-type — unknown class `Temporal.PlainYearMonth`
 - `year` no-type — unknown class `Temporal.PlainYearMonth`
 
-### Temporal.ZonedDateTime — 0 built, 0 declared, 0 undeclared, 2 no type, 0 unclear
+### Temporal.ZonedDateTime — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
-- `from` no-type — `Temporal` is a type here rather than a value: there is no `Temporal` to call or read, only values that are one
+- `compare` declared — `Temporal.ZonedDateTime.compare` is declared and not built yet
+- `from` declared — `Temporal.ZonedDateTime.from` is declared and not built yet
 
 ### Temporal.ZonedDateTime.prototype — 0 built, 0 declared, 49 undeclared, 0 no type, 0 unclear
 

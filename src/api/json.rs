@@ -36,5 +36,18 @@ members! {
         // document parsed as if it were not there is a divergence.
         opt1 parse(Str, (Fn(Str, Unknown) -> Unknown)) -> Unknown =
             Lower::Custom(crate::build::lower::json::parse);
+        // ES2026's JSON.parse source text access. `rawJSON` answers a value
+        // `stringify` writes out verbatim, which is how a program round-trips
+        // a number too large for a double without losing digits, and
+        // `isRawJSON` tests for one.
+        //
+        // Both wait on a type rather than on a lowering. What `rawJSON`
+        // answers is branded: `stringify` has to tell it from an ordinary
+        // object with a `rawJSON` property, and a brand here is a builtin type
+        // and its five arms. The reviver's third argument, which carries
+        // `source`, is the other half of the same proposal and waits on the
+        // reviver itself, refused by name above.
+        fn rawJSON(Str) -> _ = Lower::Todo;
+        fn isRawJSON(_) -> Bool = Lower::Todo;
     }
 }

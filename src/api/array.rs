@@ -17,6 +17,18 @@
 use super::*;
 
 members! {
+    // The one static declared here. `from`, `of` and `isArray` are not: each
+    // accepts every type there is or answers one the receiver cannot describe,
+    // so all three are written into `infer` and `build` by hand, which
+    // `src/infer/call.rs` says where it does it.
+    //
+    // `fromAsync` is ES2026 and is a promise of an array built by draining an
+    // async iterable. `for await` is built, so what this needs is the drain as
+    // a state machine of its own rather than anything new about iteration.
+    "Array" {
+        opt1 fromAsync(_, _) -> _ = Lower::Todo;
+    }
+
     "Array.prototype" {
         // Variadic, as they are in JavaScript: `push(a, b)` appends both. The
         // lowering already walked every argument; only the arity said one.
