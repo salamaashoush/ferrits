@@ -904,10 +904,46 @@ impl<'a> Infer<'a> {
                     if let ArrayExpressionElement::SpreadElement(sp) = el {
                         let t = self.tc_expr(&sp.argument, None);
                         let e = match t.inner() {
-                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => (**x).clone(),
+                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
                             Ty::TypedArray(p) => p.elem_ty(),
                             Ty::Str => Ty::Str,
                             Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+                            // A class of the program's own, spread by the same
+                            // member `for...of` walks it with. There is no
+                            // async half: a spread has nowhere to put an
+                            // `await`, so a class with only the async member
+                            // is refused by name rather than walked
+                            // synchronously.
+                            Ty::Class(c) => match self.iterator_of(c, false) {
+                                Some(sig) => sig.yields.clone(),
+                                None => {
+                                    let why = if self.a.classes.get(c).is_some_and(|ci| {
+                                        ci.methods.contains_key(crate::infer::ASYNC_ITERATOR)
+                                    }) {
+                                        ", whose only iteration member is \
+                                         `[Symbol.asyncIterator]`, and a spread has nowhere \
+                                         to await: collect it with `for await...of`"
+                                    } else {
+                                        ", which has no `[Symbol.iterator]`"
+                                    };
+                                    self.err(sp.span, format!("cannot spread a `{c}`{why}"));
+                                    Ty::Num
+                                }
+                            },
+                            // An async generator hands over a promise per
+                            // step, so there is no value to put in the array
+                            // without awaiting one.
+                            Ty::AsyncGen(_) => {
+                                self.err(
+                                    sp.span,
+                                    format!(
+                                        "cannot spread a `{}`: each step is a promise, and \
+                                         a spread has nowhere to await one",
+                                        self.a.show(t.inner())
+                                    ),
+                                );
+                                Ty::Num
+                            }
                             other => {
                                 self.err(sp.span, format!("cannot spread a `{}`", self.a.show(other)));
                                 Ty::Num

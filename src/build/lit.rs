@@ -183,6 +183,34 @@ impl<'a> Builder<'a> {
                 ArrayExpressionElement::SpreadElement(sp) => {
                     let (rv, st, sr) = self.expr(&sp.argument)?;
                     let src = self.materialise(rv, st.clone(), sr);
+                    // A generator is drained a step at a time rather than
+                    // snapshotted first: it may be endless, and an array of
+                    // everything it will ever yield is not a thing to build on
+                    // the way to building one. A class of the program's own is
+                    // the same drain over the generator its iteration member
+                    // answers, so `[...r]` and `for (const v of r)` reach it
+                    // by one path.
+                    let gen = match st.inner() {
+                        Ty::Gen(_) => Some(src.clone()),
+                        Ty::Class(cname) => {
+                            let cname = cname.clone();
+                            match self.iteration_generator(&src, &cname, false)? {
+                                Some((held, _, _)) => Some(held),
+                                None => {
+                                    return err(
+                                        self.file,
+                                        sp.span,
+                                        format!("`{cname}` has no `[Symbol.iterator]` to spread"),
+                                    )
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(gen) = gen {
+                        self.drain_generator(out, gen, &elem, elem_repr);
+                        continue;
+                    }
                     // Spreading a string walks it by code point, which is what
                     // the iterator protocol does; splitting on "" would give
                     // UTF-16 code units instead and break outside the BMP.
@@ -259,6 +287,44 @@ impl<'a> Builder<'a> {
             }
         }
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
+    }
+
+    /// Every value a generator has left, appended to an array as it arrives.
+    ///
+    /// The same three instructions `for_of_generator` steps with, over a push
+    /// instead of a body: there is no intermediate array, because the only
+    /// reason to build one would be to copy it into this one. A generator that
+    /// never ends does not end here either, which is what it does in node.
+    fn drain_generator(&mut self, out: LocalId, gen: Operand, elem: &Ty, elem_repr: Repr) {
+        let head = self.fresh();
+        let body = self.fresh();
+        let end = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let call = self.rt_call("ts_gen_next", vec![gen.clone()], Ty::Bool, Repr::Int);
+        let got = self.into_temp(call, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: got, then: body, else_: end });
+
+        self.start(body);
+        let bits =
+            self.into_temp(self.rt_call_args("ts_gen_value", vec![gen]), Ty::Num, Repr::Int);
+        self.used_rt.insert("ts_gen_value");
+        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, elem, elem_repr);
+        let v = self.materialise(conv, elem.clone(), elem_repr);
+        let slot = self.slot_temp(elem.clone(), elem_repr, &Operand::Copy(Place::Local(out)));
+        let push = self.rt_call(
+            "ts_array_push_slot",
+            vec![Operand::Copy(Place::Local(out))],
+            elem.clone(),
+            elem_repr,
+        );
+        self.emit(StmtKind::Assign(Place::Local(slot), push));
+        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+        self.terminate(Term::Goto(head));
+
+        self.start(end);
     }
 
     /// A template literal is a left-to-right fold of concatenations, with each

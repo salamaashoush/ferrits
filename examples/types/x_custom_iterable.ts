@@ -48,6 +48,15 @@ function walk(n: Names): string {
 }
 console.log(walk(new Names()), walk(new Loud()));
 
+// A spread is the same walk with a push instead of a body, so a generator and
+// a class that declares one are both spread by the member `for...of` reads.
+// Drained a step at a time rather than snapshotted: a generator may be endless,
+// and an intermediate array would exist only to be copied out of.
+function* letters(): Generator<string> { yield "a"; yield "b"; }
+console.log([...letters()].join(","));
+console.log([0, ...new Range(3), 9].join(","));
+console.log([...letters(), "z"].length);
+
 // An `async` generator method is the same machine, stepped a promise at a time,
 // and `[Symbol.asyncIterator]` is what `for await` reads it under. A class may
 // declare both members, and each loop takes the one it asked for; a class with
