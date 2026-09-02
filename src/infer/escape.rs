@@ -495,6 +495,13 @@ impl<'a> Infer<'a> {
                             continue;
                         }
                         let PropertyKey::StaticIdentifier(id) = &m.key else { continue };
+                        // A method with type parameters of its own is one
+                        // member per set of arguments, under a mangled name.
+                        // A summary filed under the written one would be read
+                        // by a call that runs a different body.
+                        if m.value.type_parameters.is_some() {
+                            continue;
+                        }
                         if m.r#static {
                             // A static has no receiver, so `keeps_this` never
                             // comes up and its parameters are its own.
@@ -1071,6 +1078,11 @@ impl<'a> Infer<'a> {
                 };
                 let info = self.a.classes.get(&name)?;
                 if info.polymorphic {
+                    return None;
+                }
+                // The written name is not the member a call to a method with
+                // type parameters of its own reaches; see `call_target`.
+                if self.a.call_target.contains_key(&(self.scope, c.node_id())) {
                     return None;
                 }
                 info.methods.get(m.property.name.as_str()).map(|s| s.ll_name.clone())
