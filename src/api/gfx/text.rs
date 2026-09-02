@@ -21,10 +21,9 @@ members! {
     "tsllvm:gfx/raw/text" {
         // A `Font` from the pieces `loadFontData` and `genImageFontAtlas`
         // answer. raylib assembles one by assigning its fields, which is not
-        // something a C API can be called for, so this is the one member here
-        // with no entry point behind it. It takes the glyph and rectangle arrays
-        // over: `unloadFont` frees them and `unloadFontData` must not also be
-        // called.
+        // something a C API can be called for. It takes the glyph and rectangle
+        // arrays over: `unloadFont` frees them and `unloadFontData` must not
+        // also be called.
         fn makeFont(Num, Num, Num, Num, Num, Num, Num, Num, Num, Num) -> Num =
             Lower::Rt("ts_gfx_make_font", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
 

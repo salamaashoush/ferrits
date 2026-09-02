@@ -19,6 +19,38 @@ use super::super::*;
 
 members! {
     "tsllvm:gfx/raw/models" {
+        // A mesh from vertex data a program built, in raylib's own layout: three
+        // floats a position, two a texture coordinate, three a normal, four
+        // bytes a colour, three indices a triangle. The arrays are copied into
+        // blocks raylib owns, so `unloadMesh` gives them back exactly as it does
+        // for a generated mesh, and a length that does not match the vertex
+        // count is refused here rather than read past on the GPU. Nothing is
+        // uploaded yet: `uploadMesh` is that.
+        fn makeMesh(((Prim<F32>)), ((Prim<F32>)), ((Prim<F32>)), Bytes, ((Prim<U16>))) -> Num =
+            Lower::Rt("ts_gfx_make_mesh", &[At(0), At(1), At(2), At(3), At(4)]);
+
+        // One animation's keyframe poses, given back. raylib has only
+        // `UnloadModelAnimations`, which takes the contiguous array it loaded,
+        // and `loadModelAnimations` here answers a box per element so that each
+        // can be held on its own. This is that array's unload for one element,
+        // and without it an animation loaded is an animation leaked.
+        fn unloadModelAnimation(Num) -> Void =
+            Lower::Rt("ts_gfx_unload_model_animation", &[At(0)]);
+
+        // The colour and scalar of one material map. `SetMaterialTexture` is
+        // raylib's call for the texture of one and there is none for the other
+        // two, which a lit material needs: the albedo tint, the metalness, the
+        // roughness. Out of range is refused by name.
+        fn setMaterialMap(Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_gfx_set_material_map", &[At(0), At(1), At(2), At(3)]);
+
+        // The shader a material draws with. raylib's own way of saying it is
+        // `model.materials[0].shader = shader`, and the assignment copies the
+        // `locs` pointer rather than the array: the material unloads the shader
+        // with itself, so what was given must not also be unloaded.
+        fn setMaterialShader(Num, Num) -> Void =
+            Lower::Rt("ts_gfx_set_material_shader", &[At(0), At(1)]);
+
         // `loadModelAnimations` answers boxed animations; unload them one at a
         // time
         fn unloadModelAnimations() -> Void = Lower::Todo;

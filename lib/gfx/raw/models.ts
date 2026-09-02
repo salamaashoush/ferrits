@@ -317,6 +317,14 @@ export function loadMaterials(fileName: string): Material[] { return raw.loadMat
 
 export function loadModelAnimations(fileName: string): ModelAnimation[] { return raw.loadModelAnimations(fileName).map((h) => new ModelAnimation(h)); }
 
+export function makeMesh(vertices: Float32Array, texcoords: Float32Array, normals: Float32Array, colors: Uint8Array, indices: Uint16Array): Mesh { return new Mesh(raw.makeMesh(vertices, texcoords, normals, colors, indices)); }
+
+export function unloadModelAnimation(anim: ModelAnimation): void { raw.unloadModelAnimation(anim.handle); }
+
+export function setMaterialShader(material: Material, shader: Shader): void { raw.setMaterialShader(material.handle, shader.handle); }
+
+export function setMaterialMap(material: Material, mapType: number, color: Color, value: number): void { raw.setMaterialMap(material.handle, mapType, color.rgba, value); }
+
 export function getBoneInfoName(v: BoneInfo): string { return raw.getBoneInfoName(v.handle); }
 
 export function getBoneInfoParent(v: BoneInfo): number { return raw.getBoneInfoParent(v.handle); }

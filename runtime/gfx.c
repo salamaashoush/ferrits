@@ -709,6 +709,115 @@ int64_t ts_gfx_make_font(int64_t baseSize, int64_t glyphCount, int64_t padding,
   return tsi_gfx_box(&f, sizeof f);
 }
 
+// ------------------------------------------------- meshes and materials
+
+// The four things a `Mesh`, a `Material` and a `ModelAnimation` need to be
+// something other than an opaque handle. raylib's own way of saying each is to
+// assign a struct field, so there is no entry point to bind and these are
+// written here instead.
+
+// How many maps `LoadMaterialDefault` allocates. raylib keeps the number in
+// `rmodels.c` as `MAX_MATERIAL_MAPS` and its header does not say it, so it is
+// repeated here rather than guessed at from the `MATERIAL_MAP_*` enumeration,
+// which is shorter than the array.
+#define TS_MATERIAL_MAPS 12
+
+// One typed array's payload, in a block raylib owns. The caller has already
+// checked the length, because a mesh half copied and then refused would leak
+// the half that was.
+static void *mesh_dup(const TsArray *a) {
+  if (a == NULL || a->len == 0) return NULL;
+  size_t n = (size_t)a->len * (size_t)a->elem_size;
+  void *p = RL_MALLOC(n);
+  if (p == NULL) tsi_throw_message("out of memory building a mesh");
+  memcpy(p, a->data, n);
+  return p;
+}
+
+static int64_t mesh_len(const TsArray *a) { return a == NULL ? 0 : a->len; }
+
+int64_t ts_gfx_make_mesh(TsArray *vertices, TsArray *texcoords, TsArray *normals,
+                         TsArray *colors, TsArray *indices) {
+  int64_t nv = mesh_len(vertices);
+  if (nv == 0 || nv % 3 != 0) {
+    tsi_throw_message("a mesh needs three floats per vertex position");
+  }
+  int64_t count = nv / 3;
+  if (mesh_len(texcoords) != 0 && mesh_len(texcoords) != count * 2) {
+    tsi_throw_message("a mesh needs two texture coordinates per vertex");
+  }
+  if (mesh_len(normals) != 0 && mesh_len(normals) != count * 3) {
+    tsi_throw_message("a mesh needs three floats per vertex normal");
+  }
+  if (mesh_len(colors) != 0 && mesh_len(colors) != count * 4) {
+    tsi_throw_message("a mesh needs four bytes per vertex colour");
+  }
+  if (mesh_len(indices) % 3 != 0) {
+    tsi_throw_message("a mesh needs three indices per triangle");
+  }
+  if (mesh_len(indices) == 0 && count % 3 != 0) {
+    tsi_throw_message("a mesh with no indices needs three vertices per triangle");
+  }
+  if (count > 65536 && mesh_len(indices) != 0) {
+    // raylib's index is an `unsigned short`, so a vertex past 65535 cannot be
+    // named by one. Saying so here is the difference between a refusal and a
+    // mesh whose far half is drawn on top of its near half.
+    tsi_throw_message("an indexed mesh cannot have more than 65536 vertices");
+  }
+  Mesh m = {0};
+  m.vertexCount = (int)count;
+  m.triangleCount = mesh_len(indices) != 0 ? (int)(mesh_len(indices) / 3)
+                                           : (int)(count / 3);
+  m.vertices = (float *)mesh_dup(vertices);
+  m.texcoords = (float *)mesh_dup(texcoords);
+  m.normals = (float *)mesh_dup(normals);
+  m.colors = (unsigned char *)mesh_dup(colors);
+  m.indices = (unsigned short *)mesh_dup(indices);
+  return tsi_gfx_box(&m, sizeof m);
+}
+
+// One animation's keyframe poses, given back.
+//
+// raylib has only `UnloadModelAnimations`, which takes the contiguous array it
+// loaded; `loadModelAnimations` here answers a box per element so each can be
+// held on its own, which leaves no way to free one. This is the body of that
+// loop for a single element, and `tsi_gfx_unbox` is the `RL_FREE(animations)`
+// at the end of it.
+void ts_gfx_unload_model_animation(int64_t h) {
+  ModelAnimation *a = (ModelAnimation *)(intptr_t)h;
+  if (a == NULL) return;
+  if (a->keyframePoses != NULL) {
+    for (int i = 0; i < a->keyframeCount; i++) RL_FREE(a->keyframePoses[i]);
+    RL_FREE(a->keyframePoses);
+  }
+  a->keyframePoses = NULL;
+  a->keyframeCount = 0;
+  tsi_gfx_unbox(h);
+}
+
+// `model.materials[0].shader = shader`, which is how raylib's own examples put
+// a shader on a model. The assignment copies the `locs` pointer rather than
+// the array behind it, so the material unloads the shader with itself.
+void ts_gfx_set_material_shader(int64_t material, int64_t shader) {
+  Material *m = (Material *)(intptr_t)material;
+  Shader *s = (Shader *)(intptr_t)shader;
+  if (m == NULL || s == NULL) return;
+  m->shader = *s;
+}
+
+// The colour and the scalar of one material map. `SetMaterialTexture` is
+// raylib's call for the third field and there is none for these two.
+void ts_gfx_set_material_map(int64_t material, int64_t mapType, int64_t color,
+                             double value) {
+  Material *m = (Material *)(intptr_t)material;
+  if (m == NULL || m->maps == NULL) return;
+  if (mapType < 0 || mapType >= TS_MATERIAL_MAPS) {
+    tsi_throw_message("that material map is out of range");
+  }
+  m->maps[mapType].color = tsi_gfx_color(color);
+  m->maps[mapType].value = (float)value;
+}
+
 // ------------------------------------------------------------------ logging
 
 // `TraceLog` is variadic and a template literal is what TypeScript formats

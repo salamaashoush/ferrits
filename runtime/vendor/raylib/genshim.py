@@ -466,24 +466,94 @@ EXTRA_API = [
      "`lib/gfx/loop.ts` is what calls it."),
 ]
 
-# Extra members with no raylib entry point behind them: what a binding needs
-# and a C API written for C does not.
+class Extra:
+    """A member with no raylib entry point behind it.
+
+    `makeFont` assembles a struct raylib assembles by assigning its fields,
+    which is not something a C API can be called for; `makeMesh` is the same
+    for a mesh a program built. Each carries both signatures, exactly as
+    `Hand` does, and `ts` where the default emission -- scalars in, scalar
+    out -- cannot spell what it takes.
+    """
+
+    def __init__(self, module, member, api, ret, rt_ret, rt_params, cname,
+                 doc, ts=None, throws=False):
+        self.module, self.member = module, member
+        self.api, self.ret = api, ret
+        self.rt_ret, self.rt_params = rt_ret, rt_params
+        self.cname, self.doc, self.ts = cname, doc, ts
+        # A helper that refuses by throwing must not be `nounwind`: LLVM
+        # deletes the landing pad of a call it believes cannot unwind, and
+        # every release on that pad with it.
+        self.throws = throws
+
+
 EXTRA = [
-    ("text", "makeFont",
-     ["Num", "Num", "Num", "Num", "Num", "Num", "Num", "Num", "Num", "Num"],
-     "Num", "i64",
-     ["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"],
-     "ts_gfx_make_font",
-     "A `Font` from the pieces `loadFontData` and `genImageFontAtlas` answer. "
-     "raylib assembles one by assigning its fields, which is not something a C "
-     "API can be called for, so this is the one member here with no entry "
-     "point behind it. It takes the glyph and rectangle arrays over: "
-     "`unloadFont` frees them and `unloadFontData` must not also be called."),
-    ("core", "isWindowOpen", [], "Bool", "i32", [], "ts_gfx_is_window_open",
-     "Whether a window is open, which `windowShouldClose` cannot answer before "
-     "one is: raylib returns true there and a frame loop written against it "
-     "would exit before it started."),
+    Extra("text", "makeFont",
+          ["Num", "Num", "Num", "Num", "Num", "Num", "Num", "Num", "Num", "Num"],
+          "Num", "i64",
+          ["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"],
+          "ts_gfx_make_font",
+          "A `Font` from the pieces `loadFontData` and `genImageFontAtlas` "
+          "answer. raylib assembles one by assigning its fields, which is not "
+          "something a C API can be called for. It takes the glyph and "
+          "rectangle arrays over: `unloadFont` frees them and "
+          "`unloadFontData` must not also be called."),
+    Extra("core", "isWindowOpen", [], "Bool", "i32", [], "ts_gfx_is_window_open",
+          "Whether a window is open, which `windowShouldClose` cannot answer "
+          "before one is: raylib returns true there and a frame loop written "
+          "against it would exit before it started."),
+    # The four a `Mesh`, a `Material` and a `ModelAnimation` need to be
+    # something other than a handle. raylib's own path to each is to assign a
+    # struct field, so there is no entry point to bind.
+    Extra("models", "makeMesh",
+          ["(Prim<F32>)", "(Prim<F32>)", "(Prim<F32>)", "Bytes", "(Prim<U16>)"],
+          "Num", "i64", ["ptr", "ptr", "ptr", "ptr", "ptr"],
+          "ts_gfx_make_mesh",
+          "A mesh from vertex data a program built, in raylib's own layout: "
+          "three floats a position, two a texture coordinate, three a normal, "
+          "four bytes a colour, three indices a triangle. The arrays are "
+          "copied into blocks raylib owns, so `unloadMesh` gives them back "
+          "exactly as it does for a generated mesh, and a length that does "
+          "not match the vertex count is refused here rather than read past "
+          "on the GPU. Nothing is uploaded yet: `uploadMesh` is that.",
+          ts="export function makeMesh(vertices: Float32Array, "
+             "texcoords: Float32Array, normals: Float32Array, "
+             "colors: Uint8Array, indices: Uint16Array): Mesh "
+             "{ return new Mesh(raw.makeMesh(vertices, texcoords, normals, "
+             "colors, indices)); }",
+          throws=True),
+    Extra("models", "unloadModelAnimation", ["Num"], "Void", "void", ["i64"],
+          "ts_gfx_unload_model_animation",
+          "One animation's keyframe poses, given back. raylib has only "
+          "`UnloadModelAnimations`, which takes the contiguous array it "
+          "loaded, and `loadModelAnimations` here answers a box per element "
+          "so that each can be held on its own. This is that array's unload "
+          "for one element, and without it an animation loaded is an "
+          "animation leaked.",
+          ts="export function unloadModelAnimation(anim: ModelAnimation): void "
+             "{ raw.unloadModelAnimation(anim.handle); }"),
+    Extra("models", "setMaterialShader", ["Num", "Num"], "Void", "void",
+          ["i64", "i64"], "ts_gfx_set_material_shader",
+          "The shader a material draws with. raylib's own way of saying it is "
+          "`model.materials[0].shader = shader`, and the assignment copies "
+          "the `locs` pointer rather than the array: the material unloads the "
+          "shader with itself, so what was given must not also be unloaded.",
+          ts="export function setMaterialShader(material: Material, "
+             "shader: Shader): void "
+             "{ raw.setMaterialShader(material.handle, shader.handle); }"),
+    Extra("models", "setMaterialMap", ["Num", "Num", "Num", "Num"], "Void",
+          "void", ["i64", "i64", "i64", "double"], "ts_gfx_set_material_map",
+          "The colour and scalar of one material map. `SetMaterialTexture` is "
+          "raylib's call for the texture of one and there is none for the "
+          "other two, which a lit material needs: the albedo tint, the "
+          "metalness, the roughness. Out of range is refused by name.",
+          ts="export function setMaterialMap(material: Material, "
+             "mapType: number, color: Color, value: number): void "
+             "{ raw.setMaterialMap(material.handle, mapType, color.rgba, value); }",
+          throws=True),
 ]
+
 
 
 # ------------------------------------------------------------------- parsing
@@ -1236,9 +1306,10 @@ def emit_rt(module, built, hand, extra, fields):
     for cname, h in hand:
         ps = ", ".join(f'"{p}"' for p in h.rt_params)
         rows.append(f'    rt("ts_gfx_{snake(cname)}", "{h.rt_ret}", &[{ps}], Flag::NONE),')
-    for cname, ret, params in extra:
+    for cname, ret, params, throws in extra:
         ps = ", ".join(f'"{p}"' for p in params)
-        rows.append(f'    rt("{cname}", "{ret}", &[{ps}], Flag::NOUNWIND),')
+        flag = "Flag::NONE" if throws else "Flag::NOUNWIND"
+        rows.append(f'    rt("{cname}", "{ret}", &[{ps}], {flag}),')
     for f in fields:
         ps = ", ".join(f'"{p}"' for p in f.rt_params)
         name = f.c_sig.split("(")[0].split()[-1].lstrip("*")
@@ -1286,13 +1357,13 @@ def emit_api(module, built, hand, extra, refused, fields):
             f"        fn {h.member}({', '.join(tt(p) for p in h.api)})"
             f" -> {tt(h.ret)} =\n"
             f'            Lower::Rt("ts_gfx_{snake(cname)}", &[{args}]);')
-    for _m, member, params, ret, _r, _p, cname, doc in extra:
-        args = ", ".join(f"At({i})" for i in range(len(params)))
+    for e in extra:
+        args = ", ".join(f"At({i})" for i in range(len(e.api)))
         rows.append(
-            "\n".join(f"        // {l}" for l in wrap(doc, 70)) + "\n"
-            f"        fn {member}({', '.join(tt(p) for p in params)})"
-            f" -> {tt(ret)} =\n"
-            f'            Lower::Rt("{cname}", &[{args}]);')
+            "\n".join(f"        // {l}" for l in wrap(e.doc, 70)) + "\n"
+            f"        fn {e.member}({', '.join(tt(p) for p in e.api)})"
+            f" -> {tt(e.ret)} =\n"
+            f'            Lower::Rt("{e.cname}", &[{args}]);')
     for _m, member, params, ret, cname, doc in (
             e for e in EXTRA_API if e[0] == module):
         args = ", ".join(f"At({i})" for i in range(len(params)))
@@ -1557,12 +1628,16 @@ def emit_ts(module, structs, built, hand, extra, fields, max_windows):
         out.append(h.ts)
         out.append("")
     api_ts = {"Void": "void", "Bool": "boolean", "Num": "number", "Str": "string"}
-    for _m, member, params, ret, _r, _p, _c, _d in extra:
-        ps = ", ".join(f"a{i}: {api_ts[p]}" for i, p in enumerate(params))
-        call = ", ".join(f"a{i}" for i in range(len(params)))
-        rt = api_ts[ret]
-        out.append(f"export function {member}({ps}): {rt} "
-                   f"{{ {'' if rt == 'void' else 'return '}raw.{member}({call}); }}")
+    for e in extra:
+        if e.ts is not None:
+            out.append(e.ts)
+            out.append("")
+            continue
+        ps = ", ".join(f"a{i}: {api_ts[p]}" for i, p in enumerate(e.api))
+        call = ", ".join(f"a{i}" for i in range(len(e.api)))
+        rt = api_ts[e.ret]
+        out.append(f"export function {e.member}({ps}): {rt} "
+                   f"{{ {'' if rt == 'void' else 'return '}raw.{e.member}({call}); }}")
         out.append("")
     for _m, member, params, ret, _c, _d in (e for e in EXTRA_API if e[0] == module):
         ps = ", ".join(f"a{i}: number" for i in range(len(params)))
@@ -1677,12 +1752,14 @@ def main():
     for i, m in enumerate(MODULES):
         hand = sorted(((c, h) for c, h in HAND.items() if h.module == m),
                       key=lambda p: p[0])
-        extra = [e for e in EXTRA if e[0] == m]
+        extra = [e for e in EXTRA if e.module == m]
         write(f"runtime/gfx_{m}.c",
               emit_c(m, structs, used, built[m], fields[m], i == 0))
         write(f"src/rt/gfx/{m}.rs",
               emit_rt(m, built[m], hand,
-                      [(e[6], e[4], e[5]) for e in extra], fields[m]))
+                      [(e.cname, e.rt_ret, e.rt_params, e.throws)
+                       for e in extra],
+                      fields[m]))
         write(f"src/api/gfx/{m}.rs",
               emit_api(m, built[m], hand, extra, refused[m], fields[m]))
         write(f"lib/gfx/raw/{m}.ts",
@@ -1734,7 +1811,7 @@ def emit_all(built, fields):
     for m in MODULES:
         names = sorted({camel(fn.name) for fn in built[m]}
                        | {h.member for c, h in HAND.items() if h.module == m}
-                       | {e[1] for e in EXTRA if e[0] == m}
+                       | {e.member for e in EXTRA if e.module == m}
                        | {e[1] for e in EXTRA_API if e[0] == m}
                        | {f.member for f in fields[m]})
         out.append(f"export {{")
