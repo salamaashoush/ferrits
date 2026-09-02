@@ -92,6 +92,28 @@ impl<'a> Builder<'a> {
         self.promise_reaction(recv, value, cb, ty, repr, span, Reaction::Then)
     }
 
+    /// Node's callback shape over a promise-shaped call: `(err, value)` where
+    /// nothing went wrong and `(err)` where something did.
+    ///
+    /// The task it spawns answers a promise nobody wants, which is what makes
+    /// this a statement rather than an expression: `fs.stat(p, cb)` answers
+    /// `undefined` under node and the reaction is the whole of what it did.
+    pub(in crate::build) fn callback_reaction(
+        &mut self,
+        promise: Operand,
+        value: &Ty,
+        cb: &'a Expression<'a>,
+        span: Span,
+    ) -> R<()> {
+        let ty = Ty::Promise(Box::new(Ty::Void));
+        let (rv, t, r) =
+            self.promise_reaction(promise, value, cb, &ty, Repr::F64, span, Reaction::Callback)?;
+        // Into a local rather than evaluated and dropped, so the release pass
+        // has something to hang the promise's own release on.
+        self.into_temp(rv, t, r);
+        Ok(())
+    }
+
     pub(in crate::build) fn promise_reaction(
         &mut self,
         recv: Operand,
@@ -112,6 +134,16 @@ impl<'a> Builder<'a> {
                 crate::ty::FnTy::new(vec![Ty::Class("Error".into())], result.clone())
             }
             Reaction::Finally => crate::ty::FnTy::new(vec![], Ty::Void),
+            // Node's shape: the failure first and the value second, and the
+            // value parameter is not there at all where the call answers
+            // nothing. `fs.unlink(p, (err) => ...)` is the second.
+            Reaction::Callback => {
+                let mut params = vec![Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL)];
+                if *value != Ty::Void {
+                    params.push(value.clone());
+                }
+                crate::ty::FnTy::new(params, Ty::Void)
+            }
         }));
         let (crv, ct, cr) = self.expr(cb)?;
         let callback = self.materialise(crv, ct, cr);
@@ -226,7 +258,7 @@ impl<'a> Builder<'a> {
         // they get a pad of their own that stops the exception.
         let handler = match kind {
             Reaction::Then => None,
-            Reaction::Catch | Reaction::Finally => {
+            Reaction::Catch | Reaction::Finally | Reaction::Callback => {
                 let b = self.body.new_block();
                 self.body.blocks[b as usize].catches = true;
                 Some(b)
@@ -298,6 +330,22 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(call));
                 self.terminate(Term::Return(if answers { Some(raw) } else { None }));
             }
+            // `null` in the first parameter, which is node's answer and not
+            // `undefined`: a program comparing against either can tell.
+            Reaction::Callback => {
+                let mut args = vec![Operand::Const(Const::Null)];
+                if !empty {
+                    args.push(raw);
+                }
+                let call = self.indirect_call(
+                    Callee::Closure(Operand::Copy(Place::Local(cb))),
+                    args,
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Return(None));
+            }
         }
 
         // The rejected path, for the two that handle one. `catch` answers with
@@ -323,6 +371,23 @@ impl<'a> Builder<'a> {
                         let answer = self.materialise(out, result.clone(), Repr::F64);
                         self.terminate(Term::Return(Some(answer)));
                     }
+                }
+                // The reason in the first parameter and nothing in the
+                // second, which is node's: a failed call hands its callback
+                // one argument and the value parameter is `undefined`.
+                Reaction::Callback => {
+                    let mut args = vec![e];
+                    if !empty {
+                        args.push(Operand::Const(Const::Undef));
+                    }
+                    let call = self.indirect_call(
+                        Callee::Closure(Operand::Copy(Place::Local(cb))),
+                        args,
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(call));
+                    self.terminate(Term::Return(None));
                 }
                 _ => {
                     let call = self.indirect_call(

@@ -347,6 +347,32 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
+    /// `args_as` for the first `n` of them, for a call whose tail belongs to
+    /// somebody else: a callback form is the promise-shaped call with a
+    /// callback on the end, and the promise-shaped half must not lower it.
+    pub(in crate::build) fn args_upto(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        n: usize,
+        params: &[Ty],
+        reprs: &[Repr],
+    ) -> R<Vec<Operand>> {
+        let mut out = Vec::new();
+        for (i, arg) in c.arguments.iter().take(n).enumerate() {
+            let Some(e) = arg.as_expression() else {
+                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
+            };
+            let want = params.get(i).cloned().unwrap_or(Ty::Void);
+            let wr = reprs.get(i).copied().unwrap_or(Repr::F64);
+            let (rv, t, r) = self.expr_as(e, &want, wr)?;
+            let o = self.materialise(rv, t.clone(), r);
+            let later = self.rest_impure(c.arguments[i + 1..n].iter().map(|a| a.as_expression()));
+            let o = self.snapshot(o, &t, r, later);
+            out.push(o);
+        }
+        Ok(out)
+    }
+
     /// `args_as` for arguments that are compared against, or written into, an
     /// array's payload.
     pub(in crate::build) fn elem_args(
@@ -970,6 +996,7 @@ impl<'a> Builder<'a> {
                     ty,
                     repr,
                     span: c.span,
+                    visible: None,
                 };
                 Ok(Some(crate::build::lower::httpc::fetch(self, cx)?))
             }
@@ -1644,6 +1671,7 @@ impl<'a> Builder<'a> {
                     ty: ret,
                     repr: ret_repr,
                     span: c.span,
+                    visible: None,
                 },
             ),
             crate::api::Lower::Intrinsic(name) => {
@@ -2352,6 +2380,7 @@ impl<'a> Builder<'a> {
                     ty,
                     repr,
                     span: c.span,
+                    visible: None,
                 },
             );
         }
@@ -2463,6 +2492,7 @@ impl<'a> Builder<'a> {
                         ty,
                         repr,
                         span: m_span,
+                        visible: None,
                     },
                 ),
                 _ => self.table_method(m, recv, &base, c, ty, repr, m_span),

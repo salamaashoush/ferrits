@@ -596,14 +596,22 @@ fn elem_ops_operand(elem: &Ty) -> Operand {
     Operand::Const(Const::AnyOps(elem.clone()))
 }
 
-/// Which of `then`, `catch` and `finally` a reaction is. All three are the same
-/// task awaiting the same promise; they differ only in which settlement runs
-/// the callback and what the chained promise answers with.
+/// Which of `then`, `catch`, `finally` and node's callback shape a reaction is.
+/// All four are the same task awaiting the same promise; they differ only in
+/// which settlement runs the callback and what the chained promise answers
+/// with.
+///
+/// `Callback` is node's `(err, value)`: one callback for both settlements
+/// rather than one each, `null` in the first parameter where nothing went
+/// wrong and `undefined` in the second where something did. Every callback
+/// form in `fs` is this and nothing else, which is why they are a `Reaction`
+/// rather than thirty lowerings.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reaction {
     Then,
     Catch,
     Finally,
+    Callback,
 }
 
 impl Reaction {
@@ -612,6 +620,7 @@ impl Reaction {
             Reaction::Then => "then",
             Reaction::Catch => "catch",
             Reaction::Finally => "finally",
+            Reaction::Callback => "cb",
         }
     }
 }

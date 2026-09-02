@@ -169,13 +169,79 @@ members! {
         // separately from the stream's own.
         opt1 createWriteStream(Str, Opts) -> (Writable<Buffer>) =
             Lower::Custom(crate::build::lower::fs::create_write_stream);
-        // The callback forms of everything above, which node keeps for
-        // compatibility and documents as the ones not to use. `fs/promises`
-        // is the same surface and is built.
-        fn readFile(Str, Str) -> Void = Lower::Todo;
-        fn writeFile(Str, Str, Str) -> Void = Lower::Todo;
-        fn readdir(Str, Str) -> Void = Lower::Todo;
-        fn stat(Str, Str) -> Void = Lower::Todo;
+        // The callback forms, which node keeps for compatibility and
+        // documents as the ones not to use. Every one of them is
+        // `fs/promises`'s call of the same name with a reaction on the end,
+        // and one lowering serves all of them: the promise half is lowered by
+        // its own line with the callback hidden, so the two cannot come to
+        // disagree about what a path or an option means.
+        //
+        // The callback is `(err, value)`, `null` in the first parameter where
+        // nothing went wrong and the value parameter absent where the call
+        // answers nothing. `src/build/lower/fs.rs` reads which off these
+        // lines, so the declaration is the only place it is written.
+        //
+        // **The options form of one of these is not declared.** Node puts the
+        // callback last, so `mkdir(p, opts, cb)` and `mkdir(p, cb)` are one
+        // name at two arities with the callback in two different positions,
+        // and a parameter list cannot say that. Where the options also change
+        // what the value *is*, as `readdir`'s `withFileTypes` and
+        // `readFile`'s encoding do, the table has no way to spell the
+        // callback at all: it can say what a member answers as a rule and
+        // cannot say what a member's callback takes. `fs/promises` is the
+        // built way to ask for either.
+        fn readFile(Str, (Fn((Null<Error>), Buffer) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn writeFile(Str, _, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn appendFile(Str, _, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn readdir(Str, (Fn((Null<Error>), [Str]) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn stat(Str, (Fn((Null<Error>), Stats) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn lstat(Str, (Fn((Null<Error>), Stats) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+
+        fn unlink(Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn rm(Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn rmdir(Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn mkdir(Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn access(Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn rename(Str, Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn copyFile(Str, Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn cp(Str, Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn link(Str, Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn symlink(Str, Str, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn chmod(Str, Num, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn chown(Str, Num, Num, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn lchown(Str, Num, Num, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn truncate(Str, Num, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn utimes(Str, Num, Num, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn lutimes(Str, Num, Num, (Fn((Null<Error>)) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+
+        fn readlink(Str, (Fn((Null<Error>), Str) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn realpath(Str, (Fn((Null<Error>), Str) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
+        fn mkdtemp(Str, (Fn((Null<Error>), Str) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::callback);
     }
 
     // `fs.constants`, which is what `accessSync` and `openSync` take. The

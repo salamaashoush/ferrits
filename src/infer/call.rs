@@ -3875,6 +3875,16 @@ impl<'a> Infer<'a> {
                     for (i, arg) in c.arguments.iter().enumerate() {
                         let Some(e) = arg.as_expression() else { continue };
                         match sg.params.get(i) {
+                            // A `_` parameter is the table saying it has
+                            // nothing true to write in that position, and the
+                            // member's own lowering is what reads it. The
+                            // other three paths read it that way and this one
+                            // checked it against `void`, so
+                            // `import { writeFile } from "node:fs"` refused
+                            // the data it was handed.
+                            Some(want) if *want == Ty::Void => {
+                                self.tc_expr(e, None);
+                            }
                             Some(want) => {
                                 let got = self.tc_expr(e, Some(want));
                                 self.check_assign(e.span(), &got, want);

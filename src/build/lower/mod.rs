@@ -15,6 +15,7 @@ use super::*;
 /// itself comes along because its name is what a surface with more than one
 /// `Custom` member dispatches on, and its signature is what the lowering
 /// checks its arguments against.
+#[derive(Clone)]
 pub struct Cx<'a> {
     pub member: &'static crate::api::Member,
     pub call: &'a CallExpression<'a>,
@@ -25,11 +26,25 @@ pub struct Cx<'a> {
     pub ty: Ty,
     pub repr: Repr,
     pub span: Span,
+    /// How many of the call's arguments this lowering may read, where that is
+    /// fewer than were written.
+    ///
+    /// One lowering serves a member and its callback form: `fs.readdir(p, cb)`
+    /// is `fs/promises`'s `readdir(p)` with a reaction on the end, and the
+    /// promise lowering has to read its options at the index the promise call
+    /// would have written them at rather than find the callback there.
+    pub visible: Option<usize>,
 }
 
 impl<'a> Cx<'a> {
     pub fn name(&self) -> &'static str {
         self.member.name
+    }
+
+    /// The same call with its trailing arguments hidden, for a lowering that
+    /// stands in front of another one.
+    pub fn upto(&self, n: usize) -> Cx<'a> {
+        Cx { visible: Some(n), ..self.clone() }
     }
 
     /// The receiver, for a lowering that only makes sense with one.

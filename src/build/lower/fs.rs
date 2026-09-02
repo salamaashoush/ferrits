@@ -10,7 +10,16 @@
 use super::super::*;
 use super::Cx;
 
+/// One argument, or nothing where the call did not write one.
+///
+/// `visible` is what makes a callback form the same lowering as the promise
+/// one underneath it: the trailing callback is hidden, so `readdir(p, opts,
+/// cb)` reads its options where `readdir(p, opts)` does and the lowering
+/// cannot tell the two calls apart.
 fn arg_at<'a>(cx: &Cx<'a>, i: usize) -> Option<&'a Expression<'a>> {
+    if cx.visible.is_some_and(|n| i >= n) {
+        return None;
+    }
     cx.call.arguments.get(i).and_then(|a| a.as_expression())
 }
 
@@ -151,12 +160,12 @@ fn write_or_append<'a>(
 /// is made. This used to pass `true` unconditionally, so the first behaviour
 /// was unreachable.
 pub fn mkdir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let Some(pe) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+    let Some(pe) = arg_at(&cx, 0) else {
         return err(b.file, cx.span, "`mkdirSync` needs a path");
     };
     let (rv, t, r) = b.expr_as(pe, &Ty::Str, Repr::F64)?;
     let path = b.materialise(rv, t, r);
-    let opts = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+    let opts = arg_at(&cx, 1);
     let recursive = b.literal_flag(opts, "recursive", cx.span)?;
     // `0o777` where nothing said, which is node's own default and is a default
     // rather than the mode: `mkdir` puts it through the umask either way, so it
@@ -433,12 +442,12 @@ pub fn readdir_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
 /// for the same reason: each picks between behaviours rather than being
 /// carried into one.
 pub fn rm<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let Some(pe) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+    let Some(pe) = arg_at(&cx, 0) else {
         return err(b.file, cx.span, "`rmSync` needs a path");
     };
     let (rv, t, r) = b.expr_as(pe, &Ty::Str, Repr::F64)?;
     let path = b.materialise(rv, t, r);
-    let opts = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+    let opts = arg_at(&cx, 1);
     let recursive = b.literal_flag(opts, "recursive", cx.span)?;
     let force = b.literal_flag(opts, "force", cx.span)?;
     let rv = b.rt_call(
@@ -887,4 +896,80 @@ fn no_stream_options<'a>(
         }
     };
     err(b.file, cx.span, format!("`{what}`'s `{name}` is {why}, and is not built"))
+}
+
+/// Every callback form in `fs`, which is one lowering and not thirty.
+///
+/// Node documents these as the ones not to use and `fs/promises` is the same
+/// surface, so each of them *is* the promise-shaped call of the same name with
+/// a reaction on the end. The promise half is lowered by its own line in
+/// `src/api/fs_promises.rs` with the callback hidden, so neither half can come
+/// to disagree with the other about what a path or an option means.
+///
+/// What the callback's second parameter is comes off this member's own
+/// declaration rather than from a second table: the line that declares the
+/// callback form spells the callback, and the value is what the promise
+/// resolves to.
+pub fn callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let name = cx.name();
+    let Some(cb) = cx.call.arguments.last().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`{name}` needs a callback"));
+    };
+    let visible = cx.call.arguments.len() - 1;
+    let declared = (cx.member.params)(&Ty::Void);
+    let Some(Ty::Fn(shape)) = declared.last().map(|t| t.inner().clone()) else {
+        return err(b.file, cx.span, format!("`{name}`'s last parameter is not a callback"));
+    };
+    let value = shape.params.get(1).cloned().unwrap_or(Ty::Void);
+    let out = Ty::Promise(Box::new(value.clone()));
+
+    let Some(m) = crate::api::find("fs/promises", name) else {
+        return err(b.file, cx.span, format!("`fs/promises` has no `{name}` to run"));
+    };
+    let promise = match m.lower {
+        crate::api::Lower::Custom(lower) => {
+            let inner = Cx {
+                member: m,
+                call: cx.call,
+                recv: None,
+                recv_ty: Ty::Void,
+                ty: out.clone(),
+                repr: Repr::F64,
+                span: cx.span,
+                visible: Some(visible),
+            };
+            let (rv, t, r) = lower(b, inner)?;
+            b.materialise(rv, t, r)
+        }
+        crate::api::Lower::Rt(helper, spec) => {
+            let Some(rt) = crate::rt::find(helper) else {
+                return err(b.file, cx.span, format!("the runtime has no `{helper}`"));
+            };
+            let sig = m.sig(&Ty::Void);
+            let reprs = crate::api::member_reprs(m, sig.params.len())
+                .map_or_else(|| vec![Repr::F64; sig.params.len()], |(a, _)| a);
+            let supplied = b.args_upto(cx.call, visible, &sig.params, &reprs)?;
+            let args = b.table_args(
+                spec,
+                &supplied,
+                visible,
+                None,
+                None,
+                cx.span,
+                ("fs", name),
+                &out,
+            )?;
+            let rv = b.rt_call(rt.name, args, out.clone(), Repr::F64);
+            b.materialise(rv, out.clone(), Repr::F64)
+        }
+        _ => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`fs/promises`'s `{name}` is not built, so its callback form is not either"),
+            )
+        }
+    };
+    b.callback_reaction(promise, &value, cb, cx.span)?;
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
