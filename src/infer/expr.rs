@@ -17,7 +17,7 @@ use super::decl::{is_import_meta, string_literal};
 /// asks for the narrowest type the expression can have. Everything this
 /// compiler holds already has that type, so the assertion is the identity and
 /// the only thing it must not do is look `const` up and fail.
-fn is_const_assertion(t: &TSType<'_>) -> bool {
+pub(super) fn is_const_assertion(t: &TSType<'_>) -> bool {
     matches!(t, TSType::TSTypeReference(r)
         if matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const"))
 }
@@ -340,6 +340,21 @@ impl<'a> Infer<'a> {
                             }
                             if ok {
                                 let t = Ty::Tuple(items);
+                                self.set_ty(a.expression.node_id(), t.clone());
+                                return t;
+                            }
+                        }
+                    }
+                    // `{ a: "x" } as const` is `{ a: "x" }` rather than
+                    // `{ a: string }`, which is the other half of what a
+                    // program writes the assertion for and the half that was
+                    // missing: an object literal was typed as though the
+                    // assertion were not there, so
+                    // `(typeof t)[keyof typeof t]` over one answered `string`
+                    // where `tsc` answers the union of its values.
+                    if let Expression::ObjectExpression(o) = &a.expression {
+                        if hint.is_none() {
+                            if let Some(t) = self.const_object_ty(o) {
                                 self.set_ty(a.expression.node_id(), t.clone());
                                 return t;
                             }
@@ -1520,7 +1535,15 @@ impl<'a> Infer<'a> {
                 let rd = self.declared_ty(&b.right).unwrap_or_else(|| r.clone());
                 let null_cmp = (nullish(&l) && (rd.is_opt() || rd.is_ptr()))
                     || (nullish(&r) && (ld.is_opt() || ld.is_ptr()));
-                if !null_cmp && !self.compatible(&l, &r) && !self.compatible(&r, &l) {
+                // Comparable rather than assignable, and past the absence on
+                // either side: `tsc` asks whether one is assignable to the
+                // other with `null` and `undefined` taken off, so a
+                // `string | undefined` read out of a record compares with a
+                // `string`, and a union of literals compares with the `string`
+                // it is a set of. Asking about the outer types instead refused
+                // `stored === mimeType` for a value the line above had read.
+                let (li, ri) = (l.inner().clone(), r.inner().clone());
+                if !null_cmp && !self.compatible(&li, &ri) && !self.compatible(&ri, &li) {
                     self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
                 Ty::Bool

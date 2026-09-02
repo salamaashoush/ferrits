@@ -99,3 +99,64 @@ for (let i = 0; i < 200; i++) {
   total = total + move(d) + d.length;
 }
 console.log("total:", total);
+
+// `as const` on an object literal, whose properties keep the types they were
+// written with. Without the assertion they widen, here and in `tsc` alike, so
+// `{ a: "x" }` is `{ a: string }`; with it the table below is a set of nine
+// literals rather than `string`, and the alias reading its values is that set.
+//
+// This is the shape a mime table has. `type Mime = (typeof _mimes)[keyof typeof
+// _mimes]` names a `const` declared underneath it, and until the declaration
+// pass could answer for an object literal that alias, every annotation naming
+// it and every read of the table came out as the `number` an unknown symbol
+// answers. Answering the widened shape instead would take every string where
+// `tsc` takes these nine.
+const _mimes = {
+  aac: "audio/aac",
+  css: "text/css; charset=utf-8",
+  gz: "application/gzip",
+  html: "text/html; charset=utf-8",
+  json: "application/json",
+  mp4: "video/mp4",
+  png: "image/png",
+  svg: "image/svg+xml",
+  "3gp": "video/3gpp",
+} as const;
+
+type Mime = (typeof _mimes)[keyof typeof _mimes];
+type MimeKey = keyof typeof _mimes;
+
+const one: Mime = "video/mp4";
+const key: MimeKey = "png";
+console.log(one, key, _mimes.png, _mimes["3gp"]);
+
+// The table read as a record, which is a copy: the layout is a fixed set of
+// offsets and a record is a map, so the conversion is what the assignment
+// means. Nothing observes the difference, a property the layout does not
+// declare being unreadable off the object either way.
+const byExt: Record<string, Mime> = _mimes;
+console.log(byExt["css"], byExt["nope"]);
+
+// And a record of a narrower value type read as one of a wider, which `tsc`
+// allows and which a table of literals needs.
+const anyString: Record<string, string> = byExt;
+console.log(anyString["json"]);
+
+// A value read out of a record compares with a plain string: comparable is
+// what `tsc` asks rather than assignable, and past the absence on either side.
+// A literal outside the set is refused here as it is by `tsc`, which calls it
+// TS2367, so what this compares against is a `string`.
+const stored = byExt["html"];
+const wanted: string = "text/html; charset=utf-8";
+console.log(stored === wanted, wanted === stored, stored === "video/mp4");
+
+// An optional property the literal left out is absent from the record too,
+// which the presence word is what knows: the slot exists either way.
+type Partialish = { there: string; missing?: string };
+const partial: Partialish = { there: "yes" };
+const asRecord: Record<string, string | undefined> = partial;
+console.log(asRecord["there"], asRecord["missing"], Object.keys(asRecord).length);
+
+const full: Partialish = { there: "yes", missing: "also" };
+const fullRecord: Record<string, string | undefined> = full;
+console.log(Object.keys(fullRecord).length, fullRecord["missing"]);

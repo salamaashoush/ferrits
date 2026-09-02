@@ -540,6 +540,77 @@ impl<'a> Builder<'a> {
         match (want, &ty) {
             // Fields are laid out base first, so a `Derived*` is a valid
             // `Base*` and, once a test has proved which it is, back again.
+            // A laid-out object where a record is wanted. The checker allows
+            // it and says why: the layout is thrown away by the conversion, so
+            // what it checked was the field types and nothing about offsets.
+            // Nothing built the conversion, so the shape pointer was handed to
+            // `ts_map_slot` and read as a map, which is a segfault at the first
+            // index: `const t = { a: "x" }; const r: Record<string, string> = t`
+            // is the two-line shape. A literal written straight into the
+            // annotation never came here, `object_lit` seeing the record hint
+            // and building a map to begin with, which is why this went unseen.
+            //
+            // A copy rather than a view, which is what "the layout is thrown
+            // away" means and what the fixed set of offsets leaves possible.
+            // Nothing observes the difference: a property the layout does not
+            // declare cannot be read off the shape, and one it does is read at
+            // its own offset either way.
+            (Ty::Dict(v), Ty::Shape(i)) => {
+                let vty = (**v).clone();
+                let shape = self.a.shapes[*i as usize].clone();
+                let owner = FieldOwner::Shape(*i);
+                let src = self.materialise(rv, ty.clone(), repr);
+                let d = {
+                    let rv = self.dict_new(&vty, want.clone());
+                    self.into_temp(rv, want.clone(), Repr::F64)
+                };
+                for (index, f) in shape.fields.iter().enumerate() {
+                    let base = match src.place() {
+                        Some(Place::Local(l)) => *l,
+                        _ => break,
+                    };
+                    // A layout has a slot for an optional property whether or
+                    // not one was written, and JavaScript lists only the ones
+                    // that were: writing every slot in made `Object.keys` of
+                    // the record one longer than node's. The presence word is
+                    // what knows, and it is a run-time question, so the insert
+                    // is under it.
+                    let guard = self.is_present(base, &owner, index as u32);
+                    let done = guard.as_ref().map(|cond| {
+                        let yes = self.fresh();
+                        let join = self.fresh();
+                        self.terminate(Term::If {
+                            cond: cond.clone(),
+                            then: yes,
+                            else_: join,
+                        });
+                        self.start(yes);
+                        join
+                    });
+                    let read = RValue::Load(Place::Field {
+                        base,
+                        index: index as u32,
+                        owner: owner.clone(),
+                    });
+                    let fr = f.repr;
+                    let val = self.into_temp(read, f.ty.clone(), fr);
+                    let (crv, ct, cr) = self.convert(
+                        RValue::Use(val),
+                        f.ty.clone(),
+                        fr,
+                        &vty,
+                        Repr::F64,
+                    );
+                    let val = self.materialise(crv, ct, cr);
+                    let key = Operand::Const(Const::Str(self.intern(&f.name)));
+                    self.dict_set(d.clone(), key, val, &vty);
+                    if let Some(join) = done {
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                    }
+                }
+                (RValue::Use(d), want.clone(), Repr::F64)
+            }
             (Ty::Class(_), Ty::Class(_)) => (rv, want.clone(), wr),
             // A union and one of its members are the same pointer. Narrowing
             // has decided which layout it is and widening back forgets it

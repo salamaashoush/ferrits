@@ -4971,6 +4971,39 @@ impl<'a> Infer<'a> {
     /// typing one here is what the annotation half of `declare_consts` already
     /// paid for: it runs before the file is read, so anything it reaches for
     /// may not be there yet.
+    /// The layout `{ ... } as const` has, whose fields keep the literal types
+    /// the properties were written with.
+    ///
+    /// Without the assertion an object literal's properties widen, here and in
+    /// `tsc` alike: `{ a: "x" }` is `{ a: string }`. With it they do not, which
+    /// is the whole reason a program writes one, and
+    /// `(typeof t)[keyof typeof t]` over such a table is the union of its
+    /// values rather than `string`. Answering the widened shape would take
+    /// every string where `tsc` takes 57 of them.
+    ///
+    /// One helper for both readers: the declaration pass answers a `typeof`
+    /// naming a `const` declared below it, and the walk types the same literal
+    /// again. Two answers for one table would be a shape that splits.
+    pub(super) fn const_object_ty(&mut self, o: &ObjectExpression<'a>) -> Option<Ty> {
+        let mut fields: Vec<Field> = Vec::new();
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(prop) = p else { return None };
+            if prop.computed || prop.method {
+                return None;
+            }
+            let name = prop_name(&prop.key)?;
+            let ty = narrow_literal_ty(&prop.value)?;
+            if fields.iter().any(|f: &Field| f.name == name) {
+                return None;
+            }
+            fields.push(Field { name, ty, repr: Repr::Int });
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        Some(Ty::Shape(self.intern_shape(fields)))
+    }
+
     fn const_init_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
         if let Expression::NewExpression(n) = e {
             let Expression::Identifier(c) = &n.callee else { return None };
@@ -4984,6 +5017,48 @@ impl<'a> Infer<'a> {
                 .iter()
                 .find(|p| p.name() == name)
                 .map(|p| Ty::TypedArray(*p));
+        }
+        // An object literal of literals, which is the shape a table of
+        // constants has and the one `typeof` is written against:
+        // `type BaseMime = (typeof _baseMimes)[keyof typeof _baseMimes]` names
+        // a `const` declared below it, and without an answer here that alias,
+        // every annotation naming it and every read of the table below came
+        // out as the `number` an unknown symbol answers. Nine sites in one
+        // file of Hono's.
+        //
+        // The property types are `literal_ty`'s, which widens: `{ a: "x" }` is
+        // `{ a: string }` here and in `tsc`, so the indexed access over it is
+        // `string` in both. The walk interns the same field list again and
+        // lands on the same shape, so nothing is split by answering early.
+        // `{ ... } as const`, whose properties keep their literal types. The
+        // walk answers the same shape for the same literal, so a `typeof`
+        // resolved here and one resolved there are one type.
+        if let Expression::TSAsExpression(a) = e {
+            if crate::infer::expr::is_const_assertion(&a.type_annotation) {
+                if let Expression::ObjectExpression(o) = &a.expression {
+                    return self.const_object_ty(o);
+                }
+            }
+            return None;
+        }
+        if let Expression::ObjectExpression(o) = e {
+            let mut fields: Vec<Field> = Vec::new();
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(prop) = p else { return None };
+                if prop.computed || prop.method {
+                    return None;
+                }
+                let name = prop_name(&prop.key)?;
+                let ty = literal_ty(&prop.value)?;
+                if fields.iter().any(|f: &Field| f.name == name) {
+                    return None;
+                }
+                fields.push(Field { name, ty, repr: Repr::Int });
+            }
+            if fields.is_empty() {
+                return None;
+            }
+            return Some(Ty::Shape(self.intern_shape(fields)));
         }
         if let Expression::ArrayExpression(a) = e {
             let mut elem: Option<Ty> = None;
@@ -5314,6 +5389,27 @@ pub fn is_param_property(p: &FormalParameter<'_>) -> bool {
 /// answer independent of what this pass has declared so far: a class body is
 /// walked to work out a layout, and a layout cannot wait on an expression that
 /// names a class whose layout is not known yet.
+/// The type a literal has where nothing widens it, which is what `as const`
+/// asks for. `literal_ty` beside it is the widened one an ordinary property
+/// gets.
+fn narrow_literal_ty(e: &Expression<'_>) -> Option<Ty> {
+    match e {
+        Expression::StringLiteral(s) => Some(Ty::StrLit(s.value.as_str().to_string())),
+        Expression::BooleanLiteral(_) => Some(Ty::Bool),
+        Expression::NumericLiteral(n) => whole(n.value).map(|v| Ty::NumSet(vec![v])),
+        Expression::ParenthesizedExpression(p) => narrow_literal_ty(&p.expression),
+        Expression::UnaryExpression(u)
+            if u.operator == UnaryOperator::UnaryNegation =>
+        {
+            match &u.argument {
+                Expression::NumericLiteral(n) => whole(-n.value).map(|v| Ty::NumSet(vec![v])),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn literal_ty(e: &Expression<'_>) -> Option<Ty> {
     match e {
         Expression::NumericLiteral(_) => Some(Ty::Num),

@@ -648,6 +648,23 @@ impl<'a> Infer<'a> {
             // being the default, so a property that may be absent is one it
             // holds too: `{ all: boolean | undefined }` is a
             // `Record<string, boolean>` read the way this compiler reads one.
+            // A record of a narrower value type is one of the wider, which is
+            // what `tsc` says and what a table of literals read as
+            // `Record<string, string>` needs. Only where the two share a slot,
+            // so the map the pointer names is read the same way through either
+            // view; the hole this leaves is `tsc`'s own, a write through the
+            // wider view storing something the narrower one would not have
+            // taken, and it is a wrong string rather than a wrong layout.
+            (Ty::Dict(a), Ty::Dict(b)) => {
+                // Literal types widened before the slot question, because a
+                // literal string is held exactly as a string and a set of them
+                // exactly as one value of it: `same_slot` asks `counting_ops`,
+                // which names no pair for either and would answer that a
+                // `Record<string, "x" | "y">` is read differently from a
+                // `Record<string, string>`.
+                self.compatible(a, b)
+                    && self.same_slot(&a.widen_lits(), &b.widen_lits())
+            }
             (Ty::Shape(i), Ty::Dict(v)) => {
                 let want = (**v).clone().opt();
                 self.a
