@@ -1883,8 +1883,12 @@ impl<'a> Infer<'a> {
     /// instantiating again. That reservation is what makes
     /// `CommandDef<T>` holding a `Record<string, CommandDef<unknown>>`
     /// terminate.
-    fn instantiate(&mut self, name: &str, r: &'a TSTypeReference<'a>) -> Ty {
-        let file = self.file as usize;
+    fn instantiate(&mut self, name: &str, r: &'a TSTypeReference<'a>, home: FileId) -> Ty {
+        // The tables are the declaring file's and the arguments are this
+        // file's. `bind_type_args` already keeps those apart, resolving a
+        // default or a constraint in `g.file` and what was written at the use
+        // wherever it was written.
+        let file = home as usize;
         let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
             Some(a) => a.params.iter().collect(),
             None => Vec::new(),
@@ -2695,6 +2699,458 @@ impl<'a> Infer<'a> {
         self.intern_shape(fields)
     }
 
+
+    /// A type reference resolved against the file that is current.
+    ///
+    /// The name is a parameter rather than read off the node, because a
+    /// qualified name is this same question asked in another file: the tables
+    /// below are per file, so switching `self.file` and passing the right half
+    /// is the whole of what `errors.$ZodIssue` needs. Written the other way,
+    /// as a second lookup beside this one, the two drifted: that one reached
+    /// three tables and this reaches eight.
+    fn type_ref(&mut self, r: &'a TSTypeReference<'a>, name: &str, home: FileId) -> Ty {
+        let n = name.to_string();
+            let arg = |me: &mut Self, i: usize| -> Ty {
+                match &r.type_arguments {
+                    Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
+                    _ => {
+                        me.err(r.span, format!("`{n}` needs a type argument"));
+                        Ty::Error
+                    }
+                }
+            };
+            // The same, for a name whose own declaration gives the
+            // parameter a default. Every stream in `lib.dom` does, so a
+            // bare `ReadableStream` is a type `tsc` accepts and this
+            // refused.
+            //
+            // The default is a chunk type rather than `unknown`, which is
+            // where this went wrong once. `unknown` is what
+            // `NEXT-GENERICS.md` settles an unconstrained `= any` on, and
+            // it resolves here to a stream no value can be: the two chunk
+            // types a stream carries are `Uint8Array` and `string`, so the
+            // annotation named a type nothing satisfies and the refusal
+            // moved a line later and stopped naming the construct.
+            //
+            // Narrowing `any` is sound whichever of them is picked, `any`
+            // being `tsc`'s top and its bottom at once, so what decides is
+            // which one the platform means. `Response.body` is a
+            // `ReadableStream<Uint8Array>` and so is what `new Response`
+            // takes, so bytes it is; a stream of strings is written out.
+            let arg_default = |me: &mut Self, i: usize, or: Ty| -> Ty {
+                match &r.type_arguments {
+                    Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
+                    _ => or,
+                }
+            };
+            // A parameter in scope stands for whatever the instantiation
+            // bound it to, and it shadows a type of the same name, which
+            // is what `T` means inside the declaration that named it.
+            if let Some(t) = self.type_params.iter().rev().find_map(|s| s.get(&n)) {
+                return t.clone();
+            }
+            let file = home as usize;
+            if self.generic_aliases[file].contains_key(&n)
+                || self.generic_shapes[file].contains_key(&n)
+            {
+                return self.instantiate(&n, r, home);
+            }
+            if let Some(k) = self.a.enum_scope[file].get(&n) {
+                return self.a.enums[k].ty();
+            }
+            if let Some(f) = self.call_ifaces[file].get(&n).cloned() {
+                return Ty::Fn(Box::new(f));
+            }
+            if let Some(i) = self.shape_by_name[file].get(&n) {
+                return self.a.shape_ty(*i);
+            }
+            if let Some(k) = self.class_key_in(&n, home) {
+                return Ty::Class(k.clone());
+            }
+            // `Box<string>`, which is a class of its own: one field list,
+            // one vtable and one set of methods per set of arguments.
+            if self.generic_classes[file].contains_key(&n) {
+                let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
+                    Some(a) => a.params.iter().collect(),
+                    None => Vec::new(),
+                };
+                return self.class_ref(r.span, &n, &written, home).unwrap_or(Ty::Error);
+            }
+            // An alias written in another file names types in that file's
+            // scope, so it is resolved there rather than here.
+            if let Some((from, body)) = self.aliases[file].get(&n).copied() {
+                // An alias is a rewrite, so one that rewrites into itself
+                // has no fixed point. Caught by name, because the depth
+                // bound in `resolve` catches it 64 rewrites later and
+                // blames whatever type is standing there: Hono's
+                // `JSONPrimitive` is `string | boolean | number | null`
+                // and was reported four times for the recursion in
+                // `JSONArray` beside it.
+                // The occurrence stands for the cell and the exit below
+                // decides whether the cycle earned one. `unknown` is a set
+                // of shapes that already contains an array of itself and a
+                // record of itself, so an alias whose expansion is exactly
+                // those shapes is that cell and needs no fixed point of its
+                // own; anything else is the refusal this used to be here.
+                if !self.expanding.insert((from, n.clone())) {
+                    self.recursed.insert((from, n.clone()));
+                    return Self::cycle_shape(body);
+                }
+                let save = self.file;
+                let cells = self.cells;
+                self.file = from;
+                let t = self.resolve(body);
+                self.file = save;
+                self.expanding.remove(&(from, n.clone()));
+                if !self.recursed.remove(&(from, n.clone())) {
+                    return t;
+                }
+                // Named itself, so what it settled on decides it. A union
+                // in the cycle reaching `unknown` is what says the shapes
+                // are the ones the cell tags, and this alias's own answer
+                // is then the cell or one of the two containers over it.
+                // `type Loop = Loop[]` closes no union and settles on
+                // nothing, and answering `unknown[]` for it would accept
+                // `[5]`, which `tsc` rejects.
+                let cell = self.cell_sum();
+                let is_cell = |x: &Ty| *x == Ty::Unknown || *x == Ty::Sum(cell);
+                let settled = self.cells > cells
+                    && match &t {
+                        Ty::Unknown => true,
+                        Ty::Sum(i) => *i == cell,
+                        Ty::Array(e) | Ty::Dict(e) => is_cell(e),
+                        _ => false,
+                    };
+                if settled {
+                    // The occurrence that stood for the cell was answered
+                    // `unknown` before the cycle had settled, so the answer
+                    // is written back at the type it turned out to be. The
+                    // two differ by the described box and that difference
+                    // is the whole point.
+                    return match t {
+                        Ty::Unknown => Ty::Sum(cell),
+                        Ty::Array(e) if *e == Ty::Unknown => {
+                            Ty::Array(Box::new(Ty::Sum(cell)))
+                        }
+                        Ty::Dict(e) if *e == Ty::Unknown => {
+                            Ty::Dict(Box::new(Ty::Sum(cell)))
+                        }
+                        other => other,
+                    };
+                }
+                self.err(
+                    r.span,
+                    format!(
+                        "`{n}` expands into itself: an alias is a rewrite \
+                         rather than a layout, so one that names itself has \
+                         no answer to settle on"
+                    ),
+                );
+                return Ty::Void;
+            }
+            // The names this compiler gives types of its own, after every
+            // name the program declared: a `type Event = ...` of its own is
+            // that type and not the Web platform's, which is the rule
+            // TypeScript follows and the rule the value side already
+            // followed. Reading these first made `Response`, `Event` and
+            // every other builtin name unusable as a name of one's own.
+            // A typed array takes no type argument: its element width is
+            // the name.
+            if let Some(p) = crate::ty::Prim::from_name(&n) {
+                if !p.built() {
+                    self.err(
+                        r.span,
+                        format!(
+                            "`{}` is not built yet; `Uint8Array` is the width this compiler has",
+                            p.name()
+                        ),
+                    );
+                }
+                return Ty::TypedArray(p);
+            }
+            match n.as_str() {
+                "Array" | "ReadonlyArray" => return Ty::Array(Box::new(arg(self, 0))),
+                // What a template tag is handed. `raw` is not carried, so
+                // reaching for it is an error rather than a wrong answer.
+                "TemplateStringsArray" => return Ty::Array(Box::new(Ty::Str)),
+                "Promise" => return Ty::Promise(Box::new(arg(self, 0))),
+                // `Generator<T, TReturn, TNext>`: only the yielded type is
+                // carried. A `return` with a value and a `next(v)` that
+                // sends one are both compile errors, so the other two
+                // parameters would describe nothing.
+                "Generator" | "IterableIterator" | "Iterable" | "Iterator" => {
+                    return Ty::Gen(Box::new(arg(self, 0)))
+                }
+                "AsyncGenerator" | "AsyncIterableIterator" | "AsyncIterable"
+                | "AsyncIterator" => return Ty::AsyncGen(Box::new(arg(self, 0))),
+                "AbortController" => return Ty::Controller,
+                "AbortSignal" => return Ty::Signal,
+                // Both come out of `fs/promises` rather than a
+                // constructor, so naming one in an annotation is all a
+                // program can do with the name.
+                "Stats" | "BigIntStats" => return Ty::Stats,
+                // The same: `readdir` under `withFileTypes` is where one
+                // comes from, so naming it in an annotation is all a
+                // program can do with the name.
+                "Dirent" => return Ty::Dirent,
+                "Date" => return Ty::Date,
+                "WriteStream" | "ReadStream" => return Ty::Stdio,
+                "Console" => return Ty::Console,
+                "FileHandle" => return Ty::FileHandle,
+                // Both come out of `net/promises`, so naming one in an
+                // annotation is all a program can do with the name.
+                "Socket" => return Ty::Socket,
+                "Listener" => return Ty::Listener,
+                "Server" => return Ty::Server,
+                "Request" => return Ty::Request,
+                "Response" => return Ty::Response,
+                "ReadableStream" => return Ty::ReadableStream(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8)))),
+                "ReadableStreamDefaultReader" => {
+                    return Ty::StreamReader(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
+                }
+                "ReadableStreamDefaultController" => {
+                    return Ty::StreamController(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
+                }
+                "WritableStream" => return Ty::WritableStream(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8)))),
+                "WritableStreamDefaultWriter" => {
+                    return Ty::StreamWriter(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
+                }
+                "WritableStreamDefaultController" => return Ty::WritableController,
+                "TransformStream" => {
+                    let i = arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8));
+                    let o = arg_default(self, 1, Ty::TypedArray(crate::ty::Prim::U8));
+                    return Ty::TransformStream(Box::new(i), Box::new(o));
+                }
+                "TransformStreamDefaultController" => {
+                    return Ty::TransformController(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
+                }
+                "TextDecoderStream" => return Ty::TextDecoderStream,
+                "TextEncoderStream" => return Ty::TextEncoderStream,
+                // The one built at run time, because it is the only one
+                // of the two that is a value. A pattern written down is
+                // `Ty::Regex`, which is a note that the literal is in
+                // sight rather than something a slot can hold: read one
+                // out of an array and it is already "this pattern is not
+                // one written down". So an annotation naming `RegExp` can
+                // only mean the object, which is what `new RegExp` builds
+                // and what Hono's routers pass around.
+                "RegExp" => return Ty::RegExp,
+                "URL" => return Ty::Url,
+                "URLSearchParams" => return Ty::SearchParams,
+                "Headers" => return Ty::Headers,
+                "Blob" => return Ty::Blob,
+                // The types this compiler grew for the network surface.
+                // A name that cannot be written in an annotation is a
+                // value a program cannot pass to a function of its own,
+                // which is what these lines are for.
+                "WebSocket" => return Ty::WebSocket,
+                // The Web platform's event objects, which a listener
+                // written as a named function has to be able to declare
+                // its parameter as.
+                "Event" => return Ty::Event,
+                "MessageEvent" => return Ty::MessageEvent,
+                "CloseEvent" => return Ty::CloseEvent,
+                "ErrorEvent" => return Ty::ErrorEvent,
+                "CustomEvent" => return Ty::CustomEvent,
+                "EventTarget" => return Ty::EventTarget,
+                "WebSocketServer" => return Ty::WsServer,
+                "ServerSentEvents" => return Ty::ServerSentEvents,
+                "EventSource" => return Ty::EventSource,
+                "StringDecoder" => return Ty::StringDecoder,
+                "AsyncResource" => return Ty::AsyncResource,
+                "AsyncLocalStorage" => {
+                    return Ty::AsyncLocalStorage(Box::new(arg(self, 0)))
+                }
+                "Channel" => return Ty::Channel(Box::new(arg(self, 0))),
+                "TracingChannel" => {
+                    return Ty::TracingChannel(Box::new(arg(self, 0)))
+                }
+                "TextDecoder" => return Ty::TextDecoder,
+                "TextEncoder" => return Ty::TextEncoder,
+                // The bytes with nothing said about how to read them, and
+                // the view that says so one access at a time. Both were
+                // buildable and neither was spellable, which meant a
+                // function taking what `subtle.digest` answers could not
+                // declare its parameter.
+                "ArrayBuffer" => return Ty::ArrayBuffer,
+                "DataView" => return Ty::DataView,
+                "CryptoKey" => return Ty::CryptoKey,
+                "KeyObject" => return Ty::KeyObject,
+                // The pair each key API answers, spellable so a program
+                // can annotate one. `generateKey` is three overloads in
+                // node's own typings and the one answering a pair takes an
+                // RSA or EC parameter object, so `Ed25519` resolves there
+                // to `CryptoKey | CryptoKeyPair` and a program has to say
+                // which it meant. Without the name it could not.
+                of @ ("CryptoKeyPair" | "KeyObjectPair") => {
+                    let of = of.to_string();
+                    return match self.record_ty(&of) {
+                        Some(t) => t,
+                        None => {
+                            self.err(r.span, format!("`{of}` is not a record here"));
+                            Ty::Error
+                        }
+                    };
+                }
+                "Zlib" => return Ty::Zlib,
+                "ClientHttp2Session" => return Ty::Http2Session,
+                "Http2SecureServer" => return Ty::Http2Server,
+                "TLSSocket" => return Ty::TlsSocket,
+                "SecureContext" => return Ty::SecureContext,
+                "Hash" => return Ty::Hash,
+                "Hmac" => return Ty::Hmac,
+                "Cipher" => return Ty::Cipher,
+                "Decipher" => return Ty::Decipher,
+                "TaskGroup" => return Ty::Group(Box::new(arg(self, 0))),
+                // A weak table is a strong one here; `src/api/weak.rs`
+                // carries why nothing a program can write tells them
+                // apart, and what it costs.
+                "Set" | "ReadonlySet" | "WeakSet" => {
+                    return Ty::Set(Box::new(arg(self, 0)))
+                }
+                "WeakMap" => {
+                    let k = arg(self, 0);
+                    let v = arg(self, 1);
+                    return Ty::Map(Box::new(k), Box::new(v));
+                }
+                "Map" | "ReadonlyMap" => {
+                    let k = arg(self, 0);
+                    let v = arg(self, 1);
+                    return Ty::Map(Box::new(k), Box::new(v));
+                }
+                "Record" => {
+                    let k = arg(self, 0);
+                    let v = arg(self, 1);
+                    // A literal key type is a `string` at run time, so
+                    // `Record<"a" | "b", T>` is the same map as
+                    // `Record<string, T>`. What the literal set buys is
+                    // the checker's, and rejecting it here rejected an
+                    // ordinary lookup table for being precise about its
+                    // keys.
+                    if !matches!(k, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Error) {
+                        self.err(r.span, format!("`Record` keys must be strings; `{k}` is not"));
+                    }
+                    return Ty::Dict(Box::new(v));
+                }
+                // The mapped types the standard library ships. Each is a
+                // rule over a layout the checker already has, so none of
+                // them costs anything: `Partial<T>` has T's fields at T's
+                // offsets and differs only in what may be missing.
+                "Partial" | "Required" | "Readonly" | "NonNullable" => {
+                    let t = arg(self, 0);
+                    return self.map_fields(r.span, &n, t);
+                }
+                "Exclude" | "Extract" => {
+                    let a = arg(self, 0);
+                    let b = arg(self, 1);
+                    return self.set_difference(r.span, &n, a, b);
+                }
+                "Pick" | "Omit" => {
+                    let t = arg(self, 0);
+                    let k = arg(self, 1);
+                    return self.pick_fields(r.span, &n, t, k);
+                }
+                // What a function takes and what it answers, which a
+                // program writes as `Parameters<typeof f>[0]` when it
+                // wants the type of an argument without naming it twice.
+                "Parameters" | "ReturnType" => {
+                    let t = arg(self, 0);
+                    let Ty::Fn(f) = t.inner() else {
+                        self.err(r.span, format!("`{n}` needs a function, got `{}`", self.a.show(&t)));
+                        return Ty::Num;
+                    };
+                    return if n == "Parameters" {
+                        Ty::Tuple(f.params.clone())
+                    } else {
+                        f.ret.clone()
+                    };
+                }
+                // What `await` answers, which is recursive in TypeScript:
+                // a promise of a promise settles to the value at the
+                // bottom of the chain, because awaiting one yields the
+                // other rather than a promise.
+                "Awaited" => {
+                    let mut t = arg(self, 0);
+                    while let Ty::Promise(inner) = t.inner() {
+                        let next = (**inner).clone();
+                        t = next;
+                    }
+                    return t;
+                }
+                // `InstanceType<typeof C>` and `ConstructorParameters<typeof C>`.
+                //
+                // A class is not a value here, so `typeof C` has no type
+                // of its own for these to read the answer off. The class
+                // the query names is taken from the syntax instead, which
+                // is the only form either is written in.
+                "InstanceType" | "ConstructorParameters" => {
+                    let named = r
+                        .type_arguments
+                        .as_ref()
+                        .and_then(|a| a.params.first())
+                        .and_then(|t| match t {
+                            TSType::TSTypeQuery(q) => match &q.expr_name {
+                                TSTypeQueryExprName::IdentifierReference(id) => {
+                                    self.class_key(id.name.as_str()).cloned()
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        });
+                    let Some(k) = named else {
+                        self.err(
+                            r.span,
+                            format!("`{n}` needs `typeof` a class this file declares"),
+                        );
+                        return Ty::Num;
+                    };
+                    if n == "InstanceType" {
+                        return Ty::Class(k);
+                    }
+                    let params =
+                        self.a.classes.get(&k).and_then(|c| c.ctor.clone());
+                    return Ty::Tuple(params.unwrap_or_default());
+                }
+                // The four string intrinsics. `tsc` computes these in the
+                // checker rather than reading them off a declaration, and
+                // so does this: a literal type is a known string, so its
+                // case is known too.
+                "Uppercase" | "Lowercase" | "Capitalize" | "Uncapitalize" => {
+                    let t = arg(self, 0);
+                    return self.map_str_case(r.span, &n, t);
+                }
+                // `NoInfer<T>` is `T` everywhere a type is read. What it
+                // changes is where a type argument may be *inferred*
+                // from, and `unify_ty` is what honours that by declining
+                // to read one out of this position.
+                "NoInfer" => return arg(self, 0),
+                _ => {}
+            }
+            // Three the platform declares and this cannot represent, which
+            // "unknown type" said nothing useful about: the name is known,
+            // and what it is, is the reason. A refusal naming the
+            // construct is the contract, and naming what to write instead
+            // is the half that makes it actionable.
+            let refused = match n.as_str() {
+                "Function" => Some(
+                    "`Function` is callable with any arguments and answers `any`, which has no static layout here; write the signature the value actually has, as `(a: string) => number`",
+                ),
+                "PropertyKey" => Some(
+                    "`PropertyKey` is `string | number | symbol`, and a symbol has no representation here; a record's key is a string, so `string` is what this position holds",
+                ),
+                "ArrayBufferView" => Some(
+                    "`ArrayBufferView` is every typed array and `DataView`, which is thirteen shapes and more tags than a cell has; name the width the value has, as `Uint8Array`",
+                ),
+                _ => None,
+            };
+            if let Some(why) = refused {
+                self.err(r.span, why);
+                return Ty::Error;
+            }
+            self.err(r.span, format!("unknown type `{n}`"));
+            Ty::Error
+    }
+
     pub(super) fn resolve(&mut self, t: &'a TSType<'a>) -> Ty {
         // A type that resolves into itself has no answer to settle on, and
         // there is more than one way to write one: a generic alias that names
@@ -2828,505 +3284,56 @@ impl<'a> Infer<'a> {
             // is a `Sum`, which is the general case and the only one that
             // costs an allocation.
             TSType::TSUnionType(u) => self.union_ty(u.span, &u.types),
-            TSType::TSTypeReference(r) => {
-                let TSTypeName::IdentifierReference(id) = &r.type_name else {
-                    // `net.Socket`, which is how every node program annotates a
-                    // builtin: the left half names a module the program
-                    // imported and the right half a type that module exports.
-                    // Nothing here has a namespace of its own, so this is the
-                    // only shape a qualified name can have and the surface
-                    // table is what answers it.
-                    if let TSTypeName::QualifiedName(q) = &r.type_name {
-                        if let TSTypeName::IdentifierReference(ns) = &q.left {
-                            if let Some(t) = self.qualified_builtin(ns, &q.right.name) {
-                                return t;
-                            }
-                            // `import * as T from "./types"` and then
-                            // `T.Texture`, which is how a file with a name of
-                            // its own for the same thing refers to the other
-                            // one. The names on the right are that file's, so
-                            // it is resolved there and not here, which is the
-                            // same switch an alias written in another file
-                            // already takes below.
-                            if let Some(f) = self
-                                .sym_of(ns)
-                                .and_then(|s| self.a.namespaces.get(&s).copied())
-                                .and_then(|d| match d {
-                                    crate::loader::Dep::File(f) => Some(f),
-                                    _ => None,
-                                })
-                            {
-                                let save = self.file;
-                                self.file = f;
-                                let name = q.right.name.as_str();
-                                let t = self
-                                    .shape_by_name[f as usize]
-                                    .get(name)
-                                    .copied()
-                                    .map(|i| self.a.shape_ty(i))
-                                    .or_else(|| {
-                                        self.class_key(name).cloned().map(Ty::Class)
-                                    })
-                                    .or_else(|| {
-                                        self.a.enum_scope[f as usize]
-                                            .get(name)
-                                            .map(|k| self.a.enums[k].ty())
-                                    });
-                                self.file = save;
-                                if let Some(t) = t {
-                                    return t;
-                                }
-                            }
-                        }
-                    }
-                    self.err(
-                        r.span,
-                        "qualified type names are not supported here; import the \
-                         type by name instead",
-                    );
-                    return Ty::Num;
-                };
-                let n = id.name.as_str().to_string();
-                let arg = |me: &mut Self, i: usize| -> Ty {
-                    match &r.type_arguments {
-                        Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
-                        _ => {
-                            me.err(r.span, format!("`{n}` needs a type argument"));
-                            Ty::Error
-                        }
-                    }
-                };
-                // The same, for a name whose own declaration gives the
-                // parameter a default. Every stream in `lib.dom` does, so a
-                // bare `ReadableStream` is a type `tsc` accepts and this
-                // refused.
+            TSType::TSTypeReference(r) => match &r.type_name {
+                TSTypeName::IdentifierReference(id) => {
+                    let n = id.name.as_str().to_string();
+                    let here = self.file;
+                    self.type_ref(r, &n, here)
+                }
+                // `net.Socket`, which is how every node program annotates a
+                // builtin: the left half names a module the program imported
+                // and the right half a type that module exports.
                 //
-                // The default is a chunk type rather than `unknown`, which is
-                // where this went wrong once. `unknown` is what
-                // `NEXT-GENERICS.md` settles an unconstrained `= any` on, and
-                // it resolves here to a stream no value can be: the two chunk
-                // types a stream carries are `Uint8Array` and `string`, so the
-                // annotation named a type nothing satisfies and the refusal
-                // moved a line later and stopped naming the construct.
-                //
-                // Narrowing `any` is sound whichever of them is picked, `any`
-                // being `tsc`'s top and its bottom at once, so what decides is
-                // which one the platform means. `Response.body` is a
-                // `ReadableStream<Uint8Array>` and so is what `new Response`
-                // takes, so bytes it is; a stream of strings is written out.
-                let arg_default = |me: &mut Self, i: usize, or: Ty| -> Ty {
-                    match &r.type_arguments {
-                        Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
-                        _ => or,
-                    }
-                };
-                // A parameter in scope stands for whatever the instantiation
-                // bound it to, and it shadows a type of the same name, which
-                // is what `T` means inside the declaration that named it.
-                if let Some(t) = self.type_params.iter().rev().find_map(|s| s.get(&n)) {
-                    return t.clone();
-                }
-                let file = self.file as usize;
-                if self.generic_aliases[file].contains_key(&n)
-                    || self.generic_shapes[file].contains_key(&n)
-                {
-                    return self.instantiate(&n, r);
-                }
-                if let Some(k) = self.a.enum_scope[file].get(&n) {
-                    return self.a.enums[k].ty();
-                }
-                if let Some(f) = self.call_ifaces[file].get(&n).cloned() {
-                    return Ty::Fn(Box::new(f));
-                }
-                if let Some(i) = self.shape_by_name[file].get(&n) {
-                    return self.a.shape_ty(*i);
-                }
-                if let Some(k) = self.class_key(&n) {
-                    return Ty::Class(k.clone());
-                }
-                // `Box<string>`, which is a class of its own: one field list,
-                // one vtable and one set of methods per set of arguments.
-                if self.generic_classes[file].contains_key(&n) {
-                    let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
-                        Some(a) => a.params.iter().collect(),
-                        None => Vec::new(),
+                // `import * as errors from "./errors"` and then
+                // `errors.$ZodIssue` is the other shape, and it resolves by
+                // switching files and asking the same question. It used to
+                // ask a shorter one, three tables out of the eight a bare
+                // name is looked up in, so an alias, a generic alias, a call
+                // interface and a generic class each read as "qualified type
+                // names are not supported here" in a file that had them.
+                // zod's core reports that 220 times.
+                TSTypeName::QualifiedName(q) => {
+                    let TSTypeName::IdentifierReference(ns) = &q.left else {
+                        self.err(r.span, "a qualified type name is one namespace deep here");
+                        return Ty::Error;
                     };
-                    return self.class_ref(r.span, &n, &written).unwrap_or(Ty::Num);
-                }
-                // An alias written in another file names types in that file's
-                // scope, so it is resolved there rather than here.
-                if let Some((from, body)) = self.aliases[file].get(&n).copied() {
-                    // An alias is a rewrite, so one that rewrites into itself
-                    // has no fixed point. Caught by name, because the depth
-                    // bound in `resolve` catches it 64 rewrites later and
-                    // blames whatever type is standing there: Hono's
-                    // `JSONPrimitive` is `string | boolean | number | null`
-                    // and was reported four times for the recursion in
-                    // `JSONArray` beside it.
-                    // The occurrence stands for the cell and the exit below
-                    // decides whether the cycle earned one. `unknown` is a set
-                    // of shapes that already contains an array of itself and a
-                    // record of itself, so an alias whose expansion is exactly
-                    // those shapes is that cell and needs no fixed point of its
-                    // own; anything else is the refusal this used to be here.
-                    if !self.expanding.insert((from, n.clone())) {
-                        self.recursed.insert((from, n.clone()));
-                        return Self::cycle_shape(body);
-                    }
-                    let save = self.file;
-                    let cells = self.cells;
-                    self.file = from;
-                    let t = self.resolve(body);
-                    self.file = save;
-                    self.expanding.remove(&(from, n.clone()));
-                    if !self.recursed.remove(&(from, n.clone())) {
+                    if let Some(t) = self.qualified_builtin(ns, &q.right.name) {
                         return t;
                     }
-                    // Named itself, so what it settled on decides it. A union
-                    // in the cycle reaching `unknown` is what says the shapes
-                    // are the ones the cell tags, and this alias's own answer
-                    // is then the cell or one of the two containers over it.
-                    // `type Loop = Loop[]` closes no union and settles on
-                    // nothing, and answering `unknown[]` for it would accept
-                    // `[5]`, which `tsc` rejects.
-                    let cell = self.cell_sum();
-                    let is_cell = |x: &Ty| *x == Ty::Unknown || *x == Ty::Sum(cell);
-                    let settled = self.cells > cells
-                        && match &t {
-                            Ty::Unknown => true,
-                            Ty::Sum(i) => *i == cell,
-                            Ty::Array(e) | Ty::Dict(e) => is_cell(e),
-                            _ => false,
-                        };
-                    if settled {
-                        // The occurrence that stood for the cell was answered
-                        // `unknown` before the cycle had settled, so the answer
-                        // is written back at the type it turned out to be. The
-                        // two differ by the described box and that difference
-                        // is the whole point.
-                        return match t {
-                            Ty::Unknown => Ty::Sum(cell),
-                            Ty::Array(e) if *e == Ty::Unknown => {
-                                Ty::Array(Box::new(Ty::Sum(cell)))
-                            }
-                            Ty::Dict(e) if *e == Ty::Unknown => {
-                                Ty::Dict(Box::new(Ty::Sum(cell)))
-                            }
-                            other => other,
-                        };
-                    }
-                    self.err(
-                        r.span,
-                        format!(
-                            "`{n}` expands into itself: an alias is a rewrite \
-                             rather than a layout, so one that names itself has \
-                             no answer to settle on"
-                        ),
-                    );
-                    return Ty::Void;
-                }
-                // The names this compiler gives types of its own, after every
-                // name the program declared: a `type Event = ...` of its own is
-                // that type and not the Web platform's, which is the rule
-                // TypeScript follows and the rule the value side already
-                // followed. Reading these first made `Response`, `Event` and
-                // every other builtin name unusable as a name of one's own.
-                // A typed array takes no type argument: its element width is
-                // the name.
-                if let Some(p) = crate::ty::Prim::from_name(&n) {
-                    if !p.built() {
+                    let named = self
+                        .sym_of(ns)
+                        .and_then(|s| self.a.namespaces.get(&s).copied())
+                        .and_then(|d| match d {
+                            crate::loader::Dep::File(f) => Some(f),
+                            _ => None,
+                        });
+                    let Some(f) = named else {
                         self.err(
                             r.span,
                             format!(
-                                "`{}` is not built yet; `Uint8Array` is the width this compiler has",
-                                p.name()
+                                "`{}` names no module this file imported as a namespace",
+                                ns.name
                             ),
                         );
-                    }
-                    return Ty::TypedArray(p);
+                        return Ty::Error;
+                    };
+                    self.type_ref(r, q.right.name.as_str(), f)
                 }
-                match n.as_str() {
-                    "Array" | "ReadonlyArray" => return Ty::Array(Box::new(arg(self, 0))),
-                    // What a template tag is handed. `raw` is not carried, so
-                    // reaching for it is an error rather than a wrong answer.
-                    "TemplateStringsArray" => return Ty::Array(Box::new(Ty::Str)),
-                    "Promise" => return Ty::Promise(Box::new(arg(self, 0))),
-                    // `Generator<T, TReturn, TNext>`: only the yielded type is
-                    // carried. A `return` with a value and a `next(v)` that
-                    // sends one are both compile errors, so the other two
-                    // parameters would describe nothing.
-                    "Generator" | "IterableIterator" | "Iterable" | "Iterator" => {
-                        return Ty::Gen(Box::new(arg(self, 0)))
-                    }
-                    "AsyncGenerator" | "AsyncIterableIterator" | "AsyncIterable"
-                    | "AsyncIterator" => return Ty::AsyncGen(Box::new(arg(self, 0))),
-                    "AbortController" => return Ty::Controller,
-                    "AbortSignal" => return Ty::Signal,
-                    // Both come out of `fs/promises` rather than a
-                    // constructor, so naming one in an annotation is all a
-                    // program can do with the name.
-                    "Stats" | "BigIntStats" => return Ty::Stats,
-                    // The same: `readdir` under `withFileTypes` is where one
-                    // comes from, so naming it in an annotation is all a
-                    // program can do with the name.
-                    "Dirent" => return Ty::Dirent,
-                    "Date" => return Ty::Date,
-                    "WriteStream" | "ReadStream" => return Ty::Stdio,
-                    "Console" => return Ty::Console,
-                    "FileHandle" => return Ty::FileHandle,
-                    // Both come out of `net/promises`, so naming one in an
-                    // annotation is all a program can do with the name.
-                    "Socket" => return Ty::Socket,
-                    "Listener" => return Ty::Listener,
-                    "Server" => return Ty::Server,
-                    "Request" => return Ty::Request,
-                    "Response" => return Ty::Response,
-                    "ReadableStream" => return Ty::ReadableStream(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8)))),
-                    "ReadableStreamDefaultReader" => {
-                        return Ty::StreamReader(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
-                    }
-                    "ReadableStreamDefaultController" => {
-                        return Ty::StreamController(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
-                    }
-                    "WritableStream" => return Ty::WritableStream(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8)))),
-                    "WritableStreamDefaultWriter" => {
-                        return Ty::StreamWriter(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
-                    }
-                    "WritableStreamDefaultController" => return Ty::WritableController,
-                    "TransformStream" => {
-                        let i = arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8));
-                        let o = arg_default(self, 1, Ty::TypedArray(crate::ty::Prim::U8));
-                        return Ty::TransformStream(Box::new(i), Box::new(o));
-                    }
-                    "TransformStreamDefaultController" => {
-                        return Ty::TransformController(Box::new(arg_default(self, 0, Ty::TypedArray(crate::ty::Prim::U8))))
-                    }
-                    "TextDecoderStream" => return Ty::TextDecoderStream,
-                    "TextEncoderStream" => return Ty::TextEncoderStream,
-                    // The one built at run time, because it is the only one
-                    // of the two that is a value. A pattern written down is
-                    // `Ty::Regex`, which is a note that the literal is in
-                    // sight rather than something a slot can hold: read one
-                    // out of an array and it is already "this pattern is not
-                    // one written down". So an annotation naming `RegExp` can
-                    // only mean the object, which is what `new RegExp` builds
-                    // and what Hono's routers pass around.
-                    "RegExp" => return Ty::RegExp,
-                    "URL" => return Ty::Url,
-                    "URLSearchParams" => return Ty::SearchParams,
-                    "Headers" => return Ty::Headers,
-                    "Blob" => return Ty::Blob,
-                    // The types this compiler grew for the network surface.
-                    // A name that cannot be written in an annotation is a
-                    // value a program cannot pass to a function of its own,
-                    // which is what these lines are for.
-                    "WebSocket" => return Ty::WebSocket,
-                    // The Web platform's event objects, which a listener
-                    // written as a named function has to be able to declare
-                    // its parameter as.
-                    "Event" => return Ty::Event,
-                    "MessageEvent" => return Ty::MessageEvent,
-                    "CloseEvent" => return Ty::CloseEvent,
-                    "ErrorEvent" => return Ty::ErrorEvent,
-                    "CustomEvent" => return Ty::CustomEvent,
-                    "EventTarget" => return Ty::EventTarget,
-                    "WebSocketServer" => return Ty::WsServer,
-                    "ServerSentEvents" => return Ty::ServerSentEvents,
-                    "EventSource" => return Ty::EventSource,
-                    "StringDecoder" => return Ty::StringDecoder,
-                    "AsyncResource" => return Ty::AsyncResource,
-                    "AsyncLocalStorage" => {
-                        return Ty::AsyncLocalStorage(Box::new(arg(self, 0)))
-                    }
-                    "Channel" => return Ty::Channel(Box::new(arg(self, 0))),
-                    "TracingChannel" => {
-                        return Ty::TracingChannel(Box::new(arg(self, 0)))
-                    }
-                    "TextDecoder" => return Ty::TextDecoder,
-                    "TextEncoder" => return Ty::TextEncoder,
-                    // The bytes with nothing said about how to read them, and
-                    // the view that says so one access at a time. Both were
-                    // buildable and neither was spellable, which meant a
-                    // function taking what `subtle.digest` answers could not
-                    // declare its parameter.
-                    "ArrayBuffer" => return Ty::ArrayBuffer,
-                    "DataView" => return Ty::DataView,
-                    "CryptoKey" => return Ty::CryptoKey,
-                    "KeyObject" => return Ty::KeyObject,
-                    // The pair each key API answers, spellable so a program
-                    // can annotate one. `generateKey` is three overloads in
-                    // node's own typings and the one answering a pair takes an
-                    // RSA or EC parameter object, so `Ed25519` resolves there
-                    // to `CryptoKey | CryptoKeyPair` and a program has to say
-                    // which it meant. Without the name it could not.
-                    of @ ("CryptoKeyPair" | "KeyObjectPair") => {
-                        let of = of.to_string();
-                        return match self.record_ty(&of) {
-                            Some(t) => t,
-                            None => {
-                                self.err(r.span, format!("`{of}` is not a record here"));
-                                Ty::Error
-                            }
-                        };
-                    }
-                    "Zlib" => return Ty::Zlib,
-                    "ClientHttp2Session" => return Ty::Http2Session,
-                    "Http2SecureServer" => return Ty::Http2Server,
-                    "TLSSocket" => return Ty::TlsSocket,
-                    "SecureContext" => return Ty::SecureContext,
-                    "Hash" => return Ty::Hash,
-                    "Hmac" => return Ty::Hmac,
-                    "Cipher" => return Ty::Cipher,
-                    "Decipher" => return Ty::Decipher,
-                    "TaskGroup" => return Ty::Group(Box::new(arg(self, 0))),
-                    // A weak table is a strong one here; `src/api/weak.rs`
-                    // carries why nothing a program can write tells them
-                    // apart, and what it costs.
-                    "Set" | "ReadonlySet" | "WeakSet" => {
-                        return Ty::Set(Box::new(arg(self, 0)))
-                    }
-                    "WeakMap" => {
-                        let k = arg(self, 0);
-                        let v = arg(self, 1);
-                        return Ty::Map(Box::new(k), Box::new(v));
-                    }
-                    "Map" | "ReadonlyMap" => {
-                        let k = arg(self, 0);
-                        let v = arg(self, 1);
-                        return Ty::Map(Box::new(k), Box::new(v));
-                    }
-                    "Record" => {
-                        let k = arg(self, 0);
-                        let v = arg(self, 1);
-                        // A literal key type is a `string` at run time, so
-                        // `Record<"a" | "b", T>` is the same map as
-                        // `Record<string, T>`. What the literal set buys is
-                        // the checker's, and rejecting it here rejected an
-                        // ordinary lookup table for being precise about its
-                        // keys.
-                        if !matches!(k, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Error) {
-                            self.err(r.span, format!("`Record` keys must be strings; `{k}` is not"));
-                        }
-                        return Ty::Dict(Box::new(v));
-                    }
-                    // The mapped types the standard library ships. Each is a
-                    // rule over a layout the checker already has, so none of
-                    // them costs anything: `Partial<T>` has T's fields at T's
-                    // offsets and differs only in what may be missing.
-                    "Partial" | "Required" | "Readonly" | "NonNullable" => {
-                        let t = arg(self, 0);
-                        return self.map_fields(r.span, &n, t);
-                    }
-                    "Exclude" | "Extract" => {
-                        let a = arg(self, 0);
-                        let b = arg(self, 1);
-                        return self.set_difference(r.span, &n, a, b);
-                    }
-                    "Pick" | "Omit" => {
-                        let t = arg(self, 0);
-                        let k = arg(self, 1);
-                        return self.pick_fields(r.span, &n, t, k);
-                    }
-                    // What a function takes and what it answers, which a
-                    // program writes as `Parameters<typeof f>[0]` when it
-                    // wants the type of an argument without naming it twice.
-                    "Parameters" | "ReturnType" => {
-                        let t = arg(self, 0);
-                        let Ty::Fn(f) = t.inner() else {
-                            self.err(r.span, format!("`{n}` needs a function, got `{}`", self.a.show(&t)));
-                            return Ty::Num;
-                        };
-                        return if n == "Parameters" {
-                            Ty::Tuple(f.params.clone())
-                        } else {
-                            f.ret.clone()
-                        };
-                    }
-                    // What `await` answers, which is recursive in TypeScript:
-                    // a promise of a promise settles to the value at the
-                    // bottom of the chain, because awaiting one yields the
-                    // other rather than a promise.
-                    "Awaited" => {
-                        let mut t = arg(self, 0);
-                        while let Ty::Promise(inner) = t.inner() {
-                            let next = (**inner).clone();
-                            t = next;
-                        }
-                        return t;
-                    }
-                    // `InstanceType<typeof C>` and `ConstructorParameters<typeof C>`.
-                    //
-                    // A class is not a value here, so `typeof C` has no type
-                    // of its own for these to read the answer off. The class
-                    // the query names is taken from the syntax instead, which
-                    // is the only form either is written in.
-                    "InstanceType" | "ConstructorParameters" => {
-                        let named = r
-                            .type_arguments
-                            .as_ref()
-                            .and_then(|a| a.params.first())
-                            .and_then(|t| match t {
-                                TSType::TSTypeQuery(q) => match &q.expr_name {
-                                    TSTypeQueryExprName::IdentifierReference(id) => {
-                                        self.class_key(id.name.as_str()).cloned()
-                                    }
-                                    _ => None,
-                                },
-                                _ => None,
-                            });
-                        let Some(k) = named else {
-                            self.err(
-                                r.span,
-                                format!("`{n}` needs `typeof` a class this file declares"),
-                            );
-                            return Ty::Num;
-                        };
-                        if n == "InstanceType" {
-                            return Ty::Class(k);
-                        }
-                        let params =
-                            self.a.classes.get(&k).and_then(|c| c.ctor.clone());
-                        return Ty::Tuple(params.unwrap_or_default());
-                    }
-                    // The four string intrinsics. `tsc` computes these in the
-                    // checker rather than reading them off a declaration, and
-                    // so does this: a literal type is a known string, so its
-                    // case is known too.
-                    "Uppercase" | "Lowercase" | "Capitalize" | "Uncapitalize" => {
-                        let t = arg(self, 0);
-                        return self.map_str_case(r.span, &n, t);
-                    }
-                    // `NoInfer<T>` is `T` everywhere a type is read. What it
-                    // changes is where a type argument may be *inferred*
-                    // from, and `unify_ty` is what honours that by declining
-                    // to read one out of this position.
-                    "NoInfer" => return arg(self, 0),
-                    _ => {}
+                _ => {
+                    self.err(r.span, "a qualified type name is one namespace deep here");
+                    Ty::Error
                 }
-                // Three the platform declares and this cannot represent, which
-                // "unknown type" said nothing useful about: the name is known,
-                // and what it is, is the reason. A refusal naming the
-                // construct is the contract, and naming what to write instead
-                // is the half that makes it actionable.
-                let refused = match n.as_str() {
-                    "Function" => Some(
-                        "`Function` is callable with any arguments and answers `any`, which has no static layout here; write the signature the value actually has, as `(a: string) => number`",
-                    ),
-                    "PropertyKey" => Some(
-                        "`PropertyKey` is `string | number | symbol`, and a symbol has no representation here; a record's key is a string, so `string` is what this position holds",
-                    ),
-                    "ArrayBufferView" => Some(
-                        "`ArrayBufferView` is every typed array and `DataView`, which is thirteen shapes and more tags than a cell has; name the width the value has, as `Uint8Array`",
-                    ),
-                    _ => None,
-                };
-                if let Some(why) = refused {
-                    self.err(r.span, why);
-                    return Ty::Error;
-                }
-                self.err(r.span, format!("unknown type `{n}`"));
-                Ty::Error
-            }
+            },
             // `typeof f` in a type position: the type of the value that name
             // holds. A function, whether it was declared here, bound to a
             // `const`, or imported from a node module, which is what

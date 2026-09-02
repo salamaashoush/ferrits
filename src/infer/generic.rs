@@ -1075,7 +1075,17 @@ impl<'a> Infer<'a> {
 
     /// The generic class a name reaches, wherever it was declared.
     pub(super) fn generic_class(&self, name: &str) -> Option<GenericClass<'a>> {
-        self.generic_classes[self.file as usize].get(name).cloned()
+        self.generic_class_in(name, self.file)
+    }
+
+    /// The same, in a file that is not the one being read. `class_key_in` says
+    /// why the file is a parameter here rather than `self.file`.
+    pub(super) fn generic_class_in(
+        &self,
+        name: &str,
+        home: FileId,
+    ) -> Option<GenericClass<'a>> {
+        self.generic_classes[home as usize].get(name).cloned()
     }
 
     /// The generic class a `new` names, if it names one.
@@ -1138,8 +1148,9 @@ impl<'a> Infer<'a> {
         span: Span,
         name: &str,
         written: &[&'a TSType<'a>],
+        home: FileId,
     ) -> Option<Ty> {
-        let g = self.generic_class(name)?;
+        let g = self.generic_class_in(name, home)?;
         let args = self.bind_type_args(span, name, g.file, &g.params, written)?;
         Some(Ty::Class(self.instantiate_class(span, &g, args)?))
     }

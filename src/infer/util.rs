@@ -152,7 +152,18 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn class_key(&self, name: &str) -> Option<&String> {
-        self.a.class_scope[self.file as usize].get(name)
+        self.class_key_in(name, self.file)
+    }
+
+    /// The same, in a file that is not the one being read.
+    ///
+    /// `errors.$ZodError` is a name in the file the namespace points at while
+    /// everything around it, the type arguments most of all, is written here.
+    /// Switching `self.file` for the whole lookup resolved those arguments in
+    /// the wrong file and indexed its symbol table with this file's ids, which
+    /// is a panic rather than a wrong answer.
+    pub(super) fn class_key_in(&self, name: &str, home: FileId) -> Option<&String> {
+        self.a.class_scope[home as usize].get(name)
     }
 
     pub(super) fn set_ty(&mut self, node: NodeId, t: Ty) -> Ty {
