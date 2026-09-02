@@ -453,6 +453,15 @@ fn main() {
         .arg(&ll)
         .args(&runtime)
         .arg("-lm")
+        // The display and the driver, for a program that reached `tsllvm:ray`.
+        //
+        // Asked for by what the module emitted rather than by what it imported:
+        // these libraries are the X server's and the GPU vendor's, they cannot
+        // be vendored, and requiring them on a machine that is compiling a
+        // command-line program would make every build depend on a display. A
+        // program with no `ts_ray_` call in it therefore links exactly what it
+        // did before this existed.
+        .args(gl_libraries(&ir))
         // `ada` is the only thing left asking for this, and it asks for the
         // whole standard library rather than a corner of it: it is C++ and it
         // builds `std::string`. A program that never mentions a URL reaches no
@@ -868,8 +877,33 @@ fn runtime_objects(
     for (i, p) in sources.iter().enumerate() {
         units.push(Unit::new(p, RUNTIME_UNITS[i], cflags));
     }
+    // raylib takes the vendor flags and four defines of its own: which platform
+    // backend `rcore.c` compiles in, which GL profile `rlgl.h` targets, and
+    // which window system GLFW builds against. Without the first two it
+    // compiles to a library with no platform at all, and `rglfw.c` refuses
+    // outright with "Cannot disable Wayland and X11 at the same time".
+    //
+    // `-fno-strict-aliasing` is raylib's own Makefile's and stays: its image
+    // and mesh code reads the same buffer through more than one element type.
+    // Wayland is not built. It needs `wayland-scanner` and the protocol XML at
+    // build time, which is a code generator this project would have to carry
+    // and run; X11 through XWayland is what a Wayland session gives a program
+    // that asks for X11, and that is what this does today.
+    let raylib_flags: Vec<String> = vendor_flags
+        .iter()
+        .cloned()
+        .chain([
+            "-DPLATFORM_DESKTOP_GLFW".to_string(),
+            "-DGRAPHICS_API_OPENGL_33".to_string(),
+            "-D_GLFW_X11".to_string(),
+            "-D_GNU_SOURCE".to_string(),
+            "-fno-strict-aliasing".to_string(),
+        ])
+        .collect();
     for (i, p) in vendored.iter().enumerate() {
-        units.push(Unit::new(p, VENDOR_UNITS[i], &vendor_flags));
+        let name = VENDOR_UNITS[i];
+        let flags = if name.starts_with("vendor/raylib/") { &raylib_flags } else { &vendor_flags };
+        units.push(Unit::new(p, name, flags));
     }
     // `cxxshim.cc` is the one unit that must not be bitcode. Its
     // `__throw_out_of_range_fmt` is weak so that libstdc++'s real one wins
@@ -1177,12 +1211,18 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 53] = [
+const RUNTIME_UNITS: [&str; 60] = [
     "core.c", "cycle.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c", "pty.c",
+    // `tsllvm:ray`. One unit per capability, all six generated from `raylib.h`
+    // by `runtime/vendor/raylib/genshim.py`, with the hand-written half in
+    // front of them: 568 wrappers nobody should read and 23 that had to be
+    // written.
+    "ray.c", "ray_core.c", "ray_shapes.c", "ray_textures.c", "ray_text.c",
+    "ray_models.c", "ray_audio.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without
@@ -1192,7 +1232,7 @@ const RUNTIME_UNITS: [&str; 53] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-const VENDOR_UNITS: [&str; 55] = [
+const VENDOR_UNITS: [&str; 62] = [
     "vendor/picohttpparser/picohttpparser.c",
     // zlib-ng, which is `node:zlib` and HTTP content encoding.
     //
@@ -1235,6 +1275,23 @@ const VENDOR_UNITS: [&str; 55] = [
     // the one unit that asks it for the implementation; see the NOTICE beside
     // it for the two patches the vendored copy carries.
     "vendor/termbox2/termbox2.c",
+    // raylib, which is `tsllvm:ray`. Seven units, zlib licence, pure C: no
+    // libstdc++, which is what makes it compatible with a runtime that goes
+    // out of its way not to link one.
+    //
+    // What is vendored is the desktop GLFW platform and nothing else: no
+    // Android, DRM, RGFW, SDL, web or win32 `rcore`, no Wayland or Win32 half
+    // of GLFW, no GLES loader and no software rasteriser. 15 MB of raylib's
+    // `src/` became 11, and 1.9 of it compressed into this binary.
+    //
+    // Every `SUPPORT_FILEFORMAT_*` in `config.h` is on, which is the opposite
+    // trim and deliberate: the formats are code that is already vendored, and
+    // a game whose textures happen to be JPEG should not meet a refusal that
+    // exists only because raylib's default build is sized for a demo.
+    "vendor/raylib/rcore.c", "vendor/raylib/rshapes.c",
+    "vendor/raylib/rtextures.c", "vendor/raylib/rtext.c",
+    "vendor/raylib/rmodels.c", "vendor/raylib/raudio.c",
+    "vendor/raylib/rglfw.c",
 ];
 
 /// BoringSSL, which is `node:crypto`, `crypto.subtle`, `node:tls` and
@@ -1838,6 +1895,31 @@ fn locate_boringssl_asm() -> Vec<PathBuf> {
 }
 
 /// Where the vendored headers are, for the units that include them.
+/// What linking raylib needs, and only where the program reached it.
+///
+/// `@ts_ray_` in the module is the question: a program that imported
+/// `tsllvm:ray` and called nothing in it emits no reference, needs no GL
+/// context, and should not carry a `DT_NEEDED` on the display server for a
+/// window it never opens.
+///
+/// These cannot be vendored the way BoringSSL and raylib itself were. `libGL`
+/// is the driver and `libX11` is the display server's client library; both are
+/// the machine's, and a program that carried its own copy would be talking to
+/// the wrong one.
+fn gl_libraries(ir: &str) -> Vec<String> {
+    if !ir.contains("@ts_ray_") {
+        return Vec::new();
+    }
+    if cfg!(target_os = "macos") {
+        ["Cocoa", "IOKit", "CoreVideo", "OpenGL"]
+            .iter()
+            .flat_map(|f| ["-framework".to_string(), (*f).to_string()])
+            .collect()
+    } else {
+        vec!["-lGL".to_string(), "-lX11".to_string()]
+    }
+}
+
 fn vendor_include() -> Vec<String> {
     let dir = runtime_dir();
     vec![
@@ -1849,6 +1931,8 @@ fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/nghttp2").display()),
         format!("-I{}", dir.join("vendor/nghttp2/includes").display()),
         format!("-I{}", dir.join("vendor/termbox2").display()),
+        format!("-I{}", dir.join("vendor/raylib").display()),
+        format!("-I{}", dir.join("vendor/raylib/external/glfw/include").display()),
     ]
 }
 

@@ -13,7 +13,11 @@ members! {
         fn race(_) -> _ from race_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn any(_) -> _ from any_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn allSettled(_) -> _ from all_settled_ty = Lower::Custom(crate::build::lower::promise::statik);
-        fn resolve(_) -> _ from resolve_ty = Lower::Custom(crate::build::lower::promise::statik);
+        // `opt0`, because `Promise.resolve()` is `Promise<void>` and is how a
+        // turn is yielded without a value. The lowering has always handled the
+        // empty case; the table said one argument was required, so the only
+        // way to write it was `Promise.resolve(0)`.
+        opt0 resolve(_) -> _ from resolve_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn reject(_) -> _ from reject_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn withResolvers() -> _ from with_resolvers_ty = Lower::Custom(crate::build::lower::promise::statik);
         // ES2025, and the one addition that is a wrapper rather than a new

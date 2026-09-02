@@ -74,6 +74,14 @@ impl<'a> Builder<'a> {
                     {
                         self.checked_narrow(rv, got, r, &w)
                     }
+                    // `T | undefined as T`, which is `x!` written the other
+                    // way round. A payload that is not a pointer is in a box,
+                    // so this is the read back out of it rather than a
+                    // forward: `TSNonNullExpression` is the same two lines.
+                    Some(w) if got.is_opt() && *got.inner() == w => {
+                        let wr = self.node_repr(e.node_id());
+                        Ok(self.convert(rv, got, r, &w, wr))
+                    }
                     _ => Ok((rv, got, r)),
                 }
             }

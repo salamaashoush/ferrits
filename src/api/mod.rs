@@ -674,6 +674,7 @@ mod events;
 mod filehandle;
 mod fs;
 mod fs_promises;
+pub mod ray;
 mod globals;
 mod globalthis;
 mod http;
@@ -783,6 +784,12 @@ static TABLES: &[&[Member]] = &[
     text::MEMBERS,
     tls::MEMBERS,
     tty::MEMBERS,
+    ray::core::MEMBERS,
+    ray::shapes::MEMBERS,
+    ray::textures::MEMBERS,
+    ray::text::MEMBERS,
+    ray::models::MEMBERS,
+    ray::audio::MEMBERS,
     tui::MEMBERS,
     url::MEMBERS,
     util::MEMBERS,
@@ -852,6 +859,19 @@ pub static MODULES: &[&str] = &[
     // package called that. node's half gets the bare spelling because node
     // gives it one.
     "tsllvm:tui",
+    // raylib, split by what a program is doing rather than by raylib's own
+    // file layout. These are the table: doubles, packed colours, `Float64Array`
+    // windows and `i64` handles, which is all a table can spell. `tsllvm:ray`
+    // in `LIBRARIES` is the TypeScript over them and is what a program is meant
+    // to import; these six are underneath it and are not hidden, because a
+    // binding whose lower half a program may not reach is one it cannot escape
+    // from when the upper half is wrong.
+    "tsllvm:ray/core",
+    "tsllvm:ray/shapes",
+    "tsllvm:ray/textures",
+    "tsllvm:ray/text",
+    "tsllvm:ray/models",
+    "tsllvm:ray/audio",
     // A pseudoterminal and a child on the far end of it, which node has no
     // surface for at all: a terminal pane in a TUI needs one, and
     // `child_process` cannot give a child a controlling terminal.
@@ -1354,6 +1374,14 @@ pub static LIBRARIES: &[(&str, &str)] = &[
     // than more of `widgets`, because a program that wants a form should not
     // compile a mode machine into itself to get one.
     ("tsllvm:tui/editor", "lib/tui/editor.ts"),
+    // raylib's whole surface, in TypeScript, over the six table surfaces
+    // above. `Vector2` and `Color` are classes here and neither allocates, so
+    // `a.add(b).scale(0.5)` costs what the scalars cost; that measurement is
+    // what decided against making raylib's 35 structs builtin types, each of
+    // which would have carried a dup/drop pair and so been a heap object.
+    ("tsllvm:ray", "lib/ray/index.ts"),
+    ("tsllvm:ray/math", "lib/ray/math.ts"),
+    ("tsllvm:ray/loop", "lib/ray/loop.ts"),
 ];
 
 /// Every name in this namespace, for the error that follows one that is not.

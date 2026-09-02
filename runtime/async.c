@@ -1543,6 +1543,69 @@ static void pump_once(int block) {
   fire_one_timer();
 }
 
+// The loop, pumped until a deadline, waiting for whatever comes first.
+//
+// This is what makes a frame loop coexist with the rest of a program without
+// either of them giving anything up, and the two things it is not are the
+// point of it:
+//
+//   * **Not blocked.** A socket that becomes readable wakes this the moment it
+//     does, because the wait is `epoll` on the loop's own descriptors with the
+//     frame deadline as its timeout. A `fetch` in flight while a game renders
+//     completes at its own latency, not at the next frame.
+//   * **Not paced by a timer.** The deadline is the caller's: at the monitor's
+//     refresh rate it comes from `GetMonitorRefreshRate`, and a caller that
+//     wants every frame the GPU will give passes the time now, which makes
+//     this a drain and nothing else. `setTimeout` clamps to a millisecond and
+//     could not express 6.94 ms at 144 Hz; this is a `double` throughout.
+//
+// The last millisecond is a `nanosleep` rather than an `epoll_wait`, because
+// epoll takes whole milliseconds and rounds a fractional wait up: at 144 Hz
+// that is a frame every 7 ms instead of every 6.94, which is 1% of the frames
+// on the floor for nothing. Where a descriptor is watched the poll takes all
+// but that last millisecond, so an arriving byte still wins the race.
+//
+// The bound on the microtask drain is what stops a microtask that queues a
+// microtask from holding a frame for ever. Reaching it drops nothing: what is
+// left is still queued and gets the next frame.
+void ts_loop_until(double deadline_ms) {
+  TsLoop *lp = cur_loop();
+  for (;;) {
+    for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head); i++) {
+      pump_once(0);
+    }
+    for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
+      w->done(w);
+    }
+    while (timers_live(lp) && lp->timers[0]->due_ms <= now_ms_f()) {
+      fire_one_timer();
+    }
+    if (lp->tick_head || lp->ready_head) continue;
+    check_unhandled();
+
+    double left = deadline_ms - now_ms_f();
+    if (left <= 0) return;
+    // A timer due before the frame is shortens the wait to its own deadline,
+    // so `setTimeout` inside a game keeps firing on time rather than being
+    // rounded to the frame.
+    if (timers_live(lp)) {
+      double until_timer = lp->timers[0]->due_ms - now_ms_f();
+      if (until_timer < left) left = until_timer;
+    }
+    if (left <= 0) continue;
+    if (left > 1.0 && (lp->poll.watched || tsi_pool_outstanding(&lp->pool))) {
+      TsPollEvent evs[32];
+      int n = tsi_poll_wait(&lp->poll, left - 1.0, evs, 32);
+      deliver(evs, n);
+      continue;
+    }
+    struct timespec ts;
+    ts.tv_sec = (time_t)(left / 1000.0);
+    ts.tv_nsec = (long)((left - (double)ts.tv_sec * 1000.0) * 1e6);
+    nanosleep(&ts, NULL);
+  }
+}
+
 void ts_run_loop(void) {
   TsLoop *lp = cur_loop();
   // The top-level body has just finished, which ends the first turn.

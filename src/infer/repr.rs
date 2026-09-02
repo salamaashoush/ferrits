@@ -1017,7 +1017,24 @@ impl<'a> Infer<'a> {
                 }
                 let obj_ty = self.ty_at_opt(m.object.node_id());
                 self.rp_expr(&m.object);
-                if prop == "length" {
+                // Only where the type has a length of its own. A class may
+                // declare a `length` getter and it is an ordinary member:
+                // `Vector2`'s answers `Math.sqrt(x*x + y*y)`, and claiming
+                // `Int` for it truncated every magnitude to a whole number
+                // while the same getter under any other name was a double.
+                // `src/build/member.rs` guards the lowering the same way; this
+                // is the half that decides the representation.
+                if prop == "length"
+                    && matches!(
+                        obj_ty,
+                        Some(Ty::Str)
+                            | Some(Ty::Array(_))
+                            | Some(Ty::TypedArray(_))
+                            | Some(Ty::MatchResult)
+                            | Some(Ty::Tuple(_))
+                            | None
+                    )
+                {
                     return Repr::Int;
                 }
                 match obj_ty {

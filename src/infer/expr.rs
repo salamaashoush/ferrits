@@ -310,7 +310,15 @@ impl<'a> Infer<'a> {
                 // load rather than a missing feature.
                 let narrowing = matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
                     && self.tagged_member_of(&got, &want).is_some();
+                // `x as T` where `x` is `T | undefined` is `x!` written the
+                // other way round, and it is how a great deal of TypeScript
+                // is written: `f32[0] as number` after an indexed read, which
+                // this refused while `f32[0]!` was accepted. The nullish part
+                // is the whole of what is being asserted away, so the value in
+                // hand is already a `T` and reading it out is what `!` does.
+                let unwrapping = got.is_opt() && *got.inner() == want;
                 if !narrowing
+                    && !unwrapping
                     && got != want
                     && !(got.is_num() && want.is_num())
                     && !self.compatible(&got, &want)
