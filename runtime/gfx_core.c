@@ -1173,33 +1173,8 @@ int32_t ts_gfx_is_file_name_valid(TsString *fileName) {
     return IsFileNameValid(tsi_cstr(fileName)) ? 1 : 0;
 }
 
-int64_t ts_gfx_load_directory_files(TsString *dirPath) {
-    FilePathList r = LoadDirectoryFiles(tsi_cstr(dirPath));
-    return tsi_gfx_box(&r, sizeof r);
-}
-
-int64_t ts_gfx_load_directory_files_ex(TsString *basePath, TsString *filter, int32_t scanSubdirs) {
-    FilePathList r = LoadDirectoryFilesEx(tsi_cstr(basePath), tsi_cstr(filter), (scanSubdirs != 0));
-    return tsi_gfx_box(&r, sizeof r);
-}
-
-void ts_gfx_unload_directory_files(int64_t files) {
-    UnloadDirectoryFiles(*(FilePathList *)(intptr_t)files);
-    tsi_gfx_unbox(files);
-}
-
 int32_t ts_gfx_is_file_dropped(void) {
     return IsFileDropped() ? 1 : 0;
-}
-
-int64_t ts_gfx_load_dropped_files(void) {
-    FilePathList r = LoadDroppedFiles();
-    return tsi_gfx_box(&r, sizeof r);
-}
-
-void ts_gfx_unload_dropped_files(int64_t files) {
-    UnloadDroppedFiles(*(FilePathList *)(intptr_t)files);
-    tsi_gfx_unbox(files);
 }
 
 int64_t ts_gfx_get_directory_file_count(TsString *dirPath) {

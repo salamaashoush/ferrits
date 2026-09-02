@@ -2456,9 +2456,49 @@ impl<'a> Infer<'a> {
                             if let Some(t) = self.qualified_builtin(ns, &q.right.name) {
                                 return t;
                             }
+                            // `import * as T from "./types"` and then
+                            // `T.Texture`, which is how a file with a name of
+                            // its own for the same thing refers to the other
+                            // one. The names on the right are that file's, so
+                            // it is resolved there and not here, which is the
+                            // same switch an alias written in another file
+                            // already takes below.
+                            if let Some(f) = self
+                                .sym_of(ns)
+                                .and_then(|s| self.a.namespaces.get(&s).copied())
+                                .and_then(|d| match d {
+                                    crate::loader::Dep::File(f) => Some(f),
+                                    _ => None,
+                                })
+                            {
+                                let save = self.file;
+                                self.file = f;
+                                let name = q.right.name.as_str();
+                                let t = self
+                                    .shape_by_name[f as usize]
+                                    .get(name)
+                                    .copied()
+                                    .map(|i| self.a.shape_ty(i))
+                                    .or_else(|| {
+                                        self.class_key(name).cloned().map(Ty::Class)
+                                    })
+                                    .or_else(|| {
+                                        self.a.enum_scope[f as usize]
+                                            .get(name)
+                                            .map(|k| self.a.enums[k].ty())
+                                    });
+                                self.file = save;
+                                if let Some(t) = t {
+                                    return t;
+                                }
+                            }
                         }
                     }
-                    self.err(r.span, "qualified type names are not supported");
+                    self.err(
+                        r.span,
+                        "qualified type names are not supported here; import the \
+                         type by name instead",
+                    );
                     return Ty::Num;
                 };
                 let n = id.name.as_str().to_string();

@@ -1,0 +1,341 @@
+// raygui, as an immediate-mode UI a TypeScript program can write.
+//
+// raygui in C threads its state through out-parameters: `GuiCheckBox` takes a
+// `bool *`, `GuiSlider` a `float *`, `GuiDropdownBox` an `int *`, and every
+// caller has to keep a one-element array around to point at. That is C's only
+// option and it is miserable to write.
+//
+// Here a control **answers its new value**:
+//
+//     state.sound = gui.checkBox(r, "Sound", state.sound);
+//     state.volume = gui.slider(r2, state.volume, 0, 100);
+//     if (gui.button(r3, "Save")) save();
+//
+// which is the shape a TypeScript program already writes everything else in.
+// The one-element arrays still exist -- they have to, raygui writes through
+// them -- but there is one of each at module scope rather than one per control
+// per frame, so this allocates nothing while a panel is being drawn.
+//
+// The controls that genuinely have two answers, a value and whether editing
+// finished, return a small record saying both.
+
+import * as raw from "./raw/gui";
+import { Color, Rectangle, Vector2 } from "./math";
+import { Font } from "./assets";
+
+// The out-parameters, one each, reused. Nothing here is re-entrant, which is
+// true of an immediate-mode UI by construction: one control is drawn at a time.
+const I = new Int32Array(1);
+const F = new Float32Array(1);
+const B = new Uint8Array(1);
+const V = new Float32Array(2);
+const R = new Float32Array(4);
+
+/// What a control did this frame. raygui answers `0` for nothing, `1` for
+/// pressed or committed, and `2` for cancelled where that is meaningful.
+export const enum Result {
+  None = 0,
+  Pressed = 1,
+  Cancelled = 2,
+}
+
+/// A text field's answer: what is in it now, and whether the user finished.
+export interface TextResult {
+  text: string;
+  /// The field was clicked into or out of, which is what toggles edit mode.
+  toggled: boolean;
+}
+
+/// A dropdown's answer: which item, and whether it is open.
+export interface DropdownResult {
+  index: number;
+  open: boolean;
+}
+
+/// A list view's answer.
+export interface ListResult {
+  index: number;
+  scroll: number;
+  focus: number;
+}
+
+class Gui {
+  // -------------------------------------------------------------- the state
+
+  enable(): void { raw.guiEnable(); }
+  disable(): void { raw.guiDisable(); }
+  /// Nothing under the lock responds, which is what a modal dialog needs the
+  /// rest of the screen to do.
+  lock(): void { raw.guiLock(); }
+  unlock(): void { raw.guiUnlock(); }
+  get locked(): boolean { return raw.guiIsLocked(); }
+  set alpha(v: number) { raw.guiSetAlpha(v); }
+  set font(f: Font) { raw.guiSetFont(f.raw); }
+
+  /// One property of one control class, which is how raygui is themed.
+  /// `control` `0` is every control at once. The constants are raygui's own
+  /// and are in `tsllvm:gfx/raylib`.
+  setStyle(control: number, property: number, value: number): void {
+    raw.guiSetStyle(control, property, value);
+  }
+  getStyle(control: number, property: number): number {
+    return raw.guiGetStyle(control, property);
+  }
+  /// A colour property, which raygui stores as a packed integer in the same
+  /// 0xRRGGBBAA order `Color` uses.
+  setColour(control: number, property: number, c: Color): void {
+    raw.guiSetStyle(control, property, c.rgba);
+  }
+  loadStyle(path: string): void { raw.guiLoadStyle(path); }
+  loadDefaultStyle(): void { raw.guiLoadStyleDefault(); }
+
+  tooltip(text: string): void {
+    raw.guiEnableTooltip();
+    raw.guiSetTooltip(text);
+  }
+  noTooltip(): void { raw.guiDisableTooltip(); }
+
+  /// `#131#Save` puts raygui's icon 131 in front of the label. This spells it
+  /// so nobody has to remember the format.
+  icon(id: number, text = ""): string { return raw.guiIconText(id, text); }
+  set iconScale(v: number) { raw.guiSetIconScale(v); }
+  drawIcon(id: number, at: Vector2, size: number, color: Color): void {
+    raw.guiDrawIcon(id, at.x, at.y, size, color);
+  }
+  textWidth(text: string): number { return raw.guiGetTextWidth(text); }
+
+  // ------------------------------------------------------------- containers
+
+  /// A titled panel with a close button. `true` where the close was clicked.
+  windowBox(bounds: Rectangle, title: string): boolean {
+    return raw.guiWindowBox(bounds, title) !== 0;
+  }
+  groupBox(bounds: Rectangle, text: string): void { raw.guiGroupBox(bounds, text); }
+  line(bounds: Rectangle, text = ""): void { raw.guiLine(bounds, text); }
+  panel(bounds: Rectangle, text = ""): void { raw.guiPanel(bounds, text); }
+
+  /// A panel with scrollbars. Answers the scroll offset and the visible
+  /// rectangle, which is what the contents have to be clipped and offset by.
+  scrollPanel(bounds: Rectangle, text: string, content: Rectangle,
+              scroll: Vector2): { scroll: Vector2; view: Rectangle } {
+    V[0] = scroll.x;
+    V[1] = scroll.y;
+    raw.guiScrollPanel(bounds, text, content, V, R);
+    return {
+      scroll: new Vector2(V[0]!, V[1]!),
+      view: new Rectangle(R[0]!, R[1]!, R[2]!, R[3]!),
+    };
+  }
+
+  // ---------------------------------------------------------------- basics
+
+  label(bounds: Rectangle, text: string): void { raw.guiLabel(bounds, text); }
+  button(bounds: Rectangle, text: string): boolean {
+    return raw.guiButton(bounds, text) !== 0;
+  }
+  /// A button drawn as a link rather than a box.
+  labelButton(bounds: Rectangle, text: string): boolean {
+    return raw.guiLabelButton(bounds, text) !== 0;
+  }
+  statusBar(bounds: Rectangle, text: string): void { raw.guiStatusBar(bounds, text); }
+  /// A placeholder box, for laying out a panel before its contents exist.
+  dummy(bounds: Rectangle, text = ""): void { raw.guiDummyRec(bounds, text); }
+
+  // --------------------------------------------------------------- toggles
+
+  /// Answers whether it is on now.
+  toggle(bounds: Rectangle, text: string, active: boolean): boolean {
+    B[0] = active ? 1 : 0;
+    raw.guiToggle(bounds, text, B);
+    return B[0] !== 0;
+  }
+  checkBox(bounds: Rectangle, text: string, checked: boolean): boolean {
+    B[0] = checked ? 1 : 0;
+    raw.guiCheckBox(bounds, text, B);
+    return B[0] !== 0;
+  }
+  /// A row of toggles of which one is on. `items` is separated by `;`:
+  /// `"One;Two;Three"`. Answers which is on.
+  toggleGroup(bounds: Rectangle, items: string, active: number): number {
+    I[0] = active;
+    raw.guiToggleGroup(bounds, items, I);
+    return I[0]!;
+  }
+  /// The same, drawn as a sliding pill.
+  toggleSlider(bounds: Rectangle, items: string, active: number): number {
+    I[0] = active;
+    raw.guiToggleSlider(bounds, items, I);
+    return I[0]!;
+  }
+  /// A closed list. Answers which is chosen.
+  comboBox(bounds: Rectangle, items: string, active: number): number {
+    I[0] = active;
+    raw.guiComboBox(bounds, items, I);
+    return I[0]!;
+  }
+  /// A list that opens. `open` has to be kept by the caller, because whether
+  /// it is open is state and an immediate-mode control holds none.
+  dropdown(bounds: Rectangle, items: string, index: number,
+           open: boolean): DropdownResult {
+    I[0] = index;
+    const clicked = raw.guiDropdownBox(bounds, items, I, open) !== 0;
+    return { index: I[0]!, open: clicked ? !open : open };
+  }
+
+  // ---------------------------------------------------------------- numbers
+
+  slider(bounds: Rectangle, value: number, min: number, max: number,
+         left = "", right = ""): number {
+    F[0] = value;
+    raw.guiSlider(bounds, left, right, F, min, max);
+    return F[0]!;
+  }
+  /// The same, drawn filled from the left, which reads as a level rather than
+  /// as a position.
+  sliderBar(bounds: Rectangle, value: number, min: number, max: number,
+            left = "", right = ""): number {
+    F[0] = value;
+    raw.guiSliderBar(bounds, left, right, F, min, max);
+    return F[0]!;
+  }
+  /// Not editable: a readout.
+  progressBar(bounds: Rectangle, value: number, min: number, max: number,
+              left = "", right = ""): number {
+    F[0] = value;
+    raw.guiProgressBar(bounds, left, right, F, min, max);
+    return F[0]!;
+  }
+  /// An integer with arrows. `edit` is whether the field has focus, which the
+  /// caller keeps.
+  spinner(bounds: Rectangle, text: string, value: number, min: number, max: number,
+          edit: boolean): { value: number; toggled: boolean } {
+    I[0] = value;
+    const clicked = raw.guiSpinner(bounds, text, I, min, max, edit) !== 0;
+    return { value: I[0]!, toggled: clicked };
+  }
+  valueBox(bounds: Rectangle, text: string, value: number, min: number, max: number,
+           edit: boolean): { value: number; toggled: boolean } {
+    I[0] = value;
+    const clicked = raw.guiValueBox(bounds, text, I, min, max, edit) !== 0;
+    return { value: I[0]!, toggled: clicked };
+  }
+
+  // ------------------------------------------------------------------- text
+
+  /// An editable field. The buffer is the caller's because raygui edits it in
+  /// place; `TextBuffer` below is what to keep one in.
+  textBox(bounds: Rectangle, buffer: TextBuffer, edit: boolean): TextResult {
+    const clicked = raw.guiTextBox(bounds, buffer.bytes, buffer.capacity, edit) !== 0;
+    return { text: buffer.text, toggled: clicked };
+  }
+
+  // ------------------------------------------------------------------ lists
+
+  /// A scrolling list. `items` is separated by `;`.
+  listView(bounds: Rectangle, items: string, scroll: number, index: number): ListResult {
+    I[0] = scroll;
+    scratch2[0] = index;
+    raw.guiListView(bounds, items, I, scratch2);
+    return { index: scratch2[0]!, scroll: I[0]!, focus: -1 };
+  }
+
+  /// A row of tabs with a close button on each. Answers which is active and
+  /// which was closed, or `-1`.
+  tabBar(bounds: Rectangle, items: string, scroll: number,
+         active: number): { active: number; scroll: number; closed: number } {
+    I[0] = scroll;
+    scratch2[0] = active;
+    const r = raw.guiTabBar(bounds, items, I, scratch2);
+    return { active: scratch2[0]!, scroll: I[0]!, closed: r > 0 ? scratch2[0]! : -1 };
+  }
+
+  /// A grid, and which cell the mouse is over.
+  grid(bounds: Rectangle, text: string, spacing: number, subdivisions: number): Vector2 {
+    raw.guiGrid(bounds, text, spacing, subdivisions, V);
+    return new Vector2(V[0]!, V[1]!);
+  }
+
+  // ----------------------------------------------------------------- dialogs
+
+  /// A modal box. Answers which button was pressed, `-1` while it is still
+  /// open, or `0` where the close corner was clicked.
+  messageBox(bounds: Rectangle, title: string, message: string, buttons: string): number {
+    return raw.guiMessageBox(bounds, title, message, buttons);
+  }
+
+  // ------------------------------------------------------------------ colour
+
+  colourPicker(bounds: Rectangle, text: string, c: Color): Color {
+    R[0] = c.r / 255;
+    R[1] = c.g / 255;
+    R[2] = c.b / 255;
+    R[3] = c.a / 255;
+    // raygui takes a `Color *`, which is four bytes rather than four floats.
+    colourBytes[0] = c.r;
+    colourBytes[1] = c.g;
+    colourBytes[2] = c.b;
+    colourBytes[3] = c.a;
+    raw.guiColorPicker(bounds, text, colourBytes);
+    return new Color(colourBytes[0]!, colourBytes[1]!, colourBytes[2]!, colourBytes[3]!);
+  }
+
+  colourPanel(bounds: Rectangle, text: string, c: Color): Color {
+    colourBytes[0] = c.r;
+    colourBytes[1] = c.g;
+    colourBytes[2] = c.b;
+    colourBytes[3] = c.a;
+    raw.guiColorPanel(bounds, text, colourBytes);
+    return new Color(colourBytes[0]!, colourBytes[1]!, colourBytes[2]!, colourBytes[3]!);
+  }
+
+  alphaBar(bounds: Rectangle, text: string, alpha: number): number {
+    F[0] = alpha;
+    raw.guiColorBarAlpha(bounds, text, F);
+    return F[0]!;
+  }
+
+  hueBar(bounds: Rectangle, text: string, hue: number): number {
+    F[0] = hue;
+    raw.guiColorBarHue(bounds, text, F);
+    return F[0]!;
+  }
+}
+
+const scratch2 = new Int32Array(1);
+const colourBytes = new Uint8Array(4);
+
+/// A text field's storage.
+///
+/// raygui edits the bytes in place, so a field needs a buffer that outlives
+/// the frame; a `string` cannot be one, being immutable here. This is that
+/// buffer with the encoding and the NUL termination taken care of.
+export class TextBuffer {
+  readonly bytes: Uint8Array;
+  readonly capacity: number;
+
+  constructor(capacity = 128, initial = "") {
+    this.capacity = capacity;
+    this.bytes = new Uint8Array(capacity);
+    this.text = initial;
+  }
+
+  /// What is in it, decoded. Stops at the first NUL, which is where raygui
+  /// ends the string.
+  get text(): string {
+    let end = 0;
+    while (end < this.bytes.length && this.bytes[end] !== 0) end++;
+    return new TextDecoder().decode(this.bytes.subarray(0, end));
+  }
+
+  set text(v: string) {
+    const encoded = new TextEncoder().encode(v);
+    const n = Math.min(encoded.length, this.capacity - 1);
+    for (let i = 0; i < n; i++) this.bytes[i] = encoded[i]!;
+    for (let i = n; i < this.capacity; i++) this.bytes[i] = 0;
+  }
+
+  get length(): number { return this.text.length; }
+  clear(): void { this.text = ""; }
+}
+
+export const gui = new Gui();

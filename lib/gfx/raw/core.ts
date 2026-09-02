@@ -572,28 +572,8 @@ export function isFileNameValid(fileName: string): boolean {
   return raw.isFileNameValid(fileName);
 }
 
-export function loadDirectoryFiles(dirPath: string): FilePathList {
-  return FilePathList.of(raw.loadDirectoryFiles(dirPath));
-}
-
-export function loadDirectoryFilesEx(basePath: string, filter: string, scanSubdirs: boolean): FilePathList {
-  return FilePathList.of(raw.loadDirectoryFilesEx(basePath, filter, scanSubdirs));
-}
-
-export function unloadDirectoryFiles(files: FilePathList): void {
-  raw.unloadDirectoryFiles(files.handle);
-}
-
 export function isFileDropped(): boolean {
   return raw.isFileDropped();
-}
-
-export function loadDroppedFiles(): FilePathList {
-  return FilePathList.of(raw.loadDroppedFiles());
-}
-
-export function unloadDroppedFiles(files: FilePathList): void {
-  raw.unloadDroppedFiles(files.handle);
 }
 
 export function getDirectoryFileCount(dirPath: string): number {
@@ -865,6 +845,12 @@ export function decodeDataBase64(text: string): Uint8Array { return raw.decodeDa
 export function decompressData(data: Uint8Array): Uint8Array { return raw.decompressData(data); }
 
 export function initWindow(width: number, height: number, title: string): void { raw.initWindow(width, height, title); }
+
+export function loadDirectoryFiles(dirPath: string): string[] { return raw.loadDirectoryFiles(dirPath); }
+
+export function loadDirectoryFilesEx(basePath: string, filter: string, scanSubdirs: boolean): string[] { return raw.loadDirectoryFilesEx(basePath, filter, scanSubdirs); }
+
+export function loadDroppedFiles(): string[] { return raw.loadDroppedFiles(); }
 
 export function loadFileData(fileName: string): Uint8Array { return raw.loadFileData(fileName); }
 

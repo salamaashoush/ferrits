@@ -153,10 +153,18 @@ async function drive(): Promise<void> {
   running = false;
 }
 
-/// A frame drawn from a callback, wrapped: `beginDrawing`, the callback, and
-/// `endDrawing`. What most programs want, and what keeps the pair from being
-/// separated by an early `return` in the middle of one.
-export function drawFrame(draw: FrameFn): Promise<void> {
+/// The loop most programs want: `beginDrawing`, your callback, `endDrawing`,
+/// once per frame until the window closes, at the rate the display runs.
+///
+///     window.open(900, 560, "hello");
+///     await frame((dt) => {
+///       draw.clear(RAYWHITE);
+///       draw.circle(mouse.position, 24, RED);
+///     });
+///
+/// The pair is wrapped so an early `return` in the middle of a frame cannot
+/// leave the batch open.
+export function frame(draw: FrameFn): Promise<void> {
   return frameLoop((dt) => {
     beginDrawing();
     draw(dt);

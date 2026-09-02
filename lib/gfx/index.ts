@@ -1,39 +1,92 @@
-// `tsllvm:ray`: raylib, whole, in one import.
+// `tsllvm:gfx`: raylib, under TypeScript's own idioms.
 //
-//     import { initWindow, drawFrame, drawText, clearBackground, RAYWHITE, BLACK }
-//       from "tsllvm:ray";
+//     import { window, draw, frame, input, Key, Vector2, RED, RAYWHITE }
+//       from "tsllvm:gfx";
 //
-//     initWindow(800, 450, "hello");
-//     await drawFrame(() => {
-//       clearBackground(RAYWHITE);
-//       drawText("it draws", 190, 200, 20, BLACK);
+//     window.open(900, 560, "hello");
+//     let at = window.centre;
+//     await frame((dt) => {
+//       at = at.add(input.direction(Key.A, Key.D, Key.W, Key.S).scale(300 * dt));
+//       draw.clear(RAYWHITE);
+//       draw.circle(at, 24, RED);
 //     });
 //
-// Everything raylib 6.1 has: 566 of its 617 entry points generated straight
-// from `raylib.h`, 23 more written by hand where the C shape had no TypeScript
-// shape, 90 accessors on the structs it keeps behind a handle, and 29 declared
-// and refused by name. `src/api/ray/` is that list; a member this does not have
-// is a compile error saying which, never a silent absence.
+// Everything raylib 6.1, rlgl and raygui can do is reachable: 783 entry points
+// generated straight from the three headers, 23 written by hand, 90 accessors
+// on the structs raylib keeps behind a handle, and 36 declared and refused by
+// name. What this file adds is the shape.
 //
-// The names are raylib's own with the first letter lowered, so its
-// documentation and its examples read straight across. What changes is the
-// types: `Vector2` and `Color` are classes and `a.add(b).scale(0.5)` allocates
-// nothing, which is measured in `./math.ts`.
+// ## What the shape is
 //
-// The six surfaces underneath -- `tsllvm:ray/core`, `/shapes`, `/textures`,
-// `/text`, `/models`, `/audio` -- are the table this is written over, and they
-// are importable too. They take flattened doubles, packed colours and
-// `Float64Array` windows, which is what a table can spell. Reach for one when
-// this layer is in the way; nothing here is hiding anything.
+//   * **The noun comes first.** `texture.draw(at)` rather than
+//     `DrawTexture(texture, x, y, tint)`, `window.width` rather than
+//     `GetScreenWidth()`, `music.playing` rather than `IsMusicStreamPlaying`.
+//   * **What varies goes in a bag.** raylib has five `DrawCircle` functions
+//     because C has no optional arguments; here there is one, and rotation,
+//     tint, scale and source rectangle are named where they are used.
+//   * **A control answers its value.** raygui writes through an `int *`; here
+//     `state.on = gui.checkBox(r, "On", state.on)`.
+//   * **Nothing allocates on the hot path.** `Vector2` and `Color` are plain
+//     classes and `a.add(b).scale(0.5)` compiles to the same code as the raw
+//     scalars, which is measured in `./math.ts`. The scratch buffers a struct
+//     travels through are at module scope, one each, not one per call.
+//   * **A pair that must not be split takes what goes between it.**
+//     `camera.view(() => ...)`, `shader.use(() => ...)`,
+//     `canvas.render(() => ...)`: an early `return` in the middle cannot leave
+//     the camera pushed or the render target bound.
+//
+// ## The other two layers
+//
+// `tsllvm:gfx/raylib` is the same capability under raylib's own C names, one
+// function per entry point. That is what a raylib example ports onto, a line
+// at a time, and it is generated so it cannot fall behind.
+//
+// `tsllvm:gfx/raw/core` and its seven siblings are the table underneath both:
+// doubles, packed colours, `Float64Array` windows and `i64` handles. Nothing
+// is hidden. A binding whose lower half a program may not reach is one it
+// cannot escape from when the upper half turns out to be wrong.
 
+// The maths, which is where the chaining lives, and the colours.
 export * from "./math";
-export * from "./types";
-export * from "./consts";
-export * from "./loop";
 
-export * from "./core";
-export * from "./shapes";
-export * from "./textures";
-export * from "./text";
-export * from "./models";
-export * from "./audio";
+// The frame loop. `frame` is the one to reach for; see `./loop.ts` for why it
+// is paced against the display rather than by a timer, and how it shares the
+// thread with promises and sockets.
+export { frame, requestAnimationFrame, frameLoop, setFps, fps } from "./loop";
+export type { FrameFn } from "./loop";
+
+export { window, MonitorInfo } from "./window";
+export type { WindowOptions } from "./window";
+
+export { draw } from "./draw";
+export type { StrokeOptions, RectOptions, TextOptions } from "./draw";
+
+export { input, mouse, touch, pad, Gamepad } from "./input";
+export { Key, Mouse, Pad, PadAxis } from "./keys";
+
+export { Texture, Image, Canvas, Font, Shader } from "./assets";
+export type { DrawTextureOptions, FontOptions } from "./assets";
+
+export { audio, Sound, Music, Wave, Stream } from "./sound";
+export type { PlayOptions } from "./sound";
+
+export { Camera, Camera3D, Model, Mesh, draw3d, Projection } from "./scene";
+export type { DrawModelOptions } from "./scene";
+
+export { gui, TextBuffer, Result } from "./gui";
+export type { TextResult, DropdownResult, ListResult } from "./gui";
+
+// The plain structs raylib carries that this layer does not wrap in a class of
+// its own: `Ray`, `BoundingBox`, `RayCollision`, `NPatchInfo`, `Transform`.
+export {
+  Ray, BoundingBox, RayCollision, NPatchInfo, Transform, MaterialMap,
+} from "./raw/types";
+
+// raylib's enumerations, for the arguments that are one: pixel formats,
+// texture filters, blend modes, camera modes, shader uniform types.
+export * from "./raw/consts";
+
+// And every generated entry point under its own name, so this import is the
+// whole of raylib, rlgl and raygui rather than a selection: whatever the
+// shaped layer above has no opinion about is still here. See `./all.ts`.
+export * from "./all";

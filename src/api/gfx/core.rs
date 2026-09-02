@@ -37,6 +37,12 @@ members! {
         fn isWindowOpen() -> Bool =
             Lower::Rt("ts_gfx_is_window_open", &[]);
 
+        // `loadDirectoryFiles` answers strings this runtime owns
+        fn unloadDirectoryFiles() -> Void = Lower::Todo;
+
+        // `loadDroppedFiles` answers strings this runtime owns
+        fn unloadDroppedFiles() -> Void = Lower::Todo;
+
         // `loadFileText` answers a string this runtime owns
         fn unloadFileText() -> Void = Lower::Todo;
 
@@ -511,14 +517,14 @@ members! {
         fn loadAutomationEventList(Str) -> Num =
             Lower::Rt("ts_gfx_load_automation_event_list", &[At(0)]);
 
-        fn loadDirectoryFiles(Str) -> Num =
-            Lower::Rt("ts_gfx_load_directory_files", &[At(0)]);
+        fn loadDirectoryFiles(Str) -> [Str] =
+            Lower::Rt("ts_gfx_load_directory_files", &[At(0), Ops]);
 
-        fn loadDirectoryFilesEx(Str, Str, Bool) -> Num =
-            Lower::Rt("ts_gfx_load_directory_files_ex", &[At(0), At(1), At(2)]);
+        fn loadDirectoryFilesEx(Str, Str, Bool) -> [Str] =
+            Lower::Rt("ts_gfx_load_directory_files_ex", &[At(0), At(1), At(2), Ops]);
 
-        fn loadDroppedFiles() -> Num =
-            Lower::Rt("ts_gfx_load_dropped_files", &[]);
+        fn loadDroppedFiles() -> [Str] =
+            Lower::Rt("ts_gfx_load_dropped_files", &[Ops]);
 
         fn loadFileData(Str) -> Bytes =
             Lower::Rt("ts_gfx_load_file_data", &[At(0)]);
@@ -690,12 +696,6 @@ members! {
 
         fn unloadAutomationEventList(Num) -> Void =
             Lower::Rt("ts_gfx_unload_automation_event_list", &[At(0)]);
-
-        fn unloadDirectoryFiles(Num) -> Void =
-            Lower::Rt("ts_gfx_unload_directory_files", &[At(0)]);
-
-        fn unloadDroppedFiles(Num) -> Void =
-            Lower::Rt("ts_gfx_unload_dropped_files", &[At(0)]);
 
         fn unloadFileData(Bytes) -> Void =
             Lower::Rt("ts_gfx_unload_file_data", &[At(0)]);

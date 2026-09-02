@@ -463,6 +463,43 @@ TsArray *ts_gfx_load_model_animations(TsString *fileName) {
   return out;
 }
 
+// A `FilePathList` is a `char **` and a count, and what a program wants from
+// one is the strings. Answering them here is what makes `unloadDroppedFiles`
+// and `unloadDirectoryFiles` members that do not have to exist: raylib's own
+// block is given back before this returns.
+static TsArray *paths_owned(FilePathList list, const TsElemOps *ops) {
+  TsArray *out = ts_array_new((int64_t)sizeof(void *), 0, ops);
+  for (unsigned int i = 0; i < list.count; i++) {
+    TsString *s = ts_str_new_lit(list.paths[i] == NULL ? "" : list.paths[i]);
+    memcpy(ts_array_push_slot(out), &s, sizeof s);
+  }
+  return out;
+}
+
+TsArray *ts_gfx_load_dropped_files(const TsElemOps *ops) {
+  FilePathList list = LoadDroppedFiles();
+  TsArray *out = paths_owned(list, ops);
+  UnloadDroppedFiles(list);
+  return out;
+}
+
+TsArray *ts_gfx_load_directory_files(TsString *dirPath, const TsElemOps *ops) {
+  FilePathList list = LoadDirectoryFiles(tsi_cstr(dirPath));
+  TsArray *out = paths_owned(list, ops);
+  UnloadDirectoryFiles(list);
+  return out;
+}
+
+TsArray *ts_gfx_load_directory_files_ex(TsString *basePath, TsString *filter,
+                                        int32_t scanSubdirs,
+                                        const TsElemOps *ops) {
+  FilePathList list =
+      LoadDirectoryFilesEx(tsi_cstr(basePath), tsi_cstr(filter), scanSubdirs != 0);
+  TsArray *out = paths_owned(list, ops);
+  UnloadDirectoryFiles(list);
+  return out;
+}
+
 // ------------------------------------------------------------------ logging
 
 // `TraceLog` is variadic and a template literal is what TypeScript formats

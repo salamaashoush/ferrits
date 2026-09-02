@@ -898,14 +898,27 @@ fn runtime_objects(
             "-D_GLFW_X11".to_string(),
             "-D_GNU_SOURCE".to_string(),
             "-fno-strict-aliasing".to_string(),
+            // Somebody else's code, and clang warns about it by default even
+            // with this project's own set filtered out: a tautological pointer
+            // comparison in stb_vorbis, which nobody here can act on and which
+            // would otherwise print on every build a program ever does.
+            "-w".to_string(),
         ])
         .collect();
+    // `rglfw.c` defines `_GNU_SOURCE` itself, guarded on not already having
+    // one, and then warns that ours redefined it. It is the one raylib unit
+    // that wants the macro left alone, which is what raylib's own Makefile
+    // says too.
+    let rglfw_flags: Vec<String> =
+        raylib_flags.iter().filter(|f| *f != "-D_GNU_SOURCE").cloned().collect();
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
-        let flags = if name.starts_with("vendor/raylib/") || name.starts_with("vendor/raygui/") {
-            &raylib_flags
-        } else {
-            &vendor_flags
+        let flags = match name {
+            "vendor/raylib/rglfw.c" => &rglfw_flags,
+            n if n.starts_with("vendor/raylib/") || n.starts_with("vendor/raygui/") => {
+                &raylib_flags
+            }
+            _ => &vendor_flags,
         };
         units.push(Unit::new(p, name, flags));
     }
