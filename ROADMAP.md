@@ -1169,6 +1169,53 @@ its own only where there is none, which was read off node 26 through a raw
 socket rather than out of its documentation; `sec-fetch-mode` is the one it
 sends either way.
 
+**1b'''. `EventTarget`, `Event` and `CustomEvent`, and the collector work
+under them.** Built. Every other emitter here has a closed set of names, so
+`src/api/event.rs` resolves a listener's signature from the name at the call;
+an `EventTarget` is dispatched at with names nothing knows in advance, and
+that costs nothing because the standard fixes the signature instead. A
+listener takes one `Event` whatever the name is, and a program that wants
+more narrows with `instanceof`, which for an event is a read of the value
+rather than a constant: five surfaces share one `TsEvent`, so which one it is
+is a field on it.
+
+What blocked it was the cycle, and the answer is that the collector goes
+through a closure now. `src/cycle.rs` has a node for every captured
+environment and one for the closure, whose edges are every environment there
+is: a closure the walk can follow must have an environment it can follow, or
+its release would have to let go of a reference the trial decrement had
+already taken. `runtime/cycle.c` walks a target's registrations, which makes
+it the second value the runtime lays out that the collector goes through, the
+first being an array. A cycle through a listener was 192 bytes a turn and is
+nothing. What is still out of reach is a captured variable something
+*assigns* to: that is a heap cell with no layout number.
+
+Three rules separate `addEventListener` from `on`, and all three were read
+off node 26 rather than out of the specification: registering one function
+twice for one name registers it once, a listener removed while a dispatch is
+running is not called, and one registered while it is running is not called
+either. `CustomEvent.detail` is an `unknown` where node types it `any`, which
+is the same value said honestly.
+
+**1b''''. `CompressionStream` and `DecompressionStream`.** Built, over the
+zlib-ng that `node:zlib` already uses. The three format names are the three
+framings a one-shot already takes, and both answer the
+`TransformStream<Uint8Array, Uint8Array>` this compiler has, so `readable`,
+`writable` and `pipeThrough` are the members they already were.
+
+Two things are worth not rediscovering. The persistent stream takes a flush
+from its caller, because `permessage-deflate` ends every message with
+`Z_SYNC_FLUSH` and a compression stream writes `Z_NO_FLUSH` per chunk and
+`Z_FINISH` once, and the bytes on the wire differ. And `runtime/stream.c`
+names nothing in `runtime/zlib.c`: a transform whose steps are three function
+pointers is what keeps 150 KB of zlib off every program that touches a
+stream, which is the rule `net.h`'s tables already keep for the record layer.
+
+Input that stopped short of the trailer is refused rather than answered
+short, and the format has to be written out at the call: a computed one has
+no decidable class, and refusing it is a compile error naming it rather than
+a throw somewhere later.
+
 **1c. Hono's own source, and what is actually left of it.** Measured rather
 than predicted, and the answer is much smaller than the one `dist` gave.
 
