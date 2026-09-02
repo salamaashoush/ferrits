@@ -6,19 +6,22 @@
 _default:
     @just --list --unsorted
 
-# `warm` is not decoration. The runtime is packed into the binary and compiled
-# on first use, which is 15.4 seconds; doing it here means the gates, which run
-# many builds at once, never race each other for that work.
+# `warm` used to be here and is not any more, which was measured rather than
+# argued. It exists because the runtime is packed into the binary and compiled
+# on first use, and it was on the critical path so that the gates, which run
+# many builds at once, would not race each other for that work. Two things
+# changed. The archive is now asked for before the objects it is made of, so a
+# build that has one never reaches the lock at all; and the lock itself already
+# turns a cold parallel start into one builder and a queue.
 #
-# It is packed by `build.rs`, which is why `cargo build` comes first and why
-# running `warm` alone after editing `runtime/*.c` does nothing: the binary
-# still carries the old copy, `warm` finds an archive whose hash matches it,
-# and prints the path to it as though it had just built one. What that produces
-# is a measurement of the code you did not change.
+# What was left was the cost of doing it first. `warm` builds the -O1 archive
+# and then the -O3 one, in that order, while twelve parallel builds asking for
+# both overlap them. Twelve builds from an empty cache, six rounds: 22.4
+# seconds without it against 31.9 with. So it is still a command, for a
+# container layer that wants to pay in advance, and no longer a step.
 [doc("Build the compiler, and the runtime it carries")]
 build:
     cargo build --release
-    ./target/release/tsllvm warm
 
 # `unsafe_code` is forbidden and every clippy lint denied, both in Cargo.toml,
 # so this fails rather than warns.

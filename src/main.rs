@@ -188,6 +188,12 @@ fn main() {
         // seconds of a cold build against 0.07 warm, and none of it depends on
         // the program being compiled, so it is work that belongs to whoever
         // installs the compiler rather than to whoever first uses it.
+        //
+        // Not on the way to anything, though. `just build` used to run this
+        // and does not: it builds the two archives one after the other, and a
+        // gate starting cold overlaps them instead. See the note there for the
+        // numbers. What it is still for is a container layer, or any other
+        // place that would rather pay now than on the first build.
         Some("warm") => return warm_cache(),
         // Prints a `.wasm` module as text and stops. A fixture checked in as
         // bytes is otherwise unreadable, and a refusal names a byte offset,
