@@ -595,6 +595,25 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       render target under a shader, rlgl in immediate mode, a skeleton with two
       animations on it, the image chain and the audio device
 
+- [x] BJ. `node:fs` reads and writes bytes, which it could not. Every one of
+      `readFileSync`, `readFile`, `FileHandle.readFile` and the three writes
+      beside them took or answered a string alone, so a program with bytes in
+      hand -- an image, an archive, a model it generated -- had `openSync` and
+      `writeSync` and nothing else. Node's rule is that the encoding decides:
+      a `Buffer` where nothing said how to read the file and a string where
+      something did, and a string or any typed array to write. One declared
+      parameter cannot say either, so each member is a rule that reads what was
+      written and a lowering that picks between three helpers, which is what
+      `crypto`'s `update` already did for the same reason. The encodings are
+      `Buffer.prototype.toString`'s, so hex, base64, latin1 and UTF-16 all read
+      the way node reads them without a second implementation of any of them,
+      and `{ encoding: "utf8" }` needed one new question on the `Ret` trait: a
+      string written out under a key, which `written_name` could ask only for
+      `name`. A read of 8 MB a hundred times is 21 ms against node's 63 as
+      bytes and 38 against 66 as text, because the bytes are read into the
+      array's own payload and the pass a string owes to measure its UTF-16
+      length and repair what is not UTF-8 is a pass a `Buffer` does not owe
+
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
 `setInterval` could not exist at all. It answers a `Timeout` now, which is

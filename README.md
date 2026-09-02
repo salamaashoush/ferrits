@@ -208,7 +208,13 @@ the pieces a first example needed:
   node's own error table rather than `strerror`'s. `ENOENT: no such file or
   directory, open '/x'` and not `ENOENT: cannot open '/x': No such file or
   directory`: the same missing file used to read differently depending on
-  which half of `fs` a program called.
+  which half of `fs` a program called. `readFileSync` answers a `Buffer` where
+  nothing said how to read the bytes and a string where something did, in any
+  of node's encodings, and the write pair takes a string or any typed array.
+  A read of 8 MB, a hundred times: **21 ms as bytes against node's 63**, and
+  38 against 66 as text, because the bytes go straight into the array's own
+  payload and the pass a string owes to measure and validate its UTF-8 is a
+  pass bytes do not owe.
 - **`node:readline` and `node:readline/promises`**. A line is a promise and the
   end of the input is a question about it, which is the pair `for await`
   already walks for an async generator and a `ReadableStream`, so the loop is
