@@ -343,6 +343,8 @@ export function getMeshVaoId(v: Mesh): number { return raw.getMeshVaoId(v.handle
 
 export function setMeshVaoId(o: Mesh, v: number): void { raw.setMeshVaoId(o.handle, v); }
 
+export function setModelTransform(o: Model, v: Matrix): void { T.packMatrix(v, RW); raw.setModelTransform(o.handle, RW); }
+
 export function getModelTransform(v: Model): Matrix { raw.getModelTransform(v.handle, RW); return T.readMatrix(RW); }
 
 export function getModelMeshCount(v: Model): number { return raw.getModelMeshCount(v.handle); }

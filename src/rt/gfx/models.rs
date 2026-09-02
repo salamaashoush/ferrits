@@ -114,6 +114,7 @@ pub(crate) static MEMBERS: &[Rt] = &[
     rt("ts_gfx_set_model_mesh_count", "void", &["i64", "i64"], Flag::NOUNWIND),
     rt("ts_gfx_set_model_mesh_material", "void", &["i64", "i64", "i64"], Flag::NOUNWIND),
     rt("ts_gfx_set_model_skeleton_bone_count", "void", &["i64", "i64"], Flag::NOUNWIND),
+    rt("ts_gfx_set_model_transform", "void", &["i64", "ptr"], Flag::NOUNWIND),
     rt("ts_gfx_set_shader_id", "void", &["i64", "i64"], Flag::NOUNWIND),
     rt("ts_gfx_unload_material", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_gfx_unload_mesh", "void", &["i64"], Flag::NOUNWIND),

@@ -713,6 +713,10 @@ void ts_gfx_set_mesh_vao_id(int64_t h, int64_t v) {
     ((Mesh *)(intptr_t)h)->vaoId = (unsigned int)(v);
 }
 
+void ts_gfx_set_model_transform(int64_t h, TsArray *v) {
+    ((Model *)(intptr_t)h)->transform = tsi_gfx_read_matrix(v);
+}
+
 void ts_gfx_get_model_transform(int64_t h, TsArray *out) {
     tsi_gfx_write_matrix(out, ((Model *)(intptr_t)h)->transform);
 }

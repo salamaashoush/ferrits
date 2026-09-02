@@ -257,35 +257,30 @@ class Gui {
 
   // ----------------------------------------------------------------- dialogs
 
-  /// A modal box. Answers which button was pressed, `-1` while it is still
-  /// open, or `0` where the close corner was clicked.
-  messageBox(bounds: Rectangle, title: string, message: string, buttons: string): number {
-    return raw.guiMessageBox(bounds, title, message, buttons);
+  /// A modal box. Answers which button was pressed counting from one, `0`
+  /// where the close corner was clicked, and `-1` while it is still open.
+  messageBox(bounds: Rectangle, title: string, message: string,
+             buttons: string): number {
+    I[0] = -1;
+    const r = raw.guiMessageBox(bounds, title, message, buttons, I);
+    return r > 0 ? I[0]! : -1;
   }
 
   // ------------------------------------------------------------------ colour
 
+  /// raygui writes the chosen colour back through a `Color *`, which the
+  /// generated layer takes as a `Color` it mutates in place. A copy goes in so
+  /// the caller's colour is not changed under it, and the copy comes back.
   colourPicker(bounds: Rectangle, text: string, c: Color): Color {
-    R[0] = c.r / 255;
-    R[1] = c.g / 255;
-    R[2] = c.b / 255;
-    R[3] = c.a / 255;
-    // raygui takes a `Color *`, which is four bytes rather than four floats.
-    colourBytes[0] = c.r;
-    colourBytes[1] = c.g;
-    colourBytes[2] = c.b;
-    colourBytes[3] = c.a;
-    raw.guiColorPicker(bounds, text, colourBytes);
-    return new Color(colourBytes[0]!, colourBytes[1]!, colourBytes[2]!, colourBytes[3]!);
+    const out = Color.of(c.rgba);
+    raw.guiColorPicker(bounds, text, out);
+    return out;
   }
 
   colourPanel(bounds: Rectangle, text: string, c: Color): Color {
-    colourBytes[0] = c.r;
-    colourBytes[1] = c.g;
-    colourBytes[2] = c.b;
-    colourBytes[3] = c.a;
-    raw.guiColorPanel(bounds, text, colourBytes);
-    return new Color(colourBytes[0]!, colourBytes[1]!, colourBytes[2]!, colourBytes[3]!);
+    const out = Color.of(c.rgba);
+    raw.guiColorPanel(bounds, text, out);
+    return out;
   }
 
   alphaBar(bounds: Rectangle, text: string, alpha: number): number {
@@ -302,7 +297,6 @@ class Gui {
 }
 
 const scratch2 = new Int32Array(1);
-const colourBytes = new Uint8Array(4);
 
 /// A text field's storage.
 ///

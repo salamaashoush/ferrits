@@ -260,6 +260,10 @@ void ts_gfx_set_font_glyph_padding(int64_t h, int64_t v) {
     ((Font *)(intptr_t)h)->glyphPadding = (int)(v);
 }
 
+void ts_gfx_set_font_texture(int64_t h, TsArray *v) {
+    ((Font *)(intptr_t)h)->texture = tsi_gfx_read_texture(v);
+}
+
 void ts_gfx_get_font_texture(int64_t h, TsArray *out) {
     tsi_gfx_write_texture(out, ((Font *)(intptr_t)h)->texture);
 }

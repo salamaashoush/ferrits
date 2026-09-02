@@ -903,6 +903,15 @@ def accessors(structs):
                     f"export function {mset}(o: {st.name}, v: {ts_ret}): void "
                     f"{{ raw.{mset}(o.handle, v); }}"))
             elif not star and count == 1 and sub is not None and sub.kind == "value":
+                wset = f"set{st.name}{fname[0].upper()}{fname[1:]}"
+                out[module].append(Field(
+                    st.name, fname, "winset", base, wset,
+                    ["Num", "(Prim<F64>)"], "Void", "void", ["i64", "ptr"],
+                    [f"    {recv}->{fname} = tsi_gfx_read_{snake(sub.name)}(v);"],
+                    f"void ts_gfx_set_{snake(st.name)}_{snake(fname)}"
+                    f"(int64_t h, TsArray *v)",
+                    f"export function {wset}(o: {st.name}, v: {sub.name}): void "
+                    f"{{ T.pack{sub.name}(v, RW); raw.{wset}(o.handle, RW); }}"))
                 out[module].append(Field(
                     st.name, fname, "win", base, f"get{st.name}{fname[0].upper()}{fname[1:]}",
                     ["Num", "(Prim<F64>)"], "Void", "void", ["i64", "ptr"],

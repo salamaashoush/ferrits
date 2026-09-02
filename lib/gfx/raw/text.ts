@@ -235,6 +235,8 @@ export function getFontGlyphPadding(v: Font): number { return raw.getFontGlyphPa
 
 export function setFontGlyphPadding(o: Font, v: number): void { raw.setFontGlyphPadding(o.handle, v); }
 
+export function setFontTexture(o: Font, v: Texture): void { T.packTexture(v, RW); raw.setFontTexture(o.handle, RW); }
+
 export function getFontTexture(v: Font): Texture { raw.getFontTexture(v.handle, RW); return T.readTexture(RW); }
 
 export function getFontRecsAt(v: Font, i: number): Rectangle { raw.getFontRecsAt(v.handle, i, RW); return T.readRectangle(RW); }

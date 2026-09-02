@@ -61,28 +61,44 @@ export type FrameFn = (dt: number) => void;
 let nextFrame = 0;
 // Milliseconds a frame is allowed to take, or 0 for "as fast as it will go".
 let budget = 0;
-let running = false;
 let queued: FrameFn[] = [];
+// The promise every caller of `frame` or `frameLoop` is waiting on. One, not
+// one each: they are all waiting for the same loop to end, and handing back a
+// second promise that resolved immediately was a `await frame(...)` that
+// returned before the first frame had been drawn.
+let running: Promise<void> | null = null;
 
 /// Frames per second. `0` is uncapped; leaving it alone means the monitor's
 /// own refresh rate, read once the window is open.
 ///
 /// Not `setTargetFPS`, which is raylib's and makes `endDrawing` sleep: that
-/// sleep is inside the driver and the event loop cannot be pumped during it.
+/// sleep is inside the driver where the event loop cannot be pumped.
 export function setFps(fps: number): void {
   budget = fps > 0 ? 1000 / fps : 0;
 }
 
-/// The rate frames are actually being paced at, which is the monitor's unless
-/// `setFps` said otherwise.
+/// The rate frames are being paced at, which is the monitor's unless `setFps`
+/// said otherwise.
 export function fps(): number {
-  return budget > 0 ? 1000 / budget : 0;
+  return budget > 0 ? 1000 / budget : displayRate();
+}
+
+// Read once a loop rather than once a frame. `GetMonitorRefreshRate` asks GLFW
+// for the monitor the window is on, and asking it after the window has closed
+// -- which the frame that closed it does -- is a warning from GLFW about a
+// library that is no longer initialised.
+let cachedRate = 0;
+
+function displayRate(): number {
+  if (cachedRate === 0 && isWindowOpen()) {
+    const hz = getMonitorRefreshRate(getCurrentMonitor());
+    cachedRate = hz > 0 ? hz : 60;
+  }
+  return cachedRate === 0 ? 60 : cachedRate;
 }
 
 function displayBudget(): number {
-  if (budget > 0) return budget;
-  const hz = getMonitorRefreshRate(getCurrentMonitor());
-  return hz > 0 ? 1000 / hz : 1000 / 60;
+  return budget > 0 ? budget : 1000 / displayRate();
 }
 
 /// One frame, exactly as a browser's `requestAnimationFrame` schedules one:
@@ -90,48 +106,66 @@ function displayBudget(): number {
 /// inside it is how a loop is written.
 ///
 ///     function tick(dt: number) {
-///       beginDrawing();
-///       clearBackground(RAYWHITE);
-///       drawText(`${Math.round(1 / dt)} fps`, 10, 10, 20, BLACK);
-///       endDrawing();
+///       draw.begin();
+///       draw.clear(RAYWHITE);
+///       draw.text(`${Math.round(1 / dt)} fps`, new Vector2(10, 10));
+///       draw.end();
 ///       requestAnimationFrame(tick);
 ///     }
 ///     requestAnimationFrame(tick);
 ///
 /// Unlike the browser's, this one does not wrap the drawing for you: raylib's
-/// `beginDrawing` and `endDrawing` are yours to call, because a frame that
-/// renders to a texture first has more than one pair of them.
+/// `beginDrawing` and `endDrawing` are yours, because a frame that renders to
+/// a texture first has more than one pair of them. `frame` below does wrap it.
 export function requestAnimationFrame(cb: FrameFn): void {
   queued.push(cb);
-  if (!running) void drive();
+  void drive();
 }
 
 /// The loop, for a program that would rather write one than register a
-/// callback. Resolves when the window closes, so a top-level `await` on it is
-/// the whole of a game's main:
-///
-///     await frameLoop((dt) => {
-///       update(dt);
-///       beginDrawing();
-///       draw();
-///       endDrawing();
-///     });
+/// callback. Resolves when the window closes.
 export function frameLoop(draw: FrameFn): Promise<void> {
   const again = (dt: number): void => {
     draw(dt);
     if (isWindowOpen() && !windowShouldClose()) requestAnimationFrame(again);
   };
-  requestAnimationFrame(again);
+  queued.push(again);
   return drive();
 }
 
-// The driver. One `await` before the first frame so that a caller registering
-// a callback at the top level gets the rest of its own body run first, which
-// is what `requestAnimationFrame` does everywhere else.
-async function drive(): Promise<void> {
-  if (running) return;
-  running = true;
-  await Promise.resolve(0);
+/// The loop most programs want: `beginDrawing`, your callback, `endDrawing`,
+/// once per frame until the window closes, at the rate the display runs.
+///
+///     window.open(900, 560, "hello");
+///     await frame((dt) => {
+///       draw.clear(RAYWHITE);
+///       draw.circle(mouse.position, 24, RED);
+///     });
+///
+/// The pair is wrapped so an early `return` in the middle of a frame cannot
+/// leave the batch open, and it is skipped altogether on the frame a callback
+/// closes the window in: `endDrawing` on a window that is gone is a warning
+/// from GLFW and nothing else.
+export function frame(draw: FrameFn): Promise<void> {
+  return frameLoop((dt) => {
+    if (!isWindowOpen()) return;
+    beginDrawing();
+    draw(dt);
+    if (isWindowOpen()) endDrawing();
+  });
+}
+
+function drive(): Promise<void> {
+  if (running === null) running = run();
+  return running;
+}
+
+// One `await` before the first frame, so that a caller registering a callback
+// at the top level gets the rest of its own body run first. That is what
+// `requestAnimationFrame` does everywhere else, and without it a program that
+// registers and then opens its window would draw before there was one.
+async function run(): Promise<void> {
+  await Promise.resolve();
   nextFrame = performance.now();
   while (queued.length > 0 && isWindowOpen()) {
     const due = queued;
@@ -150,24 +184,7 @@ async function drive(): Promise<void> {
     // what is left of the frame. This is the whole mechanism.
     pumpLoop(nextFrame - now);
   }
-  running = false;
-}
-
-/// The loop most programs want: `beginDrawing`, your callback, `endDrawing`,
-/// once per frame until the window closes, at the rate the display runs.
-///
-///     window.open(900, 560, "hello");
-///     await frame((dt) => {
-///       draw.clear(RAYWHITE);
-///       draw.circle(mouse.position, 24, RED);
-///     });
-///
-/// The pair is wrapped so an early `return` in the middle of a frame cannot
-/// leave the batch open.
-export function frame(draw: FrameFn): Promise<void> {
-  return frameLoop((dt) => {
-    beginDrawing();
-    draw(dt);
-    endDrawing();
-  });
+  queued = [];
+  running = null;
+  cachedRate = 0;
 }

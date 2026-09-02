@@ -1345,6 +1345,10 @@ pub struct Infer<'a> {
     pub a: Analysis,
     pub errors: Vec<Error>,
     cur_fn: Option<FnKey>,
+    /// Whether a parameter's default is being typed. A default runs inside the
+    /// callee, so a global it names is captured by it; `cur_fn` cannot say so
+    /// because signatures are resolved before any body is walked.
+    param_default: bool,
     cur_class: Option<String>,
     defining_class: Option<String>,
     changed: bool,
@@ -1507,6 +1511,7 @@ fn analyze_once<'a>(
     let mut inf = Infer {
         graph,
         quiet: false,
+        param_default: false,
         file: 0,
         code: Vec::new(),
         aliases: vec![HashMap::default(); n],
@@ -1587,6 +1592,11 @@ fn analyze_once<'a>(
         inf.collect_enums(body);
         inf.declare_types(body);
         inf.declare_classes(body);
+        // Before any signature is resolved, and after the classes are named so
+        // that a `new X()` initialiser has an `X` to find. A parameter's
+        // default is an expression that `define_classes` and `collect_fns`
+        // both resolve, and an unknown symbol answers `number` there.
+        inf.declare_consts(body);
         inf.define_types(body);
         inf.define_classes(body);
         inf.collect_fns(body);

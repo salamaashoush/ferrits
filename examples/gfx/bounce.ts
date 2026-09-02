@@ -6,12 +6,10 @@
 // code as writing `px += vx * dt` by hand.
 
 import {
-  initWindow, setWindowTitle, closeWindow, windowShouldClose,
-  beginDrawing, endDrawing, clearBackground, drawCircleV, drawFPS, drawText,
-  drawRectangle, getScreenWidth, getScreenHeight,
-  Vector2, Color, frameLoop, setFps,
+  window, draw, frame, setFps,
+  Vector2, Rectangle, Color,
   RAYWHITE, BLACK, DARKBLUE,
-} from "tsllvm:ray";
+} from "tsllvm:gfx";
 
 const W = 900;
 const H = 560;
@@ -54,21 +52,18 @@ function step(b: Ball, dt: number): void {
   }
 }
 
-initWindow(W, H, "tsllvm:ray - fifty balls");
-setFps(60);
+window.open(W, H, "fifty balls");
 
 let t = 0;
-await frameLoop((dt) => {
+await frame((dt) => {
   t += dt;
   for (const b of balls) step(b, dt);
 
-  beginDrawing();
-  clearBackground(RAYWHITE);
-  drawRectangle(0, H - 4, W, 4, DARKBLUE);
-  for (const b of balls) drawCircleV(b.p, b.r, b.c);
-  drawText(`${balls.length} balls, ${t.toFixed(1)}s`, 12, 12, 20, BLACK);
-  drawFPS(W - 90, 12);
-  endDrawing();
-});
+  draw.clear(RAYWHITE);
+  draw.rect(new Rectangle(0, H - 4, W, 4), DARKBLUE);
+  for (const b of balls) draw.circle(b.p, b.r, b.c);
+  draw.text(`${balls.length} balls, ${t.toFixed(1)}s`, new Vector2(12, 12), { size: 20 });
+  draw.fps(new Vector2(W - 90, 12));
 
-closeWindow();
+  if (window.shouldClose) window.close();
+});

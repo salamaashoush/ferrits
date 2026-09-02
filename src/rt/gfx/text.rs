@@ -59,6 +59,7 @@ pub(crate) static MEMBERS: &[Rt] = &[
     rt("ts_gfx_set_font_base_size", "void", &["i64", "i64"], Flag::NOUNWIND),
     rt("ts_gfx_set_font_glyph_count", "void", &["i64", "i64"], Flag::NOUNWIND),
     rt("ts_gfx_set_font_glyph_padding", "void", &["i64", "i64"], Flag::NOUNWIND),
+    rt("ts_gfx_set_font_texture", "void", &["i64", "ptr"], Flag::NOUNWIND),
     rt("ts_gfx_set_glyph_info_advance_x", "void", &["i64", "i64"], Flag::NOUNWIND),
     rt("ts_gfx_set_glyph_info_offset_x", "void", &["i64", "i64"], Flag::NOUNWIND),
     rt("ts_gfx_set_glyph_info_offset_y", "void", &["i64", "i64"], Flag::NOUNWIND),

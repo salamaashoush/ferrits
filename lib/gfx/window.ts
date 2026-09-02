@@ -7,6 +7,7 @@
 // direction you have to already know.
 
 import * as raw from "./raw/core";
+import { rlDrawRenderBatchActive } from "./raw/gl";
 import { Vector2 } from "./math";
 import { Image } from "./raw/types";
 
@@ -143,7 +144,15 @@ class WindowApi {
   }
 
   /// A PNG of what is on screen, written where you say.
-  screenshot(path: string): void { raw.takeScreenshot(path); }
+  ///
+  /// The batch is flushed first. rlgl holds draw calls until `endDrawing`
+  /// submits them, so a screenshot taken from inside a frame -- which is the
+  /// only place a program has anything to say about when to take one -- saw
+  /// the background colour and nothing else.
+  screenshot(path: string): void {
+    rlDrawRenderBatchActive();
+    raw.takeScreenshot(path);
+  }
 }
 
 export class MonitorInfo {

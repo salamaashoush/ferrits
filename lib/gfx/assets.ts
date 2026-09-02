@@ -14,6 +14,7 @@
 import * as tex from "./raw/textures";
 import * as txt from "./raw/text";
 import * as core from "./raw/core";
+import * as gl from "./raw/gl";
 import * as T from "./raw/types";
 import { Color, Rectangle, Vector2, WHITE } from "./math";
 
@@ -128,8 +129,12 @@ export class Image {
     return new Image(tex.loadImageFromTexture(t.raw));
   }
   /// What is on screen right now, which is how a screenshot is post-processed
-  /// rather than written straight to a file.
-  static fromScreen(): Image { return new Image(tex.loadImageFromScreen()); }
+  /// rather than written straight to a file. The batch is flushed first, for
+  /// the reason `window.screenshot` gives.
+  static fromScreen(): Image {
+    gl.rlDrawRenderBatchActive();
+    return new Image(tex.loadImageFromScreen());
+  }
 
   static colour(width: number, height: number, color: Color): Image {
     return new Image(tex.genImageColor(width, height, color));

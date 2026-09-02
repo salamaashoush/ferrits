@@ -2945,7 +2945,12 @@ impl<'a> Infer<'a> {
                     _ => {}
                 }
             }
-            let obj = self.tc_expr(&m.object, None);
+            // A method that answers its receiver passes the position's own
+            // hint down to it: `xs.fill(0)` is whatever `xs` is, so
+            // `const xs: number[] = new Array(n).fill(0)` has the annotation
+            // in hand where `new Array` needs it.
+            let recv_hint = if crate::api::returns_self(&prop) { hint } else { None };
+            let obj = self.tc_expr(&m.object, recv_hint);
             let opt_call = m.optional || c.optional;
             if obj.is_opt() && !matches!(obj, Ty::Null | Ty::Undef) && !opt_call {
                 self.err(m.span, format!("`{}` may be null; use `?.` or narrow it", self.a.show(&obj)));

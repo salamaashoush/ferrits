@@ -314,6 +314,9 @@ members! {
         fn setModelSkeletonBoneCount(Num, Num) -> Void =
             Lower::Rt("ts_gfx_set_model_skeleton_bone_count", &[At(0), At(1)]);
 
+        fn setModelTransform(Num, ((Prim<F64>))) -> Void =
+            Lower::Rt("ts_gfx_set_model_transform", &[At(0), At(1)]);
+
         fn setShaderId(Num, Num) -> Void =
             Lower::Rt("ts_gfx_set_shader_id", &[At(0), At(1)]);
 

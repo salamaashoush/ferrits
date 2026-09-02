@@ -168,6 +168,9 @@ members! {
         fn setFontGlyphPadding(Num, Num) -> Void =
             Lower::Rt("ts_gfx_set_font_glyph_padding", &[At(0), At(1)]);
 
+        fn setFontTexture(Num, ((Prim<F64>))) -> Void =
+            Lower::Rt("ts_gfx_set_font_texture", &[At(0), At(1)]);
+
         fn setGlyphInfoAdvanceX(Num, Num) -> Void =
             Lower::Rt("ts_gfx_set_glyph_info_advance_x", &[At(0), At(1)]);
 

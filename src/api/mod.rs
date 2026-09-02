@@ -1328,6 +1328,30 @@ pub fn global_typeof(name: &str) -> Option<&'static str> {
     TABLE.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
 }
 
+/// Whether a member of this name answers the receiver itself.
+///
+/// What it buys is a hint. A method's receiver is typed before the member is
+/// looked up -- it has to be, the lookup is keyed on its type -- so nothing
+/// flows into it from the position the call is in. For a method that answers
+/// the receiver that is exactly wrong: `const xs: number[] = new Array(n).fill(0)`
+/// refused, because `new Array(n)` was typed with nothing in hand and cannot
+/// tell what it holds, while the annotation saying so was two tokens away.
+///
+/// The probe is a type no signature mentions, so a member that answers it is
+/// answering its receiver and nothing else could be.
+pub fn returns_self(name: &str) -> bool {
+    static SELVES: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    SELVES
+        .get_or_init(|| {
+            all()
+                .filter(|m| (m.ret)(&Ty::Blob) == Ty::Blob)
+                .map(|m| m.name)
+                .collect()
+        })
+        .contains(name)
+}
+
 /// Whether a surface this compiler declares has a working member by that name.
 ///
 /// `"trimStart" in String.prototype` is how a polyfill asks, and it is the

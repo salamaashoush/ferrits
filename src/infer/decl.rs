@@ -3245,6 +3245,21 @@ impl<'a> Infer<'a> {
         Some(crate::infer::Predicate { param: at, ty, asserts: p.asserts, bare, on_this: false })
     }
 
+    /// A parameter's default, typed.
+    ///
+    /// The flag is what tells the identifier read that a global it names is
+    /// being captured. A default runs inside the callee, so a module-level
+    /// `const SIZE = 16` that `f(n = SIZE)` reads has to be a module global
+    /// and not a slot in `main`'s frame -- otherwise the function has no way
+    /// to reach it and the MIR builder says so. Signatures are resolved before
+    /// any body is walked, so `cur_fn` is not set here and cannot stand in.
+    fn in_param_default(&mut self, e: &'a Expression<'a>) -> Ty {
+        let was = std::mem::replace(&mut self.param_default, true);
+        let t = self.tc_expr(e, None);
+        self.param_default = was;
+        t
+    }
+
     pub(super) fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
         let mut missing = Vec::new();
         let mut out = self.param_types_where(params, &mut missing);
@@ -3279,7 +3294,7 @@ impl<'a> Infer<'a> {
                     Some(a) => self.resolve(&a.type_annotation),
                     None => match &p.initializer {
                         // `function f(n = 1)` gives `n` the initialiser's type.
-                        Some(e) => self.tc_expr(e, None),
+                        Some(e) => self.in_param_default(e),
                         None => {
                             missing.push((i, p.span));
                             PENDING
@@ -4389,6 +4404,57 @@ impl<'a> Infer<'a> {
         let t = self.resolve(&ann.type_annotation);
         self.file = save;
         Some(t)
+    }
+
+    /// The types of top-level constants that their own syntax settles, before
+    /// any signature is resolved.
+    ///
+    /// `collect_fns` runs before a single statement is typechecked, because a
+    /// call has to know what it is calling before the body around it is read.
+    /// A parameter's default is an expression, though, and it is resolved
+    /// there: `function f(tint = WHITE)` typed `tint` as `number`, because
+    /// `WHITE` had no type yet and an unknown symbol answers one. Every
+    /// constant in `lib/gfx/math.ts` is that shape and so is every palette
+    /// anybody writes.
+    ///
+    /// Only what the declaration says on its own face: an annotation, or a
+    /// `new X()` naming a class already declared. Anything needing the
+    /// expression checker would be the whole of typechecking moved in front of
+    /// itself. Recorded only where nothing is recorded yet, so `tc_var_decl`
+    /// still has the last word.
+    pub(super) fn declare_consts(&mut self, body: &'a [Statement<'a>]) {
+        for top in crate::loader::top_level(body) {
+            let crate::loader::Top::Stmt(stmt) = top else { continue };
+            let Statement::VariableDeclaration(v) = stmt else { continue };
+            for d in &v.declarations {
+                let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+                let Some(sym) = self.binding_sym(id) else { continue };
+                // Which bindings are the module's rather than a frame's. It is
+                // recorded again when the file is typechecked; here as well,
+                // because a parameter default is resolved before that and has
+                // to be able to tell a global from a local to know it is
+                // capturing one.
+                self.a.is_global.insert(sym);
+                if self.a.var_ty.contains_key(&sym) {
+                    continue;
+                }
+                let t = match &d.type_annotation {
+                    Some(a) => Some(self.resolve(&a.type_annotation)),
+                    None => match &d.init {
+                        Some(Expression::NewExpression(n)) => match &n.callee {
+                            Expression::Identifier(c) => {
+                                self.class_key(c.name.as_str()).cloned().map(Ty::Class)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                };
+                if let Some(t) = t {
+                    self.a.var_ty.insert(sym, t);
+                }
+            }
+        }
     }
 
     pub(super) fn collect_fns(&mut self, body: &'a [Statement<'a>]) {

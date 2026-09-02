@@ -347,7 +347,9 @@ impl<'a> Infer<'a> {
             }
             Expression::Identifier(id) => match self.sym_of(id) {
                 Some(s) => {
-                    if self.cur_fn.is_some() && self.a.is_global.contains(&s) {
+                    if (self.cur_fn.is_some() || self.param_default)
+                        && self.a.is_global.contains(&s)
+                    {
                         self.a.captured.insert(s);
                     }
                     if let Some(t) = self.narrowed.get(&format!("v{}", s.index())) {
