@@ -756,6 +756,17 @@ impl<'a> Infer<'a> {
             let Ty::Fn(sig) = &f.ty else { return None };
             return Some((**sig).clone());
         }
+        // A class keeps its methods in a table of its own rather than as
+        // fields, so a witness over one carries a call to the member the class
+        // declared. Without this a `class Sq implements Shape` was not a
+        // `Shape`, which is the ordinary way a program writes one.
+        if let Ty::Class(c) = got.inner() {
+            let sig = self.a.classes.get(c)?.methods.get(name)?;
+            return Some(crate::ty::FnTy {
+                params: sig.params.clone(),
+                ret: sig.ret.clone(),
+            });
+        }
         let m = crate::api::method(got.inner(), name)?;
         if !crate::api::thunkable(m) {
             return None;

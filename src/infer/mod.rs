@@ -1323,6 +1323,7 @@ pub struct Infer<'a> {
     pub errors: Vec<Error>,
     cur_fn: Option<FnKey>,
     cur_class: Option<String>,
+    defining_class: Option<String>,
     changed: bool,
     force_f64: bool,
     /// Compile under TypeScript's default index typing (`a[i]: T`) instead of
@@ -1514,6 +1515,7 @@ fn analyze_once<'a>(
         errors: Vec::new(),
         cur_fn: None,
         cur_class: None,
+        defining_class: None,
         changed: false,
         force_f64: false,
         unchecked_index: opts.unchecked_index,

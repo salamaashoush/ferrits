@@ -3492,6 +3492,7 @@ impl<'a> Infer<'a> {
             if let Some(t) = self.tc_generic_method_call(c, &cname, &prop) {
                 return t;
             }
+            self.check_overload_set(c, &prop, &format!("{cname}.{prop}"));
             let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
             else {
                 self.err(m.span, format!("`{cname}` has no method `{prop}`"));
@@ -3705,7 +3706,19 @@ impl<'a> Infer<'a> {
     /// of a signature for the argument list as a whole.
     fn check_overloads(&mut self, c: &'a CallExpression<'a>, name: &str) {
         let Some(key) = self.fn_key(name).cloned() else { return };
-        let Some(overloads) = self.a.overloads.get(&key).cloned() else { return };
+        self.check_overload_set(c, name, &key);
+    }
+
+    /// The same check for a member, whose overload set is filed under
+    /// `Class.member`: a method's signatures say which calls it accepts
+    /// exactly as a function's do.
+    pub(super) fn check_overload_set(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        name: &str,
+        key: &str,
+    ) {
+        let Some(overloads) = self.a.overloads.get(key).cloned() else { return };
         let Some(flat) = self.flat_args(c) else { return };
         // A spread stands for however many arguments it holds, so there is no
         // count here to match a signature against.

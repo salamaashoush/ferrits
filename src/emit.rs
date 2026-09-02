@@ -1146,6 +1146,85 @@ impl<'a> Emitter<'a> {
                 self.line(format!("ret {ret_outer} {r}"));
             }
             done = true;
+        } else if let Ty::Class(c) = recv.inner() {
+            // A class keeps its methods in a table of its own rather than as
+            // fields, so the entry is a call to the member the class declared
+            // with the witnessed value arriving as the receiver. Without this
+            // the table was written with a null in every slot and the first
+            // call through it read past the end of it.
+            //
+            // A class that dispatches reaches its member the way a method call
+            // on it does, through the slot rather than the name: the witness
+            // may have been made at a base whose subclass overrides this.
+            let member = crate::infer::VSlot::Method(name.to_string());
+            let slot = self.a.classes.get(c).filter(|ci| ci.polymorphic).and_then(|ci| {
+                (crate::infer::Infer::method_impls(self.a, c, &member).len() >= 2)
+                    .then(|| ci.vslots.iter().position(|s| *s == member))
+                    .flatten()
+                    .map(|i| i + 2)
+            });
+            // The class's method has a representation of its own: the witness
+            // takes and answers a `number` as a double, and the member may
+            // hold one as an `i64`. Calling it at the witness's widths read
+            // `9` back as `4.4e-323`, which is its own bit pattern.
+            let msig = self.a.classes.get(c).and_then(|ci| ci.methods.get(name)).cloned();
+            let mut parts = vec!["ptr %data".to_string()];
+            for (i, p) in sig.params.iter().enumerate() {
+                let outer = if p.is_num() { "double" } else { p.ll() };
+                let want = match &msig {
+                    Some(ms) => ms
+                        .params
+                        .get(i)
+                        .map(|t| t.ll_repr(ms.param_repr.get(i).copied().unwrap_or(Repr::F64)))
+                        .unwrap_or(outer),
+                    None => outer,
+                };
+                let v = self.coerce(&format!("%p{i}"), outer, want);
+                parts.push(format!("{want} {v}"));
+            }
+            let call_ret = match &msig {
+                Some(ms) => ms.ret.ll_repr(ms.ret_repr),
+                None => ret_outer,
+            };
+            let callee = match slot {
+                Some(slot) => {
+                    let vp = self.t();
+                    self.line(format!(
+                        "{vp} = getelementptr inbounds %C.{c}, ptr %data, i32 0, i32 0"
+                    ));
+                    let vt = self.t();
+                    self.line(format!("{vt} = load ptr, ptr {vp}"));
+                    let ep = self.t();
+                    self.line(format!(
+                        "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {slot}"
+                    ));
+                    let f = self.t();
+                    self.line(format!("{f} = load ptr, ptr {ep}"));
+                    f
+                }
+                None => self
+                    .a
+                    .classes
+                    .get(c)
+                    .and_then(|ci| ci.methods.get(name))
+                    .map(|s| s.ll_name.clone())
+                    .unwrap_or_else(|| "null".to_string()),
+            };
+            if ret_outer == "void" {
+                if call_ret == "void" {
+                    self.line(format!("call void {callee}({})", parts.join(", ")));
+                } else {
+                    let r = self.t();
+                    self.line(format!("{r} = call {call_ret} {callee}({})", parts.join(", ")));
+                }
+                self.line("ret void");
+            } else {
+                let r = self.t();
+                self.line(format!("{r} = call {call_ret} {callee}({})", parts.join(", ")));
+                let v = self.coerce(&r, call_ret, ret_outer);
+                self.line(format!("ret {ret_outer} {v}"));
+            }
+            done = true;
         } else if let Some(m) = crate::api::method(recv.inner(), name) {
             if let crate::api::Lower::Rt(helper, _) = m.lower {
                 if let Some(rt) = crate::rt::find(helper) {

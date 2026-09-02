@@ -1194,6 +1194,32 @@ impl<'a> Infer<'a> {
                     Ty::Never
                 }
             },
+            // `T[number]`, which is how a program names what a list holds
+            // without writing the element type twice. `(typeof modes)[number]`
+            // over an `as const` array is the idiom this exists for, and it is
+            // a type-level read rather than one at an index: what comes out is
+            // every element the type admits and never the absent case.
+            Ty::Num | Ty::NumSet(_) => match obj.inner() {
+                Ty::Array(e) => (**e).clone(),
+                Ty::TypedArray(p) => p.elem_ty(),
+                // A tuple's positions have different types, so what it holds
+                // at an unknown index is whichever of them a value could be.
+                Ty::Tuple(items) => {
+                    let items = items.clone();
+                    let mut u = UnionParts::default();
+                    for t in items {
+                        self.collect_member(t, &mut u);
+                    }
+                    self.assemble_union(span, u)
+                }
+                other => {
+                    self.err(
+                        span,
+                        format!("`{}` cannot be indexed by `number`", self.a.show(other)),
+                    );
+                    Ty::Never
+                }
+            },
             other => {
                 self.err(span, format!("`{}` is not a set of property names", self.a.show(other)));
                 Ty::Never
@@ -2631,6 +2657,24 @@ impl<'a> Infer<'a> {
             // holds. A function, whether it was declared here, bound to a
             // `const`, or imported from a node module, which is what
             // `Parameters<typeof styleText>` asks about.
+            // `this` in a type position, which is what a fluent method
+            // returns: `add(k: number): this`. The answer is the class the
+            // member belongs to.
+            //
+            // Monomorphic, so a subclass calling an inherited one gets the
+            // class that declared it rather than its own. That refuses a
+            // program TypeScript accepts and never answers a wrong one, which
+            // is the trade the contract asks for.
+            TSType::TSThisType(t) => {
+                let of = self.defining_class.clone().or_else(|| self.cur_class.clone());
+                match of {
+                    Some(c) => Ty::Class(c),
+                    None => {
+                        self.err(t.span, "`this` is a type only inside a class");
+                        Ty::Num
+                    }
+                }
+            }
             TSType::TSTypeQuery(q) => {
                 let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name else {
                     self.err(q.span, "`typeof` here takes a plain name");
@@ -2691,6 +2735,25 @@ impl<'a> Infer<'a> {
                         }
                     }
                     Ty::Dict(_) | Ty::Map(..) => Ty::Str,
+                    // A tuple's and an array's keys are `number`, every index
+                    // as a literal, `"length"`, and the name of every array
+                    // method. There is no type here that is all of those, and
+                    // answering the indices alone would be wrong where it
+                    // matters most: a homomorphic mapped type over a tuple
+                    // maps its elements and stays a tuple, and one built from
+                    // three field names is a layout instead.
+                    other @ (Ty::Tuple(_) | Ty::Array(_) | Ty::TypedArray(_)) => {
+                        let shown = self.a.show(other).to_string();
+                        self.err(
+                            o.span,
+                            format!(
+                                "`keyof` of `{shown}` is `number`, every index, `length` \
+                                 and every array method, which is not one type here; \
+                                 `{shown}[number]` is what it holds"
+                            ),
+                        );
+                        Ty::Never
+                    }
                     other => {
                         self.err(o.span, format!("`keyof` needs an object, got `{}`", self.a.show(other)));
                         Ty::Never
@@ -3484,6 +3547,25 @@ impl<'a> Infer<'a> {
             // vtable holds null and only a subclass that writes one makes the
             // class instantiable.
             let mut abstract_members: Vec<VSlot> = Vec::new();
+            let saved_defining = self.defining_class.replace(name.to_string());
+            // A method declared without a body beside one that has a body is
+            // an overload signature, not an abstract member: the set says
+            // which calls the name accepts and the body is what runs. A class
+            // with no body for the name at all is abstract in the usual way.
+            let implemented: HashSet<String> = class
+                .body
+                .body
+                .iter()
+                .filter_map(|el| match el {
+                    ClassElement::MethodDefinition(m)
+                        if m.kind == MethodDefinitionKind::Method
+                            && m.value.body.is_some() =>
+                    {
+                        field_name(&m.key)
+                    }
+                    _ => None,
+                })
+                .collect();
             for el in &class.body.body {
                 match el {
                     ClassElement::PropertyDefinition(p) => {
@@ -3658,6 +3740,22 @@ impl<'a> Infer<'a> {
                                 }
                                 let n = params.len();
                                 if f.body.is_none() {
+                                    if implemented.contains(&mname) {
+                                        // An overload signature. Recorded as a
+                                        // call shape the member accepts; the
+                                        // implementation registers the member.
+                                        let over = Overload {
+                                            params: params.clone(),
+                                            min_args: required_args(&f.params),
+                                            ret: ret.clone(),
+                                        };
+                                        self.a
+                                            .overloads
+                                            .entry(format!("{name}.{mname}"))
+                                            .or_default()
+                                            .push(over);
+                                        continue;
+                                    }
                                     abstract_members.push(VSlot::Method(mname.clone()));
                                 }
                                 methods.insert(
@@ -3728,6 +3826,7 @@ impl<'a> Infer<'a> {
                     _ => self.err(el.span(), "unsupported class element"),
                 }
             }
+            self.defining_class = saved_defining;
             // A declared class says what it holds. A `.js` writes its fields
             // in the constructor rather than declaring them, so `this.count`
             // has nothing next to it to carry a type and the declaration's own
