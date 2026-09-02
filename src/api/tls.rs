@@ -49,13 +49,29 @@ members! {
         prop rootCertificates() -> [Str] =
             Lower::Rt("ts_tls_root_certificates", &[]);
 
-        // Declared and not built. Node's server is an `EventEmitter` whose
-        // `secureConnection` event carries the socket, which is the shape the
-        // module docstring says this does not take; the other two take a
-        // certificate object, and the whole certificate is not a value here.
-        opt0 createServer(Opts, Str) -> _ = Lower::Todo;
-        fn checkServerIdentity(Str, Str) -> Str = Lower::Todo;
-        fn createSecurePair(Str) -> Str = Lower::Todo;
+        // Node's server is an `EventEmitter` whose `secureConnection` event
+        // carries the socket, which is the shape the module docstring says
+        // this does not take. `listen` and `accept` above are the same server
+        // with the promise shape, and `https.createServer` is the event-shaped
+        // one for the protocol anybody writing this actually wants.
+        opt0 createServer(Opts, Str) -> _ = Lower::Refused(
+            "node's `tls.createServer` answers an `EventEmitter` whose \
+             `secureConnection` event carries the socket; `tls.listen` and \
+             `server.accept(context)` are that server with the promise shape \
+             this module takes, and `https.createServer` is the event-shaped \
+             one over HTTP");
+        // The hostname check the handshake already did, as a function a
+        // program can run again over a certificate it has in hand.
+        fn checkServerIdentity(Str, Opts) -> _ from identity_ty =
+            Lower::Custom(crate::build::lower::tls::check_server_identity);
+        // Deprecated in node itself since 0.11, and what it wrapped was
+        // OpenSSL's BIO pair: a TLS session over a pair of memory buffers
+        // rather than a socket. Nothing here has the shape to hand one back.
+        fn createSecurePair(Str) -> Str = Lower::Refused(
+            "node deprecated this in 0.11 and documents `tls.TLSSocket` in its \
+             place. It wrapped a BIO pair, which is a session over two memory \
+             buffers rather than over a socket, and `tls.connect` is the \
+             socket one");
     }
 
     "tls.Server.prototype" {
@@ -105,19 +121,39 @@ members! {
         // handshake and empty where the peer issued no ticket.
         fn getSession() -> Buffer = Lower::Rt("ts_tls_get_session", &[Recv]);
 
-        // Declared and not built. `getPeerCertificate` answers an object of
-        // eighteen fields, several of which are certificates themselves, and
-        // no one record can be that; the two lines of it a program reads are
-        // properties above. Renegotiation does not exist in TLS 1.3 and this
-        // build's floor is 1.2, so the name would only ever refuse.
-        fn getPeerCertificate(Bool) -> _ = Lower::Todo;
-        fn renegotiate(Opts, Str) -> Bool = Lower::Todo;
+        // The peer's certificate, which is nineteen fields. The note this
+        // replaces said no record could hold them because the field set
+        // differed per algorithm; measured against node it does not. Every one
+        // of the nineteen is an own key on every certificate, in one order,
+        // and what differs is the values: `modulus` and `exponent` are strings
+        // for an RSA key and undefined for an EC one, `asn1Curve` and
+        // `nistCurve` the other way round. So one interned shape is exact.
+        //
+        // Not a record, for the reason `http2.getDefaultSettings` is not: `ca`
+        // is a boolean and a record's fields are every one eight bytes. The
+        // shape is interned at the call and built in the lowering, a field at
+        // a time, so a program that reads one field links one accessor.
+        opt0 getPeerCertificate(Bool) -> _ from peer_cert_ty =
+            Lower::Custom(crate::build::lower::tls::peer_certificate);
+        // Renegotiation does not exist in TLS 1.3, and where 1.2 is negotiated
+        // it is the attack surface RFC 7627 and RFC 5746 were both written
+        // about. Node's own answers false and does nothing on a 1.3 session.
+        fn renegotiate(Opts, Str) -> Bool = Lower::Refused(
+            "TLS 1.3 removed renegotiation and 1.2 is this build's floor, so the \
+             name has nothing to do on a session that got that far. A new \
+             session is `tls.connect` again; a new key on the same one is what \
+             1.3 does by itself");
     }
 
     "SecureContext.prototype" {
         // Nothing to ask a context: it is what a connection is made from and
-        // holds no state a program can see. Declared so the surface names it.
-        prop options() -> _ = Lower::Todo;
+        // holds no state a program can see. Node's own answers the object that
+        // was passed to `createSecureContext`, which is the argument the
+        // program still has.
+        prop options() -> _ = Lower::Refused(
+            "a secure context here holds no state a program can read: it is what \
+             a connection is made from. Node answers the object that was passed \
+             to `createSecureContext`, which is the object the caller wrote");
     }
 }
 
@@ -192,4 +228,181 @@ fn connect_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     }
     check_options(r, 2, "connect")?;
     Ok(Ty::Promise(Box::new(Ty::TlsSocket)))
+}
+
+/// The nineteen fields node's `getPeerCertificate()` answers, in node's own
+/// enumeration order, which is what `console.log` and `JSON.stringify` print.
+///
+/// Every one is an own key on every certificate. What differs per algorithm is
+/// the value: `modulus` and `exponent` are strings for an RSA key and
+/// undefined for an EC one, `asn1Curve` and `nistCurve` the reverse. A field
+/// that can be undefined is what gives the layout a presence word, and every
+/// bit of it is set here, because node writes all nineteen keys whether or not
+/// the value is undefined and `Object.keys` lists them.
+pub const CERT_FIELDS: &[(&str, CertField)] = &[
+    ("subject", CertField::Name),
+    ("issuer", CertField::Name),
+    ("subjectaltname", CertField::Str),
+    ("infoAccess", CertField::Access),
+    ("ca", CertField::Bool),
+    ("modulus", CertField::OptStr),
+    ("exponent", CertField::OptStr),
+    ("pubkey", CertField::Bytes),
+    ("bits", CertField::Num),
+    ("valid_from", CertField::Str),
+    ("valid_to", CertField::Str),
+    ("fingerprint", CertField::Str),
+    ("fingerprint256", CertField::Str),
+    ("fingerprint512", CertField::Str),
+    ("ext_key_usage", CertField::Strs),
+    ("serialNumber", CertField::Str),
+    ("raw", CertField::Bytes),
+    ("asn1Curve", CertField::OptStr),
+    ("nistCurve", CertField::OptStr),
+];
+
+/// What one of those nineteen holds.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CertField {
+    Str,
+    /// A string for one kind of key and undefined for the other.
+    OptStr,
+    Num,
+    Bool,
+    /// The DER, as the `Buffer` node hands over.
+    Bytes,
+    /// `ext_key_usage`, which is the OIDs as dotted numbers.
+    Strs,
+    /// A distinguished name: a null-prototype object whose values are a string,
+    /// or an array of them where the name carried the attribute twice. That is
+    /// `querystring.parse`'s rule and `unknown` is the same encoding.
+    Name,
+    /// `infoAccess`, whose values are always arrays.
+    Access,
+}
+
+impl CertField {
+    pub fn ty(self) -> Ty {
+        match self {
+            CertField::Str => Ty::Str,
+            CertField::OptStr => Ty::Opt(Box::new(Ty::Str), crate::ty::Nullish::UNDEF),
+            CertField::Num => Ty::Num,
+            CertField::Bool => Ty::Bool,
+            CertField::Bytes => Ty::TypedArray(crate::ty::Prim::U8B),
+            CertField::Strs => Ty::Array(Box::new(Ty::Str)),
+            CertField::Name => Ty::Dict(Box::new(Ty::Unknown)),
+            CertField::Access => Ty::Dict(Box::new(Ty::Array(Box::new(Ty::Str)))),
+        }
+    }
+
+    /// The helper that answers it, and the extra argument where it takes one.
+    pub fn helper(self, name: &str) -> (&'static str, Option<f64>) {
+        match name {
+            "subject" => ("ts_tls_cert_subject", None),
+            "issuer" => ("ts_tls_cert_issuer", None),
+            "subjectaltname" => ("ts_tls_cert_altname", None),
+            "infoAccess" => ("ts_tls_cert_info_access", None),
+            "ca" => ("ts_tls_cert_ca", None),
+            "modulus" => ("ts_tls_cert_modulus", None),
+            "exponent" => ("ts_tls_cert_exponent", None),
+            "pubkey" => ("ts_tls_cert_pubkey", None),
+            "bits" => ("ts_tls_cert_bits", None),
+            "valid_from" => ("ts_tls_cert_valid_from", None),
+            "valid_to" => ("ts_tls_cert_valid_to", None),
+            "fingerprint" => ("ts_tls_cert_fingerprint", Some(1.0)),
+            "fingerprint256" => ("ts_tls_cert_fingerprint", Some(256.0)),
+            "fingerprint512" => ("ts_tls_cert_fingerprint", Some(512.0)),
+            "ext_key_usage" => ("ts_tls_cert_ext_key_usage", None),
+            "serialNumber" => ("ts_tls_cert_serial", None),
+            "raw" => ("ts_tls_cert_raw", None),
+            "asn1Curve" => ("ts_tls_cert_asn1_curve", None),
+            "nistCurve" => ("ts_tls_cert_nist_curve", None),
+            _ => ("", None),
+        }
+    }
+}
+
+/// The shape `getPeerCertificate` answers, interned at the call.
+///
+/// The `detailed` argument is refused rather than ignored. Node's detailed form
+/// adds `issuerCertificate`, which is a certificate holding a certificate up to
+/// a self-signed one that points at itself, and a shape that contains itself is
+/// not a type this compiler has. Answering the flat object for both would be a
+/// program silently missing the chain it asked for.
+fn peer_cert_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    use crate::infer::Field;
+    use crate::ty::Repr;
+    // `detailed` decides the *field set*, so it has to be readable here and not
+    // only at run time. `false` is this object; `true` adds `issuerCertificate`
+    // and is refused; a boolean whose value is not written out is refused
+    // because the answer's type would depend on it.
+    match r.args().first().map(Ty::inner) {
+        None | Some(Ty::BoolLit(false)) => {}
+        Some(Ty::BoolLit(true)) => {
+            return Err(
+                "`getPeerCertificate(true)` adds `issuerCertificate`, which is a \
+                 certificate holding a certificate up to a self-signed one that \
+                 points at itself, and a shape that contains itself is not a type \
+                 this compiler has. `getPeerCertificate()` is the flat object"
+                    .into(),
+            )
+        }
+        Some(Ty::Bool) => {
+            return Err(
+                "`getPeerCertificate`'s argument decides which fields the answer \
+                 has, so it has to be written out as `true` or `false` rather than \
+                 computed: a type cannot depend on a value this one only learns \
+                 while it runs"
+                    .into(),
+            )
+        }
+        Some(other) => {
+            return Err(format!("`getPeerCertificate` takes a boolean, and this is a `{other}`"))
+        }
+    }
+    let fields = CERT_FIELDS
+        .iter()
+        .map(|(n, f)| Field { name: (*n).into(), ty: f.ty(), repr: Repr::F64 })
+        .collect();
+    Ok(Ty::Shape(r.intern_shape(fields)))
+}
+
+/// `checkServerIdentity(host, cert)`, whose second argument is the object
+/// `getPeerCertificate()` answers.
+///
+/// The rule is here for the reason every `Opts` here has one: a member
+/// declaring one and having no rule has its argument checked against
+/// `unknown`, which widens the object and everything in it, and the lowering
+/// reads two of its fields.
+///
+/// Node answers `undefined` where the name matches and an `Error` carrying the
+/// reason where it does not, which is what `if (err) throw err` is written
+/// against, so this answers the same two.
+fn identity_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => {}
+        Some(other) => {
+            return Err(format!("`checkServerIdentity` takes a host, and this is a `{other}`"))
+        }
+        None => return Err("`checkServerIdentity` needs a host".into()),
+    }
+    let Some(arg) = r.args().get(1) else {
+        return Err("`checkServerIdentity` needs the certificate".into());
+    };
+    let Ty::Shape(i) = arg.inner() else {
+        return Err(format!(
+            "`checkServerIdentity` takes the object `getPeerCertificate()` answers, \
+             and this is a `{arg}`"
+        ));
+    };
+    let fields = r.fields_of(*i);
+    for want in ["subjectaltname", "subject"] {
+        if !fields.iter().any(|f| f.name == want) {
+            return Err(format!(
+                "`checkServerIdentity` reads the certificate's `{want}`, and this \
+                 object has none: `getPeerCertificate()` is what answers one"
+            ));
+        }
+    }
+    Ok(Ty::Opt(Box::new(Ty::Class("Error".into())), crate::ty::Nullish::UNDEF))
 }

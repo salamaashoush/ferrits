@@ -741,7 +741,7 @@ mod string_decoder;
 mod symbol;
 mod temporal;
 mod text;
-mod tls;
+pub mod tls;
 mod tty;
 mod tui;
 mod url;

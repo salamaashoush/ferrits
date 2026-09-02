@@ -647,6 +647,420 @@ static TsString *peer_name(TsWatch *w, int issuer) {
 TsString *ts_tls_peer_subject(TsWatch *w) { return peer_name(w, 0); }
 TsString *ts_tls_peer_issuer(TsWatch *w) { return peer_name(w, 1); }
 
+// ------------------------------------------------- the whole certificate
+//
+// `getPeerCertificate()`, which is nineteen fields. The note this replaces
+// said no one record could hold them because the field set differed per
+// algorithm, and that is not what node does: every one of the nineteen is an
+// own key on every certificate, in one order, and what differs is the values.
+// `modulus` and `exponent` are a string for an RSA key and undefined for an
+// EC one; `asn1Curve` and `nistCurve` are the other way round. So one interned
+// shape is exact, and `src/build/lower/tls.rs` builds it a field at a time.
+//
+// A record could still not be it: `ca` is a boolean and a record's fields are
+// every one eight bytes. That is why the shape is interned at the call, which
+// is what `http2.getDefaultSettings` already does.
+//
+// Every accessor here takes the socket and gives its certificate reference
+// back. `SSL_get_peer_certificate` hands one over, and a program reading
+// nineteen fields would otherwise leak nineteen certificates a connection.
+
+// A string out of a run of bytes. `tsi_str_alloc` takes a block from the bump
+// allocator and `tsi_str_own` one from `malloc`, and handing the wrong one
+// over is a free of memory the allocator never gave.
+static TsString *str_of(const char *p, size_t n) {
+  char *buf = tsi_bump_k(n + 1, TS_K_STR_DATA);
+  memcpy(buf, p, n);
+  buf[n] = '\0';
+  return tsi_str_alloc(buf, (int64_t)n);
+}
+
+static void *unk_bare(void *p) { return (void *)((uintptr_t)p & ~(uintptr_t)7); }
+
+static int unk_slot(void *p) {
+  return p ? tsi_unknown_slot[(uintptr_t)p & 7] : TSI_UNK_NULL;
+}
+
+static X509 *peer_cert(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  return t ? SSL_get_peer_certificate(t->ssl) : NULL;
+}
+
+// Node writes a name's attributes short where OpenSSL has a short name for the
+// OID and as the dotted numbers where it does not, which is `OBJ_obj2txt`'s
+// own pair of modes.
+static void name_key(X509_NAME_ENTRY *e, char *out, size_t n) {
+  ASN1_OBJECT *obj = X509_NAME_ENTRY_get_object(e);
+  int nid = OBJ_obj2nid(obj);
+  const char *sn = nid == NID_undef ? NULL : OBJ_nid2sn(nid);
+  if (sn) {
+    snprintf(out, n, "%s", sn);
+  } else {
+    OBJ_obj2txt(out, (int)n, obj, 1);
+  }
+}
+
+// One attribute into the map, as a string the first time and as an array the
+// second: a distinguished name may carry two of the same attribute, and node
+// turns the value into an array when it sees the repeat. That is the same rule
+// `querystring.parse` has for a repeated key, and the same encoding under it.
+static void name_add(TsMap *m, TsString *key, TsString *value) {
+  uint64_t *slot = ts_map_slot(m, 0, key);
+  if (!slot) {
+    slot = ts_map_insert(m, 0, key);
+    void *tagged = tsi_unknown(value, TSI_UNK_STR);
+    memcpy(slot, &tagged, 8);
+    return;
+  }
+  void *held;
+  memcpy(&held, slot, 8);
+  if (unk_slot(held) == TSI_UNK_ARR) {
+    TsArray *a = unk_bare(held);
+    void **cell = ts_array_push_slot(a);
+    void *tagged = tsi_unknown(value, TSI_UNK_STR);
+    memcpy(cell, &tagged, 8);
+    return;
+  }
+  TsArray *a = ts_array_new(8, 0, tsi_unknown_ops);
+  void **first = ts_array_push_slot(a);
+  memcpy(first, &held, 8);
+  void **second = ts_array_push_slot(a);
+  void *tagged = tsi_unknown(value, TSI_UNK_STR);
+  memcpy(second, &tagged, 8);
+  void *arr = tsi_unknown(a, TSI_UNK_ARR);
+  memcpy(slot, &arr, 8);
+}
+
+static TsMap *name_map(X509_NAME *nm) {
+  TsMap *m = ts_map_new(1, NULL, tsi_unknown_ops);
+  // Node prints one of these as `[Object: null prototype] { ... }` and a
+  // program can see the difference, so the bit is set rather than guessed.
+  tsi_map_null_proto(m);
+  if (!nm) return m;
+  for (int i = 0; i < X509_NAME_entry_count(nm); i++) {
+    X509_NAME_ENTRY *e = X509_NAME_get_entry(nm, i);
+    char kbuf[128];
+    name_key(e, kbuf, sizeof kbuf);
+    ASN1_STRING *v = X509_NAME_ENTRY_get_data(e);
+    unsigned char *utf8 = NULL;
+    int n = ASN1_STRING_to_UTF8(&utf8, v);
+    if (n < 0) continue;
+    TsString *key = ts_str_new_lit(kbuf);
+    TsString *val = str_of((const char *)utf8, (size_t)n);
+    OPENSSL_free(utf8);
+    name_add(m, key, val);
+    ts_str_drop(key);
+  }
+  return m;
+}
+
+TsMap *ts_tls_cert_subject(TsWatch *w) {
+  X509 *x = peer_cert(w);
+  TsMap *m = name_map(x ? X509_get_subject_name(x) : NULL);
+  if (x) X509_free(x);
+  return m;
+}
+
+TsMap *ts_tls_cert_issuer(TsWatch *w) {
+  X509 *x = peer_cert(w);
+  TsMap *m = name_map(x ? X509_get_issuer_name(x) : NULL);
+  if (x) X509_free(x);
+  return m;
+}
+
+// `subjectaltname`, which node writes as one string of comma-separated
+// `TYPE:value` pairs rather than as a list, and which is `GENERAL_NAME_print`
+// through a memory BIO: the type prefixes are that printer's own words.
+TsString *ts_tls_cert_altname(TsWatch *w) {
+  X509 *x = peer_cert(w);
+  if (!x) return ts_str_new_lit("");
+  GENERAL_NAMES *names =
+      X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL);
+  if (!names) {
+    X509_free(x);
+    return ts_str_new_lit("");
+  }
+  BIO *bio = BIO_new(BIO_s_mem());
+  for (size_t i = 0; i < sk_GENERAL_NAME_num(names); i++) {
+    if (i) BIO_write(bio, ", ", 2);
+    GENERAL_NAME_print(bio, sk_GENERAL_NAME_value(names, i));
+  }
+  const uint8_t *data = NULL;
+  size_t len = 0;
+  BIO_mem_contents(bio, &data, &len);
+  TsString *out = str_of((const char *)data, len);
+  BIO_free(bio);
+  GENERAL_NAMES_free(names);
+  X509_free(x);
+  return out;
+}
+
+// `infoAccess`, whose keys are the method's name and the location's type joined
+// by " - " and whose values are always arrays: node makes an array on the first
+// sighting here rather than on the second, which is the one place it differs
+// from the name maps above.
+TsMap *ts_tls_cert_info_access(TsWatch *w) {
+  TsMap *m = ts_map_new(1, NULL, &ts_elem_array);
+  tsi_map_null_proto(m);
+  X509 *x = peer_cert(w);
+  if (!x) return m;
+  AUTHORITY_INFO_ACCESS *aia =
+      X509_get_ext_d2i(x, NID_info_access, NULL, NULL);
+  if (!aia) {
+    X509_free(x);
+    return m;
+  }
+  for (size_t i = 0; i < sk_ACCESS_DESCRIPTION_num(aia); i++) {
+    ACCESS_DESCRIPTION *ad = sk_ACCESS_DESCRIPTION_value(aia, i);
+    char method[128];
+    OBJ_obj2txt(method, sizeof method, ad->method, 0);
+    BIO *bio = BIO_new(BIO_s_mem());
+    GENERAL_NAME_print(bio, ad->location);
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    BIO_mem_contents(bio, &data, &len);
+    // `GENERAL_NAME_print` writes `URI:http://...`, and node splits that at
+    // the first colon: the type joins the method in the key and the rest is
+    // the value.
+    size_t cut = 0;
+    while (cut < len && data[cut] != ':') cut++;
+    char kbuf[256];
+    if (cut < len) {
+      snprintf(kbuf, sizeof kbuf, "%s - %.*s", method, (int)cut,
+               (const char *)data);
+    } else {
+      snprintf(kbuf, sizeof kbuf, "%s", method);
+    }
+    TsString *val = cut < len ? str_of((const char *)data + cut + 1, len - cut - 1)
+                              : ts_str_new_lit("");
+    BIO_free(bio);
+    TsString *key = ts_str_new_lit(kbuf);
+    uint64_t *slot = ts_map_slot(m, 0, key);
+    if (!slot) slot = ts_map_insert(m, 0, key);
+    TsArray *a;
+    memcpy(&a, slot, 8);
+    if (!a) {
+      a = ts_array_new(8, 0, &ts_elem_str);
+      memcpy(slot, &a, 8);
+    }
+    void **cell = ts_array_push_slot(a);
+    memcpy(cell, &val, 8);
+    ts_str_drop(key);
+  }
+  AUTHORITY_INFO_ACCESS_free(aia);
+  X509_free(x);
+  return m;
+}
+
+int32_t ts_tls_cert_ca(TsWatch *w) {
+  X509 *x = peer_cert(w);
+  if (!x) return 0;
+  int ca = X509_check_ca(x) > 0;
+  X509_free(x);
+  return ca;
+}
+
+// The public key, as node reports it: the modulus and exponent for RSA, the
+// curve's two names for EC, the DER of the key itself and its size in bits.
+// Each answers null where the key is of the other kind, which is the undefined
+// node puts there.
+static EVP_PKEY *peer_key(TsWatch *w, X509 **out) {
+  X509 *x = peer_cert(w);
+  *out = x;
+  return x ? X509_get_pubkey(x) : NULL;
+}
+
+TsString *ts_tls_cert_modulus(TsWatch *w) {
+  X509 *x = NULL;
+  EVP_PKEY *k = peer_key(w, &x);
+  TsString *out = NULL;
+  const RSA *rsa = k ? EVP_PKEY_get0_RSA(k) : NULL;
+  if (rsa) {
+    char *hex = BN_bn2hex(RSA_get0_n(rsa));
+    if (hex) {
+      for (char *p = hex; *p; p++) {
+        if (*p >= 'a' && *p <= 'f') *p = (char)(*p - 'a' + 'A');
+      }
+      out = ts_str_new_lit(hex);
+      OPENSSL_free(hex);
+    }
+  }
+  if (k) EVP_PKEY_free(k);
+  if (x) X509_free(x);
+  return out;
+}
+
+// Node writes the exponent as `0x` and the hex with no leading zero, which is
+// `0x10001` for the usual one rather than `0x010001`.
+TsString *ts_tls_cert_exponent(TsWatch *w) {
+  X509 *x = NULL;
+  EVP_PKEY *k = peer_key(w, &x);
+  TsString *out = NULL;
+  const RSA *rsa = k ? EVP_PKEY_get0_RSA(k) : NULL;
+  if (rsa) {
+    char *hex = BN_bn2hex(RSA_get0_e(rsa));
+    if (hex) {
+      const char *p = hex;
+      while (p[0] == '0' && p[1]) p++;
+      char buf[160];
+      snprintf(buf, sizeof buf, "0x%s", p);
+      for (char *q = buf + 2; *q; q++) {
+        if (*q >= 'A' && *q <= 'F') *q = (char)(*q - 'A' + 'a');
+      }
+      out = ts_str_new_lit(buf);
+      OPENSSL_free(hex);
+    }
+  }
+  if (k) EVP_PKEY_free(k);
+  if (x) X509_free(x);
+  return out;
+}
+
+static TsString *curve_name(TsWatch *w, int nist) {
+  X509 *x = NULL;
+  EVP_PKEY *k = peer_key(w, &x);
+  TsString *out = NULL;
+  const EC_KEY *ec = k ? EVP_PKEY_get0_EC_KEY(k) : NULL;
+  if (ec) {
+    const EC_GROUP *g = EC_KEY_get0_group(ec);
+    int nid = g ? EC_GROUP_get_curve_name(g) : NID_undef;
+    const char *name =
+        nid == NID_undef ? NULL : (nist ? EC_curve_nid2nist(nid) : OBJ_nid2sn(nid));
+    if (name) out = ts_str_new_lit(name);
+  }
+  if (k) EVP_PKEY_free(k);
+  if (x) X509_free(x);
+  return out;
+}
+
+TsString *ts_tls_cert_asn1_curve(TsWatch *w) { return curve_name(w, 0); }
+TsString *ts_tls_cert_nist_curve(TsWatch *w) { return curve_name(w, 1); }
+
+double ts_tls_cert_bits(TsWatch *w) {
+  X509 *x = NULL;
+  EVP_PKEY *k = peer_key(w, &x);
+  double bits = k ? (double)EVP_PKEY_bits(k) : 0;
+  if (k) EVP_PKEY_free(k);
+  if (x) X509_free(x);
+  return bits;
+}
+
+// `pubkey`, which is the key's own DER and not the certificate's: node writes
+// the SubjectPublicKeyInfo's key bytes, which for an EC key is the point.
+TsArray *ts_tls_cert_pubkey(TsWatch *w) {
+  X509 *x = NULL;
+  EVP_PKEY *k = peer_key(w, &x);
+  uint8_t *der = NULL;
+  int n = k ? i2d_PublicKey(k, &der) : 0;
+  TsArray *a = ts_array_new(1, n > 0 ? n : 0, NULL);
+  if (n > 0) memcpy(a->data, der, (size_t)n);
+  if (der) OPENSSL_free(der);
+  if (k) EVP_PKEY_free(k);
+  if (x) X509_free(x);
+  return a;
+}
+
+TsArray *ts_tls_cert_raw(TsWatch *w) {
+  X509 *x = peer_cert(w);
+  uint8_t *der = NULL;
+  int n = x ? i2d_X509(x, &der) : 0;
+  TsArray *a = ts_array_new(1, n > 0 ? n : 0, NULL);
+  if (n > 0) memcpy(a->data, der, (size_t)n);
+  if (der) OPENSSL_free(der);
+  if (x) X509_free(x);
+  return a;
+}
+
+// `valid_from` and `valid_to`, in the words OpenSSL's own printer uses:
+// `Jul 29 22:10:08 2026 GMT`. Node reads the same printer, which is why the
+// month is abbreviated and the day is space-padded.
+static TsString *cert_time(TsWatch *w, int to) {
+  X509 *x = peer_cert(w);
+  if (!x) return ts_str_new_lit("");
+  BIO *bio = BIO_new(BIO_s_mem());
+  ASN1_TIME_print(bio, to ? X509_get0_notAfter(x) : X509_get0_notBefore(x));
+  const uint8_t *data = NULL;
+  size_t len = 0;
+  BIO_mem_contents(bio, &data, &len);
+  TsString *out = str_of((const char *)data, len);
+  BIO_free(bio);
+  X509_free(x);
+  return out;
+}
+
+TsString *ts_tls_cert_valid_from(TsWatch *w) { return cert_time(w, 0); }
+TsString *ts_tls_cert_valid_to(TsWatch *w) { return cert_time(w, 1); }
+
+// The three fingerprints, which are a digest of the certificate's DER written
+// as upper-case hex with a colon between the bytes.
+TsString *ts_tls_cert_fingerprint(TsWatch *w, double bits) {
+  X509 *x = peer_cert(w);
+  if (!x) return ts_str_new_lit("");
+  const EVP_MD *md = bits == 512   ? EVP_sha512()
+                     : bits == 256 ? EVP_sha256()
+                                   : EVP_sha1();
+  uint8_t out[EVP_MAX_MD_SIZE];
+  unsigned n = 0;
+  X509_digest(x, md, out, &n);
+  X509_free(x);
+  char buf[EVP_MAX_MD_SIZE * 3];
+  static const char HEX[] = "0123456789ABCDEF";
+  for (unsigned i = 0; i < n; i++) {
+    if (i) buf[i * 3 - 1] = ':';
+    buf[i * 3] = HEX[out[i] >> 4];
+    buf[i * 3 + 1] = HEX[out[i] & 15];
+  }
+  return str_of(buf, n ? (size_t)(n * 3 - 1) : 0);
+}
+
+// `serialNumber`, which node writes as upper-case hex with no separators and
+// with the leading zero a signed integer's first byte carries.
+// `i2s_ASN1_INTEGER` writes the same digits with an `0x` in front and in lower
+// case, so this is that string with the prefix dropped and the letters raised
+// rather than a second conversion.
+TsString *ts_tls_cert_serial(TsWatch *w) {
+  X509 *x = peer_cert(w);
+  if (!x) return ts_str_new_lit("");
+  char *hex = i2s_ASN1_INTEGER(NULL, X509_get_serialNumber(x));
+  const char *p = hex ? hex : "";
+  if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+  char buf[128];
+  size_t n = strlen(p);
+  if (n >= sizeof buf) n = sizeof buf - 1;
+  for (size_t i = 0; i < n; i++) {
+    char c = p[i];
+    buf[i] = (c >= 'a' && c <= 'f') ? (char)(c - 'a' + 'A') : c;
+  }
+  TsString *out = str_of(buf, n);
+  if (hex) OPENSSL_free(hex);
+  X509_free(x);
+  return out;
+}
+
+// `ext_key_usage`, as the dotted OIDs rather than the names: node writes the
+// numbers here even where OpenSSL has a short name, which is the opposite of
+// what it does for a name's attributes.
+TsArray *ts_tls_cert_ext_key_usage(TsWatch *w) {
+  TsArray *a = ts_array_new(8, 0, &ts_elem_str);
+  X509 *x = peer_cert(w);
+  if (!x) return a;
+  EXTENDED_KEY_USAGE *eku = X509_get_ext_d2i(x, NID_ext_key_usage, NULL, NULL);
+  if (!eku) {
+    X509_free(x);
+    return a;
+  }
+  for (size_t i = 0; i < sk_ASN1_OBJECT_num(eku); i++) {
+    char buf[128];
+    OBJ_obj2txt(buf, sizeof buf, sk_ASN1_OBJECT_value(eku, i), 1);
+    TsString *s = ts_str_new_lit(buf);
+    void **cell = ts_array_push_slot(a);
+    memcpy(cell, &s, 8);
+  }
+  EXTENDED_KEY_USAGE_free(eku);
+  X509_free(x);
+  return a;
+}
+
 // ------------------------------------------------------------- the anchors
 
 // The roots this build trusts, as the PEM texts they are stored in.
@@ -727,4 +1141,100 @@ TsArray *ts_tls_get_session(TsWatch *w) {
   OPENSSL_free(der);
   SSL_SESSION_free(sess);
   return out;
+}
+
+// `tls.checkServerIdentity(host, cert)`, which is RFC 6125 section 6.4 as node
+// implements it: the subject alternative names decide, and the subject's
+// common name is read only where the certificate carried no DNS name at all.
+//
+// The wildcard rule is the narrow one and not a glob. A leading `*.` matches
+// exactly one label, so `*.example.com` covers `a.example.com` and neither
+// `example.com` nor `a.b.example.com`, and a `*` anywhere but at the front of
+// the leftmost label is not a wildcard. That is what stops a certificate for
+// `*.com` standing for the internet.
+static int host_label_eq(const char *a, size_t an, const char *b, size_t bn) {
+  if (an != bn) return 0;
+  for (size_t i = 0; i < an; i++) {
+    char x = a[i], y = b[i];
+    if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+    if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+    if (x != y) return 0;
+  }
+  return 1;
+}
+
+static int host_matches(const char *host, size_t hn, const char *pat, size_t pn) {
+  if (pn > 2 && pat[0] == '*' && pat[1] == '.') {
+    // One label, and the host must have one to give: the wildcard stands for
+    // a label that is there rather than for nothing.
+    const char *dot = memchr(host, '.', hn);
+    if (!dot) return 0;
+    size_t head = (size_t)(dot - host);
+    if (head == 0) return 0;
+    return host_label_eq(dot + 1, hn - head - 1, pat + 2, pn - 2);
+  }
+  return host_label_eq(host, hn, pat, pn);
+}
+
+// The `DNS:` entries of a `subjectaltname` string, which is the form
+// `getPeerCertificate` answers rather than a list: node checks the same string.
+static int alt_has(const char *alt, size_t an, const char *host, size_t hn,
+                   int *saw_dns) {
+  size_t i = 0;
+  while (i < an) {
+    size_t j = i;
+    while (j < an && !(alt[j] == ',' && j + 1 < an && alt[j + 1] == ' ')) j++;
+    size_t len = j - i;
+    if (len > 4 && memcmp(alt + i, "DNS:", 4) == 0) {
+      *saw_dns = 1;
+      if (host_matches(host, hn, alt + i + 4, len - 4)) return 1;
+    } else if (len > 3 && memcmp(alt + i, "IP:", 3) == 0) {
+      *saw_dns = 1;
+      if (host_label_eq(host, hn, alt + i + 3, len - 3)) return 1;
+    }
+    i = j + 2;
+  }
+  return 0;
+}
+
+void *ts_tls_check_identity(TsString *host, TsString *alt, TsMap *subject) {
+  const char *h = tsi_bytes(host);
+  size_t hn = (size_t)host->len;
+  int saw_dns = 0;
+  if (alt && alt->len && alt_has(tsi_bytes(alt), (size_t)alt->len, h, hn, &saw_dns)) {
+    return NULL;
+  }
+  // The common name, and only where no DNS name was offered. A certificate
+  // that carries alternative names has said what it is for, and reading the
+  // subject as well is the fallback RFC 6125 deprecates and node keeps for
+  // certificates that predate it.
+  if (!saw_dns && subject) {
+    TsString *cn = ts_str_new_lit("CN");
+    uint64_t *slot = ts_map_slot(subject, 0, cn);
+    ts_str_drop(cn);
+    if (slot) {
+      void *held;
+      memcpy(&held, slot, 8);
+      if (unk_slot(held) == TSI_UNK_STR) {
+        TsString *v = unk_bare(held);
+        if (host_matches(h, hn, tsi_bytes(v), (size_t)v->len)) return NULL;
+      }
+    }
+  }
+  // Node's own words, which a program compares against or prints. The
+  // undefined above is the null pointer, which is how a helper answering
+  // `T | undefined` spells the absence.
+  char msg[512];
+  if (alt && alt->len) {
+    snprintf(msg, sizeof msg,
+             "Hostname/IP does not match certificate's altnames: Host: %s. is "
+             "not in the cert's altnames: %s",
+             h, tsi_bytes(alt));
+  } else {
+    snprintf(msg, sizeof msg,
+             "Hostname/IP does not match certificate's altnames: Host: %s. is "
+             "not cert's CN",
+             h);
+  }
+  return tsi_error_new(msg);
 }

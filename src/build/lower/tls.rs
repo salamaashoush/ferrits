@@ -230,3 +230,121 @@ pub fn listen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let rv = b.rt_call("ts_listen_async", vec![host, port], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
+
+/// `socket.getPeerCertificate()`, which is nineteen fields built here.
+///
+/// One accessor per field rather than one call that builds the object: the
+/// runtime never names a shape, the id being interning order and varying per
+/// program, and a program that reads one field then links one accessor rather
+/// than the certificate printer whole.
+///
+/// Every bit of the presence word is set. Four of the nineteen can be
+/// undefined, which is what gives the layout a word at all, and node writes all
+/// nineteen keys whether or not the value is undefined: `Object.keys` lists
+/// `modulus` on an EC certificate and `JSON.stringify` leaves it out, which are
+/// two different questions about the same slot.
+pub fn peer_certificate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Ty::Shape(shape) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`getPeerCertificate` answers with an object");
+    };
+    let sh = b.a.shapes[shape as usize].clone();
+    let mut fields: Vec<(usize, Operand)> = Vec::new();
+    for (name, kind) in crate::api::tls::CERT_FIELDS {
+        let Some((at, f)) = sh.field(name) else {
+            return err(b.file, cx.span, format!("the certificate object has no `{name}`"));
+        };
+        let (helper, extra) = kind.helper(name);
+        let mut args = vec![recv.clone()];
+        if let Some(x) = extra {
+            args.push(Operand::Const(Const::F64(x.to_bits())));
+        }
+        let (got, gr) = match kind {
+            crate::api::tls::CertField::Bool => (Ty::Bool, Repr::Int),
+            crate::api::tls::CertField::Num => (Ty::Num, Repr::F64),
+            _ => (kind.ty(), Repr::F64),
+        };
+        let rv = b.rt_call(helper, args, got.clone(), gr);
+        let (rv, t, r) = b.convert(rv, got, gr, &f.ty, f.repr);
+        let v = b.materialise(rv, t, r);
+        fields.push((at, v));
+    }
+    fields.sort_by_key(|(i, _)| *i);
+    let rv = RValue::Object {
+        shape,
+        fields: fields.into_iter().map(|(_, o)| o).collect(),
+        present: u32::MAX,
+        spread: Vec::new(),
+    };
+    Ok((rv, cx.ty.clone(), cx.repr))
+}
+
+/// `tls.checkServerIdentity(host, cert)`, which is the check the handshake
+/// already did, run again over a certificate a program has in hand.
+///
+/// What it reads is `subjectaltname` and the subject's `CN`, which are two
+/// fields of the object `getPeerCertificate` answers, so the certificate is
+/// passed as those two rather than as the whole object: the runtime would
+/// otherwise have to walk a shape, and a shape's id is this program's own.
+///
+/// Node answers `undefined` where the name matches and an `Error` carrying the
+/// reason where it does not, and so does this: `if (err) throw err` is what
+/// node's own documentation writes against it.
+pub fn check_server_identity<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(host) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`checkServerIdentity` needs a host");
+    };
+    let Some(cert) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`checkServerIdentity` needs the certificate");
+    };
+    let (rv, t, r) = b.expr_as(host, &Ty::Str, Repr::F64)?;
+    let host = b.materialise(rv, t, r);
+
+    let (rv, sty, sr) = b.expr(cert)?;
+    let src = b.materialise(rv, sty.clone(), sr);
+    let Ty::Shape(si) = sty.inner().clone() else {
+        return err(
+            b.file,
+            cx.span,
+            format!(
+                "`checkServerIdentity` takes the object `getPeerCertificate()` \
+                 answers, and this is a `{sty}`"
+            ),
+        );
+    };
+    let Some(sh) = b.a.shapes.get(si as usize).cloned() else {
+        return err(b.file, cx.span, "unknown object layout");
+    };
+    let Some(base) = src.local() else {
+        return err(b.file, cx.span, "the certificate has to be in a local");
+    };
+    let read = |name: &str, want: Ty, b: &mut Builder<'a>| -> Option<Operand> {
+        let (at, f) = sh.field(name)?;
+        let load = RValue::Load(Place::Field {
+            base,
+            index: at as u32,
+            owner: FieldOwner::Shape(si),
+        });
+        let (rv, t, r) = b.convert(load, f.ty.clone(), f.repr, &want, Repr::F64);
+        Some(b.materialise(rv, t, r))
+    };
+    let Some(alt) = read("subjectaltname", Ty::Str, b) else {
+        return err(
+            b.file,
+            cx.span,
+            "`checkServerIdentity`'s certificate needs a `subjectaltname`, which \
+             is what `getPeerCertificate()` answers",
+        );
+    };
+    let Some(subject) = read("subject", Ty::Dict(Box::new(Ty::Unknown)), b) else {
+        return err(
+            b.file,
+            cx.span,
+            "`checkServerIdentity`'s certificate needs a `subject`, which is what \
+             `getPeerCertificate()` answers",
+        );
+    };
+    let out = Ty::Opt(Box::new(Ty::Class("Error".into())), crate::ty::Nullish::UNDEF);
+    let rv = b.rt_call("ts_tls_check_identity", vec![host, alt, subject], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
