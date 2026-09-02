@@ -10,6 +10,7 @@ mod api;
 mod rc;
 mod regex;
 mod rt;
+mod testrun;
 mod ty;
 mod verify;
 mod wasm;
@@ -116,6 +117,10 @@ fn node_version_define() -> String {
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
+    // Set by `tsllvm test`, which is an ordinary build of a generated entry
+    // plus a run that is several processes rather than one.
+    let mut plan: Option<testrun::Plan> = None;
+
     // `tsllvm build|run|check|emit <file>`; a bare file argument still builds.
     let cmd = match args.first().map(String::as_str) {
         Some("build") => {
@@ -133,6 +138,39 @@ fn main() {
         Some("emit") | Some("emit-llvm") => {
             args.remove(0);
             Cmd::Emit
+        }
+        // Every test found compiled into one binary, run in shards. The
+        // discovery, the generated entry and the merge are `src/testrun.rs`;
+        // what happens here is the ordinary build, pointed at the entry that
+        // file wrote and with the run at the end replaced.
+        Some("test") => {
+            args.remove(0);
+            let (paths, forward, want_shards, reporter) = testrun::split_args(&args);
+            let files = match testrun::discover(&paths) {
+                Ok(f) => f,
+                Err(e) => fail(&e),
+            };
+            if files.is_empty() {
+                eprintln!("tsllvm: no test files found");
+                std::process::exit(1);
+            }
+            // Named for the file list rather than for this process, because
+            // the generated entry is part of the graph the cache key is taken
+            // over: a directory that moved every run made every run a miss.
+            let dir = cache_root().join("test").join(testrun::entry_dir(&files));
+            let entry = match testrun::generate(&files, &dir) {
+                Ok(e) => e,
+                Err(e) => fail(&e),
+            };
+            let shards = want_shards.unwrap_or_else(|| testrun::default_shards(files.len()));
+            plan = Some(testrun::Plan {
+                exe: PathBuf::new(),
+                shards,
+                reporter,
+                args: forward,
+            });
+            args = vec![entry.to_string_lossy().to_string()];
+            Cmd::Build
         }
         Some("abi-check") => return abi_check(),
         // Unpacks the runtime and compiles it, so the first real build does
@@ -299,6 +337,21 @@ fn main() {
             report(e);
         }
         std::process::exit(1);
+    }
+
+    // A build of this exact graph may already be on disk. The key is every
+    // source the loader reached plus the compiler's own runtime stamp, so a
+    // change under any of them moves it and nothing else does; the load that
+    // computed it is a few milliseconds, which is what makes a watch loop over
+    // `tsllvm test` cost the tests and not the compile.
+    if let Some(p) = &mut plan {
+        let root = cache_root().join("test");
+        let _ = std::fs::create_dir_all(&root);
+        p.exe = testrun::cached(&testrun::graph_stamp(&graph), &root);
+        if p.exe.is_file() {
+            std::process::exit(testrun::run(p));
+        }
+        output = Some(p.exe.clone());
     }
 
     let mut analysis =
@@ -518,6 +571,9 @@ fn main() {
     // `sweep_stale` is for, because `fail` exits and unwinds nothing.
     drop_scratch(&dir);
 
+    if let Some(p) = &plan {
+        std::process::exit(testrun::run(p));
+    }
     if run {
         let path = if exe.is_absolute() { exe } else { PathBuf::from(".").join(&exe) };
         let code = Command::new(path)
@@ -1988,6 +2044,8 @@ USAGE
     tsllvm build <file.ts> [-o <exe>]   compile to an executable
     tsllvm run   <file.ts> [args...]    compile and run, forwarding args
     tsllvm check <file.ts>              type check only, emit nothing
+    tsllvm test  [<path>...]            compile every test found into one
+                                        binary and run it, in shards
     tsllvm wasm  <file.wasm>            print a module as text and stop
     tsllvm emit  <file.ts>              print LLVM IR to stdout
     tsllvm abi-check                    check the runtime's C surface against
@@ -2000,8 +2058,17 @@ USAGE
     Use `--` to separate program arguments that look like flags:
         tsllvm run wc.ts -- -o file.txt
 
+    Test files are node's own pattern: `*.test.ts`, `*-test.ts`, `*_test.ts`,
+    `test-*.ts`, `test.ts`, and anything under a `test/` directory. A path
+    named outright is run whatever it is called.
+
 OPTIONS
     -o <path>     output path for `build`
+    --shards <n>  written `--shards=<n>`: how many processes `test` divides
+                  the files between (default one per core, capped by the file
+                  count). Everything else after `test` goes to each of them,
+                  including node's own --test-reporter, --test-name-pattern,
+                  --test-only, --test-concurrency and --test-shard
     --release     build for shipping: -O3 and cross-module inlining. The
                   default is -O1 without either, which builds 7.8x faster and
                   measures the same at run time
