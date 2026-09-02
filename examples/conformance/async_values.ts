@@ -33,5 +33,26 @@ async function main(): Promise<void> {
   // Promise.all packs each value the same way.
   const all = await Promise.all([twice(1), twice(2), twice(3)]);
   console.log("all:", all.join(","));
+
+  // The same question asked of `new Promise`, whose `resolve` is a closure
+  // over a runtime thunk chosen by what the promise carries. A `boolean` is
+  // not a `double` and must not go through the one that packs one: the bits of
+  // `1.0` read back as a boolean are zero, so every `new Promise<boolean>`
+  // settled `false` whichever way it was resolved.
+  const yes = await new Promise<boolean>((res): void => { res(true); });
+  const no = await new Promise<boolean>((res): void => { res(false); });
+  console.log("new Promise bool:", yes, no);
+  const later = await new Promise<boolean>((res): void => {
+    setTimeout((): void => { res(true); }, 1);
+  });
+  console.log("through a timer:", later);
+  const raced = await Promise.race([
+    new Promise<boolean>((res): void => { setTimeout((): void => { res(true); }, 1); }),
+    new Promise<boolean>((res): void => { setTimeout((): void => { res(false); }, 50); }),
+  ]);
+  console.log("raced:", raced);
+  // The other widths still travel intact.
+  console.log("num:", await new Promise<number>((res): void => { res(7); }));
+  console.log("str:", await new Promise<string>((res): void => { res("s"); }));
 }
 main();

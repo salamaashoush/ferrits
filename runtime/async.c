@@ -1803,6 +1803,14 @@ void ts_resolve_ptr(void *env, void *v) {
   if (!p->state) promise_own_value(p, bits);
   ts_promise_resolve(p, bits);
 }
+// A `boolean` is not a `double` and must not travel as one. The promise keeps
+// sixty-four bits and the `await` reads them back by the value's own type, so
+// a `true` stored as the bits of `1.0` came back as whatever the low bit of
+// `0x3FF0000000000000` is, which is zero: every `new Promise<boolean>` settled
+// `false` whichever way it was resolved.
+void ts_resolve_bool(void *env, int32_t v) {
+  ts_promise_resolve((TsPromise *)env, v ? 1u : 0u);
+}
 void ts_resolve_void(void *env) { ts_promise_resolve((TsPromise *)env, 0); }
 
 // `new Promise((resolve, reject) => ...)`'s second argument, and the `reject`

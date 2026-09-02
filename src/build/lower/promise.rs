@@ -28,6 +28,10 @@ impl<'a> Builder<'a> {
             "ts_resolve_void"
         } else if inner.is_ptr() {
             "ts_resolve_ptr"
+        } else if inner.is_bool() {
+            // Not a double: the bits a promise keeps are read back by the
+            // value's own type, and `1.0`'s low bit is zero.
+            "ts_resolve_bool"
         } else {
             "ts_resolve_f64"
         };
