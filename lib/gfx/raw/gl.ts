@@ -669,3 +669,9 @@ export function rlLoadDrawCube(): void {
 export function rlLoadDrawQuad(): void {
   raw.rlLoadDrawQuad();
 }
+
+export function rlGetShaderLocsDefault(): Int32Array { return raw.rlGetShaderLocsDefault(); }
+
+export function rlReadScreenPixels(width: number, height: number): Uint8Array { return raw.rlReadScreenPixels(width, height); }
+
+export function rlReadTexturePixels(id: number, width: number, height: number, format: number): Uint8Array { return raw.rlReadTexturePixels(id, width, height, format); }

@@ -19,6 +19,15 @@ use super::super::*;
 
 members! {
     "tsllvm:gfx/raw/text" {
+        // A `Font` from the pieces `loadFontData` and `genImageFontAtlas`
+        // answer. raylib assembles one by assigning its fields, which is not
+        // something a C API can be called for, so this is the one member here
+        // with no entry point behind it. It takes the glyph and rectangle arrays
+        // over: `unloadFont` frees them and `unloadFontData` must not also be
+        // called.
+        fn makeFont(Num, Num, Num, Num, Num, Num, Num, Num, Num, Num) -> Num =
+            Lower::Rt("ts_gfx_make_font", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+
         // `loadCodepoints` answers an `Int32Array` this runtime owns
         fn unloadCodepoints() -> Void = Lower::Todo;
 
@@ -27,17 +36,6 @@ members! {
 
         // `loadUTF8` answers a string this runtime owns
         fn unloadUTF8() -> Void = Lower::Todo;
-
-        // nothing here answers the contiguous `GlyphInfo *` it takes
-        fn unloadFontData() -> Void = Lower::Todo;
-
-        // the `Rectangle **` out-parameter allocates an array the caller must
-        // free
-        fn genImageFontAtlas() -> Void = Lower::Todo;
-
-        // the glyphs must stay contiguous for `genImageFontAtlas`, which is not
-        // bound either; `loadFontEx` is the path that is
-        fn loadFontData() -> Void = Lower::Todo;
 
         // variadic; a template literal is what TypeScript formats with
         fn textFormat() -> Void = Lower::Todo;
@@ -65,6 +63,9 @@ members! {
 
         fn exportFontAsCode(Num, Str) -> Bool =
             Lower::Rt("ts_gfx_export_font_as_code", &[At(0), At(1)]);
+
+        fn genImageFontAtlas(Num, Num, Num, Num, Num, ((Prim<I32>))) -> Num =
+            Lower::Rt("ts_gfx_gen_image_font_atlas", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
 
         fn getCodepoint(Str, (Prim<I32>)) -> Num =
             Lower::Rt("ts_gfx_get_codepoint", &[At(0), At(1)]);
@@ -134,6 +135,9 @@ members! {
 
         fn loadFont(Str) -> Num =
             Lower::Rt("ts_gfx_load_font", &[At(0)]);
+
+        fn loadFontData(Bytes, Num, ((Prim<I32>)), Num, ((Prim<I32>))) -> Num =
+            Lower::Rt("ts_gfx_load_font_data", &[At(0), At(1), At(2), At(3), At(4)]);
 
         fn loadFontEx(Str, Num, (Prim<I32>), Num) -> Num =
             Lower::Rt("ts_gfx_load_font_ex", &[At(0), At(1), At(2), At(3)]);
@@ -254,5 +258,8 @@ members! {
 
         fn unloadFont(Num) -> Void =
             Lower::Rt("ts_gfx_unload_font", &[At(0)]);
+
+        fn unloadFontData(Num, Num) -> Void =
+            Lower::Rt("ts_gfx_unload_font_data", &[At(0), At(1)]);
     }
 }

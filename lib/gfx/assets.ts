@@ -16,6 +16,9 @@ import * as txt from "./raw/text";
 import * as core from "./raw/core";
 import * as gl from "./raw/gl";
 import * as T from "./raw/types";
+// By name as well as through the namespace: a static reached through a
+// namespace alias is not a call this compiler makes, and it says so.
+import { Image as RawImage, Font as RawFont } from "./raw/types";
 import { Color, Rectangle, Vector2, WHITE } from "./math";
 
 export interface DrawTextureOptions {
@@ -100,6 +103,14 @@ export class Texture {
     const t = this.raw;
     tex.genTextureMipmaps(t);
     return this;
+  }
+
+  /// The pixels back off the GPU, in this texture's own format. A round trip
+  /// through the driver, so it is not something to do every frame; what it is
+  /// for is a screenshot of a render target and a lookup table read back.
+  read(): Uint8Array {
+    return gl.rlReadTexturePixels(this.raw.id, this.raw.width, this.raw.height,
+                                  this.raw.format);
   }
 
   /// New pixels for the whole texture, or for a rectangle of it. The bytes are
@@ -329,6 +340,35 @@ export class Font {
   }
 
   unload(): void { txt.unloadFont(this.raw); }
+
+  /// A font assembled by hand, which is raylib's three-step path: read the
+  /// glyphs out of a TTF, pack them into an atlas, and put the pieces
+  /// together. `Font.load` is the whole of it in one call and is what most
+  /// programs want; this is for a program that edits the glyph metrics or the
+  /// packing in between.
+  ///
+  /// The font takes the glyph and rectangle arrays over, so `unload` frees
+  /// them and nothing else may.
+  static build(fileData: Uint8Array, fontSize: number, codepoints: Int32Array,
+               opts: { type?: number; padding?: number; packMethod?: number } = {}): Font {
+    const count = new Int32Array(1);
+    const glyphs = txt.loadFontData(fileData, fontSize, codepoints,
+                                    opts.type ?? 0, count);
+    const recs = new Int32Array(2);
+    const padding = opts.padding ?? 4;
+    const atlas = txt.genImageFontAtlas(glyphs, count[0]!, fontSize, padding,
+                                        opts.packMethod ?? 0, recs);
+    const image = new Image(RawImage.of(atlas));
+    const texture = Texture.fromImage(image);
+    image.unload();
+    // `genImageFontAtlas` reports the rectangle array as its two 32-bit halves,
+    // a pointer not fitting in one; `makeFont` puts them back together.
+    const recsPtr = (recs[1]! >>> 0) * 4294967296 + (recs[0]! >>> 0);
+    return new Font(RawFont.of(txt.makeFont(
+      fontSize, count[0]!, padding, texture.raw.id, texture.raw.width,
+      texture.raw.height, texture.raw.mipmaps, texture.raw.format,
+      recsPtr, glyphs)));
+  }
 }
 
 /// A program on the GPU. Two source files, or two strings, or one of each:

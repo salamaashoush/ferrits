@@ -19,21 +19,6 @@ use super::super::*;
 
 members! {
     "tsllvm:gfx/raw/gui" {
-        // not yet bound: parameter type char**
-        fn guiListViewEx() -> Void = Lower::Todo;
-
-        // not yet bound: parameter type char**
-        fn guiTabBarEx() -> Void = Lower::Todo;
-
-        // not yet bound: return type char**
-        fn guiLoadIcons() -> Void = Lower::Todo;
-
-        // not yet bound: return type char**
-        fn guiLoadIconsFromMemory() -> Void = Lower::Todo;
-
-        // not yet bound: return type unsigned int*
-        fn guiGetIcons() -> Void = Lower::Todo;
-
         fn guiButton(Num, Num, Num, Num, Str) -> Num =
             Lower::Rt("ts_gfx_gui_button", &[At(0), At(1), At(2), At(3), At(4)]);
 
@@ -85,6 +70,9 @@ members! {
         fn guiGetFont() -> Num =
             Lower::Rt("ts_gfx_gui_get_font", &[]);
 
+        fn guiGetIcons() -> (Prim<U32>) =
+            Lower::Rt("ts_gfx_gui_get_icons", &[]);
+
         fn guiGetState() -> Num =
             Lower::Rt("ts_gfx_gui_get_state", &[]);
 
@@ -117,6 +105,15 @@ members! {
 
         fn guiListView(Num, Num, Num, Num, Str, (Prim<I32>), (Prim<I32>)) -> Num =
             Lower::Rt("ts_gfx_gui_list_view", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+
+        fn guiListViewEx(Num, Num, Num, Num, [Str], ((Prim<I32>))) -> Num =
+            Lower::Rt("ts_gfx_gui_list_view_ex", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+
+        fn guiLoadIcons(Str, Bool) -> [Str] =
+            Lower::Rt("ts_gfx_gui_load_icons", &[At(0), At(1), Ops]);
+
+        fn guiLoadIconsFromMemory(Bytes, Bool) -> [Str] =
+            Lower::Rt("ts_gfx_gui_load_icons_from_memory", &[At(0), At(1), Ops]);
 
         fn guiLoadStyle(Str) -> Void =
             Lower::Rt("ts_gfx_gui_load_style", &[At(0)]);
@@ -174,6 +171,9 @@ members! {
 
         fn guiTabBar(Num, Num, Num, Num, Str, (Prim<I32>), (Prim<I32>)) -> Num =
             Lower::Rt("ts_gfx_gui_tab_bar", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+
+        fn guiTabBarEx(Num, Num, Num, Num, [Str], ((Prim<I32>))) -> Num =
+            Lower::Rt("ts_gfx_gui_tab_bar_ex", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
 
         fn guiTextBox(Num, Num, Num, Num, Bytes, Num, Bool) -> Num =
             Lower::Rt("ts_gfx_gui_text_box", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);

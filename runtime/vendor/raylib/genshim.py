@@ -223,9 +223,6 @@ DENY = {
     "GetWindowHandle": "the native handle is a pointer nothing here can use",
     "TraceLog": "variadic; `traceLogMessage` takes the formatted text",
     "TextFormat": "variadic; a template literal is what TypeScript formats with",
-    "GenImageFontAtlas": "the `Rectangle **` out-parameter allocates an array the caller must free",
-    "LoadFontData": "the glyphs must stay contiguous for `genImageFontAtlas`, which is not bound either; `loadFontEx` is the path that is",
-    "UnloadFontData": "nothing here answers the contiguous `GlyphInfo *` it takes",
     "UnloadModelAnimations": "`loadModelAnimations` answers boxed animations; unload them one at a time",
     "UnloadDroppedFiles": "`loadDroppedFiles` answers strings this runtime owns",
     "UnloadDirectoryFiles": "`loadDirectoryFiles` answers strings this runtime owns",
@@ -271,6 +268,82 @@ HAND = {
     "CloseAudioDevice": Hand(
         "audio", "closeAudioDevice", [], "Void", "void", [],
         "export function closeAudioDevice(): void { raw.closeAudioDevice(); }"),
+    # raygui's two list controls that take an array of strings rather than one
+    # `;`-separated one, which is what a list built at run time has. The three
+    # in-out integers travel as one `Int32Array`: scroll, active, focus.
+    "GuiListViewEx": Hand(
+        "gui", "guiListViewEx",
+        ["Num", "Num", "Num", "Num", "[Str]", "(Prim<I32>)"], "Num",
+        "i32", ["double", "double", "double", "double", "ptr", "ptr"],
+        "export function guiListViewEx(bounds: Rectangle, text: string[], "
+        "state: Int32Array): number "
+        "{ return raw.guiListViewEx(bounds.x, bounds.y, bounds.width, "
+        "bounds.height, text, state); }"),
+    "GuiTabBarEx": Hand(
+        "gui", "guiTabBarEx",
+        ["Num", "Num", "Num", "Num", "[Str]", "(Prim<I32>)"], "Num",
+        "i32", ["double", "double", "double", "double", "ptr", "ptr"],
+        "export function guiTabBarEx(bounds: Rectangle, text: string[], "
+        "state: Int32Array): number "
+        "{ return raw.guiTabBarEx(bounds.x, bounds.y, bounds.width, "
+        "bounds.height, text, state); }"),
+    # The icon set raygui draws from: 512 icons of 16x16 bits, eight words
+    # each. A copy, because what a program does with it is read it; the
+    # loaders below are what change the set raygui uses.
+    "GuiGetIcons": Hand(
+        "gui", "guiGetIcons", [], "Prim<U32>", "ptr", [],
+        "export function guiGetIcons(): Uint32Array { return raw.guiGetIcons(); }"),
+    "GuiLoadIcons": Hand(
+        "gui", "guiLoadIcons", ["Str", "Bool"], "[Str]", "ptr", ["ptr", "i32", "ptr"],
+        "export function guiLoadIcons(fileName: string, loadIconsName: boolean)"
+        ": string[] { return raw.guiLoadIcons(fileName, loadIconsName); }",
+        doc="Ops"),
+    "GuiLoadIconsFromMemory": Hand(
+        "gui", "guiLoadIconsFromMemory", ["Bytes", "Bool"], "[Str]",
+        "ptr", ["ptr", "i32", "ptr"],
+        "export function guiLoadIconsFromMemory(fileData: Uint8Array, "
+        "loadIconsName: boolean): string[] "
+        "{ return raw.guiLoadIconsFromMemory(fileData, loadIconsName); }",
+        doc="Ops"),
+    # rlgl's two readbacks, which is how a program gets pixels off the GPU.
+    "rlReadScreenPixels": Hand(
+        "gl", "rlReadScreenPixels", ["Num", "Num"], "Bytes", "ptr", ["i64", "i64"],
+        "export function rlReadScreenPixels(width: number, height: number)"
+        ": Uint8Array { return raw.rlReadScreenPixels(width, height); }"),
+    "rlReadTexturePixels": Hand(
+        "gl", "rlReadTexturePixels", ["Num", "Num", "Num", "Num"], "Bytes",
+        "ptr", ["i64", "i64", "i64", "i64"],
+        "export function rlReadTexturePixels(id: number, width: number, "
+        "height: number, format: number): Uint8Array "
+        "{ return raw.rlReadTexturePixels(id, width, height, format); }"),
+    "rlGetShaderLocsDefault": Hand(
+        "gl", "rlGetShaderLocsDefault", [], "Prim<I32>", "ptr", [],
+        "export function rlGetShaderLocsDefault(): Int32Array "
+        "{ return raw.rlGetShaderLocsDefault(); }"),
+    # The custom font atlas, in the three steps raylib splits it into. The
+    # glyphs stay in one block -- `genImageFontAtlas` reads them as an array --
+    # so this is the one loader that answers a base pointer rather than a box
+    # per element, and `unloadFontData` is what gives it back.
+    "LoadFontData": Hand(
+        "text", "loadFontData",
+        ["Bytes", "Num", "(Prim<I32>)", "Num", "(Prim<I32>)"], "Num",
+        "i64", ["ptr", "i64", "ptr", "i64", "ptr"],
+        "export function loadFontData(fileData: Uint8Array, fontSize: number, "
+        "codepoints: Int32Array, type: number, outCount: Int32Array): number "
+        "{ return raw.loadFontData(fileData, fontSize, codepoints, type, outCount); }"),
+    "GenImageFontAtlas": Hand(
+        "text", "genImageFontAtlas",
+        ["Num", "Num", "Num", "Num", "Num", "(Prim<I32>)"], "Num",
+        "i64", ["i64", "i64", "i64", "i64", "i64", "ptr"],
+        "export function genImageFontAtlas(glyphs: number, glyphCount: number, "
+        "fontSize: number, padding: number, packMethod: number, "
+        "outRecs: Int32Array): number "
+        "{ return raw.genImageFontAtlas(glyphs, glyphCount, fontSize, padding, "
+        "packMethod, outRecs); }"),
+    "UnloadFontData": Hand(
+        "text", "unloadFontData", ["Num", "Num"], "Void", "void", ["i64", "i64"],
+        "export function unloadFontData(glyphs: number, glyphCount: number): void "
+        "{ raw.unloadFontData(glyphs, glyphCount); }"),
     # `int *count` out-parameters, answered as the array itself.
     "LoadRandomSequence": Hand(
         "core", "loadRandomSequence", ["Num", "Num", "Num"], "Prim<I32>",
@@ -396,6 +469,16 @@ EXTRA_API = [
 # Extra members with no raylib entry point behind them: what a binding needs
 # and a C API written for C does not.
 EXTRA = [
+    ("text", "makeFont",
+     ["Num", "Num", "Num", "Num", "Num", "Num", "Num", "Num", "Num", "Num"],
+     "Num", "i64",
+     ["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"],
+     "ts_gfx_make_font",
+     "A `Font` from the pieces `loadFontData` and `genImageFontAtlas` answer. "
+     "raylib assembles one by assigning its fields, which is not something a C "
+     "API can be called for, so this is the one member here with no entry "
+     "point behind it. It takes the glyph and rectangle arrays over: "
+     "`unloadFont` frees them and `unloadFontData` must not also be called."),
     ("core", "isWindowOpen", [], "Bool", "i32", [], "ts_gfx_is_window_open",
      "Whether a window is open, which `windowShouldClose` cannot answer before "
      "one is: raylib returns true there and a frame loop written against it "
@@ -1474,9 +1557,12 @@ def emit_ts(module, structs, built, hand, extra, fields, max_windows):
         out.append(h.ts)
         out.append("")
     api_ts = {"Void": "void", "Bool": "boolean", "Num": "number", "Str": "string"}
-    for _m, member, _params, ret, _r, _p, _c, _d in extra:
-        out.append(f"export function {member}(): {api_ts[ret]} "
-                   f"{{ return raw.{member}(); }}")
+    for _m, member, params, ret, _r, _p, _c, _d in extra:
+        ps = ", ".join(f"a{i}: {api_ts[p]}" for i, p in enumerate(params))
+        call = ", ".join(f"a{i}" for i in range(len(params)))
+        rt = api_ts[ret]
+        out.append(f"export function {member}({ps}): {rt} "
+                   f"{{ {'' if rt == 'void' else 'return '}raw.{member}({call}); }}")
         out.append("")
     for _m, member, params, ret, _c, _d in (e for e in EXTRA_API if e[0] == module):
         ps = ", ".join(f"a{i}: number" for i in range(len(params)))

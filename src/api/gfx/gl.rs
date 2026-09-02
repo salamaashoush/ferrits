@@ -19,17 +19,8 @@ use super::super::*;
 
 members! {
     "tsllvm:gfx/raw/gl" {
-        // not yet bound: return type int*
-        fn rlGetShaderLocsDefault() -> Void = Lower::Todo;
-
-        // not yet bound: return type unsigned char*
-        fn rlReadScreenPixels() -> Void = Lower::Todo;
-
         // not yet bound: return type void*
         fn rlGetProcAddress() -> Void = Lower::Todo;
-
-        // not yet bound: return type void*
-        fn rlReadTexturePixels() -> Void = Lower::Todo;
 
         fn rlActiveDrawBuffers(Num) -> Void =
             Lower::Rt("ts_gfx_rl_active_draw_buffers", &[At(0)]);
@@ -283,6 +274,9 @@ members! {
         fn rlGetShaderIdDefault() -> Num =
             Lower::Rt("ts_gfx_rl_get_shader_id_default", &[]);
 
+        fn rlGetShaderLocsDefault() -> (Prim<I32>) =
+            Lower::Rt("ts_gfx_rl_get_shader_locs_default", &[]);
+
         fn rlGetTextureIdDefault() -> Num =
             Lower::Rt("ts_gfx_rl_get_texture_id_default", &[]);
 
@@ -361,8 +355,14 @@ members! {
         fn rlPushMatrix() -> Void =
             Lower::Rt("ts_gfx_rl_push_matrix", &[]);
 
+        fn rlReadScreenPixels(Num, Num) -> Bytes =
+            Lower::Rt("ts_gfx_rl_read_screen_pixels", &[At(0), At(1)]);
+
         fn rlReadShaderBuffer(Num, Bytes, Num, Num) -> Void =
             Lower::Rt("ts_gfx_rl_read_shader_buffer", &[At(0), At(1), At(2), At(3)]);
+
+        fn rlReadTexturePixels(Num, Num, Num, Num) -> Bytes =
+            Lower::Rt("ts_gfx_rl_read_texture_pixels", &[At(0), At(1), At(2), At(3)]);
 
         fn rlResizeFramebuffer(Num, Num) -> Void =
             Lower::Rt("ts_gfx_rl_resize_framebuffer", &[At(0), At(1)]);

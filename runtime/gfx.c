@@ -17,6 +17,13 @@
 #include "collections.h"
 #include "except.h"
 #include "gfx.h"
+
+#include "raygui.h"
+
+// raygui defines its icon geometry only inside its own implementation, so the
+// two numbers come from the unit that has it. See the note beside them.
+extern const int tsi_raygui_icon_max;
+extern const int tsi_raygui_icon_words;
 #include "rt.h"
 #include "text.h"
 
@@ -157,8 +164,16 @@ double *tsi_gfx_window_mut(TsArray *w, int64_t n) {
   return (double *)(void *)w->data;
 }
 
+// An empty array is a null pointer, not a pointer to nothing.
+//
+// raylib pairs every buffer with its length and reads a null one as "use the
+// default": `LoadFontEx(path, size, NULL, 0)` bakes the 95 ASCII glyphs, and
+// `LoadFontEx(path, size, <a live pointer>, 0)` bakes two. A `TsArray` of
+// length zero still has a payload -- it is allocated with room for eight -- so
+// handing `->data` over was the second call, and a font loaded with no
+// codepoints came back with two glyphs in it.
 void *tsi_gfx_data(TsArray *a) {
-  return a == NULL ? NULL : (void *)a->data;
+  return a == NULL || a->len == 0 ? NULL : (void *)a->data;
 }
 
 // --------------------------------------------------------------- the string
@@ -498,6 +513,200 @@ TsArray *ts_gfx_load_directory_files_ex(TsString *basePath, TsString *filter,
   TsArray *out = paths_owned(list, ops);
   UnloadDirectoryFiles(list);
   return out;
+}
+
+// ------------------------------------------------------------------- raygui
+
+// raygui's two list controls that take an array of strings rather than one
+// `;`-separated string, which is what a list built at run time has. The three
+// in-out integers travel as one `Int32Array` -- scroll, active, focus -- so
+// there is one out-parameter rather than three.
+static char **borrow_strings(TsArray *from, char ***out) {
+  int64_t n = from->len;
+  char **raw = malloc((size_t)(n > 0 ? n : 1) * sizeof(char *));
+  if (raw == NULL) tsi_throw_named("Error", "out of memory");
+  for (int64_t i = 0; i < n; i++) {
+    TsString *s = NULL;
+    memcpy(&s, from->data + i * (int64_t)sizeof(void *), sizeof s);
+    raw[i] = (char *)(uintptr_t)(s == NULL ? "" : tsi_cstr(s));
+  }
+  *out = raw;
+  return raw;
+}
+
+static int *three(TsArray *state) {
+  if (state == NULL || state->len < 3) {
+    tsi_throw_named("RangeError", "the state array needs three elements");
+  }
+  return (int *)(void *)state->data;
+}
+
+int32_t ts_gfx_gui_list_view_ex(double bx, double by, double bw, double bh,
+                                TsArray *text, TsArray *state) {
+  char **raw = NULL;
+  borrow_strings(text, &raw);
+  int *st = three(state);
+  Rectangle bounds = {(float)bx, (float)by, (float)bw, (float)bh};
+  int r = GuiListViewEx(bounds, raw, (int)text->len, &st[0], &st[1], &st[2]);
+  free(raw);
+  return (int32_t)r;
+}
+
+int32_t ts_gfx_gui_tab_bar_ex(double bx, double by, double bw, double bh,
+                              TsArray *text, TsArray *state) {
+  char **raw = NULL;
+  borrow_strings(text, &raw);
+  int *st = three(state);
+  Rectangle bounds = {(float)bx, (float)by, (float)bw, (float)bh};
+  int r = GuiTabBarEx(bounds, raw, (int)text->len, &st[0], &st[1], &st[2]);
+  free(raw);
+  return (int32_t)r;
+}
+
+// The icon set raygui draws from: 512 icons of 16x16 bits, eight words each.
+// A copy, because what a program does with it is read it; the two loaders are
+// what change the set raygui uses.
+TsArray *ts_gfx_gui_get_icons(void) {
+  unsigned int *icons = GuiGetIcons();
+  int64_t n = (int64_t)tsi_raygui_icon_max * tsi_raygui_icon_words;
+  TsArray *out = ts_array_new(4, n, NULL);
+  if (icons != NULL) memcpy(out->data, icons, (size_t)n * 4);
+  return out;
+}
+
+// The names, and the icons themselves into raygui, which is the side effect
+// that is the point of calling it. raylib allocates the name array and each
+// name; both are given back here, because what comes out is a `string[]`.
+static TsArray *icon_names(char **names, const TsElemOps *ops) {
+  TsArray *out = ts_array_new((int64_t)sizeof(void *), 0, ops);
+  if (names == NULL) return out;
+  for (int i = 0; i < tsi_raygui_icon_max; i++) {
+    TsString *s = ts_str_new_lit(names[i] == NULL ? "" : names[i]);
+    memcpy(ts_array_push_slot(out), &s, sizeof s);
+    RL_FREE(names[i]);
+  }
+  RL_FREE(names);
+  return out;
+}
+
+TsArray *ts_gfx_gui_load_icons(TsString *fileName, int32_t loadIconsName,
+                               const TsElemOps *ops) {
+  char **names = GuiLoadIcons(tsi_cstr(fileName), loadIconsName != 0);
+  return loadIconsName != 0 ? icon_names(names, ops)
+                            : ts_array_new((int64_t)sizeof(void *), 0, ops);
+}
+
+TsArray *ts_gfx_gui_load_icons_from_memory(TsArray *fileData,
+                                           int32_t loadIconsName,
+                                           const TsElemOps *ops) {
+  char **names = GuiLoadIconsFromMemory(
+      (const unsigned char *)tsi_gfx_data(fileData), (int)fileData->len,
+      loadIconsName != 0);
+  return loadIconsName != 0 ? icon_names(names, ops)
+                            : ts_array_new((int64_t)sizeof(void *), 0, ops);
+}
+
+// ---------------------------------------------------------------- readbacks
+
+// The two ways off the GPU. `rlReadTexturePixels` answers a buffer whose size
+// only the format knows, which `GetPixelDataSize` is for.
+TsArray *ts_gfx_rl_read_screen_pixels(int64_t width, int64_t height) {
+  unsigned char *d = rlReadScreenPixels((int)width, (int)height);
+  if (d == NULL) tsi_gfx_fail("rlReadScreenPixels");
+  return bytes_owned(d, width * height * 4);
+}
+
+TsArray *ts_gfx_rl_read_texture_pixels(int64_t id, int64_t width, int64_t height,
+                                       int64_t format) {
+  void *d = rlReadTexturePixels((unsigned int)id, (int)width, (int)height,
+                                (int)format);
+  if (d == NULL) tsi_gfx_fail("rlReadTexturePixels");
+  int n = GetPixelDataSize((int)width, (int)height, (int)format);
+  return bytes_owned((unsigned char *)d, n);
+}
+
+// rlgl's own shader locations, which is what a custom shader starts from.
+TsArray *ts_gfx_rl_get_shader_locs_default(void) {
+  int *locs = rlGetShaderLocsDefault();
+  TsArray *out = ts_array_new(4, RL_MAX_SHADER_LOCATIONS, NULL);
+  if (locs != NULL) memcpy(out->data, locs, RL_MAX_SHADER_LOCATIONS * 4);
+  return out;
+}
+
+// -------------------------------------------------------------- font atlas
+
+// The three steps raylib splits building a font into, and the fourth it does
+// not have.
+//
+// The glyphs stay in one block, because `GenImageFontAtlas` reads them as an
+// array: this is the one loader here that answers a base pointer rather than a
+// box per element, and `unloadFontData` is what gives it back.
+int64_t ts_gfx_load_font_data(TsArray *fileData, int64_t fontSize,
+                              TsArray *codepoints, int64_t type,
+                              TsArray *outCount) {
+  int count = 0;
+  int *cps = codepoints == NULL || codepoints->len == 0
+                 ? NULL
+                 : (int *)(void *)codepoints->data;
+  int n = codepoints == NULL ? 0 : (int)codepoints->len;
+  GlyphInfo *g = LoadFontData((const unsigned char *)tsi_gfx_data(fileData),
+                              (int)fileData->len, (int)fontSize, cps, n,
+                              (int)type, &count);
+  if (g == NULL) tsi_gfx_fail("LoadFontData");
+  if (outCount != NULL && outCount->len > 0) {
+    ((int *)(void *)outCount->data)[0] = count;
+  }
+  return (int64_t)(intptr_t)g;
+}
+
+// The atlas, and the rectangle array beside it. raylib allocates the second and
+// the caller owns it; `makeFont` is what takes it over, so what comes back here
+// is its address for that call to be given.
+int64_t ts_gfx_gen_image_font_atlas(int64_t glyphs, int64_t glyphCount,
+                                    int64_t fontSize, int64_t padding,
+                                    int64_t packMethod, TsArray *outRecs) {
+  Rectangle *recs = NULL;
+  Image img = GenImageFontAtlas((const GlyphInfo *)(intptr_t)glyphs, &recs,
+                                (int)glyphCount, (int)fontSize, (int)padding,
+                                (int)packMethod);
+  if (img.data == NULL) tsi_gfx_fail("GenImageFontAtlas");
+  // A pointer does not fit in an `int32_t`, so it travels as its two halves in
+  // the first two slots of the array the caller supplied. `makeFont` puts them
+  // back together, and nothing else may read them.
+  if (outRecs != NULL && outRecs->len >= 2) {
+    uint64_t p = (uint64_t)(uintptr_t)recs;
+    ((int32_t *)(void *)outRecs->data)[0] = (int32_t)(uint32_t)(p & 0xffffffffu);
+    ((int32_t *)(void *)outRecs->data)[1] = (int32_t)(uint32_t)(p >> 32);
+  }
+  return tsi_gfx_box(&img, sizeof img);
+}
+
+void ts_gfx_unload_font_data(int64_t glyphs, int64_t glyphCount) {
+  UnloadFontData((GlyphInfo *)(intptr_t)glyphs, (int)glyphCount);
+}
+
+// A `Font` from the pieces above.
+//
+// raylib assembles one by assigning its fields, which is not something a C API
+// can be called for, so this is the one member here with no entry point behind
+// it. It takes the glyph and rectangle arrays over: `unloadFont` frees them,
+// and `unloadFontData` must not also be called on the glyphs afterwards.
+int64_t ts_gfx_make_font(int64_t baseSize, int64_t glyphCount, int64_t padding,
+                         int64_t texId, int64_t texWidth, int64_t texHeight,
+                         int64_t texMipmaps, int64_t texFormat, int64_t recs,
+                         int64_t glyphs) {
+  Font f;
+  f.baseSize = (int)baseSize;
+  f.glyphCount = (int)glyphCount;
+  f.glyphPadding = (int)padding;
+  f.texture.id = (unsigned int)texId;
+  f.texture.width = (int)texWidth;
+  f.texture.height = (int)texHeight;
+  f.texture.mipmaps = (int)texMipmaps;
+  f.texture.format = (int)texFormat;
+  f.recs = (Rectangle *)(intptr_t)recs;
+  f.glyphs = (GlyphInfo *)(intptr_t)glyphs;
+  return tsi_gfx_box(&f, sizeof f);
 }
 
 // ------------------------------------------------------------------ logging

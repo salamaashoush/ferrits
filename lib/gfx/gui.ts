@@ -239,6 +239,43 @@ class Gui {
     return { index: scratch2[0]!, scroll: I[0]!, focus: -1 };
   }
 
+  /// The same, from a `string[]` rather than a `;`-separated string, which is
+  /// what a list built at run time has. Answers which is chosen, where the
+  /// list is scrolled to, and which the mouse is over.
+  listOf(bounds: Rectangle, items: string[], scroll: number, index: number): ListResult {
+    L[0] = scroll;
+    L[1] = index;
+    L[2] = -1;
+    raw.guiListViewEx(bounds, items, L);
+    return { index: L[1]!, scroll: L[0]!, focus: L[2]! };
+  }
+
+  /// A row of tabs from a `string[]`. Answers which is active and which was
+  /// closed, or `-1`.
+  tabsOf(bounds: Rectangle, items: string[], scroll: number,
+         active: number): { active: number; scroll: number; closed: number } {
+    L[0] = scroll;
+    L[1] = active;
+    L[2] = -1;
+    const r = raw.guiTabBarEx(bounds, items, L);
+    return { active: L[1]!, scroll: L[0]!, closed: r > 0 ? L[1]! : -1 };
+  }
+
+  // ------------------------------------------------------------------ icons
+
+  /// The icon set raygui draws from: 512 icons of 16x16 bits, eight words
+  /// each, as a copy. `guiLoadIcons` is what changes the set it uses.
+  get icons(): Uint32Array { return raw.guiGetIcons(); }
+
+  /// An `.rgi` icon set. The icons go into raygui; the names come back where
+  /// the file has them, and an empty list where it does not.
+  loadIcons(path: string, withNames = true): string[] {
+    return raw.guiLoadIcons(path, withNames);
+  }
+  loadIconsFromMemory(data: Uint8Array, withNames = true): string[] {
+    return raw.guiLoadIconsFromMemory(data, withNames);
+  }
+
   /// A row of tabs with a close button on each. Answers which is active and
   /// which was closed, or `-1`.
   tabBar(bounds: Rectangle, items: string, scroll: number,
@@ -297,6 +334,8 @@ class Gui {
 }
 
 const scratch2 = new Int32Array(1);
+// scroll, active and focus, which is what the `Ex` controls thread through.
+const L = new Int32Array(3);
 
 /// A text field's storage.
 ///

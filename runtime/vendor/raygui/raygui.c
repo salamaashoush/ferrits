@@ -11,3 +11,12 @@
 
 #define RAYGUI_IMPLEMENTATION
 #include "raygui.h"
+
+// The icon geometry, which raygui defines only inside its implementation and
+// which `runtime/gfx.c` needs to know how long `GuiGetIcons` is.
+//
+// Exported from here rather than written down there, so a raygui update that
+// changes either number changes it in one place. There is no function to ask,
+// and guessing would be a `memcpy` of the wrong length.
+const int tsi_raygui_icon_max = RAYGUI_ICON_MAX_ICONS;
+const int tsi_raygui_icon_words = RAYGUI_ICON_DATA_ELEMENTS;

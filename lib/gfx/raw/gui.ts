@@ -249,3 +249,13 @@ export function guiColorPickerHSV(bounds: Rectangle, text: string, colorHsv: Flo
 export function guiColorPanelHSV(bounds: Rectangle, text: string, colorHsv: Float32Array): number {
   return raw.guiColorPanelHSV(bounds.x, bounds.y, bounds.width, bounds.height, text, colorHsv);
 }
+
+export function guiGetIcons(): Uint32Array { return raw.guiGetIcons(); }
+
+export function guiListViewEx(bounds: Rectangle, text: string[], state: Int32Array): number { return raw.guiListViewEx(bounds.x, bounds.y, bounds.width, bounds.height, text, state); }
+
+export function guiLoadIcons(fileName: string, loadIconsName: boolean): string[] { return raw.guiLoadIcons(fileName, loadIconsName); }
+
+export function guiLoadIconsFromMemory(fileData: Uint8Array, loadIconsName: boolean): string[] { return raw.guiLoadIconsFromMemory(fileData, loadIconsName); }
+
+export function guiTabBarEx(bounds: Rectangle, text: string[], state: Int32Array): number { return raw.guiTabBarEx(bounds.x, bounds.y, bounds.width, bounds.height, text, state); }

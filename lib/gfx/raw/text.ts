@@ -215,13 +215,21 @@ export function textToFloat(text: string): number {
   return raw.textToFloat(text);
 }
 
+export function genImageFontAtlas(glyphs: number, glyphCount: number, fontSize: number, padding: number, packMethod: number, outRecs: Int32Array): number { return raw.genImageFontAtlas(glyphs, glyphCount, fontSize, padding, packMethod, outRecs); }
+
 export function loadCodepoints(text: string): Int32Array { return raw.loadCodepoints(text); }
+
+export function loadFontData(fileData: Uint8Array, fontSize: number, codepoints: Int32Array, type: number, outCount: Int32Array): number { return raw.loadFontData(fileData, fontSize, codepoints, type, outCount); }
 
 export function loadTextLines(text: string): string[] { return raw.loadTextLines(text); }
 
 export function textJoin(textList: string[], delimiter: string): string { return raw.textJoin(textList, delimiter); }
 
 export function textSplit(text: string, delimiter: number): string[] { return raw.textSplit(text, delimiter); }
+
+export function unloadFontData(glyphs: number, glyphCount: number): void { raw.unloadFontData(glyphs, glyphCount); }
+
+export function makeFont(a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number): number { return raw.makeFont(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9); }
 
 export function getFontBaseSize(v: Font): number { return raw.getFontBaseSize(v.handle); }
 

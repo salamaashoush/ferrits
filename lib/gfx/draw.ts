@@ -13,7 +13,7 @@ import * as shapes from "./raw/shapes";
 import * as core from "./raw/core";
 import * as textmod from "./raw/text";
 import { Color, Rectangle, Vector2, BLACK } from "./math";
-import { Font } from "./raw/types";
+import { Font } from "./assets";
 
 /// What an outline needs and a fill does not.
 export interface StrokeOptions {
@@ -172,7 +172,7 @@ class Draw {
     const size = opts.size ?? 20;
     const color = opts.color ?? BLACK;
     const spacing = opts.spacing ?? size / 10;
-    const font = opts.font ?? textmod.getFontDefault();
+    const font = opts.font === undefined ? textmod.getFontDefault() : opts.font.raw;
     if (opts.rotation !== undefined || opts.origin !== undefined) {
       textmod.drawTextPro(font, text, at, opts.origin ?? new Vector2(0, 0),
                           opts.rotation ?? 0, size, spacing, color);
@@ -194,7 +194,8 @@ class Draw {
   measure(text: string, opts: TextOptions = {}): Vector2 {
     const size = opts.size ?? 20;
     return textmod.measureTextEx(
-      opts.font ?? textmod.getFontDefault(), text, size, opts.spacing ?? size / 10);
+      opts.font === undefined ? textmod.getFontDefault() : opts.font.raw,
+      text, size, opts.spacing ?? size / 10);
   }
 
   /// Frames per second, in the corner, in raylib's own colours: green where it

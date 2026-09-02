@@ -6,8 +6,8 @@ already been paid for. Read this before changing anything under `lib/gfx/`,
 
 ## What exists
 
-raylib 6.1-dev, rlgl and raygui, vendored and bound: **841 entry points, 783
-generated, 23 written by hand, 90 struct field accessors, 36 declared `Todo`
+raylib 6.1-dev, rlgl and raygui, vendored and bound: **841 entry points, 778
+generated, 38 written by hand, 92 struct field accessors, 26 declared `Todo`
 by name.** Three layers, and which one a program reaches for is the whole of
 the design.
 
@@ -80,8 +80,9 @@ interior pointer is a read outside the allocation.
 
 ### What is refused, and why
 
-`DENY` in the generator, 36 members, each with its reason in the table so a
-program reaching one is told by name:
+`DENY` in the generator, 26 members, each with its reason in the table so a
+program reaching one is told by name. Every one of them is a refusal on
+purpose; nothing is left unbound for want of effort:
 
 - **The audio callbacks.** miniaudio calls them on its own thread and a closure
   here is reference-counted by a scheduler that is not thread-safe. `Stream` in
@@ -94,6 +95,9 @@ program reaching one is told by name:
   buffer raylib adds cannot silently be handed an immutable string. raygui's
   `GuiTextBox` is the exception and takes a `Uint8Array`; `TextBuffer` in
   `lib/gfx/gui.ts` is how one is kept.
+- **`GetWindowHandle`, `MemAlloc`, `MemRealloc`, `MemFree` and
+  `rlGetProcAddress`** answer or take a raw pointer, which a TypeScript program
+  has nothing to do with.
 - **`OWNED`** is the list of six `char *` answers the caller must free.
   `const` does not say which: master has `char *TextJoin` answering a static
   buffer. The list is written down and the default is to copy and free nothing,
@@ -142,6 +146,12 @@ swap would have answered that in a frame.
 
 ## Traps already paid for
 
+- **An empty `TsArray` is not a null pointer** unless it is made one.
+  `tsi_gfx_data` answers `NULL` for a zero-length array, because raylib pairs
+  every buffer with its length and reads a null one as "use the default":
+  `LoadFontEx(path, size, NULL, 0)` bakes 95 ASCII glyphs and the same call
+  with a live pointer bakes two. That was a font with two glyphs in it and
+  nothing to say why.
 - **`takeScreenshot` inside a frame** sees the background colour and nothing
   else: rlgl batches draw calls until `endDrawing` submits them.
   `window.screenshot` flushes with `rlDrawRenderBatchActive` first.
@@ -192,8 +202,6 @@ default build is sized for a demo.
 
 ## Where to go next
 
-- **`GenImageFontAtlas` and `LoadFontData`**, the build-your-own-atlas path.
-  Both need a contiguous `GlyphInfo *` that the boxing scheme does not produce.
 - **Wayland natively.** GLFW's Wayland backend needs `wayland-scanner` and the
   protocol XML at build time, which is a code generator this project would have
   to carry and run. X11 through XWayland is what a Wayland session gives a

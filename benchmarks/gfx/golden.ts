@@ -17,7 +17,7 @@
 //     tsllvm run benchmarks/gfx/golden.ts
 
 import {
-  window, draw, Canvas, Image, Texture, Camera,
+  window, draw, Canvas, Image, Texture, Camera, Font,
   Vector2, Rectangle, Color, Matrix, Vector3,
   RED, GREEN, BLUE, WHITE, BLACK, BLANK,
 } from "tsllvm:gfx";
@@ -196,6 +196,24 @@ const canvas = Canvas.create(W, H);
   const drawn = countNot(px, BLACK);
   check("text drew something", `${drawn > 0}`, "true");
   check("text did not fill the screen", `${drawn < W * H / 4}`, "true");
+}
+
+// ------------------------------------------------- the empty array is null
+
+// raylib pairs every buffer with its length and reads a null one as "use the
+// default". A `TsArray` of length zero still has a payload, so handing it over
+// was a live pointer with a count of zero, and `Font.load` with no codepoints
+// came back with two glyphs instead of the 95 raylib bakes by default.
+{
+  const f = Font.default();
+  check("the default font has its glyphs", `${f.glyphCount > 90}`, "true");
+  // The same rule from the other side: an empty run of points draws nothing
+  // rather than reading through a pointer to a payload that holds none.
+  const px = render(() => {
+    draw.polyline(new Float32Array(0), RED);
+    draw.rect(new Rectangle(0, 0, 4, 4), GREEN);
+  });
+  check("an empty polyline drew nothing", `${countNot(px, BLACK)}`, "16");
 }
 
 canvas.unload();
