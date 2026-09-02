@@ -34,7 +34,8 @@ const joined: (a: string, sep?: string) => string = join;
 console.log(joined("x", "!"), join("y"));
 
 class Label {
-  constructor(private at: string) {}
+  at: string;
+  constructor(at: string) { this.at = at; }
   put(v: number, unit: string = "px"): string { return `${this.at}:${v}${unit}`; }
 }
 const put = new Label("top").put.bind(new Label("top"));
