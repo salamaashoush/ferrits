@@ -967,6 +967,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Signal
         | Ty::Stats
         | Ty::Dirent
+        | Ty::Dir
         | Ty::Date
         | Ty::Stdio
         | Ty::Console

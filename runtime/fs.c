@@ -553,6 +553,9 @@ enum FsForm {
 // Which of those two, as `src/api/fs_promises.rs` numbers them.
 enum { TS_ON_DIR_RM = 1, TS_ON_DIR_CP = 2 };
 
+typedef struct TsDir TsDir;
+void ts_dir_drop(TsDir *d);
+
 typedef struct {
   TsWork w;
   TsPromise *promise;
@@ -582,6 +585,17 @@ typedef struct {
   // something other than UTF-8. Read on the loop thread in the completion,
   // never on the pool thread.
   TsString *enc;
+  // The directory an `opendir` call belongs to, held for the same reason and
+  // given back the same way. `ent` is the entry a pool thread read, copied
+  // while `struct dirent` was still valid: what `readdir` answers is good
+  // until the next call, and the completion runs a turn later.
+  TsDir *dir;
+  char ent[256];
+  int32_t ent_mode;
+  int32_t ent_end;
+  // Read after the handle was closed, which is node's own error rather than a
+  // syscall's and so is not an `errno` the rejection can be built from.
+  int32_t closed;
   // The handle a descriptor-based call belongs to. A reference is held across
   // the work so the descriptor cannot be closed underneath the pool thread,
   // and given back in `fs_free` on the loop thread.
@@ -652,6 +666,7 @@ static void fs_free(FsWork *f) {
   if (f->bytes) ts_array_drop(f->bytes);
   if (f->enc) ts_str_drop(f->enc);
   if (f->handle) ts_fh_drop(f->handle);
+  if (f->dir) ts_dir_drop(f->dir);
   free(f);
 }
 
@@ -2446,6 +2461,257 @@ static int entry_mode(const char *dir, const char *name, int d_type) {
   struct stat st;
   if (lstat(full, &st) != 0) return 0;
   return st.st_mode & S_IFMT;
+}
+
+// ------------------------------------------------------------------ Dir
+//
+// What `opendir` answers: a directory read one entry at a time rather than all
+// at once. `readdir` builds the whole list, which is what a program that wants
+// the names should ask for; this is what a program walking a directory of a
+// million entries wants instead, and what `for await (const e of dir)` steps.
+//
+// The handle is counted like everything else, so a `Dir` that goes out of
+// scope closes its descriptor rather than leaking one, exactly as a
+// `FileHandle` does.
+struct TsDir {
+  int32_t rc;
+  int32_t kind;
+  DIR *d;
+  TsString *path;
+};
+
+void ts_dir_dup(TsDir *d) {
+  if (!d || d->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (d->rc < 0) rc_fail("dup of a Dir whose count is already negative", d);
+  if (d->kind != TS_OBJ_DIR)
+    rc_fail("dup of a Dir with a corrupt kind, probably already freed", d);
+#endif
+  d->rc++;
+}
+
+void ts_dir_drop(TsDir *d) {
+  if (!d || d->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (d->rc < 0) rc_fail("drop of a Dir whose count is already negative", d);
+  if (d->kind != TS_OBJ_DIR)
+    rc_fail("drop of a Dir with a corrupt kind, probably already freed", d);
+#endif
+  if (--d->rc > 0) return;
+  if (d->d) closedir(d->d);
+  ts_str_drop(d->path);
+  ts_free(d, (int64_t)sizeof(TsDir));
+}
+
+TS_ELEM_OPS(ts_elem_dir, TsDir, ts_dir_dup, ts_dir_drop);
+
+// A reference goes with it: a helper answering something its receiver holds
+// hands the caller a share of it, and without the dup the caller's release
+// frees what the handle still points at. `ts_dirent_name` is the same line.
+TsString *ts_dir_path(TsDir *d) {
+  ts_str_dup(d->path);
+  return d->path;
+}
+
+// Node's own words for reading a handle that was closed, which is not a
+// syscall failure: `readdir` would answer `EBADF` and node never asks it.
+static void dir_open_check(TsDir *d) {
+  if (!d->d) tsi_throw_named("Error", "Directory handle was closed");
+}
+
+// One entry, or null at the end. `.` and `..` are skipped the way `readdir`
+// skips them, so the two surfaces answer the same set.
+static TsDirent *dir_next(TsDir *d) {
+  for (;;) {
+    errno = 0;
+    struct dirent *e = readdir(d->d);
+    if (!e) {
+      if (errno) FS_FAIL("readdir", tsi_cstr(d->path));
+      return NULL;
+    }
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    return dirent_new(e->d_name, tsi_cstr(d->path),
+                      entry_mode(tsi_cstr(d->path), e->d_name,
+#ifdef DT_UNKNOWN
+                                 e->d_type
+#else
+                                 0
+#endif
+                                 ));
+  }
+}
+
+// `null` here is the singleton the emitter compares against and not a null
+// pointer: a null pointer already means `undefined`, and node answers `null`
+// at the end of a directory. `rt.h` carries the same note for `tsi_null`.
+void *ts_dir_read_sync(TsDir *d) {
+  dir_open_check(d);
+  TsDirent *e = dir_next(d);
+  return e ? (void *)e : tsi_null;
+}
+
+void ts_dir_close_sync(TsDir *d) {
+  if (!d->d) return;
+  DIR *h = d->d;
+  d->d = NULL;
+  if (closedir(h) != 0) FS_FAIL("close", tsi_cstr(d->path));
+}
+
+TsDir *ts_opendir(TsString *path) {
+  const char *p = tsi_cstr(path);
+  DIR *h = opendir(p);
+  // Node reports this one without the path, where every other `fs` failure
+  // carries it. `node -e 'fs.opendirSync("./nope")'` is where that came from.
+  if (!h) fs_throw(errno, "opendir", FS_BARE, "", NULL);
+  TsDir *d = ts_alloc((int64_t)sizeof(TsDir));
+  d->rc = 1;
+  d->kind = TS_OBJ_DIR;
+  d->d = h;
+  d->path = path;
+  ts_str_dup(path);
+  return d;
+}
+
+// ----------------------------------------------- the asynchronous half of Dir
+//
+// One entry per step, on a pool thread. What `readdir` answers is good until
+// the next call, so the name and the kind are copied out there and the
+// `Dirent` is built on the loop thread, where building a counted value is
+// safe.
+//
+// `dir.read()` settles with the entry or with `null`, and the same read ends
+// the promise instead where `for await` is the caller: `ts_dir_step_done` is
+// what tells the two apart, which is the pair a stream and an async generator
+// answer too.
+static void dir_read_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  TsDir *d = f->dir;
+  if (!d->d) {
+    // Node's own words for reading a handle that was closed, which is not a
+    // syscall failure: `readdir` would answer `EBADF` and node never asks it.
+    // The synchronous half says the same thing through `dir_open_check`.
+    f->ent_end = 1;
+    f->closed = 1;
+    return;
+  }
+  for (;;) {
+    errno = 0;
+    struct dirent *e = readdir(d->d);
+    if (!e) {
+      if (errno) {
+        fs_fail(f, "readdir", FS_ONE_PATH);
+        return;
+      }
+      f->ent_end = 1;
+      return;
+    }
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    snprintf(f->ent, sizeof f->ent, "%s", e->d_name);
+    f->ent_mode = entry_mode(f->path, e->d_name,
+#ifdef DT_UNKNOWN
+                             e->d_type
+#else
+                             0
+#endif
+    );
+    return;
+  }
+}
+
+// `dir.read()`: the entry, or `null` at the end.
+static void dir_read_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (f->closed) {
+    tsi_promise_settle_error(f->promise, "Directory handle was closed");
+  } else if (!fs_rejected(f)) {
+    if (f->ent_end) {
+      tsi_promise_settle_ptr(f->promise, tsi_null);
+    } else {
+      tsi_promise_settle_ptr(f->promise, dirent_new(f->ent, f->path, f->ent_mode));
+    }
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+// The same read as the loop's step: the end is the end of the iteration rather
+// than a value, which is what `for await` reads through `ts_dir_step_done`.
+static void dir_step_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (f->closed) {
+    tsi_promise_settle_error(f->promise, "Directory handle was closed");
+  } else if (!fs_rejected(f)) {
+    if (f->ent_end) {
+      tsi_promise_end(f->promise);
+    } else {
+      tsi_promise_settle_ptr(f->promise, dirent_new(f->ent, f->path, f->ent_mode));
+    }
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+static TsPromise *dir_read(TsDir *d, void (*done)(TsWork *)) {
+  FsWork *f = fs_new(tsi_promise_for(&ts_elem_dirent));
+  ts_dir_dup(d);
+  f->dir = d;
+  f->path = fs_dup(d->path);
+  return fs_start(f, dir_read_run, done);
+}
+
+TsPromise *ts_dir_read(TsDir *d) { return dir_read(d, dir_read_done); }
+TsPromise *ts_dir_step(TsDir *d) { return dir_read(d, dir_step_done); }
+int32_t ts_dir_step_done(TsPromise *p) { return tsi_promise_ended(p); }
+
+static void dir_close_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  TsDir *d = f->dir;
+  if (!d->d) return;
+  DIR *h = d->d;
+  d->d = NULL;
+  if (closedir(h) != 0) fs_fail(f, "close", FS_ONE_PATH);
+}
+
+TsPromise *ts_dir_close(TsDir *d) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  ts_dir_dup(d);
+  f->dir = d;
+  f->path = fs_dup(d->path);
+  return fs_start(f, dir_close_run, void_done);
+}
+
+static void opendir_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  DIR *h = opendir(f->path);
+  if (!h) {
+    // With the path, where the synchronous half reports without it. That is
+    // node's own inconsistency between the two and not this one's: both were
+    // read off the engine.
+    fs_fail(f, "opendir", FS_ONE_PATH);
+    return;
+  }
+  f->walked = h;
+}
+
+static void opendir_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) {
+    TsDir *d = ts_alloc((int64_t)sizeof(TsDir));
+    d->rc = 1;
+    d->kind = TS_OBJ_DIR;
+    d->d = f->walked;
+    f->walked = NULL;
+    d->path = ts_str_new_lit(f->path);
+    tsi_promise_settle_ptr(f->promise, d);
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+TsPromise *ts_opendir_async(TsString *path) {
+  FsWork *f = fs_new(tsi_promise_for(&ts_elem_dir));
+  f->path = fs_dup(path);
+  return fs_start(f, opendir_run, opendir_done);
 }
 
 // The walk both halves of `readdir` share, in every shape it takes.

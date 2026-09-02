@@ -119,7 +119,11 @@ members! {
         // `asyncDispose` beside them, so it needs an object layout the
         // compiler would have to build and a `using` to be worth having.
         fn mkdtempDisposable(Str) -> (Promise<Void>) = Lower::Todo;
-        fn opendir(Str) -> (Promise<Void>) = Lower::Todo;
+        // The same handle `opendirSync` answers, opened on a pool thread. Its
+        // options are refused by name for the reasons the synchronous half
+        // gives.
+        opt1 opendir(Str, Opts) -> (Promise<Dir>) =
+            Lower::Custom(crate::build::lower::fs::opendir_async);
         fn glob(Str) -> (Promise<Void>) = Lower::Todo;
         fn watch(Str) -> (Promise<Void>) = Lower::Todo;
         fn lchmod(Str, Num) -> (Promise<Void>) = Lower::Todo;

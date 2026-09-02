@@ -285,5 +285,38 @@ fs.rmSync(join(base, "a"), { recursive: true });
 console.log(fs.existsSync(join(base, "a")));
 // `force` is what makes a missing path not an error.
 fs.rmSync(join(base, "nothing"), { force: true });
+// `opendirSync`, which is a directory read one entry at a time rather than all
+// at once. `readdirSync` builds the whole list; this is the other shape, and
+// the handle closes its directory when the last reference to it goes.
+fs.mkdirSync(join(base, "opened"));
+fs.writeFileSync(join(base, "opened", "one.txt"), "1");
+fs.writeFileSync(join(base, "opened", "two.txt"), "2");
+fs.mkdirSync(join(base, "opened", "inner"));
+const opened = fs.opendirSync(join(base, "opened"));
+console.log(opened.path === join(base, "opened"));
+const walked: string[] = [];
+let entry = opened.readSync();
+while (entry !== null) {
+  walked.push(entry.name + (entry.isDirectory() ? "/" : ""));
+  entry = opened.readSync();
+}
+console.log(walked.sort().join(","));
+// `null` at the end rather than `undefined`, and reading a handle that was
+// closed is node's own error rather than the syscall's.
+console.log(opened.readSync() === null);
+opened.closeSync();
+try {
+  opened.readSync();
+} catch (e) {
+  console.log((e as Error).name, (e as Error).message);
+}
+// The one `fs` failure node reports without the path, which its promise half
+// reports with: both were read off the engine.
+try {
+  fs.opendirSync(join(base, "no-such-directory"));
+} catch (e) {
+  console.log((e as Error).message);
+}
+
 fs.rmSync(base, { recursive: true, force: true });
 console.log(fs.existsSync(base));

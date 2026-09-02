@@ -330,6 +330,12 @@ pub enum Ty {
     /// `Dirent` costs nothing beyond the name, where a `Stats` for each would
     /// be a syscall per entry for something the directory already said.
     Dirent,
+    /// What `opendir` answers: a directory read one entry at a time rather
+    /// than all at once. `readdir` builds the whole list, which is what a
+    /// program that wants the names should ask for; this is what a program
+    /// walking a directory of a million entries wants instead, and what
+    /// `for await (const entry of dir)` steps.
+    Dir,
     /// An open descriptor with an owner. `open` answers one, `close` gives the
     /// descriptor back, and dropping the last reference closes it too, so a
     /// handle cannot outlive its file the way a bare number can.
@@ -1316,6 +1322,7 @@ impl std::fmt::Display for Ty {
             Ty::Signal => f.write_str("AbortSignal"),
             Ty::Stats => f.write_str("Stats"),
             Ty::Dirent => f.write_str("Dirent"),
+            Ty::Dir => f.write_str("Dir"),
             Ty::Date => f.write_str("Date"),
             Ty::Stdio => f.write_str("WriteStream"),
             Ty::Console => f.write_str("Console"),
@@ -1484,6 +1491,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Date, Some("Date.prototype"), ("ts_date_dup", "ts_date_drop"), "@ts_elem_date"),
     b(Ty::Stats, Some("Stats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),
     b(Ty::Dirent, Some("Dirent.prototype"), ("ts_dirent_dup", "ts_dirent_drop"), "@ts_elem_dirent"),
+    b(Ty::Dir, Some("Dir.prototype"), ("ts_dir_dup", "ts_dir_drop"), "@ts_elem_dir"),
     b(Ty::FileHandle, Some("FileHandle.prototype"), ("ts_fh_dup", "ts_fh_drop"), "@ts_elem_fh"),
     b(Ty::Socket, Some("Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::Listener, Some("Listener.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),

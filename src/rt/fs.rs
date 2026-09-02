@@ -35,6 +35,24 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_utimes", "void", &["ptr", "double", "double", "i32"], Flag::NONE),
     rt("ts_mkdtemp", "ptr", &["ptr"], Flag::NONE),
     rt("ts_statfs", "ptr", &["ptr", "ptr"], Flag::NONE),
+    // `opendir` and the handle it answers. Opening throws what every other
+    // `fs` call throws, and reading a handle that was closed throws node's own
+    // words for that rather than the `EBADF` the syscall would have given.
+    rt("ts_opendir", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_dir_path", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_dir_read_sync", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_dir_close_sync", "void", &["ptr"], Flag::NONE),
+    // The same read twice: `dir.read()` settles with the entry or with `null`,
+    // and the loop's step ends the promise at the end of the directory
+    // instead. `ts_dir_step_done` is what tells the two apart, which is the
+    // pair a stream and an async generator answer too.
+    rt("ts_opendir_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_dir_read", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_dir_step", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_dir_step_done", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_dir_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_dir_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_dir_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `util`'s three, which are the same libuv table this file throws from,
     // answered rather than raised. The first throws on a value that is not a
     // negative integer, which is what node does.

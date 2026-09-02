@@ -113,6 +113,16 @@ impl StepPair {
         unlock: None,
         cancel: None,
     };
+    /// A directory, which is the same pair again: a promise per entry and a
+    /// question about whether the directory ended. There is no lock, one
+    /// handle being the only reader of its own descriptor.
+    const DIR: StepPair = StepPair {
+        next: "ts_dir_step",
+        done: "ts_dir_step_done",
+        lock: None,
+        unlock: None,
+        cancel: None,
+    };
     /// A reader steps its stream through its own lock, so it takes none of its
     /// own: `read()` is one step rather than a loop, and the lock it needs is
     /// the one `getReader` already took.

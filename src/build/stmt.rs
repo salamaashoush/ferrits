@@ -1114,6 +1114,11 @@ impl<'a> Builder<'a> {
         if subject_ty.inner() == &Ty::Readline {
             return self.for_of_async_generator(s, d, subject, Ty::Str, StepPair::READLINE);
         }
+        // And a directory, which is the fourth: `for await (const entry of
+        // dir)` is what `opendir` exists to be read with.
+        if subject_ty.inner() == &Ty::Dir {
+            return self.for_of_async_generator(s, d, subject, Ty::Dirent, StepPair::DIR);
+        }
         // A class of the program's own, iterable because it declared an
         // iteration member. Calling that member answers the same state machine
         // a `function*` does, so what follows is the loop a generator already

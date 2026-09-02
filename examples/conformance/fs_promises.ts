@@ -33,6 +33,7 @@ import {
   link,
   lstat,
   mkdir,
+  opendir,
   mkdtemp,
   open,
   readdir,
@@ -360,6 +361,46 @@ try {
 }
 await posR.close();
 await rm(posPath);
+
+// `opendir`, the same handle on a pool thread. `for await` is what it exists
+// to be read with, and node's own documentation opens with that loop.
+const openedDir = dir + "/opened";
+await mkdir(openedDir);
+await writeFile(openedDir + "/one.txt", "1");
+await writeFile(openedDir + "/two.txt", "2");
+await mkdir(openedDir + "/inner");
+const dirHandle = await opendir(openedDir);
+console.log("dir path:", dirHandle.path === openedDir);
+const entries: string[] = [];
+let each = await dirHandle.read();
+while (each !== null) {
+  entries.push(each.name + (each.isDirectory() ? "/" : ""));
+  each = await dirHandle.read();
+}
+console.log("dir entries:", entries.sort().join(","));
+await dirHandle.close();
+
+const looped = await opendir(openedDir);
+const seen: string[] = [];
+for await (const one of looped) seen.push(one.name);
+console.log("dir loop:", seen.sort().join(","));
+
+// Reading a handle that was closed is node's own error rather than the
+// syscall's, and a directory that is not there carries the path here where the
+// synchronous half reports without it.
+const closedDir = await opendir(openedDir);
+await closedDir.close();
+try {
+  await closedDir.read();
+} catch (e) {
+  console.log("dir closed:", (e as Error).message);
+}
+try {
+  await opendir(dir + "/no-such-directory");
+} catch (e) {
+  console.log("dir missing:", (e as Error).message);
+}
+await rm(openedDir, { recursive: true });
 
 // The same eight numbers, promised.
 const vfs = await statfs(dir);

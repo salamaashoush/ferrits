@@ -137,13 +137,17 @@ members! {
             Lower::Rt("ts_write_sync",
                       &[At(0), At(1), AtOr(2, F(0.0)), AtOr(3, F(0.0)), AtOr(4, F(-1.0))]);
 
-        // Declared and not built, each for a reason that is not effort.
-        //
-        // These four answer an iterator over objects the compiler would have
-        // to lay out, or watch a path and deliver events for it, which needs
-        // the platform's own notification interface behind a surface nothing
-        // here has yet.
-        fn opendirSync(Str) -> Void = Lower::Todo;
+        // A directory read one entry at a time rather than all at once, which
+        // is what a program walking a million of them wants. The options node
+        // takes are refused by name in the lowering: `recursive` is a walk
+        // rather than a flag and `bufferSize` describes an ahead-read this one
+        // does not do.
+        opt1 opendirSync(Str, Opts) -> Dir =
+            Lower::Custom(crate::build::lower::fs::opendir);
+
+        // Declared and not built: each watches a path and delivers events for
+        // it, which needs the platform's own notification interface behind a
+        // surface nothing here has yet.
         fn watch(Str) -> Void = Lower::Todo;
         fn watchFile(Str) -> Void = Lower::Todo;
         fn unwatchFile(Str) -> Void = Lower::Todo;

@@ -1219,6 +1219,18 @@ impl<'a> Infer<'a> {
                         }
                         Ty::Str
                     }
+                    // A directory, whose steps are its entries. `opendir`
+                    // exists to be read with this loop, and node's own
+                    // documentation opens with it.
+                    Ty::Dir => {
+                        if !s.r#await {
+                            self.err(
+                                s.right.span(),
+                                format!("`for await...of` is what walks a `{arr}`; a plain `for...of` cannot"),
+                            );
+                        }
+                        Ty::Dirent
+                    }
                     Ty::Str => Ty::Str,
                     // A class of the program's own, iterable because it wrote
                     // `[Symbol.iterator]`. What that member hands over is what

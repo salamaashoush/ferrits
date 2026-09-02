@@ -709,3 +709,74 @@ fn position_at<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
     let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
     Ok(b.materialise(rv, t, r))
 }
+
+/// `opendirSync(path, options)`, whose options are each refused by name.
+///
+/// `recursive` is a walk rather than a flag: node's answers the tree one entry
+/// at a time and the entries carry the directory they were found in, which is
+/// a second traversal behind the same handle. `bufferSize` describes how many
+/// entries node reads ahead of the caller, and this one reads exactly one.
+/// `encoding` decides whether a name comes back as a string or a `Buffer`,
+/// which is a result type rather than an option.
+pub fn opendir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, "opendirSync")?;
+    no_dir_options(b, &cx, "opendirSync")?;
+    let rv = b.rt_call("ts_opendir", vec![path], Ty::Dir, Repr::F64);
+    Ok((rv, Ty::Dir, Repr::F64))
+}
+
+/// The same, on a pool thread.
+pub fn opendir_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, "opendir")?;
+    no_dir_options(b, &cx, "opendir")?;
+    let out = Ty::Promise(Box::new(Ty::Dir));
+    let rv = b.rt_call("ts_opendir_async", vec![path], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+/// The three node takes, each refused by name and with its own reason.
+///
+/// Not `reject_unknown_options` with an empty list, which would say "it takes"
+/// and then nothing: three options refused for three different reasons is
+/// three sentences, and a program author reading one wants the reason rather
+/// than the list it is missing from.
+fn no_dir_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, what: &str) -> R<()> {
+    let Some(e) = arg_at(cx, 1) else { return Ok(()) };
+    let Expression::ObjectExpression(o) = e.without_parentheses() else {
+        return err(b.file, cx.span, format!("`{what}` takes a path and its options"));
+    };
+    // The first is enough: every one of them is refused, so there is nothing
+    // the rest could add but a second sentence about the same call.
+    if let Some(p) = o.properties.first() {
+        let ObjectPropertyKind::ObjectProperty(prop) = p else {
+            return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
+        };
+        let Some(name) = crate::infer::prop_name(&prop.key) else {
+            return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
+        };
+        let why = match name.as_str() {
+            "recursive" => {
+                "a walk rather than a flag: node's answers the whole tree one \
+                 entry at a time and each entry carries the directory it was \
+                 found in, which is a second traversal behind the same handle"
+            }
+            "bufferSize" => {
+                "how many entries node reads ahead of the caller, and this one \
+                 reads exactly the one it was asked for"
+            }
+            "encoding" => {
+                "whether a name comes back as a string or a `Buffer`, which is \
+                 a result type rather than an option"
+            }
+            other => {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!("`{what}` has no `{other}` option"),
+                )
+            }
+        };
+        return err(b.file, cx.span, format!("`{what}`'s `{name}` is {why}, and is not built"));
+    }
+    Ok(())
+}
