@@ -130,6 +130,89 @@ saying when an alias may take it.
 **8. Regex backtracking. 4 sites.** A count over a group and a lookahead, both
 already refused by name in `src/regex/`, both in the router. Nothing new.
 
+## What a sound answer is
+
+Walls 3, 5, 6 and 7 are one question in four sets of clothes: what type does
+this compiler answer for a construct whose values it cannot lay out? Three
+answers are already in the code, `unknown`, a refusal, and `Ty::Num`, and
+nothing said which was right where, so each fix picked one by accident. This is
+the rule they should have been picked by.
+
+**The test.** An answer `A` stands in for a written type `T` when no type a
+program can write can tell the two apart. That is two conditions, and both are
+load-bearing:
+
+- **In.** For every writable `S`, if `S` is assignable to `A` then `S` is
+  assignable to `T`. This is the direction the contract forbids losing: an `A`
+  wider than `T` compiles a program `tsc` rejects, and the layout the compiler
+  chose for it is then a lie. `unknown` for `object` fails here and
+  `const x: object = 5` is the witness.
+- **Out.** For every writable `S`, if `A` is assignable to `S` then `T` is
+  assignable to `S`. An `A` narrower than `T` lets a value into a slot too
+  small for what the annotation admits. `never` fails this for every `T`, which
+  is why `never` is a recovery and never an answer: it is assignable to
+  everything, so `const s: string = o` would compile for an `o` the program
+  declared `object`.
+
+What is left is an `A` differing from `T` only where no writable type is
+looking, which is a narrower licence than it sounds and is exactly the one
+already taken. `E extends Env = any` reads as `Env` and passes both, but only
+because `any` sits at the top and the bottom of `tsc`'s lattice at once, so
+narrowing it can refuse and never accept. That argument is `any`'s alone.
+`NEXT-GENERICS.md` is not saying anything more general than that, and reading
+it as licence to narrow some other type is the mistake this section exists to
+stop.
+
+**The third condition is the one that costs hours.** The builder has to hold
+every value of `A` and emit every operation `A` affords. A checker that reaches
+past the builder does not refuse a program, it miscompiles one, which is worse
+than the refusal it replaced: this session's predecessor paid three separate
+hours for it, in a literal member of a sum stored untagged, a lambda given its
+real minimum arity, and a record index typed as present. Each answered wrongly
+where it used to stop. So the builder goes first and
+`diff <(tsllvm run f.ts) <(node --experimental-strip-types f.ts)` is the test,
+not `check`.
+
+**Then the three answers stop competing, because they answer three questions.**
+
+1. *What is answered for a construct that compiles?* The widest `A` passing In,
+   Out and the builder. Widest, because a narrower one refuses programs for no
+   reason a reader can see.
+2. *When is it a refusal instead?* When there is no such `A`, or when the widest
+   one affords so little that nearly every use of the value is an error anyway.
+   That second half is a judgement about diagnostics and not about soundness:
+   `: any` answers `unknown`, which passes the test, and is refused regardless,
+   because a program that wrote `any` means to write `x.foo` with no narrowing
+   and would otherwise collect one error per use instead of one at the
+   annotation. Refuse where the construct has a name, which is its declaration.
+3. *What is answered after a refusal?* A recovery type, which no program ever
+   observes, since it is refused either way. Its only job is to not manufacture
+   a second error naming a type nobody wrote. `Ty::Num` fails that and wall 2's
+   58 sites are the bill; `Ty::Never` is the one that absorbs, which is why
+   `undefined` already answers it.
+
+**What the test gives for each wall.**
+
+`object` is the tagged cell `unknown` already is with its four primitive
+members removed, so arrays, records and the described box and nothing else. Not
+a new `Ty`: those members are tags in the space `unknown` hands out, so `object`
+crossing into `unknown` moves nothing. A typed array has no tag in that space
+and is refused, which is the In direction and allowed.
+
+A recursive alias may take that same cell when the shapes its expansion holds,
+each recursive occurrence standing for the alias itself, are the ones the cell
+tags. `JSONValue` is exactly the six, so it is answered; the rule is that
+coincidence and not a resemblance to JSON. The one place `unknown` itself is
+too wide for it is the described box, which admits a `Date` where `tsc` does
+not, and that is the whole of why the answer is the member list rather than
+`Ty::Unknown`.
+
+`: any` on a value stays refused, by question 2 rather than by the test.
+
+`symbol` has no answer at all: every property key here is a string, so there is
+no `A` whose values are symbols, and the refusal is the answer rather than a
+gap in it.
+
 ## What was built getting here
 
 Each of these is a compiler gap Hono happened to find first, and each is pinned
