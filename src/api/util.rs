@@ -63,8 +63,18 @@ members! {
             Lower::Custom(crate::build::lower::assert::is_deep_strict_equal);
         // `NODE_DEBUG` selects these at run time and the result is a function.
         fn debuglog(Str) -> Str = Lower::Todo;
+        // `parseArgs`'s result is `{ values, positionals }` where `values`
+        // is a layout read off the `options` object written at the call: each
+        // key's `type` and `multiple` decide whether its field is a string, a
+        // boolean or an array of one. That is a shape a rule would have to
+        // intern from a nested object literal, and `api::Ret` has no way to
+        // walk one; keeping that list short is what stops it growing into a
+        // second type checker.
         fn parseArgs(Str) -> Str = Lower::Todo;
-        fn parseEnv(Str) -> Str = Lower::Todo;
+        // Node's own `.env` reader, whose rules are written out beside the
+        // parser in `runtime/text.c`. `Record<string, string>` is exactly what
+        // it answers, so this one needs no rule at all.
+        fn parseEnv(Str) -> (Record<Str>) = Lower::Rt("ts_parse_env", &[At(0)]);
         fn getCallSites() -> Str = Lower::Todo;
         // The same libuv table `fs` throws from, answered rather than raised.
         // Node numbers an entry by the negative of its `errno`, so `-2` is

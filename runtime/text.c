@@ -2253,6 +2253,139 @@ TsString *ts_str_new_lit(const char *lit) {
   return tsi_str_alloc(b, n);
 }
 
+// `util.parseEnv(content)`, node's own `.env` reader.
+//
+// Node's rules rather than `dotenv`'s, and each of them differs from at least
+// one other implementation, so they are written out here and pinned by
+// `examples/conformance/util_env.ts`:
+//
+//   a line whose first non-blank character is `#` is a comment;
+//   otherwise the first `=` splits it, and a line with none is skipped;
+//   the key is trimmed, a leading `export` and its whitespace dropped, and an
+//     empty key skips the line;
+//   the value is trimmed, and a later assignment of a name wins;
+//   a value may be quoted with `"`, `'` or a backtick, and a quote lets it
+//     carry newlines and `#`;
+//   inside double quotes alone the two characters `\` and `n` become a
+//     newline, and nothing else is an escape, so `"a\tb"` keeps its backslash;
+//   a quote with no partner anywhere after it is not a quote at all: the value
+//     is the rest of that line, the quote character included;
+//   an unquoted value ends at a `#` wherever one appears, so `A=1#x` is `1`.
+static const char *env_line_end(const char *p, const char *end) {
+  while (p < end && *p != '\n') p++;
+  return p;
+}
+
+static const char *env_skip_blanks(const char *p, const char *end) {
+  while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+  return p;
+}
+
+static const char *env_rtrim(const char *from, const char *to) {
+  while (to > from && (to[-1] == ' ' || to[-1] == '\t' || to[-1] == '\r')) to--;
+  return to;
+}
+
+static TsString *env_str(const char *p, size_t n) {
+  char *b = tsi_bump_k(n + 1, TS_K_STR_DATA);
+  memcpy(b, p, n);
+  b[n] = '\0';
+  return tsi_str_alloc(b, (int64_t)n);
+}
+
+// The one escape node honours, and only inside double quotes.
+static TsString *env_unescape(const char *p, size_t n) {
+  char *b = tsi_bump_k(n + 1, TS_K_STR_DATA);
+  size_t out = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (p[i] == '\\' && i + 1 < n && p[i + 1] == 'n') {
+      b[out++] = '\n';
+      i++;
+      continue;
+    }
+    b[out++] = p[i];
+  }
+  b[out] = '\0';
+  return tsi_str_alloc(b, (int64_t)out);
+}
+
+static void env_put(TsMap *m, const char *kp, size_t kn, TsString *value) {
+  TsString *key = env_str(kp, kn);
+  uint64_t *slot = ts_map_insert(m, 0, key);
+  if (!slot) {
+    ts_str_drop(key);
+    ts_str_drop(value);
+    return;
+  }
+  // A name assigned twice keeps the later value, which is node's answer.
+  TsString *had = NULL;
+  memcpy(&had, slot, 8);
+  if (had) ts_str_drop(had);
+  memcpy(slot, &value, 8);
+  ts_str_drop(key);
+}
+
+TsMap *ts_parse_env(TsString *text) {
+  TsMap *out = ts_map_new(1 /* keyed by string */, &ts_elem_str, &ts_elem_str);
+  if (!text) return out;
+  const char *p = tsi_bytes(text);
+  const char *end = p + text->len;
+  while (p < end) {
+    const char *line = env_line_end(p, end);
+    const char *k = env_skip_blanks(p, line);
+    if (k == line || *k == '#') {
+      p = line < end ? line + 1 : end;
+      continue;
+    }
+    const char *eq = k;
+    while (eq < line && *eq != '=') eq++;
+    if (eq == line) {
+      p = line < end ? line + 1 : end;
+      continue;
+    }
+    const char *ke = env_rtrim(k, eq);
+    // `export KEY=value`, lower case and followed by whitespace: `exportA` is
+    // a name of its own, which is what makes this a prefix test and not a
+    // `strncmp`.
+    if ((size_t)(ke - k) > 6 && strncmp(k, "export", 6) == 0
+        && (k[6] == ' ' || k[6] == '\t')) {
+      k = env_skip_blanks(k + 6, ke);
+    }
+    if (k >= ke) {
+      p = line < end ? line + 1 : end;
+      continue;
+    }
+    const char *v = env_skip_blanks(eq + 1, line);
+    if (v < line && (*v == '"' || *v == '\'' || *v == '`')) {
+      char q = *v;
+      const char *close = v + 1;
+      while (close < end && *close != q) close++;
+      if (close < end) {
+        TsString *value = q == '"' ? env_unescape(v + 1, (size_t)(close - v - 1))
+                                   : env_str(v + 1, (size_t)(close - v - 1));
+        env_put(out, k, (size_t)(ke - k), value);
+        // Whatever follows the closing quote on its line is dropped, which is
+        // node's answer for `A="a" trailing`.
+        p = env_line_end(close + 1, end);
+        p = p < end ? p + 1 : end;
+        continue;
+      }
+      // No partner anywhere: the quote is an ordinary character and the value
+      // is the rest of the line, `#` included.
+      const char *ve = env_rtrim(v, line);
+      env_put(out, k, (size_t)(ke - k), env_str(v, (size_t)(ve - v)));
+      p = line < end ? line + 1 : end;
+      continue;
+    }
+    const char *hash = v;
+    while (hash < line && *hash != '#') hash++;
+    const char *ve = env_rtrim(v, hash);
+    env_put(out, k, (size_t)(ke - k), env_str(v, (size_t)(ve - v)));
+    p = line < end ? line + 1 : end;
+  }
+  return out;
+}
+
 // `util.stripVTControlCharacters`: the escape sequences a terminal reads and a
 // file should not keep. The set is node's own regular expression, which is CSI
 // and OSC sequences and the two-character escapes.

@@ -31,6 +31,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `util`'s two string helpers. `styleText` throws on a format name it does
     // not have, which is the one thing about it that can fail.
     rt("ts_strip_vt", "ptr", &["ptr"], Flag::NOUNWIND),
+    // `util.parseEnv`, whose rules are node's and are written out beside the
+    // parser. It reads a string and builds a map, and reaches nothing else.
+    rt("ts_parse_env", "ptr", &["ptr"], Flag::NOUNWIND),
     // The format arrives as an `unknown`, one style name or a list of them,
     // there being no spelling for `string | string[]` in a `'static` table.
     rt("ts_style_text", "ptr", &["ptr", "ptr", "i32"], Flag::UNKNOWN),
