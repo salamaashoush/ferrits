@@ -32,6 +32,14 @@ const INPUT_MOUSE_BUTTON_UP = 5;
 const INPUT_MOUSE_BUTTON_DOWN = 6;
 const INPUT_MOUSE_POSITION = 7;
 
+// raygui's own control and property ids, for the two layout rules below. Read
+// from raygui rather than assumed: the first attempt at this test clicked
+// where the geometry looked as though it should be and selected nothing.
+const TOGGLE = 3;
+const TABBAR = 11;
+const GROUP_PADDING = 16;
+const TAB_ITEMS_WIDTH = 16;
+
 let failures = 0;
 
 function check(name: string, got: string, want: string): void {
@@ -161,6 +169,112 @@ const away = new Vector2(300, 220);
   buffer.text = "changed";
   frameWith(() => { gui.textBox(field, buffer, true); });
   check("a buffer written between frames is what raygui sees", buffer.text, "changed");
+}
+
+// ------------------------------------------------------------ the toggles
+
+// A click means drawing the control on the frame the button goes down and on
+// the frame it comes up, because an immediate-mode control only exists while
+// it is being drawn.
+function clickOn(at: Vector2, body: () => void): void {
+  moveTo(at);
+  play(INPUT_MOUSE_BUTTON_DOWN, 0);
+  frameWith(body);
+  play(INPUT_MOUSE_BUTTON_UP, 0);
+  frameWith(body);
+  moveTo(away);
+  frameWith(body);
+}
+
+{
+  const r = new Rectangle(40, 40, 100, 24);
+  let on = false;
+  clickOn(new Vector2(90, 52), () => { on = gui.toggle(r, "T", on); });
+  check("a toggle clicked is on", `${on}`, "true");
+  clickOn(new Vector2(90, 52), () => { on = gui.toggle(r, "T", on); });
+  check("a toggle clicked again is off", `${on}`, "false");
+}
+
+{
+  // A toggle group's rectangle is **one item's** size and not the group's,
+  // unless `GROUP_WIDTH_FULL` is set, which it is not by default. So the
+  // second segment starts a whole width plus the padding along, which is not
+  // where anybody would first click looking for it. Queried rather than
+  // written down, because both are style values a program may change.
+  const r = new Rectangle(40, 40, 150, 24);
+  const pad = gui.getStyle(TOGGLE, GROUP_PADDING);
+  let which = 0;
+  clickOn(new Vector2(r.x + r.width + pad + 10, 52), () => {
+    which = gui.toggleGroup(r, "One;Two;Three", which);
+  });
+  check("a toggle group selects the segment clicked", `${which}`, "1");
+
+  // And the first segment is where the rectangle says, which is the half of
+  // the rule that is not surprising.
+  clickOn(new Vector2(r.x + 10, 52), () => {
+    which = gui.toggleGroup(r, "One;Two;Three", which);
+  });
+  check("a toggle group\'s first segment is at its origin", `${which}`, "0");
+}
+
+// ------------------------------------------------------------- the numbers
+
+{
+  // A slider responds to the button being held rather than to a click, which
+  // is what makes dragging one work at all.
+  const r = new Rectangle(40, 40, 200, 20);
+  let v = 0;
+  moveTo(new Vector2(40 + 150, 50));
+  play(INPUT_MOUSE_BUTTON_DOWN, 0);
+  for (let i = 0; i < 2; i++) frameWith(() => { v = gui.slider(r, v, 0, 100); });
+  play(INPUT_MOUSE_BUTTON_UP, 0);
+  frameWith(() => { v = gui.slider(r, v, 0, 100); });
+  // Three quarters along, allowing for the handle's own width.
+  check("a slider follows the pointer", `${v > 60 && v < 90}`, "true");
+}
+
+// --------------------------------------------------------------- the lists
+
+{
+  const r = new Rectangle(40, 40, 160, 90);
+  let index = 0;
+  let scroll = 0;
+  const items = ["alpha", "beta", "gamma"];
+  // The second row down, at raygui's default row height.
+  clickOn(new Vector2(120, 40 + 36), () => {
+    const out = gui.listOf(r, items, scroll, index);
+    index = out.index;
+    scroll = out.scroll;
+  });
+  check("a list selects the row clicked", `${index}`, "1");
+}
+
+// ----------------------------------------------------------- the tab bar
+//
+// The one that had the bug: a selection change and a close request are
+// different bits, and reading the return as a value made the first look like
+// the second. Clicking a tab must change the active one and ask to close
+// nothing.
+
+{
+  // A tab is a fixed width raygui keeps in its own style, not a share of the
+  // bar: four tabs in a 240-pixel bar overflow it rather than shrink.
+  const r = new Rectangle(40, 40, 400, 26);
+  const tabWidth = gui.getStyle(TABBAR, TAB_ITEMS_WIDTH);
+  let active = 0;
+  let scroll = 0;
+  let closed = false;
+  let changed = false;
+  clickOn(new Vector2(r.x + tabWidth + 4 + 20, 52), () => {
+    const out = gui.tabsOf(r, ["One", "Two", "Three"], scroll, active);
+    active = out.active;
+    scroll = out.scroll;
+    if (out.closeRequested) closed = true;
+    if (out.changed) changed = true;
+  });
+  check("a tab clicked becomes active", `${active}`, "1");
+  check("selecting a tab reports a change", `${changed}`, "true");
+  check("selecting a tab is not a close request", `${closed}`, "false");
 }
 
 // ------------------------------------------------------------ the keyboard

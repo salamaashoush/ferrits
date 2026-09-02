@@ -195,6 +195,12 @@ class Gui {
   }
   /// A row of toggles of which one is on. `items` is separated by `;`:
   /// `"One;Two;Three"`. Answers which is on.
+  ///
+  /// **`bounds` is one item's size, not the row's.** raygui divides the width
+  /// among the items only when `GROUP_WIDTH_FULL` is set, and it is not by
+  /// default, so a 150-wide rectangle with three items is a row 460 wide and
+  /// the second item starts a whole width plus `GROUP_PADDING` along. Set the
+  /// style, or give one item's width and expect the row to be longer.
   toggleGroup(bounds: Rectangle, items: string, active: number): number {
     I[0] = active;
     raw.guiToggleGroup(bounds, items, I);
@@ -319,6 +325,11 @@ class Gui {
   }
 
   /// A row of tabs with a close button on each.
+  ///
+  /// **A tab is a fixed width**, `TAB_ITEMS_WIDTH` in raygui's style and 160
+  /// by default, and not a share of `bounds`: four tabs in a 240-pixel bar
+  /// overflow it rather than shrink to fit. `bounds.width` is what the bar is
+  /// clipped and scrolled within.
   tabBar(bounds: Rectangle, items: string, scroll: number, active: number): TabResult {
     I[0] = scroll;
     scratch2[0] = active;
