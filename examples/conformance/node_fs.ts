@@ -115,6 +115,23 @@ fs.chmodSync(join(base, "f.txt"), 0o644);
 // Node's order, which is `scandir`'s and not the directory's.
 console.log(fs.readdirSync(base).join(","));
 
+// `{ recursive: true }`, which node walks breadth first: the whole of one
+// level in sorted order, then the next, each name carrying the path it was
+// found under. Depth first answers the same set in a different order.
+fs.mkdirSync(join(base, "w/x/y"), { recursive: true });
+fs.writeFileSync(join(base, "w/one.txt"), "");
+fs.writeFileSync(join(base, "w/x/two.txt"), "");
+fs.writeFileSync(join(base, "w/x/y/three.txt"), "");
+console.log(fs.readdirSync(join(base, "w"), { recursive: true }).join(","));
+console.log(fs.readdirSync(join(base, "w/x/y"), { recursive: true }).join(","));
+
+// `statSync` asked as a question rather than as an answer. Only a missing
+// path answers nothing; everything else still throws.
+const here = fs.statSync(join(base, "f.txt"), { throwIfNoEntry: false });
+console.log(here === undefined ? "undefined" : here.isFile());
+console.log(fs.statSync(join(base, "gone"), { throwIfNoEntry: false }) === undefined);
+console.log(fs.lstatSync(join(base, "gone"), { throwIfNoEntry: false }) === undefined);
+
 fs.symlinkSync(join(base, "f.txt"), join(base, "link"));
 console.log(fs.readlinkSync(join(base, "link")) === join(base, "f.txt"));
 console.log(fs.lstatSync(join(base, "link")).isSymbolicLink());

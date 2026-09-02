@@ -197,13 +197,16 @@ pub trait Ret {
     /// different operation depending on the algorithm written at the call, and
     /// `generateKey` answers one key for `AES-GCM` and two for `ECDSA`.
     fn written_name(&self, n: usize) -> Option<String>;
-    /// The string written at `key` of the object literal at argument `n`.
+    /// The string written at `key` of the object literal at argument `n`, or a
+    /// boolean written there as its own spelling.
     ///
     /// The same question `written_name` asks, of any other option. A member
     /// whose *result type* depends on one has no other way to reach it:
     /// `KeyObject.export({ format: "pem" })` answers a string and
-    /// `{ format: "der" }` answers a `Buffer`, and which of the two it is was
-    /// written at the call rather than carried by a type.
+    /// `{ format: "der" }` answers a `Buffer`, and
+    /// `statSync(p, { throwIfNoEntry: false })` answers `Stats | undefined`
+    /// where the same call without it answers `Stats`. Which of the two it is
+    /// was written at the call rather than carried by a type.
     fn written_opt(&self, n: usize, key: &str) -> Option<String>;
     /// The fields of a structural layout. `Object.entries` is why this exists.
     fn fields_of(&self, shape: u32) -> Vec<crate::infer::Field>;

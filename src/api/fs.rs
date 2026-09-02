@@ -28,7 +28,10 @@ members! {
         opt2 appendFileSync(Str, _, _) -> _ from write_file_ty =
             Lower::Custom(crate::build::lower::fs::append_file);
         fn existsSync(Str) -> Bool = Lower::Rt("ts_exists", &[At(0)]);
-        fn readdirSync(Str) -> [Str] = Lower::Rt("ts_readdir", &[At(0)]);
+        // `{ recursive: true }` is read at the call, because it decides which of
+        // two walks this is rather than being carried into one.
+        opt1 readdirSync(Str, Opts) -> [Str] =
+            Lower::Custom(crate::build::lower::fs::readdir);
 
         // `{ recursive: true }` is read at the call, because it decides which
         // of two behaviours this is rather than being carried into one: node
@@ -44,8 +47,13 @@ members! {
         // nothing at all.
         opt1 rmSync(Str, Opts) -> Void = Lower::Custom(crate::build::lower::fs::rm);
 
-        fn statSync(Str) -> Stats = Lower::Rt("ts_stat", &[At(0), Const(B(false))]);
-        fn lstatSync(Str) -> Stats = Lower::Rt("ts_stat", &[At(0), Const(B(true))]);
+        // `{ throwIfNoEntry: false }` answers `undefined` for a path that is
+        // not there rather than throwing, which changes the result type and so
+        // has to be read at the call.
+        opt1 statSync(Str, Opts) -> _ from stat_ty =
+            Lower::Custom(crate::build::lower::fs::stat);
+        opt1 lstatSync(Str, Opts) -> _ from stat_ty =
+            Lower::Custom(crate::build::lower::fs::lstat);
         // The mode defaults to `F_OK`, which asks only whether the path is
         // there.
         opt1 accessSync(Str, Num) -> Void =
@@ -322,4 +330,29 @@ pub(super) fn write_data_at(r: &dyn Ret, n: usize, what: &str) -> Result<(), Str
 fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     write_data(r, "writeFileSync")?;
     Ok(Ty::Void)
+}
+
+/// What `statSync` and `lstatSync` answer: `Stats`, or `Stats | undefined`
+/// where the call said not to throw for a path that is not there.
+///
+/// `bigint: true` is refused by name. Node answers a second `Stats` whose every
+/// field is a `BigInt`, which is a different type rather than a flag on this
+/// one, and answering the `number` version for it would be a program reading
+/// the wrong thing with nothing to say so.
+fn stat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if r.args().is_empty() {
+        return Err("`statSync` needs a path".into());
+    }
+    if r.written_opt(1, "bigint").as_deref() == Some("true") {
+        return Err(
+            "`bigint: true` answers a `Stats` whose fields are `BigInt`, which is a \
+             second type rather than a flag on this one, and is not built here"
+                .into(),
+        );
+    }
+    let stats = Ty::Stats;
+    Ok(match r.written_opt(1, "throwIfNoEntry").as_deref() {
+        Some("false") => stats.opt(),
+        _ => stats,
+    })
 }

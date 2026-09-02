@@ -1736,8 +1736,108 @@ void ts_write_file(TsString *path, TsString *data, int32_t append) {
 
 int32_t ts_exists(TsString *path) { return access(tsi_cstr(path), F_OK) == 0; }
 
-TsArray *ts_readdir(TsString *path) {
+// One directory's names, sorted, as a `char **` the caller frees. `*out_n` is
+// how many; a failure answers NULL having set `*err` to the reason.
+//
+// Split out of `ts_readdir` because the recursive form reads a directory per
+// level and needs the same sort and the same error each time.
+static char **dir_names(const char *p, size_t *out_n, int *err) {
+  *err = 0;
+  DIR *d = opendir(p);
+  if (!d) {
+    *err = errno;
+    return NULL;
+  }
+  size_t cap = 16, n = 0;
+  char **names = malloc(cap * sizeof *names);
+  if (!names) {
+    closedir(d);
+    *err = ENOMEM;
+    return NULL;
+  }
+  struct dirent *e;
+  errno = 0;
+  while ((e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    if (n == cap) {
+      char **bigger = realloc(names, cap * 2 * sizeof *names);
+      if (!bigger) break;
+      names = bigger;
+      cap *= 2;
+    }
+    names[n] = strdup(e->d_name);
+    if (!names[n]) break;
+    n++;
+    errno = 0;
+  }
+  *err = errno;
+  closedir(d);
+  if (*err) {
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    return NULL;
+  }
+  // Node's order, which is not the directory's: libuv sorts the names with
+  // `strcmp`, so handing back the order the filesystem stored them in is a
+  // different line on another machine.
+  qsort(names, n, sizeof *names, name_cmp);
+  *out_n = n;
+  return names;
+}
+
+// `{ recursive: true }`, which node walks **breadth first**: the whole of one
+// level in sorted order, then the whole of the next, and every name carries the
+// path it was found under relative to where the walk started. Depth first would
+// answer the same set in a different order, and the order is observable.
+static void readdir_deep(TsArray *out, const char *root, const char *prefix,
+                         int *err) {
+  char here[4096];
+  if (prefix[0]) snprintf(here, sizeof here, "%s/%s", root, prefix);
+  else snprintf(here, sizeof here, "%s", root);
+  size_t n = 0;
+  char **names = dir_names(here, &n, err);
+  if (!names) return;
+  // The directories at this level, kept for the next pass so that the whole of
+  // this one is answered first.
+  char **deeper = malloc(n ? n * sizeof *deeper : 1);
+  size_t deep = 0;
+  for (size_t i = 0; i < n; i++) {
+    char rel[4096];
+    if (prefix[0]) snprintf(rel, sizeof rel, "%s/%s", prefix, names[i]);
+    else snprintf(rel, sizeof rel, "%s", names[i]);
+    TsString *str = ts_str_new_lit(rel);
+    memcpy(ts_array_push_slot(out), &str, 8);
+    char full[4096];
+    snprintf(full, sizeof full, "%s/%s", here, names[i]);
+    struct stat st;
+    // `lstat`, so a symbolic link to a directory is a name and not a level:
+    // following one is how a walk finds a cycle.
+    if (deeper && lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+      deeper[deep] = strdup(rel);
+      if (deeper[deep]) deep++;
+    }
+    free(names[i]);
+  }
+  free(names);
+  for (size_t i = 0; i < deep; i++) {
+    if (!*err) readdir_deep(out, root, deeper[i], err);
+    free(deeper[i]);
+  }
+  free(deeper);
+}
+
+TsArray *ts_readdir(TsString *path, int32_t recursive) {
   const char *p = tsi_cstr(path);
+  if (recursive) {
+    TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+    int err = 0;
+    readdir_deep(out, p, "", &err);
+    if (err) {
+      ts_array_drop(out);
+      fs_throw(err, "scandir", FS_ONE_PATH, p, NULL);
+    }
+    return out;
+  }
   DIR *d = opendir(p);
   // Node's `readdirSync` reports against `scandir`, which is what libuv calls.
   if (!d) FS_FAIL("scandir", p);
@@ -1997,11 +2097,18 @@ void ts_cp(TsString *from, TsString *to) {
   ts_copy_file(from, to, 0);
 }
 
-TsStats *ts_stat(TsString *path, int32_t nofollow) {
+// `throwIfNoEntry: false` answers nothing for a path that is not there, which
+// is node's way of asking the question without a `try` around it. Only for a
+// missing path: every other failure still throws, because a directory that
+// cannot be read is not the same answer as a file that is not there.
+TsStats *ts_stat(TsString *path, int32_t nofollow, int32_t throw_missing) {
   const char *p = tsi_cstr(path);
   struct stat st;
   int ok = nofollow ? lstat(p, &st) : stat(p, &st);
-  if (ok != 0) FS_FAIL(nofollow ? "lstat" : "stat", p);
+  if (ok != 0) {
+    if (!throw_missing && (errno == ENOENT || errno == ENOTDIR)) return NULL;
+    FS_FAIL(nofollow ? "lstat" : "stat", p);
+  }
   return stats_new(&st);
 }
 

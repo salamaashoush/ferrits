@@ -173,6 +173,60 @@ pub fn mkdir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((rv, Ty::Void, Repr::Int))
 }
 
+/// `readdirSync(path, { recursive })`.
+///
+/// The flag is read at the call for the same reason `mkdirSync`'s is: it picks
+/// between two walks the runtime has, one reading a directory and one reading
+/// a tree, rather than being an argument either of them takes.
+pub fn readdir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    let opts = arg_at(&cx, 1);
+    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
+    let out = Ty::Array(Box::new(Ty::Str));
+    let rv = b.rt_call(
+        "ts_readdir",
+        vec![path, Operand::Const(Const::Bool(recursive))],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
+/// `statSync(path, { throwIfNoEntry })` and its `lstat` twin.
+pub fn stat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    stat_or_lstat(b, cx, false)
+}
+
+pub fn lstat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    stat_or_lstat(b, cx, true)
+}
+
+fn stat_or_lstat<'a>(
+    b: &mut Builder<'a>,
+    cx: Cx<'a>,
+    nofollow: bool,
+) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    // `true` unless the call said otherwise, which is node's default: a path
+    // that is not there is an error unless something asked for a question
+    // instead of an answer.
+    let throws = b
+        .literal_flag_opt(arg_at(&cx, 1), "throwIfNoEntry", cx.span)?
+        .unwrap_or(true);
+    let out = cx.ty.clone();
+    let rv = b.rt_call(
+        "ts_stat",
+        vec![
+            path,
+            Operand::Const(Const::Bool(nofollow)),
+            Operand::Const(Const::Bool(throws)),
+        ],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, cx.repr))
+}
+
 /// `rmSync(path, { recursive, force })`, whose two flags are read at the call
 /// for the same reason: each picks between behaviours rather than being
 /// carried into one.

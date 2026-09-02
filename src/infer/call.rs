@@ -61,8 +61,18 @@ pub(super) fn written_opts(e: &Expression<'_>) -> Vec<(String, String)> {
         .filter_map(|p| {
             let ObjectPropertyKind::ObjectProperty(p) = p else { return None };
             let key = p.key.static_name()?.to_string();
-            let Expression::StringLiteral(s) = p.value.without_parentheses() else { return None };
-            Some((key, s.value.as_str().to_string()))
+            // A boolean is recorded as its own spelling. A rule reading one is
+            // asking the same question as for a string -- which of a set was
+            // written -- and `statSync(p, { throwIfNoEntry: false })` answers
+            // `Stats | undefined` where the same call without it answers
+            // `Stats`, so the result *is* that key.
+            match p.value.without_parentheses() {
+                Expression::StringLiteral(s) => Some((key, s.value.as_str().to_string())),
+                Expression::BooleanLiteral(v) => {
+                    Some((key, if v.value { "true".into() } else { "false".into() }))
+                }
+                _ => None,
+            }
         })
         .collect()
 }
