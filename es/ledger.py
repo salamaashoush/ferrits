@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import editions
 import probes
 import report
+import sync
 import verdicts
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -199,6 +200,14 @@ def main():
     counts = report.write(OUT, engines, members, results, check_syntax(check))
     print(f"{sum(counts.values())} members: {report.counts_line(counts)}")
     print(f"wrote {os.path.relpath(OUT, ROOT)}")
+
+    # The two documents that quote these numbers get them written rather than
+    # copied. A count someone typed is a count that goes stale.
+    totals = report.edition_totals(members, results)
+    for doc in ("NEXT-ES2027.md", "ROADMAP.md"):
+        path = os.path.join(ROOT, doc)
+        if sync.into(path, counts, totals):
+            print(f"wrote the counts into {doc}")
 
 
 if __name__ == "__main__":

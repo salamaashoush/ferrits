@@ -34,6 +34,16 @@ def _edition_rows(members, results):
     return by_year
 
 
+def edition_totals(members, results):
+    """Built and total, per edition year, which is what the documents quote."""
+    out = {}
+    for year, proposals in _edition_rows(members, results).items():
+        built = sum(1 for _, rows in proposals for _, v in rows if v == "built")
+        total = sum(len(rows) for _, rows in proposals)
+        out[year] = (built, total)
+    return out
+
+
 def write(path, engines, members, results, syntax):
     counts = Counter(v for v, _ in results.values())
     out = []

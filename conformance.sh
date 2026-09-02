@@ -68,8 +68,15 @@ fi
 # either against a library that predates it reports the method as missing
 # rather than checking how it is used. Both engines have both at run time,
 # which is what decides this rather than what the default happens to be.
+#
+# It is `esnext` rather than a year for that same reason. It was `es2025`, and
+# `es2025` stopped being the newest: `Error.isError` and the `setFrom` pair are
+# ES2026 and are in no library named for a year that tsc 7.0.2 ships, so every
+# example reaching one reported the method as missing. A pinned year has to be
+# moved by hand every time the edition does, and the thing being checked here
+# is how a member is used rather than which edition named it.
 tsc_flags=(--strict --noUncheckedIndexedAccess --noEmit --target es2024
-           --lib es2025 --module esnext --moduleResolution bundler
+           --lib esnext --module esnext --moduleResolution bundler
            --allowImportingTsExtensions --types node --resolveJsonModule)
 
 # A file may name the diagnostics it knowingly diverges on, with the reason, in
@@ -254,6 +261,21 @@ one() {
     if [ "$e" = node ] && [ "$NODE_ENUMS" -eq 0 ] \
        && grep -qE '(^|[^A-Za-z])enum [A-Za-z]' "$f"; then
       note="$note, node $("$NODE" --version) strips types and cannot run an enum"
+      continue
+    fi
+    # A member of the standard one engine has not shipped. The file names the
+    # engine and what it is missing, and every other engine still runs it:
+    #
+    #     // engine-lacks: node Math.sumPrecise
+    #
+    # Without this the only way to cover such a member was
+    # `not-in-conformance:`, which drops the file from every engine at once and
+    # so tests nothing. `Math.sumPrecise` is the first: it is built here and in
+    # bun 1.4.0, V8 has not shipped it, and a comparison against node would
+    # report a divergence that is node being behind.
+    lacks=$(sed -n "s|^// engine-lacks: *$e  *||p" "$f" | head -1)
+    if [ -n "$lacks" ]; then
+      note="$note, $e has no $lacks"
       continue
     fi
     compared+=("$e")

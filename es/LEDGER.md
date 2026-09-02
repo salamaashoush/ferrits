@@ -13,9 +13,9 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **263** built
-- **29** declared and refused by name
-- **169** refused, and not in the API table at all
+- **266** built
+- **28** declared and refused by name
+- **167** refused, and not in the API table at all
 - **295** on a type that does not exist here
 - **52** known to the checker, no probe could call them
 - 808 members in all
@@ -32,15 +32,15 @@ What no probe here can see is a member this compiler accepts and gets
 wrong. That is `./test.sh` and `./conformance.sh`, and it is why a member
 built for the first time needs an example beside it.
 
-## ES2026 — 5 of 16 built
+## ES2026 — 8 of 16 built
 
 ### Array.fromAsync — 0 of 1
 
 - `Array.fromAsync` undeclared
 
-### Error.isError — 0 of 1
+### Error.isError — 1 of 1
 
-- `Error.isError` declared
+- `Error.isError` built
 
 ### Iterator Sequencing — 0 of 1
 
@@ -55,14 +55,14 @@ built for the first time needs an example beside it.
 
 - `Math.sumPrecise` built
 
-### Uint8Array to/from Base64 — 4 of 6
+### Uint8Array to/from Base64 — 6 of 6
 
 - `Uint8Array.fromBase64` built
 - `Uint8Array.fromHex` built
 - `Uint8Array.prototype.toBase64` built
 - `Uint8Array.prototype.toHex` built
-- `Uint8Array.prototype.setFromBase64` undeclared
-- `Uint8Array.prototype.setFromHex` undeclared
+- `Uint8Array.prototype.setFromBase64` built
+- `Uint8Array.prototype.setFromHex` built
 
 ### Upsert — 0 of 4
 
@@ -266,11 +266,10 @@ is not there yet, with the sentence the compiler answers with.
 - `move` no-type — unknown class `DisposableStack`
 - `use` no-type — unknown class `DisposableStack`
 
-### Error — 0 built, 2 declared, 3 undeclared, 0 no type, 0 unclear
+### Error — 1 built, 1 declared, 3 undeclared, 0 no type, 0 unclear
 
 - `appendStackTrace` undeclared — `Error` has no static `appendStackTrace`
-- `captureStackTrace` declared — `Error.captureStackTrace` is declared but not implemented yet
-- `isError` declared — `Error.isError` is declared but not implemented yet
+- `captureStackTrace` declared — `Error.captureStackTrace` is declared and not built yet
 - `prepareStackTrace` undeclared — `Error` has no static `prepareStackTrace`
 - `stackTraceLimit` undeclared — `Error` has no static `stackTraceLimit`
 
@@ -916,10 +915,8 @@ is not there yet, with the sentence the compiler answers with.
 ### Uint8Array — 3 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Uint8Array.prototype — 3 built, 0 declared, 2 undeclared, 0 no type, 0 unclear
+### Uint8Array.prototype — 5 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `setFromBase64` undeclared — `Uint8Array` has no method `setFromBase64`
-- `setFromHex` undeclared — `Uint8Array` has no method `setFromHex`
 
 ### Uint8ClampedArray — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 

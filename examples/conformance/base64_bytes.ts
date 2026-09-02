@@ -7,16 +7,12 @@
 // Neither the input, the output, the alphabet nor the error is shared, so
 // neither is the code.
 //
-// tsc-diverges: TS2339
-// tsc-diverges: TS2550
-//
-// `conformance.sh` pins `--lib es2025`, and these are an ES2026 proposal:
-// TypeScript has them under `--lib esnext` and not under the newest numbered
-// one, and it reports the instance half and the static half under different
-// codes. Both engines ship them, which is what decides whether they belong
-// here. Both declarations come off when a numbered lib has them, and a code
-// that stops firing fails this gate too, so neither can rot into a blanket
-// suppression.
+// The two `tsc-diverges` declarations that were here are gone, which is what
+// they said would happen: `conformance.sh` pinned `--lib es2025` and these are
+// an ES2026 proposal, so TypeScript reported the instance half and the static
+// half missing under two different codes. The gate now asks for `esnext`,
+// which has both, and a declared code that stops firing is a failure here, so
+// leaving them would have been the failure rather than the safe choice.
 //
 // They are `Uint8Array`'s and not every width's, which is why the surface has
 // a prototype chain at all: `%TypedArray%.prototype` has none of these, so

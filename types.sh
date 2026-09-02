@@ -50,7 +50,7 @@ command -v tsc >/dev/null && [ -z "$TSC" ] && TSC=tsc
 # The same flags `conformance.sh` holds every example to, so a program cannot
 # pass here and fail there for a reason that is only about the flags.
 tsc_flags=(--strict --noUncheckedIndexedAccess --noEmit --target es2024
-           --lib es2025 --module esnext --moduleResolution bundler
+           --lib esnext --module esnext --moduleResolution bundler
            --allowImportingTsExtensions --types node --resolveJsonModule)
 
 # Without `@types/node` tsc stops at TS2688, reports nothing, and every file

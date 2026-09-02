@@ -727,18 +727,22 @@ Written here rather than in a file of its own. One tracker.
 have by compiling a program that reaches it, and writes `es/LEDGER.md`. It is
 generated rather than grepped because `src/api/` is not the whole surface:
 `Array.prototype.map` and `flat` are built with no row, `Math.PI` is a constant
-in `src/build/`, and a diff against the table reports all of them missing. As of
-2026-09-03, of 808 members enumerated from node 26.8.1 and bun 1.4.0:
+in `src/build/`, and a diff against the table reports all of them missing. Over
+the surface enumerated from node 26.8.1 and bun 1.4.0, and written here by the
+generator rather than copied:
+
+<!-- ledger:counts -->
 
 ```
-263  built
- 29  declared and refused by name
-169  refused, and not in the API table at all
-295  on a type that does not exist here
- 52  known to the checker, no probe could call them
+ 266  built
+  28  declared and refused by name
+ 167  refused, and not in the API table at all
+ 295  on a type that does not exist here
+  52  known to the checker, no probe could call them
+ 808  members in all
 
-ES2026     5 of 16 built
-ES2027     0 of 258 built     (243 of those are Temporal)
+ES2026     8 of 16 built
+ES2027     0 of 258 built
 ```
 
 Every one of those is a compile error naming the member, so nothing measured is
