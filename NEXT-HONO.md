@@ -37,13 +37,19 @@ time and counted by distinct source site:
 
 | | sites | kinds |
 |---|---:|---:|
-| before this work | 138 | 35 |
-| after | 97 | 29 |
+| after | 240 | 50 |
 
 ```
-for f in $(closure of src/hono.ts); do tsllvm check --unchecked-index "$f" 2>&1 \
-  | grep error:; done | sort -u | wc -l
+for f in $(closure of src/hono.ts); do
+  TSLLVM_MAX_ERRORS=100000 tsllvm check --unchecked-index "$f" 2>&1 | grep error:
+done | sort -u | wc -l
 ```
+
+**`TSLLVM_MAX_ERRORS` or the number means nothing.** The reader's cap is twenty
+and a file that reaches it hides everything behind it, so the total sits still
+while the work moves: this read 95 for a day and is 240. `utils/url.ts` alone
+reports 47 of them and `utils/buffer.ts` had never appeared at all. There is no
+before-and-after row here because every earlier reading was taken at the cap.
 
 `--unchecked-index` because `tsconfig.base.json` sets `strict` and not
 `noUncheckedIndexedAccess`, so that is the flag Hono is written against.
@@ -76,7 +82,7 @@ was held in reserve for this is neither built nor needed here.
 
 ## The five walls, in the order they cost
 
-**1. A generic interface of call signatures. 17 sites.** `HandlerInterface` is
+**1. A generic interface of call signatures. 23 sites.** `HandlerInterface` is
 `app.get`, and it is 67 call signatures across `types.ts`, each generic and
 each extracting the path parameters from a template literal by conditional
 type. `call_signature` answers an interface that is exactly one call signature
@@ -84,7 +90,35 @@ and not generic; everything else is `this member is outside the supported
 subset`. This is the largest single feature between here and Hono, and it is
 Hono's entire public API rather than a corner of it.
 
-**2. A type that expands into itself and is not a layout. 18 sites.** The
+**2. The cascades. 58 sites of `expected X, found Y`.** Not a wall of their
+own: `Ty::Num` is the recovery type after a failed resolution, so a
+declaration that does not resolve makes every read of it report a `number`
+that is not one. They answer themselves as the roots above them go, and they
+are why the total is a poor progress metric.
+
+**3. `: any` on a value. 11 sites.** `props: any`, `json: any`,
+`Record<PropertyKey, any>`, `#getParamValue(paramKey: any)`. This is the
+category the rules above deliberately do not touch, and it is 4.6% of the
+total: the 58 generic defaults and the type arguments are answered, and what
+is left is `any` where a value really is one. README's wall \#1 is about these
+and nothing else.
+
+**4. The web types. 11 sites.** `FormData` three times, `ArrayBufferView`,
+`PropertyKey` and `Function` twice each, `File` once. `NEXT-WEB.md` is the
+area.
+
+**5. `symbol`. 8 sites.** `export const PATH_ERROR = Symbol()` in the router,
+thrown four times, and `InvalidJSONValue` names the type. A symbol has no
+representation here on purpose: `src/api/symbol.rs` says every property key is
+a string. Nothing to fix, something to decide.
+
+**6. `object`. 5 sites.** `type Bindings = object` and `type Variables =
+object` are the two halves of `Env`, and they are phantoms: nothing reads a
+field off either. Mapping it to `unknown` would accept `const x: object = 5`,
+which `tsc` rejects, so a correct answer needs a type that is non-primitive and
+says nothing else.
+
+**7. A type that expands into itself and is not a layout. 4 sites.** The
 literal case is built: `type Tree = { v: number; kids: Tree[] }` reserves a
 shape the way the interface beside it always did. What is left is
 `JSONArray = (JSONPrimitive | JSONObject | JSONArray)[]`, a union of a
@@ -93,38 +127,8 @@ has no layout by construction. `JSON.parse` already answers `unknown` for the
 same reason, so the shape of the answer exists; what does not exist is a rule
 saying when an alias may take it.
 
-**3. The web types. 4 sites, wider behind them.** `File` and `FormData` are
-named by `request.ts` and `types.ts`. `NEXT-WEB.md` is the area.
-
-**4. `object`. 4 sites.** `type Bindings = object` and `type Variables =
-object` are the two halves of `Env`, and they are phantoms: nothing reads a
-field off either. The refusal is right in general and wrong here, and telling
-the two apart is a design question rather than a fix.
-
-**5. `RegExp` is not a type name. 3 sites, and the cascades under them.**
-`function buildWildcardRegExp(path: string): RegExp` is refused, while the
-regular expressions themselves compile. Two representations share the name:
-`Ty::Regex` is a pattern known where it is written and compiles to the matcher
-emitted for it, and `Ty::RegExp` is one built at run time out of a string. An
-annotation has to mean one of them, and today it means neither. Where both
-reach one place the sum prints `RegExp | RegExp` and has no methods, which is
-the diagnostic saying it out loud.
-
-Answering `Ty::RegExp` is the obvious move and it is not free: a literal
-annotated that way would stop being an emitted matcher, which is the whole
-point of the first representation, so the conversion has to be somewhere a
-reader can see it.
-
-**6. `symbol`. 5 sites.** `export const PATH_ERROR = Symbol()` in the router,
-thrown four times, and `InvalidJSONValue` names the type. A symbol has no
-representation here on purpose: `src/api/symbol.rs` says every property key is
-a string. Nothing to fix, something to decide.
-
-**7. Regex backtracking. 3 sites.** A count over a group and a lookahead, both
+**8. Regex backtracking. 4 sites.** A count over a group and a lookahead, both
 already refused by name in `src/regex/`, both in the router. Nothing new.
-
-After those come 17 sites of `expected X, found Y`, which are cascades of the
-above and will mostly answer themselves, and a long tail of one and two.
 
 ## What was built getting here
 
@@ -141,6 +145,15 @@ by a probe in `examples/types/` or `examples/modules/`.
 - An alias that names itself, where the body is a layout.
 - `{}` in an intersection, which is `string & {}`, which is how a library keeps
   a union of literals suggesting itself while accepting any string.
+- `RegExp` as a type name. Two types share it and only one is a value:
+  `Ty::Regex` is a note that the literal is in sight, so reading one out of an
+  array is already "this pattern is not one written down". The annotation can
+  only have meant the object `new RegExp` builds.
+- A sum holding a member that is a literal type, which stored the value
+  untagged and read it back as the tag reserved for what is not there.
+- A default a lambda declared, and a fraction any default held.
+- `new Set` over a string, which is how the router builds its metacharacter set.
+- The check behind `x!`, which erased and let the null through.
 - The self-reference walk, which existed twice and missed a method signature
   and a function-typed property in the copy that was reached first.
 - The bound on a recursive alias, now a cycle detector rather than a counter.
@@ -193,6 +206,10 @@ numeric one. The builder is what has to be able to hold the value first.
 bun.
 
 ## Traps
+
+**Measure with the cap lifted.** `TSLLVM_MAX_ERRORS=100000`, or a file at the
+reader's cap of twenty reports twenty however much is behind it, and the number
+stops answering the question. Every count in this file was wrong until it was.
 
 **The count does not go down.** Removing a refusal at the front of the type
 graph uncovers what it was hiding, so the entry point reports 20 before and
