@@ -54,9 +54,13 @@ members! {
         fn deprecate(Str, Str) -> Str = Lower::Todo;
         // Prototype surgery on a class, and a class is not a value here.
         fn inherits(Str, Str) -> Void = Lower::Todo;
-        // A structural comparison of two values of any type, which needs the
-        // dynamic tier to compare two things the checker did not relate.
-        fn isDeepStrictEqual(Str, Str) -> Bool = Lower::Todo;
+        // The same walk `assert.deepStrictEqual` is, answering rather than
+        // throwing. One implementation on purpose: the list of what counts as
+        // equal lived in three places once, in `crypto`, and the disagreement
+        // between them was a segmentation fault several statements after the
+        // call that was wrong.
+        fn isDeepStrictEqual(_, _) -> Bool =
+            Lower::Custom(crate::build::lower::assert::is_deep_strict_equal);
         // `NODE_DEBUG` selects these at run time and the result is a function.
         fn debuglog(Str) -> Str = Lower::Todo;
         fn parseArgs(Str) -> Str = Lower::Todo;

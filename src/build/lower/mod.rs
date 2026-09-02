@@ -62,6 +62,7 @@ pub type PropLowering = for<'a> fn(
 ) -> R<(RValue, Ty, Repr)>;
 
 pub mod array;
+pub mod assert;
 pub mod async_hooks;
 pub mod buffer;
 pub mod bytes;

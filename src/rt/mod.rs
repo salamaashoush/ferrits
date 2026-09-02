@@ -141,6 +141,7 @@ impl Rt {
 
 mod array;
 mod arraybuffer;
+mod assert;
 mod bigint;
 mod blob;
 mod buffer;
@@ -188,6 +189,7 @@ mod zlib;
 static TABLES: &[&[Rt]] = &[
     array::MEMBERS,
     arraybuffer::MEMBERS,
+    assert::MEMBERS,
     bigint::MEMBERS,
     blob::MEMBERS,
     buffer::MEMBERS,

@@ -776,7 +776,7 @@ impl<'a> Builder<'a> {
     ///
     /// Factored out so an optional promise can take the same path once the
     /// absence has been ruled out.
-    fn await_one(
+    pub(in crate::build) fn await_one(
         &mut self,
         p: Operand,
         ty: &Ty,

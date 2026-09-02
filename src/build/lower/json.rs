@@ -399,7 +399,7 @@ impl<'a> Builder<'a> {
     /// walk is emitted rather than written: the container is a local that
     /// outlives every use of what came out of it, and this is the code that
     /// knows so.
-    fn borrow_temp(&mut self, rv: RValue, ty: Ty, repr: Repr, from: LocalId) -> Operand {
+    pub(in crate::build) fn borrow_temp(&mut self, rv: RValue, ty: Ty, repr: Repr, from: LocalId) -> Operand {
         let o = self.into_temp(rv, ty, repr);
         if let Some(l) = o.local() {
             self.body.locals[l as usize].borrowed = true;

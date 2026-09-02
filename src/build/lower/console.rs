@@ -218,7 +218,7 @@ impl<'a> Builder<'a> {
     /// constant and the field names are constants too. What the runtime is
     /// left with is the part nothing static can answer, which is how wide each
     /// rendered child came out.
-    fn ins_one(&mut self, o: Operand, ty: &Ty, repr: Repr, depth: u32) -> R<()> {
+    pub(in crate::build) fn ins_one(&mut self, o: Operand, ty: &Ty, repr: Repr, depth: u32) -> R<()> {
         let call0 = |b: &mut Self, name: &'static str| {
             let rv = b.rt_call(name, vec![], Ty::Void, Repr::Int);
             b.emit(StmtKind::Eval(rv));

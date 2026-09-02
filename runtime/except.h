@@ -50,4 +50,9 @@ void *tsi_error_named(const char *name, const char *message);
 void *ts_current_exc(void);
 void ts_discard_exc(void);
 
+// `String(e)` for an error: its name and its message, which is what node
+// matches a `throws` pattern against. Declared here rather than only in the
+// table because `assert.c` calls it.
+TsString *ts_error_to_str(void *exc);
+
 #endif
