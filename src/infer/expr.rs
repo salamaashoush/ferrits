@@ -1832,6 +1832,60 @@ impl<'a> Infer<'a> {
             }
             return v.opt();
         }
+        // `o[k]` where `k` is a key known at compile time: the same field a
+        // dot would have named. This is what makes
+        // `get<T, K extends keyof T>(o: T, k: K): T[K]` answer one field's
+        // type rather than failing to index the layout, and the key stays a
+        // literal to be read here because `literal_constraint` declined to
+        // widen it at the call site.
+        if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_)) {
+            // The key comes from the syntax where it is written as one and
+            // from the index's type otherwise. Both are needed: a string
+            // literal expression widens to `string` on its own, so the syntax
+            // is what carries `o["a"]`, while the type is what carries the `k`
+            // of `get<T, K extends keyof T>(o, k)`, where the literal was
+            // settled at the call site. `index_on` reads the pair back the
+            // same way round.
+            //
+            // No hint, because `Ty::Str` as the expectation is exactly the
+            // widening this is trying to avoid.
+            let written = string_literal(&m.expression);
+            let k = self.tc_expr(&m.expression, None);
+            let named = written.or_else(|| match k.inner() {
+                Ty::StrLit(s) => Some(s.clone()),
+                _ => None,
+            });
+            if let Some(name) = named {
+                // What the builder reads back: by then `erase_literal_types`
+                // has turned every `StrLit` into `string`, so the name has to
+                // be recorded rather than re-derived.
+                self.set_index_key(m.expression.node_id(), name.clone());
+                return self.tc_member_of(obj.inner().clone(), &name, m.span);
+            }
+            // A set of keys answers one type only where every field it names
+            // has that type. Fields of different types under one key is a
+            // union with no layout here, and answering with one of them would
+            // be a wrong answer rather than a slow one.
+            if let Ty::StrSet(names) = k.inner().clone() {
+                let tys: Vec<Ty> = names
+                    .iter()
+                    .map(|n| self.tc_member_of(obj.inner().clone(), n, m.span))
+                    .collect();
+                let first = tys.first().cloned().unwrap_or(Ty::Never);
+                if tys.iter().all(|t| *t == first) {
+                    return first;
+                }
+                let shown = self.a.show(&obj).to_string();
+                self.err(
+                    m.span,
+                    format!(
+                        "`{shown}` indexed by these keys has more than one field \
+                         type; index by one key, or give them a common type"
+                    ),
+                );
+                return first;
+            }
+        }
         // `s[i]` is the character there, or nothing. Not `at`, which counts a
         // negative index from the end; `s[-1]` is `undefined`.
         if matches!(obj.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
@@ -2382,6 +2436,15 @@ impl<'a> Infer<'a> {
         let left: Vec<String> =
             members.into_iter().filter(|m| want.contains(m) == keep).collect();
         let inner = match left.len() {
+            // Nothing left to be. That is what the `default` of a switch
+            // naming every member reaches, and what `const n: never = k`
+            // there is asserting, so answering `never` is what makes an
+            // exhaustiveness check compile.
+            //
+            // Only where the type had no absent case: `undefined` is a value
+            // no member ever covered, so ruling out every string leaves it
+            // rather than nothing.
+            0 if cur.nullish().is_none() => Ty::Never,
             0 => return None,
             1 => Ty::StrLit(left.into_iter().next().expect("one member")),
             _ => Ty::StrSet(left),

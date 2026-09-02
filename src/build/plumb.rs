@@ -140,6 +140,16 @@ impl<'a> Builder<'a> {
         self.a.ty.get(&id).cloned()
     }
 
+    /// The field a computed index names, where checking settled which one.
+    pub(in crate::build) fn index_key(&self, id: NodeId) -> Option<String> {
+        if self.scope != 0 {
+            if let Some(k) = self.a.scoped_index_key.get(&(self.scope, id)) {
+                return Some(k.clone());
+            }
+        }
+        self.a.index_key.get(&id).cloned()
+    }
+
     pub(in crate::build) fn node_repr_opt(&self, id: NodeId) -> Option<Repr> {
         if self.scope != 0 {
             if let Some(r) = self.a.scoped_repr.get(&(self.scope, id)) {

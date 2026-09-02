@@ -557,6 +557,25 @@ impl<'a> Builder<'a> {
             let key = self.materialise(krv, kt, kr);
             return Ok((self.dict_get(o, key, &v, ty.clone(), repr), ty, repr));
         }
+        // `o[k]` where the key is known: the same field access `o.k` lowers
+        // to, with no lookup at run time. The key comes from the index's
+        // *type* rather than its syntax, because the case this exists for is
+        // `get<T, K extends keyof T>(o, k)`, where the index is a parameter
+        // and the literal is what this instantiation settled `K` on.
+        if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_)) {
+            let Some(name) = self.index_key(index.node_id()) else {
+                return err(
+                    self.file,
+                    span,
+                    format!(
+                        "indexing {} needs a key known here; `{}` is not one",
+                        ot.inner(),
+                        self.node_ty(index.node_id()).inner()
+                    ),
+                );
+            };
+            return self.member_on((o, ot, _or), &name, node, span);
+        }
         if matches!(ot.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
             // Not the runtime helper: the module's own form of it, so the
             // fast path inlines into the caller and a scan pays no call per

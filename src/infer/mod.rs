@@ -620,6 +620,18 @@ pub struct Analysis {
     /// it stays in the plain maps so that nothing else pays for this.
     pub scoped_ty: HashMap<(u32, NodeId), Ty>,
     pub scoped_repr: HashMap<(u32, NodeId), Repr>,
+    /// The field a computed index names, where checking settled which one.
+    ///
+    /// `o[k]` reaches a fixed offset whenever `k`'s type is one literal, which
+    /// is what makes `get<T, K extends keyof T>(o, k)` a field load rather
+    /// than a lookup. The name cannot be read back off the node's type because
+    /// `erase_literal_types` has run by then and every `StrLit` is a `string`,
+    /// so what checking proved is recorded here instead.
+    ///
+    /// Scoped for the reason `scoped_ty` is: two instantiations of one generic
+    /// are the same syntax and settle on different keys.
+    pub index_key: HashMap<NodeId, String>,
+    pub scoped_index_key: HashMap<(u32, NodeId), String>,
     pub scoped_var_ty: HashMap<(u32, SymbolId), Ty>,
     /// How a variable declared inside an instantiated body holds its
     /// `number`. A module global is not in here: it is one variable whichever

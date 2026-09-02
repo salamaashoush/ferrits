@@ -132,6 +132,15 @@ impl<'a> Infer<'a> {
         t
     }
 
+    /// Record which field a computed index reaches. See `Analysis::index_key`.
+    pub(super) fn set_index_key(&mut self, node: NodeId, key: String) {
+        if self.scope == 0 {
+            self.a.index_key.insert(node, key);
+        } else {
+            self.a.scoped_index_key.insert((self.scope, node), key);
+        }
+    }
+
     pub(super) fn set_repr(&mut self, node: NodeId, r: Repr) -> Repr {
         let r = if self.force_f64 { Repr::F64 } else { r };
         if self.recording {

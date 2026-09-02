@@ -270,7 +270,15 @@ impl<'a> Infer<'a> {
                 let Some(arg) = arguments.get(i).and_then(|a| a.as_expression()) else {
                     continue;
                 };
-                self.unify_arg(&ann.type_annotation, arg, &names, g_file, &entry, &mut out);
+                self.unify_arg(
+                    &ann.type_annotation,
+                    arg,
+                    &names,
+                    g_file,
+                    &entry,
+                    g_params,
+                    &mut out,
+                );
             }
             self.const_ctx = saved;
             self.quiet = quiet;
@@ -314,6 +322,7 @@ impl<'a> Infer<'a> {
         names: &[String],
         decl_file: FileId,
         entry: &HashMap<String, Ty>,
+        g_params: &[TypeParam<'a>],
         out: &mut HashMap<String, Ty>,
     ) {
         // `f(x: T)`: `T` is whatever `x` turned out to be. Typing it with no
@@ -334,7 +343,17 @@ impl<'a> Infer<'a> {
                 out.insert(n, t);
                 return;
             }
-            let t = self.tc_expr(arg, None);
+            // A parameter constrained to a set of literal types keeps the
+            // literal rather than widening: `K extends keyof T` read from
+            // `"a"` is `"a"` and not `string`, which is what makes `o[k]`
+            // answer one field's type instead of failing to index the layout
+            // at all. `tsc` declines to widen here for the same reason.
+            //
+            // The constraint is resolved with what is settled so far in
+            // scope, because `keyof T` says nothing until `T` does, and the
+            // parameters are read left to right so `T` is already in `out`.
+            let hint = self.literal_constraint(&n, g_params, decl_file, out);
+            let t = self.tc_expr(arg, hint.as_ref());
             out.insert(n, t);
             return;
         }
@@ -344,21 +363,87 @@ impl<'a> Infer<'a> {
         // it. That is what lets `defineCommand({ args: { ... } })` know its
         // arguments without the literal having a type first.
         if let Expression::ObjectExpression(o) = arg {
-            self.unify_literal(want, o, names, decl_file, entry, out);
+            self.unify_literal(want, o, names, decl_file, entry, g_params, out);
             return;
         }
-        // A function has no type until its position gives it one, and the
-        // position is what is being worked out, so nothing is read from it.
-        if matches!(
-            arg,
-            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-        ) {
+        // A function argument, whose body has no type until its position gives
+        // it one and whose position is what is being worked out. What it can
+        // still say is whatever it annotated itself: `compose((n: number) =>
+        // n + 1, ...)` names `A` at the parameter without the body being
+        // typed at all, and `tsc` reads a fully annotated lambda in the same
+        // first pass for the same reason.
+        //
+        // Nothing is read from an unannotated parameter, and the body is never
+        // walked here, so this cannot type an expression at a position that is
+        // still being decided.
+        let lambda = match arg {
+            Expression::ArrowFunctionExpression(a) => Some((&a.params, &a.return_type)),
+            Expression::FunctionExpression(f) => Some((&f.params, &f.return_type)),
+            _ => None,
+        };
+        if let Some((params, ret)) = lambda {
+            // Every parameter annotated means the lambda has a type without
+            // its position: the body can be typed on its own, so what it
+            // returns is readable too. That is what settles the `B` of
+            // `apply<A, B>(f: (a: A) => B, x: A)` from
+            // `apply((n: number) => n * 2, 21)`, where the annotation names
+            // `A` and only the body names `B`.
+            let annotated = !params.items.is_empty()
+                && params.rest.is_none()
+                && params.items.iter().all(|p| p.type_annotation.is_some());
+            if annotated {
+                let got = self.tc_expr(arg, None);
+                self.unify_ty(want, &got, names, out);
+                return;
+            }
+            if let TSType::TSFunctionType(want_fn) = want {
+                for (wp, ap) in want_fn.params.items.iter().zip(&params.items) {
+                    let (Some(wa), Some(aa)) =
+                        (wp.type_annotation.as_ref(), ap.type_annotation.as_ref())
+                    else {
+                        continue;
+                    };
+                    let got = self.resolve(&aa.type_annotation);
+                    self.unify_ty(&wa.type_annotation, &got, names, out);
+                }
+                if let Some(ar) = ret.as_ref() {
+                    let got = self.resolve(&ar.type_annotation);
+                    self.unify_ty(&want_fn.return_type.type_annotation, &got, names, out);
+                }
+            }
             return;
         }
         // Anything else: what the value turned out to be is matched against
         // the declared type.
         let got = self.tc_expr(arg, None);
         self.unify_ty(want, &got, names, out);
+    }
+
+    /// The constraint of one type parameter, where it names a set of literal
+    /// types and so says a value read for it must not be widened.
+    ///
+    /// Resolved in the declaring file with what is already settled in scope,
+    /// and quietly: this is asking a question about the constraint, and a
+    /// constraint that does not resolve yet is an answer of "no hint" rather
+    /// than an error the caller wrote.
+    fn literal_constraint(
+        &mut self,
+        name: &str,
+        g_params: &[TypeParam<'a>],
+        decl_file: FileId,
+        out: &HashMap<String, Ty>,
+    ) -> Option<Ty> {
+        let cst = g_params.iter().find(|p| p.name == name)?.constraint?;
+        let save = self.file;
+        self.file = decl_file;
+        self.type_params.push(out.clone());
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let t = self.resolve(cst);
+        self.quiet = quiet;
+        self.type_params.pop();
+        self.file = save;
+        matches!(t.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_))
+            .then_some(t)
     }
 
     /// `G<T>` against an object literal, field by field.
@@ -369,6 +454,7 @@ impl<'a> Infer<'a> {
         names: &[String],
         decl_file: FileId,
         entry: &HashMap<String, Ty>,
+        g_params: &[TypeParam<'a>],
         out: &mut HashMap<String, Ty>,
     ) {
         let TSType::TSTypeReference(r) = want else { return };
@@ -379,17 +465,31 @@ impl<'a> Infer<'a> {
         // file found nothing for every library whose types live beside it
         // rather than in the module the function is in.
         let file = decl_file as usize;
-        let Some((_, d)) = self.generic_shapes[file].get(n).copied() else { return };
-        let Some(ps) = &d.type_parameters else { return };
         // The name `G` gives its own parameter in the position this call's
         // parameter occupies. `G<T>` binds `G`'s first parameter to `T`.
-        let inner: Vec<String> =
-            ps.params.iter().map(|p| p.name.name.to_string()).collect();
+        //
+        // Written as an `interface` or as a type alias for an object type: the
+        // two spell the same thing and a program picks whichever reads better,
+        // so reading only the first left `count(t: Tree<T>)` unable to say
+        // what `T` was for the alias half of that choice.
+        let (inner, members) = match self.generic_shapes[file].get(n).copied() {
+            Some((_, d)) => {
+                let Some(ps) = &d.type_parameters else { return };
+                let names: Vec<String> =
+                    ps.params.iter().map(|p| p.name.name.to_string()).collect();
+                (names, &d.body.body)
+            }
+            None => {
+                let Some(g) = self.generic_aliases[file].get(n).cloned() else { return };
+                let TSType::TSTypeLiteral(l) = g.body else { return };
+                (g.params.iter().map(|p| p.name.clone()).collect(), &l.members)
+            }
+        };
         let passed: Vec<&'a TSType<'a>> = match &r.type_arguments {
             Some(a) => a.params.iter().collect(),
             None => Vec::new(),
         };
-        for member in &d.body.body {
+        for member in members {
             let TSSignature::TSPropertySignature(prop) = member else { continue };
             let Some(name) = prop_name(&prop.key) else { continue };
             let Some(ann) = &prop.type_annotation else { continue };
@@ -400,7 +500,7 @@ impl<'a> Infer<'a> {
             };
             let Some(outer) = passed.get(at) else { continue };
             let Some(value) = object_property(o, &name) else { continue };
-            self.unify_arg(outer, value, names, decl_file, entry, out);
+            self.unify_arg(outer, value, names, decl_file, entry, g_params, out);
         }
     }
 
@@ -422,6 +522,18 @@ impl<'a> Infer<'a> {
                     let e = (**e).clone();
                     self.unify_ty(&a.element_type, &e, names, out);
                 }
+            }
+            // A callback's own parameters and result, which is where a type
+            // parameter appears whenever a generic takes a function.
+            TSType::TSFunctionType(f) => {
+                let Ty::Fn(got) = got.inner() else { return };
+                for (w, g) in f.params.items.iter().zip(&got.params) {
+                    let Some(wa) = w.type_annotation.as_ref() else { continue };
+                    let g = g.clone();
+                    self.unify_ty(&wa.type_annotation, &g, names, out);
+                }
+                let ret = got.ret.clone();
+                self.unify_ty(&f.return_type.type_annotation, &ret, names, out);
             }
             TSType::TSTypeReference(r) => {
                 let TSTypeName::IdentifierReference(id) = &r.type_name else { return };

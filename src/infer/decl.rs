@@ -1377,6 +1377,35 @@ impl<'a> Infer<'a> {
             let mut scope = HashMap::default();
             scope.insert(param.clone(), Ty::StrLit(name.clone()));
             self.type_params.push(scope);
+            // `[K in keyof T as `get${Capitalize<K>}`]`, which renames the key
+            // the body is written under. Resolved in the key's own scope, so
+            // the clause sees `K` bound to the name being mapped.
+            //
+            // TypeScript drops a key whose `as` answers `never`, and that is
+            // how `Omit`-shaped mapped types are written, so it is the filter
+            // rather than an error.
+            let name = match &m.name_type {
+                None => name,
+                Some(nt) => match self.resolve(nt).inner().clone() {
+                    Ty::StrLit(s) => s,
+                    Ty::Never => {
+                        self.type_params.pop();
+                        continue;
+                    }
+                    other => {
+                        let shown = self.a.show(&other).to_string();
+                        self.type_params.pop();
+                        self.err(
+                            nt.span(),
+                            format!(
+                                "a mapped type's `as` has to name one key; `{shown}` \
+                                 is not one name"
+                            ),
+                        );
+                        return Ty::Num;
+                    }
+                },
+            };
             let mut ty = self.resolve(body);
             self.type_params.pop();
             // `?` adds optionality and `-?` takes it away; without either the
@@ -1703,6 +1732,54 @@ impl<'a> Infer<'a> {
         Ty::Shape(self.intern_shape(fields))
     }
 
+    /// `Uppercase<T>` and the other three, which rewrite a literal type's text
+    /// and leave anything wider alone.
+    ///
+    /// The mapping is ASCII-only on purpose. `tsc` runs the host's
+    /// `toUpperCase`, so a locale-sensitive one would make the type of a
+    /// program depend on where it was compiled, and the Turkish dotless i is
+    /// enough to make that observable.
+    fn map_str_case(&mut self, span: Span, name: &str, t: Ty) -> Ty {
+        fn one(name: &str, s: &str) -> String {
+            let head = |up: bool| match s.chars().next() {
+                Some(c) => {
+                    let c = if up { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() };
+                    let mut out = String::from(c);
+                    out.push_str(&s[c.len_utf8()..]);
+                    out
+                }
+                None => String::new(),
+            };
+            match name {
+                "Uppercase" => s.to_ascii_uppercase(),
+                "Lowercase" => s.to_ascii_lowercase(),
+                "Capitalize" => head(true),
+                _ => head(false),
+            }
+        }
+        match t.inner().clone() {
+            Ty::StrLit(s) => Ty::StrLit(one(name, &s)),
+            // Applied to every member, as TypeScript does. Two members can map
+            // onto one, so the result is deduplicated and a set of one is a
+            // literal, which is what `StrSet` means everywhere else here.
+            Ty::StrSet(ss) => {
+                let mut out: Vec<String> = ss.iter().map(|s| one(name, s)).collect();
+                out.sort();
+                out.dedup();
+                match out.len() {
+                    1 => Ty::StrLit(out.remove(0)),
+                    _ => Ty::StrSet(out),
+                }
+            }
+            Ty::Str => Ty::Str,
+            other => {
+                let shown = self.a.show(&other).to_string();
+                self.err(span, format!("`{name}` needs a string; `{shown}` is not one"));
+                Ty::Str
+            }
+        }
+    }
+
     /// `Pick<T, K>` and `Omit<T, K>`, where `K` is a literal or a set of them.
     fn pick_fields(&mut self, span: Span, name: &str, t: Ty, k: Ty) -> Ty {
         let keys: Vec<String> = match &k {
@@ -2013,6 +2090,29 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Tuple(elems)
             }
+            // `[x: number, y?: string]`. A label is documentation: TypeScript
+            // erases it, and two tuples differing only in their labels are one
+            // type. What it does carry is the `?`, which the unlabelled form
+            // spells as a `TSOptionalType` one level down and this one holds
+            // itself.
+            TSType::TSNamedTupleMember(m) => {
+                let inner = match &m.element_type {
+                    TSTupleElement::TSOptionalType(o) => {
+                        self.resolve(&o.type_annotation).opt()
+                    }
+                    other => match other.as_ts_type() {
+                        Some(x) => self.resolve(x),
+                        // A rest element, which is a variadic tuple and has no
+                        // fixed length to lay out. Refused where it is written
+                        // rather than silently taking the element type.
+                        None => {
+                            self.err(m.span, "unsupported tuple element");
+                            Ty::Num
+                        }
+                    },
+                };
+                if m.optional { inner.opt() } else { inner }
+            }
             TSType::TSTypeLiteral(l) => {
                 if let Some(v) = self.index_value(&l.members) {
                     return Ty::Dict(Box::new(v));
@@ -2289,6 +2389,65 @@ impl<'a> Infer<'a> {
                             f.ret.clone()
                         };
                     }
+                    // What `await` answers, which is recursive in TypeScript:
+                    // a promise of a promise settles to the value at the
+                    // bottom of the chain, because awaiting one yields the
+                    // other rather than a promise.
+                    "Awaited" => {
+                        let mut t = arg(self, 0);
+                        while let Ty::Promise(inner) = t.inner() {
+                            let next = (**inner).clone();
+                            t = next;
+                        }
+                        return t;
+                    }
+                    // `InstanceType<typeof C>` and `ConstructorParameters<typeof C>`.
+                    //
+                    // A class is not a value here, so `typeof C` has no type
+                    // of its own for these to read the answer off. The class
+                    // the query names is taken from the syntax instead, which
+                    // is the only form either is written in.
+                    "InstanceType" | "ConstructorParameters" => {
+                        let named = r
+                            .type_arguments
+                            .as_ref()
+                            .and_then(|a| a.params.first())
+                            .and_then(|t| match t {
+                                TSType::TSTypeQuery(q) => match &q.expr_name {
+                                    TSTypeQueryExprName::IdentifierReference(id) => {
+                                        self.class_key(id.name.as_str()).cloned()
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            });
+                        let Some(k) = named else {
+                            self.err(
+                                r.span,
+                                format!("`{n}` needs `typeof` a class this file declares"),
+                            );
+                            return Ty::Num;
+                        };
+                        if n == "InstanceType" {
+                            return Ty::Class(k);
+                        }
+                        let params =
+                            self.a.classes.get(&k).and_then(|c| c.ctor.clone());
+                        return Ty::Tuple(params.unwrap_or_default());
+                    }
+                    // The four string intrinsics. `tsc` computes these in the
+                    // checker rather than reading them off a declaration, and
+                    // so does this: a literal type is a known string, so its
+                    // case is known too.
+                    "Uppercase" | "Lowercase" | "Capitalize" | "Uncapitalize" => {
+                        let t = arg(self, 0);
+                        return self.map_str_case(r.span, &n, t);
+                    }
+                    // `NoInfer<T>` is `T` everywhere a type is read. What it
+                    // changes is where a type argument may be *inferred*
+                    // from, and `unify_ty` is what honours that by declining
+                    // to read one out of this position.
+                    "NoInfer" => return arg(self, 0),
                     _ => {}
                 }
                 self.err(r.span, format!("unknown type `{n}`"));
@@ -2430,6 +2589,65 @@ impl<'a> Infer<'a> {
             // `{ [K in keyof T]: F<T[K]> }`. One field per key, with `K` bound
             // to that key while its type is resolved, so the body may name it.
             TSType::TSMappedType(m) => self.mapped_type(m),
+            // `` `on${Capitalize<"click" | "move">}` ``, which is a set of
+            // known strings whenever every hole is. Held as `StrLit` or
+            // `StrSet` like any other, so it costs nothing at run time and
+            // still rejects a string the set does not contain.
+            //
+            // A hole that is `string` widens the whole thing, because the
+            // result is then every string with that shape and this compiler
+            // has no type for a pattern. What it does not do is guess: a hole
+            // that is neither is refused where it is written.
+            TSType::TSTemplateLiteralType(t) => {
+                let mut outs: Vec<String> =
+                    vec![t.quasis[0].value.raw.as_str().to_string()];
+                for (i, hole) in t.types.iter().enumerate() {
+                    let filled = self.resolve(hole);
+                    let tail = t.quasis[i + 1].value.raw.as_str();
+                    let parts: Vec<String> = match filled.inner() {
+                        Ty::StrLit(s) => vec![s.clone()],
+                        Ty::StrSet(ss) => ss.clone(),
+                        // A whole-number literal set prints its members, which
+                        // is what `` `v${1 | 2}` `` means.
+                        Ty::NumSet(ns) => ns.iter().map(|n| n.to_string()).collect(),
+                        Ty::Str | Ty::Num => return Ty::Str,
+                        other => {
+                            let shown = self.a.show(other).to_string();
+                            self.err(
+                                hole.span(),
+                                format!(
+                                    "a template literal type's holes have to be known \
+                                     strings; `{shown}` is not one"
+                                ),
+                            );
+                            return Ty::Str;
+                        }
+                    };
+                    // The cross product, which is what TypeScript builds. A
+                    // set per hole multiplies, so this is bounded to keep a
+                    // type from becoming a combinatorial one by accident.
+                    if outs.len().saturating_mul(parts.len()) > 1024 {
+                        self.err(
+                            t.span,
+                            "this template literal type has more than 1024 members",
+                        );
+                        return Ty::Str;
+                    }
+                    outs = outs
+                        .iter()
+                        .flat_map(|head| {
+                            parts.iter().map(move |p| format!("{head}{p}"))
+                        })
+                        .map(|s| s + tail)
+                        .collect();
+                }
+                outs.sort();
+                outs.dedup();
+                match outs.len() {
+                    1 => Ty::StrLit(outs.remove(0)),
+                    _ => Ty::StrSet(outs),
+                }
+            }
             // `"fulfilled"` and `404` as types. Both are held exactly as the
             // type they are a literal of, so neither costs anything at run
             // time; what they buy is that the set of values is known, which is
@@ -2517,6 +2735,28 @@ impl<'a> Infer<'a> {
             // ask for.
             TSType::TSIntersectionType(i) => {
                 let parts: Vec<Ty> = i.types.iter().map(|t| self.resolve(t)).collect();
+                // `string & K`, which is how a mapped type narrows a key to
+                // the half of it that can be spelled: `keyof T` is
+                // `string | number | symbol` to `tsc`, and `Capitalize` takes
+                // a string. Every part here is already a string, so the
+                // intersection is the most precise of them and there is no
+                // layout in it.
+                if parts.iter().all(|p| {
+                    matches!(p.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+                }) {
+                    let narrowest = parts
+                        .iter()
+                        .filter(|p| !matches!(p.inner(), Ty::Str))
+                        .min_by_key(|p| match p.inner() {
+                            Ty::StrLit(_) => 1,
+                            Ty::StrSet(s) => s.len(),
+                            _ => usize::MAX,
+                        });
+                    return match narrowest {
+                        Some(p) => p.inner().clone(),
+                        None => Ty::Str,
+                    };
+                }
                 let mut fields: Vec<Field> = Vec::new();
                 for (p, t) in parts.iter().zip(&i.types) {
                     let Ty::Shape(idx) = p.inner() else {
@@ -2650,6 +2890,23 @@ impl<'a> Infer<'a> {
                         }
                     },
                 };
+                // A `never` parameter, which is how `assertNever` is written.
+                // There is no value of that type to pass and no width to pass
+                // it in, so the LLVM function had a parameter of type `void`
+                // and did not verify. Refused where it is declared, for the
+                // reason a `never` binding is.
+                //
+                // Only where it was written: `PENDING` is `Ty::Never` too, and
+                // that is what an unannotated parameter carries until its
+                // calls settle it.
+                if t == Ty::Never && p.type_annotation.is_some() {
+                    self.err(
+                        p.span,
+                        "a `never` parameter has no value to take; a `switch` naming \
+                         every member needs no `default` for this compiler to see it \
+                         is exhaustive",
+                    );
+                }
                 // `x?: T` is `T | undefined`, as it is in TypeScript.
                 if p.optional { t.opt() } else { t }
             })
