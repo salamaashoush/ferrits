@@ -3659,11 +3659,19 @@ impl<'a> Infer<'a> {
                 // An empty shape with a name is not this: it may be an
                 // interface whose body has not been read yet, and dropping
                 // that would answer before the answer exists.
+                //
+                // `unknown` joins nothing for the same reason one level up:
+                // it is the top of the lattice, so `unknown & T` is `T` and
+                // `tsc` writes exactly that. It is also what `any` reads as
+                // here, and `any & T` is `any` there, so this narrows in the
+                // one direction the contract allows. Hono's renderer props
+                // are the shape that reaches it.
                 let empty = |me: &Self, t: &Ty| match t.inner() {
                     Ty::Shape(i) => {
                         let sh = &me.a.shapes[*i as usize];
                         sh.name.is_none() && sh.fields.is_empty()
                     }
+                    Ty::Unknown => true,
                     _ => false,
                 };
                 let kept: Vec<usize> =
@@ -3699,6 +3707,30 @@ impl<'a> Infer<'a> {
                         None => Ty::Str,
                     };
                 }
+                // One part that is not a layout, beside layouts that hold no
+                // fields, is that part. `ContextVariableMap & Record<string,
+                // unknown>` is the shape, where the interface is empty and
+                // declared so that a program can augment it: `tsc` answers the
+                // record, and every field this could have merged in is one the
+                // empty side does not have.
+                //
+                // Only where a part is not a layout, which is the case this is
+                // an error in today. A named empty shape is otherwise kept,
+                // because it may be an interface this pass has not read the
+                // body of, and answering early there would answer wrongly for
+                // a program that works.
+                let mut outsiders =
+                    parts.iter().filter(|p| !matches!(p.inner(), Ty::Shape(_)));
+                if let (Some(one), None) = (outsiders.next(), outsiders.next()) {
+                    let one = one.clone();
+                    let rest_empty = parts.iter().all(|p| match p.inner() {
+                        Ty::Shape(i) => self.a.shapes[*i as usize].fields.is_empty(),
+                        _ => true,
+                    });
+                    if rest_empty {
+                        return one;
+                    }
+                }
                 let mut fields: Vec<Field> = Vec::new();
                 for (p, t) in parts.iter().zip(&written) {
                     let Ty::Shape(idx) = p.inner() else {
@@ -3706,7 +3738,7 @@ impl<'a> Infer<'a> {
                             t.span(),
                             format!("`&` joins object types, and `{p}` is not one"),
                         );
-                        return Ty::Num;
+                        return Ty::Error;
                     };
                     let from = self.a.shapes[*idx as usize].clone();
                     // In the order the shape enumerates rather than the order
