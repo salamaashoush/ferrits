@@ -7,6 +7,13 @@
 
 use super::*;
 
+const RESOLVES: &str = "this loads or resolves code by a name computed at run \
+                        time, and every import here is resolved while compiling";
+const CACHE: &str = "a cache of compiled JavaScript, which a compiled program has \
+                     no use for: what it would cache is already in the binary";
+const SOURCE_MAPS: &str = "a compiled program has no JavaScript frames for a \
+                           source map to name";
+
 members! {
     "module" {
         // The names this compiler implements, which is `MODULES` itself: the
@@ -17,19 +24,35 @@ members! {
         fn isBuiltin(Str) -> Bool =
             Lower::Custom(crate::build::lower::module::is_builtin);
 
-        // Declared and not built, all for one reason: each loads or resolves
-        // code by a name computed at run time, and every import here is
-        // resolved while compiling. A program that needs one is told which.
-        fn createRequire(Str) -> Void = Lower::Todo;
-        fn register(Str) -> Void = Lower::Todo;
-        fn syncBuiltinESMExports() -> Void = Lower::Todo;
-        fn findPackageJSON(Str) -> Str = Lower::Todo;
-        fn enableCompileCache(Str) -> Void = Lower::Todo;
-        fn flushCompileCache() -> Void = Lower::Todo;
-        fn getCompileCacheDir() -> Str = Lower::Todo;
-        fn stripTypeScriptTypes(Str) -> Str = Lower::Todo;
-        fn getSourceMapsSupport() -> Void = Lower::Todo;
-        fn setSourceMapsSupport(Bool) -> Void = Lower::Todo;
-        fn constants() -> Void = Lower::Todo;
+        // Declared and not going to be built, all for one reason: each of the
+        // first four loads or resolves code by a name computed at run time,
+        // and every import here is resolved while compiling. A program that
+        // needs one is told which.
+        fn createRequire(Str) -> Str = Lower::Refused(RESOLVES);
+        fn register(Str) -> Str = Lower::Refused(RESOLVES);
+        fn syncBuiltinESMExports() -> Str = Lower::Refused(RESOLVES);
+        // The same, once removed: it answers where a specifier's package
+        // manifest is, which means resolving the specifier.
+        fn findPackageJSON(Str, Str) -> Str = Lower::Refused(RESOLVES);
+
+        // A cache of compiled JavaScript, which a compiled program has no use
+        // for: what it would cache is already in the binary.
+        fn enableCompileCache(Str) -> Str = Lower::Refused(CACHE);
+        fn flushCompileCache() -> Str = Lower::Refused(CACHE);
+        fn getCompileCacheDir() -> Str = Lower::Refused(CACHE);
+        fn constants() -> Str = Lower::Refused(CACHE);
+
+        // Types are erased by the type checker here rather than by a
+        // transform, and there is no JavaScript text on the other side of it
+        // to hand back.
+        fn stripTypeScriptTypes(Str) -> Str =
+            Lower::Refused("types are erased by the checker here rather than by a \
+                            transform, so there is no JavaScript text to answer with");
+
+        // Every frame the program had was compiled away, so there is nothing
+        // for a source map to name. `process.setSourceMapsEnabled` says the
+        // same thing about the same absence.
+        fn getSourceMapsSupport() -> Str = Lower::Refused(SOURCE_MAPS);
+        fn setSourceMapsSupport(Bool) -> Str = Lower::Refused(SOURCE_MAPS);
     }
 }
