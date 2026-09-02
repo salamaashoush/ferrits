@@ -892,7 +892,11 @@ impl<'a> Builder<'a> {
                         // `debug` is `log` under another name and `dir`
                         // prints one value, which is the same walk with the
                         // argument list cut to its first.
-        if matches!(prop, "log" | "error" | "warn" | "info" | "debug") {
+        // `dirxml` is `log` under a fifth name. The inspector protocol is what
+        // it means in a browser and node has none to attach to, so node's own
+        // answer is to forward: `console.dirxml({ a: 1 }, [1, 2])` writes what
+        // `console.log` writes, byte for byte.
+        if matches!(prop, "log" | "error" | "warn" | "info" | "debug" | "dirxml") {
                             return self.console_log(c, prop == "error" || prop == "warn");
                         }
         if prop == "dir" {

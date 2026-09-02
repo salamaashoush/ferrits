@@ -2191,6 +2191,37 @@ TsString *ts_read_file(TsString *path) {
 // what is not UTF-8 -- a `Buffer` does not owe at all. So this is one
 // allocation, one `read`, and no copy, where the string form is one
 // allocation, one `read`, one walk and an adopt.
+// `process.loadEnvFile([path])`, which is `util.parseEnv` over a file with the
+// result put into `process.env`.
+//
+// A name the environment already carries wins, which is what makes a `.env` a
+// default rather than an override and is node's own answer: setting
+// `process.env.X` and then loading a file that names `X` leaves the first
+// value there. A missing file is the syscall's error the way every other read
+// here reports one.
+TsMap *ts_env(void);
+TsMap *ts_parse_env(TsString *text);
+
+void ts_load_env_file(TsString *path) {
+  TsString *text = ts_read_file(path);
+  TsMap *parsed = ts_parse_env(text);
+  ts_str_drop(text);
+  TsMap *env = ts_env();
+  for (int64_t i = 0; i < tsi_map_slots(parsed); i++) {
+    TsString *key = NULL;
+    void *value = NULL;
+    if (!tsi_map_at(parsed, i, &key, &value)) continue;
+    if (ts_map_slot(env, 0, key)) continue;
+    ts_str_dup(key);
+    ts_str_dup((TsString *)value);
+    uint64_t *slot = ts_map_insert(env, 0, key);
+    if (slot) memcpy(slot, &value, 8);
+    else ts_str_drop((TsString *)value);
+    ts_str_drop(key);
+  }
+  ts_map_drop(parsed);
+}
+
 TsArray *ts_read_file_bytes(TsString *path) {
   const char *p = tsi_cstr(path);
   int fd = open(p, O_RDONLY | O_CLOEXEC);

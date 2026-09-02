@@ -147,3 +147,9 @@ try {
 const errors = util.getSystemErrorMap();
 console.log(errors.size, errors.get(-2)!.join(","), errors.get(-3000)!.join(","));
 console.log(Array.isArray(errors.get(-1)), errors.get(-999));
+
+// `console.dirxml` is `log` under a fifth name. The inspector protocol is what
+// it means in a browser, node has none to attach to, and node's own answer is
+// to forward.
+console.dirxml({ a: 1 }, [1, 2], "s");
+console.dirxml();

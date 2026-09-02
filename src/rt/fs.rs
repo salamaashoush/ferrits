@@ -7,6 +7,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // node's, so none is `NOUNWIND` except the one that answers a question
     // rather than doing anything: `existsSync` has no failure to report.
     rt("ts_read_file", "ptr", &["ptr"], Flag::NONE),
+    // `process.loadEnvFile`, which is that read and `util.parseEnv` over it.
+    // It throws what the read throws, so it is not `NOUNWIND` either.
+    rt("ts_load_env_file", "void", &["ptr"], Flag::NONE),
     // The same read answering a `Buffer`, and the same read spelled in an
     // encoding that is not UTF-8. Node answers the first where no encoding was
     // asked for, which is the form a program reading anything but text uses.

@@ -46,9 +46,16 @@ members! {
 
         // Declared and not built, each for a reason that is not effort.
         //
-        // These three take a function and hand back another one, which is a
-        // value this compiler does not make at run time: every function here
-        // is a symbol the linker resolved.
+        // These three take a function and hand back another one, and this line
+        // used to say the second half was what stopped them: a function this
+        // compiler makes at run time. That is wrong, and one program disproves
+        // it -- `function make(n) { return (x) => x + n }` answers a closure
+        // and calling it works. What stops them is the *argument*. Nobody
+        // writes `promisify` over a function a program declared; every use
+        // there is names a builtin, `promisify(fs.readFile)` and
+        // `promisify(zlib.gzip)`, and a table member is not a value here:
+        // `const f = fs.readFile` is refused by the MIR builder. Building
+        // these before that would serve the calls nobody makes.
         fn promisify(Str) -> Str = Lower::Todo;
         fn callbackify(Str) -> Str = Lower::Todo;
         fn deprecate(Str, Str) -> Str = Lower::Todo;

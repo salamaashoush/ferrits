@@ -12,6 +12,9 @@
 // only with whitespace after it, and a name assigned twice keeps the later
 // value.
 import { parseEnv } from "node:util";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const cases: string[] = [
   // The shape a file has.
@@ -76,3 +79,25 @@ const cases: string[] = [
 for (const c of cases) {
   console.log(JSON.stringify(c), "=>", JSON.stringify(parseEnv(c)));
 }
+
+// `process.loadEnvFile` is the same parser over a file, with each name put
+// into `process.env` that is not already there. A name the environment carries
+// wins, which is what makes a `.env` a default rather than an override.
+const base = mkdtempSync(join(tmpdir(), "tsllvm-env-"));
+const file = join(base, "one.env");
+process.env["TSLLVM_ALREADY"] = "set by the program";
+writeFileSync(
+  file,
+  "TSLLVM_FROM_FILE=yes\nTSLLVM_NUM=7\n# a comment\nTSLLVM_ALREADY=from the file\n",
+);
+console.log("before:", process.env["TSLLVM_FROM_FILE"]);
+process.loadEnvFile(file);
+console.log("after:", process.env["TSLLVM_FROM_FILE"], process.env["TSLLVM_NUM"]);
+console.log("already set wins:", process.env["TSLLVM_ALREADY"]);
+try {
+  process.loadEnvFile(join(base, "no-such.env"));
+} catch (e) {
+  // The path is replaced, the temporary directory being different every run.
+  console.log("missing:", (e as Error).message.replaceAll(base, "<dir>"));
+}
+rmSync(base, { recursive: true, force: true });

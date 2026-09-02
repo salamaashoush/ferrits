@@ -163,7 +163,13 @@ members! {
         // split: quotes span lines, `export` is allowed in front and `#`
         // starts a comment. `util.parseEnv` is the same parser and the two
         // will be one when either is built.
-        fn loadEnvFile(Str) -> Void = Lower::Todo;
+        // `util.parseEnv` over a file, with each name put into `process.env`
+        // that is not already there: a name the environment carries wins,
+        // which is what makes a `.env` a default rather than an override and
+        // is node's own answer. The path defaults to `.env` in the working
+        // directory, and a missing file is the syscall's error.
+        opt0 loadEnvFile(Str) -> Void =
+            Lower::Rt("ts_load_env_file", &[AtOr(0, S(".env"))]);
         fn setUncaughtExceptionCaptureCallback(Str) -> Void = Lower::Todo;
         fn hasUncaughtExceptionCaptureCallback() -> Bool = Lower::Todo;
         // The credentials. Each takes a number or a name, which is `_`

@@ -58,8 +58,11 @@ members! {
         // The columns come from the type of the rows, so the header is a
         // constant here where node derives it by walking every row.
         rest table() -> Void = Lower::Custom(crate::build::lower::console::member);
-        // Browser-only in node: it needs an inspector session attached.
-        rest dirxml() -> Void = Lower::Todo;
+        // `log` under a fifth name. The inspector protocol is what this means
+        // in a browser and node has none to attach to, so node forwards it and
+        // writes what `console.log` writes; this line used to say it was
+        // browser-only, which one `node -e` disproves.
+        rest dirxml() -> Void = Lower::Custom(crate::build::lower::console::member);
     }
 
     // The class. Every method is the global's, run against this object's pair
@@ -84,6 +87,7 @@ members! {
         opt0 timeLog(Str) -> Void = Lower::Custom(crate::build::lower::console::bound_member);
         fn clear() -> Void = Lower::Custom(crate::build::lower::console::bound_member);
         rest trace() -> Void = Lower::Todo;
-        rest dirxml() -> Void = Lower::Todo;
+        rest dirxml() -> Void =
+            Lower::Custom(crate::build::lower::console::bound_member);
     }
 }
