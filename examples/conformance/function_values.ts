@@ -73,3 +73,17 @@ quiet();
 // A second `bind` of one method is the same thunk over a second environment.
 const also = g.hi.bind(new Greet("other"));
 console.log(also("hey"), hi("still"));
+
+// A named function read as a value, in a scope where a lambda also captured
+// something. The two closures are over different environments, and the one
+// that captured nothing must not be released with the other's layout.
+function twice(x: number): string { return `${x * 2}`; }
+function scoped(): string {
+  const prefix = "<";
+  const suffix = ">";
+  const wrap: Handler = (x) => `${prefix}${x}${suffix}`;
+  const plain: Handler = twice;
+  const both: Handler[] = [wrap, plain];
+  return both[0]!(1) + both[1]!(2);
+}
+console.log(scoped(), scoped());

@@ -1275,14 +1275,28 @@ impl<'a> Builder<'a> {
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
+    /// A named function read as a value: a closure over nothing.
+    ///
+    /// The layout it names has to be an environment with no slots, and layout
+    /// zero is only that in a program with no lambda in it. Naming zero
+    /// regardless stored the release of whatever the first lambda captured
+    /// against a block that holds none of it, which walked past the end of an
+    /// eight-byte allocation and freed it by a size the allocator never saw.
     pub(in crate::build) fn fn_as_value(&mut self, key: &str, sig: &FnSig) -> (RValue, Ty, Repr) {
         self.fn_thunks.insert(key.to_string());
         let ty = Ty::Fn(Box::new(crate::ty::FnTy {
             params: sig.params.clone(),
             ret: sig.ret.clone(),
         }));
+        let env_shape = match self.envs.iter().position(|s| s.is_empty()) {
+            Some(i) => i as u32,
+            None => {
+                self.envs.push(Vec::new());
+                (self.envs.len() - 1) as u32
+            }
+        };
         (
-            RValue::Closure { func: format!("ts.{key}.thunk"), env: Vec::new(), env_shape: 0 },
+            RValue::Closure { func: format!("ts.{key}.thunk"), env: Vec::new(), env_shape },
             ty,
             Repr::F64,
         )
