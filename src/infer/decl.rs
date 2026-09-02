@@ -3201,7 +3201,7 @@ impl<'a> Infer<'a> {
                         // the checker's, and rejecting it here rejected an
                         // ordinary lookup table for being precise about its
                         // keys.
-                        if !matches!(k, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                        if !matches!(k, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Error) {
                             self.err(r.span, format!("`Record` keys must be strings; `{k}` is not"));
                         }
                         return Ty::Dict(Box::new(v));
@@ -3307,13 +3307,13 @@ impl<'a> Infer<'a> {
                 // is the half that makes it actionable.
                 let refused = match n.as_str() {
                     "Function" => Some(
-                        "`Function` is callable with any arguments and answers `any`,                          which has no static layout here; write the signature the                          value actually has, as `(a: string) => number`",
+                        "`Function` is callable with any arguments and answers `any`, which has no static layout here; write the signature the value actually has, as `(a: string) => number`",
                     ),
                     "PropertyKey" => Some(
-                        "`PropertyKey` is `string | number | symbol`, and a symbol has no                          representation here; a record's key is a string, so `string` is                          what this position holds",
+                        "`PropertyKey` is `string | number | symbol`, and a symbol has no representation here; a record's key is a string, so `string` is what this position holds",
                     ),
                     "ArrayBufferView" => Some(
-                        "`ArrayBufferView` is every typed array and `DataView`, which is                          thirteen shapes and more tags than a cell has; name the width                          the value has, as `Uint8Array`",
+                        "`ArrayBufferView` is every typed array and `DataView`, which is thirteen shapes and more tags than a cell has; name the width the value has, as `Uint8Array`",
                     ),
                     _ => None,
                 };
