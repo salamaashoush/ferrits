@@ -67,7 +67,11 @@ out.write(`deleteLines took ${JSON.stringify(taken)} left ${b.rows} rows, cursor
 b.undoStep();
 out.write(`and back: rows=${b.rows}\n`);
 
-// A group is a step: everything between `begin` and `commit` goes back at once.
+// A group is a step: everything between `begin` and `commit` goes back at once,
+// however many edits it was and however many of them opened a step of their
+// own. `insert` is one that does, so a flag here rather than a depth let the
+// inner `commit` close the outer group and four typed characters undid one at
+// a time. `depth=1` below is the whole of what that fix is.
 const g = new TextBuffer("one");
 g.undo.begin();
 g.moveTo(0, 3, false);
@@ -77,6 +81,8 @@ g.undo.commit();
 out.write(`grouped: ${JSON.stringify(g.value)} depth=${g.undo.depth}\n`);
 g.undoStep();
 out.write(`one step back: ${JSON.stringify(g.value)} canRedo=${g.undo.canRedo}\n`);
+g.redoStep();
+out.write(`and forward: ${JSON.stringify(g.value)}\n`);
 
 // And the frame: a `TextArea` is a view of one of these, scrolled into a
 // document far larger than the pane, which is the path the old shape could not
