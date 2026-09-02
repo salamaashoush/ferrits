@@ -80,17 +80,114 @@ for (let i = 0; i < N; i++) {
 }
 ```
 
-`p` never leaves the iteration. `infer.rs` marks a `const x = new C(...)` as
-non-escaping when every single use of `x` is the object of a field access, and
-`emit.rs` then gives it an `alloca` in the entry block rather than a heap
-allocation. LLVM's SROA promotes the fields to registers, the object disappears
-entirely, and on this benchmark the induction-variable pass then closes the
-whole loop into a formula.
+`p` never leaves the iteration. `infer/escape.rs` marks a `const x = new C(...)`
+as non-escaping when no use of `x` carries it out of the frame, and `emit.rs`
+then gives it an `alloca` in the entry block rather than a heap allocation.
+LLVM's SROA promotes the fields to registers, the object disappears entirely,
+and on this benchmark the induction-variable pass then closes the whole loop
+into a formula.
 
 Nominal class types are what make this cheap. Because a `Point` is not
 structurally compatible with anything else and the set of operations that can
-apply to it is closed and known, "every use is a field access" is decidable by
-inspection rather than by whole-program pointer analysis.
+apply to it is closed and known, what happens to it is decidable by inspection
+rather than by whole-program pointer analysis.
+
+## 3a. The same answer across a call
+
+Every graphics, geometry and linear-algebra API is written in value style, and
+none of it is a field access:
+
+```ts
+const b = a.add(new Vector2(2, 3)).scale(0.5);
+```
+
+Four allocations an iteration, and 14.8 ms against the 4.1 ms the same
+arithmetic takes with no objects in it. Each of the four is a different
+question and none of them is local to this line.
+
+**The receiver and the arguments** are answered by reading the callee. Each
+body is walked once for which of the references it is handed reach somewhere
+that outlives the call: returned, stored into a field, put in a container,
+captured, thrown, or passed on to something that does one of those. That last
+one makes it a fixpoint, run optimistically until it settles, so an escape
+three calls deep still arrives. A call to a body that keeps nothing consumes
+its receiver and its arguments the way a field access does, so `a` stays in the
+frame and so does the `new Vector2(2, 3)` written at the call, which no binding
+names and which nothing but the callee can ever see.
+
+**The result** cannot be answered that way, because `add` builds it and `add`'s
+frame is gone before the caller reads it. What the analysis can see is that
+every `return` in `add` is a `new Vector2(...)` and nothing else: the object
+comes into existence at the point it leaves, so nothing in the body has had a
+chance to keep it, and it has no opinion about where it lives. The storage is
+then the caller's. Such a body is emitted a second time as
+`ts.Vector2.add.out`, taking that storage as its first parameter and
+constructing into it, and a call site that proved its own result frame-local
+calls that one. The ordinary signature is untouched, so a call site that stores
+the result, a virtual call, and an exported one all compile to exactly what
+they did.
+
+A free function is the same body without a receiver, and gets the same
+treatment: `scale(add(a, b), 0.5)` written over a class is 4 ms and no
+allocations too, which is the shape a binding that wraps a C API is usually
+written in.
+
+`benchmarks/values/` is the three programs: the chain, the same arithmetic with
+one object and no methods, and the same arithmetic with no class at all. All
+three now run in 4 ms and ask the runtime for nothing, which `just values`
+asserts from the runtime's own counter rather than from a timing.
+
+**What is not covered.** Each of these is a body that still allocates. One that
+answers with something other than a `new` of its declared return class, which
+includes `return this` and a cached value. A class in a hierarchy, where which
+override runs is the object's answer rather than the type's. A generic class or
+function, whose instantiations are bodies under names the summary is not filed
+under. A `...rest`, which packs what it is handed into an array. And a body
+that suspends, whose locals are a heap frame that an `alloca` is not.
+
+**Three shapes were wrong before this** and are worth naming, because the walk
+that missed them looked exhaustive and was not. A `try`, a `switch`, a
+`do/while` and a labelled statement were each unvisited, so a value assigned to
+a global inside one was never seen leaving. A closure capturing a candidate was
+unvisited for the same reason. And a coroutine's `alloca` does not survive the
+suspension that reads it back, so `const p = new C(41)` before an `await`
+answered whatever the resuming stack held. The walk now names every statement
+and expression form it models and takes the conservative answer for the rest,
+which is what makes adding a case to it safe.
+
+## 3b. What was tried instead
+
+**Telling LLVM that `ts_alloc` is an allocator.** `allockind`, `allocsize` and
+a `noalias` return, so its own dead-allocation elimination and alias analysis
+would apply. Measured: no change, and the reason is structural rather than a
+missing attribute. The object is handed to `ts_obj_release`, an opaque call, so
+it is captured and neither dead-store elimination nor heap-to-stack promotion
+will touch it; the latter lives in the Attributor and is not in the default
+pipeline either. `allocsize` is also a lie here, the header being written four
+bytes below the pointer the call answers with.
+
+**Partial escape analysis**, as GraalVM does it: an object that escapes on one
+path is still scalar-replaced on the others and materialised at the branch that
+needs it. It is the stronger answer and it is the one to reach for next, but it
+is a materialisation point per branch and a state per path through the body,
+and none of that is needed for the shape above, where the object escapes on no
+path at all. What it would add here is the chain with a conditional in it.
+
+**Scalar replacement**, splitting the object into its fields rather than
+placing it: this is what LLVM's SROA already does to the `alloca`, once the
+`alloca` is there. Doing it in the compiler would be doing it twice.
+
+**Fusing the chain**, rewriting `a.add(b).scale(k)` into one expression with no
+intermediate. It covers exactly the methods whose body is a single expression
+and misses every one with a branch or a local in it, and it has to be decided
+per call site while `Analysis::stack_new` is keyed by the syntax node, so one
+method inlined at two call sites would need one answer for both. The
+out-parameter puts the decision where it belongs, at the call.
+
+**Making `Vector2` and the rest of a graphics API compiler-known types**, as
+rows in `ty::BUILTINS`. Every row there carries a `dup`/`drop` pair, which is
+to say a refcounted heap object, which is the thing being removed here. A plain
+class already reaches scalar speed.
 
 ## 4. Type-based alias analysis from the class hierarchy
 

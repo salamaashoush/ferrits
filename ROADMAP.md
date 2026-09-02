@@ -1510,3 +1510,13 @@ that nobody wrote down is the failure mode, not the approximation.
   machine: it burns 147% of a core keeping a server at 74% of one, and every
   server then measures the same. `benchmarks/server/load.c` pipelines for that
   reason.
+- A walk in `infer/escape.rs` whose last arm is `_ => {}` says every construct
+  it forgot carries nothing out of the frame. That is a stack address in a
+  global, not a missed optimisation, and it does not show up in a test: the
+  dead frame usually still holds what it held. `try`, `switch`, `do/while`, a
+  labelled statement and a closure were each answered that way. The arm to
+  write is the one that marks everything the subtree names.
+- A coroutine's `alloca` is a slot on whichever stack resumed it, so nothing
+  the escape pass proves about a body that suspends survives the `await` that
+  reads it back. `const p = new C(41)` before one answered a pointer-shaped
+  integer where node said 42.
