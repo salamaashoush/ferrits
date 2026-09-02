@@ -1043,8 +1043,8 @@ fn runtime_objects(
     // is what makes the split sound rather than merely convenient.
     let (vendor_units, own_units): (Vec<&Unit>, Vec<&Unit>) =
         units.iter().partition(|u| u.vendored);
-    let vendor_dir = object_cache(&vendor_units, "v");
-    let own_dir = object_cache(&own_units, "p");
+    let vendor_dir = object_key(&vendor_units, "v");
+    let own_dir = object_key(&own_units, "p");
 
     // One archive rather than a list of objects, because the linker pulls a
     // member out of an archive only when something still needs it. A hello
@@ -1058,9 +1058,22 @@ fn runtime_objects(
     );
     let cache = cache_root().join("archives").join(stem);
     let archive = cache.join(RUNTIME_ARCHIVE);
+    // Asked before the objects are, because the archive is what the link
+    // wants and the objects are only how one is made. It used to be asked
+    // after, and the objects are swept by age, so an hour of quiet cost 16
+    // seconds of recompiling 449 units to rebuild an archive that was sitting
+    // beside them the whole time.
     if archive.is_file() {
+        touch(&cache);
         return vec![archive];
     }
+    // Only what is about to be added is swept, so a hit costs no directory
+    // walk. Weeks rather than the hour the objects get: this is the artifact
+    // every later build answers from, and 55 MB apiece is what made an
+    // unswept directory here 64 GB.
+    sweep_stale(&cache_root().join("archives"), ARCHIVE_STALE);
+    let vendor_dir = object_cache(vendor_dir, &vendor_units);
+    let own_dir = object_cache(own_dir, &own_units);
     let staging = cache.with_extension(format!("{}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&staging) {
         fail(&format!("creating {}: {e}", staging.display()));
@@ -1135,13 +1148,7 @@ fn program_object(ll: &Path, ir: &str, flags: &[String]) -> PathBuf {
     }
     let object = dir.join(format!("{key}.o"));
     if object.is_file() {
-        // A hit does not touch the file, and the sweep above goes by age, so
-        // without this the module a watch loop has been rebuilding all
-        // afternoon is collected out from under the loop it is serving.
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&object) {
-            let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
-            let _ = f.set_times(times);
-        }
+        touch(&object);
         return object;
     }
 
@@ -1169,6 +1176,27 @@ fn program_object(ll: &Path, ir: &str, flags: &[String]) -> PathBuf {
 
 /// How long a program object nobody has asked for is kept.
 const MODULE_STALE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How long a runtime archive nobody has asked for is kept.
+///
+/// Longer than the objects it was made of, because it is what a build answers
+/// from and rebuilding one is 16 seconds. Long enough to cover a week away
+/// from a branch and short enough that a directory of 55 MB archives does not
+/// become the largest thing on the disk, which unswept it did: 64 GB.
+const ARCHIVE_STALE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Say that something in a cache is still wanted.
+///
+/// Every sweep here goes by age and a hit reads without writing, so what a
+/// build has answered from all week is otherwise exactly what looks abandoned.
+fn touch(path: &Path) {
+    // Read rather than write: this is a directory as often as a file, and a
+    // directory cannot be opened for writing.
+    if let Ok(f) = std::fs::File::open(path) {
+        let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+        let _ = f.set_times(times);
+    }
+}
 
 /// The runtime, as one archive. Named here because the cache checks for it and
 /// the build writes it.
@@ -1198,14 +1226,19 @@ impl Unit {
     }
 }
 
-/// A set of objects, built once and kept under a key that is their contents.
+/// Where a set of objects lives, by a key that is their contents.
 ///
 /// The key covers the compiler, the flags, the unit names and every source and
 /// header those units can see. A header changes the objects of each unit that
 /// includes it and nothing here tracks which, so the whole directory is
 /// hashed; a unit added to the list changes nothing under `runtime/` that the
 /// content hash has already seen, which is why the names are in it too.
-fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
+///
+/// Answering without building is what lets the caller ask for the archive
+/// first. The archive's name is made of these two keys and nothing else, so it
+/// is knowable before a single object exists, and the objects are only ever
+/// wanted to make one.
+fn object_key(units: &[&Unit], tag: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1242,13 +1275,25 @@ fn object_cache(units: &[&Unit], tag: &str) -> PathBuf {
             Err(e) => fail(&format!("reading {}: {e}", p.display())),
         }
     }
-    let objects = cache_root().join("objects");
-    // Whatever a previous run abandoned, on the way past. A staging directory
-    // is `<key>.<pid>` beside the cache it was going to become.
-    sweep_stale(&objects, std::time::Duration::from_secs(3600));
-    let cache = objects.join(format!("{tag}-{:016x}", h.finish()));
+    cache_root().join("objects").join(format!("{tag}-{:016x}", h.finish()))
+}
+
+/// The objects themselves, compiled if they are not already there.
+///
+/// Reached only when the archive made of them is missing, which is what makes
+/// the lock below rare: on a machine that has built this runtime once, every
+/// later build answers from the archive and never comes here at all.
+fn object_cache(cache: PathBuf, units: &[&Unit]) -> PathBuf {
     if units.iter().all(|u| cache.join(&u.obj).is_file()) {
         return cache;
+    }
+    // Whatever a previous run abandoned, on the way past, and whatever nobody
+    // has wanted for an hour. A staging directory is `<key>.<pid>` beside the
+    // cache it was going to become. Swept here rather than on the way in
+    // because this is the only path that adds one, and an hour is right for
+    // an intermediate: what outlives it is the archive.
+    if let Some(objects) = cache.parent() {
+        sweep_stale(objects, std::time::Duration::from_secs(3600));
     }
 
     // One builder at a time, across processes. See `Heartbeat` for why the
@@ -1967,6 +2012,7 @@ fn runtime_dir() -> PathBuf {
     // a finished one.
     let done = dir.join(".unpacked");
     if done.is_file() {
+        touch(&dir);
         return dir;
     }
     unpack_runtime(&dir, &done)
@@ -1978,6 +2024,13 @@ fn unpack_runtime(dir: &Path, done: &Path) -> PathBuf {
     // have all of them writing the same 764 files over each other.
     let lock = dir.with_extension("lock");
     let _ = std::fs::create_dir_all(dir.parent().unwrap_or(dir));
+    // The key is the packed runtime's, so every edit to `runtime/` leaves a
+    // tree of its own behind: 453 of them at 26 MB was 12 GB. Swept here
+    // because this is the only path that adds one, and on the same age as the
+    // archives made from it, which is what keeps the two in step.
+    if let Some(root) = dir.parent() {
+        sweep_stale(root, ARCHIVE_STALE);
+    }
     let mut held = std::fs::create_dir(&lock).ok().map(|()| Heartbeat::start(&lock));
     if held.is_none() {
         // For as long as the holder keeps saying it is there. One that has
