@@ -355,7 +355,18 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
             if l.units[id as usize].dep(&spec).is_some() {
                 continue;
             }
-            let dep = l.dep(&file, &spec, id, span);
+            // Whether this file ever reaches the specifier for a value. If it
+            // does not, the declaration is the whole of what it wanted.
+            //
+            // Every import in a declaration file is one of these, whatever it
+            // is written as: a `.d.ts` has no runtime, so `import * as core
+            // from "express-serve-static-core"` in one cannot reach a value at
+            // run time however much it looks like it does. Reading that as a
+            // value import is what pulled `body-parser`'s JavaScript, and
+            // `debug`'s under it, into a program that asked for two types.
+            let type_only = l.units[id as usize].declaration
+                || !l.units[id as usize].value_deps.contains(&spec);
+            let dep = l.dep(&file, &spec, id, span, type_only);
             if let Some(d) = dep {
                 l.units[id as usize].deps.push((spec, d));
             }
@@ -407,7 +418,14 @@ impl<'a> Loader<'a> {
     /// `file` is the importer itself rather than its directory, because that
     /// is what carries a `tsconfig.json`: discovery walks up from the file, so
     /// `resolve_file` finds the `paths` map that `resolve` cannot see.
-    fn dep(&mut self, file: &Path, spec: &str, from: FileId, span: Span) -> Option<Dep> {
+    fn dep(
+        &mut self,
+        file: &Path,
+        spec: &str,
+        from: FileId,
+        span: Span,
+        type_only: bool,
+    ) -> Option<Dep> {
         if let Some(m) = builtin(spec) {
             return Some(Dep::Builtin(m));
         }
@@ -439,6 +457,23 @@ impl<'a> Loader<'a> {
         if spec.starts_with("node:") || (NODE_BUILTINS.contains(&bare) && !spec.starts_with('.')) {
             self.err(from, span, format!("`{spec}` is not one of the node modules this compiler implements"));
             return None;
+        }
+        // `import type { Request } from "express"` wants `@types/express` and
+        // nothing else. Resolving it the way a value import is resolved found
+        // `express/index.js` and compiled the package: the declaration was
+        // beside the point, and what the program got instead was every
+        // unresolvable `require` in somebody's JavaScript.
+        //
+        // Only where the declaration is one. A local `import type { T } from
+        // "./t"` answers `./t.ts`, which is not a `.d.ts` and is the file that
+        // types itself, so it falls through to the resolution it always had.
+        if type_only {
+            if let Ok(r) = self.dts.resolve_dts(file, spec) {
+                let p = absolute(r.path());
+                if declaration_file(&p) {
+                    return self.add(&p, Some((from, span))).map(Dep::File);
+                }
+            }
         }
         let t = Instant::now();
         let mut resolved = self.resolver.resolve_file(file, spec);
