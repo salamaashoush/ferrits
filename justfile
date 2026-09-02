@@ -55,6 +55,20 @@ conformance:
 types:
     ./types.sh
 
+# `types.sh` asks which type-system constructs this compiler accepts. This asks
+# the same question of the standard library: of every member the engines have,
+# which are built, which are declared and refused by name, and which the
+# compiler has never heard of.
+#
+# It is generated rather than grepped, because `src/api/` is not the whole
+# surface: `Array.prototype.map`, `Math.PI` and the global functions are each
+# built with no row in the table, and a diff against it reports all three as
+# missing. What cannot be wrong about this is the compiler, so every member is
+# probed by compiling a program that reaches it.
+[doc("The ECMAScript surface, probed member by member; writes es/LEDGER.md")]
+ledger: build
+    ./es/ledger.py
+
 # `conformance.sh` compares byte for byte, which a test runner cannot be held
 # to: every line it writes carries a duration and no two runs agree about
 # those. So `node:test` and `tsllvm test` are compared here instead, with the

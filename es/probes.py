@@ -1,0 +1,260 @@
+"""The programs the ledger compiles, one per member.
+
+A probe has to reach a member the way a program would: with a receiver of the
+right type and arguments the checker will accept. Guessing those blindly leaves
+most members answering "wrong argument", which says nothing about whether the
+member is built.
+
+So the guessing is a loop rather than a table. The first round tries prefixes of
+a palette; after that the compiler's own error is read and the probe rewritten
+from it, because the message names the type it wanted. `expected `number[]`,
+found `number`` is enough to write the next probe, and two rounds of that settle
+almost everything.
+"""
+
+import re
+
+# What a probe calls a prototype member on. A surface absent from here is a
+# static one and is named directly.
+RECEIVERS = {
+    "Object.prototype": "({ a: 1 })",
+    "Function.prototype": "((x: number) => x)",
+    "Boolean.prototype": "true",
+    "Symbol.prototype": 'Symbol("s")',
+    "Number.prototype": "(1)",
+    "BigInt.prototype": "(1n)",
+    "Date.prototype": "new Date(0)",
+    "String.prototype": '"abc"',
+    "RegExp.prototype": "/a/",
+    "Array.prototype": "[1, 2, 3]",
+    "Map.prototype": "new Map<string, number>()",
+    "Set.prototype": "new Set<number>()",
+    "WeakMap.prototype": "new WeakMap<object, number>()",
+    "WeakSet.prototype": "new WeakSet<object>()",
+    "WeakRef.prototype": "new WeakRef({ a: 1 })",
+    "FinalizationRegistry.prototype": "new FinalizationRegistry<number>(() => {})",
+    "ArrayBuffer.prototype": "new ArrayBuffer(8)",
+    "SharedArrayBuffer.prototype": "new SharedArrayBuffer(8)",
+    "DataView.prototype": "new DataView(new ArrayBuffer(8))",
+    "Promise.prototype": "Promise.resolve(1)",
+    "Iterator.prototype": "[1, 2, 3].values()",
+    "DisposableStack.prototype": "new DisposableStack()",
+    "AsyncDisposableStack.prototype": "new AsyncDisposableStack()",
+}
+for _e in ("Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError",
+           "TypeError", "URIError"):
+    RECEIVERS[f"{_e}.prototype"] = f'new {_e}("e")'
+RECEIVERS["AggregateError.prototype"] = 'new AggregateError([], "e")'
+RECEIVERS["SuppressedError.prototype"] = 'new SuppressedError(1, 2, "e")'
+
+_WIDTHS = ("Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32",
+           "Float16", "Float32", "Float64", "BigInt64", "BigUint64")
+for _w in _WIDTHS:
+    RECEIVERS[f"{_w}Array.prototype"] = f"new {_w}Array(4)"
+
+# Temporal's instances are made by a static rather than by `new`, and each
+# needs different arguments, so they are named rather than derived.
+RECEIVERS.update({
+    "Temporal.Instant.prototype": "Temporal.Instant.fromEpochMilliseconds(0)",
+    "Temporal.Duration.prototype": "Temporal.Duration.from({ hours: 1 })",
+    "Temporal.PlainDate.prototype": "new Temporal.PlainDate(2026, 1, 1)",
+    "Temporal.PlainTime.prototype": "new Temporal.PlainTime(1, 0, 0)",
+    "Temporal.PlainDateTime.prototype": "new Temporal.PlainDateTime(2026, 1, 1)",
+    "Temporal.PlainYearMonth.prototype": "new Temporal.PlainYearMonth(2026, 1)",
+    "Temporal.PlainMonthDay.prototype": "new Temporal.PlainMonthDay(1, 1)",
+    "Temporal.ZonedDateTime.prototype": '(new Temporal.PlainDateTime(2026, 1, 1)).toZonedDateTime("UTC")',
+})
+
+# Plausible arguments, by surface. Round one tries prefixes of these.
+ARGS = {
+    "": ['"1"'],
+    "Object": ["({ a: 1 })", '"a"', "({ b: 2 })"],
+    "Object.prototype": ['"a"'],
+    "Array": ["[1, 2, 3]"],
+    "Array.prototype": ["1", "2", "3"],
+    "String": ['"abc"', '"def"'],
+    "String.prototype": ['"b"', "1", "2"],
+    "Number": ["1", "2"],
+    "Number.prototype": ["2"],
+    "Math": ["1", "2", "3"],
+    "JSON": ['"1"', "null", "2"],
+    "Map.prototype": ['"k"', "1"],
+    "Set.prototype": ["1", "2"],
+    "WeakMap.prototype": ["({ a: 1 })", "1"],
+    "WeakSet.prototype": ["({ a: 1 })"],
+    "Promise": ["[Promise.resolve(1)]"],
+    "Promise.prototype": ["(v: number) => v"],
+    "Date": ['"2026-01-01"'],
+    "Date.prototype": ["1", "2", "3"],
+    "Reflect": ["({ a: 1 })", '"a"', "1"],
+    "Atomics": ["new Int32Array(4)", "0", "1"],
+    "Iterator": ["[1, 2].values()", "[3, 4].values()"],
+    "Iterator.prototype": ["1", "2"],
+    "DataView.prototype": ["0", "1"],
+    "ArrayBuffer.prototype": ["0", "4"],
+    "Error": ['new Error("e")', '"e"'],
+    "Symbol": ['"s"'],
+    "Function.prototype": ["({ a: 1 })", "[1, 2]"],
+    "DisposableStack.prototype": ["({ [Symbol.dispose]() {} })"],
+    "AsyncDisposableStack.prototype":
+        ["({ async [Symbol.asyncDispose]() {} })"],
+}
+for _w in _WIDTHS:
+    ARGS[f"{_w}Array"] = ["[1, 2, 3]", "1"]
+    ARGS[f"{_w}Array.prototype"] = ["0", "1", "2"]
+ARGS["Uint8Array"] = ['"AAAA"']
+ARGS["Uint8Array.prototype"] = ['"AAAA"', "0", "1"]
+
+DEFAULT_ARGS = ["1", "2", "3"]
+
+# An expression of each type the checker names in an `expected` message. What
+# the second round of a probe is written from.
+WITNESS = {
+    "number": "1",
+    "string": '"a"',
+    "boolean": "true",
+    "bigint": "1n",
+    "void": "undefined",
+    "unknown": "1",
+    "object": "({ a: 1 })",
+    "number[]": "[1, 2, 3]",
+    "string[]": '["a", "b"]',
+    "boolean[]": "[true]",
+    "unknown[]": "[1, 2]",
+    "Uint8Array": "new Uint8Array(4)",
+    "ArrayBuffer": "new ArrayBuffer(8)",
+    "Date": "new Date(0)",
+    "RegExp": "/a/",
+}
+
+_IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+
+
+def witness(ty):
+    """An expression of the named type, or `None` where none is written down."""
+    ty = ty.strip()
+    if ty in WITNESS:
+        return WITNESS[ty]
+    if ty.endswith("[]"):
+        inner = witness(ty[:-2])
+        return f"[{inner}]" if inner else None
+    m = re.match(r"^Promise<(.+)>$", ty)
+    if m:
+        inner = witness(m.group(1))
+        return f"Promise.resolve({inner})" if inner else None
+    m = re.match(r"^\((.*)\)\s*=>\s*(.+)$", ty)
+    if m:
+        ret = witness(m.group(2))
+        params = m.group(1)
+        return f"({params}) => {ret}" if ret else None
+    return None
+
+
+# A member name no surface will ever have, which is what asks a static surface
+# whether it exists without naming anything it might really hold.
+ABSENT_MEMBER = "__tsllvm_ledger_probe__"
+
+
+def surface_probe(surface):
+    """A program that asks whether this surface's type exists here at all.
+
+    Two shapes, because the two kinds of surface answer different questions.
+
+    A prototype surface is asked by building its receiver: if
+    `new Temporal.PlainDate(2026, 1, 1)` does not compile, none of that
+    prototype's forty members can be reached to ask about, and they share one
+    reason rather than forty.
+
+    A static surface cannot be asked by naming it. Reading `Math` or `JSON` on
+    its own is a builtin used as a first-class value, which this compiler
+    refuses on purpose, so that probe reports every live surface as absent.
+    Calling a member the surface certainly does not have separates the two
+    cleanly: a surface that exists answers about the member
+    (`Math.__tsllvm_ledger_probe__` is not supported) and one that does not
+    answers about itself (`Atomics` is not defined).
+    """
+    recv = RECEIVERS.get(surface)
+    if recv is not None:
+        return f"const v = {recv};\nconsole.log(typeof v);\n"
+    if surface == "" or surface.endswith(".prototype"):
+        return None
+    return f"const v = {surface}.{ABSENT_MEMBER}();\nconsole.log(typeof v);\n"
+
+
+def target_of(surface, name):
+    """How a program spells this member, or `None` where a probe cannot."""
+    if not _IDENT.match(name):
+        return None
+    if surface == "":
+        return name
+    if surface.endswith(".prototype"):
+        recv = RECEIVERS.get(surface)
+        return f"({recv}).{name}" if recv else None
+    return f"{surface}.{name}"
+
+
+def call_sources(target, arglists):
+    for args in arglists:
+        yield f"const v = {target}({', '.join(args)});\nconsole.log(typeof v);\n"
+
+
+def first_round(surface, name, kind):
+    """The candidate argument lists to try before reading any error."""
+    palette = ARGS.get(surface, DEFAULT_ARGS)
+    if kind == "value":
+        return []
+    return [palette[:n] for n in range(0, min(len(palette), 3) + 1)]
+
+
+def read_source(target):
+    return f"const v = {target};\nconsole.log(typeof v);\n"
+
+
+_ARITY = re.compile(r"takes (\d+)(?:\.\.(\d+))? argument")
+_EXPECTED = re.compile(r"expected `([^`]+)`, found")
+_NEEDS_CB = re.compile(r"needs a callback|takes a callback")
+
+
+def next_round(surface, error, tried):
+    """Argument lists worth trying, given what the compiler said about the last.
+
+    Three things it says are worth acting on: how many arguments it wanted,
+    what type it wanted for one of them, and that it wanted a callback. Each
+    turns into a small number of further candidates rather than a search.
+    """
+    palette = ARGS.get(surface, DEFAULT_ARGS)
+    out = []
+
+    m = _ARITY.search(error)
+    if m:
+        want = int(m.group(2) or m.group(1))
+        pool = (palette * 4)[:want] if palette else ["1"] * want
+        out.append(list(pool[:want]))
+
+    m = _EXPECTED.search(error)
+    if m:
+        w = witness(m.group(1))
+        if w:
+            for base in tried:
+                for i in range(len(base)):
+                    cand = list(base)
+                    cand[i] = w
+                    out.append(cand)
+                out.append(list(base) + [w])
+            if not tried:
+                out.append([w])
+
+    if _NEEDS_CB.search(error):
+        cb = "(x: number) => x"
+        for base in tried:
+            out.append(list(base) + [cb])
+        out.append([cb])
+
+    seen, uniq = set(), []
+    for c in out:
+        k = tuple(c)
+        if k in seen or list(c) in [list(t) for t in tried]:
+            continue
+        seen.add(k)
+        uniq.append(c)
+    return uniq[:8]
