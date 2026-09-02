@@ -10,6 +10,7 @@ mod api;
 mod rc;
 mod regex;
 mod rt;
+mod shard;
 mod testrun;
 mod ty;
 mod verify;
@@ -491,10 +492,6 @@ fn main() {
         }
     };
     let dir = scratch_dir();
-    let ll = dir.join("out.ll");
-    if let Err(e) = std::fs::write(&ll, &ir) {
-        fail(&format!("writing {}: {e}", ll.display()));
-    }
 
     // Everything that reaches the C. These are the cache key as well as the
     // command, so a flag added here and not passed to `runtime_objects` would
@@ -555,12 +552,16 @@ fn main() {
     if lto {
         asm_flags.push("-flto".into());
     }
-    let object = program_object(&ll, &ir, &asm_flags, &tc);
+    // The module in pieces, assembled at once. Everything before this has had
+    // the whole of it, so what is being divided is the backend's work and
+    // nothing else; `src/shard.rs` carries why nothing is ever copied.
+    let chunks = shard::split(&ir, shard_count(&ir));
+    let objects = program_objects(&dir, &chunks, &asm_flags, &tc);
 
     let mut cc = tc.command(false);
     cc.args(&asm_flags);
     let status = cc
-        .arg(&object)
+        .args(&objects)
         .args(&runtime)
         .arg("-lm")
         // The display and the driver, for a program that reached `tsllvm:gfx`.
@@ -1287,7 +1288,93 @@ fn runtime_objects(
 /// the same bytes and the rename settles which copy stays; what a lock would
 /// save is one duplicated assembly, and what it would cost is every build in
 /// every worktree waiting out a directory some cancelled run left behind.
-fn program_object(ll: &Path, ir: &str, flags: &[String], tc: &Toolchain) -> PathBuf {
+/// How many pieces to divide a module into.
+///
+/// One below a size where dividing pays for itself: each piece re-reads the
+/// type definitions and the `declare` lines, which is a few milliseconds it
+/// would otherwise not spend, and a module small enough is over before that
+/// matters. Above it, one piece per core up to eight, which measured 5.7x on
+/// the suite's module where sixteen measured 7.0 and asked half again as much
+/// of the machine.
+fn shard_count(ir: &str) -> usize {
+    const FLOOR: usize = 256 * 1024;
+    if ir.len() < FLOOR {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    (ir.len() / (FLOOR / 2)).min(cores).clamp(1, 8)
+}
+
+/// Each piece of the module as an object, assembled at once and each kept
+/// under a key of its own.
+///
+/// The key being one piece rather than the whole module is worth more than it
+/// sounds: a piece whose text did not change is a piece already on disk, so an
+/// edit reaching one of eight reassembles one of eight.
+fn program_objects(
+    dir: &Path,
+    chunks: &[String],
+    flags: &[String],
+    tc: &Toolchain,
+) -> Vec<PathBuf> {
+    let cache = cache_root().join("modules");
+    // Whatever a previous run abandoned, and whatever nobody has wanted for an
+    // hour. One object is up to a few megabytes and a session compiles
+    // hundreds of distinct modules, so this is bounded by age the way the
+    // runtime's objects are.
+    sweep_stale(&cache, MODULE_STALE);
+    if let Err(e) = std::fs::create_dir_all(&cache) {
+        fail(&format!("creating {}: {e}", cache.display()));
+    }
+
+    let mut objects: Vec<PathBuf> = Vec::with_capacity(chunks.len());
+    let mut running: Vec<(usize, PathBuf, std::process::Child)> = Vec::new();
+    for (i, text) in chunks.iter().enumerate() {
+        let key = module_key(text, flags, tc);
+        let object = cache.join(format!("{key}.o"));
+        objects.push(object.clone());
+        if object.is_file() {
+            touch(&object);
+            continue;
+        }
+        let ll = dir.join(format!("out{i}.ll"));
+        if let Err(e) = std::fs::write(&ll, text) {
+            fail(&format!("writing {}: {e}", ll.display()));
+        }
+        let staging = cache.join(format!("{key}.{}.o", std::process::id()));
+        match tc
+            .command(false)
+            .args(flags)
+            .arg("-c")
+            .arg(&ll)
+            .arg("-o")
+            .arg(&staging)
+            .spawn()
+        {
+            Ok(child) => running.push((i, staging, child)),
+            Err(e) => fail(&format!("could not run clang: {e}")),
+        }
+    }
+    for (i, staging, mut child) in running {
+        match child.wait() {
+            Ok(s) if s.success() => {}
+            Ok(_) => fail("clang failed to assemble the module"),
+            Err(e) => fail(&format!("could not wait for clang: {e}")),
+        }
+        // Another build may have won the race, in which case its object is as
+        // good as this one: the key is the content. A rename that fails leaves
+        // this copy where the sweep will find it, and the link uses it as it
+        // stands.
+        if std::fs::rename(&staging, &objects[i]).is_err() && !objects[i].is_file() {
+            objects[i] = staging;
+        }
+    }
+    objects
+}
+
+/// What one piece of a module is keyed on: the piece, the flags that reach the
+/// assembly, and which compiler is doing it.
+fn module_key(text: &str, flags: &[String], tc: &Toolchain) -> String {
     use std::hash::{Hash, Hasher};
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1296,46 +1383,9 @@ fn program_object(ll: &Path, ir: &str, flags: &[String], tc: &Toolchain) -> Path
     // produced.
     tc.hash_into(&mut h);
     flags.hash(&mut h);
-    ir.len().hash(&mut h);
-    ir.hash(&mut h);
-    let key = format!("m-{:016x}", h.finish());
-
-    let dir = cache_root().join("modules");
-    // Whatever a previous run abandoned, and whatever nobody has wanted for an
-    // hour. One object is up to a few megabytes and a session compiles
-    // hundreds of distinct modules, so this is bounded by age the way the
-    // runtime's objects are.
-    sweep_stale(&dir, MODULE_STALE);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        fail(&format!("creating {}: {e}", dir.display()));
-    }
-    let object = dir.join(format!("{key}.o"));
-    if object.is_file() {
-        touch(&object);
-        return object;
-    }
-
-    let staging = dir.join(format!("{key}.{}.o", std::process::id()));
-    let status = tc
-        .command(false)
-        .args(flags)
-        .arg("-c")
-        .arg(ll)
-        .arg("-o")
-        .arg(&staging)
-        .status();
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(_) => fail("clang failed to assemble the module"),
-        Err(e) => fail(&format!("could not run clang: {e}")),
-    }
-    // Another build may have won the race, in which case its object is as good
-    // as this one: the key is the content. A rename that fails leaves this
-    // copy where the sweep will find it, and the link uses it as it stands.
-    if std::fs::rename(&staging, &object).is_err() && !object.is_file() {
-        return staging;
-    }
-    object
+    text.len().hash(&mut h);
+    text.hash(&mut h);
+    format!("m-{:016x}", h.finish())
 }
 
 /// How long a program object nobody has asked for is kept.

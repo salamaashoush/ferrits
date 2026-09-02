@@ -61,5 +61,30 @@ for r in "$tmp/res"/*; do
     VARIES*) cat "$r"; bad=1 ;;
   esac
 done
+
+# The binaries, which the two comparisons above cannot see.
+#
+# `emit` answers the whole module and the compiler then divides it into pieces
+# that are assembled separately and cached separately. A piece that lands
+# somewhere different between two runs, or a declaration written in an order a
+# hash map chose, produces the same module and a different object; nothing
+# above would notice and every other gate would pass. So a few programs are
+# built twice from an empty object cache and compared byte for byte.
+cache="$tmp/cache"
+for f in examples/hello.ts examples/conformance/url.ts examples/stdlib.ts benchmarks/tui/scenes/widgets.ts; do
+  [ -f "$f" ] || continue
+  rm -rf "$cache"
+  TSLLVM_CACHE_DIR="$cache" $BIN "$f" -o "$tmp/one" > /dev/null 2>&1 || continue
+  rm -rf "$cache/modules"
+  TSLLVM_CACHE_DIR="$cache" $BIN "$f" -o "$tmp/two" > /dev/null 2>&1
+  if cmp -s "$tmp/one" "$tmp/two"; then
+    echo "ok      $f built twice, byte for byte"
+  else
+    echo "VARIES  $f produces a different binary on a second build"
+    bad=1
+  fi
+done
+rm -rf "$cache"
+
 [ $bad -eq 0 ] && echo "$seq_n compilations reproducible over $RUNS runs each"
 exit $bad

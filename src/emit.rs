@@ -1730,7 +1730,7 @@ impl<'a> Emitter<'a> {
         let sym = format!("@ts.desc.word.{n}");
         let bytes = text.as_bytes();
         self.pending_globals.push(format!(
-            "@ts.desc.wdata.{n} = private unnamed_addr constant [{} x i8] c\"{}\\00\"\n             {sym} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @ts.desc.wdata.{n}, ptr null, ptr null, i64 {}, i32 {}, i32 0 }}, align 16\n",
+            "@ts.desc.wdata.{n} = private unnamed_addr constant [{} x i8] c\"{}\\00\"\n{sym} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @ts.desc.wdata.{n}, ptr null, ptr null, i64 {}, i32 {}, i32 0 }}, align 16\n",
             bytes.len() + 1,
             escape(bytes),
             bytes.len(),
