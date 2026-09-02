@@ -55,6 +55,19 @@ impl<'a> Infer<'a> {
             .filter(|(d, _)| *d <= bar)
             .min();
         match near {
+            // Distance zero is the name itself, which is not a misspelling and
+            // not undefined: the table has it and lowers it where it is
+            // called. `decodeURI` is `ts_uri_decode(s, false)`, a helper and a
+            // constant the source never wrote, so there is no function to
+            // point at and nothing to pass. Suggesting the name back was the
+            // whole of what this used to say.
+            Some((0, _)) => self.err(
+                span,
+                format!(
+                    "`{name}` is lowered where it is called rather than being a function \
+                     value: `{name}(...)` works, and passing it needs an arrow that calls it"
+                ),
+            ),
             Some((_, c)) => self.err(span, format!("`{name}` is not defined. Did you mean `{c}`?")),
             None => self.err(span, format!("`{name}` is not defined")),
         }
