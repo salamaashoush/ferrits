@@ -1922,6 +1922,19 @@ that nobody wrote down is the failure mode, not the approximation.
   which is a second word beside the presence one and a write on every store;
   the set of names is exact either way, and so is the order for every object
   whose properties were all written where it was built.
+- **A source that is piped emits no `end` and no `close` of its own.**
+  `rs.pipe(ws)` and `pipeline(rs, ws, cb)` both write every byte and both end
+  the destination, so `finish` and `close` there are node's; what a program
+  listening on the *source* sees is nothing at all, where node writes `src end`
+  and `src close`. Node interleaves the four, `src end`, `dst finish`,
+  `src close`, `dst close`, and the order is what makes this a gap rather than
+  a missing call: `end` belongs where the source runs out and `close` after the
+  destination has finished, so emitting the pair from either end of the pipe
+  gets two of the four in the wrong place. `ts_stream_pipe_to` reads the web
+  stream underneath and the node-shaped `Readable` is never told, which is what
+  a hook for it would change. `examples/conformance/pipeline.ts` covers the
+  destination and the callback, which is what `pipeline` exists to report
+  through.
 - **An entry added while a collection is being walked is not visited**, where
   node visits it. `for...of` and `forEach` both read a snapshot of the keys and
   the values, which is one answer for both rather than two.
@@ -2032,6 +2045,23 @@ that nobody wrote down is the failure mode, not the approximation.
   line. `ts_ins_expand` is turned on for the two sides of a comparison and off
   before the throw, because the throw does not come back and a `try` around a
   failing assertion would otherwise leave every later `console.log` expanded.
+- `ts_obj_release` is the count and nothing else. It answers whether that was
+  the last reference and leaves the freeing to the caller, which for a layout
+  the compiler emitted means releasing the fields as well: an `Error` released
+  that way leaks its message string and its block, a hundred and forty-four
+  bytes every time a stream reports a failure. `tsi_error_ops->drop` is the
+  one to call, which is how `http.c` and `httpc.c` already spell it. Five
+  places had it wrong and none of them was caught by `--rc-check`, the count
+  being balanced; `examples/leaks/file_streams.ts` at two sizes is what found
+  it, once a case that fails an open was added to it.
+- `ts_promise_settled` answers *whether* a promise settled and never which
+  way, so `ts_promise_settled(p) == 2` is never true. Five callers read it as
+  the state: a `tee` left both branches open when its source failed, an HTTP
+  body stream that failed part way was written out with its terminating chunk
+  as though it had ended, a `data` listener saw `end` where the read had
+  failed, and a pipe never told its destination. `tsi_promise_state` is the
+  one that answers which way, and the comment in `pipe_chunk` had already said
+  so for the one caller that got it right.
 - A crypto helper answering its receiver must take a reference. `ts_hash_update`
   and `ts_crypto_random_fill` both answer what they were given, and without the
   dup the caller's release frees what the caller still holds.

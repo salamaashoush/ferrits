@@ -37,6 +37,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_create_write_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `pipe`, which is `pipeTo` on the two web halves.
     rt("ts_readable_pipe", "void", &["ptr", "ptr"], Flag::LOOP),
+    // The same, with the outcome reported to a callback as well, which is the
+    // whole of what `pipeline` adds over `pipe`.
+    rt("ts_stream_pipeline", "void", &["ptr", "ptr", "ptr"], Flag::LOOP),
     // A file, read a chunk at a time, behind that shape. The open is
     // synchronous because node's own is, and a missing file is reported
     // through the stream rather than thrown.

@@ -98,3 +98,31 @@ fn one_arg<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, missing: &str) -> R<Operand> {
     let (rv, t, r) = b.expr(e)?;
     Ok(b.materialise(rv, t, r))
 }
+
+/// `pipeline(source, destination, callback)`, which answers the destination
+/// the way `pipe` does: what a program goes on listening to is the stream that
+/// was written into.
+pub fn pipeline<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let mut args = Vec::new();
+    for (i, want) in [
+        Ty::Readable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B))),
+        Ty::Writable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B))),
+        Ty::Fn(Box::new(crate::ty::FnTy::new(
+            vec![Ty::Class("Error".into()).opt()],
+            Ty::Void,
+        ))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Some(e) = cx.call.arguments.get(i).and_then(|a| a.as_expression()) else {
+            return err(b.file, cx.span, "`pipeline` takes a source, a destination and a callback");
+        };
+        let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+        args.push(b.materialise(rv, t, r));
+    }
+    let dest = args[1].clone();
+    let call = b.rt_call("ts_stream_pipeline", args, Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(dest), cx.ty, Repr::F64))
+}

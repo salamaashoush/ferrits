@@ -26,6 +26,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
+import { pipeline } from "node:stream";
 
 const TURNS = Number(process.argv[2] ?? "200");
 
@@ -49,6 +50,15 @@ async function main(): Promise<void> {
 
     seen += await copied();
     seen += await abandoned();
+    // The same pipe with a callback, which is a closure the watcher keeps
+    // until the pipe settles and has to give back whichever way it settled.
+    seen += await run();
+    seen += await failed();
+    // A file that is not there, which is the shape that found the leak these
+    // two would otherwise have hidden: the `Error` a failure hands a listener
+    // is a layout the compiler emitted, and dropping only its count left the
+    // message string and the block behind, once per failure.
+    seen += await missing();
 
     // The same two over a descriptor a `FileHandle` was holding. The handle
     // gives the descriptor up rather than sharing it, so what has to balance
@@ -63,7 +73,7 @@ async function main(): Promise<void> {
     seen += taken === null ? 1 : 0;
     await opened.close();
   }
-  console.log("seen:", seen > 0);
+  console.log("seen:", seen > 0 && seenLast > 0);
 }
 
 function counted(): Promise<number> {
@@ -104,6 +114,39 @@ function copied(): Promise<number> {
     const ws = createWriteStream(root + "/copy.bin");
     ws.on("finish", () => resolve(1));
     rs.pipe(ws);
+  });
+}
+
+function missing(): Promise<number> {
+  return new Promise<number>((resolve) => {
+    const rs = createReadStream(root + "/no-such-file");
+    rs.on("error", (e) => {
+      seenLast = e.message.length;
+    });
+    rs.on("close", () => resolve(1));
+  });
+}
+let seenLast = 0;
+
+function run(): Promise<number> {
+  return new Promise<number>((resolve) => {
+    pipeline(createReadStream(path), createWriteStream(root + "/piped.bin"), () => {
+      resolve(1);
+    });
+  });
+}
+
+// The other way it settles: the source is not there, so the callback is handed
+// an error and both ends are taken down.
+function failed(): Promise<number> {
+  return new Promise<number>((resolve) => {
+    pipeline(
+      createReadStream(root + "/no-such-file"),
+      createWriteStream(root + "/never.bin"),
+      () => {
+        resolve(1);
+      },
+    );
   });
 }
 

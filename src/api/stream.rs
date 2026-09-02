@@ -30,7 +30,18 @@ use super::*;
 
 members! {
     "stream" {
-        fn pipeline(Str, Str) -> Str = Lower::Todo;
+        // `pipeline(source, destination, callback)`, which is `pipe` with the
+        // outcome reported: the callback is handed nothing where it ran to
+        // the end and the source's own error where it did not, and the answer
+        // is the destination, so a program may go on listening to it.
+        //
+        // Two streams and a callback, which is the shape a file copy is.
+        // Node also takes any number of transforms between them and has a
+        // promise-shaped half in `stream/promises`; a call with a different
+        // count is an arity error naming it rather than a silent half of one.
+        fn pipeline((Readable<Buffer>), (Writable<Buffer>), (Fn((Opt<Error>)) -> Void))
+            -> (Writable<Buffer>) =
+            Lower::Custom(crate::build::lower::stream::pipeline);
     }
 
     "ReadableStream.prototype" {

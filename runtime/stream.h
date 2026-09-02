@@ -195,10 +195,10 @@ TsWritable *tsi_transform_writable(TsTransform *t);
 // null having set `why`; either may answer an empty array, which is enqueued
 // as nothing at all.
 //
-// `why` has to outlive the stream, which is what makes it a static string
-// rather than a buffer the codec fills: a failed stream keeps the pointer and
-// a reader may still be holding the readable half after the writable half,
-// and the sink with it, has gone.
+// `why` is copied, so a buffer the codec fills is as good as a literal. It
+// used to have to outlive the stream, and two of the callers on the file side
+// failed one with a message on their own frame; the copy is what removed the
+// rule rather than another caller obeying it.
 typedef struct TsCodecOps {
   TsArray *(*step)(void *ctx, const TsArray *in, const char **why);
   TsArray *(*finish)(void *ctx, const char **why);

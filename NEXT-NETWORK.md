@@ -260,7 +260,7 @@ Countable, and each names itself when a program reaches it. `grep -rn
 - `tls`: `createServer`, `checkServerIdentity`, `createSecurePair`,
   `getPeerCertificate`, `renegotiate`, `options`
 - `dns`: `resolveCaa`, `resolveNaptr`, `lookupService`
-- `stream`: `pipeline`, `values`, `WritableStreamDefaultController.signal`
+- `stream`: `values`, `WritableStreamDefaultController.signal` (`pipeline` is built)
 - `events`: the whole general `EventEmitter`
 - `url`: `fileURLToPath`, `pathToFileURL`
 

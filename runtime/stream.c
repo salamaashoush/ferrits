@@ -116,7 +116,12 @@ struct TsStream {
   void *pull;
   void *on_cancel;
   int32_t pulling;
-  const char *failure;
+  // Owned. It used to be borrowed, on a rule the header stated and two
+  // callers broke: `ts_create_read_stream` fails a stream with a `char[4300]`
+  // on its own frame, so a `for await` over a file that is not there read a
+  // message out of a frame that had already gone. A copy per failure is a
+  // cost only a stream that failed pays.
+  char *failure;
 };
 
 // The three shapes a source, a sink or a transformer is called in. Every one
@@ -201,6 +206,7 @@ void ts_stream_drop(void *p) {
   if (s->pull) ts_closure_drop(s->pull);
   if (s->on_cancel) ts_closure_drop(s->on_cancel);
   if (s->holder_drop) s->holder_drop(s->holder);
+  free(s->failure);
   ts_free(s, (int64_t)sizeof(TsStream));
 }
 
@@ -382,7 +388,11 @@ void tsi_stream_close(TsStream *s) {
 void tsi_stream_fail(TsStream *s, const char *message) {
   if (!s || s->state != STREAM_OPEN) return;
   s->state = STREAM_ERRORED;
-  s->failure = message;
+  // Copied before the old one goes, so failing a stream with its own message
+  // is not a read of what was just freed.
+  char *owned = message ? strdup(message) : NULL;
+  free(s->failure);
+  s->failure = owned;
   s->source = NULL;
   s->ops = NULL;
   chunks_free(s);
@@ -772,7 +782,8 @@ struct TsWritable {
   // full has nothing else to wake it: the source is not the thing that changed.
   void (*on_room)(void *ctx);
   void *room_ctx;
-  const char *failure;
+  // Owned, for the reason the readable's is.
+  char *failure;
 };
 
 static void writable_flush(TsWritable *w);
@@ -825,6 +836,7 @@ void ts_writable_drop(void *p) {
   if (w->on_close) ts_closure_drop(w->on_close);
   if (w->on_abort) ts_closure_drop(w->on_abort);
   if (w->sink_drop) w->sink_drop(w->sink);
+  free(w->failure);
   ts_free(w, (int64_t)sizeof(TsWritable));
 }
 
@@ -973,7 +985,9 @@ void tsi_writable_closed(TsWritable *w, const char *why) {
 void tsi_writable_fail(TsWritable *w, const char *why) {
   if (!w || w->state != WRITABLE_OPEN) return;
   w->state = WRITABLE_ERRORED;
-  w->failure = why;
+  char *owned = why ? strdup(why) : NULL;
+  free(w->failure);
+  w->failure = owned;
   if (w->sops && w->sops->abort) w->sops->abort(w->sink, why);
   else if (w->on_abort) call0(w->on_abort);
   tsi_writable_closed(w, why);
@@ -1636,7 +1650,9 @@ static void tee_chunk(void *ctx) {
   TeePull *w = ctx;
   TsTee *t = w->tee;
   t->reading = 0;
-  if (ts_promise_settled(w->promise) == 2) {
+  // The state and not whether it settled, for the reason `pipe_chunk` gives:
+  // a source that failed left both branches open with nothing coming.
+  if (tsi_promise_state(w->promise) == 2) {
     for (int i = 0; i < 2; i++) {
       if (t->branch[i]) tsi_stream_fail(t->branch[i], "the stream failed");
     }
@@ -1728,6 +1744,11 @@ typedef struct {
   // looking. A promise nobody holds and nobody handles would be a fatal
   // unhandled rejection instead.
   TsPromise *done;
+  // Whether the destination's own close is what settles `done`. The standard
+  // says a `pipeTo` fulfils once the sink's close algorithm has completed, and
+  // a file's has not when it is asked: `stat` after an awaited `pipeTo` was
+  // three chunks short of the file.
+  int handed_over;
 } TsPipe;
 
 // The read in flight. It is a struct of its own rather than a field on the
@@ -1770,7 +1791,7 @@ static void pipe_finish(TsPipe *p, const char *why) {
   }
   ts_stream_unlock(p->src);
   ts_writable_unlock(p->dst);
-  if (p->done) {
+  if (p->done && !p->handed_over) {
     if (why) tsi_promise_settle_error(p->done, why);
     else tsi_promise_settle_void(p->done);
   }
@@ -1788,12 +1809,28 @@ static void pipe_chunk(void *ctx) {
   // where it had to reject, and `pipeThrough` left the readable half of the
   // transform open with nothing coming, which is a program that never exits.
   if (tsi_promise_state(st->promise) == 2) {
-    tsi_writable_fail(p->dst, "the source stream failed");
-    pipe_finish(p, "the source stream failed");
+    // The source's own message rather than a sentence about it: a file that is
+    // not there says which one, and that is what the destination's `error` and
+    // a `pipeline` callback both hand over. Copied, because failing the
+    // destination is what frees nothing here but could.
+    char *why = p->src->failure ? strdup(p->src->failure) : NULL;
+    tsi_writable_fail(p->dst, why ? why : "the source stream failed");
+    pipe_finish(p, why ? why : "the source stream failed");
+    free(why);
     return;
   }
   if (ts_stream_read_done(st->promise)) {
-    tsi_writable_finish(p->dst);
+    // The destination is told there is no more, and what settles this pipe is
+    // its close having *finished* rather than having been asked for. A file
+    // sink is still writing on a pool thread at this point, so settling here
+    // answered a program that then read a file three chunks short.
+    TsWritable *w = p->dst;
+    if (p->done && w && w->state == WRITABLE_OPEN && !w->close_p) {
+      w->close_p = p->done;
+      ts_promise_dup(p->done);
+      p->handed_over = 1;
+    }
+    tsi_writable_finish(w);
     pipe_finish(p, NULL);
     return;
   }

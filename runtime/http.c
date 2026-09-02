@@ -2403,7 +2403,10 @@ static void out_chunk(void *ctx) {
   c->out_pulling = 0;
   if (c->fd < 0 || !c->out) return;
   cork_used = 0;
-  if (ts_promise_settled(w->promise) == 2) {
+  // The state and not whether it settled: the second is 0 or 1, so this was
+  // never true and a body stream that failed part way was written out as one
+  // that ended, terminating chunk and all.
+  if (tsi_promise_state(w->promise) == 2) {
     // The stream failed part way. The head has gone and the length was never
     // declared, so there is no status left to change: ending the connection
     // without the terminating chunk is what tells the client the body it was
@@ -3374,7 +3377,10 @@ static void handler_settled(void *ctx) {
   if (c->fd < 0) return;
   cork_used = 0;
   refresh_date();
-  if (ts_promise_settled(w->promise) == 2) {
+  // The state and not whether it settled, which is 0 or 1. This one answered
+  // 500 anyway, a rejected promise holding no value to read back, but by
+  // accident rather than because the test was right.
+  if (tsi_promise_state(w->promise) == 2) {
     // A handler that rejected is a 500, and the promise still owns the reason:
     // `tsi_promise_continue` marked it taken, so it is not also reported as a
     // rejection nobody looked at.

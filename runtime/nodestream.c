@@ -266,7 +266,11 @@ static void readable_chunk(void *ctx) {
   TsReadable *r = w->r;
   TsPromise *p = w->p;
   r->pulling = 0;
-  if (ts_promise_settled(p) == 2) {
+  // `tsi_promise_state` and not `ts_promise_settled`: the second answers
+  // whether it settled and never which way, so this compared 1 against 2 and
+  // was never true. A read that failed part way emitted `end` rather than
+  // `error`, which is a stream that stopped short reading as one that ran out.
+  if (tsi_promise_state(p) == 2) {
     // The reason is taken and handed to the listener, which borrows it, and
     // let go here: `ts_promise_take_error` hands over a reference already
     // taken.
@@ -278,7 +282,11 @@ static void readable_chunk(void *ctx) {
       tsi_emit0(&r->on_close);
       readable_release(r);
     }
-    if (err) ts_obj_release(err);
+    // `ts_obj_release` alone would be the count and nothing else: an `Error`
+    // is a layout the compiler emitted and only its own drop releases the
+    // message string and gives the block back. Every one of these leaked a
+    // hundred and forty-four bytes per failure.
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
     return;
   }
   if (ts_stream_read_done(p)) {
@@ -309,7 +317,7 @@ static void readable_open_failed(void *ctx) {
   r->flowing = 0;
   void *err = tsi_error_new(r->open_error);
   tsi_emit1(&r->on_error, err);
-  if (err) ts_obj_release(err);
+  if (err && tsi_error_ops) tsi_error_ops->drop(err);
   tsi_emit0(&r->on_close);
   readable_release(r);
 }
@@ -790,7 +798,7 @@ static void writable_done(TsNodeWritable *w, const char *why) {
   if (why) {
     void *err = tsi_error_new(why);
     tsi_emit1(&w->on_error, err);
-    if (err) ts_obj_release(err);
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
   } else {
     tsi_emit0(&w->on_finish);
   }
@@ -918,34 +926,73 @@ TsWritable *ts_node_writable_to_web(TsNodeWritable *w) {
 typedef struct {
   TsNodeWritable *dst;
   TsPromise *p;
+  // `pipeline`'s callback, or NULL for `pipe`, which reports a failure through
+  // the destination alone.
+  void *cb;
 } PipeWatch;
 
 static void pipe_watch_drop(void *ctx) {
   PipeWatch *w = ctx;
   ts_promise_drop(w->p);
   ts_node_writable_drop(w->dst);
+  if (w->cb) ts_closure_drop(w->cb);
   free(w);
+}
+
+static void call_cb(void *closure, void *a) {
+  const TsClosureRef *f = closure;
+  void (*call)(void *, void *) = (void (*)(void *, void *))f->code;
+  call(f->env, a);
 }
 
 static void pipe_settled(void *ctx) {
   PipeWatch *w = ctx;
-  if (ts_promise_settled(w->p) != 2) return;
+  if (tsi_promise_state(w->p) != 2) {
+    // Nothing at all where the pipe ran to the end, which is `undefined` and
+    // not `null`: node's `pipeline` callback is handed no argument.
+    if (w->cb) call_cb(w->cb, NULL);
+    return;
+  }
   void *err = ts_promise_take_error(w->p);
-  if (!w->dst->finished) {
+  // Only a `pipeline` takes the destination down with the source. Node's
+  // `pipe` forwards no error at all, which its own documentation warns about
+  // and is the whole reason `pipeline` exists: a destination there stays open
+  // and a program may go on writing to it.
+  if (w->cb && !w->dst->finished) {
     w->dst->finished = 1;
     tsi_emit1(&w->dst->on_error, err);
     tsi_emit0(&w->dst->on_close);
     node_writable_release(w->dst);
   }
-  if (err) ts_obj_release(err);
+  // After the destination's own two, which is node's order: `error` and
+  // `close` there, and then the callback.
+  if (w->cb) call_cb(w->cb, err);
+  if (err && tsi_error_ops) tsi_error_ops->drop(err);
 }
 
-void ts_readable_pipe(TsReadable *r, TsNodeWritable *dst) {
+static void pipe_watch(TsReadable *r, TsNodeWritable *dst, void *cb) {
   if (!r->inner || !dst->inner) return;
   PipeWatch *w = calloc(1, sizeof *w);
   if (!w) return;
-  w->p = ts_stream_pipe_to(r->inner, dst->inner);
   w->dst = dst;
   ts_node_writable_dup(dst);
+  if (cb) {
+    ts_obj_dup(cb);
+    w->cb = cb;
+  }
+  w->p = ts_stream_pipe_to(r->inner, dst->inner);
   tsi_promise_continue(w->p, pipe_settled, w, pipe_watch_drop);
+}
+
+void ts_readable_pipe(TsReadable *r, TsNodeWritable *dst) {
+  pipe_watch(r, dst, NULL);
+}
+
+// `pipeline(source, destination, callback)`, which is that pipe with the
+// outcome reported to the callback as well: `undefined` where it ran to the
+// end and the source's own error where it did not. Node answers the
+// destination, which is what makes the result something a program can go on
+// listening to.
+void ts_stream_pipeline(TsReadable *r, TsNodeWritable *dst, void *cb) {
+  pipe_watch(r, dst, cb);
 }

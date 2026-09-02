@@ -8,6 +8,7 @@
 
 #include "arraybuffer.h"
 #include "blob.h"
+#include "except.h"
 #include "text.h"
 
 #include <string.h>
@@ -87,7 +88,7 @@ void ts_event_drop(void *p) {
   if (e->last_id) ts_str_drop(e->last_id);
   if (e->reason) ts_str_drop(e->reason);
   if (e->message) ts_str_drop(e->message);
-  if (e->error) ts_obj_release(e->error);
+  if (e->error && tsi_error_ops) tsi_error_ops->drop(e->error);
   if (e->detail) tsi_unknown_ops->drop(e->detail);
   ts_free(e, (int64_t)sizeof(TsEvent));
 }

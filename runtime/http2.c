@@ -908,7 +908,7 @@ static void answer_settled(void *p) {
     // The reason is taken and let go: a handler that threw is a 500 and the
     // error itself has nowhere to go on this wire.
     void *err = ts_promise_take_error(w->promise);
-    if (err) ts_obj_release(err);
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
     submit_status(w->h, s, 500);
     return;
   }
