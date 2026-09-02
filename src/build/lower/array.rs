@@ -527,14 +527,12 @@ impl<'a> Builder<'a> {
                         Operand::Const(Const::Str(i))
                     }
                 };
-                let kind = crate::rt::elem_kind(elem, elem_repr == Repr::Int);
-                let rv = self.rt_call(
-                    "ts_array_join",
-                    vec![recv, sep, Operand::Const(Const::Int(kind as i64))],
-                    ty.clone(),
-                    repr,
-                );
-                Ok((rv, ty, repr))
+                // The same conversion `String(xs)` goes through, which is
+                // what `join` is: an element with no bounded spelling is a
+                // loop here rather than an `[object]` the runtime wrote for
+                // every one of them alike.
+                let out = self.join_op(recv, elem, elem_repr, sep, span)?;
+                Ok((RValue::Use(out), ty, repr))
             }
             "reverse" => {
                 let rv = self.rt_call("ts_array_reverse", vec![recv.clone()], Ty::Void, Repr::Int);

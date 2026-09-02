@@ -92,3 +92,45 @@ console.log(s.at(-1), s.at(99));
 
 // --- the static that is an array literal under another name ---
 console.log(Array.of(1, 2, 3).join(","), Array.of("x").length);
+
+// --- `join` over an element with no bounded spelling ---
+//
+// What the runtime can write is a number, a string or a boolean; everything
+// else used to come out as `[object]`, which is a wrong answer rather than a
+// refusal and is the one outcome the contract rules out. It is a loop now,
+// through the same conversion `String(x)` goes through, so an element with no
+// string form at all is named where it is written instead.
+type Point = { x: number; y: number };
+const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
+console.log(points.join(","), String(points[0]), `${points[0]}`);
+
+const grid: number[][] = [[1, 2], [3, 4]];
+console.log(grid.join(";"), String(grid), `${grid}`);
+
+const deeper: string[][][] = [[["a"], ["b"]], [["c"]]];
+console.log(deeper.join(" "));
+
+class Tagged {
+  n: number;
+  constructor(n: number) { this.n = n; }
+  toString(): string { return `t${this.n}`; }
+}
+class Plain {
+  n: number = 0;
+}
+console.log([new Tagged(1), new Tagged(2)].join("-"), String(new Tagged(3)), `${new Tagged(4)}`);
+console.log([new Plain()].join("-"), String(new Plain()));
+
+// A subclass that overrides it is reached through the base's slot, which is
+// what makes the conversion a dispatch rather than a call to what the
+// annotation said.
+class Louder extends Tagged {
+  override toString(): string { return `T${this.n}`; }
+}
+const mixed: Tagged[] = [new Tagged(5), new Louder(6)];
+console.log(mixed.join("+"));
+
+// An empty array and one holding a single element, which are the two edges of
+// the loop.
+const none: Point[] = [];
+console.log(`[${none.join(",")}]`, [{ x: 9, y: 9 }].join(","));

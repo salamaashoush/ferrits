@@ -178,9 +178,14 @@ impl<'a> Infer<'a> {
                 }
             }
             Expression::TemplateLiteral(t) => {
+                // An array interpolates as its elements joined by commas and
+                // a class as the `toString` it declares, which is what node
+                // does and what `String(x)` here now answers; a type with
+                // neither is named where the conversion is built rather than
+                // here, so the two spellings cannot disagree.
                 for x in &t.expressions {
                     let ty = self.tc_expr(x, None);
-                    if matches!(ty, Ty::Array(_) | Ty::TypedArray(_) | Ty::Class(_) | Ty::Void) {
+                    if matches!(ty, Ty::Void) {
                         self.err(x.span(), format!("cannot interpolate a `{}`", self.a.show(&ty)));
                     }
                 }

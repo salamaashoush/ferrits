@@ -370,6 +370,149 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
+    /// An array read as a string, which is its elements joined by commas.
+    fn array_to_string(&mut self, o: Operand, ty: &Ty, span: Span) -> R<Operand> {
+        let elem = match ty {
+            Ty::Array(e) => (**e).clone(),
+            Ty::TypedArray(p) => {
+                if p.is_big() { Ty::BigInt } else { Ty::Num }
+            }
+            other => other.clone(),
+        };
+        let repr = self.a.elem_repr(&elem);
+        let comma = self.intern(",");
+        let o = self.into_temp(RValue::Use(o), ty.clone(), Repr::F64);
+        self.join_op(o, &elem, repr, Operand::Const(Const::Str(comma)), span)
+    }
+
+    /// A class instance read as a string: the `toString` it declares, or the
+    /// one every object inherits.
+    fn class_to_string(&mut self, o: Operand, class: &str, span: Span) -> R<Operand> {
+        let member = crate::infer::VSlot::Method("toString".to_string());
+        let Some(sig) = self.a.slot_sig(class, &member).cloned() else {
+            let i = self.intern("[object Object]");
+            return Ok(Operand::Const(Const::Str(i)));
+        };
+        if !sig.params.is_empty() || sig.ret != Ty::Str {
+            return err(
+                self.file,
+                span,
+                format!("`{class}.toString` has to take nothing and answer a string \
+                         for a string conversion to use it"),
+            );
+        }
+        // Dispatched, for the reason a getter is: a base-typed value holding a
+        // subclass has to reach the subclass's.
+        let rv = match self.virtual_slot(class, &member) {
+            Some(slot) => self.call_with(
+                Callee::Virtual { recv: o.clone(), class: class.to_string(), slot },
+                vec![o],
+                Ty::Str,
+                Repr::F64,
+            ),
+            None => {
+                let sym =
+                    self.exact_impl(class, &member).unwrap_or_else(|| sig.ll_name.clone());
+                self.user_call(sym, vec![o], Ty::Str, Repr::F64)
+            }
+        };
+        Ok(self.into_temp(rv, Ty::Str, Repr::F64))
+    }
+
+    /// An array's elements joined by a separator, which is also its own string
+    /// form: `String(xs)` and `${xs}` are `xs.join(",")` and always were.
+    ///
+    /// Two shapes. An element with a bounded spelling is one call and the
+    /// runtime writes the digits; anything else is a loop here, because what
+    /// such an element converts to is a compile-time question all the way
+    /// down. A nested array joins its own elements, a class calls the
+    /// `toString` it declared, and a type with no string form at all is named
+    /// rather than written as `[object]`, which is what this used to answer
+    /// for every one of them.
+    pub(in crate::build) fn join_op(
+        &mut self,
+        arr: Operand,
+        elem: &Ty,
+        elem_repr: Repr,
+        sep: Operand,
+        span: Span,
+    ) -> R<Operand> {
+        let strs = Ty::Array(Box::new(Ty::Str));
+        let kind = crate::rt::elem_kind(elem.inner(), elem_repr == Repr::Int);
+        // 2 is `K_PTR`, which is every element the runtime cannot spell.
+        if kind != 2 {
+            let rv = self.rt_call(
+                "ts_array_join",
+                vec![arr, sep, Operand::Const(Const::Int(i64::from(kind)))],
+                Ty::Str,
+                Repr::F64,
+            );
+            return Ok(self.into_temp(rv, Ty::Str, Repr::F64));
+        }
+        let Some(base) = arr.local() else {
+            return err(self.file, span, "joining this expression is not supported yet");
+        };
+        let out = self.body.new_temp(strs.clone(), Repr::F64);
+        let len = self.into_temp(RValue::Len(arr.clone()), Ty::Num, Repr::Int);
+        let made = self.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(8)),
+                len,
+                Operand::Const(Const::ElemOps(Ty::Str)),
+            ],
+            strs,
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), made));
+
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let n = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), n),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+        self.start(body_b);
+        let at = Operand::Copy(Place::Local(idx));
+        let read = RValue::Load(Place::Index { base, index: Box::new(at.clone()) });
+        let e = self.into_temp(read, elem.clone(), elem_repr);
+        let text = self.to_string_op(e, elem, elem_repr, span)?;
+        self.emit(StmtKind::Assign(
+            Place::Index { base: out, index: Box::new(at) },
+            RValue::Use(text),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+
+        // 1 is `K_STR`, which is what the gathered payload now is.
+        let rv = self.rt_call(
+            "ts_array_join",
+            vec![Operand::Copy(Place::Local(out)), sep, Operand::Const(Const::Int(1))],
+            Ty::Str,
+            Repr::F64,
+        );
+        Ok(self.into_temp(rv, Ty::Str, Repr::F64))
+    }
+
     /// The string form of a value.
     ///
     /// This used to answer a type it had no conversion for with the value
@@ -421,6 +564,26 @@ impl<'a> Builder<'a> {
             // `toString` here, so nothing else converts.
             (Ty::Class(c), _) if crate::infer::Infer::derives_from(self.a, c, "Error") => {
                 "ts_error_to_str"
+            }
+            // An array's string form is its elements joined by commas, which
+            // is what `Array.prototype.toString` does. It is a loop rather
+            // than a call wherever the elements have no bounded spelling, so
+            // a nested one joins its own.
+            (Ty::Array(_) | Ty::TypedArray(_), _) => {
+                let of = ty.inner().clone();
+                return self.array_to_string(o, &of, span);
+            }
+            // `[object Object]`, which is what node writes for anything whose
+            // `toString` is the one it inherited. A class that declares its
+            // own is called instead, which is the only user code a string
+            // conversion ever runs.
+            (Ty::Shape(_) | Ty::Iface(_), _) => {
+                let i = self.intern("[object Object]");
+                return Ok(Operand::Const(Const::Str(i)));
+            }
+            (Ty::Class(c), _) => {
+                let c = c.clone();
+                return self.class_to_string(o, &c, span);
             }
             _ => {
                 return err(
