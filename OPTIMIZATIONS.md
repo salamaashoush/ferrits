@@ -170,28 +170,36 @@ one object and no methods, and the same arithmetic with no class at all. All
 three now run in 4 ms and ask the runtime for nothing, which `just values`
 asserts from the runtime's own counter rather than from a timing.
 
+**One object, one release of what it holds.** A frame object is named by more
+than one local as soon as it is passed to anything, and the release of its
+fields was placed per local rather than per object, so two of them let the same
+fields go twice. Nothing reached it before, because an argument always escaped
+and the object was on the heap; the first program to find it was
+`helper(pane, y, st)` in a loop, which released `pane.r` once an iteration and
+again after. The local the `new` was assigned to owns the object and every
+other is an alias: it counts nothing and keeps the owner alive through
+`LocalDecl::borrows`. It goes wrong as a count that drifts negative rather than
+as a crash, so `just rc` is the only gate that sees it.
+
 **What is not covered.** Each of these is a body that still allocates. One
-whose answer is not built where it leaves, which is a cached value or anything
-read back out of a container. A member that is overridden, where which body
-runs is the object's answer rather than the type's; a hierarchy on its own is
-not the obstacle, and a member with one implementation is called directly here
-for the same reason `exact_impl` calls it directly. A class in a hierarchy as
-the *storage for an answer*, which is released through its vtable and so cannot
-be a caller's frame slot. A generic class or function, whose instantiations are
-bodies under names the summary is not filed under. A `...rest`, which packs
-what it is handed into an array. An absent answer spelled `| null`, or one
-whose class owns a counted field. And a body that suspends, whose locals are a
-heap frame that an `alloca` is not.
+whose answer is not built where it leaves, which is `return this`, a cached
+value, or anything read back out of a container. A member that is overridden,
+where which body runs is the object's answer rather than the type's; a
+hierarchy on its own is not the obstacle, and a member with one implementation
+is called directly here for the same reason `exact_impl` calls it directly. A
+class in a hierarchy as the *storage for an answer*. A generic class or
+function, whose instantiations are bodies under names the summary is not filed
+under. A `...rest`, which packs what it is handed into an array. An absent
+answer spelled `| null`, or one whose class owns a counted field. And a body
+that suspends, whose locals are a heap frame that an `alloca` is not.
 
 **The mutating builder is the one worth naming.** `Paragraph.of(t)
 .withWrap(true).render(a)` is how every widget in `lib/tui` is written, and
 each `withX` ends `return this`. Handing the receiver back is not keeping it,
-and the analysis could say so, but the caller cannot act on it: the result is a
-second local naming one object and `rc.rs` ends the receiver's live range at
-the call, so its fields are released while the chain is still reading them.
-Making it safe is a liveness change rather than an escape one, through
-`LocalDecl::borrows`. Until then a builder chain is heap, which is most of what
-a TUI frame still allocates.
+so the chain belongs in the frame. Saying that alone is not enough: it was
+tried, and it needs the answer's liveness tied to the receiver's the way an
+alias is above. Both halves were reverted because the bug they were blamed for
+turned out to be the one fixed above, and neither has been re-measured since.
 
 **One thing that looks like a gap and is not.** `acc = acc.add(x)` in a loop
 keeps its answer on the heap, and it has to: the storage the caller would offer

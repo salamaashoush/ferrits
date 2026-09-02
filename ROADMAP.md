@@ -1520,15 +1520,17 @@ that nobody wrote down is the failure mode, not the approximation.
   the escape pass proves about a body that suspends survives the `await` that
   reads it back. `const p = new C(41)` before one answered a pointer-shaped
   integer where node said 42.
-- `return this` is not an escape and reading it as one is why a builder chain
-  allocates, but the caller cannot act on that without `rc.rs`. The result of
-  such a call is a second local naming one object, and `rc` ends the receiver's
-  live range at the call that produced it: the receiver's fields are released
-  while the chain is still using them. `benchmarks/tui/scenes/widgets.ts` reads
-  a freed array in `Tabs.render` under `--sanitize`. Extending liveness through
-  `LocalDecl::borrows` is what would make it safe, and nothing less.
-- A class in a hierarchy is released through its vtable, and that path ends in
-  `ts_free` on the block, so a caller's frame slot cannot be the storage for
-  one. Lifting that refusal took every TUI golden scene to `free(): double free
-  detected in tcache 2` before a frame was drawn. It is only the storage for an
-  *answer* that is refused; the receiver of such a call may still stay put.
+- One frame object, one release of what it holds. `mark_frame_locals` marks
+  every local in a copy chain, and the emitter releases a frame object's fields
+  at each such local's death, so an object reached through two of them let its
+  fields go twice. Passing one to a function is what makes a second local, so
+  it only appeared once arguments stopped escaping: `helper(pane, y, st)` in a
+  loop released `pane.r` once an iteration and again after. The owner is the
+  local the `new` was assigned to; everything else is an alias that counts
+  nothing and keeps the owner alive through `LocalDecl::borrows`.
+- Bisect one flag at a time, and check the flag does what its name says. Two
+  escape changes were tried together here, the golden scenes died, and it was
+  written up as the hierarchy's fault on the strength of a flag that had
+  quietly disabled a third thing. Both changes were innocent and the bug was in
+  `rc.rs`. A wrong attribution is worse than no note: it is a refusal nobody
+  will retry.
