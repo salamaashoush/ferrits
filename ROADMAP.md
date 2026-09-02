@@ -1520,3 +1520,15 @@ that nobody wrote down is the failure mode, not the approximation.
   the escape pass proves about a body that suspends survives the `await` that
   reads it back. `const p = new C(41)` before one answered a pointer-shaped
   integer where node said 42.
+- `return this` is not an escape and reading it as one is why a builder chain
+  allocates, but the caller cannot act on that without `rc.rs`. The result of
+  such a call is a second local naming one object, and `rc` ends the receiver's
+  live range at the call that produced it: the receiver's fields are released
+  while the chain is still using them. `benchmarks/tui/scenes/widgets.ts` reads
+  a freed array in `Tabs.render` under `--sanitize`. Extending liveness through
+  `LocalDecl::borrows` is what would make it safe, and nothing less.
+- A class in a hierarchy is released through its vtable, and that path ends in
+  `ts_free` on the block, so a caller's frame slot cannot be the storage for
+  one. Lifting that refusal took every TUI golden scene to `free(): double free
+  detected in tcache 2` before a frame was drawn. It is only the storage for an
+  *answer* that is refused; the receiver of such a call may still stay put.
