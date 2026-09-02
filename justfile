@@ -37,6 +37,15 @@ test:
 conformance:
     ./conformance.sh
 
+# One small program per type-system construct, each clean under `tsc --strict`.
+# What `conformance.sh` does not ask is which constructs get that far: a gap is
+# a program that never compiles, so it has no output to compare. A file that
+# does not build yet declares the refusal it expects, which counts the gaps and
+# fails in both directions when one moves.
+[doc("Each type-system construct against tsc, and what is still refused")]
+types:
+    ./types.sh
+
 # Nothing else here notices a pass that walks a hash map: the order it emits in
 # varies, the programs behave the same, and every other gate passes. What it
 # costs is comparing two builds at all, which is what a refactor needs.
@@ -179,7 +188,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance reproducible rc runtime linux verify sanitize tui
+ready: clippy abi test conformance types reproducible rc runtime linux verify sanitize tui
     @echo "ready"
 
 [doc("Delete build output")]
