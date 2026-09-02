@@ -1652,7 +1652,9 @@ export class Editor {
       this.splits.dragTo(this.#dragging, e.x, e.y);
       return true;
     }
-    if (e.isPress) {
+    // The left button only: a right click on a separator is a menu and not a
+    // drag, and nothing can be dragged with a button that has no drag.
+    if (e.isPress && e.button === "left") {
       const seam = this.splits.separatorAt(e.x, e.y);
       if (seam >= 0) {
         this.#dragging = seam;
