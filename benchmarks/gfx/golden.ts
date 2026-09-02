@@ -16,11 +16,17 @@
 //
 //     tsllvm run benchmarks/gfx/golden.ts
 
+import { closeSync, openSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import {
   window, draw, Canvas, Image, Texture, Camera, Font, TextBuffer,
-  Vector2, Rectangle, Color, Matrix, Vector3,
-  RED, GREEN, BLUE, WHITE, BLACK, BLANK,
+  Camera3D, Model, Mesh, Material, Animation, Shader, gl, draw3d, collide3d,
+  audio, Stream, Wave, Music, Sound,
+  Vector2, Rectangle, Color, Matrix, Vector3, Ray, BoundingBox,
+  RED, GREEN, BLUE, WHITE, BLACK, BLANK, MaterialMapIndex,
 } from "tsllvm:gfx";
+import { iqm, worm } from "../../examples/gfx/rig.ts";
+import { wav } from "../../examples/gfx/wav.ts";
 
 const W = 200;
 const H = 200;
@@ -377,6 +383,704 @@ const canvas = Canvas.create(W, H);
   check("a canvas draws the right way up", at(px, 80, 50).toString(), RED.toString());
   check("a canvas keeps its lower half lower", at(px, 80, 110).toString(), BLUE.toString());
   inner.unload();
+}
+
+// ============================================================ three dimensions
+//
+// Everything above is the 2D wrappers, which is what this file covered first
+// because it is where a marshalling mistake is easiest to see. What follows is
+// the half that had no gate at all: meshes, collision, models, shaders through
+// a render target, rlgl in immediate mode, and a skeleton with an animation on
+// it.
+//
+// The pixel checks here are all on flat colour with no filtering and no
+// lighting, for the same reason as above: a value that the GPU decides is a
+// value that differs between two machines.
+
+/// The same as `render`, through a 3D camera.
+function render3d(camera: Camera3D, fn: () => void): Uint8Array {
+  return render(() => camera.view(fn));
+}
+
+// A camera looking down -Z at the origin, with the window square, so a cube of
+// side 2 at the origin covers a known part of it.
+const eye = Camera3D.lookingAt(new Vector3(0, 0, 6), new Vector3(0, 0, 0), 45);
+
+// ------------------------------------------------------------ the meshes
+
+{
+  const cube = Mesh.cube(2, 2, 2);
+  // 24 and not 36: raylib's cube is indexed, so the eight corners are four
+  // vertices each -- one per face they belong to, because the normals differ --
+  // rather than six triangles' worth of unshared ones.
+  check("a generated cube has 24 vertices", `${cube.vertexCount}`, "24");
+  check("a generated cube has 12 triangles", `${cube.triangleCount}`, "12");
+  const b = cube.bounds;
+  check("a cube's bounds are its size",
+        `${b.min.x},${b.min.y},${b.min.z},${b.max.x},${b.max.y},${b.max.z}`,
+        "-1,-1,-1,1,1,1");
+  cube.unload();
+
+  const sphere = Mesh.sphere(1, 8, 8);
+  check("a sphere is not empty", `${sphere.vertexCount > 0}`, "true");
+  check("a sphere fits its radius",
+        `${sphere.bounds.max.y <= 1.001 && sphere.bounds.max.y > 0.9}`, "true");
+  sphere.unload();
+}
+
+// A mesh a program built, which before this had no member at all.
+{
+  const m = Mesh.build({
+    positions: new Float32Array([-1, -1, 0, 1, -1, 0, 0, 1, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    texcoords: new Float32Array([0, 1, 1, 1, 0.5, 0]),
+  });
+  check("a built mesh counts its vertices", `${m.vertexCount}`, "3");
+  check("a built mesh with no indices is three vertices a triangle",
+        `${m.triangleCount}`, "1");
+  const b = m.bounds;
+  // Fractions, because whole numbers cannot tell a truncated value from a
+  // right one and the boundary these cross is `float` both ways.
+  check("a built mesh keeps its positions",
+        `${b.min.x},${b.max.y}`, "-1,1");
+  m.unload();
+
+  const indexed = Mesh.build({
+    positions: new Float32Array([0, 0, 0, 1.5, 0, 0, 1.5, 2.5, 0, 0, 2.5, 0]),
+    indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
+  });
+  check("an indexed mesh counts its triangles", `${indexed.triangleCount}`, "2");
+  check("an indexed mesh keeps a fractional position",
+        `${indexed.bounds.max.x},${indexed.bounds.max.y}`, "1.5,2.5");
+  indexed.unload();
+}
+
+// And the lengths that do not agree, each refused by name rather than read
+// past on the GPU.
+{
+  const refusal = (fn: () => void): string => {
+    try { fn(); return "no refusal"; } catch (e) { return (e as Error).message; }
+  };
+  check("a mesh with two floats a vertex is refused",
+        refusal(() => Mesh.build({ positions: new Float32Array([0, 0, 1, 1]) })),
+        "a mesh needs three floats per vertex position");
+  check("a normal per two vertices is refused",
+        refusal(() => Mesh.build({
+          positions: new Float32Array([0, 0, 0, 1, 1, 1, 2, 2, 2]),
+          normals: new Float32Array([0, 0, 1]),
+        })),
+        "a mesh needs three floats per vertex normal");
+  check("two indices a triangle is refused",
+        refusal(() => Mesh.build({
+          positions: new Float32Array([0, 0, 0, 1, 1, 1, 2, 2, 2]),
+          indices: new Uint16Array([0, 1]),
+        })),
+        "a mesh needs three indices per triangle");
+  check("a material map out of range is refused",
+        refusal(() => Material.default().setColour(99, RED)),
+        "that material map is out of range");
+}
+
+// ---------------------------------------------------------- the collisions
+
+{
+  check("spheres that overlap collide",
+        `${collide3d.spheres(new Vector3(0, 0, 0), 1, new Vector3(1.5, 0, 0), 1)}`,
+        "true");
+  check("spheres that do not, do not",
+        `${collide3d.spheres(new Vector3(0, 0, 0), 1, new Vector3(2.5, 0, 0), 1)}`,
+        "false");
+
+  const unit = new BoundingBox(new Vector3(-1, -1, -1), new Vector3(1, 1, 1));
+  const near = new BoundingBox(new Vector3(0.5, 0, 0), new Vector3(2, 1, 1));
+  const far = new BoundingBox(new Vector3(3, 0, 0), new Vector3(4, 1, 1));
+  check("boxes that overlap collide", `${collide3d.boxes(unit, near)}`, "true");
+  check("boxes that do not, do not", `${collide3d.boxes(unit, far)}`, "false");
+  check("a box and a sphere touching collide",
+        `${collide3d.boxSphere(unit, new Vector3(1.5, 0, 0), 0.75)}`, "true");
+  check("a box and a sphere apart do not",
+        `${collide3d.boxSphere(unit, new Vector3(3, 0, 0), 0.75)}`, "false");
+
+  // A ray down the -Z axis from z = 5, at a sphere of radius 1 at the origin:
+  // it enters at z = 1, which is four along.
+  const down = new Ray(new Vector3(0, 0, 5), new Vector3(0, 0, -1));
+  const hit = collide3d.raySphere(down, new Vector3(0, 0, 0), 1);
+  check("a ray hits the sphere in front of it", `${hit.hit}`, "true");
+  check("and says how far along", hit.distance.toFixed(3), "4.000");
+  check("and where", `${hit.point.z.toFixed(3)}`, "1.000");
+  check("and which way the surface faces there", `${hit.normal.z.toFixed(3)}`, "1.000");
+
+  const missed = collide3d.raySphere(down, new Vector3(4, 0, 0), 1);
+  check("a ray past the sphere misses", `${missed.hit}`, "false");
+
+  const box = collide3d.rayBox(down, unit);
+  check("a ray hits the box in front of it", `${box.hit}`, "true");
+  check("and enters at its near face", box.distance.toFixed(3), "4.000");
+
+  // A triangle in the z = 0 plane, which the same ray passes through.
+  const tri = collide3d.rayTriangle(down, new Vector3(-1, -1, 0),
+                                    new Vector3(1, -1, 0), new Vector3(0, 1, 0));
+  check("a ray hits the triangle", `${tri.hit}`, "true");
+  check("five along", tri.distance.toFixed(3), "5.000");
+
+  const quad = collide3d.rayQuad(down, new Vector3(-1, 1, 0), new Vector3(1, 1, 0),
+                                 new Vector3(1, -1, 0), new Vector3(-1, -1, 0));
+  check("a ray hits the quad", `${quad.hit}`, "true");
+}
+
+// A ray against a generated heightmap, which is what puts something on the
+// ground. The image is what `GenMeshHeightmap` reads, so the two have to agree
+// about which pixel is under a point.
+{
+  const image = Image.checked(16, 16, 4, 4, new Color(0, 0, 0, 255),
+                              new Color(255, 255, 255, 255));
+  const pixels = image.pixels;
+  const size = new Vector3(8, 2.5, 8);
+  const land = Mesh.heightmap(image, size);
+  check("a heightmap is one quad per pixel",
+        `${land.triangleCount}`, `${15 * 15 * 2}`);
+  check("a heightmap is as tall as it was told",
+        `${land.bounds.max.y.toFixed(2)}`, "2.50");
+
+  // Straight down through the middle of the pixel at (2, 2), which the check
+  // pattern makes white, so the ground there is the full height.
+  const at = new Vector3((2 * size.x) / 15, 0, (2 * size.z) / 15);
+  const white = pixels[(2 * 16 + 2) * 4]! === 255;
+  const cast = collide3d.rayMesh(
+    new Ray(new Vector3(at.x, 6, at.z), new Vector3(0, -1, 0)),
+    land, Matrix.identity());
+  check("a ray finds the ground", `${cast.hit}`, "true");
+  check("where the image says it is",
+        `${cast.point.y.toFixed(2)}`, white ? "2.50" : "0.00");
+  land.unload();
+  image.unload();
+}
+
+// ------------------------------------------------------------- the models
+
+{
+  const model = Model.fromMesh(Mesh.cube(2, 2, 2));
+  const px = render3d(eye, () => model.draw(new Vector3(0, 0, 0), { tint: RED }));
+  // The default material is a 1x1 white texture and the default shader is
+  // unlit, so the face is exactly the tint. That is what makes this check the
+  // same on every machine.
+  check("a model draws in its tint", at(px, 100, 100).toString(), RED.toString());
+  check("and not outside itself", at(px, 4, 4).toString(), BLACK.toString());
+
+  // A cube of side 2 whose near face is five from a 45-degree camera covers
+  // 2/(2*5*tan(22.5)) of a 200-pixel window, which is 96.6. Within a pixel
+  // rather than exactly, because unlike the axis-aligned rectangles above this
+  // edge lands wherever the projection puts it and the fill rule decides the
+  // last row.
+  let tall = 0;
+  for (let y = 0; y < H; y++) if (at(px, 100, y).r > 100) tall++;
+  check("a cube of side 2 at 6 is 96 pixels tall",
+        `${tall >= 95 && tall <= 98}`, "true");
+
+  const moved = render3d(eye, () => model.draw(new Vector3(1.5, 0, 0), { tint: RED }));
+  check("a model moved right is right of centre",
+        `${at(moved, 100, 100).toString() === BLACK.toString()}`, "true");
+  check("and is where it was moved to",
+        `${at(moved, 150, 100).r > 100}`, "true");
+
+  const wires = render3d(eye, () =>
+    model.drawWires(new Vector3(0, 0, 0), { tint: GREEN }));
+  check("wires are hollow", at(wires, 100, 100).toString(), BLACK.toString());
+  check("and have edges", `${countNot(wires, BLACK) > 100}`, "true");
+
+  model.unload();
+}
+
+// The primitives, which belong to no object and so are easy to leave untested.
+{
+  const px = render3d(eye, () => {
+    draw3d.sphere(new Vector3(0, 0, 0), 1, GREEN, 16, 16);
+  });
+  check("a sphere is drawn", at(px, 100, 100).toString(), GREEN.toString());
+  check("and is round", at(px, 100, 20).toString(), BLACK.toString());
+
+  const line = render3d(eye, () => {
+    draw3d.line(new Vector3(-2, 0, 0), new Vector3(2, 0, 0), BLUE);
+  });
+  check("a 3D line is drawn", at(line, 100, 100).toString(), BLUE.toString());
+  check("and is a line", at(line, 100, 90).toString(), BLACK.toString());
+}
+
+// ------------------------------------------------------ shaders and targets
+
+// A render target read by a shader, which is the whole post-processing path
+// and had no check at all. The shader swaps two channels rather than scaling
+// one, because a scale is a rounding the GPU decides and a swap is not.
+{
+  const swap = Shader.fromSource("", `#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+out vec4 finalColor;
+void main()
+{
+    vec4 t = texture(texture0, fragTexCoord);
+    finalColor = vec4(t.b, t.g, t.r, t.a)*colDiffuse*fragColor;
+}
+`);
+  const inner = Canvas.create(W, H);
+  inner.render(() => {
+    draw.clear(BLACK);
+    draw.rect(new Rectangle(0, 0, W, H / 2), RED);
+  });
+  const px = render(() => {
+    swap.use(() => inner.draw(new Rectangle(0, 0, W, H)));
+  });
+  check("a shader over a canvas ran",
+        `${at(px, 100, 50).b},${at(px, 100, 50).r}`, `${RED.r},${RED.b}`);
+  check("and left the rest of the frame alone",
+        at(px, 100, 150).toString(), BLACK.toString());
+  inner.unload();
+  swap.unload();
+
+  // A shader that does not compile answers a zero id, which the generated
+  // wrapper refuses by naming the call.
+  let refused = "no refusal";
+  try {
+    Shader.fromSource("", "#version 330\nthis is not glsl\n");
+  } catch (e) {
+    refused = (e as Error).message;
+  }
+  check("a shader that does not compile is refused",
+        refused, "LoadShaderFromMemory failed");
+
+  // A shader that compiles and does not **link** is the dangerous one: raylib
+  // answers rlgl's own default rather than a zero id, so the wrapper's check
+  // passes and the program draws with a shader that is not its own. There is
+  // no error, no zero, and no difference in the picture except that the whole
+  // effect is missing.
+  let fell = "no refusal";
+  try {
+    // Both halves compile and neither is a program, because a fragment shader
+    // with no `main` has nothing to link against.
+    Shader.fromSource("#version 330\nvoid main() { gl_Position = vec4(0); }\n",
+                      "#version 330\nvoid notMain() { }\n");
+  } catch (e) {
+    fell = (e as Error).message.slice(0, 34);
+  }
+  check("and one that does not link is not raylib's default in disguise",
+        fell, "the shader did not compile or link");
+}
+
+// The uniform setters, checked through what they change rather than by asking
+// the driver: a `vec3` written into the wrong three floats still sets.
+{
+  const tinted = Shader.fromSource("", `#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec3 pick;
+uniform float gate;
+uniform mat4 place;
+out vec4 finalColor;
+void main()
+{
+    // Each of the three is read for one channel, so a value that landed in the
+    // wrong slot shows as the wrong colour rather than as nothing.
+    finalColor = vec4(pick.z, gate, place[3][0], 1.0);
+}
+`);
+  tinted.setVec3(tinted.location("pick"), 0, 0, 1);
+  tinted.setFloat(tinted.location("gate"), 0);
+  tinted.setMatrix(tinted.location("place"),
+                   Matrix.translate(new Vector3(1, 0, 0)));
+  const px = render(() => tinted.use(() => draw.rect(new Rectangle(0, 0, W, H), WHITE)));
+  check("a vec3, a float and a matrix all arrive",
+        `${at(px, 100, 100).r},${at(px, 100, 100).g},${at(px, 100, 100).b}`,
+        "255,0,255");
+  tinted.unload();
+}
+
+// -------------------------------------------------------------------- rlgl
+
+// Immediate mode, checked by area: a right triangle of known legs covers half
+// their product, and nothing decides that but the rasteriser's fill rule.
+{
+  const px = render(() => {
+    gl.texture = null;
+    gl.triangles(() => {
+      gl.colour(GREEN);
+      gl.vertexAt(20, 120, 0);
+      gl.vertexAt(140, 120, 0);
+      gl.vertexAt(20, 20, 0);
+    });
+  });
+  check("an rlgl triangle covers half its legs",
+        `${countNot(px, BLACK)}`, `${(120 * 100) / 2}`);
+  check("and is the colour it was given", at(px, 30, 110).toString(), GREEN.toString());
+
+  // The matrix stack, which has to leave nothing behind: the second square is
+  // drawn with the same coordinates as the first and lands somewhere else only
+  // because of the translate, and the third lands back at the first.
+  const stacked = render(() => {
+    gl.texture = null;
+    const square = (): void => {
+      gl.quads(() => {
+        gl.colour(BLUE);
+        gl.vertexAt(0, 0, 0);
+        gl.vertexAt(0, 20, 0);
+        gl.vertexAt(20, 20, 0);
+        gl.vertexAt(20, 0, 0);
+      });
+    };
+    gl.push(() => { gl.translate(new Vector3(10, 10, 0)); square(); });
+    gl.push(() => { gl.translate(new Vector3(100, 100, 0)); square(); });
+    gl.push(() => { gl.translate(new Vector3(10, 10, 0)); square(); });
+  });
+  check("a pushed translate applies", at(stacked, 15, 15).toString(), BLUE.toString());
+  check("and another one elsewhere", at(stacked, 105, 105).toString(), BLUE.toString());
+  // Where the third square would be if the second push had leaked: past the
+  // far corner of the second, which is at 120.
+  check("and a popped one does not accumulate",
+        at(stacked, 125, 125).toString(), BLACK.toString());
+  check("three squares of 400", `${countNot(stacked, BLACK)}`, "800");
+}
+
+// A scissor, which is the state pair most likely to leave something clipped.
+{
+  const px = render(() => {
+    gl.clip(new Rectangle(0, 0, 100, 200), () => {
+      draw.rect(new Rectangle(0, 0, 200, 200), RED);
+    });
+    draw.rect(new Rectangle(150, 150, 40, 40), GREEN);
+  });
+  check("a clip clips", at(px, 120, 100).toString(), BLACK.toString());
+  check("and not what it covers", at(px, 50, 100).toString(), RED.toString());
+  check("and lets go afterwards", at(px, 170, 170).toString(), GREEN.toString());
+}
+
+// ------------------------------------------------ a skeleton and an animation
+
+// The whole of the animation path, over a model written by
+// `examples/gfx/rig.ts` rather than a binary in the repository.
+{
+  const path = `${tmpdir()}/tsllvm-golden.iqm`;
+  const bytes = iqm(worm({ bones: 5, sides: 10, rings: 13, height: 3 }));
+  const fd = openSync(path, "w");
+  writeSync(fd, bytes, 0, bytes.length);
+  closeSync(fd);
+
+  const model = Model.load(path);
+  check("a rigged model loads", `${model.meshCount}`, "1");
+  check("with its skeleton", `${model.boneCount}`, "5");
+  check("and its bones named", model.boneName(2), "spine2");
+  check("every bone a root", `${model.boneParent(3)}`, "-1");
+
+  const anims = Animation.load(path);
+  check("both animations load", `${anims.length}`, "2");
+  check("named", `${anims[0]!.name},${anims[1]!.name}`, "wave,coil");
+  const wave = anims[0]!;
+  const coil = anims[1]!;
+  check("with their frames", `${wave.frameCount}`, "24");
+  check("and a bone each", `${wave.boneCount}`, `${model.boneCount}`);
+  check("and it fits the model", `${wave.fits(model)}`, "true");
+
+  // The playhead is seconds in and frames out, and a frame is a fraction. This
+  // is the check that a `number` here is a double: at 30 frames a second a
+  // quarter of a second is 7.5 frames, and 7 is what an integer would answer.
+  wave.frame = 0;
+  wave.fps = 30;
+  wave.step(model, 0.25);
+  check("a quarter second at 30 fps is seven and a half frames",
+        `${wave.frame}`, "7.5");
+  wave.step(model, 0.25);
+  check("and half a second is fifteen", `${wave.frame}`, "15");
+  // And it wraps rather than growing without bound.
+  wave.step(model, 1);
+  check("a playhead past the end wraps", `${wave.frame}`, "21");
+  check("a duration is its frames over its rate", `${wave.duration}`, "0.8");
+
+  // A pose at a fraction is between the poses either side, which is the only
+  // thing that makes a 24-frame animation smooth at 60 frames a second.
+  const tip = model.boneCount - 1;
+  wave.pose(model, 3);
+  const a = model.boneMatrix(tip).m12;
+  wave.pose(model, 4);
+  const b = model.boneMatrix(tip).m12;
+  wave.pose(model, 3.5);
+  const half = model.boneMatrix(tip).m12;
+  check("two whole frames differ", `${Math.abs(a - b) > 0.05}`, "true");
+  check("and the fraction between them is between them",
+        `${(half > Math.min(a, b) && half < Math.max(a, b))}`, "true");
+
+  // The bind pose is the identity for the root, and not for the tip once posed.
+  check("a posed tip has left its bind pose",
+        `${Math.abs(model.boneMatrix(tip).m12) > 0.05}`, "true");
+
+  // Blending: all of one, all of the other, and the middle between them.
+  wave.frame = 5;
+  coil.frame = 5;
+  wave.blend(model, coil, 0);
+  const pureWave = model.boneMatrix(tip).m0;
+  wave.blend(model, coil, 1);
+  const pureCoil = model.boneMatrix(tip).m0;
+  check("blending to zero is this animation",
+        `${Math.abs(pureWave - (wave.pose(model, 5), model.boneMatrix(tip).m0)) < 1e-5}`,
+        "true");
+  check("and the two differ", `${Math.abs(pureWave - pureCoil) > 0.01}`, "true");
+
+  // Drawn. Without a skinning shader the vertices stay in the bind pose
+  // however far the skeleton has moved, which is the trap `Shader.skinning`
+  // exists for, so this checks the shader is doing the moving.
+  const skin = Shader.skinning();
+  model.setTexture(0, MaterialMapIndex.MATERIAL_MAP_ALBEDO,
+                   Texture.fromImage(Image.colour(4, 4, WHITE)));
+  model.material(0).shader = skin;
+  const far = Camera3D.lookingAt(new Vector3(0, 1.5, 7), new Vector3(0, 1.5, 0), 45);
+
+  const extent = (px: Uint8Array): number => {
+    let lo = W;
+    let hi = -1;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (at(px, x, y).r > 40) { if (x < lo) lo = x; if (x > hi) hi = x; }
+      }
+    }
+    return hi - lo;
+  };
+
+  wave.pose(model, 0);
+  const straight = extent(render3d(far, () => model.draw(new Vector3(0, 0, 0))));
+  wave.pose(model, 6);
+  const bent = extent(render3d(far, () => model.draw(new Vector3(0, 0, 0))));
+  check("a skinned model is drawn", `${straight > 10}`, "true");
+  check("and the skeleton moves its vertices", `${straight !== bent}`, "true");
+
+  // Which way the triangles face, from the driver rather than from a guess:
+  // a winding written backwards is a model that is solid from inside and
+  // invisible from outside, and backface culling makes that silent.
+  const facing = Shader.skinning(`#version 330
+out vec4 finalColor;
+void main() { finalColor = gl_FrontFacing ? vec4(0, 1, 0, 1) : vec4(1, 0, 0, 1); }
+`);
+  model.material(0).shader = facing;
+  const sides = render3d(far, () => model.draw(new Vector3(0, 0, 0)));
+  let front = 0;
+  let back = 0;
+  for (let i = 0; i < sides.length; i += 4) {
+    if (sides[i + 1]! > 128) front++;
+    if (sides[i]! > 128) back++;
+  }
+  check("every visible triangle faces the camera", `${front > 100 && back === 0}`, "true");
+
+  wave.unload();
+  coil.unload();
+  model.unload();
+}
+
+// ============================================================== the pixels
+//
+// `Image` is the half of textures that happens in ordinary memory, so none of
+// what follows is a GPU decision: every one of these is exact, and a chain of
+// them is what a program building a texture at run time actually writes.
+
+/// One pixel of an image's own bytes, which are RGBA whatever its format.
+function pixel(px: Uint8Array, w: number, x: number, y: number): Color {
+  const i = (y * w + x) * 4;
+  return new Color(px[i]!, px[i + 1]!, px[i + 2]!, px[i + 3]!);
+}
+
+{
+  const img = Image.colour(8, 8, RED);
+  check("a generated image is its size", `${img.width}x${img.height}`, "8x8");
+  check("and its colour", pixel(img.pixels, 8, 3, 3).toString(), RED.toString());
+
+  // Two-pixel squares, not two squares: the arguments are the size of one
+  // square and the name raylib gives them says the opposite.
+  const checked = Image.checked(8, 8, 2, 2, RED, GREEN);
+  check("a check pattern starts with the first colour",
+        pixel(checked.pixels, 8, 1, 1).toString(), RED.toString());
+  check("and alternates every two pixels",
+        pixel(checked.pixels, 8, 3, 1).toString(), GREEN.toString());
+  check("and is back after four",
+        pixel(checked.pixels, 8, 5, 1).toString(), RED.toString());
+  checked.unload();
+
+  const grad = Image.gradient(8, 8, RED, BLUE, "vertical");
+  const gpx = grad.pixels;
+  check("a vertical gradient starts at the first colour",
+        `${pixel(gpx, 8, 4, 0).r > 200 && pixel(gpx, 8, 4, 0).b < 60}`, "true");
+  check("and ends at the second",
+        `${pixel(gpx, 8, 4, 7).b > 200 && pixel(gpx, 8, 4, 7).r < 60}`, "true");
+  grad.unload();
+
+  // The chain, in place and returning itself, which is the whole reason these
+  // are methods rather than free functions.
+  img.resizeNearest(4, 4).tint(new Color(128, 255, 255, 255));
+  check("resized nearest", `${img.width}x${img.height}`, "4x4");
+  check("and tinted, which multiplies",
+        `${pixel(img.pixels, 4, 1, 1).r}`, `${Math.round((230 * 128) / 255)}`);
+  img.grayscale();
+  const grey = pixel(img.pixels, 4, 1, 1);
+  check("grayscale leaves the three channels equal",
+        `${grey.r === grey.g && grey.g === grey.b}`, "true");
+  img.invert();
+  check("and inverting it is the complement",
+        `${pixel(img.pixels, 4, 1, 1).r}`, `${255 - grey.r}`);
+  img.unload();
+}
+
+// The asymmetric ones, where getting an axis backwards is the mistake.
+{
+  const img = Image.colour(8, 4, BLACK);
+  img.drawRect(new Rectangle(0, 0, 2, 1), RED);
+  check("an image draws where it is told",
+        pixel(img.pixels, 8, 1, 0).toString(), RED.toString());
+  check("and not a row lower", pixel(img.pixels, 8, 1, 1).toString(), BLACK.toString());
+
+  img.flipH();
+  check("flipped horizontally the mark is on the right",
+        pixel(img.pixels, 8, 6, 0).toString(), RED.toString());
+  check("and no longer on the left",
+        pixel(img.pixels, 8, 1, 0).toString(), BLACK.toString());
+  img.flipV();
+  check("flipped vertically it is on the bottom row",
+        pixel(img.pixels, 8, 6, 3).toString(), RED.toString());
+
+  // A crop that is not square, so a width and height swapped is visible.
+  img.crop(new Rectangle(4, 2, 4, 2));
+  check("a crop takes the rectangle given", `${img.width}x${img.height}`, "4x2");
+  check("and keeps what was inside it",
+        pixel(img.pixels, 4, 2, 1).toString(), RED.toString());
+  img.unload();
+}
+
+{
+  const img = Image.colour(4, 4, RED);
+  img.replaceColour(RED, GREEN);
+  check("a colour replaced is replaced",
+        pixel(img.pixels, 4, 0, 0).toString(), GREEN.toString());
+
+  // `alphaClear` fills in what is already transparent rather than making
+  // anything so, which is the opposite of what its name reads as. An opaque
+  // image is untouched by it, and a transparent one is filled.
+  img.alphaClear(BLUE, 0.5);
+  check("alphaClear leaves an opaque pixel alone",
+        pixel(img.pixels, 4, 0, 0).toString(), GREEN.toString());
+  const clear = Image.colour(4, 4, BLANK);
+  clear.alphaClear(BLUE, 0.5);
+  check("and fills a transparent one in",
+        pixel(clear.pixels, 4, 0, 0).toString(), BLUE.toString());
+  clear.unload();
+
+  // A round trip through a file format, in memory, which is the path a
+  // program sending an image somewhere takes.
+  const source = Image.checked(8, 8, 2, 2, RED, BLUE);
+  const png = source.encode(".png");
+  check("an image encodes to something", `${png.length > 8}`, "true");
+  check("with a PNG signature", `${png[1]},${png[2]},${png[3]}`, "80,78,71");
+  const back = Image.fromMemory(".png", png);
+  check("and decodes to the same size", `${back.width}x${back.height}`, "8x8");
+  check("and the same pixels",
+        pixel(back.pixels, 8, 1, 1).toString(), RED.toString());
+  back.unload();
+  source.unload();
+  img.unload();
+}
+
+// ================================================================ the audio
+//
+// A `Wave` is samples in ordinary memory and needs no device, so the decoding
+// is checked always. Everything below it needs one, and a machine without an
+// audio device skips rather than fails, for the reason the display guard in
+// `golden.sh` gives.
+
+{
+  const samples = new Int16Array(1000);
+  for (let i = 0; i < samples.length; i++) {
+    samples[i] = Math.round(Math.sin((i / 40) * Math.PI * 2) * 20000);
+  }
+  const w = Wave.fromMemory(".wav", wav(samples, 22050, 1));
+  check("a wave written here decodes", `${w.frameCount}`, "1000");
+  check("at the rate it was written", `${w.sampleRate}`, "22050");
+  check("with the channels it was written", `${w.channels}`, "1");
+  // Back out as floats in [-1, 1], which is the other direction of the same
+  // marshalling: 20000 of 32767 is 0.61.
+  const back = w.samples;
+  check("and its samples come back as floats",
+        `${back.length}`, "1000");
+  check("scaled into minus one to one",
+        `${Math.abs(back[10]! - samples[10]! / 32767) < 1e-3}`, "true");
+
+  const stereo = Wave.fromMemory(".wav", wav(new Int16Array(400), 44100, 2));
+  check("a stereo wave is half as many frames as samples",
+        `${stereo.frameCount}`, "200");
+  stereo.unload();
+  w.unload();
+}
+
+{
+  let device = "";
+  try {
+    audio.open();
+  } catch (e) {
+    device = (e as Error).message;
+  }
+  if (device !== "") {
+    console.log(`      no audio device, skipping the rest: ${device}`);
+  } else {
+    const samples = new Int16Array(2205);
+    for (let i = 0; i < samples.length; i++) {
+      samples[i] = Math.round(Math.sin((i / 50) * Math.PI * 2) * 12000);
+    }
+    const w = Wave.fromMemory(".wav", wav(samples, 22050, 1));
+    const sound = w.toSound();
+    // Not 2205: `LoadSoundFromWave` resamples to whatever the device runs at,
+    // so the frame count is the device's and not the file's. What survives is
+    // the duration, which is what a program actually asks about.
+    check("a sound loads from a wave", `${sound.frameCount > 0}`, "true");
+    check("and lasts as long as the wave did",
+          `${Math.abs(sound.frameCount / 48000 - 0.1) < 0.02
+             || Math.abs(sound.frameCount / 44100 - 0.1) < 0.02}`, "true");
+    check("and is not playing before it is played", `${sound.playing}`, "false");
+    sound.play({ volume: 0 });
+    check("and is playing after", `${sound.playing}`, "true");
+    sound.stop();
+    check("and stops", `${sound.playing}`, "false");
+
+    // An alias shares the samples and has its own voice, which is what plays
+    // the same footstep six times at once without six copies of it. Unloading
+    // it must give back the voice and not the samples: this whole block
+    // aborting on a double free is what says it did.
+    const other = sound.alias();
+    check("an alias is the same length", `${other.frameCount}`, `${sound.frameCount}`);
+    check("and knows it shares its samples", `${other.shared}`, "true");
+    check("where the sound it came from does not", `${sound.shared}`, "false");
+    other.unload();
+
+    // The stream, which is the pull-shaped replacement for the audio callback
+    // this binding refuses. Silence, because a gate should not make a noise.
+    const s = Stream.create(22050, 16, 1);
+    check("a stream is not playing before it is", `${s.playing}`, "false");
+    s.play();
+    check("and is after", `${s.playing}`, "true");
+    const chunk = new Int16Array(512);
+    s.write(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.length * 2),
+            chunk.length);
+    check("and takes a chunk without complaining", `${s.playing}`, "true");
+    s.stop();
+    s.unload();
+
+    // Music, which is decoded as it plays and needs `update` every frame.
+    const music = Music.fromMemory(".wav", wav(samples, 22050, 1));
+    check("music knows how long it is", `${music.length.toFixed(1)}`, "0.1");
+    music.play({ volume: 0 });
+    music.update();
+    check("and plays", `${music.playing}`, "true");
+    music.stop();
+    music.unload();
+
+    sound.unload();
+    w.unload();
+    audio.close();
+  }
 }
 
 // ------------------------------------------------------------- the ui text
