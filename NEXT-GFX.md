@@ -208,4 +208,7 @@ default build is sized for a demo.
   program that asks for X11, and that is what this does today.
 - **Named function expressions.** `const f = function again() { ... again() }`
   does not bind its own name, and the error says `number` is not callable
-  rather than naming the construct.
+  rather than naming the construct, which the contract asks for.
+- **A builtin member as a value.** `[1, -2].map(Math.abs)` is refused:
+  `Math.abs` is a row in a table and has no closure form, so it cannot be
+  passed. An arrow around it works and says nothing about why.

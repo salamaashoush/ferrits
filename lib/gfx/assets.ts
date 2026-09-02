@@ -16,9 +16,6 @@ import * as txt from "./raw/text";
 import * as core from "./raw/core";
 import * as gl from "./raw/gl";
 import * as T from "./raw/types";
-// By name as well as through the namespace: a static reached through a
-// namespace alias is not a call this compiler makes, and it says so.
-import { Image as RawImage, Font as RawFont } from "./raw/types";
 import { Color, Rectangle, Vector2, WHITE } from "./math";
 
 export interface DrawTextureOptions {
@@ -358,13 +355,13 @@ export class Font {
     const padding = opts.padding ?? 4;
     const atlas = txt.genImageFontAtlas(glyphs, count[0]!, fontSize, padding,
                                         opts.packMethod ?? 0, recs);
-    const image = new Image(RawImage.of(atlas));
+    const image = new Image(T.Image.of(atlas));
     const texture = Texture.fromImage(image);
     image.unload();
     // `genImageFontAtlas` reports the rectangle array as its two 32-bit halves,
     // a pointer not fitting in one; `makeFont` puts them back together.
     const recsPtr = (recs[1]! >>> 0) * 4294967296 + (recs[0]! >>> 0);
-    return new Font(RawFont.of(txt.makeFont(
+    return new Font(T.Font.of(txt.makeFont(
       fontSize, count[0]!, padding, texture.raw.id, texture.raw.width,
       texture.raw.height, texture.raw.mipmaps, texture.raw.format,
       recsPtr, glyphs)));

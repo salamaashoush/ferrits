@@ -267,6 +267,22 @@ impl<'a> Builder<'a> {
     /// The class an expression names, when it is the class itself rather than
     /// an instance of one.
     pub(in crate::build) fn class_value(&self, e: &Expression<'_>) -> Option<String> {
+        // `T.Image.of(...)` after `import * as T`, resolved the way the checker
+        // resolved it: the class a namespace reaches is the class importing it
+        // by name would have bound, and every static lookup is keyed on that.
+        if let Expression::StaticMemberExpression(m) = e {
+            let Expression::Identifier(ns) = &m.object else { return None };
+            let f = self
+                .sym_of_ref(ns)
+                .and_then(|s| self.a.namespaces.get(&s).copied())
+                .and_then(|d| match d {
+                    crate::loader::Dep::File(f) => Some(f),
+                    _ => None,
+                })?;
+            return self.a.exports[f as usize]
+                .get(m.property.name.as_str())
+                .and_then(|x| x.class.clone());
+        }
         let Expression::Identifier(id) = e else { return None };
         if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
             return None;
