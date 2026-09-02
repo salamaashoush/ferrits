@@ -519,7 +519,7 @@ impl<'a> Infer<'a> {
                     Some(t) => t.clone(),
                     None => {
                         self.err(t.span, "`this` outside a method");
-                        Ty::Num
+                        Ty::Error
                     }
                 }
             }
@@ -545,7 +545,7 @@ impl<'a> Infer<'a> {
                 }
                 ChainElement::PrivateFieldExpression(p) => {
                     self.err(p.span, "private fields are not supported");
-                    Ty::Num
+                    Ty::Error
                 }
             },
             Expression::AwaitExpression(a) => {
@@ -623,7 +623,7 @@ impl<'a> Infer<'a> {
                         Some((_, f)) => f.ty,
                         None => {
                             self.err(p.span, format!("`{cls}` has no static `{name}`"));
-                            Ty::Num
+                            Ty::Error
                         }
                     };
                 }
@@ -940,7 +940,11 @@ impl<'a> Infer<'a> {
                         let ok = (target.is_num() && got.is_num())
                             || (target == Ty::Str
                                 && a.operator == AssignmentOperator::Addition
-                                && !matches!(got, Ty::Array(_) | Ty::Class(_) | Ty::Void));
+                                && !matches!(got, Ty::Array(_) | Ty::Class(_) | Ty::Void))
+                            // A side already refused says nothing about what
+                            // the operator may do with it.
+                            || target.inner() == &Ty::Error
+                            || got.inner() == &Ty::Error;
                         if !ok {
                             self.err(
                                 a.span,
@@ -968,6 +972,7 @@ impl<'a> Infer<'a> {
                         if a.operator == AssignmentOperator::LogicalNullish
                             && !target.is_opt()
                             && target != Ty::Unknown
+                            && target.inner() != &Ty::Error
                         {
                             self.err(a.span, format!("`{target}` is never nullish, so `??=` never stores"));
                         }
@@ -979,8 +984,12 @@ impl<'a> Infer<'a> {
             }
             Expression::UpdateExpression(u) => {
                 let t = self.tc_simple_target(&u.argument);
+                if t.inner() == &Ty::Error {
+                    return Ty::Error;
+                }
                 if !t.is_num() {
                     self.err(u.span, format!("`++`/`--` needs a number, found `{}`", self.a.show(&t)));
+                    return Ty::Error;
                 }
                 Ty::Num
             }
@@ -1063,7 +1072,7 @@ impl<'a> Infer<'a> {
                                         ", which has no `[Symbol.iterator]`"
                                     };
                                     self.err(sp.span, format!("cannot spread a `{c}`{why}"));
-                                    Ty::Num
+                                    Ty::Error
                                 }
                             },
                             // An async generator hands over a promise per
@@ -1082,7 +1091,7 @@ impl<'a> Infer<'a> {
                             }
                             other => {
                                 self.err(sp.span, format!("cannot spread a `{}`", self.a.show(other)));
-                                Ty::Num
+                                Ty::Error
                             }
                         };
                         match &inferred {
@@ -1408,7 +1417,7 @@ impl<'a> Infer<'a> {
                         self.err(other.span(), "this expression is outside the supported subset")
                     }
                 }
-                Ty::Num
+                Ty::Error
             }
         }
     }
@@ -1534,6 +1543,7 @@ impl<'a> Infer<'a> {
                         b.span,
                         format!("operator `{}` is not defined for `{l}` and `{r}`", b.operator.as_str()),
                     );
+                    return Ty::Error;
                 }
                 Ty::Num
             }
@@ -1559,6 +1569,7 @@ impl<'a> Infer<'a> {
             | B::ShiftRightZeroFill => {
                 if !l.is_num() || !r.is_num() {
                     self.err(b.span, format!("bitwise operators need numbers, found `{l}` and `{r}`"));
+                    return Ty::Error;
                 }
                 Ty::Num
             }
@@ -1662,7 +1673,7 @@ impl<'a> Infer<'a> {
             }
             op => {
                 self.err(b.span, format!("operator `{}` is not supported", op.as_str()));
-                Ty::Num
+                Ty::Error
             }
         }
     }
@@ -1783,7 +1794,7 @@ impl<'a> Infer<'a> {
                         Some((_, f)) => f.ty,
                         None => {
                             self.err(p.span, format!("`{cls}` has no static `{name}`"));
-                            Ty::Num
+                            Ty::Error
                         }
                     };
                 }
@@ -1806,13 +1817,13 @@ impl<'a> Infer<'a> {
                     other => {
                         let o = self.a.show(&other);
                         self.err(m.span, format!("cannot index into `{o}`"));
-                        Ty::Num
+                        Ty::Error
                     }
                 }
             }
             other => {
                 self.err(other.span(), "unsupported assignment target");
-                Ty::Num
+                Ty::Error
             }
         }
     }
@@ -1843,7 +1854,7 @@ impl<'a> Infer<'a> {
                         Some((_, f)) => f.ty,
                         None => {
                             self.err(p.span, format!("`{cls}` has no static `{name}`"));
-                            Ty::Num
+                            Ty::Error
                         }
                     };
                 }
@@ -1863,7 +1874,7 @@ impl<'a> Infer<'a> {
             }
             other => {
                 self.err(other.span(), "unsupported assignment target");
-                Ty::Num
+                Ty::Error
             }
         }
     }
@@ -1984,7 +1995,7 @@ impl<'a> Infer<'a> {
             return (entry.ret)(&Ty::Void);
         }
         self.err(span, format!("`{class}` has no static `{prop}`"));
-        Ty::Num
+        Ty::Error
     }
 
 
@@ -2059,7 +2070,7 @@ impl<'a> Infer<'a> {
         };
         let Some(base) = self.a.classes.get(&cls).and_then(|ci| ci.base.clone()) else {
             self.err(m.span, format!("`{cls}` has no base class"));
-            return Ty::Num;
+            return Ty::Error;
         };
         if let Some(g) = self.a.classes[&base].getters.get(prop) {
             return g.ret.clone();
@@ -2072,10 +2083,10 @@ impl<'a> Infer<'a> {
                      instance, so it is not there. Write `this.{prop}`, which is the same slot"
                 ),
             );
-            return Ty::Num;
+            return Ty::Error;
         }
         self.err(m.span, format!("`{base}` has no readable `{prop}`"));
-        Ty::Num
+        Ty::Error
     }
 
     fn tc_static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
@@ -2132,7 +2143,7 @@ impl<'a> Infer<'a> {
                 Some(EnumVal::Str(_)) => Ty::Str,
                 None => {
                     self.err(m.span, format!("`{e}` has no member `{prop}`"));
-                    Ty::Num
+                    Ty::Error
                 }
             };
         }
@@ -2147,7 +2158,7 @@ impl<'a> Infer<'a> {
                     }
                     _ => {
                         self.err(m.span, format!("`Math.{prop}` is not supported"));
-                        Ty::Num
+                        Ty::Error
                     }
                 };
             }
@@ -2157,7 +2168,7 @@ impl<'a> Infer<'a> {
                     | "EPSILON" | "POSITIVE_INFINITY" | "NEGATIVE_INFINITY" | "NaN" => Ty::Num,
                     _ => {
                         self.err(m.span, format!("`Number.{prop}` is not supported"));
-                        Ty::Num
+                        Ty::Error
                     }
                 };
             }
@@ -2196,7 +2207,7 @@ impl<'a> Infer<'a> {
                     Some(EnumVal::Str(_)) => Ty::Str,
                     None => {
                         self.err(m.span, format!("`{e}` has no member `{name}`"));
-                        Ty::Num
+                        Ty::Error
                     }
                 };
             }
@@ -2354,7 +2365,7 @@ impl<'a> Infer<'a> {
                     }
                     _ => {
                         self.err(m.span, "a tuple index must be a literal in range");
-                        Ty::Num
+                        Ty::Error
                     }
                 }
             }
@@ -2461,7 +2472,7 @@ impl<'a> Infer<'a> {
                     None => {
                         let n = sh.name.clone().unwrap_or_else(|| "object".into());
                         self.err(m_span, format!("`{n}` has no property `{prop}`"));
-                        Ty::Num
+                        Ty::Error
                     }
                 }
             }
@@ -2572,7 +2583,7 @@ impl<'a> Infer<'a> {
                     }
                     None => {
                         self.err(m_span, format!("`{c}` has no property `{prop}`"));
-                        Ty::Num
+                        Ty::Error
                     }
                 }
             }
@@ -2606,7 +2617,7 @@ impl<'a> Infer<'a> {
             (Ty::Error, _) => Ty::Error,
             (t, _) => {
                 self.err(m_span, format!("`{}` has no property `{prop}`", self.a.show(t)));
-                Ty::Num
+                Ty::Error
             }
         }
     }

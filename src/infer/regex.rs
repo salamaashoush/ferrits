@@ -40,7 +40,7 @@ impl<'a> Infer<'a> {
                 }
                 other => {
                     self.err(span, format!("`RegExp` has no method `{}` here", other));
-                    Ty::Num
+                    Ty::Error
                 }
             });
         }

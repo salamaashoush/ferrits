@@ -1545,6 +1545,9 @@ impl<'a> Infer<'a> {
                 }
             },
             other => {
+                if other.refused() {
+                    return Ty::Error;
+                }
                 self.err(span, format!("`{}` is not a set of property names", self.a.show(other)));
                 Ty::Never
             }
@@ -3422,9 +3425,12 @@ impl<'a> Infer<'a> {
                         );
                         Ty::Never
                     }
+                    // A construct already refused answers itself, so `keyof`
+                    // of one is not a second thing to say about it.
+                    Ty::Error => Ty::Error,
                     other => {
                         self.err(o.span, format!("`keyof` needs an object, got `{}`", self.a.show(other)));
-                        Ty::Never
+                        Ty::Error
                     }
                 }
             }

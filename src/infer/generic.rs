@@ -360,6 +360,18 @@ impl<'a> Infer<'a> {
         let quiet = std::mem::replace(&mut self.quiet, true);
         let got: Vec<Ty> = args.iter().map(|e| self.tc_expr(e, None)).collect();
         self.quiet = quiet;
+        // A hintless pass is exactly where an unannotated lambda parameter has
+        // nothing to be, so its type is the recovery, and the recovery is
+        // assignable in both directions. Letting one take part would match the
+        // first signature every time and compile the body against a promise
+        // the call never made: `run("plain", (t) => ...)` over a set whose
+        // first member takes `(t: Ctx) => void` answered `void` inside the
+        // implementation, where the implementation's own annotation says
+        // `void | Promise<void>`. Which signature a call means is a question
+        // an argument already refused cannot answer.
+        if got.iter().any(Ty::refused) {
+            return None;
+        }
         let picked = overloads.iter().find(|o| {
             got.len() >= o.min_args
                 && got.len() <= o.params.len()

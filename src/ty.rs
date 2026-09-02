@@ -1097,6 +1097,127 @@ impl Ty {
     }
 
     /// Whether a value of type `self` can be used where `want` is expected.
+    /// Whether a refusal is standing anywhere inside this type.
+    ///
+    /// `Ty::Error` absorbs, and it has to absorb through whatever carries it or
+    /// it is not the recovery type it claims to be: the point of it is that a
+    /// construct refused once is not refused again under a name nobody wrote.
+    ///
+    /// The leaf arm is spelled out rather than left to `_` on purpose. A new
+    /// variant that carries a type is a compile error here, which is what stops
+    /// this quietly answering `false` for it the way five earlier readers of
+    /// the builtin table each did.
+    pub fn refused(&self) -> bool {
+        match self {
+            Ty::Error => true,
+            Ty::Array(t)
+            | Ty::Opt(t, _)
+            | Ty::Dict(t)
+            | Ty::Set(t)
+            | Ty::Promise(t)
+            | Ty::Iter(t)
+            | Ty::Gen(t)
+            | Ty::AsyncGen(t)
+            | Ty::AsyncLocalStorage(t)
+            | Ty::Channel(t)
+            | Ty::TracingChannel(t)
+            | Ty::ReadableStream(t)
+            | Ty::StreamReader(t)
+            | Ty::StreamController(t)
+            | Ty::WritableStream(t)
+            | Ty::StreamWriter(t)
+            | Ty::TransformController(t)
+            | Ty::Awaitable(t)
+            | Ty::Group(t) => t.refused(),
+            Ty::Map(k, v) | Ty::TransformStream(k, v) => k.refused() || v.refused(),
+            Ty::Tuple(ts) => ts.iter().any(Ty::refused),
+            Ty::Fn(f) => f.ret.refused() || f.params.iter().any(Ty::refused),
+            Ty::Num
+            | Ty::BigInt
+            | Ty::Bool
+            | Ty::Str
+            | Ty::Void
+            | Ty::Null
+            | Ty::Undef
+            | Ty::Never
+            | Ty::TypedArray(_)
+            | Ty::ArrayBuffer
+            | Ty::DataView
+            | Ty::Class(_)
+            | Ty::Shape(_)
+            | Ty::Iface(_)
+            | Ty::StrLit(_)
+            | Ty::BoolLit(_)
+            | Ty::StrSet(_)
+            | Ty::NumSet(_)
+            | Ty::Union(_)
+            | Ty::Sum(_)
+            | Ty::Unknown
+            | Ty::Described
+            | Ty::Regex
+            | Ty::MatchResult
+            | Ty::RegExp
+            | Ty::Wasi
+            | Ty::Readline
+            | Ty::Hash
+            | Ty::Hmac
+            | Ty::Cipher
+            | Ty::Decipher
+            | Ty::TlsSocket
+            | Ty::TlsServer
+            | Ty::SecureContext
+            | Ty::ClientRequest
+            | Ty::Zlib
+            | Ty::CryptoKey
+            | Ty::KeyObject
+            | Ty::WasmMemory
+            | Ty::Console
+            | Ty::Stdio
+            | Ty::Date
+            | Ty::Stats
+            | Ty::Dirent
+            | Ty::FileHandle
+            | Ty::Socket
+            | Ty::Listener
+            | Ty::UdpSocket
+            | Ty::NetServer
+            | Ty::NetSocket
+            | Ty::HttpServer
+            | Ty::IncomingMessage
+            | Ty::ServerResponse
+            | Ty::DgramSocket
+            | Ty::Server
+            | Ty::Request
+            | Ty::Response
+            | Ty::Headers
+            | Ty::TextDecoder
+            | Ty::TextEncoder
+            | Ty::StringDecoder
+            | Ty::AsyncResource
+            | Ty::Timeout
+            | Ty::Blob
+            | Ty::WebSocket
+            | Ty::ServerSentEvents
+            | Ty::EventSource
+            | Ty::Event
+            | Ty::MessageEvent
+            | Ty::CloseEvent
+            | Ty::ErrorEvent
+            | Ty::CustomEvent
+            | Ty::EventTarget
+            | Ty::WsServer
+            | Ty::WritableController
+            | Ty::TextDecoderStream
+            | Ty::TextEncoderStream
+            | Ty::Url
+            | Ty::SearchParams
+            | Ty::Controller
+            | Ty::Http2Session
+            | Ty::Http2Server
+            | Ty::Signal => false,
+        }
+    }
+
     /// Deliberately narrow: no structural subtyping, no numeric widening.
     pub fn assignable_to(&self, want: &Ty) -> bool {
         if self == want || *self == Ty::Never {
@@ -1107,7 +1228,14 @@ impl Ty {
         // is an `any` for this reason: an error type that took part in the
         // lattice would report a second error at every use, naming a type
         // nobody wrote.
-        if *self == Ty::Error || *want == Ty::Error {
+        //
+        // Through whatever carries it, because that is where one arrives: a
+        // lambda whose parameters nothing could type is a function type of
+        // refusals, and an `async` body that answers one answers a promise of
+        // one. Reading only the top said `expected `Promise<<refused>>`, found
+        // `void``, which is the same cascade with the recovery type's own name
+        // in it.
+        if self.refused() || want.refused() {
             return true;
         }
         match (self, want) {

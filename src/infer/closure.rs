@@ -230,7 +230,7 @@ impl<'a> Infer<'a> {
                     Some(t) => t.clone(),
                     None => {
                         self.err(p.span, "cannot infer this parameter's type; annotate it");
-                        Ty::Num
+                        Ty::Error
                     }
                 },
             };

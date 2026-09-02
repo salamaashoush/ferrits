@@ -1257,7 +1257,7 @@ impl<'a> Infer<'a> {
                                     s.right.span(),
                                     format!("`for...of` cannot walk a `{c}`, {why}"),
                                 );
-                                Ty::Num
+                                Ty::Error
                             }
                         }
                     }
@@ -1270,7 +1270,7 @@ impl<'a> Infer<'a> {
                             s.right.span(),
                             format!("`for...of` needs an array, typed array, generator, iterator, set or string, got `{}`", self.a.show(other)),
                         );
-                        Ty::Num
+                        Ty::Error
                     }
                 };
                 // `for await (const v of xs)` waits on each element, so the
@@ -1555,7 +1555,7 @@ impl<'a> Infer<'a> {
                     Ty::Array(e) => (**e).clone().opt(),
                     other => {
                         self.err(ap.span, format!("cannot destructure a `{}` as an array", self.a.show(other)));
-                        Ty::Num
+                        Ty::Error
                     }
                 };
                 for el in ap.elements.iter().flatten() {
@@ -1662,7 +1662,7 @@ impl<'a> Infer<'a> {
                     (None, Some(e)) => self.tc_expr(e, None),
                     (None, None) => {
                         self.err(d.span, "a destructuring declaration needs an initializer");
-                        Ty::Num
+                        Ty::Error
                     }
                 };
                 self.bind_pattern(&d.id, ty, mutable);
@@ -1710,7 +1710,7 @@ impl<'a> Infer<'a> {
                 }
                 (None, None) => {
                     self.err(d.span, "declaration needs a type or an initializer");
-                    Ty::Num
+                    Ty::Error
                 }
             };
             if ty == Ty::Void {

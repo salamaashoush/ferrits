@@ -256,6 +256,9 @@ impl<'a> Infer<'a> {
                 members.iter().find_map(|m| self.json_unwritable(m, seen))
             }
             Ty::Undef => Some(UNDEFINED_JSON.into()),
+            // Whatever was refused was refused where it was written, and a
+            // second sentence here names a type nobody wrote.
+            Ty::Error => None,
             other => Some(format!("`JSON.stringify` of a {} is not written yet; the standard makes it `{{}}` or drops it, which is never what a program meant", self.a.show(other))),
         }
     }
@@ -1035,7 +1038,7 @@ impl<'a> Infer<'a> {
                             "`new Array` here cannot tell what it holds: write \
                              `new Array<number>(n)`, or annotate what it is assigned to",
                         );
-                        Ty::Num
+                        Ty::Error
                     }
                 },
             };
@@ -2451,7 +2454,7 @@ impl<'a> Infer<'a> {
             Ok(t) => t,
             Err(msg) => {
                 self.err(c.span, msg);
-                Ty::Num
+                Ty::Error
             }
         })
     }
@@ -2968,7 +2971,7 @@ impl<'a> Infer<'a> {
                             }
                             other => {
                                 self.err(e.span(), format!("`Array.from` cannot take a `{}`", self.a.show(other)));
-                                Ty::Num
+                                Ty::Error
                             }
                         };
                     }
@@ -4262,7 +4265,7 @@ impl<'a> Infer<'a> {
                     c.span,
                     "`taskGroup` needs its element type written out, as `taskGroup<number>(...)`: nothing here infers it from the body",
                 );
-                Ty::Num
+                Ty::Error
             }
         };
         let results = Ty::Array(Box::new(elem.clone()));
@@ -4320,7 +4323,7 @@ impl<'a> Infer<'a> {
             }
             _ => {
                 self.err(span, format!("`{}` has no method `{prop}`", self.a.show(recv)));
-                Ty::Num
+                Ty::Error
             }
         }
     }
