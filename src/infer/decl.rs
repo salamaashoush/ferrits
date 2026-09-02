@@ -2798,8 +2798,15 @@ impl<'a> Infer<'a> {
                     match &r.type_arguments {
                         Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
                         _ => {
+                            // `unknown` was tried here for the streams, whose
+                            // `lib.dom` declarations all default their
+                            // parameter to `any`. It resolves and then accepts
+                            // nothing: `new ReadableStream` carries `Uint8Array`
+                            // or `string` chunks here, so the annotation named a
+                            // type no value has and the refusal moved a line
+                            // later and stopped naming the construct.
                             me.err(r.span, format!("`{n}` needs a type argument"));
-                            Ty::Num
+                            Ty::Error
                         }
                     }
                 };
