@@ -4,6 +4,32 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use super::*;
 
+use oxc_ast_visit::Visit;
+
+/// Every symbol a subtree names.
+///
+/// Inside a closure that is exactly what it captures, which is why a mention
+/// there is an escape and `p.x` there is not the safe consumption it is
+/// everywhere else: what the closure keeps is `p`, and it keeps it for as long
+/// as the closure lives rather than for as long as the statement does.
+struct Mentions<'x, 'a> {
+    sem: &'x Semantic<'a>,
+    /// This file's symbol numbering shifted into the program's, the same
+    /// shift `sym_of` applies, because the candidate table is keyed on it.
+    base: usize,
+    seen: Vec<SymbolId>,
+}
+
+impl<'a> Visit<'a> for Mentions<'_, 'a> {
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        if let Some(rid) = it.reference_id.get() {
+            if let Some(s) = self.sem.scoping().get_reference(rid).symbol_id() {
+                self.seen.push(SymbolId::from_usize(s.index() + self.base));
+            }
+        }
+    }
+}
+
 impl<'a> Infer<'a> {
     /// A `const p = new C(...)` whose every use is a field access cannot outlive
     /// its frame, so it becomes an `alloca` and SROA usually deletes it
@@ -57,9 +83,15 @@ impl<'a> Infer<'a> {
             self.scan_escapes(s, &cands, &mut escaped);
         }
         for (sym, node) in cands {
-            if !escaped.contains(&sym) {
-                self.a.stack_new.insert(node);
+            // A binding read from inside any function becomes a module global,
+            // and a module global outlives every frame and is never dropped.
+            // So it is not only that the pointer would dangle: what it holds
+            // would never be released either, which is what a leak of one
+            // array under an object that was never allocated looks like.
+            if escaped.contains(&sym) || self.a.captured.contains(&sym) {
+                continue;
             }
+            self.a.stack_new.insert(node);
         }
     }
 
@@ -125,6 +157,11 @@ impl<'a> Infer<'a> {
                 }
             }
             Statement::ExpressionStatement(e) => self.esc_expr(&e.expression, cands, out),
+            Statement::FunctionDeclaration(f) => {
+                if let Some(b) = &f.body {
+                    self.esc_mentions(cands, out, |m| m.visit_function_body(b));
+                }
+            }
             Statement::ReturnStatement(r) => {
                 if let Some(e) = &r.argument {
                     self.esc_expr(e, cands, out);
@@ -171,6 +208,29 @@ impl<'a> Infer<'a> {
                 self.scan_escapes(&f.body, cands, out);
             }
             _ => {}
+        }
+    }
+
+    /// Every candidate a nested body names, marked as escaping.
+    fn esc_mentions(
+        &self,
+        cands: &HashMap<SymbolId, NodeId>,
+        out: &mut HashSet<SymbolId>,
+        walk: impl FnOnce(&mut Mentions<'_, 'a>),
+    ) {
+        let mut m = Mentions {
+            sem: self.sem(),
+            base: self.graph.unit(self.file).sym_base,
+            seen: Vec::new(),
+        };
+        walk(&mut m);
+        for s in m.seen {
+            // An imported binding and the one it was exported from are one
+            // variable, the same way `sym_of` reads them.
+            let g = self.a.alias.get(&s).copied().unwrap_or(s);
+            if cands.contains_key(&g) {
+                out.insert(g);
+            }
         }
     }
 
@@ -241,6 +301,25 @@ impl<'a> Infer<'a> {
                 self.esc_expr(&c.test, cands, out);
                 self.esc_expr(&c.consequent, cands, out);
                 self.esc_expr(&c.alternate, cands, out);
+            }
+            // A lambda outlives the statement that wrote it, so what it names
+            // it keeps. Nothing below distinguishes a read from a write or a
+            // field access from the object: all three mean the closure holds
+            // the binding, and a stack slot cannot survive that.
+            Expression::ArrowFunctionExpression(f) => match &f.body {
+                ArrowFunctionBody::FunctionBody(b) => {
+                    self.esc_mentions(cands, out, |m| m.visit_function_body(b));
+                }
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        self.esc_mentions(cands, out, |m| m.visit_expression(e));
+                    }
+                }
+            },
+            Expression::FunctionExpression(f) => {
+                if let Some(b) = &f.body {
+                    self.esc_mentions(cands, out, |m| m.visit_function_body(b));
+                }
             }
             Expression::UnaryExpression(u) => self.esc_expr(&u.argument, cands, out),
             Expression::UpdateExpression(_) => {}

@@ -82,3 +82,35 @@ let inner = 10;
 const bump = (): number => inner++;
 const raise = (): number => ++inner;
 console.log(bump(), raise(), inner);
+
+// A `const` whose every use is a field access can live in the frame rather
+// than on the heap, which is what makes a small object cost nothing. A closure
+// is what takes that away, and used not to: what a lambda names it keeps, so
+// an object read inside one outlives the statement that built it. Reading it
+// after the frame returned was a read of freed memory, and the object never
+// being allocated is why what leaked was the array under it rather than the
+// object itself.
+class Held {
+  parts: string[];
+  n: number;
+  constructor(n: number) {
+    this.parts = ["p", `${n}`];
+    this.n = n;
+  }
+}
+
+function keeps(): () => string {
+  const p = new Held(3);
+  return (): string => `${p.n}:${p.parts.join("")}`;
+}
+console.log(keeps()());
+
+// The same binding written at the top of a file, which every function can
+// reach without capturing anything: it becomes a module global, and a module
+// global outlives every frame and is never dropped, so what it holds has to be
+// on the heap or its fields are never released at all.
+const origin = new Held(7);
+function readsOrigin(): string {
+  return `${origin.n}/${origin.parts.length}`;
+}
+console.log(readsOrigin());
