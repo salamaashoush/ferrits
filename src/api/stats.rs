@@ -7,8 +7,8 @@
 //! this file and `runtime/fs.c`, which is why they are named on both sides.
 //!
 //! `atime`, `mtime`, `ctime` and `birthtime` are the same instants as the
-//! `*Ms` fields wrapped in a `Date`, and are declared and not built for that
-//! reason: the wrapper is the only part missing.
+//! `*Ms` fields wrapped in a `Date`, which is the one pair of calls here that
+//! is not a single helper.
 
 use super::*;
 
@@ -25,10 +25,13 @@ const RDEV: i64 = 6;
 const SIZE: i64 = 7;
 const BLKSIZE: i64 = 8;
 const BLOCKS: i64 = 9;
-const ATIME_MS: i64 = 10;
-const MTIME_MS: i64 = 11;
-const CTIME_MS: i64 = 12;
-const BIRTHTIME_MS: i64 = 13;
+// Public because `src/build/lower/stats.rs` names the same four for the
+// `Date` half of them, and one of the two spelling an index of its own is the
+// disagreement this table exists to prevent.
+pub const ATIME_MS: i64 = 10;
+pub const MTIME_MS: i64 = 11;
+pub const CTIME_MS: i64 = 12;
+pub const BIRTHTIME_MS: i64 = 13;
 
 // POSIX's `S_IFMT` kinds. They are the same numbers on every platform this
 // builds for, which is why they can be constants in a table rather than
@@ -71,14 +74,21 @@ members! {
         fn isBlockDevice() -> Bool =
             Lower::Rt("ts_stats_mode_is", &[Recv, Const(I(IFBLK))]);
 
-        // The same instants as the `*Ms` fields, wrapped in a `Date`, and in
-        // node 26 also in a `Temporal.Instant`. Declared so the gap is a
-        // sentence naming the member rather than a property that silently is
-        // not there.
-        prop atime() -> Num = Lower::Todo;
-        prop mtime() -> Num = Lower::Todo;
-        prop ctime() -> Num = Lower::Todo;
-        prop birthtime() -> Num = Lower::Todo;
+        // The same instants as the `*Ms` fields, wrapped in a `Date`. Two
+        // calls rather than a helper: the milliseconds are already there and
+        // `ts_date_new` is already the wrapper, which is control flow and so a
+        // `CustomProp`.
+        prop atime() -> Date =
+            Lower::CustomProp(crate::build::lower::stats::atime);
+        prop mtime() -> Date =
+            Lower::CustomProp(crate::build::lower::stats::mtime);
+        prop ctime() -> Date =
+            Lower::CustomProp(crate::build::lower::stats::ctime);
+        prop birthtime() -> Date =
+            Lower::CustomProp(crate::build::lower::stats::birthtime);
+        // Node 26 answers these as a `Temporal.Instant`, which is a surface
+        // this compiler does not have: `src/api/temporal.rs` is the whole of
+        // it and every member there is declared and not built.
         prop atimeInstant() -> Num = Lower::Todo;
         prop mtimeInstant() -> Num = Lower::Todo;
         prop ctimeInstant() -> Num = Lower::Todo;

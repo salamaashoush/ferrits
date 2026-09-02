@@ -201,6 +201,15 @@ fs.fchmodSync(dfd, 0o604);
 fs.futimesSync(dfd, 5000, 6000);
 const dst = fs.fstatSync(dfd);
 console.log((dst.mode & 0o777).toString(8), dst.mtimeMs, dst.atimeMs);
+// The four instants, which are the `*Ms` fields rounded to the millisecond and
+// wrapped. `futimesSync` above set two of them, so those two are a fixed
+// string; the other two are whenever this ran and are pinned against their own
+// number instead.
+console.log(dst.mtime.toISOString(), dst.atime.toISOString());
+console.log(
+  dst.ctime.getTime() === Math.round(dst.ctimeMs),
+  dst.birthtime.getTime() === Math.round(dst.birthtimeMs),
+);
 fs.fchownSync(dfd, dst.uid, dst.gid);
 fs.closeSync(dfd);
 fs.accessSync(join(base, "f.txt"), fs.constants.R_OK | fs.constants.W_OK);

@@ -738,7 +738,7 @@ mod reflect;
 mod regexp;
 mod set;
 mod dirent;
-mod stats;
+pub mod stats;
 mod stdio;
 mod stream;
 mod string;
