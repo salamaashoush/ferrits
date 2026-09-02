@@ -150,6 +150,48 @@ so the shape a versioned bounds check needs is there.
 - **The class surface.** Everything in `examples/conformance/class_surface.ts`,
   and now `generic_classes.ts` and `function_values.ts` beside it.
 
+## What `= any` on a constrained parameter means
+
+`any` is refused outright and README's wall #1 says why. What was never settled
+is the case where `any` is not a value at all: a generic *default*.
+
+Hono declares 58 of them in the 31 files `new Hono()` reaches, and 57 carry a
+constraint:
+
+```ts
+export type Handler<
+  E extends Env = any,
+  P extends string = any,
+  I extends Input = BlankInput,
+  R extends HandlerResponse<any> = any,
+> = (c: Context<E, P, I>, next: Next) => R
+```
+
+`E extends Env = any` is a declaration declining to repeat itself. The most
+general type it accepts is `Env`, and there is no other candidate: `any`
+satisfies the constraint in `tsc` only because it satisfies every constraint.
+So the default is read as the constraint, which is what
+`instantiate`'s existing arm already did for `CommandDef<any>` written at a
+use. The two are now one rule said in two places.
+
+This cannot be a divergence in the direction that matters. `tsc` lets a value
+of type `any` past every test, so reading it as the constraint only ever
+refuses programs `tsc` accepts, never accepts one it rejects. A program that
+wanted the looser reading gets a compile error naming the operation it did,
+which is the contract.
+
+**Unconstrained is still refused.** `T = any` with nothing to fall back to has
+no tightest type and stays the error it was, pointing at `unknown`. One of
+Hono's 58 is this shape.
+
+Measured: the errors from `new Hono()` went from 6 `any` refusals to 1, and
+what they were hiding is recursive conditional types, `object`, `string & {}`
+and the web types. None of those is `any` and none of them needs boxing, which
+is what the option to bound `any` at run time was reserved for. It stays
+unbuilt and unneeded here.
+
+`examples/types/g_default_any_constrained.ts` pins it.
+
 ## Traps
 
 **The API surface is one table.** A generic instantiation is not a member and

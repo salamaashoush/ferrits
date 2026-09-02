@@ -1829,6 +1829,15 @@ impl<'a> Infer<'a> {
                     in_scope(self, c, &out)
                 }
                 (Some(w), _, _) => self.resolve(w),
+                // The same thing said as a default rather than at a use.
+                // `E extends Env = any` is a declaration declining to repeat
+                // itself, and what it declines to repeat is `Env`: no other
+                // type both satisfies the constraint and is more general.
+                // Reading it that way only ever refuses more than `tsc`, which
+                // lets `any` past every test, so it cannot accept a program
+                // `tsc` rejects. 57 of the 58 such defaults Hono reaches are
+                // this shape.
+                (None, Some(TSType::TSAnyKeyword(_)), Some(c)) => in_scope(self, c, &out),
                 (None, Some(d), _) => in_scope(self, d, &out),
                 (None, None, Some(c)) => in_scope(self, c, &out),
                 (None, None, None) => {
