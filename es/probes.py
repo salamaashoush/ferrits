@@ -113,6 +113,20 @@ ARGS["Uint8Array.prototype"] = ['"AAAA"', "0", "1"]
 
 DEFAULT_ARGS = ["1", "2", "3"]
 
+# The members whose argument no palette can guess and no error message names.
+#
+# The loop below rewrites a probe from the compiler's own `expected` message,
+# which works wherever the refusal is about a type. It cannot work where the
+# refusal is about a shape: `Iterator.zip` reads its sources off the argument
+# as it is written, so what it says is that it needs them rather than what one
+# would be, and the palette's `[1, 2].values()` is what `concat` wants rather
+# than what this does. Left to the loop, two built members read as `unclear`,
+# which is the same wrong answer the unannotated regexp probe used to give.
+EXACT = {
+    ("Iterator", "zip"): ['[[1, 2], ["a", "b"]]'],
+    ("Iterator", "zipKeyed"): ['({ n: [1, 2], s: ["a", "b"] })'],
+}
+
 # An expression of each type the checker names in an `expected` message. What
 # the second round of a probe is written from.
 WITNESS = {
@@ -213,6 +227,10 @@ def call_sources(target, arglists):
 
 def first_round(surface, name, kind):
     """The candidate argument lists to try before reading any error."""
+    if kind != "value":
+        exact = EXACT.get((surface, name))
+        if exact is not None:
+            return [exact]
     palette = ARGS.get(surface, DEFAULT_ARGS)
     if kind == "value":
         return []

@@ -13,10 +13,10 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **309** built
-- **150** declared and refused by name
+- **318** built
+- **143** declared and refused by name
 - **10** refused, and not in the API table at all
-- **309** on a type that does not exist here
+- **307** on a type that does not exist here
 - **30** known to the checker, no probe could call them
 - 808 members in all
 
@@ -32,7 +32,7 @@ What no probe here can see is a member this compiler accepts and gets
 wrong. That is `./test.sh` and `./conformance.sh`, and it is why a member
 built for the first time needs an example beside it.
 
-## ES2026 — 13 of 16 built
+## ES2026 — 15 of 16 built
 
 ### Array.fromAsync — 0 of 1
 
@@ -46,10 +46,10 @@ built for the first time needs an example beside it.
 
 - `Iterator.concat` built
 
-### JSON.parse source text access — 0 of 2
+### JSON.parse source text access — 2 of 2
 
-- `JSON.rawJSON` declared
-- `JSON.isRawJSON` declared
+- `JSON.rawJSON` built
+- `JSON.isRawJSON` built
 
 ### Math.sumPrecise — 1 of 1
 
@@ -71,7 +71,7 @@ built for the first time needs an example beside it.
 - `WeakMap.prototype.getOrInsert` built
 - `WeakMap.prototype.getOrInsertComputed` built
 
-## ES2027 — 1 of 258 built
+## ES2027 — 3 of 258 built
 
 ### Atomics.pause — 1 of 1
 
@@ -91,14 +91,14 @@ built for the first time needs an example beside it.
 - `AsyncDisposableStack.prototype.defer` no-type
 - `AsyncDisposableStack.prototype.move` no-type
 - `AsyncDisposableStack.prototype.disposeAsync` no-type
-- `using` (written out) undeclared — computed method names are not supported, other than `[Symbol.iterator]` and `[Symbol.asyncIterator]`
-- `await using` (written out) undeclared — computed method names are not supported, other than `[Symbol.iterator]` and `[Symbol.asyncIterator]`
+- `using` (written out) built
+- `await using` (written out) declared — `await using` is declared and not built: its disposal is awaited, so a scope holding one suspends where it exits and every path out of it becomes a state the coroutine has to carry. `using` is built; a resource that closes asynchronously wants an explicit `await` for now
 - `new SuppressedError` (written out) declared — `SuppressedError` is declared but not implemented yet
 
-### Joint Iteration — 0 of 2
+### Joint Iteration — 2 of 2
 
-- `Iterator.zip` declared
-- `Iterator.zipKeyed` declared
+- `Iterator.zip` built
+- `Iterator.zipKeyed` built
 
 ### Temporal — 0 of 243
 
@@ -223,11 +223,9 @@ is not there yet, with the sentence the compiler answers with.
 
 - `BYTES_PER_ELEMENT` undeclared — `DataView.BYTES_PER_ELEMENT` is not supported
 
-### DataView.prototype — 23 built, 2 declared, 0 undeclared, 1 no type, 0 unclear
+### DataView.prototype — 25 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `getFloat16` declared — `DataView.prototype.getFloat16` is declared and not built yet
-- `setFloat16` declared — `DataView.prototype.setFloat16` is declared and not built yet
 
 ### Date — 2 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -295,13 +293,11 @@ is not there yet, with the sentence the compiler answers with.
 - `register` no-type — `FinalizationRegistry` is declared but not implemented yet
 - `unregister` no-type — `FinalizationRegistry` is declared but not implemented yet
 
-### Float16Array — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
+### Float16Array — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `BYTES_PER_ELEMENT` no-type — `Float16Array` is not defined. Did you mean `Float32Array`?
 
-### Float16Array.prototype — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
+### Float16Array.prototype — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `BYTES_PER_ELEMENT` no-type — unknown class `Float16Array`
 
 ### Float32Array — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -341,10 +337,8 @@ is not there yet, with the sentence the compiler answers with.
 ### Int8Array.prototype — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Iterator — 2 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
+### Iterator — 4 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `zip` declared — `Iterator.zip` is declared and not built yet
-- `zipKeyed` declared — `Iterator.zipKeyed` is declared and not built yet
 
 ### Iterator.prototype — 11 built, 4 declared, 0 undeclared, 3 no type, 0 unclear
 
@@ -356,11 +350,9 @@ is not there yet, with the sentence the compiler answers with.
 - `join` declared — `Iterator.prototype.join` is declared and not built yet
 - `windows` declared — `Iterator.prototype.windows` is declared and not built yet
 
-### JSON — 2 built, 2 declared, 0 undeclared, 0 no type, 1 unclear
+### JSON — 4 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
-- `isRawJSON` declared — `JSON.isRawJSON` is declared and not built yet
-- `rawJSON` declared — `JSON.rawJSON` is declared and not built yet
 
 ### Map — 0 built, 1 declared, 0 undeclared, 0 no type, 1 unclear
 
@@ -477,7 +469,7 @@ is not there yet, with the sentence the compiler answers with.
 - `multiline` no-type — `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 - `rightContext` no-type — `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 
-### RegExp.prototype — 11 built, 3 declared, 0 undeclared, 5 no type, 0 unclear
+### RegExp.prototype — 12 built, 2 declared, 0 undeclared, 5 no type, 0 unclear
 
 - `Symbol(Symbol.match)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.matchAll)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
@@ -485,7 +477,6 @@ is not there yet, with the sentence the compiler answers with.
 - `Symbol(Symbol.search)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.split)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `compile` declared — `RegExp.prototype.compile` is declared and not built: it replaces a regexp's pattern in place, and a pattern here is a matcher this compiler emitted at the call site rather than something the value carries; write a second literal where a second pattern is meant
-- `toString` declared — `RegExp.prototype.toString` is declared and not built yet
 - `unicodeSets` declared — `RegExp.prototype.unicodeSets` is declared and not built yet
 
 ### Set — 0 built, 0 declared, 0 undeclared, 0 no type, 1 unclear

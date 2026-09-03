@@ -435,6 +435,12 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`Iterator.zip` needs its sources");
     };
+    // The same peeling the checker does, and for the same reason: what is read
+    // is the argument as it is written.
+    let mut arg = arg;
+    while let Expression::ParenthesizedExpression(p) = arg {
+        arg = &p.expression;
+    }
     // The element each source contributes, in the order the step holds them.
     // The checker built the step out of exactly these, so reading it back is
     // what keeps the two halves saying the same thing.

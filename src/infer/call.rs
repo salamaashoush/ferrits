@@ -2313,6 +2313,10 @@ impl<'a> Infer<'a> {
             self.err(span, format!("`Iterator.{prop}` needs its sources"));
             return Ty::Error;
         };
+        // What is written rather than how it is bracketed: the sources are read
+        // off the syntax, so a pair of parentheses round them would otherwise
+        // hide the literal and leave a value nothing could count.
+        let arg = unparen(arg);
         // Each source typed on its own, which is the whole point of the arm:
         // a hint would join them and lose the position.
         let mut named: Vec<(String, Ty)> = Vec::new();
@@ -4764,4 +4768,16 @@ fn stream_not_built(name: &str) -> Option<&'static str> {
         }
         _ => return None,
     })
+}
+
+/// An expression with its parentheses taken off.
+///
+/// Only the arms that read an argument as it is written need this. Everything
+/// else forwards through `ParenthesizedExpression` on its way to the value, so
+/// the brackets never reach it.
+fn unparen<'a>(mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    while let Expression::ParenthesizedExpression(p) = e {
+        e = &p.expression;
+    }
+    e
 }
