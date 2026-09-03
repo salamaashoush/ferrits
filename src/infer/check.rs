@@ -992,6 +992,61 @@ impl<'a> Infer<'a> {
     /// type parameter being a layout per instantiation, and the disagreement
     /// is often several fields down. Naming the path is the only part of that
     /// a reader can act on.
+    /// Whether a type argument satisfies a type parameter's bound.
+    ///
+    /// Not `compatible`, and the difference is the whole reason this exists: a
+    /// constraint's body is monomorphised on the type that arrives, so the
+    /// bound asks for a *shape* and never for a slot the pointer can be reused
+    /// in. `string` satisfies `{ length: number }` and no `string` may sit in
+    /// a slot declared that way; `("a" | "b")[]` satisfies `string[]` and
+    /// assigning one would let a `string` be written into it.
+    ///
+    /// Deliberately three rules and not a second type checker. Each is a
+    /// probe in `examples/types/`: `unknown` asks for nothing, an array's
+    /// bound is its element's, and a structural bound is the members the
+    /// receiver has, wherever those come from. A receiver whose members are
+    /// the table's answers from the table, which is what makes `len("abc")`
+    /// work without `string` having a layout at all.
+    pub(super) fn satisfies_bound(&mut self, got: &Ty, want: &Ty, d: u32) -> bool {
+        // Deep enough is an answer of yes: a bound that recurses further than
+        // this is one nothing in the tree writes, and a false rejection is
+        // worse than a check that stops.
+        if d > 6 || self.compatible(got, want) {
+            return true;
+        }
+        match (got.inner(), want.inner()) {
+            // `unknown` and the table's `_` ask for nothing. `Boxed<any>` is
+            // what reaches here, `any` being an `unknown` said honestly.
+            (_, Ty::Unknown | Ty::Void) => true,
+            // An array's bound is its element's, which is TypeScript's own
+            // rule for one and is unsound for a slot and not for a bound.
+            (Ty::Array(g), Ty::Array(w)) => self.satisfies_bound(g, w, d + 1),
+            (_, Ty::Shape(wi) | Ty::Iface(wi)) => {
+                let Some(sh) = self.a.shapes.get(*wi as usize).cloned() else { return false };
+                sh.fields.iter().all(|f| match self.member_for_bound(got, &f.name) {
+                    Some(t) => self.satisfies_bound(&t, &f.ty, d + 1),
+                    None => f.ty.is_opt(),
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// The type of one member of a receiver, for a structural bound.
+    ///
+    /// The same walk a property read makes, which is what makes `string`
+    /// satisfy `{ length: number }`: `length` is an arm in `tc_member_of` and
+    /// not a row in the table, and a second copy of that rule here is the one
+    /// thing this must not be. Quietly, because a bound asking for a member
+    /// the receiver has not got is an answer of no rather than an error the
+    /// caller wrote.
+    fn member_for_bound(&mut self, got: &Ty, name: &str) -> Option<Ty> {
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let t = self.tc_member_of(got.clone(), name, Span::default());
+        self.quiet = quiet;
+        (t != Ty::Error && t != Ty::Void).then_some(t)
+    }
+
     fn first_disagreement(&self, got: &Ty, want: &Ty) -> Option<String> {
         let mut path = Vec::new();
         let reason = self.why_not(got, want, &mut path, 0)?;

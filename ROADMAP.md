@@ -652,6 +652,27 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       under one, and three hundred thousand caught and read in the handler are
       3 ms against bun's 67 and node's 447, which was the last row bun led.
       `benchmarks/micro/throws.ts` and `awaitthrow.ts` are the two
+- [x] BO. A generic's constraint is checked against what the call inferred.
+      `f<T extends string>(x: T)` took a number and `<T extends { n: number }>`
+      took a string, both of which `tsc` refuses: `src/infer/generic.rs` read a
+      constraint as the answer for a parameter nothing pinned and never as a
+      bound on one that was. Accepting a program `tsc` rejects is the direction
+      that compiles a layout the annotation does not license, which is what
+      `types.sh` says its `tsc-rejects` line is for, and
+      `examples/types/g_constraint_refused.ts` is now one.
+
+      `satisfies_bound` is the predicate and is deliberately not `compatible`.
+      A body is monomorphised on the type that arrives, so a bound asks for a
+      shape and never for a slot the pointer can be reused in: `string`
+      satisfies `{ length: number }` and no `string` may sit in one,
+      `("a" | "b")[]` satisfies `string[]` and assigning one would let a plain
+      `string` be written into it, and `unknown` asks for nothing at all.
+      Three rules and no more, each of them a probe that was already in
+      `examples/types/` and each of them failing the hour the check was written
+      against the wrong predicate. What a receiver's members are comes from
+      `tc_member_of` rather than from a second copy of the rule that makes
+      `length` a member of a `string` at all, which is the difference between
+      one answer and two that drift
 - [x] BL. A module-level binding written once is borrowed rather than counted.
       `draw.rect(RECTS[i], colour)` reads the singleton out of a global and
       the rectangle out of another, and each was dup'd to be passed and
@@ -722,28 +743,6 @@ Printing one is refused by name. Node prints a `Timeout` as its internals,
 including `_idleStart`, which is a clock reading, so no two runs of node agree
 with each other about it and bun prints something else again; `console.log` says
 so rather than answering a third thing.
-
-## Accepted and `tsc` refuses it
-
-The one direction that is not a compile error and is not a runtime divergence
-either. `types.sh` says why it is the direction that matters: accepting a
-program `tsc` rejects compiles a layout the annotation does not license, and
-`examples/types/` has the `tsc-rejects: TS####` line for pinning one. A probe
-there has to pass, so what is written down here is what has no probe yet.
-
-- **A generic's constraint is never checked against what the call inferred.**
-  `f<T extends string>(x: T)` takes a number, `<T extends { n: number }>` takes
-  a string and `<T extends number>` takes a string; `tsc` refuses all three.
-  `src/infer/generic.rs` reads a constraint as the fallback for a parameter
-  nothing pins, and never as a bound on one that is pinned. Adding the check
-  where the inference settles is four lines and was tried; what it wants beside
-  it is a predicate of its own. `compatible` is the wrong one, and the four
-  probes it fails say why: `{ tag: string; body: string }` satisfies
-  `{ tag: string; body: unknown }`, `("a" | "b")[]` satisfies `string[]`, and
-  `string` satisfies `{ length: number }`, none of which is assignable. A
-  constraint is not an assignment: the body is monomorphised on the type that
-  arrives, so the bound asks for a shape rather than for a slot the pointer can
-  be reused in.
 
 ## Not implemented
 
