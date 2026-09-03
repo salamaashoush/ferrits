@@ -126,3 +126,31 @@ pub fn pipeline<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(dest), cx.ty, Repr::F64))
 }
+
+/// `stream/promises`'s `finished`, which takes either half.
+///
+/// A `Readable` and a `Writable` are two types here and node's member takes
+/// either, so which helper it is comes from the argument rather than from the
+/// line: the same shape `Intl`'s locale lists have, and for the same reason.
+/// Anything else is an error naming what the two are.
+pub fn finished<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let out = Ty::Promise(Box::new(Ty::Void));
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`finished` needs a stream");
+    };
+    let (rv, ty, repr) = b.expr(e)?;
+    let helper = match ty.inner() {
+        Ty::Readable(_) => "ts_readable_finished",
+        Ty::Writable(_) => "ts_writable_finished",
+        other => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`finished` takes a `Readable` or a `Writable`, found `{other}`"),
+            )
+        }
+    };
+    let value = b.materialise(rv, ty, repr);
+    let rv = b.rt_call(helper, vec![value], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}

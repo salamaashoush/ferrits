@@ -15,6 +15,31 @@
 use super::*;
 
 members! {
+    // The statics, which answer a signal nothing owns a controller for.
+    "AbortSignal" {
+        // The reason is required, for the reason `controller.abort` requires
+        // one: node's default reads "This operation was aborted" and bun's
+        // reads "The operation was aborted.", so there is no default this
+        // could pick that agrees with both.
+        fn abort(Error) -> Signal = Lower::Custom(crate::build::lower::signal::abort);
+        // A signal that ends as soon as any of these does, carrying that
+        // one's reason. Where several had already ended it is the first of
+        // them, which is what both engines answer and was measured rather
+        // than read.
+        fn any([Signal]) -> Signal = Lower::Rt("ts_signal_any", &[At(0)]);
+        // Declared and not going to be built. Its reason is a `TimeoutError`
+        // reading "The operation was aborted due to timeout" under node and
+        // "The operation timed out." under bun, and unlike `abort` there is no
+        // argument a program could pass to settle it. That is the same
+        // disagreement `abort()` already refuses over, one message further
+        // out of reach.
+        fn timeout(Num) -> _ = Lower::Refused(
+            "its reason is a `TimeoutError` whose message node and bun disagree \
+             about, and nothing a caller writes can settle it; arm a timer of \
+             your own and call `abort(reason)` from it",
+        );
+    }
+
     "AbortSignal.prototype" {
         // The name decides the listener's parameter, which for the one event
         // a signal has is an `Event` whose `type` is `abort`.

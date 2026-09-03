@@ -4,7 +4,7 @@
 // the source ran out and the sink took everything.
 //
 // A different member and not a wrapper for exactly that reason.
-import { pipeline } from "node:stream/promises";
+import { finished, pipeline } from "node:stream/promises";
 import fs from "node:fs";
 
 const src = "/tmp/tsllvm-stream-promises-in.txt";
@@ -23,6 +23,38 @@ try {
   said = e instanceof Error ? "rejected" : "rejected with something else";
 }
 console.log(said);
+
+// `finished`, which is the other member and takes either half. What it answers
+// is node's terminal state by terminal state: a stream that ran out or was
+// ended resolves, and one destroyed before either rejects with the message
+// both engines write.
+const drained = fs.createReadStream(src);
+drained.resume();
+await finished(drained);
+console.log("read finished");
+
+const ended = fs.createWriteStream(dst);
+ended.write(Buffer.from("x"));
+ended.end();
+await finished(ended);
+console.log("write finished");
+
+const missing = fs.createReadStream("/nonexistent/tsllvm");
+try {
+  await finished(missing);
+  console.log("open resolved");
+} catch (e) {
+  console.log("open", e instanceof Error ? e.message : String(e));
+}
+
+const gone = fs.createReadStream(src);
+gone.destroy();
+try {
+  await finished(gone);
+  console.log("destroyed resolved");
+} catch (e) {
+  console.log("destroyed", e instanceof Error ? e.message : String(e));
+}
 
 fs.unlinkSync(src);
 fs.unlinkSync(dst);

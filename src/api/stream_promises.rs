@@ -13,13 +13,16 @@ members! {
     "stream/promises" {
         fn pipeline((Readable<Buffer>), (Writable<Buffer>)) -> (Promise<Void>) =
             Lower::Rt("ts_stream_pipeline_promise", &[At(0), At(1)]);
-        // Declared and not built. A stream's terminal states are `end`, an
-        // error, a failed open and `destroy`, and each of the four would have
-        // to settle a promise this holds; node also distinguishes them, a
-        // stream destroyed before it ended rejecting with
-        // `ERR_STREAM_PREMATURE_CLOSE` rather than resolving. That is a
-        // promise per stream and four settle points in `runtime/nodestream.c`,
-        // and none of it is written yet.
-        fn finished(_) -> (Promise<Void>) = Lower::Todo;
+        // Which half it is decides the helper, so the parameter is a rule the
+        // lowering reads rather than a type one line can spell: a `Readable`
+        // and a `Writable` are two types here and node's `finished` takes
+        // either.
+        //
+        // What it answers is node's, terminal state by terminal state: a
+        // stream that ran out or was ended resolves, one whose read or write
+        // failed rejects with that failure, and one destroyed before either
+        // rejects with `Premature close`. Both engines write that message.
+        fn finished(_) -> (Promise<Void>) =
+            Lower::Custom(crate::build::lower::stream::finished);
     }
 }

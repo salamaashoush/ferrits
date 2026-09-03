@@ -193,7 +193,20 @@ typedef struct TsReadable {
   // source reporting its own EOF put `close` ahead of the last chunk.
   void (*ended)(void *ctx);
   void *ctx;
+  // What `stream/promises`'s `finished` answers, and how this one ended for a
+  // `finished` that arrives after the fact.
+  //
+  // Both halves are needed and neither is enough. The promise is made where
+  // something asks, so a stream nothing asks about pays nothing; the outcome
+  // is recorded whether or not anything asked, because a stream may end before
+  // the question and node answers the same either way. `done_error` is held.
+  TsPromise *done;
+  int32_t done_how;
+  void *done_error;
 } TsReadable;
+
+// How a stream ended, for a `finished` that asks afterwards.
+enum { TS_DONE_RUNNING = 0, TS_DONE_ENDED = 1, TS_DONE_FAILED = 2 };
 
 // The listeners, released at the terminal state rather than when the count
 // falls. `rs.on("data", c => rs.destroy())` is a cycle: the stream holds the
@@ -208,6 +221,53 @@ static void readable_release(TsReadable *r) {
   tsi_listeners_free(&r->on_end);
   tsi_listeners_free(&r->on_error);
   tsi_listeners_free(&r->on_close);
+}
+
+// The outcome `finished` reports, recorded once and settled where something is
+// waiting. `err` is borrowed: a reference is taken where it is kept.
+//
+// Node rejects a `finished` on a stream destroyed before it ended, with
+// `Premature close`, and resolves one on a stream that ran out. Both engines
+// agree on that message, which is why it is written here rather than refused.
+static void stream_done(TsPromise **slot, int32_t *how, void **kept, int32_t what,
+                        void *err) {
+  if (*how != TS_DONE_RUNNING) return;
+  *how = what;
+  if (what == TS_DONE_FAILED && err && tsi_error_ops) {
+    tsi_error_ops->dup(err);
+    *kept = err;
+  }
+  if (!*slot) return;
+  if (what == TS_DONE_ENDED) {
+    tsi_promise_settle_void(*slot);
+    return;
+  }
+  // The promise takes the reference `tsi_promise_reject_owned` expects, which
+  // is one of its own rather than the one recorded above.
+  if (err && tsi_error_ops) tsi_error_ops->dup(err);
+  tsi_promise_reject_owned(*slot, err);
+}
+
+// The promise a `finished` answers, made where the question is first asked and
+// settled at once for a stream that has already ended.
+static TsPromise *stream_finished(TsPromise **slot, int32_t how, void *kept) {
+  if (*slot) {
+    ts_promise_dup(*slot);
+    return *slot;
+  }
+  TsPromise *p = tsi_promise_for_void();
+  if (how == TS_DONE_RUNNING) {
+    ts_promise_dup(p);
+    *slot = p;
+    return p;
+  }
+  if (how == TS_DONE_ENDED) {
+    tsi_promise_settle_void(p);
+  } else {
+    if (kept && tsi_error_ops) tsi_error_ops->dup(kept);
+    tsi_promise_reject_owned(p, kept);
+  }
+  return p;
 }
 
 // The end, once, whichever of the terminal states it came from.
@@ -247,6 +307,16 @@ void ts_readable_drop(void *p) {
   // whoever was waiting for one is concerned, and the descriptor has gone back
   // by now: the stream's own release is what closed it.
   readable_ended(r);
+  // A stream let go before it reached a terminal state never will, so a
+  // `finished` on it is the same premature close a `destroy` is: the promise
+  // would otherwise stay pending with nothing left to settle it.
+  {
+    void *err = tsi_error_new("Premature close");
+    stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, err);
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
+  }
+  if (r->done) ts_promise_drop(r->done);
+  if (r->done_error && tsi_error_ops) tsi_error_ops->drop(r->done_error);
   free(r->open_error);
   ts_free(r, (int64_t)sizeof(TsReadable));
 }
@@ -262,6 +332,7 @@ static void readable_finish(TsReadable *r) {
   if (r->finished) return;
   r->finished = 1;
   r->flowing = 0;
+  stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_ENDED, NULL);
   tsi_emit0(&r->on_end);
   tsi_emit0(&r->on_close);
   readable_release(r);
@@ -301,6 +372,7 @@ static void readable_chunk(void *ctx) {
     r->flowing = 0;
     if (!r->finished) {
       r->finished = 1;
+      stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, err);
       tsi_emit1(&r->on_error, err);
       tsi_emit0(&r->on_close);
       readable_release(r);
@@ -340,6 +412,7 @@ static void readable_open_failed(void *ctx) {
   r->finished = 1;
   r->flowing = 0;
   void *err = tsi_error_new(r->open_error);
+  stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, err);
   tsi_emit1(&r->on_error, err);
   if (err && tsi_error_ops) tsi_error_ops->drop(err);
   tsi_emit0(&r->on_close);
@@ -390,6 +463,13 @@ void ts_readable_destroy(TsReadable *r) {
   if (r->finished) return;
   r->finished = 1;
   r->flowing = 0;
+  // A stream destroyed before it ran out rejects a `finished` rather than
+  // resolving it, with the message both engines write.
+  {
+    void *err = tsi_error_new("Premature close");
+    stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, err);
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
+  }
   // The cancel answers a promise, which nothing here awaits: a file source
   // has nothing to wait for and says so, and the reference still has to go
   // back.
@@ -761,6 +841,10 @@ typedef struct TsNodeWritable {
   // is: the listeners a program registers after the call are the ones that
   // hear it.
   char *open_error;
+  // The same three the readable carries, and for the same reasons.
+  TsPromise *done;
+  int32_t done_how;
+  void *done_error;
 } TsNodeWritable;
 
 static void writable_room_again(TsNodeWritable *w);
@@ -983,6 +1067,14 @@ void ts_node_writable_drop(void *p) {
 #endif
   if (--w->rc > 0) return;
   node_writable_release(w);
+  // Let go before it finished, which is the premature close a `destroy` is.
+  {
+    void *err = tsi_error_new("Premature close");
+    stream_done(&w->done, &w->done_how, &w->done_error, TS_DONE_FAILED, err);
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
+  }
+  if (w->done) ts_promise_drop(w->done);
+  if (w->done_error && tsi_error_ops) tsi_error_ops->drop(w->done_error);
   free(w->open_error);
   // The sink outlives this where a write is still on a pool thread, so it is
   // told the owner has gone rather than left with a pointer to it.
@@ -1011,9 +1103,11 @@ static void writable_done(TsNodeWritable *w, const char *why) {
   w->finished = 1;
   if (why) {
     void *err = tsi_error_new(why);
+    stream_done(&w->done, &w->done_how, &w->done_error, TS_DONE_FAILED, err);
     tsi_emit1(&w->on_error, err);
     if (err && tsi_error_ops) tsi_error_ops->drop(err);
   } else {
+    stream_done(&w->done, &w->done_how, &w->done_error, TS_DONE_ENDED, NULL);
     tsi_emit0(&w->on_finish);
   }
   tsi_emit0(&w->on_close);
@@ -1053,6 +1147,11 @@ void ts_node_writable_destroy(TsNodeWritable *w) {
   if (w->finished) return;
   if (w->inner) tsi_writable_fail(w->inner, "the stream was destroyed");
   w->finished = 1;
+  {
+    void *err = tsi_error_new("Premature close");
+    stream_done(&w->done, &w->done_how, &w->done_error, TS_DONE_FAILED, err);
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
+  }
   tsi_emit0(&w->on_close);
   node_writable_release(w);
   // Last, because it may be the reference that was keeping this alive: a
@@ -1245,6 +1344,19 @@ void ts_stream_pipeline(TsReadable *r, TsNodeWritable *dst, void *cb) {
 // sink took everything, and rejects with the source's own error where it did
 // not. A different member and not a wrapper for exactly that reason, and the
 // destination is taken down either way, which is what makes it a `pipeline`.
+// `stream/promises`'s `finished`, for each half.
+//
+// Two helpers rather than one because the argument's type says which it is,
+// and nothing has to be asked at run time to find out; `src/api/` names the
+// pair and the lowering picks between them.
+TsPromise *ts_readable_finished(TsReadable *r) {
+  return stream_finished(&r->done, r->done_how, r->done_error);
+}
+
+TsPromise *ts_writable_finished(TsNodeWritable *w) {
+  return stream_finished(&w->done, w->done_how, w->done_error);
+}
+
 TsPromise *ts_stream_pipeline_promise(TsReadable *r, TsNodeWritable *dst) {
   TsPromise *out = tsi_promise_for_void();
   pipe_watch(r, dst, NULL, out);

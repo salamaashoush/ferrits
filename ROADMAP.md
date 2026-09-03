@@ -695,6 +695,46 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       compile error naming the bound rather than a `Uint8Array` built out of
       something that was never bytes, and
       `examples/types/stream_consumers_strings.ts` counts that refusal
+- [x] BQ. `AbortSignal.abort` and `AbortSignal.any`, the two statics that
+      answer a signal nothing owns a controller for. `any` is a list of sources
+      each holding the other end: the derived signal holds a reference to every
+      source and each source names it back without one, so a source cannot be
+      freed while something derived from it is alive and the back pointer is
+      always to something still there. No cycle, a source knowing nothing of
+      what derives from it until one says so.
+
+      A list of its own rather than the `SigWatch` the HTTP client uses, and
+      that is the standard's order rather than a convenience: an abort
+      algorithm runs *before* a signal's own `abort` event and a dependent
+      signal is aborted *after* it, so the two cannot share a pass. Measured
+      rather than read, and the first shape got it backwards:
+      `a.signal.addEventListener` beside
+      `AbortSignal.any([a.signal]).addEventListener` runs the source's first
+      under node and under bun, and ran the derived one's first here.
+
+      `AbortSignal.timeout` is the third and is refused by name. Its reason is
+      a `TimeoutError` reading "The operation was aborted due to timeout" under
+      node and "The operation timed out." under bun, and unlike `abort` there
+      is no argument a caller could settle it with: it is the disagreement
+      `controller.abort()` already refuses over, one message further out of
+      reach. `examples/types/abort_timeout.ts` counts it
+- [x] BR. A callback `node:fs` hands a program is not a microtask. It was one,
+      the callback half of `readFile` and its neighbours being the promise half
+      plus a continuation and a continuation riding the queue this loop treats
+      as the microtask queue. What that decides is whether the tick queue is
+      drained before the next microtask: a microtask says the drain is
+      part-way through, so the ticks are not looked at again until it is
+      exhausted, and node's is a poll-phase callback whose ticks go first. So
+      `process.nextTick` inside an `fs` callback ran after a `then` queued
+      beside it and runs before it now, which is node's answer and bun's.
+
+      One flag on the task and one helper each, `ts_spawn_reaction` for a
+      promise reaction and `ts_spawn_callback` for node's callback form, so the
+      runtime is told which rather than guessing from the shape. Nothing else
+      moves: both still ride the ready queue in the same place, and the
+      callback still runs before a timer armed beside it, which was the half
+      that was already right. `examples/conformance/fs_callback_order.ts` holds
+      all four against node and bun
 - [x] BL. A module-level binding written once is borrowed rather than counted.
       `draw.rect(RECTS[i], colour)` reads the singleton out of a global and
       the rectangle out of another, and each was dup'd to be passed and
@@ -741,11 +781,17 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       is what the two answers being different types means. One pipe underneath
       either way, and the destination is taken down on a failure either way,
       which is what makes both of them a `pipeline` rather than a `pipe`.
-      `finished` is the module's other member and is declared and not built: a
-      stream's terminal states are `end`, an error, a failed open and
-      `destroy`, each of which would have to settle a promise the stream holds,
-      and node distinguishes them, one destroyed before it ended rejecting with
-      `ERR_STREAM_PREMATURE_CLOSE` rather than resolving
+      `finished` is the module's other member and takes either half, so which
+      helper it is comes from the argument rather than from the line. What it
+      answers is node's terminal state by terminal state: a stream that ran out
+      or was ended resolves, one whose read or write failed rejects with that
+      failure, and one destroyed before either rejects with `Premature close`,
+      which is the message both engines write. A stream *let go* before it
+      finished is the same premature close, because nothing is left to settle
+      the promise. Two fields beside the promise carry how it ended, so a
+      `finished` asked after the fact answers what one asked before it would
+      have: the promise is made only where something asks, and the outcome is
+      recorded whether or not anything did
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
@@ -2445,16 +2491,6 @@ that nobody wrote down is the failure mode, not the approximation.
   `examples/conformance/next_tick.ts` pins that half. Closing it means running
   every module body as a queued job, which moves when a program's first
   statement runs.
-- **Inside a callback `node:fs` hands a program, a `process.nextTick` runs
-  after the microtasks queued beside it, and node runs it before.** The
-  callback half of `readFile` and its neighbours is the promise half plus a
-  continuation, and a continuation lands on the queue this loop treats as the
-  microtask queue, so the turn it runs in is one where the tick drain has
-  already been skipped. Node's is a poll-phase callback and its ticks go
-  first. Only that pair differs: the callback still runs before a timer armed
-  beside it, which was measured rather than assumed. Closing it means an fs
-  callback being dispatched as something other than a promise continuation,
-  which is a second path through every member that takes one.
 - **An assertion message stops at the depth `console.log` stops at.** The
   layout and the diff are node's: `ts_ins_expand` is `compact: false` and
   `sorted: true`, `runtime/assert.c` carries node's own Myers diff with its

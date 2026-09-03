@@ -20,6 +20,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A `then` reaction never runs in the turn that registered it, so the
     // task it becomes is queued rather than entered.
     rt("ts_spawn_reaction", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The same, for the callback half of `node:fs` and its neighbours, which
+    // node runs in the poll phase rather than as a microtask: what the
+    // difference decides is whether the tick queue is drained before the next
+    // microtask, and both ride the same ready queue.
+    rt("ts_spawn_callback", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_any_wait", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_await_settled", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_take_value", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
@@ -55,6 +60,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the releases on it from every frame between here and the handler.
     rt("ts_signal_abort", "void", &["ptr", "ptr", "ptr"], Flag::LOOP),
     // Registering one is a store into a list and calls nothing back.
+    // The two statics that answer a signal nothing owns a controller for.
+    // Neither claims `NOUNWIND`: both end in `ts_signal_abort`, which runs the
+    // program's own listeners.
+    rt("ts_signal_aborted_with", "ptr", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_signal_any", "ptr", &["ptr"], Flag::LOOP),
     rt(
         "ts_signal_add_abort",
         "void",

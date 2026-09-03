@@ -117,6 +117,7 @@ pub mod querystring;
 pub mod readline;
 pub mod stats;
 pub mod stdio;
+pub mod signal;
 pub mod stream;
 pub mod webevent;
 pub mod string;
