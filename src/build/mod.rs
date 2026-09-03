@@ -315,11 +315,6 @@ pub struct Builder<'a> {
     /// property's separator is decided here rather than by the writer. Set
     /// only where the spacing argument is one the checker settled.
     json_compact: bool,
-    /// The handle scope a Node-API member read just closed: its mark, the
-    /// block the close is in, and how many statements that block had after
-    /// it. `lower::napi` reads all three to decide whether the read it is
-    /// about to write can reuse the scope instead of opening one.
-    napi_scope: Option<(Operand, BlockId, usize)>,
 }
 
 mod assign;

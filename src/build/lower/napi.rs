@@ -12,46 +12,25 @@
 
 use super::super::*;
 
-/// The handle scope one read or one call takes, reused where the read before
-/// it closed one in the same block.
+/// The handle scope one read or one call takes.
 ///
-/// Two calls around one is what a member read costs, and consecutive reads off
-/// the same object are what a program actually writes:
-/// `console.log(r.errors.length, r.comments.length)` opened and closed twice
-/// for no reason.
-///
-/// The test is the block and nothing else. Ordinary statements in between are
-/// no obstacle: what a close releases is handles, and what a read leaves
-/// behind is a value this compiler holds, so the second read's cells simply
-/// sit above the first's and one close takes both runs. Control flow is where
-/// it stops, and the block is what says so: a branch, a loop edge or a join
-/// all leave `cur` somewhere else, and then a fresh scope is opened.
+/// One per read, and consecutive reads off the same object do not share it.
+/// Sharing was built and measured: two calls around one is what a read costs
+/// and `console.log(r.errors.length, r.comments.length)` opened and closed
+/// twice for no reason, which removing the first close was worth 0.75 ns a
+/// pair. It also leaked what `oxc-parser`'s getter allocated, 96 bytes of the
+/// addon's own memory that `--sanitize` reported and one read alone did not:
+/// holding an addon's handles open across a second call into it is a change to
+/// when that addon's own objects are finalized, and 0.75 ns does not buy the
+/// right to make it.
 fn scope_open<'a>(b: &mut Builder<'a>) -> Operand {
-    if let Some((mark, blk, at)) = b.napi_scope.clone() {
-        if blk == b.cur && at >= 1 && b.body.block(b.cur).stmts.len() >= at {
-            // Statements are only ever appended to a block, so the close is
-            // still where it was written.
-            b.body.block(b.cur).stmts.remove(at - 1);
-            b.napi_scope = None;
-            return mark;
-        }
-    }
     let mark = b.rt_call("ts_napi_scope_open", vec![], Ty::Num, Repr::Int);
     b.into_temp(mark, Ty::Num, Repr::Int)
 }
 
-/// The close, and the note that lets the next read take it back out again.
 fn scope_close<'a>(b: &mut Builder<'a>, mark: Operand) {
-    let close = b.rt_call("ts_napi_scope_close", vec![mark.clone()], Ty::Void, Repr::Int);
+    let close = b.rt_call("ts_napi_scope_close", vec![mark], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(close));
-    // Nothing was written where the block is already dead, so there would be
-    // no close to take back out.
-    if b.dead {
-        b.napi_scope = None;
-        return;
-    }
-    let at = b.body.block(b.cur).stmts.len();
-    b.napi_scope = Some((mark, b.cur, at));
 }
 
 /// `obj.prop` where `obj` is an addon's object.

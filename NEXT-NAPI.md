@@ -73,7 +73,7 @@ whether or not the branch naming it runs.
 | `rspack.minify`, whole process, asynchronous | 8.6 ms | 15.1 ms | 1.75x |
 | `oxc.parseSync`, whole process | 1.2 ms | 11.7 ms | 9.7x |
 | a two-argument call, steady state | 11.1 ns | 17.8 ns | 1.6x |
-| a getter on an addon's object | 12.4 ns | 36.7 ns | 3.0x |
+| a getter on an addon's object | 12.5 ns | 36.7 ns | 2.9x |
 
 bun runs the `swc` program in 7.2 ms, between the two.
 
@@ -488,9 +488,15 @@ its own below.
 
 ### 5. Where the room for optimisation is now
 
-Four of the five places measured before were taken and the fifth was measured
-twice and left alone. What is left is smaller than what was.
+Three of the five places measured before were taken, and two were built,
+measured and taken back out. What is left is smaller than what was.
 
+- **Consecutive member reads still open a scope each.** Sharing one was built
+  and is worth 0.75 ns a pair. It also leaked 96 bytes of `oxc-parser`'s own
+  memory that one read alone did not. Holding an addon's handles open across a
+  second call into that addon changes when its objects are finalized, and the
+  mechanism is worth understanding before the peephole is tried again; the
+  comment on `lower::napi::scope_open` is where it is written down.
 - **A property is still a linked list.** Two ways of making the walk cheaper
   were tried and both cost more than they saved on everything measured here: a
   hash per key, and a first-byte guard before the `strcmp`. The keys are short
