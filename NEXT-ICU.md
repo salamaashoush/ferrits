@@ -74,8 +74,19 @@ for using that are already here:
   ```
 
   `types.sh` says rejecting a program tsc accepts is a failure, so this is
-  already a bug. Fixing it is what makes the locale readable from a binding
-  rather than only from the token at the call.
+  already a bug on its own. **It is not the one to fix for this, though.**
+  Making `const` keep the literal type is a change to every binding in every
+  program, and TypeScript only gets away with it because it has a notion this
+  compiler does not: a *fresh* literal type, which widens again the moment it
+  reaches a mutable position or a return. Without that, `let y = x` and
+  `function f() { const s = "a"; return s; }` both come out narrower than tsc
+  and a program that reassigns either is refused.
+
+  The narrow fix is the one to take: `written_name(n)` already answers a
+  question about the *call site* rather than about a type, so following an
+  identifier to its `const` declarator's string literal is a change to one
+  helper with no blast radius at all. That is what reads a locale out of a
+  binding, and the widening bug stays a separate entry with its own test.
 - **The token at the call is readable today.** `written_name(n)` and
   `written_opt(n, key)` read a name and an option out of a call site, which is
   how `crypto.subtle` picks a different operation for `"AES-GCM"` than for
