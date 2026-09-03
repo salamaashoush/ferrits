@@ -3468,6 +3468,14 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
+        // `Object.defineProperty(X.prototype, "m", { get() { ... } })`, which
+        // is the definition site of a computed property the program declared.
+        // It emits nothing and its descriptor is read where the extensions are
+        // collected, so neither the target nor the getter is typed as an
+        // argument here: `X.prototype` is not a value.
+        if self.is_ext_define(c) {
+            return Ty::Void;
+        }
         // `this.#m(...)`. A private member is reachable only from inside the
         // class that declares it, so the call is exact and needs none of the
         // dispatch below.
@@ -3609,7 +3617,7 @@ impl<'a> Infer<'a> {
                 // with a refusal at the end of each: an extension is not on
                 // any of them, and a name the table already has was skipped
                 // where it was declared.
-                if let Some(key) = self.static_extension_for(&g, &prop) {
+                if let Some(key) = self.static_extension_for(&g, &prop, c) {
                     let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
                     let what = format!("`{g}.{prop}`");
                     return self.tc_sig_call(c, &sig, &what);
@@ -4596,7 +4604,7 @@ impl<'a> Infer<'a> {
             // name a program also declared, and a program that declared one
             // anyway was refused where it declared it. `extend.rs` has the
             // whole mechanism.
-            if let Some(key) = self.extension_for(&recv, &prop) {
+            if let Some(key) = self.extension_for(&recv, &prop, c) {
                 let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
                 let what = format!("`{}.{prop}`", self.a.show(&recv));
                 let t = self.tc_sig_call(c, &sig, &what);

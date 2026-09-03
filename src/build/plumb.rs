@@ -272,6 +272,15 @@ impl<'a> Builder<'a> {
         self.a.ext_globals.get(prop).cloned()
     }
 
+    /// The builder's half of the same question, from the store that survives
+    /// into the build.
+    pub(in crate::build) fn is_ext_define(&self, c: &CallExpression<'a>) -> bool {
+        let Some((surface, name)) = crate::infer::extend::define_property_target(c) else {
+            return false;
+        };
+        self.a.ext_members.contains(&(surface.to_string(), name))
+    }
+
     pub(in crate::build) fn fn_key(&self, name: &str) -> Option<&String> {
         self.a.fn_scope[self.file as usize].get(name)
     }

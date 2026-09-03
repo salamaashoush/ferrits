@@ -386,6 +386,23 @@ impl<'a> Builder<'a> {
             let recv_ty = self.node_ty_opt(m.object.node_id());
             if let Some(t) = recv_ty {
                 let prop = m.property.name.as_str();
+                // A computed property the program added, whose write is a call
+                // to the setter for the same reason its read is one.
+                if let Some(sig) = self.a.ext_property(t.inner(), prop, true).cloned() {
+                    if a.operator != AssignmentOperator::Assign {
+                        return err(self.file, a.span,
+                            "compound assignment through a computed property is not supported yet in the MIR builder");
+                    }
+                    let want = sig.params.first().cloned().unwrap_or(Ty::Void);
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let recv = self.materialise(orv, ot, or_);
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, Repr::F64)?;
+                    let v = self.materialise(vrv, vt, vr);
+                    let rv =
+                        self.user_call(sig.ll_name, vec![recv, v.clone()], Ty::Void, Repr::Int);
+                    let _ = rv;
+                    return Ok((RValue::Use(v), want, Repr::F64));
+                }
                 if let Some(st) = crate::api::setter_on(t.inner(), prop) {
                     if a.operator != AssignmentOperator::Assign {
                         return err(self.file, a.span,

@@ -544,30 +544,49 @@ new thing, and the join is one loop.
 
 Both are pinned: `merge_global_number.ts` and `merge_global_default.ts`.
 
-### What a program cannot add
+### A coroutine body, a member's own type parameters, and a computed property
 
-A **property** on a builtin surface, because that would be a field in a layout
-already laid out. Swift says the same of its own extensions, in the same words:
-an extension adds a computed property and never a stored one, and it may not
-override existing functionality. A layout that is fixed and a table that wins a
-tie are those two rules.
+The three the first pass declared and did not build, built.
 
-A member with **type parameters of its own**. An extension is instantiated by
-the receiver's, so `pair<T>(a: T, b: T)` on `ArrayConstructor` has nothing to
-bind it.
+**A coroutine body.** `async function`, `function*` and `async function*` all
+work. A coroutine's arguments travel in a frame that a spawner packs, and the
+receiver takes slot zero, which is all a class method's spawner ever needed
+from it: `build_coroutine` and `spawner_for` now take the receiver's *type*
+rather than a class name, and an extension's is a `number[]` where a method's
+is a `Ty::Class`. One parameter each, not a third spawner.
 
-An augmentation that **adds an export**, and a namespace carrying a value.
-Both are refused because node and bun refuse them too.
+**A member's own type parameters.** `mapTo<U>(f: (x: T) => U): U[]` is one
+instantiation per element type *and* per `U`, exactly as a generic method on a
+class is. Two sets of parameters meet here from two places, the interface's
+read off the receiver and the member's off the call, and both are in scope
+while the signature resolves. `read_type_args` does the inference, the same
+function a generic method's call uses, and `ext_targets` records which
+instantiation a call reached because a member with type parameters has no one
+signature under its name.
 
-An **`async` or generator body**, which is the one refusal here that is a gap
-rather than a compatibility answer. A coroutine's arguments travel in a frame
-that a spawner packs, and the two spawners that exist are written for a free
-function and for a class method; an extension's receiver is neither, so this
-is a third spawner rather than a flag. A body answering a promise it built
-itself works and is what `merge_global_promise.ts` writes.
+**A computed property.** `count: number` on a builtin surface, or the
+`get count(): number` that declares the same thing, backed by
+`Object.defineProperty(Array.prototype, "count", { get() { ... } })`. That is
+the one shape JavaScript has for giving a prototype an accessor, so it is the
+one a program writes; the read is a call to the getter with the receiver as its
+only argument and the write a call to the setter. A getter with no setter
+beside it refuses the write, which is what a module in strict mode throws on.
 
-A **getter or setter**, for the reason a property is refused: a getter is a
-property read.
+A *stored* property is still impossible and always will be: the layout is
+fixed. Swift's rule in its own words is a computed property and never a stored
+one, and that is now exactly the line here.
+
+### What a program still cannot add
+
+An augmentation that **adds an export**, and a namespace carrying a value. Both
+are refused because node and bun refuse them too, which makes them
+compatibility answers rather than gaps.
+
+An **optional** computed property. A property that is computed is a call, and
+whether the getter answers is not something a layout records.
+
+An **accessor that is a coroutine**, because a property read is not a call a
+program can await.
 
 One laxness rather than a refusal, and it goes the other way: `tsc` types
 `this` on `Number` as the wrapper object and this compiler has no wrapper type,

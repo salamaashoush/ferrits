@@ -240,6 +240,24 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
+    /// The spawner half of every extension whose body is a coroutine.
+    ///
+    /// A receiver is an argument like any other and takes slot zero, which is
+    /// all a class method's spawner ever needed from it. An extension's is a
+    /// `number[]` or a `string` rather than a class, so the two share the
+    /// mechanism and differ by one type.
+    pub fn build_ext_spawners(&mut self) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for inst in self.a.ext_bodies.clone() {
+            let Some(sig) = self.a.fns.get(&inst.key).cloned() else { continue };
+            let recv = (inst.recv != Ty::Void).then_some(inst.recv);
+            if let Some(b) = self.spawner_for(&sig, None, recv)? {
+                out.push(b);
+            }
+        }
+        Ok(out)
+    }
+
     fn build_extension(
         &mut self,
         recv: &Ty,
@@ -249,6 +267,10 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
+        if sig.is_async || sig.is_generator {
+            let this = (*recv != Ty::Void).then(|| recv.clone());
+            return self.build_coroutine(sig, &name, params, fbody, span, None, this);
+        }
         self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
         self.vars.clear();
         self.loops.clear();
@@ -349,7 +371,7 @@ impl<'a> Builder<'a> {
                 let save_scope = self.scope;
                 self.file = inst.file;
                 self.scope = inst.scope;
-                let spawner = self.spawner_for(&sig, Some(&inst.class));
+                let spawner = self.spawner_for(&sig, Some(&inst.class), None);
                 self.file = save_file;
                 self.scope = save_scope;
                 if let Some(b) = spawner? {
@@ -405,7 +427,7 @@ impl<'a> Builder<'a> {
                 let save_scope = self.scope;
                 self.file = inst.file;
                 self.scope = inst.scope;
-                let spawner = self.spawner_for(&sig, None);
+                let spawner = self.spawner_for(&sig, None, None);
                 self.file = save_file;
                 self.scope = save_scope;
                 if let Some(b) = spawner? {
@@ -779,7 +801,7 @@ impl<'a> Builder<'a> {
     ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
         if sig.is_async || sig.is_generator {
-            return self.build_coroutine(sig, &name, params, fbody, span, Some(cname));
+            return self.build_coroutine(sig, &name, params, fbody, span, Some(cname), None);
         }
         let optional = out && matches!(&sig.ret, Ty::Opt(..));
         let (name, ret) = if out {
@@ -983,7 +1005,7 @@ impl<'a> Builder<'a> {
     ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
         if sig.is_async || sig.is_generator {
-            return self.build_coroutine(sig, &name, params, fbody, span, None);
+            return self.build_coroutine(sig, &name, params, fbody, span, None, None);
         }
         let optional = out && matches!(&sig.ret, Ty::Opt(..));
         let (name, ret) = if out {

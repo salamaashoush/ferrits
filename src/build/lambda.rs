@@ -516,14 +516,19 @@ impl<'a> Builder<'a> {
         fbody: &'a FunctionBody<'a>,
         span: Span,
         self_class: Option<&str>,
+        recv_ty: Option<Ty>,
     ) -> R<Body> {
         let frame = self.frames.len() as u32;
         // A receiver travels in the frame like every other argument, and takes
         // slot zero so the declared parameters keep their own order after it.
-        let recv: Vec<(Ty, Repr)> = self_class
-            .map(|c| (Ty::Class(c.to_string()), Repr::F64))
-            .into_iter()
-            .collect();
+        //
+        // `recv_ty` is what an extension's is: a `number[]` or a `string`
+        // rather than a class, `this` there being the value the member was
+        // called on. `self_class` still decides `body.self_class`, which is
+        // what `super` reads and what an extension has none of.
+        let this_ty = recv_ty.or_else(|| self_class.map(|c| Ty::Class(c.to_string())));
+        let recv: Vec<(Ty, Repr)> =
+            this_ty.clone().map(|t| (t, Repr::F64)).into_iter().collect();
         let all: Vec<(Ty, Repr)> = recv
             .iter()
             .cloned()
@@ -561,9 +566,8 @@ impl<'a> Builder<'a> {
         self.reachable.clear();
         self.start_entry(entry);
 
-        let shift = if self_class.is_some() { 1 } else { 0 };
-        if let Some(c) = self_class {
-            let ty = Ty::Class(c.to_string());
+        let shift = if this_ty.is_some() { 1 } else { 0 };
+        if let Some(ty) = this_ty {
             let read = RValue::Load(Place::Field {
                 base: fr,
                 index: 0,
@@ -595,7 +599,9 @@ impl<'a> Builder<'a> {
     /// The spawner half: pack the arguments into a frame, start the coroutine,
     /// and hand back the promise it will settle.
     pub fn build_spawners(&mut self) -> R<Vec<Body>> {
-        self.each_file(Self::spawners_of)
+        let mut out = self.each_file(Self::spawners_of)?;
+        out.extend(self.build_ext_spawners()?);
+        Ok(out)
     }
 
     fn spawners_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {
@@ -612,7 +618,7 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else { continue };
-                if let Some(b) = self.spawner_for(&sig, None)? {
+                if let Some(b) = self.spawner_for(&sig, None, None)? {
                     out.push(b);
                 }
                 continue;
@@ -643,7 +649,7 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let recv = (!m.r#static).then(|| cname.clone());
-                if let Some(b) = self.spawner_for(&sig, recv.as_deref())? {
+                if let Some(b) = self.spawner_for(&sig, recv.as_deref(), None)? {
                     out.push(b);
                 }
             }
@@ -660,6 +666,7 @@ impl<'a> Builder<'a> {
         &mut self,
         sig: &FnSig,
         self_class: Option<&str>,
+        recv_ty: Option<Ty>,
     ) -> R<Option<Body>> {
         {
             if !sig.is_async && !sig.is_generator {
@@ -681,8 +688,9 @@ impl<'a> Builder<'a> {
             self.body.self_class = self_class.map(|c| c.to_string());
             self.vars.clear();
             let mut args = Vec::new();
-            if let Some(c) = self_class {
-                let l = self.body.new_local(Ty::Class(c.to_string()), Repr::F64, Some("this".into()));
+            let this_ty = recv_ty.or_else(|| self_class.map(|c| Ty::Class(c.to_string())));
+            if let Some(t) = this_ty {
+                let l = self.body.new_local(t, Repr::F64, Some("this".into()));
                 self.body.params.push(l);
                 args.push(l);
             }

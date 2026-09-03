@@ -1625,16 +1625,26 @@ extension.
 body, which is what an overload signature and its implementation already do;
 the two lists living in different files is the only new part.
 
-**An `async` or generator body is declared and not built**, and it is the one
-refusal in this area that is a gap rather than a compatibility answer. A
-coroutine's arguments travel in a frame a spawner packs, and the two spawners
-that exist are written for a free function and for a class method; an
-extension's receiver is neither. A body answering a promise it built itself
-works.
+**A coroutine body is the same body with its receiver in slot zero.**
+`build_coroutine` and `spawner_for` take the receiver's type rather than a
+class name, which is all a class method's spawner ever needed from it, so
+`async function`, `function*` and `async function*` are one parameter each
+rather than a third spawner.
 
-**A property is not something an extension may add.** It would be a field in a
-layout already laid out. Swift's own extensions say the same in the same words:
-a computed property and never a stored one, and no override of what exists.
+**A member's own type parameters are read from the call.** `mapTo<U>` on an
+`Array<T>` is one instantiation per element type and per `U`, the interface's
+parameters coming off the receiver and the member's off the call, both in scope
+while the signature resolves. `read_type_args` is the same inference a generic
+method's call uses, and `ext_targets` records which instantiation a call
+reached: a member with type parameters has no one signature under its name.
+
+**A property an extension adds is computed, never stored.** The layout is
+fixed, so there is no slot; what a program may add is an accessor, and
+`Object.defineProperty(X.prototype, "m", { get() { ... } })` is the one shape
+JavaScript has for writing one. The read is a call to the getter and the write
+a call to the setter, and a getter with no setter refuses the write, which is
+what a module in strict mode throws on. Swift's own extensions draw the line in
+the same place and in the same words.
 
 **A `declare global` interface naming a builtin is not a type.** Registered as
 a shape it put a second `Array` in the table, and `type_ref` reads shapes

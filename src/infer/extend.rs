@@ -41,12 +41,22 @@ pub(super) struct ExtDecl<'a> {
     pub name: String,
     /// The interface's own type parameters, which the receiver binds.
     pub tp: Vec<String>,
-    pub params: &'a FormalParameters<'a>,
+    /// The member's own, which the call binds. `groupBy<K>` on an `Array<T>`
+    /// has one of each and they are read from two different places.
+    pub mtp: Vec<super::TypeParam<'a>>,
+    /// `None` for a property, which takes none.
+    pub params: Option<&'a FormalParameters<'a>>,
     pub ret: Option<&'a TSTypeAnnotation<'a>>,
     pub file: FileId,
     pub span: Span,
     /// Where the same member was already declared, for the collision message.
     pub body: Option<ExtBody<'a>>,
+    /// A property rather than a method: read as `v.count` and given its value
+    /// by a getter. A layout here has no slot to add, so what a program may
+    /// add is a *computed* property, which is Swift's rule in its own words.
+    pub prop: bool,
+    /// The other half of one, where the program wrote it.
+    pub setter: Option<ExtBody<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +72,11 @@ pub struct ExtWrite<'a> {
     pub name: String,
     pub func: &'a Function<'a>,
     pub span: Span,
+    /// `Object.defineProperty(X.prototype, "m", { set(v) { ... } })`, which is
+    /// the write half of a computed property.
+    pub setter: bool,
+    /// Whether it was written as a descriptor rather than as an assignment.
+    pub prop: bool,
 }
 
 /// The interfaces a file's `declare global { ... }` blocks hold.
@@ -193,9 +208,72 @@ fn write_in_expr<'a>(e: &'a Expression<'a>, out: &mut Vec<ExtWrite<'a>>) {
                 Expression::Identifier(b) => (b.name.as_str().to_string(), false),
                 _ => return,
             };
-            out.push(ExtWrite { base, proto, name, func: f, span: m.span });
+            out.push(ExtWrite {
+                base,
+                proto,
+                name,
+                func: f,
+                span: m.span,
+                setter: false,
+                prop: false,
+            });
         }
+        Expression::CallExpression(c) => define_property(c, out),
         _ => {}
+    }
+}
+
+/// `Object.defineProperty(X.prototype, "m", { get() { ... }, set(v) { ... } })`.
+///
+/// The one shape JavaScript has for giving a prototype an accessor, so it is
+/// the one a program writes to give an extension a *property*. A getter is a
+/// body like any other and answers the receiver's; a setter takes the value
+/// beside it. Recognised wherever an assignment is, guards and all.
+fn define_property<'a>(c: &'a CallExpression<'a>, out: &mut Vec<ExtWrite<'a>>) {
+    let Expression::StaticMemberExpression(callee) = &c.callee else { return };
+    if callee.property.name.as_str() != "defineProperty" {
+        return;
+    }
+    let Expression::Identifier(o) = &callee.object else { return };
+    if o.name.as_str() != "Object" {
+        return;
+    }
+    let mut args = c.arguments.iter().filter_map(|a| a.as_expression());
+    let (Some(target), Some(key), Some(desc)) = (args.next(), args.next(), args.next()) else {
+        return;
+    };
+    let Expression::StringLiteral(name) = key else { return };
+    let (base, proto) = match target {
+        Expression::StaticMemberExpression(inner)
+            if inner.property.name.as_str() == "prototype" =>
+        {
+            let Expression::Identifier(b) = &inner.object else { return };
+            (b.name.as_str().to_string(), true)
+        }
+        Expression::Identifier(b) => (b.name.as_str().to_string(), false),
+        _ => return,
+    };
+    let Expression::ObjectExpression(desc) = desc else { return };
+    for prop in &desc.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
+        let half = super::field_name(&p.key);
+        let setter = match half.as_deref() {
+            Some("get") => false,
+            Some("set") => true,
+            _ => continue,
+        };
+        // `{ get() { ... } }` is a method and `{ get: function () { ... } }` a
+        // property holding one. Both are what a program writes.
+        let Expression::FunctionExpression(f) = &p.value else { continue };
+        out.push(ExtWrite {
+            base: base.clone(),
+            proto,
+            name: name.value.as_str().to_string(),
+            func: f,
+            span: c.span,
+            setter,
+            prop: true,
+        });
     }
 }
 
@@ -230,6 +308,35 @@ pub(super) fn sanitise_global(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
 }
 
+/// The surface and member an `Object.defineProperty` names, where it is one of
+/// the two shapes that give a computed property its halves.
+pub fn define_property_target(c: &CallExpression<'_>) -> Option<(&'static str, String)> {
+    let Expression::StaticMemberExpression(callee) = &c.callee else { return None };
+    if callee.property.name.as_str() != "defineProperty" {
+        return None;
+    }
+    let Expression::Identifier(o) = &callee.object else { return None };
+    if o.name.as_str() != "Object" {
+        return None;
+    }
+    let mut args = c.arguments.iter().filter_map(|a| a.as_expression());
+    let (target, key) = (args.next()?, args.next()?);
+    let Expression::StringLiteral(name) = key else { return None };
+    let (base, proto) = match target {
+        Expression::StaticMemberExpression(inner)
+            if inner.property.name.as_str() == "prototype" =>
+        {
+            let Expression::Identifier(b) = &inner.object else { return None };
+            (b.name.as_str().to_string(), true)
+        }
+        Expression::Identifier(b) => (b.name.as_str().to_string(), false),
+        _ => return None,
+    };
+    let iface = if proto { base } else { format!("{base}Constructor") };
+    let surface = crate::api::extended_surface(&iface)?;
+    Some((surface, name.value.as_str().to_string()))
+}
+
 /// The type arguments a receiver hands the interface that named it.
 ///
 /// `interface Array<T>` over a `number[]` binds `T` to `number`, which is what
@@ -251,9 +358,12 @@ pub(super) fn recv_args(recv: &Ty) -> Vec<Ty> {
 
 /// The name an instantiation is filed under, which is also its symbol.
 pub(super) fn instance_key(surface: &str, name: &str, n: usize) -> String {
-    let surface: String =
-        surface.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    format!("ext${surface}${name}${n}")
+    // Both halves are sanitised, and the member for the same reason the
+    // surface is: a setter's key is `count=`, which is not a symbol.
+    let sane = |s: &str| -> String {
+        s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+    };
+    format!("ext${}${}${n}", sane(surface), sane(name))
 }
 
 impl<'a> Infer<'a> {
@@ -357,46 +467,45 @@ impl<'a> Infer<'a> {
                 None => Vec::new(),
             };
             for member in &d.body.body {
-                let TSSignature::TSMethodSignature(m) = member else {
-                    // A property added to a builtin surface would be a field
-                    // in a layout that is already laid out, which is the one
-                    // thing an extension cannot be. Swift says the same of its
-                    // own: an extension adds a computed property and never a
-                    // stored one.
-                    if let TSSignature::TSPropertySignature(p) = member {
-                        let name = super::field_name(&p.key).unwrap_or_default();
-                        self.err(
-                            p.span,
-                            format!(
-                                "`{iface}.{name}` would be a field on a layout that is \
-                                 already laid out, which an extension cannot add. A \
-                                 method is what a program may add to a builtin surface"
-                            ),
-                        );
-                    }
-                    continue;
-                };
-                let Some(name) = super::field_name(&m.key) else { continue };
-                if m.kind != TSMethodSignatureKind::Method {
-                    self.err(
-                        m.span,
-                        format!(
-                            "`{iface}.{name}` is an accessor, and what a program may add to a \
-                             builtin surface is a method: a getter would be a property read, \
-                             which is a field in a layout that is already laid out"
-                        ),
+                // `count: number` on a builtin surface is a *computed*
+                // property, which is the only kind a fixed layout can gain and
+                // is the one Swift's extensions allow. Its value comes from a
+                // getter, and `Object.defineProperty` is where a program
+                // writes one.
+                if let TSSignature::TSPropertySignature(p) = member {
+                    let Some(name) = super::field_name(&p.key) else { continue };
+                    let Some(ann) = &p.type_annotation else {
+                        self.err(p.span, format!("`{iface}.{name}` needs a type"));
+                        continue;
+                    };
+                    self.declare_ext_prop(
+                        surface,
+                        iface,
+                        name,
+                        &tp,
+                        Some(ann),
+                        p.optional,
+                        p.span,
                     );
                     continue;
                 }
-                if m.type_parameters.is_some() {
-                    self.err(
-                        m.span,
-                        format!(
-                            "`{iface}.{name}` has type parameters of its own; an extension \
-                             is instantiated by the receiver's, so a member's own are not \
-                             built yet"
-                        ),
-                    );
+                let TSSignature::TSMethodSignature(m) = member else { continue };
+                let Some(name) = super::field_name(&m.key) else { continue };
+                // `get count(): number` is the same declaration as
+                // `count: number` beside it, and a `set` half declares nothing
+                // the getter did not.
+                if m.kind != TSMethodSignatureKind::Method {
+                    if m.kind == TSMethodSignatureKind::Get {
+                        self.declare_ext_prop(
+                            surface,
+                            iface,
+                            name,
+                            &tp,
+                            m.return_type.as_deref(),
+                            false,
+                            m.span,
+                        );
+                    }
                     continue;
                 }
                 // A name the table already has is the built member, and this
@@ -427,8 +536,14 @@ impl<'a> Infer<'a> {
                     ExtDecl {
                         surface,
                         name,
+                        prop: false,
+                        setter: None,
                         tp: tp.clone(),
-                        params: &m.params,
+                        mtp: match &m.type_parameters {
+                            Some(ps) => super::decl::type_params_of(ps),
+                            None => Vec::new(),
+                        },
+                        params: Some(&m.params),
                         ret: m.return_type.as_deref(),
                         file: self.file,
                         span: m.span,
@@ -439,33 +554,105 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// One computed property on a builtin surface, from either spelling.
+    ///
+    /// A property signature and a `get` accessor declare the same thing, so
+    /// they land here rather than twice. `params` is empty and `ret` is what
+    /// the read answers, which is what makes the getter an ordinary body with
+    /// no parameters and a receiver.
+    fn declare_ext_prop(
+        &mut self,
+        surface: &'static str,
+        iface: &str,
+        name: String,
+        tp: &[String],
+        ret: Option<&'a TSTypeAnnotation<'a>>,
+        optional: bool,
+        span: Span,
+    ) {
+        if crate::api::surface_has(surface, &name) == Some(true) {
+            return;
+        }
+        let key = (surface.to_string(), name.clone());
+        if let Some(prev) = self.ext_decls.get(&key) {
+            let there = self.graph.unit(prev.file).path.display().to_string();
+            self.err(
+                span,
+                format!(
+                    "`{surface}.{name}` is declared twice, here and in {there}; every \
+                     extension is visible at once here, so two of them under one name have \
+                     no read that could tell them apart"
+                ),
+            );
+            return;
+        }
+        if optional {
+            self.err(
+                span,
+                format!(
+                    "`{iface}.{name}` is optional, and a computed property is a call: \
+                     whether the getter answers is not something a layout records here"
+                ),
+            );
+            return;
+        }
+        let Some(ret) = ret else {
+            self.err(span, format!("`{iface}.{name}` needs a type"));
+            return;
+        };
+        self.ext_decls.insert(
+            key,
+            ExtDecl {
+                surface,
+                name,
+                prop: true,
+                setter: None,
+                tp: tp.to_vec(),
+                mtp: Vec::new(),
+                params: None,
+                ret: Some(ret),
+                file: self.file,
+                span,
+                body: None,
+            },
+        );
+    }
+
     fn collect_ext_bodies(&mut self, body: &'a [Statement<'a>]) {
         for w in ext_writes(body) {
             let iface = if w.proto { w.base.clone() } else { format!("{}Constructor", w.base) };
             let Some(surface) = crate::api::extended_surface(&iface) else { continue };
             let key = (surface.to_string(), w.name.clone());
             let Some(decl) = self.ext_decls.get_mut(&key) else { continue };
-            // An `async` or generator body is a coroutine, and a coroutine's
-            // arguments travel in a frame that a spawner packs. The spawners
-            // that exist are written for a free function and for a class
-            // method, and an extension's receiver is neither: it is an
-            // arbitrary type in slot zero, so this would be a third spawner
-            // rather than a flag. Declared and not built, and named here
-            // rather than left to surface as a type error about the `Promise`
-            // the declaration wrapped.
-            if w.func.r#async || w.func.generator {
-                let what = if w.func.generator { "a generator" } else { "an `async` function" };
+            // The two halves of a computed property, and the two ways of
+            // getting one wrong: a descriptor on a member declared as a
+            // method, and an assignment to one declared as a property.
+            if decl.prop != w.prop {
+                let (a, b) = if w.prop {
+                    ("a property", "`Object.defineProperty`")
+                } else {
+                    ("a method", "an assignment")
+                };
                 self.err(
                     w.span,
                     format!(
-                        "`{surface}.{}` is {what}, and an extension body is not built as a \
-                         coroutine yet: its receiver travels in slot zero of a frame and the \
-                         spawners that pack one are written for a free function and for a \
-                         class method. An ordinary body answering a promise it builds itself \
-                         is what works today",
-                        w.name
+                        "`{surface}.{}` is declared as {a} and written with {b}; a method is \
+                         `{surface}.{} = function () {{ ... }}` and a property is \
+                         `Object.defineProperty({surface}, \"{}\", {{ get() {{ ... }} }})`",
+                        w.name, w.name, w.name
                     ),
                 );
+                continue;
+            }
+            if w.setter {
+                if decl.setter.is_some() {
+                    self.err(
+                        w.span,
+                        format!("`{surface}.{}` has two setters", w.name),
+                    );
+                    continue;
+                }
+                decl.setter = Some(ExtBody { file: self.file, func: w.func });
                 continue;
             }
             if let Some(prev) = decl.body {
@@ -492,16 +679,31 @@ impl<'a> Infer<'a> {
     /// `extension_write`'s message, which already names the file a built
     /// member would go in.
     fn refuse_lonely_halves(&mut self) {
-        let lonely: Vec<(Span, FileId, String, String)> = self
+        let lonely: Vec<(Span, FileId, String, String, bool)> = self
             .ext_decls
             .values()
             .filter(|d| d.body.is_none())
-            .map(|d| (d.span, d.file, d.surface.to_string(), d.name.clone()))
+            .map(|d| (d.span, d.file, d.surface.to_string(), d.name.clone(), d.prop))
             .collect();
-        for (span, file, surface, name) in lonely {
+        for (span, file, surface, name, prop) in lonely {
             let base = surface.strip_suffix(".prototype").unwrap_or(&surface);
             let target =
                 if surface.ends_with(".prototype") { format!("{base}.prototype") } else { base.into() };
+            if prop {
+                let save = self.file;
+                self.file = file;
+                self.err(
+                    span,
+                    format!(
+                        "`{surface}.{name}` is declared and nothing gives it a value. A \
+                         computed property is read through a getter, and \
+                         `Object.defineProperty({target}, \"{name}\", {{ get() {{ ... }} }})` \
+                         is what writes one; a layout here has no slot to add"
+                    ),
+                );
+                self.file = save;
+                continue;
+            }
             let save = self.file;
             self.file = file;
             self.err(
@@ -604,6 +806,13 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Whether this call is the definition site of a computed property the
+    /// program declared, which emits nothing.
+    pub(super) fn is_ext_define(&self, c: &CallExpression<'a>) -> bool {
+        let Some((surface, name)) = define_property_target(c) else { return false };
+        self.ext_decls.get(&(surface.to_string(), name)).is_some_and(|d| d.prop)
+    }
+
     /// Whether a program declared this member on this surface.
     pub(super) fn has_ext_decl(&self, surface: &str, name: &str) -> bool {
         self.ext_decls.contains_key(&(surface.to_string(), name.to_string()))
@@ -615,41 +824,98 @@ impl<'a> Infer<'a> {
     /// The surfaces are walked in `api::surfaces_for`'s order, which is the
     /// order the table itself is walked in: a member on `Uint8Array.prototype`
     /// before one on `TypedArray.prototype`.
-    pub(super) fn extension_for(&mut self, recv: &Ty, name: &str) -> Option<String> {
+    pub(super) fn extension_for(
+        &mut self,
+        recv: &Ty,
+        name: &str,
+        c: &'a CallExpression<'a>,
+    ) -> Option<String> {
         let recv = recv.inner().widen_lits();
         for surface in crate::api::surfaces_for(&recv) {
             let key = (surface.to_string(), name.to_string());
             if !self.ext_decls.contains_key(&key) {
                 continue;
             }
-            return self.instantiate_ext(&key, &recv);
+            return self.instantiate_ext(&key, &recv, Some(c));
         }
         None
     }
 
     /// The same, for a static surface, whose receiver is the constructor and
-    /// so carries no type arguments at all.
-    pub(super) fn static_extension_for(&mut self, surface: &str, name: &str) -> Option<String> {
+    /// so carries no type arguments of its own.
+    pub(super) fn static_extension_for(
+        &mut self,
+        surface: &str,
+        name: &str,
+        c: &'a CallExpression<'a>,
+    ) -> Option<String> {
         let key = (surface.to_string(), name.to_string());
         if !self.ext_decls.contains_key(&key) {
             return None;
         }
-        self.instantiate_ext(&key, &Ty::Void)
+        self.instantiate_ext(&key, &Ty::Void, Some(c))
+    }
+
+    /// The member's own type arguments, read from the call the way a generic
+    /// method's are.
+    ///
+    /// Two sets of parameters meet here and they come from two places: the
+    /// interface's are the receiver's and the member's are the call's. Both
+    /// are in scope while the signature is resolved, the receiver's first, so
+    /// `pair<U>(a: T, b: U)` reads `T` off the array and `U` off the argument.
+    fn member_args(
+        &mut self,
+        decl_file: FileId,
+        name: &str,
+        mtp: &[super::TypeParam<'a>],
+        params: Option<&'a FormalParameters<'a>>,
+        outer: &HashMap<String, Ty>,
+        c: &'a CallExpression<'a>,
+    ) -> Option<HashMap<String, Ty>> {
+        if mtp.is_empty() {
+            return Some(HashMap::default());
+        }
+        let items: &'a [FormalParameter<'a>] = match params {
+            Some(p) => &p.items,
+            None => &[],
+        };
+        let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
+            Some(a) => a.params.iter().collect(),
+            None => Vec::new(),
+        };
+        let save = self.file;
+        self.file = decl_file;
+        self.type_params.push(outer.clone());
+        let args = self.read_type_args(
+            c.span,
+            name,
+            mtp,
+            decl_file,
+            &written,
+            items,
+            &c.arguments,
+        );
+        self.type_params.pop();
+        self.file = save;
+        args
     }
 
     /// One body per receiver type, the way a generic function has one per set
     /// of type arguments, and for the same reason: `T` in the declaration is
     /// the receiver's element type and two receivers are two answers.
-    fn instantiate_ext(&mut self, key: &(String, String), recv: &Ty) -> Option<String> {
-        if let Some(k) = self.a.ext_instances.get(&(key.0.clone(), key.1.clone(), recv.clone())) {
-            return Some(k.clone());
-        }
-        let (surface, name, tp, params, ret, decl_file, span, body) = {
+    fn instantiate_ext(
+        &mut self,
+        key: &(String, String),
+        recv: &Ty,
+        call: Option<&'a CallExpression<'a>>,
+    ) -> Option<String> {
+        let (surface, name, tp, mtp, params, ret, decl_file, span, body) = {
             let d = self.ext_decls.get(key)?;
             (
                 d.surface,
                 d.name.clone(),
                 d.tp.clone(),
+                d.mtp.clone(),
                 d.params,
                 d.ret,
                 d.file,
@@ -674,8 +940,30 @@ impl<'a> Infer<'a> {
             self.file = save;
             return None;
         }
-        let binds: HashMap<String, Ty> =
-            tp.iter().cloned().zip(args).collect();
+        let mut binds: HashMap<String, Ty> = tp.iter().cloned().zip(args).collect();
+        // The member's own, read from the call. `groupBy<K>(f)` on an
+        // `Array<T>` is one instantiation per `K` as well as per `T`, exactly
+        // as a generic method on a class is.
+        let margs_map = match call {
+            Some(c) => self.member_args(decl_file, &name, &mtp, params, &binds, c)?,
+            None if mtp.is_empty() => HashMap::default(),
+            None => return None,
+        };
+        let margs: Vec<Ty> =
+            mtp.iter().filter_map(|p| margs_map.get(&p.name).cloned()).collect();
+        if margs.len() < mtp.len() {
+            return None;
+        }
+        binds.extend(margs_map);
+
+        let ikey = (surface.to_string(), name.clone(), recv.clone(), margs.clone());
+        if let Some(k) = self.a.ext_instances.get(&ikey) {
+            let k = k.clone();
+            if let Some(c) = call {
+                self.a.ext_targets.insert((self.scope, c.node_id()), k.clone());
+            }
+            return Some(k);
+        }
 
         let n = self.a.ext_instances.len();
         let fkey = instance_key(surface, &name, n);
@@ -683,7 +971,7 @@ impl<'a> Infer<'a> {
         let save = self.file;
         self.file = decl_file;
         self.type_params.push(binds);
-        let mut ptypes = self.param_types(params);
+        let mut ptypes = params.map(|p| self.param_types(p)).unwrap_or_default();
         // `tag(prefix?: string)` declared, `function (prefix = "#")` written:
         // the declaration says the caller may leave it out and the default
         // says the body always has one, so inside the body it is a `string`.
@@ -707,15 +995,42 @@ impl<'a> Infer<'a> {
         self.type_params.pop();
         self.file = save;
 
+        // A coroutine body, which the receiver reaches through slot zero of a
+        // frame exactly as a class method's does. The declaration says
+        // `Promise<T>` and the body answers a `T`, so the return is unwrapped
+        // here the way `collect_fns` unwraps a `function`'s.
+        let is_async = body.func.r#async;
+        let is_generator = body.func.generator;
+        let yields = match (&rty, is_generator, is_async) {
+            (Ty::Gen(t), true, false) => (**t).clone(),
+            (Ty::AsyncGen(t), true, true) => (**t).clone(),
+            (_, true, _) => {
+                let save = self.file;
+                self.file = decl_file;
+                self.err(
+                    span,
+                    format!(
+                        "`{surface}.{name}` has a generator body, so it answers a \
+                         `Generator<T>`; the declaration says `{}`",
+                        self.a.show(&rty)
+                    ),
+                );
+                self.file = save;
+                Ty::Error
+            }
+            _ => Ty::Void,
+        };
+        let rty = if is_generator { Ty::Void } else { super::decl::unwrap_async(rty, is_async) };
+
         let count = ptypes.len();
         self.a.fns.insert(
             fkey.clone(),
             FnSig {
-                min_args: super::decl::required_args(params),
-                rest: params.rest.is_some(),
-                is_async: false,
-                is_generator: false,
-                yields: Ty::Void,
+                min_args: params.map(super::decl::required_args).unwrap_or(0),
+                rest: params.is_some_and(|p| p.rest.is_some()),
+                is_async,
+                is_generator,
+                yields,
                 ll_name: format!("@ts.{fkey}"),
                 params: ptypes,
                 ret: rty,
@@ -740,15 +1055,123 @@ impl<'a> Infer<'a> {
                 predicate: None,
             },
         );
-        self.a.ext_instances.insert(
-            (surface.to_string(), name.clone(), recv.clone()),
-            fkey.clone(),
-        );
+        self.a.ext_instances.insert(ikey, fkey.clone());
+        if let Some(c) = call {
+            self.a.ext_targets.insert((self.scope, c.node_id()), fkey.clone());
+        }
         self.a.ext_bodies.push(crate::infer::ExtInstance {
             key: fkey.clone(),
             surface: surface.to_string(),
             name,
             recv: recv.clone(),
+            margs,
+            body_file: body.file,
+            body_node: body.func.node_id(),
+            scope,
+        });
+        self.pending_ext.push(fkey.clone());
+        Some(fkey)
+    }
+
+    /// The getter or setter behind a computed property a program added, or
+    /// `None` where no program declared one.
+    pub(super) fn ext_property_for(
+        &mut self,
+        recv: &Ty,
+        name: &str,
+        setter: bool,
+    ) -> Option<String> {
+        let recv = recv.inner().widen_lits();
+        for surface in crate::api::surfaces_for(&recv) {
+            let key = (surface.to_string(), name.to_string());
+            if !self.ext_decls.get(&key).is_some_and(|d| d.prop) {
+                continue;
+            }
+            return self.instantiate_ext_prop(&key, &recv, setter);
+        }
+        None
+    }
+
+    /// One body per receiver, the way a method's is, with the half named in
+    /// the key: a setter takes the value where a getter takes nothing.
+    fn instantiate_ext_prop(
+        &mut self,
+        key: &(String, String),
+        recv: &Ty,
+        setter: bool,
+    ) -> Option<String> {
+        let (surface, name, tp, ret, decl_file, span, body) = {
+            let d = self.ext_decls.get(key)?;
+            let body = if setter { d.setter? } else { d.body? };
+            (d.surface, d.name.clone(), d.tp.clone(), d.ret, d.file, d.span, body)
+        };
+        let half = if setter { format!("{name}=") } else { name.clone() };
+        let ikey = (surface.to_string(), half.clone(), recv.clone(), Vec::new());
+        if let Some(k) = self.a.ext_instances.get(&ikey) {
+            return Some(k.clone());
+        }
+        let args = recv_args(recv);
+        if args.len() < tp.len() {
+            let save = self.file;
+            self.file = decl_file;
+            self.err(
+                span,
+                format!("`{surface}.{name}` binds fewer type parameters than it declares"),
+            );
+            self.file = save;
+            return None;
+        }
+        let binds: HashMap<String, Ty> = tp.iter().cloned().zip(args).collect();
+        let n = self.a.ext_instances.len();
+        let fkey = instance_key(surface, &half, n);
+        let scope = self.fresh_scope();
+        let save = self.file;
+        self.file = decl_file;
+        self.type_params.push(binds);
+        let vty = match ret {
+            Some(a) => self.resolve(&a.type_annotation),
+            None => Ty::Void,
+        };
+        self.type_params.pop();
+        self.file = save;
+
+        if body.func.r#async || body.func.generator {
+            let save = self.file;
+            self.file = body.file;
+            self.err(
+                body.func.span,
+                format!("`{surface}.{name}`'s accessor cannot be a coroutine: a property read \
+                         is not a call a program can await"),
+            );
+            self.file = save;
+            return None;
+        }
+        let (params, rty) =
+            if setter { (vec![vty], Ty::Void) } else { (Vec::new(), vty) };
+        let count = params.len();
+        self.a.fns.insert(
+            fkey.clone(),
+            FnSig {
+                min_args: count,
+                rest: false,
+                is_async: false,
+                is_generator: false,
+                yields: Ty::Void,
+                ll_name: format!("@ts.{fkey}"),
+                params,
+                ret: rty,
+                param_repr: vec![Repr::F64; count],
+                ret_repr: Repr::F64,
+                predicate: None,
+            },
+        );
+        self.a.ext_instances.insert(ikey, fkey.clone());
+        self.a.ext_bodies.push(crate::infer::ExtInstance {
+            key: fkey.clone(),
+            surface: surface.to_string(),
+            name: half,
+            recv: recv.clone(),
+            margs: Vec::new(),
             body_file: body.file,
             body_node: body.func.node_id(),
             scope,
@@ -766,13 +1189,19 @@ impl<'a> Infer<'a> {
             else {
                 continue;
             };
-            let key = (inst.surface.clone(), inst.name.clone());
+            let bare = inst.name.strip_suffix('=').unwrap_or(&inst.name).to_string();
+            let key = (inst.surface.clone(), bare);
             let Some(decl) = self.ext_decls.get(&key) else { continue };
-            let Some(body) = decl.body else { continue };
+            let body = if inst.name.ends_with('=') { decl.setter } else { decl.body };
+            let Some(body) = body else { continue };
             let tp = decl.tp.clone();
             let Some(sig) = self.a.fns.get(&fkey).cloned() else { continue };
-            let binds: HashMap<String, Ty> =
+            let mtp = decl.mtp.clone();
+            let mut binds: HashMap<String, Ty> =
                 tp.into_iter().zip(recv_args(&inst.recv)).collect();
+            binds.extend(
+                mtp.iter().map(|p| p.name.clone()).zip(inst.margs.iter().cloned()),
+            );
             let save = self.file;
             let save_scope = self.scope;
             self.file = body.file;

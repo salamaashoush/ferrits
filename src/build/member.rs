@@ -395,6 +395,19 @@ impl<'a> Builder<'a> {
         // fourteen numbers and a `FileHandle` its descriptor. The same table
         // the methods come from, so the two halves of a type cannot disagree
         // about which surface they belong to.
+        // A computed property the program added: the read is a call to the
+        // getter with the receiver as its only argument, which is what a
+        // property that is not a field has to be.
+        if let Some(sig) = self.a.ext_property(&base, prop, false).cloned() {
+            // The receiver crosses as a double where it is a number, which is
+            // what the getter was built for and what `_or` may not be.
+            let (rv, _, _) =
+                self.convert(RValue::Use(o.clone()), base.clone(), _or, &base, Repr::F64);
+            let recv = self.materialise(rv, base.clone(), Repr::F64);
+            let rv =
+                self.user_call(sig.ll_name.clone(), vec![recv], sig.ret.clone(), sig.ret_repr);
+            return Ok((rv, sig.ret.clone(), sig.ret_repr));
+        }
         if let Some(m) = crate::api::property_on(&base, prop) {
             let what = (m.surface, m.name);
             match m.lower {

@@ -1649,9 +1649,10 @@ impl<'a> Infer<'a> {
             // those answer for their own surface and an extension is not on
             // it; it cannot shadow one, a member the table already has being
             // refused where it was declared.
-            let ext = obj_ty
-                .as_ref()
-                .and_then(|t| self.a.extension(t, prop.as_str()))
+            let ext = self
+                .a
+                .ext_at(self.scope, c.node_id())
+                .or_else(|| obj_ty.as_ref().and_then(|t| self.a.extension(t, prop.as_str())))
                 .or_else(|| {
                     let Expression::Identifier(o) = &m.object else { return None };
                     self.a.static_extension(o.name.as_str(), prop.as_str())

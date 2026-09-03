@@ -1888,6 +1888,25 @@ impl<'a> Infer<'a> {
                 // takes is the setter's parameter rather than the getter's
                 // answer, which for `URL` happens to be the same type and need
                 // not be.
+                if let Some(key) = self.ext_property_for(&obj, prop, true) {
+                    return self
+                        .a
+                        .fns
+                        .get(&key)
+                        .and_then(|s| s.params.first().cloned())
+                        .unwrap_or(Ty::Error);
+                }
+                if self.ext_property_for(&obj, prop, false).is_some() {
+                    self.err(
+                        m.span,
+                        format!(
+                            "`{}`'s `{prop}` is a computed property with no setter; \
+                             `Object.defineProperty` is where one would go beside the getter",
+                            self.a.show(&obj)
+                        ),
+                    );
+                    return Ty::Error;
+                }
                 if let Some(st) = crate::api::setter_on(obj.inner(), prop) {
                     return st.sig(obj.inner()).params.first().cloned().unwrap_or(Ty::Str);
                 }
@@ -2578,6 +2597,12 @@ impl<'a> Infer<'a> {
         // A property the table declares. `Stats` is the surface this exists
         // for: fourteen numbers that would otherwise be fourteen hand-written
         // arms here and fourteen more in the builder.
+        // A computed property the program added, before the table only in the
+        // sense that the table cannot have it: a name the table already has is
+        // not registered as an extension at all.
+        if let Some(key) = self.ext_property_for(&obj, prop, false) {
+            return self.a.fns.get(&key).map(|s| s.ret.clone()).unwrap_or(Ty::Error);
+        }
         if let Some(m) = crate::api::property_on(obj.inner(), prop) {
             if let Some(why) = m.lower.unbuilt(m.surface, m.name) {
                 self.err(m_span, why);

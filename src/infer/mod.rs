@@ -112,6 +112,8 @@ pub struct ExtInstance {
     pub surface: String,
     pub name: String,
     pub recv: Ty,
+    /// The member's own type arguments, empty for the ordinary case.
+    pub margs: Vec<Ty>,
     /// Where the assignment that gives it a body was written. The builder and
     /// the representation pass each walk back to that syntax, which is what a
     /// generic function's instantiations already do.
@@ -676,7 +678,7 @@ pub struct Analysis {
     /// One instantiation of a program-declared extension per receiver type:
     /// the surface, the member and the receiver, to the key its signature is
     /// filed under in `fns`.
-    pub ext_instances: HashMap<(String, String, Ty), String>,
+    pub ext_instances: HashMap<(String, String, Ty, Vec<Ty>), String>,
     /// The same instantiations in the order they were made, which is what the
     /// builder walks to emit one body each.
     pub ext_bodies: Vec<ExtInstance>,
@@ -689,6 +691,11 @@ pub struct Analysis {
     /// rather than that somebody used it: a shim file compiled on its own
     /// otherwise tried to store into a prototype object that is not there.
     pub ext_members: HashSet<(String, String)>,
+    /// Which instantiation each extension call reached, by the scope it was
+    /// typed in and the call's node. The builder and the representation pass
+    /// both read it, for the reason `call_target` exists beside it: a member
+    /// with type parameters of its own has no one signature under its name.
+    pub ext_targets: HashMap<(u32, NodeId), String>,
     /// A global a `declare global { var x: T }` declared and an assignment
     /// gave a value, by the name a program reads it under.
     pub ext_globals: HashMap<String, ExtGlobal>,
@@ -1181,10 +1188,14 @@ impl Analysis {
     /// The table is asked first everywhere this is: a built member wins, and a
     /// program declaring one that already exists was refused where it was
     /// declared rather than shadowed here.
+    /// Only where the member has no type parameters of its own. One that has
+    /// them is one instantiation per set of arguments as well as per receiver,
+    /// and which one a call reached is what `call_target` records; both
+    /// readers ask that first.
     pub fn extension(&self, recv: &Ty, name: &str) -> Option<&FnSig> {
         let recv = recv.inner().widen_lits();
         for surface in crate::api::surfaces_for(&recv) {
-            let key = (surface.to_string(), name.to_string(), recv.clone());
+            let key = (surface.to_string(), name.to_string(), recv.clone(), Vec::new());
             if let Some(k) = self.ext_instances.get(&key) {
                 return self.fns.get(k);
             }
@@ -1192,10 +1203,30 @@ impl Analysis {
         None
     }
 
+    /// The getter or setter behind a computed property a program added.
+    pub fn ext_property(&self, recv: &Ty, name: &str, setter: bool) -> Option<&FnSig> {
+        let recv = recv.inner().widen_lits();
+        let half = if setter { format!("{name}=") } else { name.to_string() };
+        for surface in crate::api::surfaces_for(&recv) {
+            let key = (surface.to_string(), half.clone(), recv.clone(), Vec::new());
+            if let Some(k) = self.ext_instances.get(&key) {
+                return self.fns.get(k);
+            }
+        }
+        None
+    }
+
+    /// The extension a call reached, whatever its type arguments were.
+    pub fn ext_at(&self, scope: u32, node: NodeId) -> Option<&FnSig> {
+        let k = self.ext_targets.get(&(scope, node))?;
+        self.fns.get(k)
+    }
+
     /// The same for a static surface, whose receiver is the constructor and
     /// carries no type arguments.
     pub fn static_extension(&self, surface: &str, name: &str) -> Option<&FnSig> {
-        let k = self.ext_instances.get(&(surface.to_string(), name.to_string(), Ty::Void))?;
+        let k =
+            self.ext_instances.get(&(surface.to_string(), name.to_string(), Ty::Void, Vec::new()))?;
         self.fns.get(k)
     }
 

@@ -420,6 +420,12 @@ impl<'a> Builder<'a> {
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
 
+        // The definition site of a computed property, which emits nothing: the
+        // getter is a body of its own and there is no descriptor to install.
+        if self.is_ext_define(c) {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+        }
+
         // Before the member walk below, because the receiver of `bind` is
         // `c.m`, and a method read on its own is not a place this can load
         // from: it is the closure this makes.
@@ -540,7 +546,12 @@ impl<'a> Builder<'a> {
                     // for the same reason the checker reads it there: each of
                     // those is a `match` on the name ending in a refusal, and
                     // an extension is on none of them.
-                    if let Some(sig) = self.a.static_extension(&as_ns, &prop).cloned() {
+                    let sext = self
+                        .a
+                        .ext_at(self.scope, c.node_id())
+                        .or_else(|| self.a.static_extension(&as_ns, &prop))
+                        .cloned();
+                    if let Some(sig) = sext {
                         let mut args = self.args_for(c, &sig)?;
                         self.pad_and_count(&mut args, &sig, c.arguments.len());
                         let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
@@ -2626,7 +2637,12 @@ impl<'a> Builder<'a> {
         // the receiver as its first argument, which is what a method on a
         // class already is: there is no prototype object here to look one up
         // on, and the assignment that gave it a body emitted nothing.
-        if let Some(sig) = self.a.extension(&base, &prop).cloned() {
+        let ext = self
+            .a
+            .ext_at(self.scope, c.node_id())
+            .or_else(|| self.a.extension(&base, &prop))
+            .cloned();
+        if let Some(sig) = ext {
             // The receiver crosses as a double where it is a number, which is
             // what the signature says and what the body was built for. It is
             // the one operand `args_for` cannot coerce, `this` being no
