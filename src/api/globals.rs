@@ -70,6 +70,19 @@ members! {
         // a no-op rather than an error.
         fn clearTimeout(Timeout) -> Void = Lower::Rt("ts_clear_timeout", &[At(0)]);
         fn clearInterval(Timeout) -> Void = Lower::Rt("ts_clear_timeout", &[At(0)]);
+        // The check phase, which is a queue of its own rather than a timer
+        // with no delay: what the name is for is running after the poll and
+        // before the next batch of timers, and a timer would be ordered
+        // against every other timer in the program instead.
+        //
+        // The two types do not mix, which was read off node rather than
+        // assumed: `clearTimeout` leaves an immediate running there and
+        // `clearImmediate` leaves a timer running, so one type here would
+        // accept a call that does nothing there. `tsc` separates them too.
+        fn setImmediate((Fn() -> Void)) -> Immediate =
+            Lower::Rt("ts_set_immediate", &[At(0)]);
+        fn clearImmediate(Immediate) -> Void =
+            Lower::Rt("ts_clear_immediate", &[At(0)]);
         fn queueMicrotask((Fn() -> Void)) -> Void = Lower::Custom(crate::build::lower::globals::call);
 
         // The HTTP client, over the request writer, response parser and pool
@@ -130,5 +143,23 @@ mod timeout {
     }
 }
 
-/// The two tables this file declares, so `TABLES` carries one entry per file.
-pub static ALL: &[&[Member]] = &[MEMBERS, timeout::MEMBERS];
+/// `Immediate`, which is what `setImmediate` answers.
+///
+/// The same three as a `Timeout` and no `refresh`: node's `Immediate` has
+/// none, there being no delay to restart. Printing one is refused for the
+/// reason a `Timeout`'s is: node prints its internals, including a function
+/// and an async id, and bun prints `Immediate (#1)`.
+mod immediate {
+    use super::super::*;
+
+    members! {
+        "Immediate.prototype" {
+            fn unref() -> Self = Lower::Custom(crate::build::lower::globals::immediate);
+            fn ref() -> Self = Lower::Custom(crate::build::lower::globals::immediate);
+            fn hasRef() -> Bool = Lower::Rt("ts_immediate_has_ref", &[Recv]);
+        }
+    }
+}
+
+/// The tables this file declares, so `TABLES` carries one entry per file.
+pub static ALL: &[&[Member]] = &[MEMBERS, timeout::MEMBERS, immediate::MEMBERS];

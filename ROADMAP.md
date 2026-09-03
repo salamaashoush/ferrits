@@ -658,6 +658,25 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       which is 1.11 billion instructions retired against 545 million and 27 ms
       against 14. `benchmarks/micro/singleton.ts` is the row and `just rc` is
       the gate, the failure mode here being a free rather than a leak
+- [x] BM. `setImmediate`, on a check phase of the loop's own. It was declared
+      and refused, the reason being that a one-millisecond timer standing in
+      for one is ordered against every other timer in the program and that
+      ordering is the whole of what the name is for. So it is a queue rather
+      than a timer, drained after the poll and before the next batch of
+      timers, and what it took beside that queue is `Immediate` as a type of
+      its own: node's `clearTimeout` leaves an immediate running and its
+      `clearImmediate` leaves a timer running, which one type here would have
+      accepted and quietly got wrong, and `tsc` separates them too. Three
+      rules were read off node rather than out of the documentation, and each
+      one is a line of `runtime/async.c`: the ticks and the microtasks are
+      drained after every immediate rather than after the batch, which is what
+      running one per pump gives; an immediate queued from inside one waits for
+      the next turn, which is what the two halves of the queue are for; and a
+      queued one holds the loop up until it is cleared or `unref`'d, which is
+      the count every one of the ten places that ask whether there is work left
+      now reads. `examples/conformance/immediates.ts` holds all of it against
+      node and bun, and nothing in it races a timer: node's answer for that one
+      depends on how long the module body took and is not the same twice
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
@@ -2298,14 +2317,29 @@ that nobody wrote down is the failure mode, not the approximation.
   a queue for what it caught; a callback the loop calls rather than the program
   already agrees, which is why `setTimeout(() => { throw ... })` does not
   appear here.
-- **A module with a top-level `await` drains its microtasks before its ticks,
-  and node's drains them the other way round.** Node evaluates such a module as
-  a promise job, so a `then` queued before the first suspension runs ahead of a
-  `process.nextTick` queued beside it; here the body runs directly and the tick
-  goes first. Inside an `async function`, and at the top of any later turn, the
-  two agree, and `examples/conformance/next_tick.ts` pins that half. Closing it
-  means running the whole module body as a queued job wherever it has a
-  top-level `await`, which moves when every program's first statement runs.
+- **A module body node evaluates as a promise job drains its microtasks before
+  its ticks, and this one runs the body directly and drains the ticks first.**
+  A `then` queued at the top level runs ahead of a `process.nextTick` queued
+  beside it there and behind it here. The scope is every ES module, which is
+  every file carrying an `import` or an `export`: node loads one of those as
+  ESM and evaluates it inside a job, and loads a file with neither as CommonJS,
+  where the two agree with this compiler. A top-level `await` is the most
+  visible case and not the boundary, which was measured with `export {};` alone
+  and nothing else in the file. Inside an `async function`, in a timer callback
+  and at the top of any later turn the two agree, and
+  `examples/conformance/next_tick.ts` pins that half. Closing it means running
+  every module body as a queued job, which moves when a program's first
+  statement runs.
+- **Inside a callback `node:fs` hands a program, a `process.nextTick` runs
+  after the microtasks queued beside it, and node runs it before.** The
+  callback half of `readFile` and its neighbours is the promise half plus a
+  continuation, and a continuation lands on the queue this loop treats as the
+  microtask queue, so the turn it runs in is one where the tick drain has
+  already been skipped. Node's is a poll-phase callback and its ticks go
+  first. Only that pair differs: the callback still runs before a timer armed
+  beside it, which was measured rather than assumed. Closing it means an fs
+  callback being dispatched as something other than a promise continuation,
+  which is a second path through every member that takes one.
 - **An assertion message stops at the depth `console.log` stops at.** The
   layout and the diff are node's: `ts_ins_expand` is `compact: false` and
   `sorted: true`, `runtime/assert.c` carries node's own Myers diff with its

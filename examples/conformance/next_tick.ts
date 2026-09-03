@@ -7,9 +7,12 @@
 // `await new Promise(done => process.nextTick(done))` exited 13 without a
 // word. Five places asked that question and none of them counted ticks.
 //
-// Nothing here is at the top level. A module with a top-level `await` is
-// evaluated as a promise job in node, which drains what was queued before the
-// first suspension ahead of the tick queue; `ROADMAP.md` names that one.
+// Nothing here is at the top level. Node evaluates an ES module's body inside
+// a promise job, which drains what that body queued ahead of the tick queue,
+// and this compiler runs the body directly and drains the ticks first;
+// `ROADMAP.md` names that one. The file carries no `import` and no `export`
+// for the same reason: node loads one with neither as CommonJS, where the two
+// agree, so nothing here rests on which side of that line it falls.
 const order: string[] = [];
 
 async function run(): Promise<void> {

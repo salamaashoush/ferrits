@@ -132,6 +132,7 @@ enum {
   TS_OBJ_LIST_FORMAT = 0x86,
   TS_OBJ_PLURAL_RULES = 0x87,
   TS_OBJ_NAPI = 0x88,
+  TS_OBJ_IMMEDIATE = 0x89,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

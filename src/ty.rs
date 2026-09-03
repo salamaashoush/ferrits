@@ -509,6 +509,13 @@ pub enum Ty {
     /// takes. Node's is an object rather than a number, and so is this one:
     /// a number would have to be looked up in a table the loop does not keep.
     Timeout,
+    /// What `setImmediate` answers and what `clearImmediate` takes. Not a
+    /// `Timeout`, and that is measured rather than pedantic: node's
+    /// `clearTimeout` leaves an immediate alone and its `clearImmediate`
+    /// leaves a timer alone, so one type here would accept a call that does
+    /// nothing there. `tsc` refuses the pair too, `Immediate` being its own
+    /// interface in `@types/node`.
+    Immediate,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1350,6 +1357,7 @@ impl Ty {
             | Ty::StringDecoder
             | Ty::AsyncResource
             | Ty::Timeout
+            | Ty::Immediate
             | Ty::Blob
             | Ty::WebSocket
             | Ty::ServerSentEvents
@@ -1536,6 +1544,7 @@ impl std::fmt::Display for Ty {
             Ty::EventSource => f.write_str("EventSource"),
             Ty::Blob => f.write_str("Blob"),
             Ty::Timeout => f.write_str("Timeout"),
+            Ty::Immediate => f.write_str("Immediate"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
@@ -1853,6 +1862,12 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::EventTarget, Some("EventTarget.prototype"), ("ts_target_dup", "ts_target_drop"), "@ts_elem_target"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     b(Ty::Timeout, Some("Timeout.prototype"), ("ts_timeout_dup", "ts_timeout_drop"), "@ts_elem_timeout"),
+    b(
+        Ty::Immediate,
+        Some("Immediate.prototype"),
+        ("ts_immediate_dup", "ts_immediate_drop"),
+        "@ts_elem_immediate",
+    ),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),

@@ -43,6 +43,17 @@ void ts_signal_drop(TsSignal *s);
 void tsi_timer_cancel(TsPromise *p);
 TsPromise *ts_timer(double ms);
 
+// `setImmediate` and the handle it answers, which is node's `Immediate` and
+// not its `Timeout`: each clear takes only its own kind there, so the two
+// cannot be one type here either.
+void *ts_set_immediate(void *closure);
+void ts_clear_immediate(void *p);
+void ts_immediate_dup(void *p);
+void ts_immediate_drop(void *p);
+void ts_immediate_ref(void *p);
+void ts_immediate_unref(void *p);
+int32_t ts_immediate_has_ref(void *p);
+
 // A pending promise that will hold a string, and the two ways to settle one
 // from outside the loop's own file. Both take the reference the caller holds
 // rather than lending it, which is what a completion has to hand over.

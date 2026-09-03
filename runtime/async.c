@@ -207,6 +207,30 @@ typedef struct TsTimeout {
   struct Timer *timer;
 } TsTimeout;
 
+// `setImmediate`, which is node's check phase: a callback that runs after the
+// poll and before the next batch of timers.
+//
+// A list of its own rather than a timer with a zero delay, because a timer is
+// ordered against every other timer in the program and this is not: the
+// ordering is the whole of what the name is for. The handle and the queue
+// entry are one object, which is what node's `Immediate` is, so there is no
+// back pointer to keep in step the way `TsTimeout` and `Timer` have one.
+typedef struct TsImmediate {
+  int32_t rc;
+  int32_t kind;
+  // The closure, held. Released as soon as it has run or been cleared, so a
+  // program holding the handle afterwards holds nothing the callback captured.
+  void *cb;
+  // The async context it was queued in, which is what the callback sees. Node's
+  // rule is where it was scheduled and not where it runs, exactly as for a
+  // timer.
+  TsAlsFrame *ctx;
+  // Whether the loop counts it as work. Node's is referenced until `unref`.
+  int32_t refed;
+  int32_t cancelled;
+  struct TsImmediate *next;
+} TsImmediate;
+
 typedef struct Timer {
   double due_ms;
   TsPromise *promise;
@@ -331,6 +355,18 @@ typedef struct TsLoop {
   // `ready_head` is the microtask queue, so `queueMicrotask` goes there
   // instead and keeps its place in line among the promise reactions.
   TsTask *tick_head, *tick_tail;
+  // The check queue, in two halves. `imm_head` is the batch this turn's check
+  // phase runs and `imm_next_head` is what has been queued since it opened: an
+  // immediate queued from inside an immediate callback waits for the next turn
+  // of the loop rather than joining the batch it came from, which is node's
+  // rule and was read off it rather than out of the documentation.
+  TsImmediate *imm_head, *imm_tail;
+  TsImmediate *imm_next_head, *imm_next_tail;
+  // How many across both halves keep the loop up, which is every one that has
+  // neither been cleared nor been `unref`'d. Counted rather than walked,
+  // because it is asked at every one of the places that decide whether there
+  // is any work left.
+  int64_t imm_refed;
   int64_t live_tasks;
   // The pending timers, as a four-ary min-heap on (due_ms, seq).
   //
@@ -1205,6 +1241,13 @@ uint64_t ts_await_value(TsPromise *p) {
 // timer is not one of the things that can.
 static int64_t timers_live(TsLoop *lp);
 
+// The check queue, whose three answers the loop needs before the file gets to
+// them: whether it is holding the loop up, one callback out of it, and the
+// point at which a turn takes the whole of it.
+static int immediates_live(TsLoop *lp);
+static int run_one_immediate(TsLoop *lp);
+static void open_check_phase(TsLoop *lp);
+
 // Nothing ready, no tick queued, no timer and nothing watched means no input
 // can ever settle. The tick queue was left out of that list at every one of the
 // five places it is asked, so `await new Promise(done =>
@@ -1213,8 +1256,8 @@ static int64_t timers_live(TsLoop *lp);
 static void await_settled(TsPromise *p) {
   TsLoop *lp = cur_loop();
   while (!p->state) {
-    if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
-        && !tsi_pool_outstanding(&lp->pool))
+    if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+        && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
   }
@@ -1610,7 +1653,11 @@ static void pump_once(int block) {
   // `done` and returned before it could reach the wait, and it could not
   // happen at all while the only thing a completion did was settle.
   if (ran) return;
-  if (!lp->tick_head && !timers_live(lp) && !lp->poll.watched
+  // The check phase, one at a time so that the ticks and the microtasks each
+  // callback queues are drained before the next one runs, which is node's
+  // order and is what returning to the top of the pump gives.
+  if (lp->imm_head && run_one_immediate(lp)) return;
+  if (!lp->tick_head && !immediates_live(lp) && !timers_live(lp) && !lp->poll.watched
       && !tsi_pool_outstanding(&lp->pool))
     return;
   // The root of the heap is the earliest. With no timer at all the wait is
@@ -1626,6 +1673,18 @@ static void pump_once(int block) {
   // wrote its requests in one go and read the answers back without a timer in
   // between.
   double wait = timers_live(lp) ? lp->timers[0]->due_ms - now_ms_f() : -1;
+  // Never asleep with one queued. Node's poll phase takes a zero timeout when
+  // the check queue has anything in it, so what a descriptor that is already
+  // readable costs is a pass rather than a wait.
+  int checks = lp->imm_next_head != NULL;
+  if (checks) {
+    if (lp->poll.watched) {
+      TsPollEvent evs[32];
+      int n = tsi_poll_wait(&lp->poll, 0, evs, 32);
+      deliver(evs, n);
+    }
+    wait = 0;
+  }
   if (wait != 0 && (wait > 0 || !lp->ntimers)) {
     if (!block) return;
     // With no timer pending and no descriptor registered, a pool completion is
@@ -1664,6 +1723,9 @@ static void pump_once(int block) {
     lp->idle_ms += now_ms_f() - waited;
     deliver(evs, n);
   }
+  // After the poll, which is where node's check phase is, and before the
+  // timers of the next turn.
+  open_check_phase(lp);
   fire_one_timer();
 }
 
@@ -1704,7 +1766,8 @@ void ts_loop_pump(double ms) {
   TsLoop *lp = cur_loop();
   const double deadline_ms = now_ms_f() + (ms > 0 ? ms : 0);
   for (;;) {
-    for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head); i++) {
+    for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head || immediates_live(lp));
+         i++) {
       pump_once(0);
     }
     for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
@@ -1713,7 +1776,7 @@ void ts_loop_pump(double ms) {
     while (timers_live(lp) && lp->timers[0]->due_ms <= now_ms_f()) {
       fire_one_timer();
     }
-    if (lp->tick_head || lp->ready_head) continue;
+    if (lp->tick_head || lp->ready_head || immediates_live(lp)) continue;
     check_unhandled();
 
     double left = deadline_ms - now_ms_f();
@@ -1760,7 +1823,7 @@ void ts_loop_pump(double ms) {
     }
     double spun = now_ms_f();
     while (now_ms_f() < deadline_ms) {
-      if (lp->tick_head || lp->ready_head) pump_once(0);
+      if (lp->tick_head || lp->ready_head || immediates_live(lp)) pump_once(0);
     }
     lp->idle_ms += now_ms_f() - spun;
     return;
@@ -1771,8 +1834,8 @@ void ts_run_loop(void) {
   TsLoop *lp = cur_loop();
   // The top-level body has just finished, which ends the first turn.
   check_unhandled();
-  while (lp->tick_head || lp->ready_head || timers_live(lp) || lp->poll.watched
-         || tsi_pool_outstanding(&lp->pool)) {
+  while (lp->tick_head || lp->ready_head || immediates_live(lp) || timers_live(lp)
+         || lp->poll.watched || tsi_pool_outstanding(&lp->pool)) {
     pump_once(1);
     check_unhandled();
   }
@@ -1902,8 +1965,8 @@ int64_t ts_promise_any_wait(TsArray *ps) {
       w.pending++;
     }
     while (!w.good && w.pending > 0) {
-      if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
-          && !tsi_pool_outstanding(&lp->pool))
+      if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+          && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
         exit(13);
       pump_once(1);
     }
@@ -1925,8 +1988,8 @@ int64_t ts_promise_any_wait(TsArray *ps) {
     if (!pending) return -1;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
-        && !tsi_pool_outstanding(&lp->pool))
+    if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+        && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
   }
@@ -1987,8 +2050,8 @@ TsPromise *ts_promise_all(TsArray *ps) {
       w.pending++;
     }
     while (!w.failed && w.pending > 0) {
-      if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
-          && !tsi_pool_outstanding(&lp->pool))
+      if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+          && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
         exit(13);
       pump_once(1);
     }
@@ -2015,8 +2078,8 @@ TsPromise *ts_promise_all(TsArray *ps) {
     if (!pending) break;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
-        && !tsi_pool_outstanding(&lp->pool))
+    if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+        && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
   }
@@ -2122,6 +2185,135 @@ void *ts_set_interval(void *closure, double ms) {
   t->repeat_ms = (!(ms >= 1.0) || ms > 2147483647.0) ? 1.0 : ms;
   return timeout_handle(t);
 }
+
+// ------------------------------------------------------------ the check queue
+
+void ts_immediate_dup(void *p) {
+  TsImmediate *i = p;
+  if (!i || i->rc == TS_RC_PERSISTENT) return;
+  i->rc++;
+}
+
+void ts_immediate_drop(void *p) {
+  TsImmediate *i = p;
+  if (!i || i->rc == TS_RC_PERSISTENT) return;
+  if (--i->rc > 0) return;
+  if (i->cb) ts_closure_drop(i->cb);
+  tsi_als_release(i->ctx);
+  ts_free(i, (int64_t)sizeof(TsImmediate));
+}
+
+TS_ELEM_OPS(ts_elem_immediate, void, ts_immediate_dup, ts_immediate_drop);
+
+// Off the loop's count, once and only once. A cleared immediate, an `unref`'d
+// one and one that has run are all the same to the loop.
+static void immediate_unwork(TsLoop *lp, TsImmediate *i) {
+  if (!i->refed) return;
+  i->refed = 0;
+  lp->imm_refed--;
+}
+
+// `setImmediate(fn)`. Two references: the queue's and the caller's, which is
+// the handle `clearImmediate` takes.
+void *ts_set_immediate(void *closure) {
+  TsLoop *lp = cur_loop();
+  TsImmediate *i = ts_alloc((int64_t)sizeof(TsImmediate));
+  i->rc = 2;
+  i->kind = TS_OBJ_IMMEDIATE;
+  ts_obj_dup(closure);
+  i->cb = closure;
+  i->ctx = tsi_als_capture();
+  i->refed = 1;
+  i->cancelled = 0;
+  i->next = NULL;
+  if (lp->imm_next_tail) lp->imm_next_tail->next = i;
+  else lp->imm_next_head = i;
+  lp->imm_next_tail = i;
+  lp->imm_refed++;
+  return i;
+}
+
+// `clearImmediate`. Not `clearTimeout`, which node leaves an immediate alone:
+// the two are separate types there and each clear takes only its own, so
+// `clearTimeout(setImmediate(f))` runs `f` under node and has to here.
+void ts_clear_immediate(void *p) {
+  TsImmediate *i = p;
+  if (!i || i->cancelled) return;
+  i->cancelled = 1;
+  immediate_unwork(cur_loop(), i);
+  // The closure goes now rather than when the queue reaches this entry: a
+  // cleared immediate will not run, and holding its environment until then
+  // keeps whatever it captured alive for nothing.
+  if (i->cb) {
+    ts_closure_drop(i->cb);
+    i->cb = NULL;
+  }
+}
+
+void ts_immediate_ref(void *p) {
+  TsImmediate *i = p;
+  if (!i || i->refed || i->cancelled || !i->cb) return;
+  i->refed = 1;
+  cur_loop()->imm_refed++;
+}
+
+void ts_immediate_unref(void *p) {
+  TsImmediate *i = p;
+  if (i) immediate_unwork(cur_loop(), i);
+}
+
+int32_t ts_immediate_has_ref(void *p) {
+  TsImmediate *i = p;
+  return i && i->refed;
+}
+
+// The check phase opens with the queue as it stood. Everything queued while it
+// runs lands on the other half and waits for the next turn, which is what node
+// does: an immediate that queues an immediate does not spin the check phase.
+static void open_check_phase(TsLoop *lp) {
+  if (lp->imm_head || !lp->imm_next_head) return;
+  lp->imm_head = lp->imm_next_head;
+  lp->imm_tail = lp->imm_next_tail;
+  lp->imm_next_head = NULL;
+  lp->imm_next_tail = NULL;
+}
+
+// One immediate, not the batch. Node drains the ticks and the microtasks after
+// each of these before running the next, and returning to the top of the pump
+// is what does that here, exactly as it does between two timer callbacks.
+//
+// Answers whether a callback ran. A cleared entry is skipped without spending
+// the turn on it.
+static int run_one_immediate(TsLoop *lp) {
+  while (lp->imm_head) {
+    TsImmediate *i = lp->imm_head;
+    lp->imm_head = i->next;
+    if (!lp->imm_head) lp->imm_tail = NULL;
+    i->next = NULL;
+    immediate_unwork(lp, i);
+    void *cb = i->cb;
+    i->cb = NULL;
+    if (!i->cancelled && cb) {
+      TsAlsFrame *was = lp->als_cur;
+      lp->als_cur = i->ctx;
+      TsClosureRef *c = cb;
+      void (*f)(void *) = (void (*)(void *))c->code;
+      f(c->env);
+      lp->als_cur = was;
+      ts_closure_drop(cb);
+      // The queue's own reference, which the program may or may not still
+      // hold beside.
+      ts_immediate_drop(i);
+      return 1;
+    }
+    if (cb) ts_closure_drop(cb);
+    ts_immediate_drop(i);
+  }
+  return 0;
+}
+
+// Whether the check queue is holding the loop up.
+static int immediates_live(TsLoop *lp) { return lp->imm_refed > 0; }
 
 // `clearTimeout` and `clearInterval`, which are one operation: node's are the
 // same function and either name clears either kind. Clearing one that has

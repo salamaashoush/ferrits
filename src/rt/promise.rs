@@ -98,6 +98,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_set_timeout", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_set_interval", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_clear_timeout", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The check queue. Registering and clearing call nothing back; running one
+    // is the loop's own business and is not a helper the compiler names.
+    rt("ts_set_immediate", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_clear_immediate", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_immediate_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_immediate_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_immediate_ref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_immediate_unref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_immediate_has_ref", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_timeout_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_timeout_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_timeout_unref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

@@ -25,3 +25,15 @@ pub fn timer<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(recv), Ty::Timeout, cx.repr))
 }
+
+/// `unref` and `ref` on an `Immediate`, which answer it so a program can
+/// chain exactly as a timer's do. There is no `refresh`: node's `Immediate`
+/// has none, an immediate having no delay to restart.
+pub fn immediate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let helper =
+        if cx.name() == "unref" { "ts_immediate_unref" } else { "ts_immediate_ref" };
+    let call = b.rt_call(helper, vec![recv.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), Ty::Immediate, cx.repr))
+}

@@ -1390,6 +1390,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::EventSource
         | Ty::Blob
         | Ty::Timeout
+        | Ty::Immediate
         | Ty::Channel(_)
         | Ty::TracingChannel(_)
         | Ty::ReadableStream(_)
