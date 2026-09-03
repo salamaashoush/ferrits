@@ -1027,9 +1027,13 @@ impl<'a> Infer<'a> {
             // are the same pair. Assignable it is not, and must not be: a slot
             // declared `AsyncIterable<T>` holding a `Readable` would be
             // released through a generator's destructor. A bound has no slot.
-            (Ty::Readable(g) | Ty::ReadableStream(g) | Ty::Gen(g), Ty::AsyncGen(w)) => {
-                self.satisfies_bound(g, w, d + 1)
-            }
+            (
+                Ty::Readable(g)
+                | Ty::ReadableStream(g)
+                | Ty::Gen(g)
+                | Ty::AsyncGen(g),
+                Ty::AsyncGen(w),
+            ) => self.satisfies_bound(g, w, d + 1),
             (_, Ty::Shape(wi) | Ty::Iface(wi)) => {
                 let Some(sh) = self.a.shapes.get(*wi as usize).cloned() else { return false };
                 sh.fields.iter().all(|f| match self.member_for_bound(got, &f.name) {
