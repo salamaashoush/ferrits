@@ -179,10 +179,14 @@ if [ -n "$NODE" ]; then
 fi
 [ ${#engines[@]} -eq 0 ] && { echo "no JS engine available" >&2; exit 1; }
 
+# Under the same wall-clock limit the compiled program runs under. An engine
+# was outside it, so a program that hangs there hung this suite rather than
+# failing it: no output, no message, and a `just ready` that never returns.
+# What found it was a `watchFile` example that raced node's first stat.
 run_engine() { # <engine> <file> <stdin>
   case $1 in
-    bun) bun "$2" 2>&1 < "$3" ;;
-    node) "$NODE" --no-warnings $NODE_TS "$2" 2>&1 < "$3" ;;
+    bun) with_timeout bun "$2" 2>&1 < "$3" ;;
+    node) with_timeout "$NODE" --no-warnings $NODE_TS "$2" 2>&1 < "$3" ;;
   esac
 }
 

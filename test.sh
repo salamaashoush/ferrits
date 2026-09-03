@@ -131,7 +131,7 @@ check_body() { # <slot> <file> <mode-args...>
   if ! with_timeout "$d/exe" > "$d/native" 2>&1 < "$input"; then
     [ $? -eq 124 ] && { echo "FAIL  $f $* (timed out after ${TIMEOUT_S}s)" > "$res"; return; }
   fi
-  $ENGINE "$f" > "$d/js" 2>&1 < "$input"
+  with_timeout $ENGINE "$f" > "$d/js" 2>&1 < "$input"
   if diff -q "$d/native" "$d/js" >/dev/null; then
     echo "ok    $f $*" > "$res"
   else
@@ -185,7 +185,7 @@ for f in examples/timing/*.ts; do
     echo "FAIL  $f (compile)"; head -3 "$tmp/err"; fail=1; continue
   fi
   "$tmp/exe" 2>&1 | tail -n +2 > "$tmp/native"
-  $ENGINE "$f" 2>&1 | tail -n +2 > "$tmp/js"
+  with_timeout $ENGINE "$f" 2>&1 | tail -n +2 > "$tmp/js"
   if diff -q "$tmp/native" "$tmp/js" >/dev/null; then echo "ok    $f (result, timing ignored)"
   else echo "FAIL  $f"; diff "$tmp/native" "$tmp/js" | head -4; fail=1; fi
 done
@@ -296,7 +296,7 @@ for f in examples/extensions/*.ts; do
   if [ $mine -eq 124 ]; then
     echo "FAIL  $f (timed out after ${TIMEOUT_S}s)"; fail=1; continue
   fi
-  $ENGINE "$ref" > "$tmp/js" 2>&1; theirs=$?
+  with_timeout $ENGINE "$ref" > "$tmp/js" 2>&1; theirs=$?
   # The exit status as well as the output: a deadlocked scope is a program
   # whose whole observable is the status, and its reference is a plain
   # unsettled `await`, which node exits 13 on.
@@ -328,7 +328,7 @@ for f in examples/wasm/*/main.ts; do
   if [ $mine -eq 124 ]; then
     echo "FAIL  $f (timed out after ${TIMEOUT_S}s)"; fail=1; continue
   fi
-  $ENGINE "$ref" > "$tmp/js" 2>&1; theirs=$?
+  with_timeout $ENGINE "$ref" > "$tmp/js" 2>&1; theirs=$?
   if [ $mine -ne $theirs ]; then
     echo "FAIL  $f (exit $mine, the engine exits $theirs on $ref)"; fail=1; continue
   fi
@@ -354,7 +354,7 @@ for f in examples/exit_status/*.ts; do
     echo "FAIL  $f (compile)"; head -3 "$tmp/err"; fail=1; continue
   fi
   with_timeout "$tmp/exe" > "$tmp/native" 2>&1; mine=$?
-  $ENGINE "$f" > "$tmp/js" 2>&1; theirs=$?
+  with_timeout $ENGINE "$f" > "$tmp/js" 2>&1; theirs=$?
   if [ $mine -eq 124 ]; then
     echo "FAIL  $f (timed out: nothing can settle it and it never exited)"; fail=1
     continue
@@ -385,7 +385,7 @@ done
 # reconciles; it says so on its first line.
 for f in examples/divergent/*.ts; do
   $BIN "$f" -o "$tmp/exe" 2>/dev/null && "$tmp/exe" > "$tmp/native" 2>&1
-  $ENGINE "$f" > "$tmp/js" 2>&1
+  with_timeout $ENGINE "$f" > "$tmp/js" 2>&1
   if diff -q "$tmp/native" "$tmp/js" >/dev/null; then
     echo "FAIL  $f (expected to diverge in default mode, but matched)"; fail=1
   else
