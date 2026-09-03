@@ -122,6 +122,37 @@ separate TZif reader to write.
 `ffi/ecma402/` exists and describes itself as **experimental**. Read it before
 depending on it rather than instead of the components.
 
+## How big each component's data actually is
+
+`provider/data/` in the clone is the baked form, every locale, as Rust source
+holding byte literals. So these are an upper bound on the compiled blob rather
+than the blob itself, and the next session should generate one and measure it.
+They are enough to decide the order:
+
+```
+time              200K      calendar           72K
+decimal           212K      casemap           192K
+plurals           100K      locale_fallback    80K
+list              340K      normalizer        872K
+collator          3.6M      properties        3.9M
+segmenter          13M      locale             19M
+datetime           21M      experimental       44M
+```
+
+**The time zone half is essentially free.** `time` is four markers and about
+84K of source between them, of which `timezone_periods_v1` is 24K and is the
+transition data for *every* IANA zone. There is nothing to slice: a program
+that touches `ZonedDateTime` can carry the whole database and not notice.
+That, and the offsets calculator above, is why this half goes first.
+
+`decimal`, `plurals` and `list` are the same story at every locale, so
+`NumberFormat`, `PluralRules` and `ListFormat` need no slicing either.
+
+**Slicing is for four components**: `datetime`, `locale`, `segmenter` and
+`collator`, which are 57M of the 61M. Those are the ones where a program that
+writes `"de-DE"` should carry `de-DE` and nothing else, and the ones the
+`--icu` flags exist for.
+
 ## The order
 
 **1. The time zone half, which finishes Temporal.** `ZonedDateTime` is 51 of
