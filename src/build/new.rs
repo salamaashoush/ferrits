@@ -882,7 +882,18 @@ impl<'a> Builder<'a> {
                     return err(self.file, n.span, "`new SQL` needs a connection string to open")
                 }
             };
-            let rv = self.rt_call("ts_pg_connect", vec![url], Ty::Sql, Repr::F64);
+            // `{ max: n }`, folded to a constant here: how many connections
+            // there may be is what a program wrote and never what it computed,
+            // so the runtime is handed a number and no object at all.
+            let max = match n.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(e) => match crate::build::lower::pg::max_of(e) {
+                    Ok(v) => v,
+                    Err(m) => return err(self.file, e.span(), m),
+                },
+                None => 1.0,
+            };
+            let max = Operand::Const(Const::F64(max.to_bits()));
+            let rv = self.rt_call("ts_pg_pool_new", vec![url, max], Ty::Sql, Repr::F64);
             return Ok((rv, Ty::Sql, Repr::F64));
         }
         if cname == "DatabaseSync" {

@@ -3628,6 +3628,13 @@ impl<'a> Infer<'a> {
                 "DataView" => return Ty::DataView,
                 "CryptoKey" => return Ty::CryptoKey,
                 "KeyObject" => return Ty::KeyObject,
+                // The pool and one of its connections, both spellable
+                // because both are what a program passes around: a server
+                // hands its pool to the function that answers a request,
+                // and a transaction body written as a named function has to
+                // declare the connection it is given.
+                "SQL" => return Ty::Sql,
+                "SQLConnection" => return Ty::SqlConn,
                 // The pair each key API answers, spellable so a program
                 // can annotate one. `generateKey` is three overloads in
                 // node's own typings and the one answering a pair takes an

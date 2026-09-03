@@ -2054,7 +2054,10 @@ impl<'a> Infer<'a> {
         // string: the static strings are the statement and the substitutions
         // are the values, so neither can be mistaken for the other and the
         // whole query is a constant the compiler has.
-        if self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner) == Some(&Ty::Sql) {
+        if matches!(
+            self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner),
+            Some(Ty::Sql | Ty::SqlConn)
+        ) {
             return self.tc_sql_template(t);
         }
         let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {
@@ -2224,7 +2227,10 @@ impl<'a> Infer<'a> {
     ) -> Option<&'a Expression<'a>> {
         let Expression::CallExpression(c) = e.without_parentheses() else { return None };
         let Expression::Identifier(id) = &c.callee else { return None };
-        if self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner) != Some(&Ty::Sql) {
+        if !matches!(
+            self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner),
+            Some(Ty::Sql | Ty::SqlConn)
+        ) {
             return None;
         }
         c.arguments.first().and_then(|a| a.as_expression())

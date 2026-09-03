@@ -2577,11 +2577,24 @@ impl<'a> Infer<'a> {
                 }
                 None => self.err(n.span, "`new SQL` needs a connection string to open"),
             }
-            if n.arguments.len() > 1 {
+            // `{ max: n }`, written at the call and read there.
+            //
+            // How many connections there may be decides a struct's size and
+            // one word of every plan, so it is a constant the compiler folds
+            // rather than a value it reads: what reaches the runtime is a
+            // number and never an object. Absent, it is one, which is exactly
+            // what a program had before there was a pool.
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                match crate::build::lower::pg::max_of(e) {
+                    Ok(_) => {}
+                    Err(m) => self.err(e.span(), m),
+                }
+            }
+            if n.arguments.len() > 2 {
                 self.err(
                     n.span,
                     format!(
-                        "`new SQL` takes a connection string and was given {}",
+                        "`new SQL` takes a connection string and options, and was given {}",
                         n.arguments.len()
                     ),
                 );

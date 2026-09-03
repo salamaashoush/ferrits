@@ -16,13 +16,20 @@
 // hundred thousand rows, that is 98 nanoseconds a row against a floor of 92 for
 // a client that builds nothing at all, and 122 for bun's. The bigger number is
 // `runMany` at the bottom.
-import { SQL } from "tsllvm:sql";
+import { SQL, SQLConnection } from "tsllvm:sql";
+
+const url = process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe";
 
 // `sslmode` is libpq's own word and its own meaning: `prefer` is the default
 // and asks for TLS without checking the certificate, `require` insists on the
 // record layer and still does not check, and `verify-full` is the one that
 // authenticates the server. Every managed postgres wants one of the last two.
-const db = new SQL(process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe");
+//
+// `max` is how many connections this may open and defaults to one, so what
+// this line makes is a pool of exactly one socket and everything below it
+// behaves as it did before there was a pool. The bottom of the file is what
+// the other number buys.
+const db = new SQL(url);
 
 db.exec("DROP TABLE IF EXISTS people");
 db.exec(`
@@ -153,3 +160,51 @@ console.log("awaited:", await busy());
 
 db.exec("DROP TABLE people");
 db.close();
+
+// The pool, which is the answer to the one thing a single connection cannot
+// do. One connection is one conversation, and that is the protocol's rule
+// rather than this client's: a second `Bind` while the first `Execute` is
+// unanswered has nowhere for its rows to go. So a server with two requests in
+// flight needs two connections, and `max` is how many there may be.
+//
+// A query borrows one for exactly as long as its conversation lasts and gives
+// it back at the `ReadyForQuery` that ends it, which `runtime/pg.c` does
+// rather than a landing pad here: the release has to happen where the query
+// throws as well, and C is what knows where a conversation ends.
+const pool = new SQL(url, { max: 4 });
+
+async function sleeper(): Promise<number> {
+  const rows = await pool`SELECT pg_sleep(0.2) IS NULL AS ok`;
+  return rows.length;
+}
+
+// Four two-hundred-millisecond queries against four connections take one round
+// rather than four. Measured on this machine, the same four take 4 rounds at
+// `{ max: 1 }`, 2 at `{ max: 2 }` and 1 at `{ max: 4 }`: a body that finds the
+// pool full waits for a connection rather than being refused, which is what
+// the pool is for.
+const began = Date.now();
+const four = await Promise.all([sleeper(), sleeper(), sleeper(), sleeper()]);
+console.log("rounds:", Math.round((Date.now() - began) / 200), "of", four.length);
+
+// A transaction pins one connection for its whole body, because several
+// statements have to reach the same session; the pool goes on handing the
+// others out meanwhile. That is what the second type is: `tx` is a
+// `SQLConnection` and `pool` is the set, so which of the two a query is
+// written on decides whether it borrows or uses what it was given.
+function inside(tx: SQLConnection): void {
+  tx.exec("CREATE TEMP TABLE scratch (v integer)");
+  tx.exec("INSERT INTO scratch VALUES (1)");
+  console.log("in the transaction:", tx`SELECT count(*) AS n FROM scratch`);
+  console.log("and meanwhile:", pool`SELECT 1 AS elsewhere`);
+}
+pool.begin(inside);
+
+// `reserve` is the same thing unscoped, and `begin` is the one to reach for: a
+// connection reserved and never released stays out of the pool until the pool
+// closes, there being no finaliser here that runs at the end of a scope.
+const held = pool.reserve();
+console.log("reserved:", held`SELECT 2 AS n`);
+held.release();
+
+pool.close();

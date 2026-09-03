@@ -548,6 +548,7 @@ macro_rules! t {
     ($r:expr, Zlib) => { Ty::Zlib };
     ($r:expr, Database) => { Ty::Database };
     ($r:expr, Sql) => { Ty::Sql };
+    ($r:expr, SqlConn) => { Ty::SqlConn };
     ($r:expr, Library) => { Ty::Library };
     ($r:expr, Session) => { Ty::Session };
     // The five statement counters node exposes, which are the ones
@@ -1114,7 +1115,7 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     // `Session` is node's third and this declares its surface without building
     // it, so the name binds and every member of it refuses by name.
     ("sqlite", &["DatabaseSync", "Session", "StatementSync"]),
-    ("tsllvm:sql", &["SQL", "SQLStatement"]),
+    ("tsllvm:sql", &["SQL", "SQLConnection", "SQLStatement"]),
     ("readline/promises", &["Interface"]),
     ("string_decoder", &["StringDecoder"]),
     ("tls", &["SecureContext", "Server", "TLSSocket"]),

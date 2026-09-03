@@ -29,6 +29,96 @@ fn stmt_of<'a>(b: &Builder<'a>, cx: &Cx<'a>) -> R<(Operand, Ty)> {
     Ok((recv, (**row).clone()))
 }
 
+/// How many connections `new SQL(url, { max: n })` asks for.
+///
+/// Written at the call and read there, which is the same rule
+/// `new DatabaseSync`'s five flags follow: what reaches the runtime is a
+/// number, so the pool's size is a constant and never a value the program
+/// computed. One where nothing says otherwise, so `new SQL(url)` opens one
+/// socket and behaves exactly as it did before there was a pool.
+///
+/// The checker and the builder both read it here, so they cannot disagree
+/// about how large a pool a program asked for.
+pub fn max_of(e: &Expression<'_>) -> Result<f64, String> {
+    let Expression::ObjectExpression(o) = e.without_parentheses() else {
+        return Err("`new SQL`'s options are an object written at the call".to_string());
+    };
+    let mut max = 1.0;
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else {
+            return Err("`new SQL`'s options are written out, and a spread is not".to_string());
+        };
+        let Some(name) = p.key.static_name() else {
+            return Err("`new SQL`'s options are named, and this key is computed".to_string());
+        };
+        if name != "max" {
+            return Err(format!("`new SQL` has no option `{name}`; `max` is the one it takes"));
+        }
+        let Expression::NumericLiteral(n) = p.value.without_parentheses() else {
+            return Err(
+                "`max` is a number written at the call, because it decides how large the \
+                 pool is before the program runs"
+                    .to_string(),
+            );
+        };
+        if n.value < 1.0 || n.value.fract() != 0.0 {
+            return Err(format!("`max` is a whole number of connections and this is {}", n.value));
+        }
+        max = n.value;
+    }
+    Ok(max)
+}
+
+/// The wait an `async` body does for a connection the pool has not got free.
+///
+/// Two calls rather than one, because the answer is almost always yes: the
+/// test is a load and a compare, and only a body that finds every connection
+/// in flight suspends. The loop is not belt and braces. A release settles the
+/// promise of whoever has waited longest, and between that settle and this
+/// body's own acquire a query that was never waiting may take the connection,
+/// so what a woken body does is ask again; the thief releases in its turn,
+/// which settles the next head, so no wake is lost.
+///
+/// A body that cannot suspend emits none of this and is told by name where the
+/// pool is full, which is the honest answer: a script has nothing to yield to.
+fn wait_for_conn<'a>(
+    b: &mut Builder<'a>,
+    ready: &'static str,
+    wait: &'static str,
+    on: &Operand,
+    span: Span,
+) -> R<()> {
+    if !b.body.is_async {
+        return Ok(());
+    }
+    let head = b.fresh();
+    let hold = b.fresh();
+    let go = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let ok = b.rt_call(ready, vec![on.clone()], Ty::Bool, Repr::Int);
+    let ok = b.into_temp(ok, Ty::Bool, Repr::Int);
+    b.terminate(Term::If { cond: ok, then: go, else_: hold });
+
+    b.start(hold);
+    let held = Ty::Promise(Box::new(Ty::Void));
+    let rv = b.rt_call(wait, vec![on.clone()], held.clone(), Repr::F64);
+    let p = b.into_temp(rv, held, Repr::F64);
+    b.await_one(p, &Ty::Void, Repr::F64, span)?;
+    b.terminate(Term::Goto(head));
+
+    b.start(go);
+    Ok(())
+}
+
+/// One connection back to the pool, which is what both ways out of a
+/// transaction end on.
+fn release(b: &mut Builder<'_>, conn: &Operand) {
+    let call = b.rt_call("ts_pg_release", vec![conn.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+}
+
 /// `db.prepare(sql)`.
 ///
 /// `Parse` and `Describe` in one round trip, and then, where the column list
@@ -45,7 +135,16 @@ pub fn prepare<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
     let sql = b.materialise(rv, t, r);
     let ty = cx.ty.clone();
-    let rv = b.rt_call("ts_pg_prepare", vec![recv, sql], ty.clone(), Repr::F64);
+    // A statement prepared on the pool is a plan: it borrows a connection for
+    // each query and is on none between them, which is what stops one from
+    // taking the only socket of a pool of one for the rest of the program. One
+    // prepared on a connection the program is holding stays there.
+    let pool = matches!(cx.recv_ty.inner(), Ty::Sql);
+    if pool {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &recv, cx.span)?;
+    }
+    let helper = if pool { "ts_pg_prepare" } else { "ts_pg_conn_prepare" };
+    let rv = b.rt_call(helper, vec![recv, sql], ty.clone(), Repr::F64);
 
     let Ty::PgStatement(row) = ty.inner() else { return Ok((rv, ty, Repr::F64)) };
     let Ty::Shape(shape) = row.inner() else { return Ok((rv, ty, Repr::F64)) };
@@ -86,6 +185,11 @@ pub fn template<'a>(
         return err(b.file, t.span, "a query's tag has to be a connection");
     };
     let (conn, ct, cr) = b.expr(&t.tag)?;
+    // A query written on the pool borrows a connection and gives it back at
+    // the `ReadyForQuery` that ends it; one written on a connection the
+    // program is holding runs on that connection. Which of the two is the
+    // tag's type, which is the whole of what the second type buys.
+    let pool = matches!(ct.inner(), Ty::Sql);
     let conn = b.materialise(conn, ct, cr);
     let _ = id;
     let mut quasis = Vec::with_capacity(t.quasi.quasis.len());
@@ -110,7 +214,15 @@ pub fn template<'a>(
         return err(b.file, t.span, "a query answers rows");
     };
     let stmt_ty = Ty::PgStatement(Box::new((*row).clone()));
-    let stmt = b.rt_call("ts_pg_prepare_cached", vec![conn, text], stmt_ty.clone(), Repr::F64);
+    if pool {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &conn, t.span)?;
+    }
+    // The cache the statement comes out of is one connection's, so two
+    // coroutines running this same template hold two connections and find two
+    // cursors. A pool-wide cache would have handed both the same one and the
+    // second would have walked the first's rows.
+    let helper = if pool { "ts_pg_query" } else { "ts_pg_prepare_cached" };
+    let stmt = b.rt_call(helper, vec![conn, text], stmt_ty.clone(), Repr::F64);
     let stmt = b.into_temp(stmt, stmt_ty, Repr::F64);
 
     let reset = b.rt_call("ts_pg_bind_reset", vec![stmt.clone()], Ty::Void, Repr::Int);
@@ -175,7 +287,10 @@ fn frag_of<'a>(b: &mut Builder<'a>, e: &'a Expression<'a>, before: &str) -> crat
 fn fragment_arg<'a>(b: &Builder<'a>, e: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
     let Expression::CallExpression(c) = e.without_parentheses() else { return None };
     let Expression::Identifier(id) = &c.callee else { return None };
-    if b.sym_of_ref(id).map(|s| b.var_ty(s)).as_ref().map(Ty::inner) != Some(&Ty::Sql) {
+    if !matches!(
+        b.sym_of_ref(id).map(|s| b.var_ty(s)).as_ref().map(Ty::inner),
+        Some(&Ty::Sql | &Ty::SqlConn)
+    ) {
         return None;
     }
     c.arguments.first().and_then(|a| a.as_expression())
@@ -268,7 +383,12 @@ pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     };
     let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
     let sql = b.materialise(rv, t, r);
-    let call = b.rt_call("ts_pg_simple", vec![recv, sql], Ty::Void, Repr::Int);
+    let pool = matches!(cx.recv_ty.inner(), Ty::Sql);
+    if pool {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &recv, cx.span)?;
+    }
+    let helper = if pool { "ts_pg_pool_simple" } else { "ts_pg_simple" };
+    let call = b.rt_call(helper, vec![recv, sql], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
 }
@@ -329,8 +449,19 @@ pub fn copy<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(base) = rows.local() else {
         return err(b.file, cx.span, "`copy` needs the rows in a local");
     };
-    let start = b.rt_call("ts_pg_copy_begin", vec![conn.clone(), text], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(start));
+    // A load written on the pool borrows a connection and is handed it back,
+    // because the rows are written to that connection one at a time and the
+    // emitted code has to name it. The borrow ends where the load does, which
+    // is the `ReadyForQuery` after `CopyDone`.
+    let conn = if matches!(cx.recv_ty.inner(), Ty::Sql) {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &conn, cx.span)?;
+        let rv = b.rt_call("ts_pg_pool_copy_begin", vec![conn, text], Ty::SqlConn, Repr::F64);
+        b.into_temp(rv, Ty::SqlConn, Repr::F64)
+    } else {
+        let start = b.rt_call("ts_pg_copy_begin", vec![conn.clone(), text], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(start));
+        conn
+    };
 
     let len = b.into_temp(RValue::Len(rows), Ty::Num, Repr::Int);
     let i = b.temp(Ty::Num, Repr::Int);
@@ -517,6 +648,18 @@ pub fn begin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         );
     };
     let cb = b.materialise(crv, ct, cr);
+    // One of the pool's connections, pinned for the whole body. A transaction
+    // is several statements that have to reach the same session, so it cannot
+    // be a query that borrows and gives back per statement; that is what the
+    // second type is for and why the callback is handed a `SQLConnection`.
+    //
+    // The release is emitted here rather than left to `runtime/pg.c`, and that
+    // is the one place it has to be: what a conversation ends is in C because
+    // C knows where one ends, and a transaction ends where the program's own
+    // body does.
+    wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &conn, cx.span)?;
+    let held = b.rt_call("ts_pg_reserve", vec![conn], Ty::SqlConn, Repr::F64);
+    let conn = b.into_temp(held, Ty::SqlConn, Repr::F64);
     simple(b, &conn, "BEGIN");
     let pad = b.fresh();
     let join = b.fresh();
@@ -528,17 +671,20 @@ pub fn begin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // handler by the ordinary route.
     b.body.blocks[pad as usize].catches = true;
     b.unwind.push(pad);
-    // The connection is what bun's callback takes, and here it is the same
-    // one: there is no pool yet, so a transaction is this connection's.
+    // The connection is what bun's callback takes, and here it is the one this
+    // transaction pinned: every statement in the body reaches the session the
+    // `BEGIN` opened, which is what a transaction means.
     let args = if f.params.is_empty() { Vec::new() } else { vec![conn.clone()] };
     let call = b.indirect_call(Callee::Closure(cb), args, f.ret.clone(), Repr::F64);
     b.emit(StmtKind::Eval(call));
     b.unwind.pop();
     simple(b, &conn, "COMMIT");
+    release(b, &conn);
     b.terminate(Term::Goto(join));
 
     b.start(pad);
     simple(b, &conn, "ROLLBACK");
+    release(b, &conn);
     let exc = b.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
     let exc = b.into_temp(exc, Ty::Unknown, Repr::F64);
     let unwind = b.catch_target();
@@ -682,6 +828,11 @@ fn execute<'a>(b: &mut Builder<'a>, stmt: &Operand, span: Span) -> R<()> {
         b.emit(StmtKind::Eval(run));
         return Ok(());
     }
+    // Last thing before the write, so that nothing suspends between the test
+    // and the borrow and the connection this waited for cannot be taken in
+    // between. A statement that is a connection's own answers ready always,
+    // which is what a template does: it has already borrowed.
+    wait_for_conn(b, "ts_pg_stmt_ready", "ts_pg_stmt_wait", stmt, span)?;
     let held = Ty::Promise(Box::new(Ty::Void));
     let rv = b.rt_call("ts_pg_execute_async", vec![stmt.clone()], held.clone(), Repr::F64);
     let p = b.into_temp(rv, held, Repr::F64);
@@ -917,6 +1068,9 @@ pub fn run_many<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         return err(b.file, cx.span, "`runMany` needs the rows in a local");
     };
 
+    // A pipeline is one conversation however many `Sync`es it takes, so the
+    // borrow is taken here and given back at `ts_pg_pipeline_end`.
+    wait_for_conn(b, "ts_pg_stmt_ready", "ts_pg_stmt_wait", &stmt, cx.span)?;
     let start = b.rt_call("ts_pg_pipeline_begin", vec![stmt.clone()], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(start));
     let len = b.into_temp(RValue::Len(rows), Ty::Num, Repr::Int);

@@ -267,8 +267,9 @@ members! {
         fn exec(Str) -> Void = Lower::Custom(crate::build::lower::pg::exec);
         // The body inside a transaction, committed where it returns and
         // rolled back where it throws, which is bun's own shape. The callback
-        // takes the connection because bun's takes one; there is no pool yet,
-        // so it is this connection.
+        // takes one of the pool's connections and holds it for the whole body,
+        // because a transaction is several statements that have to reach the
+        // same session; that is the whole reason there are two types here.
         //
         // It answers nothing where bun's answers what the body answered. What
         // stops that is `ret_rule_on`'s own rule: a callback whose declared
@@ -277,8 +278,14 @@ members! {
         // its result imposed on the body. A transaction wants both halves, and
         // the parameter is the half worth having: without it `tx` is a
         // parameter nothing can infer.
-        fn begin((Fn(Sql) -> Void)) -> Void =
+        fn begin((Fn(SqlConn) -> Void)) -> Void =
             Lower::Custom(crate::build::lower::pg::begin);
+        // One connection out of the pool, held until the program gives it
+        // back. `begin` is the scoped form of the same thing and is the one to
+        // reach for: a connection reserved and never released stays out of the
+        // pool until the pool closes, there being no finaliser here that runs
+        // at a scope's end.
+        fn reserve() -> SqlConn = Lower::Rt("ts_pg_reserve", &[Recv]);
         // `COPY t (a, b) FROM STDIN`: the rows straight into the table's
         // pages, with no `Bind`, no plan and no round trip a row. The table
         // and the columns are written out at the call, because a `COPY`
@@ -286,6 +293,29 @@ members! {
         // put into the text.
         rest copy() -> _ from copied = Lower::Custom(crate::build::lower::pg::copy);
         fn close() -> Void = Lower::Rt("ts_pg_close", &[Recv]);
+    }
+
+    // The same surface on one connection the program is holding, which is what
+    // `reserve` answers and what a transaction body is handed. Every member
+    // here is the pool's under the same name and without the borrow: a query
+    // written on a connection runs on that connection, which is what a
+    // transaction needs and what `begin` exists to give it.
+    "SQLConnection.prototype" {
+        fn prepare(Str) -> _ from prepared =
+            Lower::Custom(crate::build::lower::pg::prepare);
+        fn exec(Str) -> Void = Lower::Custom(crate::build::lower::pg::exec);
+        rest copy() -> _ from copied = Lower::Custom(crate::build::lower::pg::copy);
+        // Declared and not built. A `BEGIN` inside a transaction is not a
+        // second transaction in postgres; what bun answers for one is a
+        // `SAVEPOINT` and a `ROLLBACK TO`, which is a different lowering from
+        // the one above and not this session's. Declared so that a program
+        // that writes it is told which member is missing rather than that a
+        // connection has no `begin`.
+        fn begin((Fn(SqlConn) -> Void)) -> Void = Lower::Todo;
+        // Back to the pool. A connection inside a `begin` is released by the
+        // lowering on both ways out, so this is `reserve`'s other half and not
+        // a transaction's.
+        fn release() -> Void = Lower::Rt("ts_pg_release", &[Recv]);
     }
 
     "SQLStatement.prototype" {

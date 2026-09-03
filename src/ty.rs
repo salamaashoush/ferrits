@@ -308,12 +308,29 @@ pub enum Ty {
     /// built until they are asked for, so a `for...of` over one steps sqlite
     /// and a `break` leaves the rest unread.
     RowIter(Box<Ty>),
-    /// `SQL`: one postgres connection, over the protocol rather than over
-    /// libpq. What decides that is in `NEXT-POSTGRES.md` and it is not speed:
-    /// libpq reads a row for nothing, and it has no amalgamation, no send
-    /// queue of ours to pipeline with, and a `char *` a field where a column
-    /// whose type is known while compiling wants a slot.
+    /// `SQL`: the postgres connections a program's queries share, over the
+    /// protocol rather than over libpq. What decides that is in
+    /// `NEXT-POSTGRES.md` and it is not speed: libpq reads a row for nothing,
+    /// and it has no amalgamation, no send queue of ours to pipeline with, and
+    /// a `char *` a field where a column whose type is known while compiling
+    /// wants a slot.
+    ///
+    /// A pool rather than a connection, because one connection is one
+    /// conversation and that is the protocol's rule rather than this client's:
+    /// a second `Bind` while the first `Execute` is unanswered has nowhere for
+    /// its rows to go. `max` defaults to one, so `new SQL(url)` opens exactly
+    /// one socket and behaves as it did before there was a pool.
     Sql,
+    /// One of that pool's connections, held by the program rather than by a
+    /// query: what `reserve` answers and what a transaction body is handed.
+    ///
+    /// The second type is what makes `begin` possible at all. A transaction is
+    /// several statements that have to reach the same session, so it has to
+    /// pin a connection for its whole body while the pool keeps handing the
+    /// others out, and a type is how the compiler tells the two apart: a query
+    /// written on the pool borrows and gives back, and one written on a
+    /// connection uses the connection it was written on.
+    SqlConn,
     /// A postgres statement, carrying the type of the row it answers, which is
     /// what `Statement` is for sqlite and for the same reason.
     PgStatement(Box<Ty>),
@@ -1318,6 +1335,7 @@ impl Ty {
             | Ty::Sum(_)
             | Ty::Database
             | Ty::Sql
+            | Ty::SqlConn
             | Ty::Library
             | Ty::Session
             | Ty::Foreign(_)
@@ -1596,6 +1614,7 @@ impl std::fmt::Display for Ty {
             }
             Ty::Statement(_) => f.write_str("StatementSync"),
             Ty::Sql => f.write_str("SQL"),
+            Ty::SqlConn => f.write_str("SQLConnection"),
             Ty::PgStatement(_) => f.write_str("SQLStatement"),
             Ty::RowIter(e) => write!(f, "Iterator<{e}>"),
             Ty::ClientRequest => f.write_str("http.ClientRequest"),
@@ -1935,7 +1954,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
     b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
     b(Ty::Database, Some("DatabaseSync.prototype"), ("ts_sqlite_db_dup", "ts_sqlite_db_drop"), "@ts_elem_sqlite_db"),
-    b(Ty::Sql, Some("SQL.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),
+    b(Ty::Sql, Some("SQL.prototype"), ("ts_pg_pool_dup", "ts_pg_pool_drop"), "@ts_elem_pg_pool"),
+    b(Ty::SqlConn, Some("SQLConnection.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),
     b(Ty::Library, Some("DynamicLibrary.prototype"), ("ts_ffi_dup", "ts_ffi_drop"), "@ts_elem_library"),
     b(Ty::Session, Some("Session.prototype"), ("ts_sqlite_session_dup", "ts_sqlite_session_drop"), "@ts_elem_sqlite_session"),
     b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),

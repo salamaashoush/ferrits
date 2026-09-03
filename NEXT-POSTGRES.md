@@ -416,23 +416,166 @@ suspending on a quiet run, so it is at most about one on a round trip of
 seventeen.
 
 **One connection is one conversation.** A second query while one is in flight
-is refused by name rather than queued, which is what libpq says too, and a pool
-is what the answer to two of them is.
+has nowhere for its rows to go, which is the protocol's rule rather than this
+client's and is what libpq says too. The pool below is the answer to two of
+them.
+
+## The pool, and the second type it needed
+
+**`Ty::Sql` is the connections a program's queries share and `Ty::SqlConn` is
+one of them, held by the program rather than by a query.** A query written on
+the pool borrows a connection for exactly as long as its conversation lasts;
+one written on a connection uses the connection it was written on. `max`
+defaults to one, so `new SQL(url)` opens one socket and behaves exactly as it
+did before there was a pool.
+
+Measured, four two-hundred-millisecond queries awaited together:
+
+    max 1   4 rounds
+    max 2   2 rounds
+    max 4   1 round
+
+and none of them refused. That is the cliff this closes. A server whose request
+handlers are coroutines used to get `this connection already has a query in
+flight` on the second concurrent request; it now gets a second connection, and
+past `max` it gets a wait.
+
+### The second type is what `begin` needed, not a convenience
+
+A transaction is several statements that have to reach the same session, so it
+cannot be a query that borrows and gives back per statement: it has to pin one
+connection for its whole body while the pool goes on handing the others out.
+The callback therefore takes a `SQLConnection`, and `pool.reserve()` answers
+the same thing unscoped. Which of the two a query is written on is what decides
+whether it borrows, and that is a type rather than a flag, so the compiler
+emits one shape or the other and never tests at run time.
+
+Both are spellable in an annotation, which they have to be: a server hands its
+pool to the function that answers a request, and a transaction body written as
+a named function declares the connection it is given.
+
+### Acquire and release are in C, and the release is what forced that
+
+A landing pad around every query would have been the obvious place and is the
+wrong one. The release has to happen where the query *throws* as well, and
+`runtime/pg.c` is the only thing that knows where a conversation ends: the
+`ReadyForQuery` that `ts_pg_step` walks to, and `fail_error` before it throws.
+Both release, so the emitted code never owns a connection and there is nothing
+to leak on the error path.
+
+Measured directly, because it is the failure this would have had: five failing
+`exec`s in a row against a pool of three, then a query. Without the release in
+`fail_error` the fourth would have found nothing free; with it the query after
+them answers. The same for five statements that will not prepare.
+
+`begin` is the one exception and it has to be: a transaction ends where the
+program's own body does, so the release is emitted, on the normal way out and
+on the landing pad that already existed for the `ROLLBACK`.
+
+### The statement cache is a connection's, not the pool's
+
+That is the decision that makes a template concurrent. `ts_pg_query` takes a
+free connection and answers *that connection's* cached statement, so two
+coroutines running the same template hold two connections and find two cursors.
+A pool-wide cache would have handed both the same one, and the second would
+have walked the first's rows: the bound parameters, the cell table and the
+`running` flag are all the statement's own.
+
+### A `prepare` is a plan, and its `Parse` rides in the `Bind`'s flush
+
+`pool.prepare(text)` cannot pin a connection, or a pool of one would have no
+socket left for anything else after the first `prepare`. So what it answers is
+a plan: it borrows a connection per query and is on none between them.
+
+Postgres names a prepared statement per session, so a plan has to be `Parse`d
+on each connection it lands on. That `Parse` goes into the same flush as the
+`Bind` that needs it, so it costs its own bytes and never a round trip, and the
+types came back from the `Describe` the first connection answered. `parsed` is
+a `uint64_t` of which slots have seen it, which is what bounds `max` at 64.
+
+The bit comes back off where the conversation aborts, and that is not
+belt and braces: a `Parse` shares the implicit transaction of the statement
+that failed, so postgres rolls it back, and a second `Parse` of a name that
+*did* survive is `42P05 prepared statement already exists`. `parsed_now` on the
+connection is which of the two happened.
+
+### The wait is two calls and a loop, and a script does not wait at all
+
+`ts_pg_pool_ready` is a load and a compare, and only a body that finds every
+connection busy calls `ts_pg_pool_wait` and suspends. So the common path in an
+`async` body is one test, and the numbers below say it costs nothing.
+
+The loop is not caution. A release settles the promise of whoever has waited
+longest, and a settle is a microtask rather than a resumption, so between it
+and the woken body's own acquire a query that was never waiting may take the
+connection. What a woken body does is ask again; the thief releases in its
+turn, which settles the next head, so no wake is lost and there is no
+deadlock. One waiter per release rather than a broadcast.
+
+**A script cannot wait, and is told so by name.** A body that cannot suspend
+has nothing to yield to, so a pool with nothing free is an error naming the
+bound:
+
+    max 1  this pool's one connection is busy, and one connection is one
+           conversation; `new SQL(url, { max: n })` opens more, and an
+           `async` body waits for a free one where a script cannot
+    max n  all n of this pool's connections are busy; an `async` body waits
+           for a free one and a script cannot, so this needs a larger `max`
+
+### `reserve` can leak and `begin` cannot, which is why `begin` is the one to use
+
+A connection `reserve` handed out and nobody released stays out of the pool
+until the pool closes. There is no finaliser here that runs at the end of a
+scope, and the count is no help: the pool holds one reference and a statement
+prepared on the connection holds another, so a drop to any particular number
+says nothing about whether the program let go. `begin` is the scoped form and
+releases on both ways out, and it is what the example reaches for.
+
+### What it costs, which is nothing measurable
+
+The same benchmark, same machine, same hundred thousand rows, with the pool in
+place and `max` at its default of one:
+
+    engine      select all  point get     insert  pipelined       copy
+                    ns/row     us/row     us/row     us/row     us/row
+    floor               94          -          -          -          -
+    libpq               96       17.9       13.5        2.0       0.29
+    tsllvm              94       17.1       12.9        1.8       0.28
+    bun                122       22.9       19.3        6.5          -
+
+Every column computes the same `check:` value. The read column is *at* the
+floor, so what the borrow added to a row is below what this can measure, which
+is what a bit test and a branch should be. `examples/sql/hello.ts` also
+produces byte-identical output under the binary before this change and the one
+after, which is the stronger statement: the default pool of one does exactly
+what one connection did.
+
+### What is not built, and is declared
+
+`SQLConnection.prototype.begin` is `Todo`. A `BEGIN` inside a transaction is
+not a second transaction in postgres, and what bun answers for one is a
+`SAVEPOINT` and a `ROLLBACK TO`, which is a different lowering. Declared rather
+than absent, so a program that writes it is told which member is missing.
+
+### What was rejected here
+
+- **A landing pad around every query.** It cannot see the throw from inside C
+  and it would have paid for a pad on every query to release something the
+  runtime already knew how to release.
+- **A pool-wide statement cache**, above.
+- **Giving a connection back when its count falls.** The pool's own reference
+  and a statement's are both counts on the same object, so no particular value
+  means "the program let go".
+- **Waiting in a script.** Pumping the loop from a body that cannot suspend
+  would run the program's own callbacks in the middle of a statement, which is
+  a reentrancy every other member here refuses.
 
 ### What the slice does not have, in the order it is worth having
-
-**Async.** Every member is synchronous and runs on its caller, which is what
-`node:sqlite` is too. `tsi_loop_watch` and `tsi_promise_settle_*` are what an
-asynchronous one would sit on and `runtime/dgram.c` is the shape.
 
 **The compile-time checking**, which is `libpg_query` for syntax and a binder
 here for names, against the schema a program's own source carries. Until it
 exists a column is the five-member union and `typeof` is what narrows it, which
 is what `benchmarks/postgres/bench.ts` writes.
-
-**A pool and `sql.reserve`.** One connection is one conversation: a second
-query on the same one while the first is in flight is refused by name, which is
-what libpq says too. A pool is the answer and it is the next thing here.
 
 **The rest of bun's `sql`**: `.values()` for rows as arrays, `sql.file`, and
 `LISTEN`/`NOTIFY`. `sql.unsafe(text, params)` is `db.prepare(text)` and is
