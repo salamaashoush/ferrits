@@ -66,6 +66,80 @@ pub fn prepare<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(stmt), ty, Repr::F64))
 }
 
+/// `sql`SELECT id, name FROM t WHERE id = ${x}``.
+///
+/// The text is a constant the compiler wrote out, so the statement is prepared
+/// once for the whole program and kept on the connection under the interned
+/// literal's own address: `ts_pg_prepare_cached`. Preparing it per execution
+/// would be postgres's parse and plan per execution, and it put 190
+/// microseconds of planning into the `SELECT` this was measured on against a
+/// round trip of 18.3.
+///
+/// What a substitution cannot be is part of the statement. It is a `$n` in the
+/// text and a bind beside it, which is what makes an injection unwritable
+/// rather than discouraged.
+pub fn template<'a>(
+    b: &mut Builder<'a>,
+    t: &'a TaggedTemplateExpression<'a>,
+) -> R<(RValue, Ty, Repr)> {
+    let Expression::Identifier(id) = &t.tag else {
+        return err(b.file, t.span, "a query's tag has to be a connection");
+    };
+    let (conn, ct, cr) = b.expr(&t.tag)?;
+    let conn = b.materialise(conn, ct, cr);
+    let _ = id;
+    let mut quasis = Vec::with_capacity(t.quasi.quasis.len());
+    for q in &t.quasi.quasis {
+        match q.value.cooked.as_ref() {
+            Some(c) => quasis.push(c.as_str().to_string()),
+            None => return err(b.file, t.span, "this query has an escape with no cooked form"),
+        }
+    }
+    let sql = crate::api::pg::template_sql(&quasis);
+    let text = Operand::Const(Const::Str(b.intern(&sql)));
+    let rows_ty = b.node_ty(t.node_id());
+    let Ty::Array(row) = rows_ty.inner().clone() else {
+        return err(b.file, t.span, "a query answers rows");
+    };
+    let stmt_ty = Ty::PgStatement(Box::new((*row).clone()));
+    let stmt = b.rt_call("ts_pg_prepare_cached", vec![conn, text], stmt_ty.clone(), Repr::F64);
+    let stmt = b.into_temp(stmt, stmt_ty, Repr::F64);
+
+    let reset = b.rt_call("ts_pg_bind_reset", vec![stmt.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(reset));
+    for e in &t.quasi.expressions {
+        bind(b, "a query", t.span, &stmt, e)?;
+    }
+    let run = b.rt_call("ts_pg_execute", vec![stmt.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(run));
+
+    let rows = b.into_temp(
+        RValue::Array { elem: (*row).clone(), elem_repr: Repr::F64, items: Vec::new() },
+        rows_ty.clone(),
+        Repr::F64,
+    );
+    let head = b.fresh();
+    let body = b.fresh();
+    let done = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let cond = b.rt_call("ts_pg_step", vec![stmt.clone()], Ty::Bool, Repr::Int);
+    let cond = b.into_temp(cond, Ty::Bool, Repr::Int);
+    b.terminate(Term::If { cond, then: body, else_: done });
+
+    b.start(body);
+    let value = read_row(b, "a query", t.span, &stmt, &row)?;
+    let slot = b.slot_temp((*row).clone(), Repr::F64, &rows);
+    let call = b.rt_call("ts_array_push_slot", vec![rows.clone()], (*row).clone(), Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(slot), call));
+    b.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
+    b.terminate(Term::Goto(head));
+
+    b.start(done);
+    Ok((RValue::Use(rows), rows_ty, Repr::F64))
+}
+
 /// `db.exec(sql)`: prepared, run for its effect and closed.
 ///
 /// The extended query rather than the simple one, so this is one statement and
@@ -99,9 +173,15 @@ pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// `Describe` already told the runtime, where a binary parameter has to match
 /// that type's wire form exactly. The saving would be a few bytes on the way
 /// out and the cost would be a table of every type postgres has.
-fn bind<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand, e: &'a Expression<'a>) -> R<()> {
+fn bind<'a>(
+    b: &mut Builder<'a>,
+    what: &str,
+    span: Span,
+    stmt: &Operand,
+    e: &'a Expression<'a>,
+) -> R<()> {
     let (rv, ty, repr) = b.expr(e)?;
-    bind_value(b, cx, stmt, rv, ty, repr)
+    bind_value(b, what, span, stmt, rv, ty, repr)
 }
 
 /// The same, for a value already built: an element of a row `runMany` walks.
@@ -112,7 +192,8 @@ fn bind<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand, e: &'a Expression<
 /// and what a program gets is a segmentation fault rather than an error.
 fn bind_value<'a>(
     b: &mut Builder<'a>,
-    cx: &Cx<'a>,
+    what: &str,
+    span: Span,
     stmt: &Operand,
     rv: RValue,
     ty: Ty,
@@ -137,18 +218,19 @@ fn bind_value<'a>(
         b.terminate(Term::Goto(join));
         b.start(present);
         let (narrowed, _, _) = b.convert(RValue::Use(o), ty, repr, &inner, repr);
-        bind_present(b, cx, stmt, narrowed, inner, repr)?;
+        bind_present(b, what, span, stmt, narrowed, inner, repr)?;
         b.terminate(Term::Goto(join));
         b.start(join);
         return Ok(());
     }
-    bind_present(b, cx, stmt, rv, inner, repr)
+    bind_present(b, what, span, stmt, rv, inner, repr)
 }
 
 /// One bind of a value that is there.
 fn bind_present<'a>(
     b: &mut Builder<'a>,
-    cx: &Cx<'a>,
+    what: &str,
+    span: Span,
     stmt: &Operand,
     rv: RValue,
     inner: Ty,
@@ -166,11 +248,10 @@ fn bind_present<'a>(
         other => {
             return err(
                 b.file,
-                cx.span,
+                span,
                 format!(
-                    "`{}` binds a null, a number, a boolean, a string or bytes, and this \
-                     argument is a {other}",
-                    cx.name()
+                    "{what} binds a null, a number, a boolean, a string or bytes, and this \
+                     argument is a {other}"
                 ),
             )
         }
@@ -188,7 +269,7 @@ fn bind_all<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand) -> R<()> {
         let Some(e) = a.as_expression() else {
             return err(b.file, cx.span, "a parameter has to be written out at the call");
         };
-        bind(b, cx, stmt, e)?;
+        bind(b, &format!("`{}`", cx.name()), cx.span, stmt, e)?;
     }
     let run = b.rt_call("ts_pg_execute", vec![stmt.clone()], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(run));
@@ -462,7 +543,7 @@ pub fn run_many<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             index: k as u32,
             owner: FieldOwner::Tuple(tshape),
         });
-        bind_value(b, &cx, &stmt, load, part.clone(), Repr::F64)?;
+        bind_value(b, "`runMany`", cx.span, &stmt, load, part.clone(), Repr::F64)?;
     }
     let queue = b.rt_call("ts_pg_queue", vec![stmt.clone()], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(queue));

@@ -19,6 +19,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // Parse and Describe, once, so the parameter and column types are known
     // before the first Bind and the result format can be chosen per column.
     rt("ts_pg_prepare", "ptr", &["ptr", "ptr"], Flag::NONE),
+    // The same, prepared once per query in the program: a tagged template's
+    // text is a constant, so the connection keeps what each one prepared under
+    // the interned literal's own address. Preparing it every time would be
+    // postgres's parse and plan every time, and it put 190 microseconds of
+    // planning into the `SELECT` this was measured on.
+    rt("ts_pg_prepare_cached", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_pg_stmt_close", "void", &["ptr"], Flag::NONE),
     rt("ts_pg_stmt_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_pg_stmt_drop", "void", &["ptr"], Flag::NOUNWIND),

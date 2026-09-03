@@ -256,6 +256,33 @@ against every 1024 is 390 round trips against 98 and predicts a tenth of that
 difference. Whatever the rest is, it is not the round trips, and the number is
 the number.
 
+### The tagged template is bun's spelling and costs nothing
+
+``sql`SELECT id, name FROM t WHERE id = ${x}` `` where `sql` is the connection,
+which is what a bun program writes. The static strings are the statement and
+the substitutions are the values, so that is `... WHERE id = $1` and one bind,
+and a substitution cannot become part of the text: an injection is unwritable
+rather than discouraged.
+
+**The text is a constant, so the statement is prepared once for the whole
+program.** `ts_pg_prepare_cached` keeps it on the connection under the interned
+literal's own address, which is one pointer per distinct query and a handful of
+compares against a round trip of 18.3 microseconds. Preparing per execution
+would be postgres's parse and plan per execution, and it put 190 microseconds
+of *planning* into the `SELECT` this was measured on. Measured, a loop of
+templates is **16.9 microseconds a row against 16.9** for the same query
+through `prepare`, and 22.3 is what bun costs for it.
+
+That cache is what breaks the ownership cycle, and it does it by giving the
+count up: a cached statement does not count its connection, and the
+connection's own drop finalises what it cached. Nothing can hold one past its
+connection because a template hands back rows rather than a statement.
+
+**`await` on one works and answers the same rows.** `await` of something that
+is not a promise is the value, which JavaScript already says, so a program
+written against bun's asynchronous shape compiles here unchanged and keeps
+working when the asynchronous half lands.
+
 ### What the slice does not have, in the order it is worth having
 
 **Async.** Every member is synchronous and runs on its caller, which is what
@@ -270,9 +297,9 @@ here for names, against the schema a program's own source carries. Until it
 exists a column is the five-member union and `typeof` is what narrows it, which
 is what `benchmarks/postgres/bench.ts` writes.
 
-**The tagged template.** `sql` is the reason the API is worth having and it is
-the next thing after the checking, because the two are one mechanism: the
-static strings are the statement and the substitutions are the parameters.
+**Everything else of bun's `sql`**: `sql(obj)` expanding to an insert's
+columns, `sql(array)` for an `IN`, `sql.begin`, `.values()`, `sql.unsafe` and
+`sql.file`.
 
 ## What a first slice is, and what it has to answer
 

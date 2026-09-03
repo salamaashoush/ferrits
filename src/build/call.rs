@@ -1204,6 +1204,11 @@ impl<'a> Builder<'a> {
         let Expression::Identifier(id) = &t.tag else {
             return err(self.file, t.span, "a template tag has to be a named function");
         };
+        // `sql`SELECT ...``, which the checker has already typed and whose
+        // text it built the same way this does.
+        if self.sym_of_ref(id).and_then(|s| self.a.var_ty.get(&s)) == Some(&Ty::Sql) {
+            return crate::build::lower::pg::template(self, t);
+        }
         let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {
             return err(self.file, t.span, format!("`{}` is not a function", id.name));
         };

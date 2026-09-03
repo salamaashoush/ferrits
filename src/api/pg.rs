@@ -57,6 +57,25 @@ pub fn row_ty(recv: &Ty) -> Ty {
     }
 }
 
+/// The statement a tagged template writes, with its substitutions numbered.
+///
+/// `sql`SELECT id FROM t WHERE id = ${x}`` is `SELECT id FROM t WHERE id = $1`
+/// and one parameter, which is the whole reason the API is a template: the
+/// static strings are the statement and the substitutions are the values,
+/// separated by the syntax rather than by a parser. A program cannot write an
+/// injection into one, because what it interpolates never reaches the text.
+pub fn template_sql(quasis: &[String]) -> String {
+    let mut out = String::new();
+    for (i, q) in quasis.iter().enumerate() {
+        if i > 0 {
+            out.push('$');
+            out.push_str(&i.to_string());
+        }
+        out.push_str(q);
+    }
+    out
+}
+
 fn prepared(r: &mut dyn Ret) -> Result<Ty, String> {
     let sql = r.written_name(0);
     let row = row_of(r, sql.as_deref());

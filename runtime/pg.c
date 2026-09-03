@@ -59,6 +59,8 @@ enum {
 
 #define PG_MAX_PARAMS 64
 
+typedef struct TsPgStatement TsPgStatement;
+
 typedef struct TsPgConn {
   int32_t rc;
   int32_t kind;
@@ -72,12 +74,21 @@ typedef struct TsPgConn {
   unsigned char *wbuf;
   size_t wcap, wlen;
   int32_t named;
+  // The statements a tagged template prepared, by the interned literal that
+  // wrote them. A `sql`...`` has its text before the program runs, so it is
+  // one pointer per distinct query in the whole program and the scan is a
+  // handful of compares against a round trip of 18.3 microseconds. Preparing
+  // one every time would be the parse and the plan every time, and postgres
+  // put 190 microseconds of planning into the `SELECT` this was measured on.
+  TsPgStatement **cache;
+  const TsString **cache_key;
+  int32_t cache_n, cache_cap;
   TsString *user;
   TsString *password;
   TsString *database;
 } TsPgConn;
 
-typedef struct TsPgStatement {
+struct TsPgStatement {
   int32_t rc;
   int32_t kind;
   TsPgConn *c;
@@ -96,6 +107,10 @@ typedef struct TsPgStatement {
   int32_t running;
   // How many statements of the current batch have gone out unanswered.
   int32_t queued;
+  // Held by the connection's own cache, which is what breaks the cycle: a
+  // cached statement does not count its connection, and the connection
+  // finalises what it cached when it goes.
+  int32_t cached;
   double affected;
   // What the next execute will bind.
   unsigned char *pbuf;
@@ -103,7 +118,7 @@ typedef struct TsPgStatement {
   int32_t pcount;
   int32_t poff[PG_MAX_PARAMS];
   int32_t psize[PG_MAX_PARAMS];
-} TsPgStatement;
+};
 
 [[noreturn]] static void fail(const char *msg) { tsi_throw_message(msg); }
 
@@ -115,6 +130,7 @@ void ts_pg_dup(void *p);
 void ts_pg_drop(void *p);
 void ts_pg_stmt_dup(void *p);
 void ts_pg_stmt_drop(void *p);
+void *ts_pg_prepare(void *p, TsString *sql);
 
 [[noreturn, gnu::format(printf, 1, 2)]] static void failf(const char *fmt, ...) {
   char msg[512];
@@ -616,6 +632,43 @@ void *ts_pg_prepare(void *p, TsString *sql) {
   return s;
 }
 
+// The statement this text prepared on this connection, prepared once.
+//
+// Keyed on the interned literal's address rather than its bytes: a tagged
+// template's text is a constant the compiler wrote out, so one query is one
+// pointer for the life of the program. A text that arrives under a second
+// address is prepared a second time, which is a statement more and never a
+// wrong answer.
+void *ts_pg_prepare_cached(void *pv, TsString *sql) {
+  TsPgConn *c = pv;
+  for (int i = 0; i < c->cache_n; i++) {
+    if (c->cache_key[i] == sql) {
+      ts_pg_stmt_dup(c->cache[i]);
+      return c->cache[i];
+    }
+  }
+  TsPgStatement *s = ts_pg_prepare(c, sql);
+  // The statement holds the connection and the connection is about to hold
+  // the statement, so one of the two counts has to go. It is this one: the
+  // cache dies with the connection, so a cached statement cannot outlive it.
+  ts_pg_drop(c);
+  s->cached = 1;
+  if (c->cache_n == c->cache_cap) {
+    int32_t want = c->cache_cap ? c->cache_cap * 2 : 8;
+    TsPgStatement **st = realloc(c->cache, (size_t)want * sizeof *st);
+    const TsString **key = realloc(c->cache_key, (size_t)want * sizeof *key);
+    if (!st || !key) fail("out of memory caching a postgres statement");
+    c->cache = st;
+    c->cache_key = key;
+    c->cache_cap = want;
+  }
+  c->cache[c->cache_n] = s;
+  c->cache_key[c->cache_n] = sql;
+  c->cache_n++;
+  ts_pg_stmt_dup(s);
+  return s;
+}
+
 void ts_pg_stmt_close(void *p) {
   TsPgStatement *s = p;
   TsPgConn *c = s->c;
@@ -1055,6 +1108,16 @@ void ts_pg_drop(void *p) {
     rc_fail("drop of a postgres connection with a corrupt kind, probably already freed", c);
 #endif
   if (--c->rc > 0) return;
+  // What the cache holds, before the socket it was prepared on goes. Each of
+  // these counts the connection not at all, so this is the whole of what frees
+  // them.
+  for (int i = 0; i < c->cache_n; i++) {
+    c->cache[i]->cached = 0;
+    c->cache[i]->c = NULL;
+    ts_pg_stmt_drop(c->cache[i]);
+  }
+  free(c->cache);
+  free(c->cache_key);
   if (c->open) {
     close(c->fd);
     c->open = 0;
@@ -1097,7 +1160,7 @@ void ts_pg_stmt_drop(void *p) {
   if (s->cformat) ts_free(s->cformat, (int64_t)sizeof(int16_t) * (s->ncols ? s->ncols : 1));
   if (s->ptype) ts_free(s->ptype, (int64_t)sizeof(int32_t) * (s->nparams ? s->nparams : 1));
   free(s->pbuf);
-  ts_pg_drop(s->c);
+  if (!s->cached && s->c) ts_pg_drop(s->c);
   ts_free(s, (int64_t)sizeof *s);
 }
 

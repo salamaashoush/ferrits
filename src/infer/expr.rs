@@ -2014,6 +2014,14 @@ impl<'a> Infer<'a> {
             self.err(t.span, "a template tag has to be a named function");
             return Ty::Str;
         };
+        // `sql`SELECT ...`` where `sql` is a connection, which is bun's own
+        // spelling and is the reason the API is a template rather than a
+        // string: the static strings are the statement and the substitutions
+        // are the values, so neither can be mistaken for the other and the
+        // whole query is a constant the compiler has.
+        if self.sym_of(id).and_then(|s| self.a.var_ty.get(&s)) == Some(&Ty::Sql) {
+            return self.tc_sql_template(t);
+        }
         let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {
             self.err(t.span, format!("`{}` is not a function", id.name));
             return Ty::Str;
@@ -2057,6 +2065,67 @@ impl<'a> Infer<'a> {
             }
         }
         sig.ret
+    }
+
+    /// `sql`SELECT id, name FROM t WHERE id = ${x}``, which is one statement
+    /// and one parameter and answers the rows.
+    ///
+    /// Every substitution is a bind, so what may be written in one is what may
+    /// be bound: a number, a string, a boolean, bytes or nothing. Anything
+    /// else is an error naming it, and it is worth being strict here because
+    /// the alternative every other client offers is putting the value in the
+    /// text.
+    fn tc_sql_template(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Ty {
+        let mut quasis = Vec::with_capacity(t.quasi.quasis.len());
+        for q in &t.quasi.quasis {
+            match q.value.cooked.as_ref() {
+                Some(c) => quasis.push(c.as_str().to_string()),
+                None => {
+                    self.err(t.span, "this query has an escape with no cooked form");
+                    return Ty::Error;
+                }
+            }
+        }
+        for e in &t.quasi.expressions {
+            let got = self.tc_expr(e, None);
+            let inner = got.inner().clone();
+            let ok = matches!(
+                inner,
+                Ty::Num
+                    | Ty::NumSet(_)
+                    | Ty::Bool
+                    | Ty::BoolLit(_)
+                    | Ty::Str
+                    | Ty::StrLit(_)
+                    | Ty::StrSet(_)
+                    | Ty::TypedArray(_)
+                    | Ty::Null
+                    | Ty::Undef
+                    | Ty::Error
+            );
+            if !ok {
+                let shown = self.a.show(&got).to_string();
+                self.err(
+                    e.span(),
+                    format!(
+                        "a query binds a number, a string, a boolean, bytes or nothing,                          and this is a {shown}"
+                    ),
+                );
+            }
+        }
+        let sql = crate::api::pg::template_sql(&quasis);
+        let cell = Ty::Sum(self.intern_sum(crate::api::pg::output_members()));
+        let row = match crate::api::sqlite::result_columns(&sql) {
+            Some(names) => {
+                let fields = names
+                    .into_iter()
+                    .map(|name| Field { name, ty: cell.clone(), repr: Repr::F64 })
+                    .collect();
+                Ty::Shape(self.intern_row(fields))
+            }
+            None => Ty::Dict(Box::new(cell)),
+        };
+        Ty::Array(Box::new(row))
     }
 
     /// The enum an expression names.
