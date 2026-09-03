@@ -206,7 +206,7 @@ impl<'a> Builder<'a> {
             Expression::Identifier(id) => {
                 let sym = self.sym_of_ref(id)?;
                 let (module, member) = self.a.imports.get(&sym)?;
-                (crate::api::normalise(module) == Some("crypto")).then_some(member.as_str())
+                (crate::api::resolved(module) == Some("crypto")).then_some(member.as_str())
             }
             Expression::StaticMemberExpression(m) => {
                 (self.surface_target(&m.object) == Some("crypto"))

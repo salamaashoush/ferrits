@@ -223,7 +223,8 @@ impl<'a> Infer<'a> {
                 // module. Asking only the first accepted `import { Blob } from
                 // "node:fs"`, which node answers with a `SyntaxError`.
                 let is_class = crate::api::module_class(module, name)
-                    && crate::api::has_surface(&format!("{name}.prototype"));
+                    && (crate::api::has_surface(&format!("{name}.prototype"))
+                        || crate::api::constructor_only(name));
                 // A namespace inside the module, which `import { subtle } from
                 // "node:crypto"` binds: `crypto.subtle` is a surface and not a
                 // member, so neither of the two lookups below finds it.
@@ -249,12 +250,24 @@ impl<'a> Infer<'a> {
                     let elsewhere = crate::api::module_with_class(name)
                         .map(&spec)
                         .or_else(|| crate::api::library_under(module).map(str::to_string));
-                    let msg = match elsewhere {
-                        Some(other) if other != spec(module) => format!(
-                            "`{name}` is not exported by `{}`; `{other}` exports it",
+                    // A class the module does export and this compiler has
+                    // no surface for is a gap rather than a mistake in the
+                    // program, and saying it is not exported would be a claim
+                    // about node that is false: `ReadableStreamBYOBReader` is
+                    // there and is not built here.
+                    let msg = if crate::api::module_class(module, name) {
+                        format!(
+                            "`{name}` is exported by `{}` and is not built here",
                             spec(module)
-                        ),
-                        _ => format!("`{name}` is not exported by `{}`", spec(module)),
+                        )
+                    } else {
+                        match elsewhere {
+                            Some(other) if other != spec(module) => format!(
+                                "`{name}` is not exported by `{}`; `{other}` exports it",
+                                spec(module)
+                            ),
+                            _ => format!("`{name}` is not exported by `{}`", spec(module)),
+                        }
                     };
                     self.err(span, msg);
                 }

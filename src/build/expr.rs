@@ -1434,7 +1434,7 @@ impl<'a> Builder<'a> {
             // where it was called.
             if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
                 if crate::api::property(&module, &member).is_some() {
-                    let m = crate::api::normalise(&module).unwrap_or("");
+                    let m = crate::api::resolved(&module).unwrap_or("");
                     return self.module_property(Dep::Builtin(m), &member, id.span);
                 }
             }

@@ -912,7 +912,7 @@ impl<'a> Builder<'a> {
                 }
             }
             if let Some((module, member)) = sym.and_then(|s| self.a.imports.get(&s)).cloned() {
-                if let Some(m) = crate::api::normalise(&module) {
+                if let Some(m) = crate::api::resolved(&module) {
                     return self.module_call(Dep::Builtin(m), &member, c, ty, repr);
                 }
             }

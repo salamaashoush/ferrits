@@ -934,6 +934,11 @@ static TABLES: &[&[Member]] = &[
 /// statics live in the same table and are not among them.
 pub static MODULES: &[&str] = &[
     "assert",
+    // `node:assert/strict` is `assert.strict`, a surface this table already
+    // holds. `MODULE_ALIASES` is what maps the one to the other; the
+    // specifier is here because this list is `module.builtinModules` and
+    // node's carries it.
+    "assert/strict",
     "async_hooks",
     // The WASI host, which is a class rather than a set of functions: what a
     // module needs is the arguments, the environment and the preopens, and
@@ -961,6 +966,11 @@ pub static MODULES: &[&str] = &[
     "net/promises",
     "os",
     "path",
+    // `path.posix`, under the specifier node also gives it. `node:path/win32`
+    // is deliberately absent: there is no surface behind it, and aliasing it
+    // to the posix one would answer POSIX separators to a program that asked
+    // for Windows ones.
+    "path/posix",
     "perf_hooks",
     "process",
     "querystring",
@@ -973,6 +983,11 @@ pub static MODULES: &[&str] = &[
     "ffi",
     "sqlite",
     "stream",
+    // Every class the standard's stream layer has is already a global here, so
+    // this specifier is the whole of what was missing. `MODULE_CLASSES` is
+    // what says which, and the five node also exports and this compiler has
+    // not built are named there so that importing one is refused by name.
+    "stream/web",
     "string_decoder",
     // The callback half is a table and the promise half is TypeScript, which
     // is why only one of them is in `TABLES`. Both are here, because
@@ -983,6 +998,8 @@ pub static MODULES: &[&str] = &[
     "tty",
     "url",
     "util",
+    // `util.types`, likewise.
+    "util/types",
     "worker_threads",
     // Not one of node's. `ws` is the package every WebSocket program in node
     // imports its server from, node having none of its own, and what it
@@ -1070,6 +1087,33 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("tls", &["SecureContext", "Server", "TLSSocket"]),
     ("tty", &["ReadStream", "WriteStream"]),
     ("url", &["URL", "URLSearchParams"]),
+    // The standard's stream layer, every class of which is a global here
+    // already: the specifier was the whole of what was missing. The five with
+    // no surface behind them are node's too and are listed for that reason,
+    // so that importing one is refused by name rather than reported as
+    // something node does not export.
+    (
+        "stream/web",
+        &[
+            "ByteLengthQueuingStrategy",
+            "CompressionStream",
+            "CountQueuingStrategy",
+            "DecompressionStream",
+            "ReadableByteStreamController",
+            "ReadableStream",
+            "ReadableStreamBYOBReader",
+            "ReadableStreamBYOBRequest",
+            "ReadableStreamDefaultController",
+            "ReadableStreamDefaultReader",
+            "TextDecoderStream",
+            "TextEncoderStream",
+            "TransformStream",
+            "TransformStreamDefaultController",
+            "WritableStream",
+            "WritableStreamDefaultController",
+            "WritableStreamDefaultWriter",
+        ],
+    ),
     ("util", &["TextDecoder", "TextEncoder"]),
     ("wasi", &["WASI"]),
     ("ws", &["WebSocket", "WebSocketServer"]),
@@ -1080,6 +1124,22 @@ pub fn module_class(module: &str, name: &str) -> bool {
     MODULE_CLASSES
         .iter()
         .any(|(m, cs)| *m == module && cs.contains(&name))
+}
+
+/// The classes whose whole surface is the constructor.
+///
+/// `new X(...)` is an arm in `tc_new` and in `new_expr` rather than a member,
+/// and what these two answer is a `TransformStream`, whose surface carries
+/// everything that may then be asked of one. So there is no
+/// `CompressionStream.prototype` for `has_surface` to find, and without this
+/// the import would read as a class node exports and this compiler has not
+/// built.
+pub static CONSTRUCTOR_ONLY: &[&str] = &["CompressionStream", "DecompressionStream"];
+
+/// Whether a class is one of those, which an import has to ask because the
+/// question it would otherwise ask is about a prototype surface.
+pub fn constructor_only(name: &str) -> bool {
+    CONSTRUCTOR_ONLY.contains(&name)
 }
 
 /// A builtin module that does export it, for the error that names one which
@@ -1618,8 +1678,49 @@ pub fn normalise(spec: &str) -> Option<&'static str> {
             .copied();
     }
     let bare = spec.trim_start_matches("node:");
+    // Before the list, because a name in both has to answer the surface: the
+    // specifier is in `MODULES` for `module.builtinModules` and the members
+    // are under the dotted name.
+    if let Some((_, surface)) = MODULE_ALIASES.iter().find(|(m, _)| *m == bare) {
+        return Some(surface);
+    }
     MODULES.iter().find(|m| **m == bare && !m.starts_with(TSLLVM_NS)).copied()
 }
+
+/// A module name this compiler already resolved, back as the static it was.
+///
+/// Not the same question as `normalise`, which is about what a *specifier*
+/// names: `assert.strict` is not one, and a program that writes it has to
+/// fall through to the resolver the way any other bare name does. What the
+/// builder holds is the name the checker recorded, which is a module or an
+/// alias's surface, so it asks this and the round trip cannot accept a
+/// spelling no program may write.
+pub fn resolved(name: &str) -> Option<&'static str> {
+    MODULES
+        .iter()
+        .find(|m| **m == name)
+        .copied()
+        .or_else(|| MODULE_ALIASES.iter().map(|(_, s)| *s).find(|s| *s == name))
+}
+
+/// The specifiers that are a second spelling of a surface this table already
+/// holds under a dotted name.
+///
+/// node has `node:assert/strict`, `node:util/types` and `node:path/posix` as
+/// modules, and each of the three is an object reachable from the module
+/// beside it: `assert.strict`, `util.types` and `path.posix`. Declaring the
+/// members a second time would be two lists of one surface, which is the pair
+/// that can disagree about arity that `src/api/` exists to stop, so the
+/// specifier resolves to the surface and the surface stays the only list.
+///
+/// `node:path/win32` is not here. Node has it, and there is no surface behind
+/// it: aliasing it to the posix one would answer `/` to a program that asked
+/// for `\`, which is a divergence rather than a gap.
+pub static MODULE_ALIASES: &[(&str, &str)] = &[
+    ("assert/strict", "assert.strict"),
+    ("path/posix", "path.posix"),
+    ("util/types", "util.types"),
+];
 
 /// The same, for a specifier a **program wrote** rather than a name this
 /// compiler already resolved.
