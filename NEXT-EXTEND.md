@@ -2,13 +2,18 @@
 
 Both are the same question asked twice: **what may a program add to a surface
 the compiler laid out, and when is it checked?** One asks it of a database
-schema and one asks it of a type. Neither has an answer here today, and
-TypeScript has an answer to the second already, which is what makes it a
-divergence rather than a gap.
+schema and one asks it of a type. Neither is built here, and TypeScript has an
+answer to the second already, which is what makes it a divergence rather than
+a gap.
 
-This is a research brief before it is an implementation brief. Item 0 is
-reading, item 1 is a written decision, and nothing should be built before that
-decision is in this file with its measurements beside it.
+This was a research brief before it was an implementation brief. Both decisions
+are written below with their measurements, under **Item 1: the decision** and
+**Item 2: the decision**; the sections above each are the question they answer
+and are kept because the traps in them are still traps. One thing is built,
+which is the refusal item 2 said should land first whatever else was decided.
+
+Three of the entries under **What is true today** were wrong when this file was
+written and are corrected there, so re-run rather than quote.
 
 ## Read first, in this order
 
@@ -27,10 +32,12 @@ decision is in this file with its measurements beside it.
    `column_name` and the `DENY`-shaped refusals around it, and read
    `runtime/sqlite.c::ts_sqlite_pin_columns`, which is what makes trusting it
    sound.
-4. `src/infer/expr.rs::extension_write` (about line 1701). This is the
-   refusal item 2 is about, and it is already written, already precise, and
-   already names the file a member would go in. Whatever replaces it has to be
-   at least as good at saying no.
+4. `src/infer/expr.rs::extension_write`. This is the refusal item 2 is about,
+   and it is already written, already precise, and already names the file a
+   member would go in. Whatever replaces it has to be at least as good at
+   saying no. `src/infer/decl.rs::refuse_augmentations` is its module half and
+   is the one thing this file has built; read the comment on it for why it
+   runs where it does rather than beside every other statement refusal.
 5. `src/api/mod.rs` from the top through `members!`, `MODULES`, `LIBRARIES`
    and `PREFIX_ONLY`. `LIBRARIES` is the mechanism nobody has connected to
    item 2 yet: a surface that is TypeScript rather than a table, compiled with
@@ -48,7 +55,9 @@ decision is in this file with its measurements beside it.
 
 ## What is true today, measured rather than remembered
 
-Re-run anything you intend to design against.
+Re-run anything you intend to design against. Everything below was re-run
+before the decisions were written, and three of the entries this section used
+to carry were wrong.
 
 - `db.prepare("SELECT id, name FROM t")` answers a statement whose row is a
   **record laid out by the compiler**, with `id` and `name` at known offsets.
@@ -57,7 +66,9 @@ Re-run anything you intend to design against.
   knows a column is an `INTEGER`.
 - `SELECT *`, a compound select and a computed string each answer node's own
   `Record<string, SQLOutputValue>` instead, which is a hash table and a
-  `sqlite3_column_name` per cell.
+  `sqlite3_column_name` per cell. A hundred thousand rows of
+  `(id INTEGER, v REAL, s TEXT)`, `all()` twenty times, ns per row: the
+  laid-out row is 70 and the record is 237.
 - A column name the compiler read wrongly is caught at `prepare` by
   `ts_sqlite_pin_columns`, once per statement. Nothing checks that the table
   exists, that the column exists, or that the SQL parses, until the program
@@ -65,13 +76,33 @@ Re-run anything you intend to design against.
 - `declare global { interface Array<T> { last(): T } }` plus
   `Array.prototype.last = ...` is **refused by name** with the message in
   `extension_write`, which names `src/api/array.rs` as where the line goes.
-- `declare module "node:path" { function twice(p: string): string }` is
-  accepted as a declaration and then `import { twice } from "node:path"` says
-  `twice` is not exported by `node:path`. The augmentation is read and
-  ignored, which is the worst of the three possible answers.
-- `class Point { x = 1 }` beside `interface Point { y: number }` **compiles**.
-  Class-and-interface merging already works, which is a useful floor: part of
-  declaration merging is here and nobody wrote it down.
+- **Interface merging works, and it is the floor this file was looking for.**
+  `interface Box { height: number }` beside `interface Box { width: number }`
+  is one type carrying both, and a literal that leaves `width` out is
+  `missing property `width``.
+- **Class-and-interface merging does not work.** `class Point { x = 1 }`
+  beside `interface Point { y: number }` builds, and reading `p.y` is an
+  error saying `Point` has no property `y`: the interface contributes
+  nothing. The entry that used to be here said the opposite.
+- **A module augmentation is refused rather than ignored**, which is the third
+  entry this section had backwards. `declare module "node:path" { ... }` on
+  its own was `this statement is outside the supported subset`, which names
+  nothing. What made it look ignored is pass ordering: imports are bound
+  before any statement is checked and that pass returns on its first error, so
+  a program that also imported the augmented name was told only that `twice`
+  is not exported. Both halves are settled in item 2.
+- **The type-only augmentation runs everywhere and is the one that matters.**
+  `declare module "./lib.ts" { interface Request { user?: string } }` is clean
+  under `tsc --strict` and prints under node and bun, adding nothing at run
+  time. It is the shape middleware in node is typed with, and it is refused
+  here as a gap rather than as a divergence.
+- **`declare global { var appName: string }` with `globalThis.appName = "demo"`
+  beside it** is clean under `tsc` and prints `demo demo` under node, reading
+  the name both ways. Here it is `extension_write`'s refusal, which is right
+  for a program that declared nothing and wrong for this one.
+- **A namespace with a value in it is refused**, unnamed, and node cannot run
+  one either: `SyntaxError [ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX]: TypeScript
+  namespace declaration is not supported in strip-only mode`. bun runs it.
 
 ## Item 1: SQL checked while compiling
 
@@ -87,38 +118,175 @@ Worse: sqlite is dynamically typed, so a column's declared type is a hint and
 not a guarantee, and the compatibility contract says the observable result is
 node's.
 
-**Decide, and write the decision here with what it cost:**
-
-1. **Where the schema comes from.** A `.sql` file named in `tsconfig` or
-   beside the source; the migrations directory; an actual `.db` file; or a
-   `CREATE TABLE` the program itself runs and the compiler reads out of its
-   own source. The last is the most interesting and the least general.
-2. **What is checked.** Parsing is free and is the floor: `sqlite3_prepare_v2`
-   against an in-memory database with the schema applied answers every syntax
-   error and every missing table or column, with sqlite's own message. That
-   alone is most of sqlx's value and needs no type system work at all.
-3. **What is typed.** `sqlite3_column_decltype` gives the declared type of a
-   result column, which for a plain `SELECT a FROM t` is the column's own.
-   Narrowing the cell union from five members to one on that basis is where
-   the speed is: a `number` column stops being a boxed tagged value and the
-   row becomes a record of doubles. Measure it against the 200 ns/row a point
-   `get` costs now.
-4. **Whether a wrong hint is a bug.** sqlite will happily store a string in an
-   `INTEGER` column. If the compiler types that column `number` and the
-   database holds a string, what happens? A run-time check that throws is
-   honest and costs a branch per cell; trusting it is fast and is a
-   divergence; `STRICT` tables make the hint a guarantee and are a sqlite
-   feature the schema can opt into. **This is the decision the whole item
-   turns on.** Write down which, and why, before writing code.
-5. **What a program without a schema gets.** Today's answer, unchanged, is a
-   perfectly good one: names from the source, types from the union. Whatever
-   is built must not make the schema mandatory.
-
 The bar: a wrong table name, a wrong column name and a syntax error are each a
 compile error naming the thing, with sqlite's own message and the offset in
 the source string. A `SELECT` over a `STRICT` table binds and reads a column
 at its declared type with no tag and no box, and `benchmarks/sqlite/run.sh`
 shows the difference against the C floor it already prints.
+
+## Item 1: the decision
+
+**Parse and bind every statement while compiling, against a schema the
+program's own source carries. Narrow a cell only where sqlite guarantees the
+type, which is a `STRICT` table. Take no nullability from the schema at all.**
+The build change is the expensive half and it is the last part of this section.
+
+### Where the schema comes from
+
+**The program's own `CREATE TABLE`, and nothing else without being asked.**
+`db.exec("CREATE TABLE ...")` written out in the source is read the way
+`prepare`'s text already is, through `written_name`. It is the one case the
+compiler can be provably right about: the program creates the database it then
+queries, so there is no second copy of the schema to disagree with. It is the
+least general of the four options and the only one with no way to be stale.
+
+A database the program does not create needs a second source, and that is a
+`.sql` file named in `tsconfig.json`. `src/loader.rs::tsconfig_types` already
+opens that file and walks its `extends` chain, so this is a key rather than a
+mechanism. A `.db` on disk is read only where that key names one. A build that
+picks up whatever `./app.db` happens to hold is sqlx's own complaint with the
+daemon taken out and nothing else fixed, and `reproducible.sh` exists in this
+repo precisely because a build that depends on a file the source does not pin
+is a build nobody else can repeat.
+
+No cache, and that is the part sqlx needs and this does not.
+`sqlx-macros-core/src/query/mod.rs` looks for `query-<hash of the SQL>.json`
+under `SQLX_OFFLINE_DIR`, then the crate's `.sqlx`, then the workspace's, and
+`cargo sqlx prepare` is the command that writes them. All of that exists to
+carry an answer from a machine with the database to one without. A schema in
+the source tree is that answer at its source, so the compiler applies it and
+prepares against it every time, at the 23.3 and 1.3 microseconds below.
+
+### What is checked
+
+Everything `sqlite3_prepare_v2` checks, which is a great deal more than parsing
+and costs nothing. Against `:memory:` with the schema applied, this machine:
+
+    open a connection and apply a three-statement schema      23.3 us
+    sqlite3_prepare_v2 of a SELECT with a WHERE and an ORDER   1.3 us
+
+and what it answers, in sqlite's own words, with the byte offset
+`sqlite3_error_offset` gives:
+
+    SELECT id, name FROM nosuch          no such table: nosuch          -1
+    SELECT nosuchcol FROM t              no such column: nosuchcol       7
+    SELEC id FROM t                      near "SELEC": syntax error      0
+    SELECT id, FROM t                    near "FROM": syntax error      11
+    SELECT id FROM t LEFT JOIN s ON 1    ambiguous column name: id       7
+
+**The offset is -1 for a missing table**, which is the one entry in that list
+that cannot be pointed at a character. Report the statement and sqlite's
+message there rather than inventing a span; the string literal's own span is
+what the program gets.
+
+### What is typed, and the bigger prize is not the cell
+
+**Names for a statement `result_columns` cannot read.** With the schema
+applied, `sqlite3_column_count` and `sqlite3_column_name` answer for every
+statement that prepares at all, which is `SELECT *`, a compound select, a join
+and an expression alike. That is the 237 ns record above becoming the 70 ns
+laid-out row: 3.4 times, on the statement everyone writes first, for no type
+information whatever. `ts_sqlite_pin_columns` stays and gets easier to trust,
+the prediction now coming from the same library that will be asked to confirm
+it.
+
+**Narrowing the cell** is the second prize and it is smaller.
+`sqlite3_column_decltype` answers the declared type of any column that comes
+from a table, through a view, a join and a compound select alike, and `NULL`
+for an expression or an aggregate. Measured on the same harness, minimum of
+nine runs, ns per row:
+
+    SELECT id FROM t          one cell                          25.0
+    SELECT id, z FROM t       a second cell, always NULL        36.5
+    SELECT id, v FROM t       a second cell, REAL               47.0
+    SELECT id, s FROM t       a second cell, TEXT               51.0
+
+A numeric cell costs 22.0 ns of an `all`, a cell that dispatches and allocates
+nothing costs 11.5, and the C underneath reads the same second column in 9.3.
+What a known type removes is the `ts_sqlite_col_type` call, the compare chain
+behind it and the eight bytes `SumSlot::Box` puts a `number` in, which is the
+12.7 separating this compiler's numeric cell from C's. What it does not remove
+is the record and the array around it. `SELECT id, v FROM t` is 47.0 against
+C's 22.1, so two narrowed cells would account for that gap almost exactly,
+which is the edge of what timings at this scale can separate and not a
+prediction. Build it and put the number in `benchmarks/sqlite/run.sh`, which
+prints the C floor beside every engine already.
+
+`get` is not where this shows. `benchmarks/sqlite/run.sh` on this machine puts
+a point `get` at 200 ns against the C's 160, and almost all of that 40 is bind
+and step. The cell is an `all` and an `iterate` question.
+
+### Whether a wrong hint is a bug: only a `STRICT` table is narrowed
+
+This is the decision the item turns on and it is settled by measurement rather
+than by argument.
+
+A non-`STRICT` column's declared type is a hint and sqlite will contradict it
+on request. `UPDATE t SET score = 'not a number'` into a `REAL` column succeeds
+and the read answers `SQLITE_TEXT` with the string in it. A `STRICT` table
+refuses the same write outright, `SQLITE_CONSTRAINT` and `cannot store TEXT
+value in REAL column s.score`. So on a `STRICT` table the declared type is a
+guarantee sqlite enforces at every write, and on any other table it is a
+comment somebody left in the schema.
+
+    STRICT and NOT NULL     the column's own type, no tag and no box
+    STRICT                  that type or `null`, two members
+    anything else           today's five, unchanged
+
+Two of `STRICT`'s five types do not reduce to one member and the table above
+would be wrong without them. `INTEGER` is `number` or `bigint` because
+`setReadBigInts` is a call a program makes after the type is settled, which is
+the reason the union names both in the first place; whole-program compilation
+can still collapse it, a statement no `setReadBigInts(true)` reaches reading
+its flag as a constant. And `ANY` is `STRICT`'s escape hatch and keeps all
+five: the probe stored `'text in ANY'` in one and `sqlite3_column_decltype`
+answered `ANY`, which is sqlite saying it has promised nothing.
+
+The third option, trusting the hint and checking each cell at run time, is
+worth rejecting out loud: the check is a branch on `sqlite3_column_type`, which
+is the dispatch narrowing existed to remove, and it is 11.5 of the 22.0 ns
+above. It costs what it saves and it buys a `throw` where the contract wanted a
+value.
+
+**Nullability comes from nowhere.** `sqlite3_table_column_metadata` answers
+`notnull` and it is wrong about the case that matters:
+`SELECT s.name FROM t LEFT JOIN s ON t.id = s.id` reports `notnull=1` for
+`s.name`, and the second row of that join reads `SQLITE_NULL`. An
+`INTEGER PRIMARY KEY` reports `notnull=0` although a read never gives one, so
+it is wrong in both directions at once. sqlx pays 1,844 lines of VDBE opcode
+interpretation for this, `sqlx-sqlite/src/connection/explain.rs`, and its own
+`describe.rs` still treats that answer as a fallback rather than a fact. A
+`STRICT NOT NULL` column read through a statement with no outer join is the
+only shape where the schema and the row cannot disagree; everything else keeps
+`null` in the union.
+
+### What a program without a schema gets
+
+Today's answer exactly: names from the source where `result_columns` can read
+them, node's record where it cannot, the five-member cell everywhere. The
+schema is never required, and every example in the tree has to keep compiling
+with no `tsconfig` key and no `CREATE TABLE` anywhere in it.
+
+### The build change, which is the expensive half
+
+The compiler has to link sqlite, and it has to be **the same** sqlite: the same
+`runtime/vendor/sqlite/sqlite3.c`, the same version, the same
+`SQLITE_DEFINES`. An answer from a different build is not an answer about the
+program that will run, which is why `libsqlite3-sys` with `bundled` is the
+wrong shape here before any other objection to it.
+
+Measured on this machine: that translation unit is 269,668 lines of sqlite
+3.53.4 and compiles in 14.0 seconds to a 2.2 MB object, once per `cargo build`
+rather than once per compile, taking the binary from 35.5 MB to about 37.5.
+
+`SQLITE_DEFINES` is the trap this file already names and it gets one reader
+worse. It is a `const` in `src/main.rs`, and a build script cannot read a
+`const` out of the crate it builds, so it has to move to a file both `include!`
+while `runtime/tests/run.sh` keeps reading the same one with `sed`. Five
+readers then, not four, and the amalgamation the compiler links is the fifth.
+`SQLITE_ENABLE_COLUMN_METADATA` is already in that list, which is why
+`sqlite3_column_origin_name` and `sqlite3_table_column_metadata` are available
+to the measurements above.
 
 ## Item 2: what a program may add to a surface
 
@@ -127,8 +295,12 @@ because a program that uses one is a program `tsc` accepts.
 
     interface merging      declare global { interface Array<T> { last(): T } }
     module augmentation    declare module "node:path" { export function x(): void }
-    class + interface      class C {} + interface C { extra: number }     works today
+    class + interface      class C {} + interface C { extra: number }
     namespace merging      namespace N {} + namespace N {}
+
+The one of the four that works today is interface merging between two
+interfaces a program writes. The annotation that used to sit on the third line
+of that block said it was the class form, and it is not.
 
 Read those four as one question: **a name declared twice is one thing with the
 members of both.** That is not a runtime feature, it is a checker feature, and
@@ -140,8 +312,11 @@ The three languages worth stealing from, and what each would cost here:
   method to a type you do not own, resolved statically, with no runtime
   dispatch and no object mutated. This is the closest fit to what this
   compiler already does: a member is a line in a table, and an extension is a
-  line the *program* contributes rather than `src/api/`. `LIBRARIES` is
-  already the mechanism for a surface written in TypeScript.
+  line the *program* contributes rather than `src/api/`. Its own two limits
+  are this compiler's two constraints written in someone else's manual: an
+  extension may not add a stored property, and it may not override existing
+  functionality. A layout that is fixed and a table that wins a tie are the
+  same two rules.
 - **Rust traits with the orphan rule.** The rule exists to stop two crates
   adding the same method to the same type and disagreeing. Whole-program
   compilation makes that a smaller problem here than in Rust: every extension
@@ -152,40 +327,237 @@ The three languages worth stealing from, and what each would cost here:
   an extension is *not* visible where it was not imported, which is what stops
   one file's `Array.prototype.last` from changing what every other file means.
 
-**Decide, and write the decision here:**
-
-1. **Whether the surface stays one table.** `src/api/` is the inventory of
-   everything, and `abi-check` holds it against the runtime. An extension the
-   program declares is a member in that table for one compilation. Either the
-   table grows a per-program layer, or extensions live somewhere else and the
-   lookup asks two places. The second is a second source of truth, which is
-   the thing `src/api/mod.rs`'s own header argues against.
-2. **What the body is.** A TypeScript function compiled with the program is
-   the obvious answer and is what `LIBRARIES` already does. Then
-   `[1,2,3].last()` is a direct call to a known function, which is faster than
-   node's property lookup and is the same argument as everything else here.
-3. **Whether the value is mutated.** It must not be. `Array.prototype.last =
-   f` cannot work: the layout is fixed, there is no prototype object at run
-   time, and a program that reads `"last" in Array.prototype` is asking a
-   question the compiler answers. So the *declaration* is what registers the
-   extension and the assignment stays refused. Check that against what `tsc`
-   requires: a `declare global` with no assignment beside it is a lie in
-   TypeScript, so decide what this compiler accepts and make
-   `conformance.sh`'s `tsc --strict` half agree.
-4. **What a polyfill does.** `examples/modules/polyfill/` is the shape that
-   works today: a feature test that folds. An extension mechanism must not
-   break it, and ideally makes `if (!("last" in Array.prototype)) { ... }`
-   fold the same way.
-5. **Module augmentation.** `declare module "node:path"` adding a member to a
-   builtin is the same mechanism pointed at `MODULES` instead of at a
-   prototype. It is currently read and ignored, which is the one behaviour
-   that is indefensible: make it either work or refuse by name, and refusing
-   is a one-line change that should land first whatever else is decided.
-
 The bar: `tsc --strict` and this compiler agree about every program in
 `examples/`, a program that adds a member and calls it produces the same output
 under node and bun, and two files adding the same member is a compile error
 naming both.
+
+## Item 2: the decision
+
+**An extension is a declaration and an assignment together, both required and
+neither on its own. Three targets and not one: an instance surface, a static
+and the global object. It is in effect wherever the file carrying it is in the
+dependency graph, which is what `tsc` and node already both mean. The table
+stays a table and the lookup grows a second place to ask. A name the table
+already has is a compile error naming both sites. An augmentation adding an
+export is refused; one adding only types is the same mechanism pointed at a
+module and is the half to build first.**
+
+### What tsc, node and bun actually do, which settles most of it
+
+Nine programs, each run under all four. `tsc` is the 7.0.2 in `package.json`
+with `conformance.sh`'s own flags, and all nine are pinned as
+`examples/types/merge_*.ts`, so a refusal that moves is a failure of
+`just types` rather than a paragraph here that went stale.
+
+                                 tsc     node             bun         tsllvm
+    interface + interface        clean   11               11          11
+    declare global + the write   clean   3                3           refused, names src/api/array.rs
+    declare global, no write     clean   TypeError        TypeError   refused at the call
+    declare global on a static   clean   0                0           refused, `Date` is a type
+    declare global var + write   clean   demo demo        demo demo   refused at the write
+    class + interface            clean   1 undefined      1 undef.    refused at the read
+    declare module, an export    clean   SyntaxError      SyntaxError refused, now by name
+    declare module, types only   clean   runs             runs        refused as a gap
+    namespace + namespace        clean   ERR_UNSUPPORTED  3           refused, unnamed
+
+`tsc` accepts all nine. Two of them run nowhere, one runs only in bun, one runs
+everywhere and prints a value `tsc`'s own type says it cannot hold, one runs
+and builds here, and the last four run correctly under both engines and are
+refused. Those four are the item: programs somebody has already written that
+this compiler will not build.
+
+Where `tsc` and the engines disagree the engines win, `tsc --strict` being the
+half of the gate that cannot tell a program which works from one which throws,
+and the refusal is written down with its reason rather than hidden behind a
+`tsc-diverges` comment nobody reads.
+
+### The three targets, because a package uses all three
+
+`Array.prototype.last` is the shape this file started from and it is the least
+common of the three in code anybody ships. All three are one mechanism:
+
+    declare global { interface Array<T> { last(): T | undefined } }
+    Array.prototype.last = function () { ... }         an instance surface
+
+    declare global { interface DateConstructor { epoch(): number } }
+    Date.epoch = function () { ... }                   a static
+
+    declare global { var appName: string }
+    globalThis.appName = "demo"                        the global object
+
+All three were run. Each is clean under `tsc --strict` and each prints under
+node and bun. Each is also refused here by a different message, which is the
+sign that they are one mechanism nobody has written rather than three separate
+gaps: `extension_write`'s line naming `src/api/array.rs`, then `Date` is a
+type, then `extension_write`'s other arm about `globalThis`. The last of the three is what a shim package actually
+writes, and node prints `demo demo` for it, reading the name through
+`globalThis` and bare.
+
+A global the program declares is a global this compiler can lay out: one slot,
+written once, read by name. `typeof appName` and `"appName" in globalThis` then
+answer off the layout the way every other global's do, which is what keeps
+point 4 below true rather than making it an exception.
+
+### Where an extension is in effect
+
+**Everywhere, if the file carrying it is in the graph.** That is what `tsc`
+means by `declare global`, a declaration being in effect for the whole program
+rather than for the file that wrote it, and it is what node means as well: a
+module that has run `Array.prototype.last = f` has patched it for everything
+loaded after. The two agree, so this compiler agrees with both, and a program
+importing a shim for its side effect gets the member everywhere. That is the
+property the whole item is for; without it the mechanism types one file and no
+package written against node works.
+
+This is where Kotlin and C# are deliberately not followed. Both make an
+extension invisible outside the file that imported it, and in the abstract that
+is the better rule: it stops one file's `last` from changing what every other
+file means. It is not the rule `declare global` has, `tsc` is half the gate,
+and the collision rule below covers the case the import rule was protecting
+against.
+
+The one place the two sources could disagree is a file reached only by
+`import type` or only as a declaration, where `tsc` counts the `declare global`
+and node never runs the assignment. The pair rule settles that without a
+special case: a declaration with no assignment is not an extension, so a
+`.d.ts` on its own registers nothing, and an assignment lives in a file that
+runs, a file the value graph does not reach not being compiled into the program
+at all.
+
+### 1. The table stays a table; the lookup is what becomes single
+
+Not a preference, a measurement of the code. `api::Member` is `'static` data
+whose signature is two bare function pointers, `params: fn(&Ty) -> Vec<Ty>` and
+`ret: fn(&Ty) -> Ty`. A program's extension has a signature that exists for one
+compilation and a bare `fn` captures nothing, so an extension cannot be a
+`Member` without either a global side table those pointers read or a different
+`Member` for everybody. Both are worse than admitting there are two stores.
+
+So there are two stores and one question. `api::method` gains a caller,
+`resolve_method(recv, name)`, which asks the table and then the program's
+extensions, and the eight places that call `api::method` today move to it:
+`src/emit.rs` twice, `src/build/call.rs`, `src/infer/check.rs` twice,
+`src/infer/call.rs` twice and `src/infer/repr.rs`. `abi-check` is untouched,
+an extension naming no runtime helper and so giving it nothing to hold.
+
+**The table wins a tie, and a tie is an error.** Kotlin and C# both resolve an
+extension statically and both let the member win, which is the right
+precedence and is written into Kotlin's own documentation as such. Whole-program
+compilation lets this go further than either: every extension is visible at
+once, so a program adding a name the table already has, or two files adding the
+same name, is a compile error naming both sites rather than a call that
+silently means one of them. That is what Rust's orphan rule buys through
+coherence, at the cost of forbidding the useful case; visibility buys it here
+without the cost.
+
+### 2. What the body is
+
+`X.prototype.m = function () { ... }`, compiled with the program, and `v.m(a)`
+lowering to a direct call of it with `v` as `this`.
+
+**The speed argument this file used to carry does not survive being measured
+and should not be repeated.** Fifty million calls of `last()` on a
+three-element array, this machine, ns per call:
+
+                 through the prototype    as a free function
+    node 26.8.1                  0.243                 0.246
+    bun 1.4.0                    0.201                 0.222
+
+A monomorphic prototype call is inlined by both engines, and bun's is the
+faster of its two. The argument that does carry is the ordinary one: there is
+no prototype object here to hang a function on, the layout is fixed, and a
+direct call is the only lowering available. It is not faster than a JIT's. It
+is what this compiler can do at all.
+
+### 3. The value is not mutated, and the declaration alone is not enough
+
+No value is mutated and no prototype object exists, which this file had right.
+What it had wrong is that the declaration could register an extension on its
+own. Measured: `declare global { interface Array<T> { last(): T } }` with **no**
+assignment beside it is clean under `tsc --strict`, and node and bun both throw
+`TypeError: [1,2,3].last is not a function`. `tsc` neither requires the write
+nor looks for it, so a `declare global` with nothing behind it is not the lie
+this file assumed; it is a lie `tsc` is happy to tell.
+
+The pair is therefore the unit:
+
+- `declare global { interface X { m(...): R } }` gives the signature.
+- `X.prototype.m = function () { ... }` gives the body, and emits nothing.
+- A declaration with no assignment anywhere in the program is refused, naming
+  the assignment that is missing. Stricter than `tsc` and exactly the program
+  node throws on.
+- An assignment with no declaration keeps `extension_write`'s message.
+
+`this` inside that function expression is the receiver, contextually typed from
+the interface member. `tsc --strict` accepts
+`function () { return this[this.length - 1] }` with no `this` parameter even
+with `noImplicitThis` on, so this compiler may not require one either. Today
+that write reports `this` outside a method twice and a refused `-` after it,
+four errors from one line. That is the work in the checker, and it is the same
+typing a method body already gets.
+
+### 4. What a polyfill does
+
+`examples/modules/polyfill/` keeps working, and what makes it keep working is
+`surface_has` reading the resolved surface rather than the table. With an
+extension registered, `"last" in Array.prototype` folds to `true` and the
+assignment guarded by it becomes the dead side of an operator, exactly as
+`trimStart` does there today. Without that change the guard folds to `false`,
+the live branch assigns a member that already has a body, and the collision
+rule above turns a working polyfill into an error.
+
+### 5. Module augmentation, which is two things and was refused as one
+
+The refusal that landed splits them, because they are two different facts about
+the same syntax.
+
+**A body that declares a value** asks for an export the module does not have,
+and node and bun both refuse the import:
+`SyntaxError: The requested module 'node:path' does not provide an export named
+'twice'` and `Export named 'twice' not found in module 'node:path'`. Refused
+the way an unsupported construct is refused: there is no behaviour to match.
+
+**A body that declares only types** is a merge into what the module already
+exports, adds nothing at run time, and is a program node runs. Measured:
+
+    declare module "./lib.ts" { interface Request { user?: string } }
+
+is clean under `tsc --strict` and prints under node and bun alike. It is also
+the shape middleware in node is typed with, `express`'s `Request` being the one
+everyone has met, so it decides whether code somebody already wrote compiles
+here. It is refused as a **gap**, saying the merge is
+not performed, rather than dropped and reported later as a property that is not
+there.
+
+**Build the type-only half first.** It is item 2's own mechanism pointed at a
+module rather than at a prototype: the same declaration pass registers the
+members, the same resolution finds them, and the surface being extended is an
+interface the graph already holds rather than a row in `src/api/`. It needs no
+assignment at all, its members being types, which is what makes it the easier
+half and the one more code depends on.
+
+`refuse_augmentations` in `src/infer/decl.rs` is where both live. It runs in
+the declaration pass rather than in `tc_stmt` because the pass that binds
+imports sits between the two and returns on its first error, which is why the
+old single refusal was invisible to every program that also imported the
+augmented name. A declaration unit is skipped in both cases: `declare module
+"x"` in a `.d.ts` is how a package with no types of its own is described,
+nothing here reads one yet, and refusing it would stop every declaration file
+in the tree.
+
+A namespace with a value in it is a separate refusal and is still unnamed. node
+refuses that one too, so the merge is not the interesting half; the message is.
+
+### Class and interface, the other thing this file was wrong about
+
+`interface Box` twice merges today; `class Point` beside `interface Point` does
+not. Keeping the second refused is right and the reason belongs here: `tsc`
+types `p.y` as `number`, nothing assigns it, and node prints `undefined`.
+Laying `y` out as a `number` would print `0`, which is a divergence, and
+leaving it out and refusing the read is a refusal. What is missing is the
+message: it reports a property that is not there, where what happened is that
+an interface beside a class contributed nothing.
 
 ## Rejected already, so it is not re-litigated
 
@@ -194,6 +566,11 @@ naming both.
   argument of this compiler is that a member is resolved while compiling.
 - **A dynamic tier for extended objects.** Same reason, and it would make the
   `unknown` machinery the default rather than the exception.
+- **The claim that an extension is faster than a prototype method**, which
+  this file used to make. Measured at 0.243 ns against 0.246 in node and 0.201
+  against 0.222 in bun: a monomorphic prototype call is inlined and bun's is
+  the faster of the two. Item 2 stands on there being no prototype object
+  here, not on speed.
 - **libffi-style run-time signature reading** for item 1's schema. Measured
   and rejected for `node:ffi` at 15.19 ns against 1.28; the same argument
   applies to reading a schema at run time that could have been read while
@@ -239,11 +616,25 @@ where item 1's number goes.
 - **A member declared `Todo` that a program reaches is an error naming it.**
   That is the working loop, not a gap to hide: declare the whole surface of
   whatever is designed, including what is not built.
-- **`tsc` is half the gate.** A mechanism this compiler accepts that `tsc`
-  rejects is a bug in the same way the reverse is, and both items here are
-  squarely in that territory. `@types/node` is pinned in `package.json` and is
-  sometimes behind node itself; when it is, say so rather than working around
-  it.
+- **`tsc` is half the gate, and it is the half that cannot tell a program
+  which works from one which throws.** Four of the nine programs in item 2's
+  table are clean under `tsc --strict` and refused here, and two more are
+  clean under `tsc` and throw under both engines. A mechanism this compiler
+  accepts that `tsc` rejects is still a bug, and so is the reverse where the
+  program runs; where `tsc` and the engines disagree, write down which one
+  won. `@types/node` is pinned in `package.json` and is sometimes behind node
+  itself; when it is, say so rather than working around it.
+- **A refusal in `tc_stmt` is invisible to a program with an import error.**
+  Imports are bound in the pass above the typecheck, and that pass returns on
+  its first error, so a statement refusal never fires for a file whose import
+  also failed. That is what made `declare module` look as though it were read
+  and ignored for as long as it did. A refusal about a declaration belongs in
+  the declaration pass, which is where `refuse_augmentations` is.
+- **`Date.now()` cannot measure a row.** At a hundred thousand rows its
+  millisecond tick is ten nanoseconds a row, so every number comes out a
+  multiple of ten. Repeat the whole loop twenty times inside the program and
+  take the minimum over nine runs of it; the box has other worktrees on it and
+  a mean is a measurement of their build.
 
 ## The rules
 

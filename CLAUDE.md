@@ -15,7 +15,9 @@ written, and where the generator is the file to change.
 `NEXT-EXTEND.md` is a research brief rather than a built area: SQL checked
 while compiling, the way sqlx does it, and what a program may add to a surface
 this compiler laid out, which is TypeScript's four declaration-merging forms.
-Its two decisions are not made yet and the file says what each turns on.
+Both decisions are written into it now, with what each measured, and the only
+part built is the refusal the second one landed first. `examples/types/merge_*`
+pins what each of `tsc`, node, bun and this compiler does with the four forms.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
