@@ -612,6 +612,32 @@ members are resolved in the augmenting file's scope, which is where their names
 are written. An augmentation naming a module with no source here, or an
 interface that module does not declare, is refused naming which.
 
+## What is left, for whoever picks this up
+
+**Item 1 is the work.** It is decided and measured above and none of it is
+written: the compiler does not link sqlite, `SQLITE_DEFINES` has not moved to a
+file `build.rs` can `include!`, and no statement is prepared while compiling.
+Start at **The build change**, which is the expensive half and the one that
+decides whether the rest is a day or a week.
+
+**Item 2 is built and three things about it are deliberate refusals**, each
+named where a program hits it: an optional computed property, an accessor that
+is a coroutine, and an augmentation that adds an export. The first two are
+gaps somebody could close; the third is node's answer and should stay.
+
+**One laxness in item 2 goes the other way.** `tsc` types `this` on `Number` as
+the wrapper object and this compiler has no wrapper type, so `this * 2` inside
+a `Number.prototype` extension compiles here and is TS2362 there. Closing it
+means a wrapper type nothing else wants, so it is written down rather than
+fixed.
+
+**Three limits found while auditing this and belonging to nobody here.** Each
+was reproduced with ordinary code before being blamed on anything: `const out =
+[]` in an untyped `.js` needs an annotation, a tuple has no array methods so
+`[string, number]` has no `join`, and `new Map()` inside a generic body needs
+its type arguments written. All three are the same shape, a type inferred from
+use rather than from an annotation, and none is about extensions.
+
 ## Rejected already, so it is not re-litigated
 
 - **A prototype object at run time.** There is none, and adding one puts a
