@@ -816,9 +816,14 @@ interface that module does not declare, is refused naming which.
 a `.db` on disk is read only where that key names one. `src/loader.rs::tsconfig_types`
 already opens that file and walks its `extends` chain, so it is a key rather
 than a mechanism, and `src/infer/sql.rs::apply_sql` is where a session would
-take its statements from instead. What it needs deciding first is the key's
-name: `tsc` reports an unknown top-level key, and every example here is held to
-`tsc --strict`.
+take its statements from instead.
+
+The objection this paragraph used to carry does not survive being tried. It
+said the key's name needed deciding because `tsc` reports an unknown top-level
+key; measured, `tsc` 7.0.2 takes a `tsconfig.json` with a `"tsllvm": {
+"sqlSchema": "./schema.sql" }` beside `compilerOptions` and says nothing at
+all, exit 0. A namespaced top-level key is free, so what is left here is the
+reading and not a decision.
 
 **The three shapes item 1 declines are each a sentence and none is a gap.** A
 database the program did not create, a connection whose name leaves
