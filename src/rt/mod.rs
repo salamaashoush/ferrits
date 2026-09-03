@@ -170,6 +170,7 @@ mod gfx;
 mod http;
 mod http2;
 mod httpc;
+mod intl;
 mod iter;
 mod json;
 mod regex;
@@ -222,6 +223,7 @@ static TABLES: &[&[Rt]] = &[
     http::MEMBERS,
     http2::MEMBERS,
     httpc::MEMBERS,
+    intl::MEMBERS,
     iter::MEMBERS,
     json::MEMBERS,
     regex::MEMBERS,

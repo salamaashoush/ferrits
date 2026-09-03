@@ -550,6 +550,16 @@ impl<'a> Infer<'a> {
                 Some(self.class_key(local).cloned().unwrap_or_else(|| local.to_string()))
             }
             Expression::StaticMemberExpression(m) => {
+                // `new Intl.NumberFormat(...)`, where the class is a surface
+                // the table holds under a dotted name rather than something a
+                // module exports. What is not built under one is then the
+                // table's own refusal, naming it.
+                if let Expression::Identifier(ns) = &m.object {
+                    let dotted = format!("{}.{}", ns.name, m.property.name);
+                    if crate::api::has_surface(&dotted) {
+                        return Some(dotted);
+                    }
+                }
                 let dep = self.module_of(&m.object)?;
                 let prop = m.property.name.as_str().to_string();
                 let Dep::File(f) = dep else {
@@ -808,6 +818,21 @@ impl<'a> Infer<'a> {
                     return None;
                 }
                 return crate::api::surface_name(&format!("{}.{}", ns.name, m.property.name));
+            }
+            // `Intl.NumberFormat`, whose object is a surface in its own right
+            // *and* a namespace holding others. `Math` has members and nothing
+            // under it and `Temporal` has surfaces and nothing at it, so
+            // neither reaches here; `Intl` is the first with both.
+            //
+            // `prototype` is left out on purpose. `Array.prototype` is a
+            // surface under `Array` and is not a namespace anything is called
+            // on: reading it as one would turn `Array.prototype.slice(x)` from
+            // the error it is into a static call with no receiver.
+            if m.property.name != "prototype" {
+                let dotted = format!("{}.{}", ns.name, m.property.name);
+                if let Some(found) = crate::api::surface_name(&dotted) {
+                    return Some(found);
+                }
             }
         }
         let base = self.namespace_of(&m.object)?;

@@ -100,6 +100,7 @@ pub mod group;
 pub mod http;
 pub mod http2;
 pub mod httpc;
+pub mod intl;
 pub mod iter;
 pub mod json;
 pub mod math;

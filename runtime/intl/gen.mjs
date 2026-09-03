@@ -1,0 +1,367 @@
+// The locale data `Intl` formats from, written out as C.
+//
+//   node runtime/intl/gen.mjs        # writes runtime/intl/data.h
+//
+// **The source is node itself**, and that is the point rather than a shortcut.
+// The contract says the observable result is node's; every value here is read
+// back out of `Intl.NumberFormat.prototype.formatToParts`, so what this
+// compiler formats with is what node formats with, by construction. Reading
+// CLDR instead would put a second implementation of ICU's own resolution
+// between the data and the answer, which is where every engine that has tried
+// it has drifted. `NEXT-ICU.md` carries what that drift measures at: ICU4X 2.3
+// and node's ICU 78.3 agree on decimals and part company on 38 locales of 119
+// for dates.
+//
+// It runs by hand, like `just ledger`, and what it writes is committed. A
+// build reads the header and never node.
+//
+// The whole table is 81 distinct records over 862 locales, which is why there
+// is no slicing here and no `--icu` flag for numbers: every program that
+// formats one carries the world, and it costs about 25 KB that the linker
+// drops entirely from a program that does not.
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const OUT = path.join(HERE, "data.h");
+
+// The parts that are the number itself. Everything before the first and after
+// the last is the pattern's prefix and suffix, which is how CLDR writes a
+// percent sign, an Arabic letter mark, or the space Finnish puts before one.
+const NUMERIC = new Set([
+  "integer", "group", "decimal", "fraction",
+  "exponentSeparator", "exponentInteger", "exponentMinusSign",
+  "nan", "infinity",
+]);
+
+const SCRIPTS = [
+  "Latn", "Cyrl", "Arab", "Hans", "Hant", "Deva", "Guru", "Beng", "Ethi", "Grek",
+  "Hebr", "Thai", "Tibt", "Mymr", "Khmr", "Laoo", "Sinh", "Taml", "Telu", "Knda",
+  "Mlym", "Orya", "Gujr", "Armn", "Geor", "Jpan", "Kore", "Adlm", "Tfng", "Olck",
+  "Cans", "Cher", "Nkoo", "Java", "Mong", "Syrc", "Vaii", "Yiii", "Bugi", "Bali",
+];
+
+function alphabet() {
+  return "abcdefghijklmnopqrstuvwxyz".split("");
+}
+
+/// Every language subtag this node has any data for, two letters and three.
+function languages() {
+  const out = [];
+  const A = alphabet();
+  for (const a of A) {
+    for (const b of A) {
+      if (Intl.NumberFormat.supportedLocalesOf([a + b]).length) out.push(a + b);
+    }
+  }
+  for (const a of A) {
+    for (const b of A) {
+      for (const c of A) {
+        if (Intl.NumberFormat.supportedLocalesOf([a + b + c]).length) out.push(a + b + c);
+      }
+    }
+  }
+  return out;
+}
+
+/// The tags node actually holds data under, which is the set a lookup walks.
+///
+/// Found by asking rather than by listing: `resolvedOptions().locale` answers
+/// the tag ICU settled on, so the image of that map over a wide enough set of
+/// candidates is the set itself. The candidates are every language crossed
+/// with every two-letter region and the scripts CLDR uses.
+function available() {
+  const seen = new Set();
+  // Two letters and three digits, because both are regions: `es-419` is Latin
+  // America and writes numbers the way English does, and a candidate set of
+  // letters alone had never heard of it.
+  const regions = [];
+  for (const a of alphabet()) for (const b of alphabet()) regions.push((a + b).toUpperCase());
+  for (let n = 0; n < 1000; n++) regions.push(String(n).padStart(3, "0"));
+  const add = (tag) => {
+    try {
+      seen.add(new Intl.NumberFormat(tag).resolvedOptions().locale);
+    } catch {
+      // A tag node refuses is not one it has data under.
+    }
+  };
+  for (const l of languages()) {
+    add(l);
+    for (const r of regions) add(`${l}-${r}`);
+    for (const s of SCRIPTS) add(`${l}-${s}`);
+  }
+  return [...seen].sort();
+}
+
+function affixes(parts) {
+  let a = 0;
+  let b = parts.length - 1;
+  while (a < parts.length && !NUMERIC.has(parts[a].type)) a++;
+  while (b >= 0 && !NUMERIC.has(parts[b].type)) b--;
+  return [
+    parts.slice(0, a).map((p) => p.value).join(""),
+    parts.slice(b + 1).map((p) => p.value).join(""),
+  ];
+}
+
+const pick = (parts, type, or = "") => (parts.find((p) => p.type === type) ?? { value: or }).value;
+
+/// What one locale's numbers are made of.
+///
+/// The three affix pairs are the specification's three subpatterns: what wraps
+/// a positive number, a negative one, and a positive one the caller asked to
+/// see a sign on. Turkish writes `%26` and Finnish `26 %`, and both are this.
+function numbersOf(tag) {
+  const plain = new Intl.NumberFormat(tag);
+  const signed = new Intl.NumberFormat(tag, { signDisplay: "always" });
+  const percent = new Intl.NumberFormat(tag, { style: "percent" });
+  const percentSigned = new Intl.NumberFormat(tag, { style: "percent", signDisplay: "always" });
+  const scientific = new Intl.NumberFormat(tag, { notation: "scientific" }).formatToParts(-1.5e-7);
+  const sample = plain.formatToParts(-1234567.5);
+
+  // The grouping sizes, read off where the separators fall rather than
+  // declared: Hindi groups the top by two and the rest by three, and no option
+  // says so. Per style, because a percent pattern carries its own: `bn-IN`
+  // writes 12,34,567 as a number and 123,456,789% as a percent.
+  const sizesOf = (style) => {
+    const parts = new Intl.NumberFormat(tag, { style, useGrouping: "always" })
+      .formatToParts(style === "percent" ? 12345678.9 : 1234567890);
+    const out = [];
+    let run = 0;
+    for (const part of parts.slice().reverse()) {
+      if (part.type === "group") {
+        out.push(run);
+        run = 0;
+      } else if (part.type === "integer") {
+        run += [...part.value].length;
+      }
+    }
+    out.push(run);
+    return out;
+  };
+  // How many digits past the lowest group there have to be before one is
+  // written when nobody asked, which is CLDR's `minimumGroupingDigits`. Two
+  // for Polish and Bulgarian, which write 1000 rather than 1 000, one for
+  // English, and *three* for Ewe, which writes 12345.679 and groups nothing
+  // until six digits. Found by asking at each width rather than by testing
+  // one, which is what read `ee` as English.
+  const sizes = sizesOf("decimal");
+  const pctSizes = sizesOf("percent");
+  const minGroupOf = (style, primary) => {
+    if (primary === 0) return 1;
+    const f = new Intl.NumberFormat(tag, { style, useGrouping: "auto" });
+    for (let width = primary; width <= primary + 8; width++) {
+      const value = Number(`1e${width - 1 - (style === "percent" ? 2 : 0)}`);
+      if (f.formatToParts(value).some((p) => p.type === "group")) return width - primary;
+    }
+    // A locale that never groups at all, whatever the width.
+    return 99;
+  };
+
+  const bare = new Intl.NumberFormat(tag, { useGrouping: false });
+  return {
+    tag,
+    decimal: pick(sample, "decimal"),
+    group: pick(sample, "group"),
+    minus: pick(sample, "minusSign"),
+    plus: pick(signed.formatToParts(1), "plusSign"),
+    exponent: pick(scientific, "exponentSeparator"),
+    // Everything between the separator and the exponent's digits, which is the
+    // minus and whatever CLDR wraps it in: `ar` writes a left-to-right mark in
+    // front of it and `ks` writes one either side, both only where the
+    // exponent is negative.
+    expMinus: (() => {
+      const sep = scientific.findIndex((p) => p.type === "exponentSeparator");
+      const at = scientific.findIndex((p) => p.type === "exponentInteger");
+      return scientific.slice(sep + 1, at).map((p) => p.value).join("");
+    })(),
+    nan: pick(plain.formatToParts(NaN), "nan"),
+    infinity: pick(plain.formatToParts(Infinity), "infinity"),
+    // Zero first, so the string is indexed by the digit's own value.
+    digits: bare.format(0) + bare.format(123456789),
+    numbering: plain.resolvedOptions().numberingSystem,
+    primary: [sizes[0], pctSizes[0]],
+    secondary: [sizes[1] ?? sizes[0], pctSizes[1] ?? pctSizes[0]],
+    minGroup: [minGroupOf("decimal", sizes[0]), minGroupOf("percent", pctSizes[0])],
+    plainPositive: affixes(plain.formatToParts(1)),
+    plainNegative: affixes(plain.formatToParts(-1)),
+    plainSigned: affixes(signed.formatToParts(1)),
+    percentPositive: affixes(percent.formatToParts(1)),
+    percentNegative: affixes(percent.formatToParts(-1)),
+    percentSigned: affixes(percentSigned.formatToParts(1)),
+  };
+}
+
+/// The subtags whose canonical form is another subtag, which is what
+/// `Intl.getCanonicalLocales` applies and what a lookup has to apply first:
+/// `de-DD` is `de-DE` and finds German, and `de-DD` alone finds the root.
+function aliases() {
+  const language = [];
+  const region = [];
+  const canonical = (tag) => {
+    try {
+      return Intl.getCanonicalLocales(tag)[0];
+    } catch {
+      return tag;
+    }
+  };
+  for (const l of languages()) {
+    const c = canonical(l);
+    if (c !== l) language.push([l, c]);
+  }
+  const A = alphabet();
+  for (const a of A) {
+    for (const b of A) {
+      const r = (a + b).toUpperCase();
+      const c = canonical(`en-${r}`);
+      if (c !== `en-${r}`) region.push([r, c.slice(3)]);
+    }
+  }
+  for (let n = 0; n < 1000; n++) {
+    const r = String(n).padStart(3, "0");
+    const c = canonical(`en-${r}`);
+    if (c !== `en-${r}`) region.push([r, c.slice(3)]);
+  }
+  language.sort((x, y) => (x[0] < y[0] ? -1 : 1));
+  region.sort((x, y) => (x[0] < y[0] ? -1 : 1));
+  return { language, region };
+}
+
+/// A C string literal: escaped by code unit, so the file stays ASCII and a
+/// separator nobody can see is still visible in a diff.
+function cstr(s) {
+  let out = '"';
+  for (const b of Buffer.from(s, "utf8")) {
+    if (b === 0x22 || b === 0x5c) out += "\\" + String.fromCharCode(b);
+    else if (b >= 0x20 && b < 0x7f) out += String.fromCharCode(b);
+    else out += "\\" + b.toString(8).padStart(3, "0");
+  }
+  return out + '"';
+}
+
+function main() {
+  const tags = available();
+  const records = tags.map(numbersOf);
+  // One record per distinct set of values, and an index per tag pointing at
+  // it. 862 locales share 81 records, most of the world writing numbers the
+  // same way as somebody else.
+  const unique = [];
+  const byKey = new Map();
+  const index = [];
+  for (const r of records) {
+    const key = JSON.stringify({ ...r, tag: "" });
+    if (!byKey.has(key)) {
+      byKey.set(key, unique.length);
+      unique.push(r);
+    }
+    index.push(byKey.get(key));
+  }
+  const alias = aliases();
+
+  const out = [];
+  const w = (line = "") => out.push(line);
+  w("// @generated by runtime/intl/gen.mjs. Do not edit.");
+  w("//");
+  w(`// Read out of node ${process.version} through \`formatToParts\`, which is what`);
+  w("// makes it node's answer rather than a second reading of CLDR. Regenerate");
+  w("// with `just intl` after a node upgrade; a diff here is a locale whose");
+  w("// data changed between two ICU releases, and it is the only warning there");
+  w("// is that a program's output moved.");
+  w("//");
+  w(`// ICU ${process.versions.icu}, CLDR ${process.versions.cldr}, Unicode ${process.versions.unicode}.`);
+  w();
+  w("#ifndef TSI_INTL_DATA_H");
+  w("#define TSI_INTL_DATA_H");
+  w();
+  w("#include <stdint.h>");
+  w();
+  w("/// What wraps a number: the prefix and suffix of one of CLDR's three");
+  w("/// subpatterns.");
+  w("typedef struct {");
+  w("  const char *prefix;");
+  w("  const char *suffix;");
+  w("} TsiAffix;");
+  w();
+  w("/// One locale's numbers. `plain` and `percent` hold the positive, the");
+  w("/// negative and the signed-positive subpattern, in that order.");
+  w("typedef struct {");
+  w("  const char *decimal;");
+  w("  const char *group;");
+  w("  const char *minus;");
+  w("  const char *plus;");
+  w("  const char *exponent;");
+  w("  const char *exponent_minus;");
+  w("  const char *nan;");
+  w("  const char *infinity;");
+  w("  const char *digits;");
+  w("  const char *numbering;");
+  w("  TsiAffix plain[3];");
+  w("  TsiAffix percent[3];");
+  w("  /// Per style, decimal then percent: a percent pattern carries its own");
+  w("  /// grouping, and `bn-IN` is where the two differ.");
+  w("  uint8_t primary[2];");
+  w("  uint8_t secondary[2];");
+  w("  uint8_t min_group[2];");
+  w("} TsiNumbers;");
+  w();
+  w(`#define TSI_NUMBERS_COUNT ${unique.length}`);
+  w(`#define TSI_LOCALE_COUNT ${tags.length}`);
+  w();
+  w("static const TsiNumbers TSI_NUMBERS[TSI_NUMBERS_COUNT] = {");
+  for (const r of unique) {
+    const affix = (a) => `{${cstr(a[0])}, ${cstr(a[1])}}`;
+    w(`  { ${cstr(r.decimal)}, ${cstr(r.group)}, ${cstr(r.minus)}, ${cstr(r.plus)},`);
+    w(`    ${cstr(r.exponent)}, ${cstr(r.expMinus)}, ${cstr(r.nan)}, ${cstr(r.infinity)},`);
+    w(`    ${cstr(r.digits)}, ${cstr(r.numbering)},`);
+    w(`    {${affix(r.plainPositive)}, ${affix(r.plainNegative)}, ${affix(r.plainSigned)}},`);
+    w(`    {${affix(r.percentPositive)}, ${affix(r.percentNegative)}, ${affix(r.percentSigned)}},`);
+    w(`    {${r.primary.join(", ")}}, {${r.secondary.join(", ")}}, {${r.minGroup.join(", ")}} },`);
+  }
+  w("};");
+  w();
+  w("/// Every tag node holds data under, sorted, and which record each names.");
+  w("static const char *const TSI_LOCALE_TAG[TSI_LOCALE_COUNT] = {");
+  for (let i = 0; i < tags.length; i += 6) {
+    w("  " + tags.slice(i, i + 6).map(cstr).join(", ") + ",");
+  }
+  w("};");
+  w();
+  w("static const uint8_t TSI_LOCALE_NUMBERS[TSI_LOCALE_COUNT] = {");
+  for (let i = 0; i < index.length; i += 24) {
+    w("  " + index.slice(i, i + 24).join(", ") + ",");
+  }
+  w("};");
+  w();
+  w("/// The subtags whose canonical form is a different subtag, sorted by the");
+  w("/// one written. Both halves are what `Intl.getCanonicalLocales` applies.");
+  w("typedef struct {");
+  w("  const char *from;");
+  w("  const char *to;");
+  w("} TsiAlias;");
+  w();
+  w(`#define TSI_LANGUAGE_ALIAS_COUNT ${alias.language.length}`);
+  w(`#define TSI_REGION_ALIAS_COUNT ${alias.region.length}`);
+  w();
+  w("static const TsiAlias TSI_LANGUAGE_ALIAS[TSI_LANGUAGE_ALIAS_COUNT] = {");
+  for (const [from, to] of alias.language) w(`  {${cstr(from)}, ${cstr(to)}},`);
+  w("};");
+  w();
+  w("static const TsiAlias TSI_REGION_ALIAS[TSI_REGION_ALIAS_COUNT] = {");
+  for (const [from, to] of alias.region) w(`  {${cstr(from)}, ${cstr(to)}},`);
+  w("};");
+  w();
+  w("#endif");
+  w();
+
+  fs.writeFileSync(OUT, out.join("\n"));
+  const bytes = fs.statSync(OUT).size;
+  console.log(
+    `wrote ${path.relative(process.cwd(), OUT)}: ${tags.length} locales, `
+      + `${unique.length} records, ${alias.language.length + alias.region.length} aliases, `
+      + `${bytes} bytes`,
+  );
+}
+
+main();

@@ -230,7 +230,16 @@ impl<'a> Builder<'a> {
                 Some(Dep::File(f)) => self.a.exports[f as usize]
                     .get(m.property.name.as_str())
                     .and_then(|e| e.class.clone()),
-                _ => None,
+                // `new Intl.NumberFormat(...)`, whose class is a surface the
+                // table holds under a dotted name. The checker resolves it the
+                // same way; see `new_target`.
+                _ => match &m.object {
+                    Expression::Identifier(ns) => {
+                        let dotted = format!("{}.{}", ns.name, m.property.name);
+                        crate::api::has_surface(&dotted).then_some(dotted)
+                    }
+                    _ => None,
+                },
             },
             _ => None,
         };
@@ -901,6 +910,11 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "Intl.NumberFormat" {
+            let args = crate::build::lower::intl::number_format_args(self, n)?;
+            let rv = self.rt_call("ts_intl_number_new", args, Ty::NumberFormat, Repr::F64);
+            return Ok((rv, Ty::NumberFormat, Repr::F64));
         }
         if cname == "URL" || cname == "URLSearchParams" {
             let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };

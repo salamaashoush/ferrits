@@ -2517,6 +2517,38 @@ impl<'a> Infer<'a> {
             }
             return Ty::Database;
         }
+        // `new Intl.NumberFormat(locales, options)`. The locale may be any
+        // expression; the options have to be written at the call, which is
+        // where they are read and folded. See `src/build/lower/intl.rs`.
+        if cname == "Intl.NumberFormat" {
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                let ok = matches!(got.inner(), Ty::Str)
+                    || matches!(got.inner(), Ty::Array(e) if **e == Ty::Str);
+                if !ok {
+                    self.err(
+                        e.span(),
+                        format!(
+                            "`new Intl.NumberFormat` takes a locale tag or a list of them; this is a {}",
+                            self.a.show(&got)
+                        ),
+                    );
+                }
+            }
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.tc_expr(e, None);
+            }
+            if n.arguments.len() > 2 {
+                self.err(
+                    n.span,
+                    format!(
+                        "`new Intl.NumberFormat` takes a locale and options and was given {}",
+                        n.arguments.len()
+                    ),
+                );
+            }
+            return Ty::NumberFormat;
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let most = if cname == "URL" { 2 } else { 1 };
             for i in 0..most {

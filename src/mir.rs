@@ -1338,6 +1338,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Url
         | Ty::RawJson
         | Ty::SearchParams
+        | Ty::NumberFormat
         | Ty::Group(_)
         | Ty::Tuple(_) => true,
         // `number | undefined` is a pointer to a boxed double, so it is

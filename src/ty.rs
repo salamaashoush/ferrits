@@ -621,6 +621,15 @@ pub enum Ty {
     /// `Socket` and `Listener` are.
     Url,
     SearchParams,
+    /// `Intl.NumberFormat`, which is a locale and a set of digit options
+    /// settled once and read on every `format`.
+    ///
+    /// The options are read where they are written, so what this holds at run
+    /// time is thirteen small integers a caller folded: node negotiates the
+    /// locale and resolves the options on every construction, 3.3 microseconds
+    /// of it against 0.21 to format with the result, and that ratio is what
+    /// this type exists to change.
+    NumberFormat,
     /// What `JSON.rawJSON` answers: text `stringify` writes out verbatim,
     /// which is how a program round-trips a number too large for a double
     /// without losing digits.
@@ -1334,6 +1343,7 @@ impl Ty {
             | Ty::TextEncoderStream
             | Ty::Url
             | Ty::SearchParams
+            | Ty::NumberFormat
             | Ty::Controller
             | Ty::Http2Session
             | Ty::Http2Server
@@ -1475,6 +1485,7 @@ impl std::fmt::Display for Ty {
             Ty::TextDecoderStream => f.write_str("TextDecoderStream"),
             Ty::TextEncoderStream => f.write_str("TextEncoderStream"),
             Ty::Url => f.write_str("URL"),
+            Ty::NumberFormat => f.write_str("Intl.NumberFormat"),
             Ty::RawJson => f.write_str("RawJSON"),
             Ty::SearchParams => f.write_str("URLSearchParams"),
             Ty::Headers => f.write_str("Headers"),
@@ -1820,6 +1831,7 @@ pub static BUILTINS: &[Builtin] = &[
     // member a program calls.
     b(Ty::RawJson, None, ("ts_str_dup", "ts_str_drop"), "@ts_elem_str"),
     b(Ty::SearchParams, Some("URLSearchParams.prototype"), ("ts_params_dup", "ts_params_drop"), "@ts_elem_params"),
+    b(Ty::NumberFormat, Some("Intl.NumberFormat.prototype"), ("ts_intl_number_dup", "ts_intl_number_drop"), "@ts_elem_number_format"),
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     b(Ty::Signal, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),

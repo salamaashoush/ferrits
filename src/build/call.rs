@@ -2464,6 +2464,15 @@ impl<'a> Builder<'a> {
                 }
                 return crate::api::surface_name(&format!("{}.{}", ns.name, m.property.name));
             }
+            // `Intl.NumberFormat`, a surface in its own right and a namespace
+            // holding others. `prototype` is left out for the reason the
+            // checker's copy gives.
+            if m.property.name != "prototype" {
+                let dotted = format!("{}.{}", ns.name, m.property.name);
+                if let Some(found) = crate::api::surface_name(&dotted) {
+                    return Some(found);
+                }
+            }
         }
         let base = self.namespace_of(&m.object)?;
         crate::api::surface_name(&format!("{base}.{}", m.property.name))

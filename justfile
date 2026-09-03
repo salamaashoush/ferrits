@@ -69,6 +69,19 @@ types:
 ledger: build
     ./es/ledger.py
 
+# `Intl`'s locale data, read out of node through `formatToParts` and written as
+# C. Node is the source rather than CLDR on purpose: the contract says the
+# observable result is node's, so taking the data from node makes it node's by
+# construction instead of by a second reading of ICU's own resolution.
+# `NEXT-ICU.md` measures what that second reading costs.
+#
+# By hand, like `ledger`, and what it writes is committed: a build reads
+# `runtime/intl/data.h` and never node. Run it after a node upgrade, and read
+# the diff -- a changed line is a locale whose output moved.
+[doc("Regenerate Intl's locale table from node; writes runtime/intl/data.h")]
+intl:
+    node runtime/intl/gen.mjs
+
 # `conformance.sh` compares byte for byte, which a test runner cannot be held
 # to: every line it writes carries a duration and no two runs agree about
 # those. So `node:test` and `tsllvm test` are compared here instead, with the

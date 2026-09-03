@@ -520,6 +520,7 @@ macro_rules! t {
     ($r:expr, Channel<$inner:tt>) => { Ty::Channel(Box::new(t!($r, $inner))) };
     ($r:expr, TextEncoder) => { Ty::TextEncoder };
     ($r:expr, Url) => { Ty::Url };
+    ($r:expr, NumberFormat) => { Ty::NumberFormat };
     ($r:expr, RawJson) => { Ty::RawJson };
     ($r:expr, SearchParams) => { Ty::SearchParams };
     ($r:expr, RegExp) => { Ty::RegExp };

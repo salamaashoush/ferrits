@@ -1,0 +1,37 @@
+//! `Intl`, which is a locale table and a formatter over it.
+//!
+//! `runtime/intl/data.h` is 42 KB of constants read out of node by
+//! `runtime/intl/gen.mjs`, and a program that never writes `Intl` links none
+//! of it: `intl.c` is a translation unit of its own and the linker takes an
+//! archive member whole or not at all.
+
+use super::{Flag, Rt, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    // Thirteen arguments and twelve of them are constants the caller folded,
+    // the options being read where they are written. That is the type's whole
+    // reason for existing: what node does on every construction is done here
+    // once, at compile time.
+    rt(
+        "ts_intl_number_new",
+        "ptr",
+        &[
+            "ptr", "double", "double", "double", "double", "double", "double", "double",
+            "double", "double", "double", "double", "double",
+        ],
+        Flag::NONE,
+    ),
+    rt("ts_intl_number_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_number_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_number_format", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_intl_number_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_number_numbering", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The canonical spelling of a tag, and whether there is data under it.
+    // Both are about a locale rather than about a formatter, so neither takes
+    // one: `Intl.getCanonicalLocales` is a static and answers for a tag no
+    // constructor ever saw.
+    rt("ts_intl_canonical_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_canonical_many", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_supported_many", "ptr", &["ptr"], Flag::NONE),
+];
