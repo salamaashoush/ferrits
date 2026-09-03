@@ -53,7 +53,20 @@ impl<'a> Builder<'a> {
                         return Ok(self.compiled_regexp(i));
                     }
                 }
-                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Regex, Repr::F64))
+                // The pattern written back out, interned. Nothing that matches
+                // reads it, the matcher being code; what does is the printer,
+                // which has the operand and not the expression it came from.
+                // An interned literal is persistent and `Ty::Regex` is not
+                // counted, so carrying one costs nothing a placeholder did not.
+                let text = self
+                    .regex_at(e)
+                    .map(|i| {
+                        let re = &self.a.regexes[i as usize];
+                        format!("/{}/{}", re.source, re.flags.text())
+                    })
+                    .unwrap_or_default();
+                let i = self.intern(&text);
+                Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Regex, Repr::F64))
             }
             Expression::BooleanLiteral(b) => {
                 Ok((RValue::Use(Operand::Const(Const::Bool(b.value))), Ty::Bool, Repr::Int))

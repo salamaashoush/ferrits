@@ -30,6 +30,14 @@ pub struct Flags {
 }
 
 impl Flags {
+    /// Whether a pattern carrying these keeps `lastIndex`, which decides
+    /// whether a name bound to one can be the compiled matcher or has to be
+    /// the object. Both flags read that field and write it back; the other
+    /// three change what matches and nothing else.
+    pub fn stateful(&self) -> bool {
+        self.global || self.sticky
+    }
+
     /// The flags as a program reads them back, in the order the specification
     /// lists them, which is what `RegExp.prototype.flags` answers.
     pub fn text(&self) -> String {
@@ -135,6 +143,46 @@ pub struct Regex {
     /// How many capture groups, so the emitted matcher knows how many pairs of
     /// positions to keep.
     pub groups: u32,
+}
+
+/// Which accessor of a `RegExp` object a pattern written down answers for
+/// itself, and from what.
+///
+/// The name alone decides both, which is what lets the checker type the read
+/// with no pattern in hand and the builder fold it with one, off a single
+/// list. Before this, `const r = /ab+c/gi; r.source` was an error saying the
+/// member does not exist: the two types print the same and only the object
+/// has a surface, so nine built accessors were unreachable through the form
+/// nearly every program writes.
+///
+/// `lastIndex` reads zero because a pattern that moves one is never compiled:
+/// `Flags::stateful` sends `g` and `y` to the object instead. `unicode` and
+/// `hasIndices` read zero for a second reason, `u`, `v` and `d` being refused
+/// where a pattern is parsed.
+pub enum Accessor {
+    /// The pattern between the slashes.
+    Source,
+    /// The flags in the order a program reads them back.
+    FlagText,
+    /// One flag.
+    Flag(fn(&Flags) -> bool),
+    /// A number that is always zero.
+    Zero,
+}
+
+pub fn accessor(prop: &str) -> Option<Accessor> {
+    Some(match prop {
+        "source" => Accessor::Source,
+        "flags" => Accessor::FlagText,
+        "global" => Accessor::Flag(|f| f.global),
+        "ignoreCase" => Accessor::Flag(|f| f.ignore_case),
+        "multiline" => Accessor::Flag(|f| f.multiline),
+        "dotAll" => Accessor::Flag(|f| f.dot_all),
+        "sticky" => Accessor::Flag(|f| f.sticky),
+        "unicode" | "hasIndices" => Accessor::Flag(|_| false),
+        "lastIndex" => Accessor::Zero,
+        _ => return None,
+    })
 }
 
 pub fn parse(source: &str, flags: &str) -> Result<Regex, String> {

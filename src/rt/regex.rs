@@ -55,6 +55,7 @@ pub static MEMBERS: &[Rt] = &[
     rt("ts_regexp_test", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_regexp_search", "i64", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_regexp_source", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_regexp_to_str", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_flags", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_global", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_ignore_case", "i32", &["ptr"], Flag::NOUNWIND),

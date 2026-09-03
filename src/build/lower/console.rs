@@ -308,6 +308,22 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
+            // `/ab+c/gi`, which is one word rather than a list: node writes
+            // the pattern back out at every depth and never expands it.
+            Ty::RegExp => {
+                let s = self.rt_call("ts_regexp_to_str", vec![o], Ty::Str, Repr::F64);
+                let sv = self.materialise(s, Ty::Str, Repr::F64);
+                let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
+            // The same, for a pattern the builder compiled. There is no
+            // object to ask and nothing to ask it: the answer was decided
+            // where the pattern was written, and the operand a pattern carries
+            // is that answer already interned.
+            Ty::Regex => {
+                let rv = self.rt_call("ts_ins_word", vec![o], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
             Ty::Array(_) | Ty::MatchResult | Ty::TypedArray(_) => {
                 // A typed array walks as an array does, its payload being one
                 // and its elements a `number`. What it adds is the name and

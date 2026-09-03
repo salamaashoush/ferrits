@@ -350,6 +350,18 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // A pattern's own accessors, which are decided where it is written
+        // and so are constants. Reading one through the table instead would
+        // call `ts_regexp_source` on the receiver a compiled pattern has,
+        // which is `undefined`: there is no object under a pattern, and not
+        // building one is what a pattern is for.
+        if self.node_ty(m.object.node_id()).inner() == &Ty::Regex {
+            if let Some(i) = self.regex_at(&m.object) {
+                if let Some(out) = self.regex_prop(i, prop) {
+                    return Ok(out);
+                }
+            }
+        }
         let (orv, ot, or_) = self.expr(&m.object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         self.member_on((o, ot, or_), prop, node, m.span)

@@ -1422,7 +1422,15 @@ impl std::fmt::Display for Ty {
             Ty::BigInt => f.write_str("bigint"),
             Ty::ArrayBuffer => f.write_str("ArrayBuffer"),
             Ty::DataView => f.write_str("DataView"),
-            Ty::Regex | Ty::RegExp => f.write_str("RegExp"),
+            // The two are not one type and printing them as one made every
+            // message about the first unfollowable: `const r = /a/` answered
+            // "`RegExp` has no property `source`" while `const r: RegExp = /a/`
+            // read it. A pattern is what the builder compiled where it was
+            // written and a `RegExp` is the object over the same matcher, so
+            // they are named apart here and the annotation is what turns one
+            // into the other.
+            Ty::Regex => f.write_str("pattern"),
+            Ty::RegExp => f.write_str("RegExp"),
             Ty::WasmMemory => f.write_str("WebAssembly.Memory"),
             Ty::Wasi => f.write_str("WASI"),
             Ty::Readline => f.write_str("Interface"),

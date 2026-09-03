@@ -2631,6 +2631,19 @@ impl<'a> Infer<'a> {
             {
                 Ty::Num
             }
+            // A pattern's own accessors, which are constants the builder
+            // folds. `src/regex/mod.rs` decides which they are and what each
+            // reads, so this and the fold are one list: a name added to one
+            // half alone would type here and refuse to build.
+            (Ty::Regex, _) if crate::regex::accessor(prop).is_some() => {
+                match crate::regex::accessor(prop) {
+                    Some(crate::regex::Accessor::Source | crate::regex::Accessor::FlagText) => {
+                        Ty::Str
+                    }
+                    Some(crate::regex::Accessor::Flag(_)) => Ty::Bool,
+                    _ => Ty::Num,
+                }
+            }
             // A receiver an error has already been reported for. Saying so
             // again at every use is how one undefined name produced four
             // errors, three of them about the recovery type.

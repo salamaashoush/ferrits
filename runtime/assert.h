@@ -63,7 +63,6 @@ TsString *ts_assert_error_text(void *e);
 
 // `/source/flags` for a pattern built at run time, which is how it appears in
 // the message where the call did not write one down.
-TsString *ts_assert_regexp_text(void *rx);
 
 // `Object.is`, which is what `strictEqual` compares two numbers with: `NaN` is
 // equal to itself and `0` is not equal to `-0`. Both were measured against

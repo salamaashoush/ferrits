@@ -103,9 +103,10 @@ members! {
         // The `v` flag's own accessor, which the nine above do not cover.
         prop unicodeSets() -> Bool = Lower::Todo;
         // `/ab+c/gi` written back out, which is `source` and `flags` with the
-        // slashes between them and so is the one member here that needs
-        // nothing new.
-        fn toString() -> Str = Lower::Todo;
+        // slashes between them. The helper was `assert.throws`'s, matching a
+        // thrown error against a pattern; it is the member's now and the
+        // inspector prints one through it too.
+        fn toString() -> Str = Lower::Rt("ts_regexp_to_str", &[Arg::Recv]);
 
         // Annex B, and the one member here that could not work whatever was
         // built: it replaces the pattern of an existing regexp in place, and a

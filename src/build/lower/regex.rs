@@ -130,6 +130,40 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// One of a written-down pattern's accessors, folded.
+    ///
+    /// `src/regex/mod.rs` says which names are here and what each reads, so
+    /// this and the checker's arm for the same read are one list. What comes
+    /// back is a constant: the pattern and its flags are both known where the
+    /// pattern is written, and a compiled pattern has no object to read them
+    /// off at run time.
+    pub(in crate::build) fn regex_prop(
+        &mut self,
+        i: u32,
+        prop: &str,
+    ) -> Option<(RValue, Ty, Repr)> {
+        let a = crate::regex::accessor(prop)?;
+        let re = &self.a.regexes[i as usize];
+        let (text, flag) = match a {
+            crate::regex::Accessor::Source => (Some(re.source.clone()), None),
+            crate::regex::Accessor::FlagText => (Some(re.flags.text()), None),
+            crate::regex::Accessor::Flag(f) => (None, Some(f(&re.flags))),
+            crate::regex::Accessor::Zero => {
+                return Some((
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                    Ty::Num,
+                    Repr::Int,
+                ))
+            }
+        };
+        if let Some(t) = text {
+            let s = self.intern(&t);
+            return Some((RValue::Use(Operand::Const(Const::Str(s))), Ty::Str, Repr::Int));
+        }
+        let v = flag?;
+        Some((RValue::Use(Operand::Const(Const::Bool(v))), Ty::Bool, Repr::Int))
+    }
+
     /// A pattern's own member, or a string member given one.
     pub(in crate::build) fn regex_method(
         &mut self,

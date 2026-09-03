@@ -17,6 +17,7 @@
 // speed on and what a long subject makes the whole cost.
 
 #include "rt.h"
+#include "buf.h"
 #include "text.h"
 #include "regexp.h"
 #include "except.h"
@@ -1390,6 +1391,29 @@ TsString *ts_regexp_flags(TsRegExp *r) {
   ts_str_dup(r->flags_text);
   return r->flags_text;
 }
+// `/ab+c/gi` written back out, which is what `toString` answers and what the
+// inspector prints for one. `assert.throws` matches against it too, which is
+// where it was first written and why it used to live in `assert.c`.
+TsString *ts_regexp_to_str(TsRegExp *r) {
+  TsString *src = ts_regexp_source(r);
+  TsString *flags = ts_regexp_flags(r);
+  TsBuf b = {NULL, 0, 0};
+  tsi_buf_put(&b, "/", 1);
+  if (src) tsi_buf_put(&b, ts_str_flatten(src), (size_t)src->len);
+  tsi_buf_put(&b, "/", 1);
+  if (flags) tsi_buf_put(&b, ts_str_flatten(flags), (size_t)flags->len);
+  size_t n = b.len;
+  char *bytes = tsi_bump_k(n + 1, TS_K_STR_DATA);
+  memcpy(bytes, b.data, n);
+  bytes[n] = 0;
+  free(b.data);
+  ts_str_drop(src);
+  ts_str_drop(flags);
+  int64_t u16 = tsi_utf8_measure(bytes, n);
+  if (u16 < 0) u16 = (int64_t)n;
+  return tsi_str_known(bytes, (int64_t)n, u16);
+}
+
 // An array of patterns, and an array of match results, need the pair every
 // container walks its payload with.
 TS_ELEM_OPS(ts_elem_regexp, TsRegExp, ts_regexp_dup, ts_regexp_drop);

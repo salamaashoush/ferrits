@@ -66,6 +66,7 @@ int32_t ts_regexp_test(TsRegExp *r, TsString *subject);
 // The byte offset of the first match at or after `from`, or -1.
 int64_t ts_regexp_search(TsRegExp *r, TsString *subject);
 
+TsString *ts_regexp_to_str(TsRegExp *r);
 TsString *ts_regexp_source(TsRegExp *r);
 TsString *ts_regexp_flags(TsRegExp *r);
 int32_t ts_regexp_global(TsRegExp *r);

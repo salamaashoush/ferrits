@@ -840,7 +840,7 @@ impl<'a> Builder<'a> {
         match m {
             Matcher::Built(rx) => {
                 let s = self.rt_call(
-                    "ts_assert_regexp_text",
+                    "ts_regexp_to_str",
                     vec![rx.clone()],
                     Ty::Str,
                     Repr::F64,
@@ -886,7 +886,7 @@ impl<'a> Builder<'a> {
         match m {
             Matcher::Built(rx) => {
                 let s = self.rt_call(
-                    "ts_assert_regexp_text",
+                    "ts_regexp_to_str",
                     vec![rx.clone()],
                     Ty::Str,
                     Repr::F64,

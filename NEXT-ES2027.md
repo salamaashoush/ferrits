@@ -292,14 +292,19 @@ declared in. The checker and the builder each have their own copy of that walk
 and they have to agree, because a chain one accepts has to be a chain the other
 finds.
 
-**A regexp literal is one of two types that print the same.** `/ab+c/gi` with
-no annotation is `Ty::Regex`, a pattern the builder compiles where it is
-written; `Ty::RegExp` is one held in a variable, and only that one has a
-surface in the table. Both `Display` as `RegExp`, so `const r = /a/; r.source`
-answers "`RegExp` has no property `source`" while `const r: RegExp = /a/` reads
-it and matches node. Eleven built members looked missing because the ledger's
-probe wrote the first form. The probe is annotated now; a reader of an error
-message has no such fix, and making the two print differently would be a kindness.
+**A regexp literal is one of two things, and the flags decide which.** A
+pattern with no annotation is compiled where it is written and there is no
+object at run time; that is what makes `test` a direct call to the emitted
+matcher, measured at about half the object's cost. What it cannot do is keep
+`lastIndex`, and `g` and `y` are the two flags that need it, so a name bound to
+a pattern carrying either is the object instead. Before that split,
+`const e = /x/g; e.exec(s)` answered the first match forever and a `while` loop
+over the matches did not stop. The two also print apart now, `pattern` against
+`RegExp`: they used to print the same, so `const r = /a/; r.source` said the
+member does not exist while `const r: RegExp = /a/` read it, and eleven built
+members counted as missing because the ledger's probe wrote the first form. A
+compiled pattern's accessors fold, `src/regex/mod.rs`'s `accessor` being the
+one list the checker types them from and the builder folds them with.
 
 **A sum is compared by what its slot holds, in three places and not one.**
 Two of the five slots allocate per widening, so `const a: unknown = 5` and

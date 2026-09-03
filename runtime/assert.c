@@ -516,26 +516,6 @@ TsString *ts_assert_error_text(void *e) {
   return m;
 }
 
-TsString *ts_assert_regexp_text(void *rx) {
-  TsString *src = ts_regexp_source(rx);
-  TsString *flags = ts_regexp_flags(rx);
-  TsBuf b = {NULL, 0, 0};
-  tsi_buf_put(&b, "/", 1);
-  if (src) tsi_buf_put(&b, ts_str_flatten(src), (size_t)src->len);
-  tsi_buf_put(&b, "/", 1);
-  if (flags) tsi_buf_put(&b, ts_str_flatten(flags), (size_t)flags->len);
-  size_t n = b.len;
-  char *bytes = tsi_bump_k(n + 1, TS_K_STR_DATA);
-  memcpy(bytes, b.data, n);
-  bytes[n] = 0;
-  free(b.data);
-  ts_str_drop(src);
-  ts_str_drop(flags);
-  int64_t u16 = tsi_utf8_measure(bytes, n);
-  if (u16 < 0) u16 = (int64_t)n;
-  return tsi_str_known(bytes, (int64_t)n, u16);
-}
-
 int32_t ts_assert_num_is(double a, double b) {
   if (isnan(a) && isnan(b)) return 1;
   if (a == 0 && b == 0) return signbit(a) == signbit(b);

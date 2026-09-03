@@ -678,6 +678,12 @@ impl<'a> Builder<'a> {
             // the inspector part company: `String(10n)` is `"10"` and
             // `console.log(10n)` is `10n`.
             (Ty::BigInt, _) => "ts_bigint_to_str",
+            // A pattern's string form is the pattern written back out, which
+            // is what `toString` answers. A compiled one carries that already
+            // interned, so `String(/a/i)` is the literal and no object is
+            // built to ask.
+            (Ty::Regex, _) => return Ok(o),
+            (Ty::RegExp, _) => "ts_regexp_to_str",
             // A URL's string form is its `href`, which is what node answers
             // and what `pathToFileURL` is usually printed through.
             (Ty::Url, _) => "ts_url_href",

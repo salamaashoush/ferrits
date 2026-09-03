@@ -1773,6 +1773,7 @@ impl<'a> Infer<'a> {
                     Ty::Error
                 }
             };
+            let mut ty = ty;
             if ty == Ty::Void {
                 self.err(d.span, "cannot declare a variable of type void");
             }
@@ -1803,6 +1804,22 @@ impl<'a> Infer<'a> {
                         .then(|| d.init.as_ref().and_then(|e| self.regex_at(e)))
                         .flatten();
                     match bound {
+                        // `g` and `y` are the two flags that make a pattern
+                        // carry state: both read from `lastIndex` and both
+                        // write it back, which is what walks a subject one
+                        // match at a time. A compiled pattern has nowhere to
+                        // keep that, so `while ((m = re.exec(s)) !== null)`
+                        // answered the first match forever and `re.test(s)`
+                        // never moved off it. A name bound to one is the object
+                        // instead, which does keep it; a literal used where it
+                        // is written is a fresh object in node too, so its
+                        // `lastIndex` is always zero and it stays compiled.
+                        Some(i) if self.a.regexes[i as usize].flags.stateful() => {
+                            ty = Ty::RegExp;
+                            if let Some(e) = d.init.as_ref() {
+                                self.a.ty.insert(e.node_id(), Ty::RegExp);
+                            }
+                        }
                         Some(i) => {
                             self.a.regex_of.insert(s, i);
                         }
