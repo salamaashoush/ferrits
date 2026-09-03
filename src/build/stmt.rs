@@ -1668,36 +1668,52 @@ impl<'a> Builder<'a> {
             base,
             index: Box::new(Operand::Copy(Place::Local(idx))),
         });
+        // A typed array's element arrives in the representation its width asks
+        // for, whatever the whole program settled on for a `number` element
+        // elsewhere. That is an integer for every integer width, a double for
+        // the two float ones, and a counted object the load has to build for
+        // the `BigInt64Array` pair.
+        let (load, got, er) = match self.body.locals[base as usize].ty.inner() {
+            Ty::TypedArray(p) => {
+                let p = *p;
+                self.elem_after_load(p, load)
+            }
+            _ => {
+                let got = if elem.is_num() { Ty::Num } else { elem };
+                let er = self.elem_r(&got);
+                (load, got, er)
+            }
+        };
         let (load, got, er) = if awaited {
             // `for await` waits on each element in turn. The suspension is
             // inside the loop, so a body that parks here comes back to the
             // same turn, with the index in the frame like any other local
             // live across an `await`.
-            let inner = match elem.inner() {
-                Ty::Promise(t) => (**t).clone(),
-                other => other.clone(),
-            };
-            let p = self.into_temp(load, elem, Repr::F64);
-            let ir = self.elem_r(&inner);
-            let (rv, t, r) = self.await_value(p, inner, ir)?;
-            (rv, t, r)
-        } else {
-            // A typed array's element arrives in the representation its width
-            // asks for, whatever the whole program settled on for a `number`
-            // element elsewhere. That is an integer for every integer width, a
-            // double for the two float ones, and a counted object the load has
-            // to build for the `BigInt64Array` pair.
-            match self.body.locals[base as usize].ty.inner() {
-                Ty::TypedArray(p) => {
-                    let p = *p;
-                    self.elem_after_load(p, load)
+            //
+            // An element that is not a promise still suspends, and it is the
+            // common case: `for await` over an ordinary array. So it is
+            // wrapped in a resolved one first, exactly as an `await` of a
+            // plain value is, which is what keeps the body coming back on the
+            // next turn instead of running straight through. Handing the value
+            // to `ts_await_ready` unwrapped read a double as a promise, so a
+            // `number[]` did not verify and a `string[]` walked off a header
+            // that was never there.
+            let (p, ty, repr) = match got.inner() {
+                Ty::Promise(t) => {
+                    let inner = (**t).clone();
+                    let ir = self.elem_r(&inner);
+                    (self.materialise(load, got, er), inner, ir)
                 }
                 _ => {
-                    let got = if elem.is_num() { Ty::Num } else { elem };
-                    let er = self.elem_r(&got);
-                    (load, got, er)
+                    let v = self.materialise(load, got.clone(), er);
+                    let held = Ty::Promise(Box::new(got.clone()));
+                    let rv = self.resolved_promise(v, got.clone(), er, held.clone(), Repr::F64);
+                    (self.materialise(rv, held, Repr::F64), got, er)
                 }
-            }
+            };
+            self.await_value(p, ty, repr)?
+        } else {
+            (load, got, er)
         };
         match &bound {
             Some((item, var_ty, var_repr)) => {

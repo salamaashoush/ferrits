@@ -75,6 +75,15 @@ async function main(): Promise<void> {
     }
   }
 
+  // `for await` over an array of values wraps each element in a resolved
+  // promise to wait on it, so a turn here allocates one promise per element on
+  // top of the array itself, and the element's own reference goes into it.
+  for (let n = 0; n < turns; n++) {
+    for await (const v of ["e" + n, "f" + n]) {
+      seen += v.length;
+    }
+  }
+
   console.log("seen:", seen);
 }
 
