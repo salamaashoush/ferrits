@@ -35,6 +35,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // addon's pending exception becomes this compiler's own here, which is
     // why the wrappers are seeded into `mir::unwinding_bodies`.
     rt("ts_napi_call", "ptr", &["ptr", "i64", "ptr", "i64"], Flag::NONE),
+    rt("ts_napi_call_on", "ptr", &["ptr", "ptr", "i64", "ptr", "i64"], Flag::NONE),
     rt("ts_napi_construct", "ptr", &["ptr", "i64", "ptr", "i64"], Flag::NONE),
     rt("ts_napi_get", "ptr", &["ptr", "ptr", "i64"], Flag::NONE),
     rt("ts_napi_get_of", "ptr", &["ptr", "ptr", "i64"], Flag::NONE),

@@ -419,17 +419,41 @@ void *ts_napi_call(void *fn, int64_t argc, void **argv, int64_t mark) {
                       mark);
 }
 
-void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark) {
+void *ts_napi_call_on(void *fn, void *self, int64_t argc, void **argv,
+                      int64_t mark) {
+  return call_through(V(fn), argc, (const napi_value *)argv, self, NULL, mark);
+}
+
+// `new C(...)`, which both the compiler and an addon reach.
+//
+// The instance takes copies of the class's own members, which is what standing
+// in for a prototype chain costs: napi-rs declares an accessor per field and a
+// method per `#[napi]` function, and an instance that did not carry them would
+// answer `undefined` for every one.
+static void *construct(TsNapiVal *cls, int64_t argc, const napi_value *argv,
+                       int64_t mark) {
   TsNapiVal *self = fresh();
   self->tag = TS_NV_OBJECT;
   self->owns = 1;
   self->p = obj_new();
-  napi_value out =
-      call_through(V(cls), argc, (const napi_value *)argv, H(self), H(self), mark);
+  if (cls->tag == TS_NV_FUNCTION) {
+    for (TsNapiProp *p = ((TsNapiObj *)cls->p)->props; p; p = p->next) {
+      TsNapiProp *q = prop_set(self->p, p->key);
+      q->getter = p->getter;
+      q->setter = p->setter;
+      q->data = p->data;
+      val_retain_into(&q->value, &p->value);
+    }
+  }
+  napi_value out = call_through(cls, argc, argv, H(self), H(self), mark);
   // JavaScript's own rule, and what napi-rs relies on: a constructor answers
   // `this` unless it answered an object of its own.
   int32_t t = V(out)->tag;
   return (t == TS_NV_OBJECT || t == TS_NV_ARRAY) ? out : H(self);
+}
+
+void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark) {
+  return construct(V(cls), argc, (const napi_value *)argv, mark);
 }
 
 void *ts_napi_object(void) {

@@ -1,6 +1,6 @@
 // The same program for node, which is what the output is compared against.
 import { createRequire } from "node:module";
-const { add, shout, isEven, note, boom, describe, words, total } =
+const { add, shout, isEven, note, boom, describe, words, total, Rect } =
   createRequire(import.meta.url)(
   process.argv[2],
 );
@@ -23,3 +23,6 @@ console.log(s.area, s.summary, s.square);
 const w = words("alpha beta gamma");
 console.log(w.length, w.join("|"));
 console.log(total([1, 2, 3, 4.5]));
+const box = new Rect(3, 4);
+console.log(box.area, box.label);
+console.log(box.scaled(2.5), box.nameOf("box"));

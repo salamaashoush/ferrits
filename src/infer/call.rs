@@ -1482,6 +1482,41 @@ impl<'a> Infer<'a> {
                 None => return Ty::Num,
             },
         };
+        // An addon's class, which is constructed across the boundary: the
+        // class value is a property of the exports and `new` is a call through
+        // it, so none of the layout, the vtable or the instantiation list
+        // below applies.
+        if self.a.addon_classes.contains_key(&cname) {
+            let own = self.a.addon_classes.clone();
+            let params: Vec<Ty> = self
+                .a
+                .classes
+                .get(&cname)
+                .and_then(|ci| ci.ctor.clone())
+                .unwrap_or_default()
+                .iter()
+                .map(|p| crate::infer::decl::addon_ty(p, &own))
+                .collect();
+            let min = self.a.classes.get(&cname).map(|ci| ci.ctor_min).unwrap_or(0);
+            if n.arguments.len() < min || n.arguments.len() > params.len() {
+                self.err(
+                    n.span,
+                    format!(
+                        "`new {cname}` expects {}..{} argument(s), got {}",
+                        min,
+                        params.len(),
+                        n.arguments.len()
+                    ),
+                );
+            }
+            for (arg, want) in n.arguments.iter().zip(&params) {
+                if let Some(e) = arg.as_expression() {
+                    let got = self.tc_expr(e, Some(want));
+                    self.check_assign(e.span(), &got, want);
+                }
+            }
+            return Ty::Addon(cname);
+        }
         // Every construction site, for the analysis that turns a hierarchy
         // with one concrete member into a direct call.
         self.a.instantiated.insert(cname.clone());
@@ -4743,6 +4778,25 @@ impl<'a> Infer<'a> {
                 return if optional || make_opt { ft.ret.clone().opt() } else { ft.ret.clone() };
             }
 
+            // A method on an object the addon made, whose signature is its
+            // declaration's. The same call the wrapper for a free export is,
+            // with the receiver handed over as `this`.
+            if let Ty::Addon(cname) = &recv {
+                let cname = cname.clone();
+                let own = self.a.addon_classes.clone();
+                let Some(mut sig) =
+                    self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
+                else {
+                    self.err(m.span, format!("`{cname}` has no method `{prop}`"));
+                    return Ty::Num;
+                };
+                for p in sig.params.iter_mut() {
+                    *p = crate::infer::decl::addon_ty(p, &own);
+                }
+                sig.ret = crate::infer::decl::addon_ty(&sig.ret, &own);
+                let what = format!("`{cname}.{prop}`");
+                return self.tc_sig_call(c, &sig, &what);
+            }
             let Ty::Class(cname) = &recv else {
                 self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                     || format!("`{}` has no method `{prop}`", self.a.show(&recv))));

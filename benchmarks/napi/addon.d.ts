@@ -11,5 +11,13 @@ export interface Box { width: number; height: number; label: string }
 export interface Described { area: number; summary: string; square: boolean }
 export declare function describe(b: Box): Described
 
+export declare class Rect {
+  constructor(w: number, h: number)
+  get area(): number
+  get label(): string
+  scaled(k: number): number
+  nameOf(prefix: string): string
+}
+
 export declare function words(s: string): Array<string>
 export declare function total(ns: Array<number>): number

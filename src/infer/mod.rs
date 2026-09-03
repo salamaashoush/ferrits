@@ -852,9 +852,10 @@ pub struct Analysis {
     /// The addons themselves, so the emitter can write the registration and
     /// `main.rs` can hand each `.node` file to the linker.
     pub napi_addons: Vec<crate::loader::Addon>,
-    /// Every class key an addon's declarations export. A member read on one is
-    /// a call across the boundary rather than a load at an offset.
-    pub addon_classes: HashSet<String>,
+    /// Every class key an addon's declarations export, and which addon. A
+    /// member read on one is a call across the boundary rather than a load at
+    /// an offset, and `new` resolves the class value off that addon's exports.
+    pub addon_classes: HashMap<String, u32>,
     /// Every pattern the program writes, and which one each literal and each
     /// `const` bound to one is.
     ///

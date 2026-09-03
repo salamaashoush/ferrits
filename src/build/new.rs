@@ -258,6 +258,13 @@ impl<'a> Builder<'a> {
                 },
             },
         };
+        // An addon's class, constructed across the boundary: the class value
+        // is a property of its exports and `new` is a call through it. Before
+        // the layout arm below, because the declarations put it in `classes`
+        // too and what it is here is not a layout.
+        if self.a.addon_classes.contains_key(&cname) {
+            return crate::build::lower::napi::construct(self, &cname, n);
+        }
         // A class the program declared wins its name, exactly as it does in a
         // type annotation and in `tc_new`. The arms below are what a program
         // that declared none reaches.

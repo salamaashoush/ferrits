@@ -519,6 +519,23 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
             operand_names(&x.0, out);
             operand_names(&x.3, out);
         }
+        RValue::NapiInto(x) => operand_names(&x.0, out),
+        RValue::NapiExports(_) => {}
+        RValue::NapiNew(x) => {
+            operand_names(&x.0, out);
+            for a in &x.1 {
+                operand_names(a, out);
+            }
+            operand_names(&x.2, out);
+        }
+        RValue::NapiCall(x) => {
+            operand_names(&x.0, out);
+            operand_names(&x.1, out);
+            for a in &x.2 {
+                operand_names(a, out);
+            }
+            operand_names(&x.3, out);
+        }
         RValue::Binary(_, a, b) => {
             operand_names(a, out);
             operand_names(b, out);
@@ -975,6 +992,19 @@ pub enum RValue {
     /// same walk a wrapper's answer takes: the handle, the type, how it is
     /// held, and the scope to close if it throws.
     NapiFrom(Box<(Operand, crate::ty::Ty, crate::ty::Repr, Operand)>),
+    /// The other direction: a value of this compiler's, as a handle in the
+    /// open scope. The conversion is the same walk a wrapper's arguments take.
+    NapiInto(Box<(Operand, crate::ty::Ty, crate::ty::Repr)>),
+    /// A call through a handle, with a receiver and the arguments already
+    /// converted. `emit` writes the argument vector, which is an `alloca` and
+    /// so cannot be a runtime helper's variadic list.
+    NapiCall(Box<(Operand, Operand, Vec<Operand>, Operand)>),
+    /// `new C(...)` through a class value, which is the same argument vector
+    /// with the constructor protocol around it.
+    NapiNew(Box<(Operand, Vec<Operand>, Operand)>),
+    /// The exports object of one addon, which is a global the emitter wrote
+    /// and nothing else in the MIR can name.
+    NapiExports(u32),
     /// A value as raw bits. Map slots are one machine word whatever they hold,
     /// so a value goes in as its bit pattern and comes back out by the type the
     /// map was declared with.
@@ -1475,6 +1505,10 @@ impl std::fmt::Display for RValue {
             RValue::Use(o) => write!(f, "{o}"),
             RValue::FfiPool(sig) => write!(f, "ffi.pool({})", sig.symbol),
             RValue::NapiFrom(x) => write!(f, "napi.from({} as {})", x.0, x.1),
+            RValue::NapiInto(x) => write!(f, "napi.into({} as {})", x.0, x.1),
+            RValue::NapiCall(x) => write!(f, "napi.call({}, {} args)", x.0, x.2.len()),
+            RValue::NapiNew(x) => write!(f, "napi.new({}, {} args)", x.0, x.1.len()),
+            RValue::NapiExports(a) => write!(f, "napi.exports({a})"),
             RValue::Binary(op, a, b) => write!(f, "{a} {op:?} {b}"),
             RValue::Unary(op, a) => write!(f, "{op:?} {a}"),
             RValue::Cast { op, val } => write!(f, "{op:?}({val})"),

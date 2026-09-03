@@ -1827,6 +1827,32 @@ impl<'a> Emitter<'a> {
         out
     }
 
+    /// The argument vector a call across this boundary reads.
+    ///
+    /// An `alloca` in the frame, because what the addon walks through
+    /// `napi_get_cb_info` is this array: a runtime helper taking a variadic
+    /// list would have to copy it, and the arity is known here.
+    fn napi_argv(&mut self, args: &[String]) -> String {
+        use std::fmt::Write as _;
+        let n = args.len();
+        if n == 0 {
+            return "ptr null".to_string();
+        }
+        let v = self.t();
+        self.frame_allocas.push(format!("{v} = alloca [{n} x ptr]"));
+        for (i, a) in args.iter().enumerate() {
+            let p = self.t();
+            let mut line = String::new();
+            let _ = write!(
+                line,
+                "{p} = getelementptr inbounds [{n} x ptr], ptr {v}, i64 0, i64 {i}"
+            );
+            self.line(line);
+            self.line(format!("store ptr {a}, ptr {p}"));
+        }
+        format!("ptr {v}")
+    }
+
     /// A NUL-terminated constant, which is what the runtime reads a path and a
     /// name out of.
     fn napi_cstr(sym: &str, text: &str) -> String {
@@ -3985,6 +4011,57 @@ impl<'a> Emitter<'a> {
             // The same walk a wrapper's answer takes, emitted where a member
             // read is written. `%mark` there is a name the wrapper had and
             // this does not, so the scope's mark is an operand.
+            RValue::NapiInto(x) => {
+                let (v, _) = self.operand(b, &x.0);
+                let mut out = String::new();
+                let mut t = self.tmp as usize;
+                let r = self.napi_into(&mut out, &mut t, &v, &x.1, x.2);
+                self.tmp = t as u32;
+                self.body.push_str(&out);
+                (r, "ptr".to_string())
+            }
+            // The argument vector is an `alloca`, which no runtime helper can
+            // take a variadic list for: what the addon reads back through
+            // `napi_get_cb_info` is this array and nothing is copied into it.
+            RValue::NapiCall(x) => {
+                let (f, _) = self.operand(b, &x.0);
+                let (recv, _) = self.operand(b, &x.1);
+                let (mark, _) = self.operand(b, &x.3);
+                let args: Vec<String> =
+                    x.2.iter().map(|a| self.operand(b, a).0).collect();
+                let n = args.len();
+                let argv = self.napi_argv(&args);
+                self.rt_used("ts_napi_call_on");
+                let out = self.t();
+                self.call_line(
+                    &format!("{out} = "),
+                    &format!(
+                        "ptr @ts_napi_call_on(ptr {f}, ptr {recv}, i64 {n}, {argv}, i64 {mark})"
+                    ),
+                );
+                (out, "ptr".to_string())
+            }
+            RValue::NapiExports(a) => {
+                let v = self.t();
+                self.line(format!("{v} = load ptr, ptr @ts.napi.{a}.exports"));
+                (v, "ptr".to_string())
+            }
+            RValue::NapiNew(x) => {
+                let (cls, _) = self.operand(b, &x.0);
+                let (mark, _) = self.operand(b, &x.2);
+                let args: Vec<String> = x.1.iter().map(|a| self.operand(b, a).0).collect();
+                let argv = self.napi_argv(&args);
+                self.rt_used("ts_napi_construct");
+                let out = self.t();
+                self.call_line(
+                    &format!("{out} = "),
+                    &format!(
+                        "ptr @ts_napi_construct(ptr {cls}, i64 {}, {argv}, i64 {mark})",
+                        args.len()
+                    ),
+                );
+                (out, "ptr".to_string())
+            }
             RValue::NapiFrom(x) => {
                 let (handle, _) = self.operand(b, &x.0);
                 let (mark, _) = self.operand(b, &x.3);

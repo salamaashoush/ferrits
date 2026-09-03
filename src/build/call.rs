@@ -2633,6 +2633,12 @@ impl<'a> Builder<'a> {
         let base = ot.inner().widen_lits();
         let m_span = span;
 
+        // A method on an object the addon made, which is the same call its
+        // free exports are with the receiver handed over as `this`.
+        if let Ty::Addon(cname) = &base {
+            let cname = cname.clone();
+            return crate::build::lower::napi::method(self, recv, &cname, &prop, c, m_span);
+        }
         // A pattern's members and the string members that take one, which are
         // not in the table because what they lower to is the matcher emitted
         // for that pattern.

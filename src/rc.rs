@@ -260,6 +260,12 @@ fn produces_owned(rv: &RValue) -> bool {
         // allocated, an array it filled, or the addon's object with a count
         // taken on it. Every one of them is owned by whoever asked.
         | RValue::NapiFrom(_)
+        // A handle in the open scope, which the scope releases: nothing here
+        // owns it and nothing here gives it back.
+        | RValue::NapiInto(_)
+        | RValue::NapiCall(_)
+        | RValue::NapiNew(_)
+        | RValue::NapiExports(_)
         | RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
         | RValue::IsInstance { .. }
         // The member is still the sum's; reading it takes nothing, exactly as
@@ -405,6 +411,23 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         // handle belongs to the scope and the mark is a number.
         RValue::NapiFrom(x) => {
             op(&x.0);
+            op(&x.3);
+        }
+        RValue::NapiInto(x) => op(&x.0),
+        RValue::NapiExports(_) => {}
+        RValue::NapiNew(x) => {
+            op(&x.0);
+            for a in &x.1 {
+                op(a);
+            }
+            op(&x.2);
+        }
+        RValue::NapiCall(x) => {
+            op(&x.0);
+            op(&x.1);
+            for a in &x.2 {
+                op(a);
+            }
             op(&x.3);
         }
         RValue::Use(o)

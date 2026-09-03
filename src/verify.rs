@@ -206,6 +206,23 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
             check_operand(body, &x.0, n, at, p);
             check_operand(body, &x.3, n, at, p);
         }
+        RValue::NapiInto(x) => check_operand(body, &x.0, n, at, p),
+        RValue::NapiExports(_) => {}
+        RValue::NapiNew(x) => {
+            check_operand(body, &x.0, n, at, p);
+            for a in &x.1 {
+                check_operand(body, a, n, at, p);
+            }
+            check_operand(body, &x.2, n, at, p);
+        }
+        RValue::NapiCall(x) => {
+            check_operand(body, &x.0, n, at, p);
+            check_operand(body, &x.1, n, at, p);
+            for a in &x.2 {
+                check_operand(body, a, n, at, p);
+            }
+            check_operand(body, &x.3, n, at, p);
+        }
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)
@@ -368,6 +385,23 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         RValue::FfiPool(_) => {}
         RValue::NapiFrom(x) => {
             op(&x.0);
+            op(&x.3);
+        }
+        RValue::NapiInto(x) => op(&x.0),
+        RValue::NapiExports(_) => {}
+        RValue::NapiNew(x) => {
+            op(&x.0);
+            for a in &x.1 {
+                op(a);
+            }
+            op(&x.2);
+        }
+        RValue::NapiCall(x) => {
+            op(&x.0);
+            op(&x.1);
+            for a in &x.2 {
+                op(a);
+            }
             op(&x.3);
         }
         RValue::Use(o)

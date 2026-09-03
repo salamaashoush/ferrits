@@ -6980,11 +6980,11 @@ impl Infer<'_> {
             // tells one apart from a class the program wrote under the same
             // name: the first is an object across the boundary and the second
             // is a layout here.
-            let own: HashSet<String> = self.exports[a.dts as usize]
+            let own: HashMap<String, u32> = self.exports[a.dts as usize]
                 .values()
-                .filter_map(|e| e.class.clone())
+                .filter_map(|e| e.class.clone().map(|k| (k, a.id)))
                 .collect();
-            self.a.addon_classes.extend(own.iter().cloned());
+            self.a.addon_classes.extend(own.iter().map(|(k, v)| (k.clone(), *v)));
             for (name, key) in named {
                 let Some(mut sig) = self.a.fns.get(&key).cloned() else { continue };
                 // A class the addon's own declarations named is an object on
@@ -7125,11 +7125,11 @@ fn narrower(a: &Ty, b: &Ty) -> bool {
 /// `{ result: ParseResult }` and an `Array<Comment>` both carry one. Only a
 /// class declared in *this* addon's own file: a program's own class of the same
 /// name is its own layout and nothing to do with the boundary.
-pub fn addon_ty(t: &Ty, own: &HashSet<String>) -> Ty {
+pub fn addon_ty(t: &Ty, own: &HashMap<String, u32>) -> Ty {
     match t {
         Ty::Opt(inner, n) => Ty::Opt(Box::new(addon_ty(inner, own)), *n),
         Ty::Array(e) => Ty::Array(Box::new(addon_ty(e, own))),
-        Ty::Class(k) if own.contains(k) => Ty::Addon(k.clone()),
+        Ty::Class(k) if own.contains_key(k) => Ty::Addon(k.clone()),
         _ => t.clone(),
     }
 }

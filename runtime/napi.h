@@ -293,6 +293,8 @@ void *ts_napi_to_string(void *h, int64_t mark);
 // and the answer. A pending exception becomes this compiler's own throw here,
 // which is why the wrappers are seeded into `mir::unwinding_bodies`.
 void *ts_napi_call(void *fn, int64_t argc, void **argv, int64_t mark);
+// The same with a receiver, which is what a method on an addon's class is.
+void *ts_napi_call_on(void *fn, void *self, int64_t argc, void **argv, int64_t mark);
 // A property off a handle, which is a call wherever the addon declared an
 // accessor and a lookup otherwise.
 void *ts_napi_get(void *obj, const char *name, int64_t mark);

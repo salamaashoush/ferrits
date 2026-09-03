@@ -1,4 +1,5 @@
 #include <node_api.h>
+#include <stdlib.h>
 // A Node-API addon covering what the boundary carries today: a number in and
 // out, a string both ways, a boolean, a call that answers nothing, and a
 // throw. Built by plain clang against node's headers, with nothing this
@@ -102,6 +103,78 @@ static napi_value total(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// A class: a constructor, two accessors and two methods, which is the shape
+// napi-rs generates for every `#[napi]` type. What a program holds is the
+// object on the addon's side, and each member is that addon's own callback.
+typedef struct { double w, h; } Rect;
+
+static void rect_free(napi_env env, void *d, void *hint) {
+  (void)env;
+  (void)hint;
+  free(d);
+}
+
+static Rect *rect_of(napi_env env, napi_callback_info info, size_t *argc,
+                     napi_value *argv) {
+  napi_value self;
+  napi_get_cb_info(env, info, argc, argv, &self, NULL);
+  Rect *r = NULL;
+  napi_unwrap(env, self, (void **)&r);
+  return r;
+}
+
+static napi_value rect_ctor(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2], self;
+  napi_get_cb_info(env, info, &argc, argv, &self, NULL);
+  Rect *r = malloc(sizeof *r);
+  napi_get_value_double(env, argv[0], &r->w);
+  napi_get_value_double(env, argv[1], &r->h);
+  napi_wrap(env, self, r, rect_free, NULL, NULL);
+  return self;
+}
+
+static napi_value rect_area(napi_env env, napi_callback_info info) {
+  Rect *r = rect_of(env, info, NULL, NULL);
+  napi_value out;
+  napi_create_double(env, r->w * r->h, &out);
+  return out;
+}
+
+static napi_value rect_label(napi_env env, napi_callback_info info) {
+  Rect *r = rect_of(env, info, NULL, NULL);
+  char buf[64];
+  snprintf(buf, sizeof buf, "%gx%g", r->w, r->h);
+  napi_value out;
+  napi_create_string_utf8(env, buf, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
+static napi_value rect_scaled(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  Rect *r = rect_of(env, info, &argc, argv);
+  double k = 1;
+  napi_get_value_double(env, argv[0], &k);
+  napi_value out;
+  napi_create_double(env, r->w * r->h * k, &out);
+  return out;
+}
+
+static napi_value rect_named(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  Rect *r = rect_of(env, info, &argc, argv);
+  char pre[32] = "";
+  size_t n = 0;
+  napi_get_value_string_utf8(env, argv[0], pre, sizeof pre, &n);
+  char buf[96];
+  snprintf(buf, sizeof buf, "%s:%gx%g", pre, r->w, r->h);
+  napi_value out;
+  napi_create_string_utf8(env, buf, NAPI_AUTO_LENGTH, &out);
+  return out;
+}
+
 NAPI_MODULE_INIT() {
   napi_value f;
   napi_create_function(env, "add", NAPI_AUTO_LENGTH, add, NULL, &f);
@@ -120,5 +193,15 @@ NAPI_MODULE_INIT() {
   napi_set_named_property(env, exports, "words", f);
   napi_create_function(env, "total", NAPI_AUTO_LENGTH, total, NULL, &f);
   napi_set_named_property(env, exports, "total", f);
+
+  napi_property_descriptor members[] = {
+    { "area", NULL, NULL, rect_area, NULL, NULL, napi_default, NULL },
+    { "label", NULL, NULL, rect_label, NULL, NULL, napi_default, NULL },
+    { "scaled", NULL, rect_scaled, NULL, NULL, NULL, napi_default, NULL },
+    { "nameOf", NULL, rect_named, NULL, NULL, NULL, napi_default, NULL },
+  };
+  napi_value cls;
+  napi_define_class(env, "Rect", NAPI_AUTO_LENGTH, rect_ctor, NULL, 4, members, &cls);
+  napi_set_named_property(env, exports, "Rect", cls);
   return exports;
 }
