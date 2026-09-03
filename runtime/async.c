@@ -160,7 +160,10 @@ struct TsTask {
 
 typedef struct TsGroup TsGroup;
 
-[[noreturn]] static void throw_cancelled(TsTask *t);
+// What a task cancelled at a suspension point leaves for its handler.
+// `ts_await_value` is the only caller and raises it; the checked half beside
+// it branches on the flag instead.
+static void set_cancelled(TsTask *t);
 static void task_unbind(TsTask *t);
 static TsTask *group_owner(TsGroup *g);
 typedef struct TsSignal TsSignal;
@@ -1203,20 +1206,38 @@ int32_t ts_await_ready(TsPromise *p) {
 // very call and frees the value before the caller has read it out. Taking the
 // reference here, rather than leaving the caller to, is what makes the order
 // stop mattering. `produces_owned` says the same thing on the other side.
-uint64_t ts_await_value(TsPromise *p) {
+// The outcome of an `await`, reported rather than raised.
+//
+// A rejection crossing this frame is `_Unwind_RaiseException` and the
+// `_Unwind_Find_FDE` search under it, which `perf` puts at 40% of an `await`
+// that rejects, and the search is for a handler the compiler has already
+// found: `Term::Await` carries the pad it would unwind into. So a caller whose
+// handler is in its own frame asks for the outcome and branches, and what it
+// reads is `tsi_exc` and `tsi_exc_ops`, which is what the raise would have set
+// before it started looking.
+//
+// `*failed` is written on both paths, so a caller need not clear it first.
+uint64_t ts_await_value_or(TsPromise *p, int32_t *failed) {
   TsLoop *lp = cur_loop();
+  *failed = 0;
   // Every suspension point is a cancellation point, whether the promise had
   // settled or the task parked on it and was resumed.
   if (lp->cancel_armed && lp->cur_task
       && atomic_load_explicit(&lp->cur_task->cancelled, memory_order_relaxed)) {
-    throw_cancelled(lp->cur_task);
+    set_cancelled(lp->cur_task);
+    *failed = 1;
+    return 0;
   }
   p->handled = 1;
   if (p->state == 2) {
     // The promise keeps its own reference, so awaiting the same rejection
-    // twice throws a live value both times rather than a freed one the second.
+    // twice hands over a live value both times rather than a freed one the
+    // second.
     if (p->error_ops && p->error) p->error_ops->dup(p->error);
-    ts_throw(p->error, p->error_ops);
+    tsi_exc = p->error;
+    tsi_exc_ops = p->error_ops;
+    *failed = 1;
+    return 0;
   }
   if (p->value_ops && p->value) {
     void *raw;
@@ -1224,6 +1245,16 @@ uint64_t ts_await_value(TsPromise *p) {
     p->value_ops->dup(raw);
   }
   return p->value;
+}
+
+// The same, raising, which is what a frame with no handler of its own needs.
+// One body under both, so the two cannot come to disagree about what an
+// `await` of a rejection settles with.
+uint64_t ts_await_value(TsPromise *p) {
+  int32_t failed;
+  uint64_t v = ts_await_value_or(p, &failed);
+  if (failed) ts_throw(tsi_exc, tsi_exc_ops);
+  return v;
 }
 
 // `await` with no task to park, which is a module's top level, and the
@@ -2662,21 +2693,28 @@ static void task_cancel(TsTask *t, void *reason, const TsElemOps *ops) {
   for (TsTask *c = t->child_head; c; c = c->sibling_next) task_cancel(c, reason, ops);
 }
 
-// Raise what this task was cancelled with, at a suspension point.
-[[noreturn]] static void throw_cancelled(TsTask *t) {
+// What this task was cancelled with, left where a handler reads it.
+//
+// `tsi_exc` and `tsi_exc_ops` are what `ts_throw` sets before it raises, so a
+// caller that branches to its own handler instead sees the same two values.
+static void set_cancelled(TsTask *t) {
   void *v = t->cancel_reason;
   const TsElemOps *ops = t->cancel_reason_ops;
   if (v && ops) {
     // The task keeps its own reference: a task can reach more than one
     // suspension point inside a `finally`, and each throw needs a live value.
     ops->dup(v);
-    ts_throw(v, ops);
+    tsi_exc = v;
+    tsi_exc_ops = ops;
+    return;
   }
   const TsElemOps *o;
   void *e = cancellation_error(&o);
   if (!e) trap("a task was cancelled but the program declares no CancellationError");
-  ts_throw(e, o);
+  tsi_exc = e;
+  tsi_exc_ops = o;
 }
+
 
 // `new AbortController()`. The controller and its signal are one object: the
 // two are separate types to the compiler and the same eight bytes at run time,

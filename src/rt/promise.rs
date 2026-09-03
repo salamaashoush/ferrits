@@ -100,6 +100,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_clear_timeout", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The check queue. Registering and clearing call nothing back; running one
     // is the loop's own business and is not a helper the compiler names.
+    // The checked half of an `await`, whose failure is a flag rather than a
+    // raise. `rt::CHECKED` is the row that pairs it with `ts_await_value`.
+    rt("ts_await_value_or", "i64", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_set_immediate", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_clear_immediate", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_immediate_dup", "void", &["ptr"], Flag::NOUNWIND),

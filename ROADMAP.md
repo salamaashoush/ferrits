@@ -637,8 +637,21 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       and a `resume` needs the `_Unwind_Exception` a branch never allocated.
       A hundred thousand throws caught went from 28 ms to under one, and two
       million caught and read in the handler are 6 ms: 3 ns a throw against
-      bun's 171 and node's 1,677, on the row where bun led. `await` of a rejected promise still raises: `ts_await_value` is a C
-      frame and the exception has to cross it
+      bun's 171 and node's 1,677, on the row where bun led.
+
+      `await` of a rejected promise is the same question one rung down, and it
+      raised because `ts_await_value` is a C frame the exception had to cross.
+      The answer is a twin that reports rather than raises: it leaves the
+      failure in the same two globals and writes a flag through its last
+      argument, the caller tests that and branches, and one body under both
+      halves is what stops the two coming to disagree about what an `await` of
+      a rejection settles with. `rt::CHECKED` is the row that pairs them, so a
+      second helper of that shape is a row rather than a case in the emitter,
+      and `mir::fast_throw_pads` asks the same question of a call that it asks
+      of a throw. A hundred thousand rejections caught went from 35 ms to
+      under one, and three hundred thousand caught and read in the handler are
+      3 ms against bun's 67 and node's 447, which was the last row bun led.
+      `benchmarks/micro/throws.ts` and `awaitthrow.ts` are the two
 - [x] BL. A module-level binding written once is borrowed rather than counted.
       `draw.rect(RECTS[i], colour)` reads the singleton out of a global and
       the rectangle out of another, and each was dup'd to be passed and

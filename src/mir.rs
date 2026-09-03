@@ -634,10 +634,22 @@ pub fn pad_blocks(body: &Body) -> std::collections::BTreeSet<BlockId> {
 pub fn fast_throw_pads(body: &Body) -> std::collections::BTreeSet<BlockId> {
     let mut out = std::collections::BTreeSet::new();
     for b in &body.blocks {
-        if let Term::Throw { unwind: Some(u), .. } = &b.term {
-            if pad_catches(body, *u) {
-                out.insert(*u);
+        let u = match &b.term {
+            Term::Throw { unwind: Some(u), .. } => *u,
+            // A helper whose only failure is a raise it performs as its last
+            // act is the same question one rung down: `rt::CHECKED` is where a
+            // helper says so, and `await` of a rejected promise is the one
+            // that says it. The caller reads a flag and branches rather than
+            // paying for a search through a frame that is not its own.
+            Term::Call { func: Callee::Runtime(name), unwind: Some(u), .. }
+                if crate::rt::checked_twin(name).is_some() =>
+            {
+                *u
             }
+            _ => continue,
+        };
+        if pad_catches(body, u) {
+            out.insert(u);
         }
     }
     out

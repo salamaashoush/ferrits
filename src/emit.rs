@@ -1046,6 +1046,59 @@ impl<'a> Emitter<'a> {
         )
     }
 
+    /// A runtime helper that reports its failure instead of raising it.
+    ///
+    /// The shape is the `invoke`'s exactly, one branch further out: the
+    /// destination is written on the way through and not on the way to the
+    /// handler, because that is what an unwind edge does and what the release
+    /// pass measured. The flag's slot is an `alloca` in the entry block, so a
+    /// loop pays no allocation for it.
+    fn checked_call(
+        &mut self,
+        b: &Body,
+        twin: &'static str,
+        args: &[Operand],
+        dest: &Option<Place>,
+        ret: BlockId,
+        pad: BlockId,
+        want: Option<(Ty, Repr)>,
+    ) {
+        self.direct_throw_used = true;
+        self.rt_used(twin);
+        // The twin's own signature, so a second row in `rt::CHECKED` needs no
+        // second copy of these widths: the flag is its last parameter and the
+        // rest line up with what the raising half took.
+        let sig = crate::rt::find(twin).expect("a checked twin the runtime declares");
+        let flag = self.t();
+        self.frame_allocas.push(format!("{flag} = alloca i32"));
+        let mut vals: Vec<String> = Vec::new();
+        for (a, ll) in args.iter().zip(sig.params) {
+            let (v, _) = self.operand(b, a);
+            vals.push(format!("{ll} {v}"));
+        }
+        vals.push(format!("ptr {flag}"));
+        let v = self.t();
+        self.line(format!("{v} = call {} @{twin}({})", sig.ret, vals.join(", ")));
+        let bad = self.t();
+        self.line(format!("{bad} = load i32, ptr {flag}"));
+        let cond = self.t();
+        self.line(format!("{cond} = icmp ne i32 {bad}, 0"));
+        let ok = self.cont_label();
+        self.line(format!(
+            "br i1 {cond}, label %{}.body, label %{ok}",
+            label(pad)
+        ));
+        let _ = writeln!(self.body, "{ok}:");
+        if let Some(d) = dest {
+            if let Some((ty, repr)) = want {
+                let w = ty.ll_repr(repr).to_string();
+                let coerced = self.coerce(&v, sig.ret, &w);
+                self.store(b, d, &coerced, &w);
+            }
+        }
+        self.line(format!("br label %{}", label(ret)));
+    }
+
     /// The instruction that opens a block the unwinder enters.
     ///
     /// `cleanup` releases what this frame held and lets the exception carry
@@ -5597,6 +5650,18 @@ impl<'a> Emitter<'a> {
             }
             Term::Call { func, args, dest, ret, unwind } => {
                 let want = dest.as_ref().and_then(|d| place_ty(b, d));
+                // A helper whose failure is a flag rather than a raise, where
+                // the handler is in this same frame. `rt::CHECKED` is the
+                // pairing and `mir::fast_throw_pads` is what agreed the pad
+                // would be written in two halves for it.
+                if let (Callee::Runtime(name), Some(u)) = (func, unwind) {
+                    if self.fast_pads.contains(u) {
+                        if let Some(twin) = crate::rt::checked_twin(name) {
+                            self.checked_call(b, twin, args, dest, *ret, *u, want);
+                            return;
+                        }
+                    }
+                }
                 if let Some(u) = unwind {
                     let cont = self.cont_label();
                     self.invoke = Some((cont, label(*u)));
