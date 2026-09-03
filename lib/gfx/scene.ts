@@ -222,7 +222,13 @@ export class Model {
   get bounds(): T.BoundingBox { return models.getModelBoundingBox(this.raw); }
   mesh(index: number): Mesh { return new Mesh(models.getModelMeshesAt(this.raw, index)); }
 
-  draw(at: Vector3, opts: DrawModelOptions = {}): void {
+  draw(at: Vector3, opts?: DrawModelOptions): void {
+    // The call with no options, which is nearly every one. See
+    // `Texture.draw` in `./assets.ts` for what the general path costs.
+    if (opts === undefined) {
+      models.drawModel(this.raw, at, 1, WHITE);
+      return;
+    }
     const tint = opts.tint ?? WHITE;
     if (opts.rotation !== undefined) {
       models.drawModelEx(this.raw, at, opts.axis ?? new Vector3(0, 1, 0),
@@ -232,7 +238,11 @@ export class Model {
     models.drawModel(this.raw, at, opts.scale ?? 1, tint);
   }
 
-  drawWires(at: Vector3, opts: DrawModelOptions = {}): void {
+  drawWires(at: Vector3, opts?: DrawModelOptions): void {
+    if (opts === undefined) {
+      models.drawModelWires(this.raw, at, 1, WHITE);
+      return;
+    }
     models.drawModelWires(this.raw, at, opts.scale ?? 1, opts.tint ?? WHITE);
   }
 
