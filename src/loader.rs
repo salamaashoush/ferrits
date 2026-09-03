@@ -629,11 +629,11 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         // it is added before the written specifiers are walked so that the
         // module is in place by the time anything asks for it.
         for name in globals_used(&l.units[id as usize].semantic) {
-            let key = crate::api::global_library_key(&name);
+            let key = crate::api::global_library_key(name);
             if l.units[id as usize].dep(&key).is_some() {
                 continue;
             }
-            let Some(rel) = crate::api::global_library(&name) else { continue };
+            let Some(rel) = crate::api::global_library(name) else { continue };
             let path = crate::runtime_dir().join(rel);
             if let Some(f) = l.add(&path, None) {
                 l.units[id as usize].deps.push((key.clone(), Dep::File(f)));

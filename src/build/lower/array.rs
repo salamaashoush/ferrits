@@ -1293,10 +1293,9 @@ impl<'a> Builder<'a> {
             return err(self.file, cx.span, "`Array.fromAsync` answers with a promise");
         };
         let out_ty = *out_ty;
-        let Ty::Array(elem) = out_ty.inner().clone() else {
+        if !matches!(out_ty.inner(), Ty::Array(_)) {
             return err(self.file, cx.span, "`Array.fromAsync` answers with an array");
-        };
-        let elem = *elem;
+        }
         let Some(se) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
             return err(self.file, cx.span, "`Array.fromAsync` needs a source to drain");
         };
@@ -1325,15 +1324,8 @@ impl<'a> Builder<'a> {
 
         let map_ty = mapper.as_ref().map(|(_, t, r)| (t.clone(), *r));
         let saved = self.swap_out();
-        let built = self.from_async_body(
-            &name,
-            frame,
-            (&src_ty, src_repr),
-            map_ty,
-            &elem,
-            &out_ty,
-            cx.span,
-        );
+        let built =
+            self.from_async_body(&name, frame, (&src_ty, src_repr), map_ty, &out_ty, cx.span);
         self.swap_in(saved);
         self.extra.push(built?);
 
@@ -1375,18 +1367,20 @@ impl<'a> Builder<'a> {
     }
 
     /// The drain itself: one value per turn, appended as it arrives.
-    #[allow(clippy::too_many_arguments)]
     fn from_async_body(
         &mut self,
         name: &str,
         frame: u32,
         src: (&Ty, Repr),
         map: Option<(Ty, Repr)>,
-        elem: &Ty,
         out_ty: &Ty,
         span: Span,
     ) -> R<Body> {
         let (src_ty, src_repr) = src;
+        let Ty::Array(elem) = out_ty.inner().clone() else {
+            return err(self.file, span, "`Array.fromAsync` answers with an array");
+        };
+        let elem = &*elem;
         self.body = Body::new(format!("{name}.body"), (out_ty.clone(), Repr::F64));
         self.body.is_async = true;
         self.body.coroutine = Some(Coroutine { frame, param_lls: vec!["ptr"], state_slot: None });
