@@ -19,7 +19,16 @@
 // `@types/node` lists only `float`, `f32`, `double` and `f64`, and a program
 // this compiler accepts that `tsc` rejects is a bug in the same way the
 // reverse is.
-import { dlopen } from "node:ffi";
+import {
+  DynamicLibrary,
+  dlopen,
+  exportString,
+  getInt32,
+  getUint8,
+  setUint8,
+  toBuffer,
+  toString,
+} from "node:ffi";
 
 const { lib, functions } = dlopen(null, {
   abs: { arguments: ["int32"], return: "int32" },
@@ -48,5 +57,56 @@ console.log(functions.isalpha(97) !== 0, functions.isalpha(48) !== 0);
 let total = 0;
 for (let i = -1000; i < 1000; i++) total += functions.abs(i);
 console.log("sum of |i| over [-1000, 1000):", total);
+
+// The handle on its own, which is `dlopen` without the definitions: the
+// symbols are resolved by name afterwards and the signature is read at each
+// of those calls instead.
+const image = new DynamicLibrary(null);
+const c = image.getFunctions({
+  malloc: { arguments: ["u64"], return: "pointer" },
+  free: { arguments: ["pointer"], return: "void" },
+  strlen: { arguments: ["pointer"], return: "u64" },
+  qsort: { arguments: ["pointer", "u64", "u64", "pointer"], return: "void" },
+});
+const one = image.getFunction("abs", { arguments: ["i32"], return: "i32" });
+console.log("one at a time:", one(-11));
+console.log("an address is a bigint:", typeof image.getSymbol("abs"));
+
+// Reading and writing through an address. A `pointer` crosses as a `bigint`
+// and this is what it points at; nothing here checks anything and node checks
+// nothing either, the address having come from C.
+// A `pointer` answer is `bigint | null`, because `malloc` can fail: node's own
+// declaration says so and a program that has to check gets a type that makes
+// it.
+const at = c.malloc(32n);
+if (at === null) throw new Error("out of memory");
+exportString("hello", at, 32);
+console.log("strlen agrees:", c.strlen(at));
+console.log("read back:", toString(at));
+setUint8(at, 0, 74);
+console.log("after a write:", toString(at), "first byte", getUint8(at, 0));
+console.log("the same four bytes as an i32:", getInt32(at, 0));
+console.log("copied out:", toBuffer(at, 5).length);
+
+// A TypeScript closure C calls. There is no `void *` on this side of the
+// boundary for the environment, so the thunk's own identity carries it: the
+// compiler writes a fixed set per signature, each knowing its slot, and
+// registering takes the next free one. libffi writes one at run time instead
+// and needs memory that is both writable and executable to do it.
+let comparisons = 0;
+// The signature first, which is the order node's own declarations spell. Its
+// runtime takes either, so this does too.
+const compare = image.registerCallback(
+  { arguments: ["pointer", "pointer"], return: "i32" },
+  (): number => {
+    comparisons++;
+    return 0;
+  },
+);
+c.qsort(at, 4n, 4n, compare);
+console.log("the comparator ran:", comparisons > 0);
+image.unregisterCallback(compare);
+c.free(at);
+image.close();
 
 lib.close();

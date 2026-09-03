@@ -511,6 +511,10 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
         | RValue::ToBits(o) | RValue::FromBits(o, _) | RValue::UnionIndex(o)
         | RValue::SumTag(o) | RValue::DescWord(o) | RValue::DescId(o)
         | RValue::IfaceData(o) => operand_names(o, out),
+        // The pool is emitted rather than called, so nothing here names a
+        // body: the thunks are the emitter's own and reach the closure
+        // through a slot rather than through a symbol this pass can see.
+        RValue::FfiPool(_) => {}
         RValue::Binary(_, a, b) => {
             operand_names(a, out);
             operand_names(b, out);
@@ -949,6 +953,18 @@ pub enum RValue {
     /// Reading a boxed option back, as the type that went in. Only valid where
     /// the null case has already been excluded.
     Unbox(Operand, Ty),
+    /// The pool of C-ABI thunks for one signature, as a pointer to its
+    /// descriptor.
+    ///
+    /// A C callback is one word and a closure here is two, so something has to
+    /// carry the second. Where the C API has a `void *` of its own there is
+    /// nowhere better to put it and `node:sqlite` does exactly that; where it
+    /// has none, which is every `registerCallback`, the only place left is the
+    /// thunk's own identity. So the emitter writes a fixed set of them per
+    /// signature, each knowing its own index, and registering takes the next
+    /// free one. libffi builds one at run time instead and needs memory that
+    /// is both writable and executable to do it.
+    FfiPool(Box<crate::ty::ForeignSig>),
     /// A value as raw bits. Map slots are one machine word whatever they hold,
     /// so a value goes in as its bit pattern and comes back out by the type the
     /// map was declared with.
@@ -1441,6 +1457,7 @@ impl std::fmt::Display for RValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RValue::Use(o) => write!(f, "{o}"),
+            RValue::FfiPool(sig) => write!(f, "ffi.pool({})", sig.symbol),
             RValue::Binary(op, a, b) => write!(f, "{a} {op:?} {b}"),
             RValue::Unary(op, a) => write!(f, "{op:?} {a}"),
             RValue::Cast { op, val } => write!(f, "{op:?}({val})"),

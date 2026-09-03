@@ -1714,6 +1714,18 @@ impl CType {
         }
     }
 
+    /// The LLVM type a value of it crosses the closure ABI as, which is not
+    /// the same as the C one: every number is a double there, a boolean is an
+    /// `i1`, and a 64-bit width is a `bigint` and so a pointer.
+    pub fn ts_ll(self) -> &'static str {
+        match self {
+            CType::Void => "void",
+            CType::Bool => "i1",
+            CType::I64 | CType::U64 | CType::Pointer => "ptr",
+            _ => "double",
+        }
+    }
+
     /// Which machine form a value of it is held in here.
     ///
     /// It matters more than it looks. An accumulator over an `int32` return
@@ -1740,6 +1752,19 @@ impl CType {
             CType::I64 | CType::U64 | CType::Pointer => Ty::BigInt,
             CType::Bool => Ty::Bool,
             _ => Ty::Num,
+        }
+    }
+
+    /// The same in return position, where a `pointer` may be null.
+    ///
+    /// Node's own declaration says `bigint | null` there and it is right to:
+    /// `malloc` can fail, and a program that has to check gets a type that
+    /// makes it. In argument position it stays a `bigint`, an address being
+    /// something the program already has.
+    pub fn ts_ret(self) -> Ty {
+        match self {
+            CType::Pointer => Ty::BigInt.opt_with(Nullish::NULL),
+            other => other.ts(),
         }
     }
 }

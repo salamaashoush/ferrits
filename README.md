@@ -479,6 +479,13 @@ the pieces a first example needed:
   billion of them. A signature this compiler cannot read is a compile error
   naming it, which is what makes that safe: there is no cif to fall back to.
 
+  A callback goes the same way. `registerCallback` hands C a bare function
+  pointer with nowhere to put a closure's environment, so the thunks are
+  written while compiling, sixteen per signature, each knowing its own slot;
+  libffi writes one at run time and needs memory that is both writable and
+  executable to do it. libc's `qsort` sorting through a TypeScript comparator
+  is `examples/conformance/ffi.ts`.
+
 ## The terminal
 
 `import { Terminal, Block, List } from "tsllvm:tui/widgets"` is a TUI with

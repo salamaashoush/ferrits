@@ -17,10 +17,9 @@ use super::*;
 use crate::ty::{CType, ForeignSig};
 use oxc_ast::ast::{Expression, ObjectPropertyKind};
 
-const RUNTIME: &str = "this reads or writes memory through an address, which a \
-                       program here has no pointer type to hold";
-const CALLBACK: &str = "a TypeScript closure called from C needs a thunk this \
-                        compiler does not emit yet";
+const CALLBACK: &str = "the loop a C callback would be posted to, which a \
+                        callback here does not need: a thunk runs the closure on \
+                        the thread that called it, which is node's own rule too";
 
 members! {
     "ffi" {
@@ -35,44 +34,81 @@ members! {
         prop suffix() -> Str = Lower::Value("ts_ffi_suffix");
 
         // Declared and not built. Each of the three groups says why.
-        fn dlsym(Library, Str) -> BigInt = Lower::Todo;
-        fn registerCallback(Str) -> BigInt = Lower::Refused(CALLBACK);
-        fn unregisterCallback(BigInt) -> Void = Lower::Refused(CALLBACK);
+        fn dlsym(Library, Str) -> BigInt =
+            Lower::Custom(crate::build::lower::ffi::dlsym);
+        // Reading and writing through an address. The member's own name says
+        // which width and which sign, so the helper is settled here rather
+        // than by anything at run time, and the two 64-bit ones cross as a
+        // `bigint` for the reason every other `int64` does.
+        fn getInt8(BigInt, Num) -> Num =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn getUint8(BigInt, Num) -> Num =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn getInt16(BigInt, Num) -> Num =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn getUint16(BigInt, Num) -> Num =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn getInt32(BigInt, Num) -> Num =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn getUint32(BigInt, Num) -> Num =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn getInt64(BigInt, Num) -> BigInt =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn getUint64(BigInt, Num) -> BigInt =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn getFloat32(BigInt, Num) -> Num =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn getFloat64(BigInt, Num) -> Num =
+            Lower::Custom(crate::build::lower::ffi::peek);
+        fn setInt8(BigInt, Num, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
+        fn setUint8(BigInt, Num, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
+        fn setInt16(BigInt, Num, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
+        fn setUint16(BigInt, Num, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
+        fn setInt32(BigInt, Num, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
+        fn setUint32(BigInt, Num, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
+        fn setInt64(BigInt, Num, BigInt) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
+        fn setUint64(BigInt, Num, BigInt) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
+        fn setFloat32(BigInt, Num, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
+        fn setFloat64(BigInt, Num, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::poke);
 
-        // The accessors over a raw address, which a program here cannot hold:
-        // what crosses as a `pointer` is a `bigint`, and reading through one
-        // is a load this compiler has no type to check.
-        fn getInt8(BigInt, Num) -> Num = Lower::Refused(RUNTIME);
-        fn getUint8(BigInt, Num) -> Num = Lower::Refused(RUNTIME);
-        fn getInt16(BigInt, Num) -> Num = Lower::Refused(RUNTIME);
-        fn getUint16(BigInt, Num) -> Num = Lower::Refused(RUNTIME);
-        fn getInt32(BigInt, Num) -> Num = Lower::Refused(RUNTIME);
-        fn getUint32(BigInt, Num) -> Num = Lower::Refused(RUNTIME);
-        fn getInt64(BigInt, Num) -> BigInt = Lower::Refused(RUNTIME);
-        fn getUint64(BigInt, Num) -> BigInt = Lower::Refused(RUNTIME);
-        fn getFloat32(BigInt, Num) -> Num = Lower::Refused(RUNTIME);
-        fn getFloat64(BigInt, Num) -> Num = Lower::Refused(RUNTIME);
-        fn setInt8(BigInt, Num, Num) -> Void = Lower::Refused(RUNTIME);
-        fn setUint8(BigInt, Num, Num) -> Void = Lower::Refused(RUNTIME);
-        fn setInt16(BigInt, Num, Num) -> Void = Lower::Refused(RUNTIME);
-        fn setUint16(BigInt, Num, Num) -> Void = Lower::Refused(RUNTIME);
-        fn setInt32(BigInt, Num, Num) -> Void = Lower::Refused(RUNTIME);
-        fn setUint32(BigInt, Num, Num) -> Void = Lower::Refused(RUNTIME);
-        fn setInt64(BigInt, Num, BigInt) -> Void = Lower::Refused(RUNTIME);
-        fn setUint64(BigInt, Num, BigInt) -> Void = Lower::Refused(RUNTIME);
-        fn setFloat32(BigInt, Num, Num) -> Void = Lower::Refused(RUNTIME);
-        fn setFloat64(BigInt, Num, Num) -> Void = Lower::Refused(RUNTIME);
-
-        // Handing this runtime's own memory to C, and taking C's back. Each
-        // is an address a program cannot hold, for the reason above.
-        fn exportArrayBuffer(ArrayBuffer) -> BigInt = Lower::Refused(RUNTIME);
-        fn exportArrayBufferView(Bytes) -> BigInt = Lower::Refused(RUNTIME);
-        fn exportString(Str) -> BigInt = Lower::Refused(RUNTIME);
-        fn exportBuffer(Buffer) -> BigInt = Lower::Refused(RUNTIME);
-        fn toArrayBuffer(BigInt, Num) -> ArrayBuffer = Lower::Refused(RUNTIME);
-        fn toBuffer(BigInt, Num) -> Buffer = Lower::Refused(RUNTIME);
-        fn getRawPointer(BigInt) -> BigInt = Lower::Refused(RUNTIME);
-        opt1 toString(BigInt, Num) -> Str = Lower::Refused(RUNTIME);
+        // This runtime's bytes into memory C owns. The caller supplies the
+        // address and the room, which is node's own shape and the only one
+        // that can be safe: nothing here may hand out the address of its own
+        // memory, the allocator being free to move or free it.
+        fn exportArrayBuffer(ArrayBuffer, BigInt, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::export_bytes);
+        fn exportArrayBufferView(Bytes, BigInt, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::export_bytes);
+        fn exportBuffer(Buffer, BigInt, Num) -> Void =
+            Lower::Custom(crate::build::lower::ffi::export_bytes);
+        opt3 exportString(Str, BigInt, Num, BufEnc) -> Void =
+            Lower::Custom(crate::build::lower::ffi::export_string);
+        // And C's back as this runtime's, by copy. A view over C's memory
+        // would be a payload the allocator never issued.
+        fn toArrayBuffer(BigInt, Num) -> ArrayBuffer =
+            Lower::Custom(crate::build::lower::ffi::to_bytes);
+        fn toBuffer(BigInt, Num) -> Buffer =
+            Lower::Custom(crate::build::lower::ffi::to_bytes);
+        // The address alone: node reads to the terminator and answers `null`
+        // for a null pointer rather than throwing.
+        fn toString(BigInt) -> (Null<Str>) =
+            Lower::Custom(crate::build::lower::ffi::to_string);
+        // The address of a function this compiler resolved, which is what
+        // node's `WrappedFunction.pointer` is.
+        fn getRawPointer((Fn() -> Void)) -> BigInt = Lower::Refused(
+            "a foreign function is an address here rather than an object with a \
+             property, so `getSymbol` is what answers one",
+        );
 
         // The loop a C callback would be posted to, which is the callback
         // mechanism once removed.
@@ -83,15 +119,46 @@ members! {
         fn close() -> Void = Lower::Rt("ts_ffi_close", &[Recv]);
         // The same reading of a literal `dlopen` does, and the same reason it
         // is not a signature here.
-        fn getFunctions(Opts) -> _ = Lower::Todo;
-        fn getFunction(Str, Opts) -> _ = Lower::Todo;
-        fn getSymbol(Str) -> BigInt = Lower::Todo;
-        fn getSymbols(Opts) -> _ = Lower::Todo;
-        fn functions() -> _ = Lower::Todo;
-        fn registerCallback(Str) -> BigInt = Lower::Refused(CALLBACK);
-        fn unregisterCallback(BigInt) -> Void = Lower::Refused(CALLBACK);
-        fn refCallback(BigInt) -> Void = Lower::Refused(CALLBACK);
-        fn unrefCallback(BigInt) -> Void = Lower::Refused(CALLBACK);
+        // The same reading of a literal `dlopen` does. `tc_ffi_functions` is
+        // the other half; neither is a signature here, the field names being
+        // the program's own.
+        fn getFunctions(Opts) -> _ =
+            Lower::Custom(crate::build::lower::ffi::get_functions);
+        fn getFunction(Str, Opts) -> _ =
+            Lower::Custom(crate::build::lower::ffi::get_function);
+        fn getSymbol(Str) -> BigInt =
+            Lower::Custom(crate::build::lower::ffi::get_symbol);
+        // Node's own two that answer every symbol already resolved, which is a
+        // question about a handle's state rather than about the program: this
+        // compiler resolves them where they are named and keeps no table to
+        // enumerate.
+        fn getSymbols() -> _ = Lower::Refused(
+            "every symbol here is resolved where the program names it, so there is \
+             no table of them to answer with",
+        );
+        prop functions() -> _ = Lower::Refused(
+            "every symbol here is resolved where the program names it, so there is \
+             no table of them to answer with",
+        );
+        // A TypeScript closure C can call, whose signature is read at the
+        // call the way `dlopen`'s definitions are: `tc_ffi_callback` is the
+        // other half, the parameter types being the C ones and so unspellable
+        // here.
+        opt1 registerCallback((Fn() -> Void), Opts) -> BigInt =
+            Lower::Custom(crate::build::lower::ffi::register_callback);
+        fn unregisterCallback(BigInt) -> Void =
+            Lower::Custom(crate::build::lower::ffi::unregister_callback);
+        // Node keeps a callback alive against its garbage collector. There is
+        // none here: the registration holds a reference until it is
+        // unregistered, which is what these two ask for and get by default.
+        fn refCallback(BigInt) -> Void = Lower::Refused(
+            "a registration holds its closure until `unregisterCallback`, there \
+             being no collector here to keep it from",
+        );
+        fn unrefCallback(BigInt) -> Void = Lower::Refused(
+            "a registration holds its closure until `unregisterCallback`, there \
+             being no collector here to keep it from",
+        );
     }
 }
 
@@ -129,6 +196,12 @@ pub fn definitions(e: &Expression<'_>) -> Result<Vec<ForeignSig>, String> {
         out.push(signature(symbol.as_ref(), &p.value)?);
     }
     Ok(out)
+}
+
+/// One signature under a symbol the caller names, for `getFunction`, whose
+/// two halves arrive at different arguments.
+pub fn one_signature(symbol: &str, e: &Expression<'_>) -> Result<ForeignSig, String> {
+    signature(symbol, e)
 }
 
 /// One `{ arguments: [...], return: "..." }`, which is what node calls a
@@ -201,4 +274,36 @@ fn ctype(symbol: &str, e: &Expression<'_>) -> Result<CType, String> {
             s.value
         )
     })
+}
+
+/// Which argument of a `registerCallback` is the function and which is the
+/// signature.
+///
+/// Node's runtime takes them in either order and its declarations only spell
+/// one, so a program that satisfies `tsc` writes the signature first and a
+/// program that reads node's own examples writes it second. Both run there, so
+/// both run here, and which is which is decided by what was written rather
+/// than by position.
+pub fn callback_parts<'a>(
+    c: &'a oxc_ast::ast::CallExpression<'a>,
+) -> Option<(&'a Expression<'a>, Option<&'a Expression<'a>>)> {
+    let is_fn = |e: &Expression<'_>| {
+        matches!(
+            e.without_parentheses(),
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+        )
+    };
+    let first = c.arguments.first().and_then(|a| a.as_expression())?;
+    let Some(second) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+        // One argument, which node reads as the function under a `void ()`
+        // signature.
+        return is_fn(first).then_some((first, None));
+    };
+    if is_fn(first) {
+        Some((first, Some(second)))
+    } else if is_fn(second) {
+        Some((second, Some(first)))
+    } else {
+        None
+    }
 }

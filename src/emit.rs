@@ -83,6 +83,7 @@ pub struct Emitter<'a> {
     /// has to hand the runtime that type's encoding before anything runs.
     builds_unknown: bool,
     builds_sql_cell: bool,
+    ffi_pools: std::collections::HashMap<String, usize>,
     sql_cell_tags_written: bool,
     /// Whether the tag table that call points at has been written.
     unknown_tags_written: bool,
@@ -241,6 +242,7 @@ impl<'a> Emitter<'a> {
             union_tables: std::collections::BTreeSet::new(),
             builds_unknown: false,
             builds_sql_cell: false,
+            ffi_pools: std::collections::HashMap::new(),
             sql_cell_tags_written: false,
             unknown_tags_written: false,
             pending_globals: Vec::new(),
@@ -1733,6 +1735,213 @@ impl<'a> Emitter<'a> {
     /// out by what retaining each member costs, so the numbers would move if
     /// the member list or `rc_before_pointer` did, and a copy in the runtime
     /// would be a second source that could not be checked against this one.
+    /// How many callbacks of one signature may be live at once.
+    ///
+    /// A fixed number, because each is a thunk the emitter wrote and a thunk
+    /// knows its own slot: nothing here generates code at run time, which is
+    /// what libffi's closure API does and what needs memory that is both
+    /// writable and executable. Running out is an error naming the signature,
+    /// which is the contract everywhere else here.
+    const FFI_SLOTS: usize = 16;
+
+    /// The pool for one C signature: the slots, the thunks that read them, and
+    /// a descriptor holding both.
+    ///
+    /// One set per distinct signature, so two `registerCallback`s of the same
+    /// shape share sixteen thunks rather than having sixteen each.
+    fn ffi_pool(&mut self, sig: &crate::ty::ForeignSig) -> String {
+        let key = format!("{:?}{:?}", sig.params, sig.ret);
+        if let Some(n) = self.ffi_pools.get(&key) {
+            return format!("@ffi.pool.{n}");
+        }
+        let n = self.ffi_pools.len();
+        self.ffi_pools.insert(key, n);
+        let slots = Self::FFI_SLOTS;
+        self.pending_globals.push(format!(
+            "@ffi.slots.{n} = internal global [{slots} x ptr] zeroinitializer\n"
+        ));
+        for k in 0..slots {
+            let body = self.ffi_thunk(sig, n, k);
+            self.pending_globals.push(body);
+        }
+        let names: Vec<String> =
+            (0..slots).map(|k| format!("ptr @ffi.thunk.{n}.{k}")).collect();
+        self.pending_globals.push(format!(
+            "@ffi.thunks.{n} = internal unnamed_addr constant [{slots} x ptr] [{}]\n",
+            names.join(", ")
+        ));
+        // The descriptor the runtime is handed: where the closures go, where
+        // their thunks are, and how many there are.
+        self.pending_globals.push(format!(
+            "@ffi.pool.{n} = internal global {{ ptr, ptr, i64 }}              {{ ptr @ffi.slots.{n}, ptr @ffi.thunks.{n}, i64 {slots} }}\n"
+        ));
+        format!("@ffi.pool.{n}")
+    }
+
+    /// One thunk: the C signature on the outside, the closure convention on
+    /// the inside, and the slot it reads written into it.
+    ///
+    /// Everything here is mechanical and that is the point. What libffi does
+    /// at every call, reading a signature and laying out the arguments, is
+    /// done once here by the compiler that already had the signature.
+    fn ffi_thunk(&mut self, sig: &crate::ty::ForeignSig, pool: usize, k: usize) -> String {
+        use std::fmt::Write as _;
+        let slots = Self::FFI_SLOTS;
+        let mut out = String::new();
+        let params: Vec<String> =
+            sig.params.iter().enumerate().map(|(i, c)| format!("{} %a{i}", c.llvm())).collect();
+        let _ = writeln!(
+            out,
+            "define internal {} @ffi.thunk.{pool}.{k}({}) {{",
+            sig.ret.llvm(),
+            params.join(", ")
+        );
+        let _ = writeln!(out, "entry:");
+        let _ = writeln!(
+            out,
+            "  %sp = getelementptr inbounds [{slots} x ptr], ptr @ffi.slots.{pool}, i64 0, i64 {k}"
+        );
+        let _ = writeln!(out, "  %clo = load ptr, ptr %sp");
+        let _ = writeln!(out, "  %code = load ptr, ptr %clo");
+        let _ = writeln!(
+            out,
+            "  %ep = getelementptr inbounds %TsClosure, ptr %clo, i32 0, i32 1"
+        );
+        let _ = writeln!(out, "  %env = load ptr, ptr %ep");
+        let mut args = vec!["ptr %env".to_string()];
+        let mut t = 0;
+        // What the conversion allocated, so the thunk can give it back. A
+        // closure does not own its arguments here, and a `bigint` is a limb
+        // array: without this every pointer argument leaked one, which is what
+        // `just sanitize` reported from inside `qsort`.
+        let mut owned: Vec<String> = Vec::new();
+        for (i, c) in sig.params.iter().enumerate() {
+            let (v, ll) = Self::ffi_into_ts(&mut out, &mut t, &format!("%a{i}"), *c);
+            if ll == "ptr" {
+                owned.push(v.clone());
+            }
+            args.push(format!("{ll} {v}"));
+        }
+        let ret_ll = crate::ty::CType::ts_ll(sig.ret);
+        if ret_ll == "void" {
+            let _ = writeln!(out, "  call void %code({})", args.join(", "));
+            for v in &owned {
+                let _ = writeln!(out, "  call void @ts_bigint_drop(ptr {v})");
+            }
+            let _ = writeln!(out, "  ret void");
+        } else {
+            let _ = writeln!(out, "  %r = call {ret_ll} %code({})", args.join(", "));
+            let (v, _) = Self::ffi_from_ts(&mut out, &mut t, "%r", sig.ret);
+            for a in &owned {
+                let _ = writeln!(out, "  call void @ts_bigint_drop(ptr {a})");
+            }
+            // And the answer, which the closure handed over owned: the C side
+            // takes a machine word out of it and the limb array is this
+            // thunk's to release.
+            if ret_ll == "ptr" {
+                let _ = writeln!(out, "  call void @ts_bigint_drop(ptr %r)");
+            }
+            let _ = writeln!(out, "  ret {} {v}", sig.ret.llvm());
+        }
+        let _ = writeln!(out, "}}\n");
+        // The two conversions reach the bigint helpers, which have to be
+        // declared whether or not the program itself calls one.
+        if sig.params.iter().chain(std::iter::once(&sig.ret)).any(|c| {
+            matches!(
+                c,
+                crate::ty::CType::I64 | crate::ty::CType::U64 | crate::ty::CType::Pointer
+            )
+        }) {
+            self.rt_used("ts_bigint_from_i64");
+            self.rt_used("ts_bigint_to_i64_wrap");
+            self.rt_used("ts_bigint_drop");
+        }
+        out
+    }
+
+    /// A C value as the closure convention wants it: every number a double,
+    /// a boolean an `i1`, and a 64-bit width a `bigint`.
+    fn ffi_into_ts(
+        out: &mut String,
+        t: &mut usize,
+        v: &str,
+        c: crate::ty::CType,
+    ) -> (String, &'static str) {
+        use crate::ty::CType;
+        use std::fmt::Write as _;
+        let name = |t: &mut usize| {
+            *t += 1;
+            format!("%c{}", *t)
+        };
+        match c {
+            CType::F64 => (v.to_string(), "double"),
+            CType::F32 => {
+                let n = name(t);
+                let _ = writeln!(out, "  {n} = fpext float {v} to double");
+                (n, "double")
+            }
+            CType::Bool => {
+                let n = name(t);
+                let _ = writeln!(out, "  {n} = icmp ne i8 {v}, 0");
+                (n, "i1")
+            }
+            CType::I64 | CType::U64 | CType::Pointer => {
+                let n = name(t);
+                let _ = writeln!(out, "  {n} = call ptr @ts_bigint_from_i64(i64 {v})");
+                (n, "ptr")
+            }
+            other => {
+                let n = name(t);
+                let op = if matches!(other, CType::U8 | CType::U16 | CType::U32) {
+                    "uitofp"
+                } else {
+                    "sitofp"
+                };
+                let _ = writeln!(out, "  {n} = {op} {} {v} to double", other.llvm());
+                (n, "double")
+            }
+        }
+    }
+
+    /// And back: what the closure answered, as the C type the signature named.
+    fn ffi_from_ts(
+        out: &mut String,
+        t: &mut usize,
+        v: &str,
+        c: crate::ty::CType,
+    ) -> (String, &'static str) {
+        use crate::ty::CType;
+        use std::fmt::Write as _;
+        let name = |t: &mut usize| {
+            *t += 1;
+            format!("%d{}", *t)
+        };
+        match c {
+            CType::Void => (String::new(), "void"),
+            CType::F64 => (v.to_string(), "double"),
+            CType::F32 => {
+                let n = name(t);
+                let _ = writeln!(out, "  {n} = fptrunc double {v} to float");
+                (n, "float")
+            }
+            CType::Bool => {
+                let n = name(t);
+                let _ = writeln!(out, "  {n} = zext i1 {v} to i8");
+                (n, "i8")
+            }
+            CType::I64 | CType::U64 | CType::Pointer => {
+                let n = name(t);
+                let _ = writeln!(out, "  {n} = call i64 @ts_bigint_to_i64_wrap(ptr {v})");
+                (n, "i64")
+            }
+            other => {
+                let n = name(t);
+                let _ = writeln!(out, "  {n} = fptosi double {v} to {}", other.llvm());
+                (n, other.llvm())
+            }
+        }
+    }
+
     /// The interned sum a column value is, if this program has one.
     fn sql_cell_ty(&self) -> Option<Ty> {
         self.a.sum_of(&crate::api::sqlite::output_members()).map(Ty::Sum)
@@ -3199,6 +3408,10 @@ impl<'a> Emitter<'a> {
     fn rvalue(&mut self, b: &Body, rv: &RValue, want: Option<(Ty, Repr)>) -> (String, String) {
         match rv {
             RValue::Use(o) => self.operand(b, o),
+            // The pool of thunks for one signature, as a pointer to its
+            // descriptor. Written once per signature and shared by every
+            // registration of it.
+            RValue::FfiPool(sig) => (self.ffi_pool(sig), "ptr".into()),
             RValue::Load(p) => self.load_place(b, p),
             // Which member a union holds is the high half of the `kind` word
             // in the eight bytes before the payload, and the answer is the

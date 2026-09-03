@@ -248,6 +248,9 @@ fn produces_owned(rv: &RValue) -> bool {
         // The discriminant is a string literal in read-only memory, whose
         // count is zero and stays zero, so nothing was taken to produce it.
         RValue::UnionTag { .. }
+        // A pool of thunks the emitter wrote into the module, which is a
+        // static address: nothing was allocated and nothing is counted.
+        | RValue::FfiPool(_)
         | RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
         | RValue::IsInstance { .. }
         // The member is still the sum's; reading it takes nothing, exactly as
@@ -387,6 +390,8 @@ pub(crate) fn statement_effects(k: &StmtKind) -> (Vec<LocalId>, Option<LocalId>)
 
 fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
     match rv {
+        // A static address the emitter wrote, which reads no operand.
+        RValue::FfiPool(_) => {}
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)

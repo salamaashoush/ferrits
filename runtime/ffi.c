@@ -10,10 +10,14 @@
 // A signature the compiler cannot read is a compile error naming it, which is
 // what makes that safe. There is no cif here to fall back to.
 #include "rt.h"
+#include "bigint.h"
+#include "collections.h"
 #include "except.h"
 #include "text.h"
 
 #include <dlfcn.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -111,6 +115,161 @@ void *ts_ffi_sym(void *p, TsString *name) {
   // no symbol at address zero for this to be wrong about.
   if (!sym) fail_dl("no symbol", n);
   return sym;
+}
+
+// The same address as a number rather than as something to call, which is
+// what `getSymbol` and `dlsym` answer: a `pointer` crosses as a `bigint` here
+// and this is the integer that goes into one. A separate entry point rather
+// than a cast at the call, so the type the table declares is the type the C
+// returns and `abi-check` can hold the two together.
+int64_t ts_ffi_addr(void *p, TsString *name) {
+  return (int64_t)(intptr_t)ts_ffi_sym(p, name);
+}
+
+// Reading and writing through an address, which is what node's `get*`/`set*`
+// are. A `pointer` crosses as a `bigint` and this is what it points at.
+//
+// There is nothing here to check and node checks nothing either: the address
+// came from C and only the program knows what is behind it. What this runtime
+// does guarantee is the width and the endianness, which are the machine's.
+#define TS_FFI_GET(name, type, ret)                                    \
+  ret ts_ffi_get_##name(int64_t at, double off) {                      \
+    type v;                                                            \
+    memcpy(&v, (const char *)(intptr_t)at + (ptrdiff_t)off, sizeof v); \
+    return (ret)v;                                                     \
+  }
+
+#define TS_FFI_SET(name, type, arg)                                    \
+  void ts_ffi_set_##name(int64_t at, double off, arg v) {              \
+    type t = (type)v;                                                  \
+    memcpy((char *)(intptr_t)at + (ptrdiff_t)off, &t, sizeof t);       \
+  }
+
+TS_FFI_GET(i8, int8_t, double)
+TS_FFI_GET(u8, uint8_t, double)
+TS_FFI_GET(i16, int16_t, double)
+TS_FFI_GET(u16, uint16_t, double)
+TS_FFI_GET(i32, int32_t, double)
+TS_FFI_GET(u32, uint32_t, double)
+TS_FFI_GET(i64, int64_t, int64_t)
+TS_FFI_GET(u64, uint64_t, int64_t)
+TS_FFI_GET(f32, float, double)
+TS_FFI_GET(f64, double, double)
+
+TS_FFI_SET(i8, int8_t, double)
+TS_FFI_SET(u8, uint8_t, double)
+TS_FFI_SET(i16, int16_t, double)
+TS_FFI_SET(u16, uint16_t, double)
+TS_FFI_SET(i32, int32_t, double)
+TS_FFI_SET(u32, uint32_t, double)
+TS_FFI_SET(i64, int64_t, int64_t)
+TS_FFI_SET(u64, uint64_t, int64_t)
+TS_FFI_SET(f32, float, double)
+TS_FFI_SET(f64, double, double)
+
+// C's memory as this runtime's, which is a copy. A view over it would be a
+// `TsArray` whose payload the allocator never issued, and every count, every
+// resize and every `--stats` figure is written against memory this runtime
+// owns.
+TsArray *ts_ffi_to_bytes(int64_t at, double len) {
+  int64_t n = (int64_t)len;
+  TsArray *out = ts_array_new(1, n, NULL);
+  if (n > 0) memcpy(out->data, (const void *)(intptr_t)at, (size_t)n);
+  return out;
+}
+
+// A NUL-terminated string at an address.
+//
+// `null` for a null address, which is what node answers rather than throwing:
+// a C function that has nothing to say returns zero and a program compares
+// against it. Everything else is the caller's risk and node's own
+// documentation says so.
+void *ts_ffi_to_string(int64_t at) {
+  if (!at) return tsi_null;
+  const char *p = (const char *)(intptr_t)at;
+  size_t n = strlen(p);
+  char *bytes = NULL;
+  TsString *out = tsi_str_grow((int64_t)n, &bytes);
+  memcpy(bytes, p, n);
+  out->len = (int64_t)n;
+  out->u16len = u16_len_of(bytes, (int64_t)n);
+  return out;
+}
+
+// The other direction: this runtime's bytes into memory C owns. The caller
+// supplies the address and the room, which is node's own shape and the only
+// one that can be safe: nothing here may hand out the address of its own
+// memory, the allocator being free to move or free it.
+void ts_ffi_export_bytes(TsArray *a, int64_t at, double len) {
+  size_t room = (size_t)(int64_t)len;
+  size_t n = (size_t)a->len;
+  if (n > room) tsi_throw_message("the destination is smaller than the value");
+  memcpy((void *)(intptr_t)at, a->data, n);
+}
+
+void ts_ffi_export_string(TsString *s, int64_t at, double len) {
+  size_t room = (size_t)(int64_t)len;
+  size_t n = (size_t)s->len;
+  // The terminator is node's: `exportString` writes one where there is room,
+  // which is what makes the result something C's own string functions read.
+  if (n + 1 > room) tsi_throw_message("the destination is smaller than the string");
+  memcpy((void *)(intptr_t)at, ts_str_flatten(s), n);
+  ((char *)(intptr_t)at)[n] = 0;
+}
+
+// A pool of thunks for one C signature, written into the module by the
+// emitter. The descriptor is what the compiler hands over: where the closures
+// go, the thunk that reads each slot, and how many there are.
+typedef struct TsFfiPool {
+  void **slots;
+  void *const *thunks;
+  int64_t count;
+} TsFfiPool;
+
+// `lib.registerCallback(fn, signature)`.
+//
+// A C callback is one word and a closure here is two, so the second has to be
+// carried somewhere. `node:sqlite` puts it in the `void *` its own API takes;
+// there is no such slot here, so the thunk's identity is what carries it: each
+// one knows its index and reads the closure out of that slot. libffi writes a
+// trampoline at run time instead and needs memory that is both writable and
+// executable to do it.
+int64_t ts_ffi_register(void *p, void *closure) {
+  TsFfiPool *pool = p;
+  for (int64_t i = 0; i < pool->count; i++) {
+    if (pool->slots[i]) continue;
+    pool->slots[i] = closure;
+    return (int64_t)(intptr_t)pool->thunks[i];
+  }
+  ts_closure_drop(closure);
+  char msg[160];
+  snprintf(msg, sizeof msg,
+           "%lld callbacks of this signature are already registered, which is all "
+           "this compiler emitted thunks for",
+           (long long)pool->count);
+  tsi_throw_message(msg);
+}
+
+// The other half, which frees the slot and lets go of the closure. A pointer
+// already handed to C stays valid until then, and node's own documentation
+// says calling one after this is undefined.
+void ts_ffi_unregister(void *p, int64_t address) {
+  TsFfiPool *pool = p;
+  for (int64_t i = 0; i < pool->count; i++) {
+    if ((int64_t)(intptr_t)pool->thunks[i] != address) continue;
+    if (pool->slots[i]) ts_closure_drop(pool->slots[i]);
+    pool->slots[i] = NULL;
+    return;
+  }
+}
+
+// An address as a value a program can hold: a `bigint`, or `null` where it is
+// zero. Node's own declaration says `bigint | null` for a `pointer` answer and
+// it is right to: `malloc` can fail, and a program that must check gets a
+// type that makes it.
+void *ts_ffi_ptr_value(int64_t at) {
+  if (!at) return tsi_null;
+  return ts_bigint_from_i64(at);
 }
 
 // `ffi.suffix`, which is what a program building a portable path reads.

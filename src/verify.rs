@@ -200,6 +200,8 @@ fn check_operand(body: &Body, o: &Operand, n: LocalId, at: &str, p: &mut Vec<Pro
 
 fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Problem>) {
     match rv {
+        // A static address the emitter wrote, which reads no local.
+        RValue::FfiPool(_) => {}
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)
@@ -359,6 +361,7 @@ fn reads_of_stmt(k: &StmtKind, f: &mut impl FnMut(LocalId)) {
 
 fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
     match rv {
+        RValue::FfiPool(_) => {}
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)

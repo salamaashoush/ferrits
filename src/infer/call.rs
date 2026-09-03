@@ -191,7 +191,7 @@ impl<'a> Infer<'a> {
                 );
             }
         }
-        sig.ret.ts()
+        sig.ret.ts_ret()
     }
 
     /// `db.function(name[, options], fn)`, whose callback's own arity is what
@@ -273,6 +273,153 @@ impl<'a> Infer<'a> {
             );
         }
         Ty::Void
+    }
+
+    /// `lib.getFunctions(definitions)` and `lib.getFunction(name, signature)`,
+    /// which are `dlopen`'s reading of a literal under two other names.
+    ///
+    /// The first answers a record of the symbols the call wrote and the second
+    /// answers one of them, and neither is anything a `'static` table could
+    /// spell: the field names are the program's and the field types are the C
+    /// signatures beside them.
+    fn tc_ffi_functions(&mut self, c: &'a CallExpression<'a>, span: Span, one: bool) -> Ty {
+        let at = usize::from(one);
+        if one {
+            match c.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    if !matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`getFunction` takes a symbol name; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(span, "`getFunction` needs a symbol to resolve"),
+            }
+        }
+        let what = if one { "getFunction" } else { "getFunctions" };
+        let Some(defs) = c.arguments.get(at).and_then(|a| a.as_expression()) else {
+            self.err(
+                span,
+                format!(
+                    "`{what}` here needs its signature at the call: it is what makes a \
+                     foreign call one instruction, and a symbol with none has nothing \
+                     to resolve"
+                ),
+            );
+            return Ty::Error;
+        };
+        if one {
+            // One signature rather than an object of them, and the symbol is
+            // the name written beside it.
+            let Some(name) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                return Ty::Error;
+            };
+            let Expression::StringLiteral(sym) = name.without_parentheses() else {
+                self.err(
+                    name.span(),
+                    "`getFunction` takes the symbol written out: it is the name the \
+                     call is emitted against",
+                );
+                return Ty::Error;
+            };
+            return match crate::api::ffi::one_signature(sym.value.as_str(), defs) {
+                Ok(sig) => Ty::Foreign(Box::new(sig)),
+                Err(why) => {
+                    self.err(defs.span(), why);
+                    Ty::Error
+                }
+            };
+        }
+        let sigs = match crate::api::ffi::definitions(defs) {
+            Ok(s) => s,
+            Err(why) => {
+                self.err(defs.span(), why);
+                return Ty::Error;
+            }
+        };
+        if sigs.is_empty() {
+            self.err(defs.span(), "`getFunctions` here needs at least one symbol");
+            return Ty::Error;
+        }
+        let fields = sigs
+            .into_iter()
+            .map(|s| Field {
+                name: s.symbol.clone(),
+                ty: Ty::Foreign(Box::new(s)),
+                repr: Repr::F64,
+            })
+            .collect();
+        Ty::Shape(self.intern_shape(fields))
+    }
+
+    /// `lib.registerCallback(fn, signature)`, whose parameter types are C's
+    /// and so are read from the literal rather than from the callback.
+    ///
+    /// The closure is typed against the signature: an `i32` parameter is a
+    /// `number` here and an `i64` a `bigint`, which is the same mapping a
+    /// foreign call uses in the other direction. What comes back is the
+    /// address of a thunk, which is a `pointer` and so a `bigint`.
+    fn tc_ffi_callback(&mut self, c: &'a CallExpression<'a>, span: Span) -> Ty {
+        let Some((fnexpr, sig)) = crate::api::ffi::callback_parts(c) else {
+            self.err(
+                span,
+                "`registerCallback` takes a function and its signature, in either \
+                 order, and both written out at the call: the signature is what the \
+                 thunk is emitted from",
+            );
+            return Ty::BigInt;
+        };
+        let sig = match sig {
+            Some(e) => match crate::api::ffi::one_signature("callback", e) {
+                Ok(sig) => sig,
+                Err(why) => {
+                    self.err(e.span(), why);
+                    return Ty::BigInt;
+                }
+            },
+            // Node's own default, which is `void ()`.
+            None => crate::ty::ForeignSig {
+                params: Vec::new(),
+                ret: crate::ty::CType::Void,
+                symbol: "callback".into(),
+            },
+        };
+        if c.arguments.len() > 2 {
+            self.err(span, "`registerCallback` takes a function and its signature");
+        }
+        let params: Vec<Ty> = sig.params.iter().map(|c| c.ts()).collect();
+        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(params, sig.ret.ts())));
+        let got = self.tc_expr(fnexpr, Some(&want));
+        if let Ty::Fn(f) = got.inner() {
+            if f.params.len() != sig.params.len() {
+                self.err(
+                    fnexpr.span(),
+                    format!(
+                        "the signature declares {} parameter(s) and this function takes {}",
+                        sig.params.len(),
+                        f.params.len()
+                    ),
+                );
+            }
+            if sig.ret != crate::ty::CType::Void && !f.ret.assignable_to(&sig.ret.ts_ret()) {
+                self.err(
+                    fnexpr.span(),
+                    format!(
+                        "the signature answers a `{}`, which crosses as a {}, and this \
+                         answers a {}",
+                        sig.ret.name(),
+                        self.a.show(&sig.ret.ts_ret()),
+                        self.a.show(&f.ret)
+                    ),
+                );
+            }
+        }
+        Ty::BigInt
     }
 
     /// `db.aggregate(name, options)`, whose accumulator is the program's own
@@ -2295,6 +2442,34 @@ impl<'a> Infer<'a> {
         // compiler is: a shape is interned per program, so the table cannot
         // spell one, and reading the literal is what turns an option node does
         // not have into an error naming it.
+        // `new DynamicLibrary(path)`, which is `dlopen` without the
+        // definitions: the symbols are resolved by `getFunction` afterwards.
+        if cname == "DynamicLibrary" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    let ok = matches!(
+                        got.inner(),
+                        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Null
+                    ) && !got.nullish().is_some_and(|x| x.undef);
+                    if !ok {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new DynamicLibrary` takes a path or `null` for this \
+                                 image; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new DynamicLibrary` needs a path to open"),
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, "`new DynamicLibrary` takes a path and nothing else");
+            }
+            return Ty::Library;
+        }
         if cname == "DatabaseSync" {
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
@@ -4209,6 +4384,17 @@ impl<'a> Infer<'a> {
             }
             if recv.inner() == &Ty::Database && prop == "aggregate" {
                 return self.tc_sqlite_aggregate(c, m.span);
+            }
+            // The two that read a signature literal, which is `dlopen`'s
+            // reading under other names.
+            if recv.inner() == &Ty::Library && matches!(prop.as_str(), "getFunctions") {
+                return self.tc_ffi_functions(c, m.span, false);
+            }
+            if recv.inner() == &Ty::Library && matches!(prop.as_str(), "getFunction") {
+                return self.tc_ffi_functions(c, m.span, true);
+            }
+            if recv.inner() == &Ty::Library && prop == "registerCallback" {
+                return self.tc_ffi_callback(c, m.span);
             }
             if let Ty::AsyncGen(t) = &recv {
                 if prop == "next" {

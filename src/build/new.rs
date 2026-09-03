@@ -848,6 +848,14 @@ impl<'a> Builder<'a> {
         // `new DatabaseSync(path, options)`. Five flags, each a boolean
         // literal the checker has already held against the list, so what
         // reaches the runtime is five constants and no object.
+        if cname == "DynamicLibrary" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "`new DynamicLibrary` needs a path");
+            };
+            let path = crate::build::lower::ffi::path_of(self, e)?;
+            let rv = self.rt_call("ts_ffi_open", vec![path], Ty::Library, Repr::F64);
+            return Ok((rv, Ty::Library, Repr::F64));
+        }
         if cname == "DatabaseSync" {
             let path = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {

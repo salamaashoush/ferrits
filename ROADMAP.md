@@ -1749,6 +1749,35 @@ process holds it too, and `close` is the program saying it is done.
 no symbol at address zero for that to be wrong about, and the alternative is a
 jump to zero several statements after the mistake with nothing naming it.
 
+**A callback needs a thunk, and the thunks are written while compiling.** A C
+callback is one word and a closure here is two, so something has to carry the
+second. `node:sqlite` puts it in the `void *` its own API takes; there is no
+such slot in a bare function pointer, so the thunk's identity carries it
+instead: the emitter writes sixteen per signature, each knowing its own slot,
+and registering takes the next free one. libffi writes one at run time and
+needs memory that is both writable and executable to do it. Running out is an
+error naming the count, which is the contract everywhere else here.
+
+**A `pointer` answer is `bigint | null`.** `malloc` can fail, node's own
+declaration says so, and a program that has to check gets a type that makes
+it. In argument position it stays a `bigint`, an address being something the
+program already has.
+
+**Node does not deliver a pointer argument to a callback and this does.**
+Under node 26.8.1 a `pointer` parameter of a registered callback arrives as
+`undefined`, so `getInt32` inside one throws "The pointer must be a bigint"
+and the process dies with "Callbacks cannot throw an exception". Here it
+arrives as the address, so a comparator handed to `qsort` can read what it is
+comparing. That is a surface exceeding node's rather than a divergence from
+it, and no example may rely on it: `examples/conformance/ffi.ts` uses a
+comparator that ignores its arguments, because that is what both engines
+deliver.
+
+**`registerCallback` takes its two arguments in either order.** Node's runtime
+does and its declarations spell only one of them, so a program written against
+the types puts the signature first and a program written against node's own
+examples puts it second. Which is which is decided by what was written.
+
 **`null` for the path is the null pointer and not the singleton.** Those are
 two different addresses here, and handing the singleton over means flattening
 it as a string. It is the one place `dlopen`'s argument is not a string.
