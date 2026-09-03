@@ -12,6 +12,48 @@
 
 use super::super::*;
 
+/// The handle scope one read or one call takes, reused where the read before
+/// it closed one in the same block.
+///
+/// Two calls around one is what a member read costs, and consecutive reads off
+/// the same object are what a program actually writes:
+/// `console.log(r.errors.length, r.comments.length)` opened and closed twice
+/// for no reason.
+///
+/// The test is the block and nothing else. Ordinary statements in between are
+/// no obstacle: what a close releases is handles, and what a read leaves
+/// behind is a value this compiler holds, so the second read's cells simply
+/// sit above the first's and one close takes both runs. Control flow is where
+/// it stops, and the block is what says so: a branch, a loop edge or a join
+/// all leave `cur` somewhere else, and then a fresh scope is opened.
+fn scope_open<'a>(b: &mut Builder<'a>) -> Operand {
+    if let Some((mark, blk, at)) = b.napi_scope.clone() {
+        if blk == b.cur && at >= 1 && b.body.block(b.cur).stmts.len() >= at {
+            // Statements are only ever appended to a block, so the close is
+            // still where it was written.
+            b.body.block(b.cur).stmts.remove(at - 1);
+            b.napi_scope = None;
+            return mark;
+        }
+    }
+    let mark = b.rt_call("ts_napi_scope_open", vec![], Ty::Num, Repr::Int);
+    b.into_temp(mark, Ty::Num, Repr::Int)
+}
+
+/// The close, and the note that lets the next read take it back out again.
+fn scope_close<'a>(b: &mut Builder<'a>, mark: Operand) {
+    let close = b.rt_call("ts_napi_scope_close", vec![mark.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(close));
+    // Nothing was written where the block is already dead, so there would be
+    // no close to take back out.
+    if b.dead {
+        b.napi_scope = None;
+        return;
+    }
+    let at = b.body.block(b.cur).stmts.len();
+    b.napi_scope = Some((mark, b.cur, at));
+}
+
 /// `obj.prop` where `obj` is an addon's object.
 ///
 /// A scope of its own, because this is not inside a wrapper: the handles the
@@ -36,8 +78,7 @@ pub fn member<'a>(
     let ty = crate::infer::decl::addon_ty(&declared, &own);
     let repr = if ty.is_num() { Repr::F64 } else { Repr::Int };
 
-    let mark = b.rt_call("ts_napi_scope_open", vec![], Ty::Num, Repr::Int);
-    let mark = b.into_temp(mark, Ty::Num, Repr::Int);
+    let mark = scope_open(b);
     // A handle is a pointer the scope owns and nothing here counts, which is
     // what `Ty::Undef` holds: `json.rs` carries its writer the same way.
     let handle = b.rt_call("ts_napi_handle", vec![obj], Ty::Undef, Repr::F64);
@@ -57,8 +98,7 @@ pub fn member<'a>(
         ty.clone(),
         repr,
     );
-    let close = b.rt_call("ts_napi_scope_close", vec![mark], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(close));
+    scope_close(b, mark);
     Ok((RValue::Use(value), ty, repr))
 }
 
@@ -85,8 +125,7 @@ pub fn method<'a>(
     }
     sig.ret = crate::infer::decl::addon_ty(&sig.ret, &own);
 
-    let mark = b.rt_call("ts_napi_scope_open", vec![], Ty::Num, Repr::Int);
-    let mark = b.into_temp(mark, Ty::Num, Repr::Int);
+    let mark = scope_open(b);
     let recv = b.rt_call("ts_napi_handle", vec![obj], Ty::Undef, Repr::F64);
     let recv = b.into_temp(recv, Ty::Undef, Repr::F64);
     let name = b.intern(prop);
@@ -136,8 +175,7 @@ pub fn method<'a>(
             repr,
         ))
     };
-    let close = b.rt_call("ts_napi_scope_close", vec![mark], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(close));
+    scope_close(b, mark);
     match value {
         Some(v) => Ok((RValue::Use(v), sig.ret, repr)),
         None => Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int)),
@@ -168,8 +206,7 @@ pub fn construct<'a>(
         .map(|p| crate::infer::decl::addon_ty(p, &own))
         .collect();
 
-    let mark = b.rt_call("ts_napi_scope_open", vec![], Ty::Num, Repr::Int);
-    let mark = b.into_temp(mark, Ty::Num, Repr::Int);
+    let mark = scope_open(b);
     let exports = b.into_temp(RValue::NapiExports(addon), Ty::Undef, Repr::F64);
     let name = b.intern(class);
     let cls = b.rt_call(
@@ -208,7 +245,6 @@ pub fn construct<'a>(
         ty.clone(),
         Repr::Int,
     );
-    let close = b.rt_call("ts_napi_scope_close", vec![mark], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(close));
+    scope_close(b, mark);
     Ok((RValue::Use(value), ty, Repr::Int))
 }

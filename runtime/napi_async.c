@@ -35,8 +35,8 @@ static void promise_release(void *p) { ts_promise_drop(p); }
 
 static TsPromise *promise_of(const TsNapiVal *v) {
   if (v->tag != TS_NV_OBJECT || !v->p) return NULL;
-  TsNapiObj *o = v->p;
-  return o->async_drop == promise_release ? o->async : NULL;
+  TsNapiExtra *x = ((TsNapiObj *)v->p)->extra;
+  return x && x->async_drop == promise_release ? x->async : NULL;
 }
 
 // A deferred is the promise itself, holding a reference of its own. Node-API
@@ -47,8 +47,9 @@ napi_status napi_create_promise(napi_env e, napi_deferred *deferred,
   if (!deferred || !promise) return napi_invalid_arg;
   TsPromise *p = ts_promise_new_of(&held_ops);
   TsNapiObj *o = tsi_napi_obj_new();
-  o->async = p;
-  o->async_drop = promise_release;
+  TsNapiExtra *x = tsi_napi_extra(o);
+  x->async = p;
+  x->async_drop = promise_release;
   TsNapiVal *v = tsi_napi_fresh();
   v->tag = TS_NV_OBJECT;
   v->owns = 1;

@@ -40,40 +40,52 @@
 enum { TSI_NAPI_BLOCK = 1024 };
 
 typedef struct Block {
-  struct Block *next;
   TsNapiVal cells[TSI_NAPI_BLOCK];
 } Block;
 
-static Block *blocks;
-static int64_t block_count;
+// The first block outright and a vector of the rest, rather than a chain.
+//
+// Every handle access is a `cell(i)` and the chain was walked from the head, so
+// an addon answering a large array walked further for every element it had
+// already written. The vector fixes that; the first block being a static is
+// what keeps the ordinary case cheaper than the chain was, because a scope
+// under a thousand handles deep is then a constant address and no load at all.
+static Block block0;
+static Block **block_index;
+static int64_t block_count, block_cap;
 static int64_t top;
 
-static Block *block_at(int64_t i) {
-  Block *b = blocks;
-  for (int64_t k = 0; k < i && b; k++) b = b->next;
-  return b;
-}
-
 static TsNapiVal *cell(int64_t i) {
-  Block *b = block_at(i / TSI_NAPI_BLOCK);
-  return b ? &b->cells[i % TSI_NAPI_BLOCK] : NULL;
+  if (i < TSI_NAPI_BLOCK) return &block0.cells[i];
+  int64_t b = i / TSI_NAPI_BLOCK;
+  return b < block_count ? &block_index[b]->cells[i % TSI_NAPI_BLOCK] : NULL;
 }
 
 static void obj_drop(TsNapiObj *o);
 
-static TsNapiVal *fresh(void) {
-  if (top / TSI_NAPI_BLOCK >= block_count) {
-    Block *b = ts_alloc((int64_t)sizeof(Block));
-    b->next = NULL;
-    if (!blocks) {
-      blocks = b;
-    } else {
-      Block *last = blocks;
-      while (last->next) last = last->next;
-      last->next = b;
-    }
-    block_count++;
+static void grow_blocks(void) {
+  if (block_count == 0) {
+    // Block zero is the static, and the vector names it so the walk above a
+    // thousand handles needs no special case of its own.
+    block_cap = 8;
+    block_index = ts_alloc(block_cap * (int64_t)sizeof(Block *));
+    block_index[0] = &block0;
+    block_count = 1;
+    return;
   }
+  if (block_count == block_cap) {
+    int64_t want = block_cap * 2;
+    Block **grown = ts_alloc(want * (int64_t)sizeof(Block *));
+    memcpy(grown, block_index, (size_t)block_count * sizeof(Block *));
+    ts_free(block_index, block_cap * (int64_t)sizeof(Block *));
+    block_index = grown;
+    block_cap = want;
+  }
+  block_index[block_count++] = ts_alloc((int64_t)sizeof(Block));
+}
+
+static TsNapiVal *fresh(void) {
+  while (top / TSI_NAPI_BLOCK >= block_count) grow_blocks();
   TsNapiVal *v = cell(top++);
   memset(v, 0, sizeof *v);
   return v;
@@ -125,17 +137,22 @@ static TsNapiObj *obj_new(void) {
   o->props = NULL;
   o->cb = NULL;
   o->cb_data = NULL;
-  o->cb_drop = NULL;
   o->elems = NULL;
   o->len = 0;
   o->cap = 0;
-  o->wrapped = NULL;
-  o->wrap_finalize = NULL;
-  o->wrap_hint = NULL;
-  o->async = NULL;
-  o->async_drop = NULL;
-  o->weak = NULL;
+  o->extra = NULL;
   return o;
+}
+
+// The rare half, made where it is not there yet. An ordinary object never
+// reaches this and is fifty-six bytes smaller for it, which is what a
+// conversion allocates one of per crossing.
+TsNapiExtra *tsi_napi_extra(TsNapiObj *o) {
+  if (!o->extra) {
+    o->extra = ts_alloc((int64_t)sizeof(TsNapiExtra));
+    memset(o->extra, 0, sizeof(TsNapiExtra));
+  }
+  return o->extra;
 }
 
 static void obj_dup(TsNapiObj *o) {
@@ -148,21 +165,26 @@ static void obj_drop(TsNapiObj *o) {
   // The finalizer the addon is owed, run before what it was attached to goes.
   // A `napi_wrap` without one leaks by the addon's own choice, which is what
   // node does too.
-  // The weak reference goes blank before the finalizer runs, because the
-  // finalizer is where node tells an addon to delete it and it may read it on
-  // the way. node answers a collected weak reference with nothing; this
-  // answers `undefined`, which is the nearest thing a handle can be.
-  if (o->weak) {
-    o->weak->v.tag = TS_NV_UNDEFINED;
-    o->weak->v.p = NULL;
-    o->weak->v.owns = 0;
-    o->weak = NULL;
+  if (o->extra) {
+    TsNapiExtra *x = o->extra;
+    // The weak reference goes blank before the finalizer runs, because the
+    // finalizer is where node tells an addon to delete it and it may read it
+    // on the way. node answers a collected weak reference with nothing; this
+    // answers `undefined`, which is the nearest thing a handle can be.
+    if (x->weak) {
+      x->weak->v.tag = TS_NV_UNDEFINED;
+      x->weak->v.p = NULL;
+      x->weak->v.owns = 0;
+      x->weak = NULL;
+    }
+    if (x->cb_drop) x->cb_drop(o->cb_data);
+    if (x->wrap_finalize) x->wrap_finalize(NULL, x->wrapped, x->wrap_hint);
+    // The promise behind `napi_create_promise`, through the pointer that unit
+    // wrote rather than by naming it: see `TsNapiExtra`.
+    if (x->async_drop) x->async_drop(x->async);
+    ts_free(x, (int64_t)sizeof *x);
+    o->extra = NULL;
   }
-  if (o->cb_drop) o->cb_drop(o->cb_data);
-  if (o->wrap_finalize) o->wrap_finalize(NULL, o->wrapped, o->wrap_hint);
-  // The promise behind `napi_create_promise`, through the pointer that unit
-  // wrote rather than by naming it: see `TsNapiObj`.
-  if (o->async_drop) o->async_drop(o->async);
   TsNapiProp *p = o->props;
   while (p) {
     TsNapiProp *next = p->next;
@@ -176,6 +198,13 @@ static void obj_drop(TsNapiObj *o) {
   ts_free(o, (int64_t)sizeof *o);
 }
 
+// The first byte before the call, which is what makes the walk cheap without
+// making the small case dearer.
+//
+// A hash per property was tried and is a pessimisation: the keys are short
+// property names, so hashing one costs more than the `strcmp` it saves, and
+// `describe` reading three fields off a three-property object went from 292 ns
+// to 303. This is free for a hit and one load for a miss.
 static TsNapiProp *prop_of(TsNapiObj *o, const char *key) {
   for (TsNapiProp *p = o->props; p; p = p->next)
     if (!strcmp(p->key, key)) return p;
@@ -618,7 +647,7 @@ void *ts_napi_from_fn(void *thunk, void *closure, const void *ops) {
     // object lives. A program's last read of the closure is the call that
     // makes this handle, so without the count Perceus releases it there.
     o->dup(closure);
-    fn->cb_drop = o->drop;
+    tsi_napi_extra(fn)->cb_drop = o->drop;
   }
   return H(h);
 }
@@ -1374,9 +1403,10 @@ napi_status napi_wrap(napi_env e, napi_value o, void *native, napi_finalize fin,
   (void)e;
   if (!is_obj(V(o)->tag)) return napi_object_expected;
   TsNapiObj *obj = V(o)->p;
-  obj->wrapped = native;
-  obj->wrap_finalize = fin;
-  obj->wrap_hint = hint;
+  TsNapiExtra *x = tsi_napi_extra(obj);
+  x->wrapped = native;
+  x->wrap_finalize = fin;
+  x->wrap_hint = hint;
   if (r) {
     // A `Ref` and not the object. It was the object, and
     // `napi_delete_reference` then freed 104 bytes as 40: `--rc-check` printed
@@ -1387,7 +1417,7 @@ napi_status napi_wrap(napi_env e, napi_value o, void *native, napi_finalize fin,
     ref->v = *V(o);
     ref->v.owns = 0;
     ref->weak = 1;
-    obj->weak = ref;
+    x->weak = ref;
     *r = (napi_ref)ref;
   }
   return napi_ok;
@@ -1396,7 +1426,8 @@ napi_status napi_wrap(napi_env e, napi_value o, void *native, napi_finalize fin,
 napi_status napi_unwrap(napi_env e, napi_value o, void **r) {
   (void)e;
   if (!is_obj(V(o)->tag)) return napi_object_expected;
-  *r = ((TsNapiObj *)V(o)->p)->wrapped;
+  TsNapiExtra *x = ((TsNapiObj *)V(o)->p)->extra;
+  *r = x ? x->wrapped : NULL;
   return napi_ok;
 }
 
@@ -1404,8 +1435,10 @@ napi_status napi_remove_wrap(napi_env e, napi_value o, void **r) {
   napi_status s = napi_unwrap(e, o, r);
   if (s == napi_ok) {
     TsNapiObj *obj = V(o)->p;
-    obj->wrapped = NULL;
-    obj->wrap_finalize = NULL;
+    if (obj->extra) {
+      obj->extra->wrapped = NULL;
+      obj->extra->wrap_finalize = NULL;
+    }
   }
   return s;
 }
@@ -1478,8 +1511,8 @@ napi_status napi_delete_reference(napi_env e, napi_ref r) {
     // reference first is the order an addon that never lets its object die
     // takes, and leaving it set would make the next `obj_drop` write into
     // freed memory.
-    if (is_obj(ref->v.tag) && ref->v.p && ((TsNapiObj *)ref->v.p)->weak == ref)
-      ((TsNapiObj *)ref->v.p)->weak = NULL;
+    TsNapiExtra *x = is_obj(ref->v.tag) && ref->v.p ? ((TsNapiObj *)ref->v.p)->extra : NULL;
+    if (x && x->weak == ref) x->weak = NULL;
   } else {
     val_release(&ref->v);
   }
@@ -1828,9 +1861,10 @@ napi_status napi_create_external(napi_env e, void *data, napi_finalize fin,
   v->owns = 1;
   TsNapiObj *o = obj_new();
   o->tag = TS_NV_EXTERNAL;
-  o->wrapped = data;
-  o->wrap_finalize = fin;
-  o->wrap_hint = hint;
+  TsNapiExtra *x = tsi_napi_extra(o);
+  x->wrapped = data;
+  x->wrap_finalize = fin;
+  x->wrap_hint = hint;
   v->p = o;
   *r = H(v);
   return napi_ok;
@@ -1839,7 +1873,8 @@ napi_status napi_create_external(napi_env e, void *data, napi_finalize fin,
 napi_status napi_get_value_external(napi_env e, napi_value x, void **r) {
   (void)e;
   if (V(x)->tag != TS_NV_EXTERNAL) return napi_invalid_arg;
-  *r = ((TsNapiObj *)V(x)->p)->wrapped;
+  TsNapiExtra *held = ((TsNapiObj *)V(x)->p)->extra;
+  *r = held ? held->wrapped : NULL;
   return napi_ok;
 }
 

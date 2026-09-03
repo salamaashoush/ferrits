@@ -231,10 +231,19 @@ typedef struct TsNapiProp TsNapiProp;
 typedef struct Ref Ref;
 
 typedef struct TsNapiVal {
-  int32_t tag;
+  // Narrow, and that is the whole of what makes this sixteen bytes rather than
+  // twenty-four: three `int32_t` and a union aligned to eight is twelve bytes,
+  // four of padding and eight of payload. A tag is one of thirteen and `owns`
+  // is a bit, so neither needs a word.
+  //
+  // Measured both ways, and it is a trade rather than a win: a getter is 7 per
+  // cent faster at sixteen bytes and an array 4.6, while a layout crossing
+  // field by field is 7.5 per cent slower, which is the property record either
+  // side of a size class. Two of three and the arena is smaller, so sixteen.
+  int16_t tag;
   // Whether the payload is this scope's to release. A singleton and a value
   // read back out of an object are not.
-  int32_t owns;
+  int16_t owns;
   // Which shape of bytes, for `TS_NV_BYTES`: one of `napi_typedarray_type`,
   // or one of the two below. Nothing else reads it.
   int32_t aux;
@@ -293,6 +302,15 @@ typedef struct TsNapiObj {
   // constructor.
   napi_callback cb;
   void *cb_data;
+  // What only some objects have, behind one pointer rather than beside the
+  // rest: a wrap, an external's finalizer, a promise, a closure to let go of,
+  // a weak reference. Seven fields no ordinary object uses, and an ordinary
+  // object is what a conversion allocates one of per crossing.
+  struct TsNapiExtra *extra;
+} TsNapiObj;
+
+// The rare half of an object, allocated where one of these is first written.
+typedef struct TsNapiExtra {
   // How to let go of `cb_data`, where it is a closure the program handed the
   // addon rather than a pointer the addon owns. Null for an addon's own
   // function, which is every one it made itself.
@@ -305,8 +323,8 @@ typedef struct TsNapiObj {
   // `napi_create_promise`, and how to let go of it.
   //
   // A pair of pointers rather than a tag of its own, so that releasing one
-  // names no symbol of the scheduler's from this unit. `napi_async.c` writes
-  // both fields and this file only calls through them.
+  // names no symbol of the scheduler's from `napi.c`. `napi_async.c` writes
+  // both fields and that file only calls through them.
   void *async;
   void (*async_drop)(void *);
   // The one weak reference an object can have, which is what `napi_wrap`
@@ -315,7 +333,10 @@ typedef struct TsNapiObj {
   // runs. Cleared from both ends: the object clears it on its way out, and
   // deleting it clears the object's pointer back.
   struct Ref *weak;
-} TsNapiObj;
+} TsNapiExtra;
+
+// The rare half, made where it is not there yet.
+TsNapiExtra *tsi_napi_extra(TsNapiObj *o);
 
 struct TsNapiProp {
   char *key;

@@ -51,6 +51,7 @@ impl<'a> Builder<'a> {
             taken_globals: HashSet::default(),
             static_globals: std::collections::BTreeMap::new(),
             json_compact: false,
+            napi_scope: None,
         }
     }
 

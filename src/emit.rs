@@ -1886,6 +1886,16 @@ impl<'a> Emitter<'a> {
         }
         let mut out = String::new();
         let addons = self.a.napi_addons.clone();
+        // In the order the table hands them out, sorted so two builds of the
+        // same program emit the same module.
+        let mut exports: Vec<(String, u32, String)> = self
+            .a
+            .napi_fns
+            .iter()
+            .filter(|(k, _)| self.a.fns.contains_key(*k))
+            .map(|(k, (a, n))| (k.clone(), *a, n.clone()))
+            .collect();
+        exports.sort();
         for a in &addons {
             let id = a.id;
             let path = a.path.to_string_lossy().to_string();
@@ -1899,19 +1909,35 @@ impl<'a> Emitter<'a> {
                 "  %e = call ptr @ts_napi_register(ptr @ts.napi.{id}.path, ptr @ts.napi.{id}.name)"
             );
             let _ = writeln!(out, "  store ptr %e, ptr @ts.napi.{id}.exports");
+            // Every export this program names, resolved here rather than at
+            // the first call. `napi_fns` is exactly the set the program names,
+            // so nothing is resolved that nobody wrote; what it costs a call is
+            // the load, the compare and the branch that used to be on every one
+            // after the first.
+            //
+            // The mark is taken after the registration, so an export the addon
+            // does not have closes back to just past the exports object and
+            // stops the program there, naming it, rather than at a call that
+            // may be in a branch nothing takes.
+            if exports.iter().any(|(_, addon, _)| *addon == id) {
+                let _ = writeln!(out, "  %mark = call i64 @ts_napi_scope_open()");
+                self.rt_used("ts_napi_scope_open");
+                self.rt_used("ts_napi_export");
+            }
+            for (k, (_, _, name)) in
+                exports.iter().filter(|(_, addon, _)| *addon == id).enumerate()
+            {
+                let sym = format!("ts.napi.{id}.{name}");
+                let _ = writeln!(
+                    out,
+                    "  %h{k} = call ptr @ts_napi_export(ptr %e, ptr @{sym}.name, i64 %mark)"
+                );
+                let _ = writeln!(out, "  store ptr %h{k}, ptr @{sym}.handle");
+            }
             let _ = writeln!(out, "  ret void\n}}\n");
             self.rt_used("ts_napi_register");
             self.napi_inits.push(format!("ts.napi.init.{id}"));
         }
-        // In the order the table hands them out, sorted so two builds of the
-        // same program emit the same module.
-        let mut exports: Vec<(String, u32, String)> = self
-            .a
-            .napi_fns
-            .iter()
-            .map(|(k, (a, n))| (k.clone(), *a, n.clone()))
-            .collect();
-        exports.sort();
         for (key, addon, name) in exports {
             let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
             out.push_str(&self.napi_wrapper(addon, &name, &sig));
@@ -2848,9 +2874,11 @@ impl<'a> Emitter<'a> {
 
     /// One export, as the function this compiler's own call site goes to.
     ///
-    /// The handle is resolved on the first call and kept, rather than at
-    /// registration: an addon exports more than a program names, and resolving
-    /// one nothing calls would stop the program over a name it never wrote.
+    /// The handle is resolved at registration and loaded here. It used to be
+    /// resolved on the first call, which left a load, a compare and a branch on
+    /// every call after it; what made that necessary was the fear of resolving
+    /// an export nothing calls, and `Analysis::napi_fns` is exactly the set the
+    /// program does name.
     fn napi_wrapper(&mut self, addon: u32, name: &str, sig: &crate::infer::FnSig) -> String {
         use std::fmt::Write as _;
         let sym = format!("ts.napi.{addon}.{name}");
@@ -2879,19 +2907,7 @@ impl<'a> Emitter<'a> {
         }
         self.napi_mark = "%mark".to_string();
         let _ = writeln!(o, "  %mark = call i64 @ts_napi_scope_open()");
-        let _ = writeln!(o, "  %h0 = load ptr, ptr @{sym}.handle");
-        let _ = writeln!(o, "  %miss = icmp eq ptr %h0, null");
-        let _ = writeln!(o, "  br i1 %miss, label %resolve, label %go");
-        let _ = writeln!(o, "resolve:");
-        let _ = writeln!(o, "  %ex = load ptr, ptr @ts.napi.{addon}.exports");
-        let _ = writeln!(
-            o,
-            "  %h1 = call ptr @ts_napi_export(ptr %ex, ptr @{sym}.name, i64 %mark)"
-        );
-        let _ = writeln!(o, "  store ptr %h1, ptr @{sym}.handle");
-        let _ = writeln!(o, "  br label %go");
-        let _ = writeln!(o, "go:");
-        let _ = writeln!(o, "  %fn = phi ptr [ %h0, %entry ], [ %h1, %resolve ]");
+        let _ = writeln!(o, "  %fn = load ptr, ptr @{sym}.handle");
         self.rt_used("ts_napi_scope_open");
         self.rt_used("ts_napi_scope_close");
         self.rt_used("ts_napi_export");
