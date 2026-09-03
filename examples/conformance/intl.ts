@@ -226,6 +226,14 @@ for (const bad of ["not a tag at all", "en-GB-oed", "de-DE-", "12345"]) {
   } catch (e) {
     console.log("rejected", bad, e instanceof Error ? e.name : String(e));
   }
+  // `supportedLocalesOf` asks two questions that look like one. A tag nobody
+  // has data for is left out of the answer, and a tag that fits no grammar
+  // stops the call: `zz` above comes back empty and these throw.
+  try {
+    console.log("supported", bad, Intl.NumberFormat.supportedLocalesOf([bad]).join(","));
+  } catch (e) {
+    console.log("rejected", bad, e instanceof Error ? e.name : String(e));
+  }
 }
 
 export {};

@@ -256,12 +256,32 @@ static int tsi_host_locale(void) {
   return at >= 0 ? at : tsi_locale_at("en-US", 5);
 }
 
-/// One tag in its canonical spelling, or a `RangeError` naming it.
+/// A tag that is not structurally a language tag, refused the way every
+/// engine refuses one.
+///
+/// Asked of every tag before anything is allocated, which is what the two list
+/// forms below need: an array half built when a later tag throws is
+/// unreachable and uncounted, and there is no unwinding cleanup here to give
+/// it back. `examples/conformance/intl.ts` leaked four of them.
+static void tsi_check_tag(TsString *tag) {
+  char buf[128];
+  int64_t len = ts_str_bytes(tag);
+  if (tsi_canonical(tsi_cstr(tag), (size_t)len, buf, sizeof buf) == 0) {
+    tsi_throw_named("RangeError", "Incorrect locale information provided");
+  }
+}
+
+static void tsi_check_tags(TsArray *tags) {
+  for (int64_t i = 0; tags && i < tags->len; i++) {
+    tsi_check_tag(((TsString **)(void *)tags->data)[i]);
+  }
+}
+
+/// One tag in its canonical spelling. Checked already, so this cannot throw.
 static TsString *tsi_canonical_str(TsString *tag) {
   char buf[128];
   int64_t len = ts_str_bytes(tag);
-  size_t n = tsi_canonical(tsi_cstr(tag), (size_t)len, buf, sizeof buf);
-  if (n == 0) tsi_throw_named("RangeError", "Incorrect locale information provided");
+  tsi_canonical(tsi_cstr(tag), (size_t)len, buf, sizeof buf);
   return ts_str_new_lit(buf);
 }
 
@@ -272,6 +292,7 @@ static TsString *tsi_canonical_str(TsString *tag) {
 /// find out. It says nothing about whether there is data under a tag, which is
 /// what `supportedLocalesOf` is for.
 TsArray *ts_intl_canonical_one(TsString *tag) {
+  tsi_check_tag(tag);
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   TsString *one = tsi_canonical_str(tag);
   memcpy(ts_array_push_slot(out), &one, 8);
@@ -279,6 +300,7 @@ TsArray *ts_intl_canonical_one(TsString *tag) {
 }
 
 TsArray *ts_intl_canonical_many(TsArray *tags) {
+  tsi_check_tags(tags);
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   for (int64_t i = 0; tags && i < tags->len; i++) {
     TsString *one = tsi_canonical_str(((TsString **)(void *)tags->data)[i]);
@@ -293,6 +315,11 @@ TsArray *ts_intl_canonical_many(TsArray *tags) {
 /// Per surface, because the components do not carry the same set: 198 of the
 /// 869 tags have numbers of their own and borrow their lists, and node reports
 /// each surface's own answer.
+///
+/// A tag with no data is left out and a tag that is not a tag at all is a
+/// `RangeError`, which are two different answers for what looks like one
+/// question: `zz` is a language nobody has data for and comes back empty,
+/// and `en-GB-oed` fits no grammar and stops the call.
 static int tsi_has_data(TsString *tag, const uint8_t *per_surface) {
   int64_t len = ts_str_bytes(tag);
   int at = tsi_resolve(tsi_cstr(tag), (size_t)len);
@@ -301,6 +328,7 @@ static int tsi_has_data(TsString *tag, const uint8_t *per_surface) {
 }
 
 static TsArray *tsi_supported_one(TsString *tag, const uint8_t *per_surface) {
+  tsi_check_tag(tag);
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   if (tsi_has_data(tag, per_surface)) {
     TsString *one = tsi_canonical_str(tag);
@@ -310,6 +338,7 @@ static TsArray *tsi_supported_one(TsString *tag, const uint8_t *per_surface) {
 }
 
 static TsArray *tsi_supported_many(TsArray *tags, const uint8_t *per_surface) {
+  tsi_check_tags(tags);
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   for (int64_t i = 0; tags && i < tags->len; i++) {
     TsString *tag = ((TsString **)(void *)tags->data)[i];
