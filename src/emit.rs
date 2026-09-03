@@ -1629,6 +1629,7 @@ impl<'a> Emitter<'a> {
             Ty::Iter(_) => self.rt_eops("@ts_elem_iter"),
             Ty::Gen(_) => self.rt_eops("@ts_elem_gen"),
             Ty::AsyncGen(_) => self.rt_eops("@ts_elem_agen"),
+            Ty::Statement(_) => self.rt_eops("@ts_elem_sqlite_stmt"),
             Ty::ReadableStream(_) => self.rt_eops("@ts_elem_stream"),
             Ty::Readable(_) => self.rt_eops("@ts_elem_readable"),
             Ty::Writable(_) => self.rt_eops("@ts_elem_node_writable"),

@@ -115,6 +115,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
         self.inf.intern_shape(fields)
     }
+    fn intern_row(&mut self, fields: Vec<Field>) -> u32 {
+        self.inf.intern_row(fields)
+    }
     fn intern_sum(&mut self, members: Vec<Ty>) -> Ty {
         Ty::Sum(self.inf.intern_sum(members))
     }
@@ -1902,6 +1905,46 @@ impl<'a> Infer<'a> {
                 );
             }
             return Ty::RegExp;
+        }
+        // `new DatabaseSync(path, options)`. The options are read here rather
+        // than lowered as a value, for the reason every options bag in this
+        // compiler is: a shape is interned per program, so the table cannot
+        // spell one, and reading the literal is what turns an option node does
+        // not have into an error naming it.
+        if cname == "DatabaseSync" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    if got.inner() != &Ty::Str {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new DatabaseSync` takes a path or `\":memory:\"`; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new DatabaseSync` needs a path to open"),
+            }
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_flag_options(
+                    e,
+                    &["open", "readOnly", "allowExtension", "enableForeignKeyConstraints",
+                      "enableDoubleQuotedStringLiterals"],
+                    "DatabaseSync",
+                );
+            }
+            if n.arguments.len() > 2 {
+                self.err(
+                    n.span,
+                    format!(
+                        "`new DatabaseSync` takes a path and options and was given {}",
+                        n.arguments.len()
+                    ),
+                );
+            }
+            return Ty::Database;
         }
         if cname == "URL" || cname == "URLSearchParams" {
             let most = if cname == "URL" { 2 } else { 1 };

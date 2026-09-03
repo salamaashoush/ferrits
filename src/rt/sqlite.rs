@@ -1,0 +1,72 @@
+//! `node:sqlite`, over the amalgamation in `runtime/vendor/sqlite/`.
+//!
+//! Nothing here takes or answers a row. A row is built where the column list
+//! is known, which is at the call, so what the runtime is asked for is one
+//! cell at a time and the loop that would have walked them does not exist.
+//! `src/api/sqlite.rs` is the surface these are behind.
+
+use super::{Flag, Rt, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    // The connection. `ts_sqlite_open` takes its options as flags rather than
+    // an object, the lowering having read the literal: an option node does not
+    // have is a compile error naming it rather than a key nobody looked at.
+    rt("ts_sqlite_open", "ptr", &["ptr", "i32", "i32", "i32", "i32", "i32"], Flag::NONE),
+    rt("ts_sqlite_db_open", "void", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_db_close", "void", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_db_location", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_sqlite_exec", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_sqlite_prepare", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_sqlite_db_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_sqlite_db_drop", "void", &["ptr"], Flag::NOUNWIND),
+
+    // What the compiler predicted the result columns are, held against what
+    // sqlite says once per `prepare`. Every read after it is positional, so a
+    // prediction that was wrong would put one column's value under another
+    // column's name; this is what makes that stop the program instead.
+    rt("ts_sqlite_pin_columns", "void", &["ptr", "ptr"], Flag::NONE),
+
+    // The one member on this boundary the runtime builds rather than the
+    // emitter, and the reason is that it is not on a row's path: metadata,
+    // read once, where a loop in C is smaller than five emitted calls a
+    // column. `Arg::Ops` is how the layout crosses.
+    rt("ts_sqlite_columns", "ptr", &["ptr", "ptr"], Flag::NONE),
+
+    // One bind per type the compiler already has in hand. That is the whole
+    // point of the pair of them: `run(i, name, v)` is three calls and nothing
+    // between them, where a signature read at run time would be a switch each.
+    rt("ts_sqlite_bind_null", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_sqlite_bind_int", "void", &["ptr", "double", "double"], Flag::NONE),
+    rt("ts_sqlite_bind_double", "void", &["ptr", "double", "double"], Flag::NONE),
+    rt("ts_sqlite_bind_text", "void", &["ptr", "double", "ptr"], Flag::NONE),
+    rt("ts_sqlite_bind_blob", "void", &["ptr", "double", "ptr"], Flag::NONE),
+    rt("ts_sqlite_bind_bigint", "void", &["ptr", "double", "ptr"], Flag::NONE),
+
+    rt("ts_sqlite_begin", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_sqlite_step", "i32", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_reset_keep", "void", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_stmt_close", "void", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_stmt_sql", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_stmt_expanded", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_changes", "double", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_last_rowid", "double", &["ptr"], Flag::NONE),
+
+    rt("ts_sqlite_set_read_bigints", "void", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_sqlite_set_allow_bare", "void", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_sqlite_set_allow_unknown", "void", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_sqlite_reads_bigints", "i32", &["ptr"], Flag::NOUNWIND),
+
+    // One cell. `col_type` and then the reader its answer names, both emitted
+    // at the call: a column a program went on to compare with a number costs
+    // the switch and one load rather than a value carrying its own tag for
+    // ever.
+    rt("ts_sqlite_col_type", "i32", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_sqlite_col_int", "double", &["ptr", "double"], Flag::NONE),
+    rt("ts_sqlite_col_double", "double", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_sqlite_col_bigint", "ptr", &["ptr", "double"], Flag::NONE),
+    rt("ts_sqlite_col_text", "ptr", &["ptr", "double"], Flag::NONE),
+    rt("ts_sqlite_col_blob", "ptr", &["ptr", "double"], Flag::NONE),
+
+    rt("ts_sqlite_stmt_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_sqlite_stmt_drop", "void", &["ptr"], Flag::NOUNWIND),
+];

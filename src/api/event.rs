@@ -333,6 +333,22 @@ pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event, recv: &Ty) -> Ty
                 })
                 .unwrap_or(0) as u32
         }
+        fn intern_row(&mut self, fields: Vec<crate::infer::Field>) -> u32 {
+            // The same lookup, over the layouts that carry the flag: a row and
+            // an ordinary object with those fields are two shapes, so asking
+            // for one has to say which.
+            let mut want = fields;
+            want.sort_by(|a, b| a.name.cmp(&b.name));
+            self.0
+                .shapes
+                .iter()
+                .position(|sh| {
+                    sh.null_proto
+                        && sh.fields.len() == want.len()
+                        && sh.fields.iter().zip(&want).all(|(a, b)| a.name == b.name && a.ty == b.ty)
+                })
+                .unwrap_or(0) as u32
+        }
         fn intern_sum(&mut self, members: Vec<Ty>) -> Ty {
             // Not an interning either: the checker made this sum and the index
             // it gave it is the one the value carries.

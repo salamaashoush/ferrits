@@ -2870,23 +2870,37 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, false)
+        self.intern_layout(fields, false, false)
+    }
+
+    /// The same, for a layout standing for an object made without a
+    /// prototype. Interned apart from the layout with the same field types,
+    /// for the reason `intern_iface` is: a `SELECT`'s row and an object
+    /// literal that happens to have those fields print differently, and one
+    /// layout cannot print two ways.
+    pub(super) fn intern_row(&mut self, fields: Vec<Field>) -> u32 {
+        self.intern_layout(fields, false, true)
     }
 
     /// The same, for a type every member of which was written as a method.
     /// Interned apart from the layout with the same field types, which is what
     /// keeps a record of function-typed properties a record.
     pub(super) fn intern_iface(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, true)
+        self.intern_layout(fields, true, false)
     }
 
-    fn intern_layout(&mut self, mut fields: Vec<Field>, iface: bool) -> u32 {
+    fn intern_layout(&mut self, mut fields: Vec<Field>, iface: bool, null_proto: bool) -> u32 {
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
         fields.sort_by(layout_cmp);
-        let key: Vec<(String, Ty)> = fields
-            .iter()
-            .map(|f| (format!("{}{}", if iface { "!" } else { "" }, f.name), f.ty.clone()))
-            .collect();
+        let mark = if iface {
+            "!"
+        } else if null_proto {
+            "~"
+        } else {
+            ""
+        };
+        let key: Vec<(String, Ty)> =
+            fields.iter().map(|f| (format!("{mark}{}", f.name), f.ty.clone())).collect();
         if let Some(i) = self.shape_intern.get(&key) {
             let sh = &mut self.a.shapes[*i as usize];
             match merge_keys(&sh.keys, &keys) {
@@ -2903,6 +2917,7 @@ impl<'a> Infer<'a> {
             size: 0,
             keys,
             key_conflict: false,
+            null_proto,
         });
         self.shape_intern.insert(key, idx);
         idx

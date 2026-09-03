@@ -264,12 +264,23 @@ void ts_ins_pre(TsString *s) {
 // It is part of the opening brace and not a prefix in front of it, which is
 // what node makes it: the twenty-six characters count towards the width, so an
 // object that fits on one line without the marker breaks with it.
+// The same prefix where the layout says so rather than the table.
+//
+// A row of a `SELECT` is an object made without a prototype and its shape
+// carries that, interned apart from the layout with the same fields, so there
+// is nothing to ask at run time. It has to be the brace and not `ts_ins_pre`:
+// the pending text a `pre` leaves is joined with the entry that follows it,
+// and at the top level of a `console.log` there is no entry to join with, so
+// the prefix was written for a row inside an array and dropped for one on its
+// own.
+void ts_ins_null_proto_layout(void) {
+  brace_off = arena_put("[Object: null prototype] ", 25);
+  brace_len = 25;
+  has_brace = 1;
+}
+
 void ts_ins_null_proto(TsMap *m) {
-  if (m && tsi_map_is_null_proto(m)) {
-    brace_off = arena_put("[Object: null prototype] ", 25);
-    brace_len = 25;
-    has_brace = 1;
-  }
+  if (m && tsi_map_is_null_proto(m)) ts_ins_null_proto_layout();
 }
 
 void ts_ins_key(TsString *s) {

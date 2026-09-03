@@ -1528,6 +1528,91 @@ only against another `var`. An overload set is not one: its signatures have no
 body, node never sees them, and counting them made every overload in the corpus
 an error.
 
+## The sqlite decisions
+
+These settled `node:sqlite` and they are here rather than in a comment because
+the next change to it starts from them. The define set and what each half of it
+measured are in `runtime/vendor/NOTICE`, which is where a vendored library's
+numbers go.
+
+**A row is a layout, not a lookup.** A `SELECT` whose column list is written
+out in the source has its arity and its names before the program runs, so
+`src/api/sqlite.rs::result_columns` reads them, the row becomes a record the
+compiler laid out, and the reads are a straight line of `sqlite3_column_*`
+into stores at known offsets. Node builds the same row by walking
+`sqlite3_column_name` and hashing a key per cell, which is 371 of the 424
+nanoseconds a row costs there. Over a hundred thousand rows, `:memory:`, this
+machine, ns per row:
+
+                       insert   point get   select all
+    C, this amalgamation   184        165           27
+    tsllvm                 156        187           47
+    node 26.8.1            398        581          424
+    bun 1.4.0              374        650          137
+
+The insert row is faster than the C beside it because the C builds its string
+with `snprintf` and this builds it with `+`; the other two are slower than C
+because C reads two columns into two locals and builds no object at all, which
+is 22 and 20 nanoseconds of record and boxed double a row. Against the two
+engines that do build one, `select all` is 2.9 times bun and 9 times node.
+
+**The prediction is pinned, once, at `prepare`.** `ts_sqlite_pin_columns` asks
+sqlite whether it agrees about the arity and every name. It has to: every read
+after it is positional, so a column list this compiler read wrongly would put
+one column's value under another column's name, silently. Once per statement
+and never per row.
+
+**A statement whose text cannot be read is refused by name, not answered
+slowly.** `SELECT *`, a compound select, a computed string: each answers
+node's own `Record<string, SQLOutputValue>` to the checker and a compile error
+at `get`, `all` or `iterate` naming what to write instead. That is the
+contract, and building the hash-per-cell half before the laid-out one is
+measured would have settled nothing.
+
+**The cell is a union of five and not an `unknown`.** Two of node's
+`SQLOutputValue` members are outside the six shapes an `unknown` names: an
+`INTEGER` too large for a double comes back as a `bigint` and a `BLOB` as a
+`Uint8Array`. `ty::sum_slots` gives the five distinct tags and the tag is three
+bits of the pointer, so narrowing one with `typeof` is the same mask and
+compare every other union here is.
+
+**Which of `number` and `bigint` an `INTEGER` is, is a run-time question.**
+`setReadBigInts` is a call a program makes after the type is settled, which is
+exactly why the union names both. The flag is read once per `get` or `all` and
+tested per integer cell, which is a perfectly predicted branch; reading it per
+cell was the first shape and it is the same branch in a worse place.
+
+**A row is an object with no prototype and the layout says so.**
+`Shape::null_proto` is part of the interning key, as `iface` already was, so a
+`SELECT`'s row and an object literal a program wrote with the same fields are
+two layouts rather than one. Without that the second would print
+`[Object: null prototype]` in front of something nothing gave one. It is the
+brace and not a prefix, which is what node makes it: `ts_ins_pre` leaves
+pending text that is joined with the entry after it, and at the top level of a
+`console.log` there is no entry to join with, so the marker was written for a
+row inside an array and dropped for one on its own.
+
+**`columns()` is the one member the runtime builds.** Everything else on that
+boundary is emitted, and this is not because it is not on a row's path: it is
+metadata, read once, where a loop in C is smaller than five emitted calls a
+column. `run`'s `{ changes, lastInsertRowid }` goes the other way and is not in
+`api::record` at all, that table being what lets the *runtime* build a record
+and nothing in the runtime building this one.
+
+**`SQLITE_TRANSIENT` on every bind.** Static hands sqlite a pointer it reads
+until the statement resets, and what is bound is a `TsString` whose count
+belongs to the caller and is released at the end of the statement that bound
+it. There is nothing here that could hold it longer, so the saving is not
+available; `just rc` and `just sanitize` are the gates that would have found
+it, and neither is `cargo build`.
+
+**What a call does before it binds is a field read and two predicted
+branches.** The reset is for the one case that owes one, which is a walk
+abandoned part way. The bindings are cleared only where the call writes fewer
+parameters than the text has, node answering `null` for an unbound one rather
+than what the call before left there. Both used to be a sqlite call on every
+`run`.
+
 ## The test runner decisions
 
 These settled `node:assert`, `node:test` and `tsllvm test`. They are here

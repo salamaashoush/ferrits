@@ -443,6 +443,25 @@ the pieces a first example needed:
   and multiplexes several requests down one socket; the server takes
   `http.serve`'s handler unchanged. Neither goes near the HTTP/1.1 connection
   code, there being nothing to share but the request and the response.
+- **`node:sqlite`**, over the amalgamation node itself bundles, and the one
+  place a database driver meets this project's argument. A `SELECT` whose
+  column list is written in the source has its names before the program runs,
+  so the row is a record the compiler laid out and reading a column is a load
+  at an offset; node walks `sqlite3_column_name` and hashes a key per cell,
+  which is 371 of the 424 nanoseconds a row costs it. Over a hundred thousand
+  rows in `:memory:`, ns per row, against the C underneath all of them:
+
+  ```
+                insert   point get   select all
+      C            184        165           27
+      tsllvm       156        187           47
+      node         398        581          424
+      bun          374        650          137
+  ```
+
+  A statement this compiler cannot read the columns of is a compile error
+  naming what to write instead, rather than the same members over a hash
+  table.
 
 ## The terminal
 

@@ -1067,6 +1067,15 @@ pub struct Shape {
     /// can only have one, so a program that asks for it here is asking a
     /// question with two right answers.
     pub key_conflict: bool,
+    /// Whether this layout stands for an object made without a prototype,
+    /// which `console.log` prints `[Object: null prototype]` in front of.
+    ///
+    /// It is part of the interning key, exactly as `iface` is, so a row of a
+    /// `SELECT` and an object literal a program wrote with the same fields are
+    /// two layouts rather than one. Keying on it is the whole of what makes
+    /// the prefix correct: without it the second one would print with a prefix
+    /// nothing gave it.
+    pub null_proto: bool,
 }
 
 impl Shape {

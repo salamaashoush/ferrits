@@ -57,6 +57,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::StreamWriter(_)
             | Ty::TransformStream(..)
             | Ty::TransformController(_)
+            | Ty::Statement(_)
             | Ty::Group(_)
             | Ty::Map(..)
             | Ty::AsyncLocalStorage(_)
@@ -115,6 +116,11 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // bytes a request copied when a handler kept it past its turn.
         // The drop cancels a stream still being filled, which is what stops a
         // connection reading a body the program has stopped looking at.
+        // The statement holds the connection that prepared it, so letting go
+        // of one is letting go of both: a statement outliving its database
+        // would be a use after free inside sqlite rather than anything this
+        // pass could see.
+        Ty::Statement(_) => Some(("ts_sqlite_stmt_dup", "ts_sqlite_stmt_drop")),
         Ty::ReadableStream(_) => Some(("ts_stream_dup", "ts_stream_drop")),
         // Node's own shape over that stream, which is a second object: it
         // holds the stream and the listeners, and letting go of it is letting

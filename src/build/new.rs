@@ -845,6 +845,55 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_regexp_new", args, Ty::RegExp, Repr::F64);
             return Ok((rv, Ty::RegExp, Repr::F64));
         }
+        // `new DatabaseSync(path, options)`. Five flags, each a boolean
+        // literal the checker has already held against the list, so what
+        // reaches the runtime is five constants and no object.
+        if cname == "DatabaseSync" {
+            let path = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, t, r) = self.expr_as(e, &Ty::Str, Repr::F64)?;
+                    self.materialise(rv, t, r)
+                }
+                None => return err(self.file, n.span, "`new DatabaseSync` needs a path to open"),
+            };
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let flag = |name: &str, default: bool| -> bool {
+                let Some(Expression::ObjectExpression(o)) = opts else { return default };
+                for p in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+                    if p.key.static_name().as_deref() != Some(name) {
+                        continue;
+                    }
+                    if let Expression::BooleanLiteral(v) = &p.value {
+                        return v.value;
+                    }
+                }
+                default
+            };
+            let ty = Ty::Database;
+            let rv = self.rt_call(
+                "ts_sqlite_open",
+                vec![
+                    path,
+                    Operand::Const(Const::Bool(flag("open", true))),
+                    Operand::Const(Const::Bool(flag("readOnly", false))),
+                    // Node creates the file unless the connection is read-only,
+                    // and has no option of its own for it.
+                    Operand::Const(Const::Bool(!flag("readOnly", false))),
+                    Operand::Const(Const::Bool(flag("enableForeignKeyConstraints", true))),
+                    // Node rejects a double-quoted string literal in DML and
+                    // accepts one in DDL, and this option is what turns the
+                    // first half back on.
+                    Operand::Const(Const::Bool(flag(
+                        "enableDoubleQuotedStringLiterals",
+                        false,
+                    ))),
+                ],
+                ty.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, ty, Repr::F64));
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };
             let most = if cname == "URL" { 2 } else { 1 };

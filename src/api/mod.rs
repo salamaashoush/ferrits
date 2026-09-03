@@ -246,6 +246,12 @@ pub trait Ret {
     /// one: `Promise.any` needs an `AggregateError` to exist.
     fn has_class(&self, name: &str) -> bool;
     fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32;
+    /// The same, for a layout standing for an object made without a
+    /// prototype: a `SELECT`'s row is one and `console.log` prints
+    /// `[Object: null prototype]` in front of it. Interned apart from the
+    /// layout with the same fields, so an object literal that happens to have
+    /// them does not inherit the prefix.
+    fn intern_row(&mut self, fields: Vec<crate::infer::Field>) -> u32;
     /// The general union, for a member whose result is one: `MessageEvent`'s
     /// `data` is `string | ArrayBuffer | Blob` and the tags a sum hands its
     /// members are the checker's, so the type cannot be written in the table
@@ -525,6 +531,10 @@ macro_rules! t {
     ($r:expr, CryptoKey) => { Ty::CryptoKey };
     ($r:expr, KeyObject) => { Ty::KeyObject };
     ($r:expr, Zlib) => { Ty::Zlib };
+    ($r:expr, Database) => { Ty::Database };
+    // What the receiver answers a row of. A statement carries its row type, so
+    // one line of table serves both the laid-out row and node's own record.
+    ($r:expr, Row) => { crate::api::sqlite::row_ty($r) };
     ($r:expr, ClientRequest) => { Ty::ClientRequest };
     ($r:expr, Http2Session) => { Ty::Http2Session };
     ($r:expr, Http2Server) => { Ty::Http2Server };
@@ -788,6 +798,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod set;
+pub mod sqlite;
 mod dir;
 mod statwatcher;
 mod dirent;
@@ -866,6 +877,7 @@ static TABLES: &[&[Member]] = &[
     reflect::MEMBERS,
     regexp::MEMBERS,
     set::MEMBERS,
+    sqlite::MEMBERS,
     stats::MEMBERS,
     dir::MEMBERS,
     statwatcher::MEMBERS,
@@ -934,6 +946,10 @@ pub static MODULES: &[&str] = &[
     "querystring",
     "readline",
     "readline/promises",
+    // Prefix-only, which `PREFIX_ONLY` is what says: node answers
+    // `MODULE_NOT_FOUND` for the bare name, so `normalise` takes this one only
+    // as `node:sqlite` and `node_modules` leaves it out of the bare list.
+    "sqlite",
     "stream",
     "string_decoder",
     "tls",
@@ -1018,6 +1034,9 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("https", &["Server"]),
     ("net", &["Server", "Socket"]),
     ("readline", &["Interface"]),
+    // `Session` is node's third and this declares its surface without building
+    // it, so the name binds and every member of it refuses by name.
+    ("sqlite", &["DatabaseSync", "Session", "StatementSync"]),
     ("readline/promises", &["Interface"]),
     ("string_decoder", &["StringDecoder"]),
     ("tls", &["SecureContext", "Server", "TLSSocket"]),
@@ -1266,6 +1285,9 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         // to be an arm of the receiver match in `build/call.rs` and the doc
         // above said so.
         Ty::Promise(_) => Some("Promise.prototype"),
+        // A statement, whose row type is what the parameter carries and what
+        // `Row` in the table projects back out.
+        Ty::Statement(_) => Some("StatementSync.prototype"),
         Ty::ReadableStream(_) => Some("ReadableStream.prototype"),
         Ty::Readable(_) => Some("stream.Readable.prototype"),
         Ty::Writable(_) => Some("stream.Writable.prototype"),
@@ -1534,6 +1556,12 @@ pub fn normalise(spec: &str) -> Option<&'static str> {
             .copied();
     }
     let bare = spec.trim_start_matches("node:");
+    // A module node only answers to prefixed is only answered to prefixed
+    // here. `require("sqlite")` is `MODULE_NOT_FOUND` there, so the bare name
+    // stays a program's own and a `./sqlite.ts` beside the file still wins.
+    if PREFIX_ONLY.contains(&bare) && !spec.starts_with("node:") {
+        return None;
+    }
     MODULES.iter().find(|m| **m == bare && !m.starts_with(TSLLVM_NS)).copied()
 }
 
@@ -1548,7 +1576,7 @@ pub const TSLLVM_NS: &str = "tsllvm:";
 /// is the test runner, so `module.builtinModules` leaves it out while
 /// `module.isBuiltin` answers true for the prefixed spelling. That asymmetry
 /// is node's own and was read off `node -e` rather than out of a list.
-pub static PREFIX_ONLY: &[&str] = &["test"];
+pub static PREFIX_ONLY: &[&str] = &["sqlite", "test"];
 
 /// The surfaces that are TypeScript rather than a table, and where each one's
 /// source is in the tree the compiler unpacks.
@@ -1610,7 +1638,11 @@ pub fn tsllvm_modules() -> Vec<&'static str> {
 /// and `module.isBuiltin` answer about. Node has never heard of `tsllvm:tui`
 /// and neither of them may claim it has.
 pub fn node_modules() -> Vec<&'static str> {
-    MODULES.iter().filter(|m| !m.starts_with(TSLLVM_NS)).copied().collect()
+    MODULES
+        .iter()
+        .filter(|m| !m.starts_with(TSLLVM_NS) && !PREFIX_ONLY.contains(m))
+        .copied()
+        .collect()
 }
 
 /// `module.builtinModules`, in node's own order and node's own spelling.

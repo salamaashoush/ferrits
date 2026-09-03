@@ -63,7 +63,8 @@ FEATURES+=("-DTSLLVM_NODE_VERSION=\"$NODE_VERSION\"")
 INC=(-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada
      -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl
      -Iruntime/vendor/zlib-ng -Iruntime/vendor/nghttp2
-     -Iruntime/vendor/nghttp2/includes -Iruntime/vendor/termbox2)
+     -Iruntime/vendor/nghttp2/includes -Iruntime/vendor/termbox2
+     -Iruntime/vendor/sqlite)
 # nghttp2 reads a `config.h` for the four things it asks the platform, and the
 # one beside its sources is written down rather than generated. `vendor_flags`
 # in `src/main.rs` passes the same define.
@@ -76,6 +77,16 @@ RAYDEF=(-DPLATFORM_DESKTOP_GLFW -DGRAPHICS_API_OPENGL_33 -D_GLFW_X11
         -D_GNU_SOURCE -fno-strict-aliasing -w)
 RAYINC=(-Iruntime/vendor/raylib -Iruntime/vendor/raylib/external/glfw/include
         -Iruntime/vendor/raygui)
+# sqlite takes fifteen defines of its own, and they are read out of
+# `src/main.rs` rather than repeated here for the reason the unit lists are.
+# Half of them decide which functions the library has at all: without
+# `SQLITE_ENABLE_COLUMN_METADATA` there is no `sqlite3_column_origin_name`, so
+# `runtime/sqlite.c` links against nothing, the linker falls through to the
+# bitcode archive looking for it and reports `file format not recognized` about
+# a file that is perfectly well formed. That is a day's worth of wrong trail
+# and it is why this list is read rather than written.
+mapfile -t SQLDEF < <(sed -n '/^    let sqlite_flags/,/^        .collect();/p' src/main.rs                       | grep -oE '"-DSQLITE_[A-Z0-9_]*=[0-9]*"' | tr -d '"')
+[ ${#SQLDEF[@]} -gt 0 ] || { echo "cannot read the sqlite defines from src/main.rs" >&2; exit 1; }
 # `crypto.c` calls into BoringSSL, so these have to link it. Rather than
 # compile 405 more translation units here, ask the compiler for the archive it
 # already built: every `ts_` symbol is defined by the objects above, so the
@@ -103,6 +114,7 @@ for f in "${VENDOR[@]}"; do
   o="$out/$(echo "$f" | tr / _).o"
   case "$f" in
     runtime/vendor/raylib/*|runtime/vendor/raygui/*) DEF=("${VDEF[@]}" "${RAYDEF[@]}") ;;
+    runtime/vendor/sqlite/*) DEF=("${VDEF[@]}" "${SQLDEF[@]}" -w) ;;
     *) DEF=("${VDEF[@]}") ;;
   esac
   if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${INC[@]}" "${RAYINC[@]}" "${DEF[@]}" \

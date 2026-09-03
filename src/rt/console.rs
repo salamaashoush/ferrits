@@ -15,6 +15,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `Record` made without a prototype prints one and an ordinary one does
     // not, and nothing in the type says which.
     rt("ts_ins_null_proto", "void", &["ptr"], Flag::NOUNWIND),
+    // The same prefix where the layout says so rather than the table, which is
+    // what a `SELECT`'s row is: the shape carries the flag, so there is
+    // nothing to ask at run time.
+    rt("ts_ins_null_proto_layout", "void", &[], Flag::NOUNWIND),
     rt("ts_ins_arrow", "void", &[], Flag::NOUNWIND),
     rt("ts_ins_str", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ins_word", "void", &["ptr"], Flag::NOUNWIND),

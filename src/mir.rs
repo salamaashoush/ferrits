@@ -1260,6 +1260,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::CryptoKey
         | Ty::KeyObject
         | Ty::Zlib
+        | Ty::Database
+        | Ty::Statement(_)
         | Ty::ClientRequest
         | Ty::Http2Session
         | Ty::Http2Server

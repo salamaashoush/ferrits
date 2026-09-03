@@ -87,6 +87,7 @@ pub mod diagnostics;
 pub mod dict;
 pub mod reflect;
 pub mod regex;
+pub mod sqlite;
 pub mod console;
 pub mod crypto;
 pub mod date;

@@ -263,6 +263,19 @@ pub enum Ty {
     /// asked of a deflater and an inflater is the same list, and which one it
     /// is, is settled by the call that made it.
     Zlib,
+    /// `DatabaseSync`: one sqlite connection, opened by a constructor and
+    /// belonging to the thread that opened it.
+    Database,
+    /// `StatementSync`, carrying the type of the row it answers.
+    ///
+    /// That parameter is the whole reason this is not one row in `BUILTINS`.
+    /// `db.prepare("SELECT id, name FROM t")` has its column list written in
+    /// the source, so the row is a record with `id` and `name` in it and a
+    /// program reads a field rather than looking a name up; a statement whose
+    /// text the compiler cannot read answers node's own
+    /// `Record<string, SQLOutputValue>` instead, and the same members serve
+    /// both.
+    Statement(Box<Ty>),
     /// A Web Crypto key: the bytes of a secret one or the `EVP_PKEY` of an
     /// asymmetric one, plus what it is for.
     ///
@@ -1195,6 +1208,10 @@ impl Ty {
             | Ty::StreamWriter(t)
             | Ty::TransformController(t)
             | Ty::Awaitable(t)
+            // What a statement answers is a type, so a refusal inside it is
+            // one here: `Statement` is in this arm rather than the leaf one
+            // below for the reason the comment above gives.
+            | Ty::Statement(t)
             | Ty::Group(t) => t.refused(),
             Ty::Map(k, v) | Ty::TransformStream(k, v) => k.refused() || v.refused(),
             Ty::Tuple(ts) => ts.iter().any(Ty::refused),
@@ -1220,6 +1237,7 @@ impl Ty {
             | Ty::NumSet(_)
             | Ty::Union(_)
             | Ty::Sum(_)
+            | Ty::Database
             | Ty::Unknown
             | Ty::Described
             | Ty::Regex
@@ -1474,6 +1492,8 @@ impl std::fmt::Display for Ty {
             Ty::CryptoKey => f.write_str("CryptoKey"),
             Ty::KeyObject => f.write_str("KeyObject"),
             Ty::Zlib => f.write_str("Zlib"),
+            Ty::Database => f.write_str("DatabaseSync"),
+            Ty::Statement(_) => f.write_str("StatementSync"),
             Ty::ClientRequest => f.write_str("http.ClientRequest"),
             Ty::Http2Session => f.write_str("ClientHttp2Session"),
             Ty::Http2Server => f.write_str("Http2SecureServer"),
@@ -1646,6 +1666,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::TlsServer, Some("tls.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
     b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
+    b(Ty::Database, Some("DatabaseSync.prototype"), ("ts_sqlite_db_dup", "ts_sqlite_db_drop"), "@ts_elem_sqlite_db"),
     b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),
     b(Ty::Http2Session, Some("ClientHttp2Session.prototype"), ("ts_http2_dup", "ts_http2_drop"), "@ts_elem_http2"),
     b(Ty::Http2Server, Some("Http2SecureServer.prototype"), ("ts_http2_server_dup", "ts_http2_server_drop"), "@ts_elem_http2srv"),

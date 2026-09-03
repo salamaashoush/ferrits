@@ -568,6 +568,15 @@ impl<'a> Builder<'a> {
                     Some(s) => s.clone(),
                     None => return err(self.file, Span::default(), "unknown object layout"),
                 };
+                // What node writes in front of an object made without a
+                // prototype, which a `SELECT`'s row is. The layout carries the
+                // flag and is interned apart from the one with the same
+                // fields, so nothing a program wrote picks this up.
+                if shape.null_proto {
+                    let rv =
+                        self.rt_call("ts_ins_null_proto_layout", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                }
                 let begin = self.rt_call(
                     "ts_ins_begin",
                     vec![Operand::Const(Const::Int(0))],

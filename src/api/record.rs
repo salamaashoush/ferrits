@@ -225,6 +225,14 @@ records! {
         nsname: Str, hostmaster: Str, serial: Num, refresh: Num, retry: Num,
         expire: Num, minttl: Num, type: (Opt<Str>),
     }
+
+    // What `StatementSync.columns` answers, one per result column. Four of the
+    // five are null for a column that is an expression rather than a table's,
+    // which is what `sqlite3_column_origin_name` and the three beside it say.
+    StatementColumn {
+        column: (Null<Str>), database: (Null<Str>), name: Str,
+        table: (Null<Str>), type: (Null<Str>),
+    }
 }
 
 /// Every record, checked against the C struct of the same name.
@@ -287,6 +295,18 @@ pub fn nested(t: &Ty) -> Option<&str> {
 /// `os.cpus()` answers `{ model, speed, times: { user, ... } }` with both
 /// halves in the program's own shape table.
 pub fn ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
+    interned_layout(r, name, false)
+}
+
+/// The same, for a record standing for an object node made without a
+/// prototype: `console.log` prints `[Object: null prototype]` in front of one,
+/// and `columns()` answers a list of them. Interned apart from the layout with
+/// the same fields, which is what `Shape::null_proto` is for.
+pub fn row_ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
+    interned_layout(r, name, true)
+}
+
+fn interned_layout(r: &mut dyn Ret, name: &str, null_proto: bool) -> Result<Ty, String> {
     let Some(rec) = find(name) else {
         return Err(format!("there is no record named `{name}`"));
     };
@@ -295,7 +315,7 @@ pub fn ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
         let Some(inner) = nested(&f.ty).map(str::to_string) else { continue };
         f.ty = ty(r, &inner)?;
     }
-    Ok(Ty::Shape(r.intern_shape(fields)))
+    Ok(Ty::Shape(if null_proto { r.intern_row(fields) } else { r.intern_shape(fields) }))
 }
 
 /// The record's type in a program that has already been checked.

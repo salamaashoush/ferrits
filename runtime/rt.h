@@ -124,6 +124,8 @@ enum {
   TS_OBJ_CHILD = 0x7E,
   TS_OBJ_CHILD_WAIT = 0x7F,
   TS_OBJ_STATWATCHER = 0x80,
+  TS_OBJ_SQLITE_DB = 0x81,
+  TS_OBJ_SQLITE_STMT = 0x82,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*
