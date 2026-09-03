@@ -69,17 +69,25 @@ ES2026    13 of 16 built
 ES2027     1 of 258 built
 ```
 
-The ES2026 delta is small and countable. `Math.sumPrecise` is built and four of
-the six base64 and hex members are; `Error.isError` is declared and not built;
-`Array.fromAsync`, both upsert pairs, `Iterator.concat`, the two JSON raw
-members and the two `setFrom` members are not declared at all. That is one
-proposal finished, one half done, one waiting on a lowering and four untouched.
+**Five of the seven ES2026 proposals are finished**: `Math.sumPrecise`,
+`Error.isError`, all six base64 and hex members, both upsert pairs, and
+`Iterator.concat`. What is left is `Array.fromAsync` and JSON source text
+access, and both are declared and refused by name rather than absent. Neither
+is a lowering away: `fromAsync` drains an async iterable into a promise, which
+is a state machine of its own, and `rawJSON` is branded, so `stringify` telling
+it from an object with a `rawJSON` property is a builtin type and its five arms.
 
-Of the ES2027 four, none is started. `Atomics`, `DisposableStack`,
-`AsyncDisposableStack`, `SuppressedError` and `Symbol` are absent as types, so
-their members answer for the type rather than for themselves. `Temporal.Now` and
-`Temporal.Instant` have six members declared as `Todo` in `src/api/temporal.rs`
-and the other seven classes are not declared at all.
+**One of the ES2027 four is finished**: `Atomics.pause`, which is the only
+member of that surface needing no threads. The other three are declared and
+not built. Explicit Resource Management is the one to do next, and the one this
+compiler is most exposed to. `Iterator.zip` and `zipKeyed` are two members
+beside the helpers that already exist. Temporal is nine types before it is a
+surface, which is why only its statics are declared, and why `es/LEDGER.md`
+counts its instance members as an absent type rather than as missing ones.
+
+`using` used to be worse than missing. It parsed as an ordinary binding and
+compiled as one, so the declaration succeeded and the disposal never ran; it is
+refused by name now, and `examples/types/u_using_declaration.ts` pins that.
 
 ## How the ledger is built, and why not by grep
 
@@ -129,45 +137,54 @@ member is missing by name rather than being told the surface has no such method.
 That is the working loop `CLAUDE.md` describes and it is what makes the order
 below safe to interrupt.
 
-**1. The ES2026 seven, easiest first.** `Error.isError` is a `Todo` waiting for
-a lowering. `setFromBase64` and `setFromHex` go beside the four base64 and hex
-members that already exist. Then `Iterator.concat`, the `Map` and `WeakMap`
-upsert pairs, and `Array.fromAsync`. JSON source text access goes last: it is
-the only one of the seven that touches the JSON path rather than adding a
-member, and the reviver it needs is already refused by name in `src/api/json.rs`.
-
-**2. Explicit Resource Management.** Highest value of the four and the one with
-real design in it. `using` is a declaration whose scope exit disposes, in
+**1. Explicit Resource Management.** Highest value of what is left and the one
+with real design in it. `using` is a declaration whose scope exit disposes, in
 reverse declaration order, on the normal path and on the throwing path alike.
 The throwing path is the whole of the risk: this compiler releases through
 landing pads already, and a disposal is another thing that has to happen there
-in a fixed order relative to the releases. `SuppressedError` is what a `dispose`
-that throws while an exception is already in flight produces. Note that
+in a fixed order relative to those releases. `SuppressedError` is what a
+`dispose` that throws while an exception is already in flight produces, and its
 `error` and `suppressed` are own properties of the instance rather than of the
 prototype, so an engine dump walks past them and the ledger asks for them by
 writing the program instead.
 
-The first thing in the way is smaller than the feature: `class R { [Symbol.dispose]() {} }`
-is refused today, computed method names being supported only for
-`[Symbol.iterator]` and `[Symbol.asyncIterator]`. `Symbol` is not a type here at
-all, which `ROADMAP.md` lists under "Not implemented", so the well-known symbol
-half has to be decided before the syntax half is worth writing.
+Two things are in the way and both are smaller than the feature.
+`class R { [Symbol.dispose]() {} }` is refused, computed method names being
+accepted only for `[Symbol.iterator]` and `[Symbol.asyncIterator]`; adding the
+two disposal symbols to that list is the smaller half. `Symbol` is not a type
+here at all, which `ROADMAP.md` lists under "Not implemented", so what a
+program can say about disposal has to be decided before the scope exit is worth
+writing. `examples/types/u_using_declaration.ts` and
+`u_symbol_dispose_method.ts` pin both refusals, so both fail this gate the day
+either stops firing.
 
-**3. `Atomics.pause`.** One member, and `Atomics` is not a type here, so it is a
-surface as well as a member. `ROADMAP.md` puts `Atomics` and `SharedArrayBuffer`
-under a threading model rather than a member list, and `pause` is the one member
-of it that needs no threads: it is a hint to the processor inside a spin loop.
+`just rc` and `just sanitize` are the gates for this rather than `cargo build`.
 
-**4. Joint Iteration.** `Iterator.zip` and `Iterator.zipKeyed`, beside the
-iterator helpers `src/api/iterator.rs` already has. The helpers are lazy and
-fuse, which is what `src/build/fuse.rs` is, and a zip is the first of them that
-reads two sources rather than one.
+**2. `Array.fromAsync`.** A promise of an array drained from an async iterable.
+`for await` is built and reuses the lowering an async generator's loop uses, so
+what this needs is the drain as a state machine of its own rather than anything
+new about iteration.
 
-**5. Temporal.** 243 members. Declare the whole surface as `Todo` first, which
-is the working loop, then build in the order real programs reach for it:
-`Temporal.Now`, `Instant`, `PlainDate`, `Duration`, then the rest. Do not let it
-swallow a session. If it wants an area file of its own, say so rather than
-starting one.
+**3. Joint Iteration.** `Iterator.zip` and `Iterator.zipKeyed`, beside the
+helpers `src/api/iterator.rs` has and the two statics next to them. An iterator
+here is a snapshot over a dense array, which is what made `concat` an array
+join; a zip reads two of those at once, and what it answers is a tuple per
+step, so the interesting half is the type rather than the walk. Neither node
+26.8.1 nor any tsc 7.0.2 library has it, so its example compares against bun
+and declares `TS2339`, the same shape `sum_precise.ts` already has.
+
+**4. JSON source text access.** The one that touches the JSON path rather than
+adding a member. `rawJSON` answers a branded value that `stringify` writes out
+verbatim, and the brand is a builtin type with the five arms `CLAUDE.md` sets
+out. The reviver's third argument carries `source` and waits on the reviver,
+which `src/api/json.rs` already refuses by name.
+
+**5. Temporal.** 243 members, of which the statics are declared. Build in the
+order real programs reach for it: `Temporal.Now`, `Instant`, `PlainDate`,
+`Duration`, then the rest. Each class is a type and costs five arms, so nine of
+them is the shape of the work rather than the member count. Do not let it
+swallow a session. It probably wants an area file of its own, and this file
+saying so is not the same as starting one.
 
 **6. The ES2025 stragglers the ledger names.** `Promise.try` is a `Todo` in
 `src/api/promise.rs` and one lowering away. `Iterator.from` is worth doing early
@@ -206,29 +223,64 @@ requires.
 all three before writing its test, because `conformance.sh` runs all three legs.
 
 ```
-                      node 26.8.1   bun 1.4.0   tsc 7.0.2
-Math.sumPrecise            no          yes        yes
-Iterator.zip               no          yes        no, not in any lib
-using, Symbol.dispose      yes         yes        yes, from lib es2025
-Atomics.pause              yes         yes        lib esnext only
-Temporal                   yes         yes        lib esnext only
+                        node 26.8.1   bun 1.4.0   tsc 7.0.2 --lib esnext
+Math.sumPrecise              no          yes       no, not in any lib
+Iterator.concat              yes         yes       no, not in any lib
+Iterator.zip                 no          yes       no, not in any lib
+Error.isError, setFrom*      yes         yes       yes
+using, Symbol.dispose        yes         yes       yes
+Atomics.pause                yes         yes       yes
+Temporal                     yes         yes       yes
 ```
 
-`conformance.sh` runs `tsc` with `--lib es2025`, not `esnext`. So `Atomics.pause`
-and `Temporal` type-check under `esnext` and not under the flags the gate
-actually uses, and `Iterator.zip` type-checks under neither: it is not in tsc
-7.0.2's lib at all. `tsc-diverges: TS####` is the escape hatch and it is checked
-in both directions, so a declared code that stops firing is a failure too.
-`Iterator.zip` and `Atomics.pause` are `TS2339` and `Temporal` is `TS2304`.
+`conformance.sh` and `types.sh` now ask `tsc` for `--lib esnext` rather than
+`--lib es2025`, which the comment beside the flags always said they should: the
+library is meant to be the newest one, and a year stops being newest. Under
+`es2025` every ES2026 member read as missing rather than as used wrongly. What
+`esnext` still does not have is `Math.sumPrecise`, `Iterator.concat` and
+`Iterator.zip`, so each declares `tsc-diverges: TS2339`, and `Iterator.concat`
+declares `TS7006` beside it because a callback whose parameter tsc cannot type
+is an implicit `any`. Both codes are checked in both directions, so one that
+stops firing fails the gate too, which is what keeps a declaration from rotting
+into a blanket suppression. `TS2339` is a common code, so a file declaring it
+should exercise one member rather than a whole surface: that is why
+`iterator_concat.ts` is separate from `iterators.ts`.
 
-**`conformance.sh` has no per-engine skip for a member an engine lacks.** It has
-`not-in-conformance:` for a whole file and a special case for node and `enum`,
-and nothing between them. `Math.sumPrecise` is built here and has no example at
-all, which is why this has not bitten yet. Adding one needs the skip to exist
-first, shaped like the `enum` case that is already there.
+**A member one engine lacks needs `engine-lacks`, and a file of its own.** The
+line reads `// engine-lacks: node Math.sumPrecise`, and it drops that one engine
+for that one file while the others still run it. Before it there was only
+`not-in-conformance:`, which drops every engine at once and so tests nothing.
+The skip is per file, so a member one engine is behind on cannot share a file
+with members every engine has: `sum_precise.ts` is separate from `es2026.ts`
+for exactly that reason, and `Iterator.zip` will want the same when it is built.
 
 **The API table is not the whole surface.** Believing a grep here is the single
 easiest way to waste a session. The ledger exists for this.
+
+**A class the compiler synthesises can also be a surface, and used to hide it.**
+`Error` is both, and a static call on it stopped at the class half: it found no
+static method and answered "declared but not implemented yet" for whatever the
+table held, built or not. So `src/api/error.rs` was unreachable and its members
+would have gone on reading as unbuilt however they were lowered. Both halves
+fall through to the table now, `infer` to `tc_surface_call` and `build` to
+`static_table_call`, and the same shape will come up for every future surface
+whose name is also a class.
+
+**A global namespace is not a builtin module.** `namespace_of` bottoms out on
+one, which is how `crypto.subtle` resolves, and `Temporal` is a global. Until
+`namespace_root` gave it a base case, `Temporal.Now.instant()` answered that
+`Temporal` is a type used as a value and never consulted the table it was
+declared in. The checker and the builder each have their own copy of that walk
+and they have to agree, because a chain one accepts has to be a chain the other
+finds.
+
+**`===` on an `unknown` or an `object` is box identity.** A number and an
+object with no member to name it each go into a freshly allocated slot per
+widening, so `const a: unknown = 5; const b: unknown = 5; a === b` is false
+here. `ROADMAP.md` carries it under the named divergences. It is felt in
+`WeakMap<object, V>` rather than in a comparison, a key widened at `set` and
+again at `get` being two boxes, which is why the upsert example keys its
+`WeakMap` with a record: a class or a record is a `Ptr` slot and unaffected.
 
 **`Todo` is a feature, not a failure.** Declare the whole surface first,
 including what will not be built this session. A member that refuses by name is
