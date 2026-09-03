@@ -17,6 +17,17 @@ struct TsListener {
 };
 
 static void add(TsListener **head, void *cb, int once, int shape, int handler) {
+  // The standard's spelling registers a function once. `addEventListener`
+  // keys a registration on the type and the callback, so adding the same one
+  // twice is the second call doing nothing; node's `EventEmitter.on` is the
+  // opposite and appends, which is why this is the shape and not the mode.
+  // `runtime/event.c` keeps the same rule for an `EventTarget`, which is
+  // where it was read off node.
+  if (shape == TS_SHAPE_EVENT && !handler) {
+    for (TsListener *l = *head; l; l = l->next) {
+      if (l->cb == cb && l->shape == shape && !l->handler) return;
+    }
+  }
   TsListener *l = calloc(1, sizeof *l);
   if (!l) trap("out of memory registering a listener");
   ts_obj_dup(cb);
