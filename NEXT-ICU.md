@@ -60,12 +60,27 @@ Node is a JIT. Any string can reach `new Intl.NumberFormat(x)` at run time, so
 it ships every locale. This compiler sees the whole program, and the mechanisms
 for using that are already here:
 
-- **The type carries the locale.** `const LOCALE = "de-DE"` has type
-  `Ty::StrLit("de-DE")`, so `api::Ret::args()` sees the value with no tracing
-  pass at all. A union of literals is a `Ty::StrSet` and every member of it
-  counts. `written_name(n)` and `written_opt(n, key)` already read a name and an
-  option out of a call, which is how `crypto.subtle` picks a different operation
-  for `"AES-GCM"` than for `"ECDSA"`.
+- **The type can carry the locale, and one thing has to change first.**
+  `Ty::StrLit` and `Ty::StrSet` exist and an annotated `const L: "de-DE"` has
+  the first, so `api::Ret::args()` would see the value with no tracing pass at
+  all. What does not work yet is the form a program actually writes: `const L =
+  "de-DE"` widens to `string` here, where tsc infers `"de-DE"`. Measured, so
+  that is a gap on its own terms rather than an ICU one:
+
+  ```ts
+  function f(x: "en" | "fr"): void {}
+  const g = "fr";
+  f(g);            // tsc accepts this; this compiler answers `found `string``
+  ```
+
+  `types.sh` says rejecting a program tsc accepts is a failure, so this is
+  already a bug. Fixing it is what makes the locale readable from a binding
+  rather than only from the token at the call.
+- **The token at the call is readable today.** `written_name(n)` and
+  `written_opt(n, key)` read a name and an option out of a call site, which is
+  how `crypto.subtle` picks a different operation for `"AES-GCM"` than for
+  `"ECDSA"`. That covers `new Intl.NumberFormat("de-DE")` written out, and
+  nothing else, until the widening above is fixed.
 - **The link already drops what is unused.** `src/main.rs` passes
   `-ffunction-sections -fdata-sections` and `--gc-sections`, which is why a
   program that never opens a socket carries none of `runtime/tls.c`.
