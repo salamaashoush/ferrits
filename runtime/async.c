@@ -97,6 +97,8 @@ typedef struct TsGroupWait {
   // more than one, so a scan afterwards would answer whichever came earlier in
   // the array. Borrowed; the array being waited on holds the reference.
   TsPromise *bad;
+  // The same the other way round, which `Promise.any` waits for.
+  TsPromise *good;
 } TsGroupWait;
 
 struct TsTask {
@@ -566,6 +568,7 @@ static void settle(TsPromise *p, int32_t state, uint64_t v, void *err,
       p->group->failed = 1;
       p->group->bad = p;
     }
+    if (state == 1 && !p->group->good) p->group->good = p;
     p->group = NULL;
   }
   for (int32_t i = 0; i < p->nwaiters; i++) {
@@ -1821,6 +1824,40 @@ int64_t ts_promise_any_wait(TsArray *ps) {
   TsLoop *lp = cur_loop();
   for (int64_t i = 0; i < ps->len; i++)
     ((TsPromise *)ts_load_ptr(ps->data + i * 8))->handled = 1;
+  // Counted rather than scanned, for the reason `ts_promise_all` is: waiting
+  // for the first to fulfil while the rest reject looked at every input after
+  // every turn, and fifty thousand of them took two and a quarter seconds
+  // against node's ninety-nine milliseconds.
+  TsGroupWait w = {0, 0, NULL, NULL};
+  int mine = 1;
+  for (int64_t i = 0; i < ps->len && mine; i++) {
+    TsPromise *p = ts_load_ptr(ps->data + i * 8);
+    if (!p->state && p->group) mine = 0;
+  }
+  if (mine) {
+    for (int64_t i = 0; i < ps->len; i++) {
+      TsPromise *p = ts_load_ptr(ps->data + i * 8);
+      // One that had already fulfilled, where the lowest index is the answer:
+      // none of them fulfilled first in time.
+      if (p->state == 1 && !w.good) w.good = p;
+      if (p->state) continue;
+      p->group = &w;
+      w.pending++;
+    }
+    while (!w.good && w.pending > 0) {
+      if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
+          && !tsi_pool_outstanding(&lp->pool))
+        exit(13);
+      pump_once(1);
+    }
+    int64_t at = -1;
+    for (int64_t i = 0; i < ps->len; i++) {
+      TsPromise *p = ts_load_ptr(ps->data + i * 8);
+      if (p->group == &w) p->group = NULL;
+      if (p == w.good) at = i;
+    }
+    return at;
+  }
   for (;;) {
     int64_t pending = 0;
     for (int64_t i = 0; i < ps->len; i++) {
@@ -1873,7 +1910,7 @@ TsPromise *ts_promise_all(TsArray *ps) {
   // count, and this falls back to the scan for the whole call rather than
   // carrying two mechanisms at once. Two groups over one promise is legal and
   // rare, and getting it wrong would be a wait that never ends.
-  TsGroupWait w = {0, 0, NULL};
+  TsGroupWait w = {0, 0, NULL, NULL};
   int mine = 1;
   for (int64_t i = 0; i < ps->len && mine; i++) {
     TsPromise *p = ts_load_ptr(ps->data + i * 8);
