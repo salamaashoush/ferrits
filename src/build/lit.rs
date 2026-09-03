@@ -763,6 +763,74 @@ impl<'a> Builder<'a> {
         Ok(self.into_temp(rv, Ty::Str, Repr::F64))
     }
 
+    /// `Number(x)`, which is a conversion per shape the way `String(x)` is.
+    ///
+    /// It used to take a string and nothing else, which is not what node's
+    /// takes and not what `tsc` types: `Number(10n)` is `10` there and was a
+    /// type error here. A shape with no numeric form is still refused by name
+    /// rather than answered `NaN`, an object converting to nothing useful
+    /// being a bug this compiler can see and node cannot.
+    pub(in crate::build) fn to_number_op(
+        &mut self,
+        o: Operand,
+        ty: &Ty,
+        repr: Repr,
+        want: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        match ty {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                let rv = self.rt_call("ts_str_to_num", vec![o], Ty::Num, want);
+                Ok((rv, Ty::Num, want))
+            }
+            // Already a number, so the call is the representation change and
+            // nothing else.
+            Ty::Num | Ty::NumSet(_) => {
+                Ok(self.convert(RValue::Use(o), ty.clone(), repr, &Ty::Num, want))
+            }
+            // One and zero, written as the branch rather than as a widening:
+            // a boolean is one machine bit here and a number is sixty-four or
+            // a double, so there is no representation the two share.
+            Ty::Bool | Ty::BoolLit(_) => {
+                let out = self.temp(Ty::Num, want);
+                let yes = self.fresh();
+                let no = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: o, then: yes, else_: no });
+                for (b, n) in [(yes, 1i64), (no, 0)] {
+                    self.start(b);
+                    let k = match want {
+                        Repr::Int => Const::Int(n),
+                        _ => Const::F64((n as f64).to_bits()),
+                    };
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(k))));
+                    self.terminate(Term::Goto(join));
+                }
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Num, want))
+            }
+            // The digits as a double, which loses precision past 2^53 exactly
+            // as node's does.
+            Ty::BigInt => {
+                let rv = self.rt_call("ts_bigint_to_f64", vec![o], Ty::Num, Repr::F64);
+                let v = self.into_temp(rv, Ty::Num, Repr::F64);
+                Ok(self.convert(RValue::Use(v), Ty::Num, Repr::F64, &Ty::Num, want))
+            }
+            Ty::Null => Ok(self.convert(
+                RValue::Use(Operand::Const(Const::Int(0))),
+                Ty::Num,
+                Repr::Int,
+                &Ty::Num,
+                want,
+            )),
+            Ty::Undef | Ty::Void => {
+                let nan = Operand::Const(Const::F64(f64::NAN.to_bits()));
+                Ok(self.convert(RValue::Use(nan), Ty::Num, Repr::F64, &Ty::Num, want))
+            }
+            other => err(self.file, span, format!("there is no numeric form of a `{other}` yet")),
+        }
+    }
+
     /// The string form of a tagged value, as a switch over its shapes.
     ///
     /// An array's is its elements joined by commas, which is what

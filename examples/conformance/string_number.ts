@@ -72,3 +72,13 @@ console.log(Number.MAX_VALUE + "|" + Number.MIN_VALUE + "|" + Number.POSITIVE_IN
 console.log(Number.isInteger(1) + "|" + Number.isInteger(1.5) + "|" + Number.isFinite(1) + "|" + Number.isNaN(Number.NaN));
 console.log(Number.isSafeInteger(9007199254740991) + "|" + Number.isSafeInteger(9007199254740993));
 console.log(Number.parseFloat("1.5x") + "|" + Number.parseInt("42px") + "|" + Number.parseInt("0x1f"));
+
+// `Number(x)` is a conversion per shape the way `String(x)` is, and it used to
+// take a string and nothing else: `Number(10n)` is `10` in node and in `tsc`'s
+// types and was a type error here. A boolean is the branch rather than a
+// widening, one machine bit and a double having no representation in common.
+console.log(Number("42") + "|" + Number(" 7 ") + "|" + Number("") + "|" + Number("x"));
+console.log(Number(42) + "|" + Number(4.5) + "|" + Number(-0));
+console.log(Number(10n) + "|" + Number(-3n) + "|" + Number(12345678901234567890n));
+console.log(Number(true) + "|" + Number(false));
+console.log(Number(null) + "|" + Number(undefined));

@@ -1068,9 +1068,13 @@ impl<'a> Builder<'a> {
                 Ok(Some((RValue::Use(out), Ty::Str, Repr::F64)))
             }
             "Number" => {
-                let args = self.args_as(c, &sig.params, &[Repr::F64])?;
-                let rv = self.rt_call("ts_str_to_num", args, ty.clone(), repr);
-                Ok(Some((rv, ty, repr)))
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    return err(self.file, c.span, "`Number` takes one argument");
+                };
+                let (rv, t, r) = self.expr(e)?;
+                let o = self.materialise(rv, t.clone(), r);
+                let (rv, t, r) = self.to_number_op(o, &t, r, repr, e.span())?;
+                Ok(Some((rv, t, r)))
             }
             // The truthiness test `if (x)` already asks for, written as a
             // call. Every value here has one, so this takes whatever it is
