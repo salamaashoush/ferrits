@@ -458,6 +458,7 @@ macro_rules! t {
     ($r:expr, Stats) => { Ty::Stats };
     ($r:expr, Dirent) => { Ty::Dirent };
     ($r:expr, PerfEntry) => { Ty::PerfEntry };
+    ($r:expr, ChildProcess) => { Ty::ChildProcess };
     ($r:expr, Dir) => { Ty::Dir };
     ($r:expr, Stdio) => { Ty::Stdio };
     ($r:expr, Console) => { Ty::Console };

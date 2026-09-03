@@ -12,6 +12,7 @@
 #include "dns.h"
 #include "http.h"
 #include "net.h"
+#include "nodestream.h"
 #include "text.h"
 
 #include <stdatomic.h>
@@ -1404,6 +1405,7 @@ static void tag_dup(void *t) {
     case TS_OBJ_UDP: ts_udp_dup(t); break;
     case TS_OBJ_DNSQ: tsi_dnsq_dup(t); break;
     case TS_OBJ_READLINE: ts_readline_dup(t); break;
+    case TS_OBJ_PIPE_SRC: tsi_pipe_source_dup(t); break;
     default: ts_watch_dup(t); break;
   }
 }
@@ -1414,6 +1416,7 @@ static void tag_drop(void *t) {
     case TS_OBJ_UDP: ts_udp_drop(t); break;
     case TS_OBJ_DNSQ: tsi_dnsq_drop(t); break;
     case TS_OBJ_READLINE: ts_readline_drop(t); break;
+    case TS_OBJ_PIPE_SRC: tsi_pipe_source_drop(t); break;
     default: ts_watch_drop(t); break;
   }
 }
@@ -1429,6 +1432,11 @@ static void deliver(TsPollEvent *evs, int n) {
       case TS_OBJ_UDP: tsi_udp_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_DNSQ: tsi_dns_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
+      case TS_OBJ_PIPE_SRC: tsi_pipe_source_ready(evs[i].tag, evs[i].what); break;
+      // The reaper's tag is persistent, so `tag_dup` and `tag_drop` need no
+      // case for it: both answer nothing for a persistent object before they
+      // look at the kind. Do not add one thinking it was forgotten.
+      case TS_OBJ_CHILD_WAIT: tsi_child_reap(evs[i].tag, evs[i].what); break;
       default: tsi_watch_event(evs[i].tag, evs[i].what, evs[i].err); break;
     }
   }

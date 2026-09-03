@@ -330,6 +330,13 @@ pub enum Ty {
     /// `Dirent` costs nothing beyond the name, where a `Stats` for each would
     /// be a syscall per entry for something the directory already said.
     Dirent,
+    /// What `child_process.spawn` answers: a child whose output is read as it
+    /// arrives and whose exit arrives as an event.
+    ///
+    /// Its event set is closed, `spawn`, `exit`, `close` and `error`, which is
+    /// what lets `src/api/event.rs` resolve a listener's parameters at compile
+    /// time and is why no general emitter is under it.
+    ChildProcess,
     /// What `performance.mark` and `performance.measure` answer, and what the
     /// three `getEntries` members hand back.
     ///
@@ -1207,6 +1214,7 @@ impl Ty {
             | Ty::Date
             | Ty::Stats
             | Ty::Dirent
+            | Ty::ChildProcess
             | Ty::PerfEntry
             | Ty::Dir
             | Ty::FileHandle
@@ -1350,6 +1358,7 @@ impl std::fmt::Display for Ty {
             Ty::Stats => f.write_str("Stats"),
             Ty::Dirent => f.write_str("Dirent"),
             Ty::PerfEntry => f.write_str("PerformanceEntry"),
+            Ty::ChildProcess => f.write_str("ChildProcess"),
             Ty::Dir => f.write_str("Dir"),
             Ty::Date => f.write_str("Date"),
             Ty::Stdio => f.write_str("WriteStream"),
@@ -1522,6 +1531,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Stats, Some("Stats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),
     b(Ty::Dirent, Some("Dirent.prototype"), ("ts_dirent_dup", "ts_dirent_drop"), "@ts_elem_dirent"),
     b(Ty::PerfEntry, Some("PerformanceEntry.prototype"), ("ts_perf_entry_dup", "ts_perf_entry_drop"), "@ts_elem_perf_entry"),
+    b(Ty::ChildProcess, Some("ChildProcess.prototype"), ("ts_child_dup", "ts_child_drop"), "@ts_elem_child"),
     b(Ty::Dir, Some("Dir.prototype"), ("ts_dir_dup", "ts_dir_drop"), "@ts_elem_dir"),
     b(Ty::FileHandle, Some("FileHandle.prototype"), ("ts_fh_dup", "ts_fh_drop"), "@ts_elem_fh"),
     b(Ty::Socket, Some("Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),

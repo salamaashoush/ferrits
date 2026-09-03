@@ -197,3 +197,66 @@ fn callback_of<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
         .unwrap_or(Ty::Void);
     arg_as(b, cx, i, &want, "`exec` needs a callback")
 }
+
+/// `spawn(file, args, options)`, which answers a `ChildProcess` rather than
+/// what the child wrote.
+pub fn spawn<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let file = arg_as(b, &cx, 0, &Ty::Str, "`spawn` needs a file to run")?;
+    let want = Ty::Array(Box::new(Ty::Str));
+    let args = arg_as(b, &cx, 1, &want, "`spawn` needs its arguments")?;
+    // Nothing but the refusals: `spawn` opens all three descriptors as streams,
+    // so there is no option here this could still honour.
+    no_spawn_options(b, &cx)?;
+    let rv = b.rt_call("ts_spawn_child", vec![file, args], cx.ty.clone(), Repr::F64);
+    Ok((rv, cx.ty, Repr::F64))
+}
+
+/// Every option node's `spawn` takes, refused by name with its own reason.
+fn no_spawn_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<()> {
+    let Some(e) = cx.call.arguments.get(2).and_then(|a| a.as_expression()) else {
+        return Ok(());
+    };
+    let Expression::ObjectExpression(o) = e.without_parentheses() else {
+        return err(b.file, cx.span, "`spawn`'s options have to be written out here");
+    };
+    let Some(p) = o.properties.first() else { return Ok(()) };
+    let ObjectPropertyKind::ObjectProperty(p) = p else {
+        return err(b.file, cx.span, "`spawn` options take no spread");
+    };
+    let Some(name) = crate::infer::prop_name(&p.key) else {
+        return err(b.file, cx.span, "`spawn`'s options have to be written out here");
+    };
+    let why = match name.as_str() {
+        "stdio" => {
+            "where the child's three descriptors go, and this answers all \
+             three as streams, so there is nothing left for it to select"
+        }
+        "shell" => {
+            "a command line rather than an argument list, which is `execSync`: \
+             the two are separate members here and not a flag"
+        }
+        "cwd" => {
+            "where the child runs, which the synchronous half takes and this \
+             one does not: `posix_spawn_file_actions_addchdir_np` is one line \
+             and the option is one line, and neither is written yet"
+        }
+        "env" => {
+            "the environment the child is given, which this hands over whole \
+             from the parent's rather than replacing"
+        }
+        "detached" | "uid" | "gid" => {
+            "a session and a set of credentials, which `posix_spawn` sets \
+             through an attribute this does not build"
+        }
+        "signal" | "timeout" | "killSignal" => {
+            "a deadline and what enforces it, which is a timer over a child \
+             and `kill` is what a program has instead"
+        }
+        "argv0" | "windowsHide" | "windowsVerbatimArguments" | "serialization" => {
+            "a name the child sees for itself, a Windows console and an IPC \
+             encoding, none of which this opens"
+        }
+        other => return err(b.file, cx.span, format!("`spawn` has no `{other}` option")),
+    };
+    err(b.file, cx.span, format!("`spawn`'s `{name}` is {why}, and is not built"))
+}

@@ -20,14 +20,19 @@
 // the child fills the one nobody is reading.
 #include "async.h"
 #include "collections.h"
+#include "emitter.h"
 #include "except.h"
 #include "fs.h"
+#include "nodestream.h"
+#include "poll.h"
 #include "pool.h"
 #include "rt.h"
 #include "text.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -560,4 +565,447 @@ void ts_exec_file_async(TsString *file, TsArray *args, TsString *cwd,
   child_async(parts, n + 1, naming.label, cwd, input, cb);
   child_args_free(&naming);
   free(parts);
+}
+
+// ------------------------------------------------------------------- spawn
+//
+// A child whose output a program reads as it arrives and whose exit reaches it
+// as an event, where the two above run one to completion and answer what it
+// wrote.
+//
+// **`SIGCHLD` to a self-pipe, not `pidfd_open`.** `pidfd` is Linux 5.3 and
+// Darwin wants `EVFILT_PROC`, which `tsi_poll_add` cannot express: `poll.h`
+// abstracts descriptors and not processes. A handler that writes one byte is
+// async-signal-safe and is one code path on both.
+//
+// **Only a registered pid is reaped.** `execSync` above does its own blocking
+// `waitpid` on its own child, and a reaper that took every child there is would
+// make that one fail with `ECHILD`.
+typedef struct TsChildProcess {
+  int32_t rc;
+  int32_t kind;
+  int32_t pid;
+  // What `exit` and `close` carry. Node reports a code and a null signal, or a
+  // null code and the signal's name, and never both.
+  int32_t code;
+  int32_t sig;
+  int32_t reaped;
+  int32_t killed;
+  int32_t closed;
+  // The `errno` where the child never started, kept apart from `code` because
+  // node reports both: the message names it and `exitCode` is its negative.
+  int32_t start_error;
+  // What the failure names, which is the file as the call wrote it.
+  char *label;
+  // How many of the two output streams have yet to end. `close` waits for
+  // them: a grandchild holding the write end open after the child has gone
+  // makes `exit` and `close` two moments rather than one, which they are under
+  // node.
+  int32_t pending;
+  TsReadable *out;
+  TsReadable *err;
+  TsNodeWritable *in;
+  TsListener *on_spawn;
+  TsListener *on_exit;
+  TsListener *on_close;
+  TsListener *on_error;
+  // The live list, which the reaper walks and which keeps a running child
+  // alive: node's loop waits for one with no listener at all.
+  struct TsChildProcess *next;
+} TsChildProcess;
+
+static TsChildProcess *child_live;
+
+// Whether the loop should be watching for a child to finish, which is a
+// question `child_forget` asks before `child_watch_sync` is written.
+static void child_watch_sync(void);
+
+void ts_child_dup(void *p) {
+  TsChildProcess *c = p;
+  if (!c || c->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (c->rc < 0) rc_fail("dup of a ChildProcess whose count is already negative", c);
+  if (c->kind != TS_OBJ_CHILD)
+    rc_fail("dup of a ChildProcess with a corrupt kind, probably already freed", c);
+#endif
+  c->rc++;
+}
+
+// The listeners, released at the terminal state rather than when the count
+// falls, for the reason `readable_release` in `nodestream.c` gives: a listener
+// that captured the child it is on is a cycle nothing here collects, and
+// `close` is the point after which nothing more can be emitted.
+static void child_release(TsChildProcess *c) {
+  tsi_listeners_free(&c->on_spawn);
+  tsi_listeners_free(&c->on_exit);
+  tsi_listeners_free(&c->on_close);
+  tsi_listeners_free(&c->on_error);
+}
+
+void ts_child_drop(void *p) {
+  TsChildProcess *c = p;
+  if (!c || c->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (c->rc < 0) rc_fail("drop of a ChildProcess whose count is already negative", c);
+  if (c->kind != TS_OBJ_CHILD)
+    rc_fail("drop of a ChildProcess with a corrupt kind, probably already freed", c);
+#endif
+  if (--c->rc > 0) return;
+  child_release(c);
+  free(c->label);
+  if (c->out) ts_readable_drop(c->out);
+  if (c->err) ts_readable_drop(c->err);
+  if (c->in) ts_node_writable_drop(c->in);
+  ts_free(c, (int64_t)sizeof(TsChildProcess));
+}
+
+TS_ELEM_OPS(ts_elem_child, void, ts_child_dup, ts_child_drop);
+
+// The list's own reference, given back where the child can say nothing more.
+// That is what stops a program exiting while a child is still running and what
+// lets it exit once one has finished.
+static void child_forget(TsChildProcess *c) {
+  for (TsChildProcess **at = &child_live; *at; at = &(*at)->next) {
+    if (*at != c) continue;
+    *at = c->next;
+    c->next = NULL;
+    ts_child_drop(c);
+    child_watch_sync();
+    return;
+  }
+}
+
+// The name node reports for the signal that took a child, which is the `SIG*`
+// spelling and not what `strsignal` answers: that one describes the signal
+// ("Terminated") where node names it ("SIGTERM").
+//
+// A table over the macros rather than the numbers, because the numbers differ
+// between Linux and Darwin and the names do not. `sigabbrev_np` would answer
+// the same thing on glibc 2.32 and nowhere else.
+static const char *tsi_signal_name(int sig) {
+  switch (sig) {
+#define TS_SIG(name) case name: return #name;
+    TS_SIG(SIGHUP) TS_SIG(SIGINT) TS_SIG(SIGQUIT) TS_SIG(SIGILL)
+    TS_SIG(SIGTRAP) TS_SIG(SIGABRT) TS_SIG(SIGFPE) TS_SIG(SIGKILL)
+    TS_SIG(SIGBUS) TS_SIG(SIGSEGV) TS_SIG(SIGSYS) TS_SIG(SIGPIPE)
+    TS_SIG(SIGALRM) TS_SIG(SIGTERM) TS_SIG(SIGURG) TS_SIG(SIGSTOP)
+    TS_SIG(SIGTSTP) TS_SIG(SIGCONT) TS_SIG(SIGCHLD) TS_SIG(SIGTTIN)
+    TS_SIG(SIGTTOU) TS_SIG(SIGXCPU) TS_SIG(SIGXFSZ) TS_SIG(SIGVTALRM)
+    TS_SIG(SIGPROF) TS_SIG(SIGWINCH) TS_SIG(SIGUSR1) TS_SIG(SIGUSR2)
+#ifdef SIGIO
+    TS_SIG(SIGIO)
+#endif
+#ifdef SIGPWR
+    TS_SIG(SIGPWR)
+#endif
+#ifdef SIGSTKFLT
+    TS_SIG(SIGSTKFLT)
+#endif
+#undef TS_SIG
+    default: return "SIGTERM";
+  }
+}
+
+// `close`, which node emits where the child has been reaped **and** both of
+// its output streams have ended, whichever is later.
+static void child_maybe_close(TsChildProcess *c) {
+  if (c->closed || !c->reaped || c->pending > 0) return;
+  c->closed = 1;
+  double code = c->sig ? tsi_opt_num_null() : (double)c->code;
+  void *sig = c->sig ? (void *)ts_str_new_lit(tsi_signal_name(c->sig)) : tsi_null;
+  tsi_emit_close(&c->on_close, code, sig);
+  if (c->sig && sig) ts_str_drop(sig);
+  child_release(c);
+  child_forget(c);
+}
+
+// One of the two output streams reaching its end.
+static void child_stream_ended(void *ctx) {
+  TsChildProcess *c = ctx;
+  if (c->pending > 0) c->pending--;
+  child_maybe_close(c);
+}
+
+// The child has been reaped. `exit` carries the code and the signal the way
+// node does: a number and a null, or a null and the signal's name.
+static void child_exited(TsChildProcess *c, int status) {
+  if (c->reaped) return;
+  c->reaped = 1;
+  if (WIFSIGNALED(status)) {
+    c->sig = WTERMSIG(status);
+    c->code = 0;
+  } else {
+    c->code = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+    c->sig = 0;
+  }
+  double code = c->sig ? tsi_opt_num_null() : (double)c->code;
+  void *sig = c->sig ? (void *)ts_str_new_lit(tsi_signal_name(c->sig)) : tsi_null;
+  tsi_emit_close(&c->on_exit, code, sig);
+  if (c->sig && sig) ts_str_drop(sig);
+  child_maybe_close(c);
+}
+
+// The reaper: one self-pipe for the whole process, and one byte per `SIGCHLD`.
+//
+// Persistent, so `tag_dup` and `tag_drop` in `runtime/async.c` need no case
+// for it: both answer nothing for a persistent object before they look at the
+// kind. Only `deliver` routes to it.
+typedef struct {
+  int32_t rc;
+  int32_t kind;
+} ChildWait;
+
+static ChildWait child_wait = {TS_RC_PERSISTENT, TS_OBJ_CHILD_WAIT};
+static int child_signal_pipe[2] = {-1, -1};
+
+// One byte and nothing else. This is a signal handler, so `write` is the whole
+// of what may be called here, and `errno` is put back because the handler can
+// land between a syscall and the read of its own.
+static void child_on_sigchld(int sig) {
+  (void)sig;
+  int saved = errno;
+  char one = 1;
+  ssize_t ignored = write(child_signal_pipe[1], &one, 1);
+  (void)ignored;
+  errno = saved;
+}
+
+static void child_nonblock(int fd) {
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  fl = fcntl(fd, F_GETFD, 0);
+  if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+static int32_t child_watching;
+
+// Watched only while a child is live. A registration is work the loop waits
+// on, so one held for the life of the process is a program that never exits;
+// the handler stays installed either way, which costs a program that spawned
+// once nothing.
+static void child_watch_sync(void) {
+  int want = child_live ? TS_POLL_READ : 0;
+  int was = child_watching ? TS_POLL_READ : 0;
+  if (want == was || child_signal_pipe[0] < 0) return;
+  if (!tsi_loop_watch(child_signal_pipe[0], was, want, &child_wait)) return;
+  child_watching = want ? 1 : 0;
+}
+
+// Set up once, on the first `spawn`. A program that never spawns installs no
+// handler and opens no descriptor.
+static int child_watch_ready(void) {
+  if (child_signal_pipe[0] >= 0) return 1;
+  if (pipe(child_signal_pipe) != 0) return 0;
+  child_nonblock(child_signal_pipe[0]);
+  child_nonblock(child_signal_pipe[1]);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = child_on_sigchld;
+  sigemptyset(&sa.sa_mask);
+  // Restarted rather than interrupted, so a `read` elsewhere in this runtime
+  // does not have to grow an `EINTR` loop it did not need before.
+  sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+  sigaction(SIGCHLD, &sa, NULL);
+  return 1;
+}
+
+// A byte arrived, so at least one child has changed state. Which one it was is
+// not in the byte, so every registered pid is asked; a pid nobody registered is
+// left alone, which is what keeps `execSync`'s own blocking wait working.
+void tsi_child_reap(void *tag, int32_t what) {
+  (void)tag;
+  (void)what;
+  char drain[64];
+  while (read(child_signal_pipe[0], drain, sizeof drain) > 0) {
+  }
+  // Over a copy of the list, because emitting `exit` runs a program's listener
+  // and that listener may spawn, kill or let go of anything.
+  for (TsChildProcess *c = child_live; c;) {
+    TsChildProcess *next = c->next;
+    if (!c->reaped) {
+      int status = 0;
+      pid_t got = waitpid((pid_t)c->pid, &status, WNOHANG);
+      if (got == (pid_t)c->pid) {
+        ts_child_dup(c);
+        child_exited(c, status);
+        ts_child_drop(c);
+      }
+    }
+    c = next;
+  }
+}
+
+#define TS_CHILD_ON(fn, slot)                                                 \
+  void fn(TsChildProcess *c, void *cb, double mode, const TsElemOps *ops) {    \
+    (void)ops;                                                                 \
+    tsi_listen(&c->slot, cb, (int32_t)mode);                                   \
+  }
+
+TS_CHILD_ON(ts_child_on_spawn, on_spawn)
+TS_CHILD_ON(ts_child_on_exit, on_exit)
+TS_CHILD_ON(ts_child_on_close, on_close)
+TS_CHILD_ON(ts_child_on_error, on_error)
+
+TsReadable *ts_child_stdout(TsChildProcess *c) {
+  ts_readable_dup(c->out);
+  return c->out;
+}
+
+TsReadable *ts_child_stderr(TsChildProcess *c) {
+  ts_readable_dup(c->err);
+  return c->err;
+}
+
+TsNodeWritable *ts_child_stdin(TsChildProcess *c) {
+  ts_node_writable_dup(c->in);
+  return c->in;
+}
+
+double ts_child_pid(TsChildProcess *c) { return (double)c->pid; }
+int32_t ts_child_killed(TsChildProcess *c) { return c->killed; }
+
+// `null` until it has exited, and null for one a signal took: node reports a
+// code or a signal and never both.
+double ts_child_exit_code(TsChildProcess *c) {
+  if (!c->reaped || c->sig) return tsi_opt_num_null();
+  return (double)c->code;
+}
+
+TsString *ts_child_signal_code(TsChildProcess *c) {
+  if (!c->reaped || !c->sig) return tsi_null;
+  return ts_str_new_lit(tsi_signal_name(c->sig));
+}
+
+// `kill([signal])`, whose default is `SIGTERM` and whose answer is whether the
+// signal was delivered. A child already reaped is `false` rather than an
+// error, which is node's answer.
+int32_t ts_child_kill(TsChildProcess *c, double sig) {
+  if (c->reaped || c->pid <= 0) return 0;
+  int which = sig > 0 ? (int)sig : SIGTERM;
+  if (kill((pid_t)c->pid, which) != 0) return 0;
+  c->killed = 1;
+  return 1;
+}
+
+// The one this half exists for. The spawn is `child_run`'s, split in two: the
+// same descriptors and the same `posix_spawnp`, with the draining replaced by
+// three streams the loop drives.
+static void child_failed_to_start(void *ctx) {
+  TsChildProcess *c = ctx;
+  char msg[4300];
+  const char *code;
+  const char *text;
+  tsi_uv_error(c->start_error, &code, &text);
+  (void)text;
+  snprintf(msg, sizeof msg, "spawn %s %s", c->label ? c->label : "", code);
+  void *err = tsi_error_new(msg);
+  tsi_emit1(&c->on_error, err);
+  if (err && tsi_error_ops) tsi_error_ops->drop(err);
+  // Node fires `close` with the negative errno, never fires `exit` at all, and
+  // leaves that same number in `exitCode`.
+  c->closed = 1;
+  tsi_emit_close(&c->on_close, (double)c->code, tsi_null);
+  child_release(c);
+  child_forget(c);
+}
+
+static void child_started(void *ctx) {
+  TsChildProcess *c = ctx;
+  tsi_emit0(&c->on_spawn);
+}
+
+static void child_deferred_drop(void *ctx) { ts_child_drop(ctx); }
+
+static TsChildProcess *child_spawn(const char *const *parts, int64_t n) {
+  TsChildProcess *c = ts_alloc((int64_t)sizeof(TsChildProcess));
+  memset(c, 0, sizeof *c);
+  c->rc = 1;
+  c->kind = TS_OBJ_CHILD;
+  c->pid = -1;
+  c->label = n > 0 ? strdup(parts[0]) : NULL;
+
+  ChildArgs args = {NULL, NULL, NULL};
+  int in[2] = {-1, -1};
+  int out[2] = {-1, -1};
+  int err[2] = {-1, -1};
+  int why = 0;
+  if (!child_args_build(&args, parts, n) || !child_watch_ready()) {
+    why = ENOMEM;
+  } else if (socketpair(AF_UNIX, SOCK_STREAM, 0, in) != 0) {
+    why = errno;
+  } else if (pipe(out) != 0) {
+    why = errno;
+  } else if (pipe(err) != 0) {
+    why = errno;
+  } else {
+    posix_spawn_file_actions_t fa;
+    why = posix_spawn_file_actions_init(&fa);
+    if (!why) {
+      posix_spawn_file_actions_adddup2(&fa, in[1], 0);
+      posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+      posix_spawn_file_actions_adddup2(&fa, err[1], 2);
+      posix_spawn_file_actions_addclose(&fa, in[0]);
+      posix_spawn_file_actions_addclose(&fa, out[0]);
+      posix_spawn_file_actions_addclose(&fa, err[0]);
+      pid_t pid = -1;
+      why = posix_spawnp(&pid, args.argv[0], &fa, NULL, args.argv, environ);
+      posix_spawn_file_actions_destroy(&fa);
+      if (!why) c->pid = (int32_t)pid;
+    }
+  }
+  // The ends the child owns, closed here whichever way it went: closing them
+  // is what makes the reads below see an end at all.
+  if (in[1] >= 0) close(in[1]);
+  if (out[1] >= 0) close(out[1]);
+  if (err[1] >= 0) close(err[1]);
+  child_args_free(&args);
+
+  if (why) {
+    if (in[0] >= 0) close(in[0]);
+    if (out[0] >= 0) close(out[0]);
+    if (err[0] >= 0) close(err[0]);
+    c->start_error = why;
+    c->code = -why;
+    c->sig = 0;
+    // Reaped in the sense that asks: nothing is coming, so `exitCode` answers
+    // rather than staying null, which is node's answer for one that never ran.
+    c->reaped = 1;
+    // Reported a turn later, so the listeners a program registers after the
+    // call are the ones that hear it. The read half does the same.
+    ts_child_dup(c);
+    tsi_defer(child_failed_to_start, c, child_deferred_drop);
+    return c;
+  }
+
+  c->pending = 2;
+  c->out = tsi_readable_over_pipe(out[0], child_stream_ended, c);
+  c->err = tsi_readable_over_pipe(err[0], child_stream_ended, c);
+  c->in = tsi_writable_over_fd(in[0]);
+  // The list's own reference, which is what keeps a running child alive: node's
+  // loop waits for one with no listener at all.
+  ts_child_dup(c);
+  c->next = child_live;
+  child_live = c;
+  child_watch_sync();
+  ts_child_dup(c);
+  tsi_defer(child_started, c, child_deferred_drop);
+  return c;
+}
+
+TsChildProcess *ts_spawn_child(TsString *file, TsArray *args) {
+  int64_t n = args ? args->len : 0;
+  if (n > CHILD_MAX_ARGS - 2) {
+    tsi_throw_message("spawn takes at most 4094 arguments");
+  }
+  const char **parts = calloc((size_t)n + 1, sizeof *parts);
+  if (!parts) trap("out of memory starting a process");
+  parts[0] = tsi_cstr(file);
+  for (int64_t i = 0; i < n; i++) {
+    TsString *s = NULL;
+    memcpy(&s, args->data + i * args->elem_size, sizeof s);
+    parts[i + 1] = tsi_cstr(s);
+  }
+  TsChildProcess *c = child_spawn(parts, n + 1);
+  free(parts);
+  return c;
 }

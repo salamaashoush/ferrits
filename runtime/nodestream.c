@@ -17,6 +17,8 @@
 #include "emitter.h"
 #include "except.h"
 #include "fs.h"
+#include "nodestream.h"
+#include "poll.h"
 #include "pool.h"
 #include "rt.h"
 #include "stream.h"
@@ -183,6 +185,14 @@ typedef struct TsReadable {
   // listens for `error` and nothing else never starts the flow, and node emits
   // this one whether or not anything is reading.
   char *open_error;
+  // Told once, where nothing more will be emitted. A `ChildProcess` is what
+  // asks: node emits its `close` where the child has been reaped *and* both of
+  // its output streams have closed, and a stream closes once it has handed
+  // over everything it held, which is not the turn its descriptor ended on. A
+  // chunk the poller pushed is given to a `data` listener from a task, so a
+  // source reporting its own EOF put `close` ahead of the last chunk.
+  void (*ended)(void *ctx);
+  void *ctx;
 } TsReadable;
 
 // The listeners, released at the terminal state rather than when the count
@@ -198,6 +208,14 @@ static void readable_release(TsReadable *r) {
   tsi_listeners_free(&r->on_end);
   tsi_listeners_free(&r->on_error);
   tsi_listeners_free(&r->on_close);
+}
+
+// The end, once, whichever of the terminal states it came from.
+static void readable_ended(TsReadable *r) {
+  void (*tell)(void *) = r->ended;
+  if (!tell) return;
+  r->ended = NULL;
+  tell(r->ctx);
 }
 
 void ts_readable_dup(void *p) {
@@ -225,6 +243,10 @@ void ts_readable_drop(void *p) {
   // `readable_release` gives.
   readable_release(r);
   if (r->inner) ts_stream_drop(r->inner);
+  // A stream let go before it reached one of those is still an end as far as
+  // whoever was waiting for one is concerned, and the descriptor has gone back
+  // by now: the stream's own release is what closed it.
+  readable_ended(r);
   free(r->open_error);
   ts_free(r, (int64_t)sizeof(TsReadable));
 }
@@ -243,6 +265,7 @@ static void readable_finish(TsReadable *r) {
   tsi_emit0(&r->on_end);
   tsi_emit0(&r->on_close);
   readable_release(r);
+  readable_ended(r);
 }
 
 // One pull: the readable and the promise it is waiting on. Both are the
@@ -281,6 +304,7 @@ static void readable_chunk(void *ctx) {
       tsi_emit1(&r->on_error, err);
       tsi_emit0(&r->on_close);
       readable_release(r);
+      readable_ended(r);
     }
     // `ts_obj_release` alone would be the count and nothing else: an `Error`
     // is a layout the compiler emitted and only its own drop releases the
@@ -320,6 +344,7 @@ static void readable_open_failed(void *ctx) {
   if (err && tsi_error_ops) tsi_error_ops->drop(err);
   tsi_emit0(&r->on_close);
   readable_release(r);
+  readable_ended(r);
 }
 
 static void readable_pump(TsReadable *r) {
@@ -374,6 +399,7 @@ void ts_readable_destroy(TsReadable *r) {
   }
   tsi_emit0(&r->on_close);
   readable_release(r);
+  readable_ended(r);
 }
 
 // What `for await` steps, which is the stream's own pair: the loop and the
@@ -496,6 +522,189 @@ TsReadable *ts_readable_from(TsArray *items) {
 TsStream *ts_readable_to_web(TsReadable *r) {
   ts_stream_dup(r->inner);
   return r->inner;
+}
+
+// ------------------------------------------------------------ a pipe source
+//
+// A stream over a descriptor the loop watches, where `FileSource` above is one
+// a pool thread reads.
+//
+// The difference is not a preference. `pread` answers a file and cannot answer
+// a pipe: a pipe is ready or it is not, and which of the two it is belongs to
+// the poller. So the consumer's appetite maps onto the registration rather than
+// onto a submitted read, and a read happens where the poller says there is
+// something to read.
+//
+// Counted, and its own object rather than a field on the `Readable`, because
+// what the poller holds has to be something whose lifetime this file controls:
+// an event can name a watcher an earlier event in the same batch closed, which
+// is what `deliver` holds a reference across the batch for. The registration
+// takes one of its own, exactly as `readline.c` does, so a count that reached
+// zero means the poller has already let go.
+typedef struct TsPipeSource {
+  int32_t rc;
+  int32_t kind;
+  int fd;
+  // Borrowed: the stream holds this, so counting the other way would be a
+  // cycle neither end could break. Cleared before the stream goes.
+  TsStream *stream;
+  int32_t watching;
+  int32_t done;
+  // Borrowed the same way, and cleared at the same point: what this is for is
+  // deciding who reports the end. Where something is consuming the readable,
+  // the readable reports it once it has handed the rest over; where nothing is,
+  // the descriptor ending is as far as it will get and this is the only place
+  // that can say so.
+  TsReadable *owner;
+} TsPipeSource;
+
+// The descriptor has ended, which is not yet the `Readable` having emitted
+// everything it holds. A readable being read reaches `readable_finish` on its
+// own and tells then, one chunk at a time behind it; one that nothing is
+// reading never gets there, so the end is reported here instead.
+static void pipe_at_end(TsPipeSource *s) {
+  TsReadable *r = s->owner;
+  if (!r) return;
+  if (!r->finished && (r->flowing || r->pulling)) return;
+  readable_ended(r);
+}
+
+void tsi_pipe_source_dup(void *p) {
+  TsPipeSource *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a pipe source whose count is already negative", s);
+  if (s->kind != TS_OBJ_PIPE_SRC)
+    rc_fail("dup of a pipe source with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
+}
+
+void tsi_pipe_source_drop(void *p) {
+  TsPipeSource *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("drop of a pipe source whose count is already negative", s);
+  if (s->kind != TS_OBJ_PIPE_SRC)
+    rc_fail("drop of a pipe source with a corrupt kind, probably already freed", s);
+#endif
+  if (--s->rc > 0) return;
+  if (s->fd >= 0) close(s->fd);
+  ts_free(s, (int64_t)sizeof(TsPipeSource));
+}
+
+// What the poller should hold: readable, and only while the consumer has room
+// and the descriptor has not ended.
+static void pipe_sync(TsPipeSource *s, int want) {
+  int mask = (s->fd >= 0 && !s->done && want) ? TS_POLL_READ : 0;
+  int was = s->watching ? TS_POLL_READ : 0;
+  if (mask == was) return;
+  if (!tsi_loop_watch(s->fd, was, mask, s)) return;
+  s->watching = mask ? 1 : 0;
+  if (!was) tsi_pipe_source_dup(s);
+  else if (!mask) tsi_pipe_source_drop(s);
+}
+
+static void pipe_want(void *source, int on) { pipe_sync(source, on); }
+
+// The consumer will not read the rest, so the descriptor goes back now rather
+// than when the last reference does. Nothing to wait for, which is what the
+// null answer says.
+static TsPromise *pipe_cancel(void *source) {
+  TsPipeSource *s = source;
+  s->done = 1;
+  pipe_sync(s, 0);
+  if (s->fd >= 0) {
+    close(s->fd);
+    s->fd = -1;
+  }
+  return NULL;
+}
+
+static const TsStreamSource pipe_source_ops = {pipe_want, pipe_cancel};
+
+// The stream's own reference, given back when it goes. It clears the back
+// pointer first, because a registration this file has not taken down yet would
+// otherwise reach a stream that is being freed.
+static void pipe_source_release(void *p) {
+  TsPipeSource *s = p;
+  s->done = 1;
+  pipe_sync(s, 0);
+  s->stream = NULL;
+  // The readable is being freed around this call, so what is left of it is not
+  // this source's to reach afterwards. Its own drop is what reports the end.
+  s->owner = NULL;
+  tsi_pipe_source_drop(s);
+}
+
+// The poller saying there is something to read. One read per event: the
+// descriptor is non-blocking, so an empty one answers `EAGAIN` and the next
+// event is what comes back.
+void tsi_pipe_source_ready(void *tag, int32_t what) {
+  (void)what;
+  TsPipeSource *s = tag;
+  if (s->done || s->fd < 0 || !s->stream) return;
+  tsi_pipe_source_dup(s);
+  for (;;) {
+    char buf[TS_FS_CHUNK];
+    ssize_t n = read(s->fd, buf, sizeof buf);
+    if (n > 0) {
+      if (!tsi_stream_push(s->stream, buf, n)) break;
+      // The consumer may have filled up, in which case the source is told to
+      // stop and this loop stops with it.
+      if (!tsi_stream_wants(s->stream)) break;
+      continue;
+    }
+    if (n == 0) {
+      s->done = 1;
+      pipe_sync(s, 0);
+      close(s->fd);
+      s->fd = -1;
+      tsi_stream_close(s->stream);
+      pipe_at_end(s);
+      break;
+    }
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+    s->done = 1;
+    pipe_sync(s, 0);
+    tsi_stream_fail(s->stream, "the pipe could not be read");
+    pipe_at_end(s);
+    break;
+  }
+  tsi_pipe_source_drop(s);
+}
+
+static void pipe_nonblock(int fd) {
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+// A `Readable` over a descriptor the loop watches. The descriptor is this
+// stream's from here: it is closed when the stream ends, is cancelled, or goes.
+TsReadable *tsi_readable_over_pipe(int fd, void (*ended)(void *ctx), void *ctx) {
+  pipe_nonblock(fd);
+  TsPipeSource *s = ts_alloc((int64_t)sizeof(TsPipeSource));
+  memset(s, 0, sizeof *s);
+  s->rc = 1;
+  s->kind = TS_OBJ_PIPE_SRC;
+  s->fd = fd;
+  TsReadable *r = readable_new(&ts_elem_array);
+  r->ended = ended;
+  r->ctx = ctx;
+  s->owner = r;
+  // Not idle, unlike the file source. A file has opened no read until somebody
+  // asks; a child is writing whether or not anyone is listening, and a pipe
+  // nobody registered never reports its end, so `close` would wait for a
+  // stream that had already finished. So this one is registered at once and
+  // the mark is what stops it: `tell_source` turns the registration off when
+  // the queue fills and back on when a reader drains it, which is the same
+  // backpressure node applies.
+  r->inner = tsi_stream_new(s, &pipe_source_ops, TS_FS_CHUNK);
+  s->stream = r->inner;
+  tsi_stream_hold(r->inner, s, pipe_source_release);
+  pipe_sync(s, 1);
+  return r;
 }
 
 // ------------------------------------------------------------- the file sink
@@ -875,6 +1084,15 @@ static TsNodeWritable *writable_over(int fd, const char *path, FileSink **out) {
   tsi_writable_hold(w->inner, file_sink_drop);
   *out = s;
   return w;
+}
+
+// A `Writable` over a descriptor somebody else opened, which is what a child's
+// standard input is. The sink is the file one unchanged: it writes on a pool
+// thread and a socket to a child that is not reading blocks there rather than
+// on the loop, which is the same bargain a slow file already makes.
+TsNodeWritable *tsi_writable_over_fd(int fd) {
+  FileSink *s = NULL;
+  return writable_over(fd, NULL, &s);
 }
 
 TsNodeWritable *ts_create_write_stream(TsString *path) {

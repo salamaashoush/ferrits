@@ -73,13 +73,50 @@ members! {
             Lower::Custom(crate::build::lower::child::exec_file);
 
         // The streaming one, which answers a `ChildProcess`: an emitter whose
-        // `stdout` and `stderr` are `Readable`s and whose `stdin` is a
-        // `Writable`. The streams exist; what does not is a child whose exit
-        // arrives as an event. `pidfd_open` into the poller is that on Linux
-        // and `EVFILT_PROC` is on Darwin, which the poller abstracts
-        // descriptors rather than processes for, and a pipe-backed source is a
-        // second kind beside the file one in `runtime/nodestream.c`.
-        rest spawn() -> Str = Lower::Todo;
+        // `stdout` and `stderr` are `Readable`s the loop drives and whose
+        // `stdin` is a `Writable`.
+        //
+        // No shell, like `execFileSync`: the arguments are the arguments.
+        // Node's `shell` option is refused for the reason its siblings are, in
+        // `src/build/lower/child.rs`, and `execSync` is the member that runs a
+        // command line.
+        opt1 spawn(Str, [Str], Opts) -> ChildProcess =
+            Lower::Custom(crate::build::lower::child::spawn);
+    }
+
+    // What `spawn` answers. Node's own object has `connected`, `spawnfile` and
+    // `spawnargs` beside these; the first belongs to an IPC channel this does
+    // not open, and the other two are what the call already wrote.
+    "ChildProcess.prototype" {
+        // The three descriptors, each answered as the stream it is. Node calls
+        // them `Socket`s, having put one over each pipe; what a program can do
+        // with them is a stream's, and `ROADMAP.md` names the difference.
+        prop stdout() -> (Readable<Buffer>) = Lower::Rt("ts_child_stdout", &[Recv]);
+        prop stderr() -> (Readable<Buffer>) = Lower::Rt("ts_child_stderr", &[Recv]);
+        prop stdin() -> (Writable<Buffer>) = Lower::Rt("ts_child_stdin", &[Recv]);
+
+        prop pid() -> Num = Lower::Rt("ts_child_pid", &[Recv]);
+        // Whether a signal was sent, not whether the child is gone: node's
+        // `killed` is the send and `exitCode` is the outcome.
+        prop killed() -> Bool = Lower::Rt("ts_child_killed", &[Recv]);
+        // `null` until it has exited, and null for one a signal took: node
+        // reports a code or a signal and never both.
+        prop exitCode() -> (Null<Num>) = Lower::Rt("ts_child_exit_code", &[Recv]);
+        prop signalCode() -> (Null<Str>) =
+            Lower::Rt("ts_child_signal_code", &[Recv]);
+
+        // `SIGTERM` where none was named, which is node's default. The answer
+        // is whether the signal went, and a child already reaped is `false`
+        // rather than an error.
+        opt0 kill(Num) -> Bool =
+            Lower::Rt("ts_child_kill", &[Recv, AtOr(0, I(0))]);
+
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self =
+            Lower::Custom(crate::build::lower::event::on);
     }
 }
 

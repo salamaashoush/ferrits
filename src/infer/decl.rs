@@ -3243,6 +3243,9 @@ impl<'a> Infer<'a> {
                 "PerformanceEntry" | "PerformanceMark" | "PerformanceMeasure" => {
                     return Ty::PerfEntry
                 }
+                // What `spawn` answers, so naming it in an annotation is all a
+                // program can do with the name.
+                "ChildProcess" => return Ty::ChildProcess,
                 "Date" => return Ty::Date,
                 "WriteStream" | "ReadStream" => return Ty::Stdio,
                 "Console" => return Ty::Console,

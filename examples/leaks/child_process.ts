@@ -9,7 +9,7 @@
 // the two growing buffers the child's output arrives in. The failure paths are
 // the ones worth measuring, because `tsi_throw_message` does not come back and
 // anything still held when it is reached is held for good.
-import { exec, execFile, execFileSync, execSync } from "node:child_process";
+import { exec, execFile, execFileSync, execSync, spawn } from "node:child_process";
 
 const TURNS = Number(process.argv[2] ?? "40");
 
@@ -19,6 +19,32 @@ function once(run: (done: () => void) => void): Promise<void> {
 
 let seen = 0;
 for (let i = 0; i < TURNS; i++) {
+  // `spawn`, which holds the most: a child on the live list, two streams the
+  // poller drives, a writable over a socket, and four listener lists released
+  // at `close` rather than when the count falls. The one that never starts is
+  // the other shape, where nothing is registered and the failure is deferred.
+  await once((done) =>
+    spawn("echo", ["one"]).on("close", () => {
+      seen += 1;
+      done();
+    }),
+  );
+  await once((done) => {
+    const c = spawn("cat", []);
+    c.stdout.on("data", (d) => {
+      seen += d.length;
+    });
+    c.on("close", () => done());
+    c.stdin.write(Buffer.from("fed"));
+    c.stdin.end();
+  });
+  await once((done) =>
+    spawn("no-such-binary-xyz", ["a"]).on("close", () => {
+      seen += 1;
+      done();
+    }),
+  );
+
   // The asynchronous two, which hold the callback across a pool thread and
   // build both outputs whichever way the run went.
   await once((done) =>

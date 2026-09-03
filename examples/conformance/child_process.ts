@@ -1,7 +1,14 @@
 // bun-diverges: bun writes `Executable not found in $PATH: "x"` where node
 // writes `spawnSync x ENOENT` for the synchronous half and `spawn x ENOENT`
-// for the other. Node is the reference the contract names and every other line
-// here agrees.
+// for the other, and for a `spawn` that never started it leaves `exitCode`
+// null and closes with an undefined signal where node leaves the negative
+// errno and a null one. Node is the reference the contract names and every
+// other line here agrees.
+//
+// tsc-diverges: TS18047 -- `@types/node` types a child's three descriptors as
+// nullable, because node's `stdio` option can replace one with something that
+// is not a stream. That option is refused here, so all three are always there
+// and a program narrowing them would be narrowing nothing.
 //
 // `node:child_process`'s synchronous half, which is what a build script uses.
 //
@@ -14,7 +21,7 @@
 // The child's standard error is forwarded as it arrives *and* kept: the `oops`
 // below appears on this program's own error stream, and the message a failure
 // throws carries what the child wrote there.
-import { exec, execFile, execFileSync, execSync } from "node:child_process";
+import { exec, execFile, execFileSync, execSync, spawn } from "node:child_process";
 
 const bytes = execSync("echo hello");
 console.log("bytes:", bytes.length, JSON.stringify(bytes.toString()));
@@ -94,3 +101,60 @@ await once((done) =>
     done();
   }),
 );
+
+// `spawn`, which is the streaming one: the child's output arrives as it is
+// written and its exit arrives as an event.
+//
+// The order is node's and `close` is not `exit` said twice: `exit` fires where
+// the child is reaped and `close` where its output streams have ended as well.
+// One of them reports a code with a null signal and the other a null code with
+// the signal's name, and never both.
+function watched(
+  file: string,
+  args: string[],
+  go: (c: ReturnType<typeof spawn>, seen: string[]) => void,
+): Promise<string> {
+  return new Promise<string>((done) => {
+    const seen: string[] = [];
+    const c = spawn(file, args);
+    c.on("spawn", () => seen.push("spawn"));
+    c.on("error", (e) => seen.push("error:" + e.message));
+    c.on("exit", (code, signal) => seen.push("exit:" + code + "/" + signal));
+    c.on("close", (code, signal) => {
+      seen.push("close:" + code + "/" + signal);
+      seen.push("then:" + c.exitCode + "/" + c.signalCode + "/" + c.killed);
+      done(seen.join(" | "));
+    });
+    go(c, seen);
+  });
+}
+
+console.log("ran:", await watched("sh", ["-c", "echo out; echo err 1>&2; exit 3"], (c, seen) => {
+  c.stdout.on("data", (d) => seen.push("out:" + d.toString().trim()));
+  c.stderr.on("data", (d) => seen.push("err:" + d.toString().trim()));
+}));
+
+// A signal reports the signal and a null code, and `killed` is the send rather
+// than the outcome.
+console.log("killed:", await watched("sleep", ["5"], (c) => {
+  setTimeout(() => {
+    c.kill();
+  }, 20);
+}));
+
+// One that cannot start fires `error`, never fires `exit`, and closes with the
+// negative errno, which is also what `exitCode` is left holding.
+console.log("missing:", await watched("no-such-binary-xyz", [], () => {}));
+
+// The writable half reaches the child.
+console.log("fed:", await watched("cat", [], (c, seen) => {
+  c.stdout.on("data", (d) => seen.push("back:" + d.toString()));
+  c.stdin.write(Buffer.from("through stdin"));
+  c.stdin.end();
+}));
+
+// `close` waits for the streams, which a grandchild holding one open after the
+// child has gone is what shows: the late chunk arrives between the two.
+console.log("late:", await watched("sh", ["-c", "(sleep 0.06; echo late) & exit 4"], (c, seen) => {
+  c.stdout.on("data", (d) => seen.push("out:" + d.toString().trim()));
+}));

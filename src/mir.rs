@@ -1228,6 +1228,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Signal
         | Ty::Stats
         | Ty::Dirent
+        | Ty::ChildProcess
         | Ty::PerfEntry
         | Ty::Dir
         | Ty::Date

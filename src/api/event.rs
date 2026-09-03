@@ -61,7 +61,10 @@ macro_rules! ev_ty {
     // own element type and not a width fixed here: a `Readable` over a file
     // carries `Buffer`s and `Readable.from(["a"])` carries strings.
     ($r:expr, Elem) => { crate::api::elem_of($r.recv()) };
-    ($r:expr, $t:tt) => { t!(&Ty::Void, $t) };
+    // Every remaining shape, handed to `t!` whole. Many tokens rather than one
+    // tree, because a type spelled with angle brackets is several and `t!` is
+    // the half that knows them: `Null<Num>` reaches here as four.
+    ($r:expr, $($t:tt)+) => { t!(&Ty::Void, $($t)+) };
 }
 
 /// `args` is the positional spelling and `dom` the standard's. Written out per
@@ -234,6 +237,17 @@ events! {
         end() = "ts_readable_on_end";
         error(Error) = "ts_readable_on_error";
         close() = "ts_readable_on_close";
+    }
+
+    // A child process, whose set is closed too. `exit` and `close` carry the
+    // same two, a code and a signal, and node reports one of them and never
+    // both: a code with a null signal, or a null code with the signal's name.
+    // `close` is not `exit` said twice, and waits for both output streams.
+    args "ChildProcess.prototype" {
+        spawn() = "ts_child_on_spawn";
+        exit((Null<Num>), (Null<Str>)) = "ts_child_on_exit";
+        close((Null<Num>), (Null<Str>)) = "ts_child_on_close";
+        error(Error) = "ts_child_on_error";
     }
 
     // The writable half, and the same closed set. `drain` is the one the shape

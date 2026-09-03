@@ -120,6 +120,9 @@ enum {
   TS_OBJ_READABLE = 0x7A,
   TS_OBJ_NODE_WRITABLE = 0x7B,
   TS_OBJ_PERF_ENTRY = 0x7C,
+  TS_OBJ_PIPE_SRC = 0x7D,
+  TS_OBJ_CHILD = 0x7E,
+  TS_OBJ_CHILD_WAIT = 0x7F,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*
@@ -269,6 +272,16 @@ typedef struct TsString {
 static inline double tsi_opt_num_absent(void) {
   double d;
   uint64_t bits = TS_OPT_NUM_UNDEF;
+  memcpy(&d, &bits, sizeof d);
+  return d;
+}
+
+// The other one, for a member whose absence node spells `null` rather than
+// `undefined`, and a program can tell the two apart. A `ChildProcess`'s
+// `exitCode` is null until it has exited and null for one a signal took.
+static inline double tsi_opt_num_null(void) {
+  double d;
+  uint64_t bits = TS_OPT_NUM_NULL;
   memcpy(&d, &bits, sizeof d);
   return d;
 }
