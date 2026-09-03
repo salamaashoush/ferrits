@@ -130,6 +130,7 @@ enum {
   TS_OBJ_SQLITE_SESSION = 0x84,
   TS_OBJ_NUMBER_FORMAT = 0x85,
   TS_OBJ_LIST_FORMAT = 0x86,
+  TS_OBJ_PLURAL_RULES = 0x87,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

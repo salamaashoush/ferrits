@@ -916,6 +916,11 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_intl_number_new", args, Ty::NumberFormat, Repr::F64);
             return Ok((rv, Ty::NumberFormat, Repr::F64));
         }
+        if cname == "Intl.PluralRules" {
+            let args = crate::build::lower::intl::plural_args(self, n)?;
+            let rv = self.rt_call("ts_intl_plural_new", args, Ty::PluralRules, Repr::F64);
+            return Ok((rv, Ty::PluralRules, Repr::F64));
+        }
         if cname == "Intl.ListFormat" {
             let args = crate::build::lower::intl::list_format_args(self, n)?;
             let rv = self.rt_call("ts_intl_list_new", args, Ty::ListFormat, Repr::F64);

@@ -24,6 +24,7 @@ const ROUNDING: &[&str] = &[
 ];
 const TRAILING: &[&str] = &["auto", "stripIfInteger"];
 const LIST_TYPE: &[&str] = &["conjunction", "disjunction", "unit"];
+const PLURAL_TYPE: &[&str] = &["cardinal", "ordinal"];
 const LIST_STYLE: &[&str] = &["long", "short", "narrow"];
 
 /// `Intl.getCanonicalLocales(x)`, where `x` is a tag or a list of them.
@@ -41,6 +42,11 @@ pub fn supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, 
 /// of its own and borrow its lists.
 pub fn list_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     locale_list(b, cx, "ts_intl_list_supported_one", "ts_intl_list_supported_many")
+}
+
+/// The same for plural rules, whose set is smaller again.
+pub fn plural_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    locale_list(b, cx, "ts_intl_plural_supported_one", "ts_intl_plural_supported_many")
 }
 
 /// A tag or a list of them, as the list every one of these answers.
@@ -137,6 +143,42 @@ fn format_args<'a>(
     }
     args.push(count(number(b, opts, "roundingIncrement", span)?.unwrap_or(1.0)));
     Ok(args)
+}
+
+/// `new Intl.PluralRules(locales, { type, ...digits })`, as the eight the
+/// runtime takes.
+///
+/// The digit options are the same ones `NumberFormat` reads and they decide
+/// the answer rather than only its shape: the category is the number's *as
+/// written*, so a minimum fraction digit moves English's 1 from `one` to
+/// `other`.
+pub fn plural_args<'a>(b: &mut Builder<'a>, n: &'a NewExpression<'a>) -> R<Vec<Operand>> {
+    let span = n.span;
+    let tag = match n.arguments.first().and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, ty, repr) = b.expr(e)?;
+            let (rv, _, _) = b.convert(rv, ty, repr, &Ty::Str, Repr::F64);
+            b.materialise(rv, Ty::Str, Repr::F64)
+        }
+        None => Operand::Const(Const::Undef),
+    };
+    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    let min_significant = number(b, opts, "minimumSignificantDigits", span)?;
+    let max_significant = number(b, opts, "maximumSignificantDigits", span)?;
+    let significant = min_significant.is_some() || max_significant.is_some();
+    let low = number(b, opts, "minimumFractionDigits", span)?.unwrap_or(0.0);
+    let high = number(b, opts, "maximumFractionDigits", span)?
+        .unwrap_or(if low > 3.0 { low } else { 3.0 });
+    Ok(vec![
+        tag,
+        named(b, opts, "type", PLURAL_TYPE, 0, span)?,
+        count(number(b, opts, "minimumIntegerDigits", span)?.unwrap_or(1.0)),
+        count(low),
+        count(high),
+        count(if significant { min_significant.unwrap_or(1.0) } else { 0.0 }),
+        count(if significant { max_significant.unwrap_or(21.0) } else { 0.0 }),
+        named(b, opts, "roundingMode", ROUNDING, 6, span)?,
+    ])
 }
 
 /// `new Intl.ListFormat(locales, { type, style })`, as the three the runtime

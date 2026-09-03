@@ -13,10 +13,10 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **529** built
-- **131** declared and refused by name
+- **531** built
+- **132** declared and refused by name
 - **20** refused, and not in the API table at all
-- **159** on a type that does not exist here
+- **156** on a type that does not exist here
 - **51** known to the checker, no probe could call them
 - 890 members in all
 
@@ -622,16 +622,14 @@ is not there yet, with the sentence the compiler answers with.
 - `formatToParts` declared — `Intl.NumberFormat.prototype.formatToParts` is declared and not built yet
 - `resolvedOptions` declared — `Intl.NumberFormat.prototype.resolvedOptions` is declared and not built yet
 
-### Intl.PluralRules — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### Intl.PluralRules — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `supportedLocalesOf` declared — `Intl.PluralRules.supportedLocalesOf` is declared and not built yet
 
-### Intl.PluralRules.prototype — 0 built, 0 declared, 0 undeclared, 4 no type, 0 unclear
+### Intl.PluralRules.prototype — 1 built, 2 declared, 0 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Intl.PluralRules` is declared but not implemented yet
-- `resolvedOptions` no-type — `Intl.PluralRules` is declared but not implemented yet
-- `select` no-type — `Intl.PluralRules` is declared but not implemented yet
-- `selectRange` no-type — `Intl.PluralRules` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `resolvedOptions` declared — `Intl.PluralRules.prototype.resolvedOptions` is declared and not built yet
+- `selectRange` declared — `Intl.PluralRules.prototype.selectRange` is declared and not built yet
 
 ### Intl.RelativeTimeFormat — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
 

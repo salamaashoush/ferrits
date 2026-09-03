@@ -77,11 +77,17 @@ members! {
     }
 
     "Intl.PluralRules" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::plural_supported_locales);
     }
 
     "Intl.PluralRules.prototype" {
-        fn select(Num) -> Str = Lower::Todo;
+        fn select(Num) -> Str = Lower::Rt("ts_intl_plural_select", &[Recv, At(0)]);
+        // A range's category is CLDR's plural *ranges* data, which is a table
+        // of its own: `1-2` is `other` in English and `few` in Russian, and
+        // neither follows from the two ends.
+        fn selectRange(Num, Num) -> Str = Lower::Todo;
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.ListFormat" {

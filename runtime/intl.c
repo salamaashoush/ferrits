@@ -1079,3 +1079,210 @@ TsString *ts_intl_list_format(TsListFormat *f, TsArray *items) {
   out->u16len = u16_len_of(bytes, (int64_t)o.at);
   return out;
 }
+
+// ------------------------------------------------------------- plural rules
+
+/// The categories, in the order the tables try them. `other` is what a value
+/// matching none of the five is, and is the only one every locale has.
+static const char *const TSI_PLURAL_NAME[6] = {
+  "zero", "one", "two", "few", "many", "other",
+};
+
+struct TsPluralRules {
+  int32_t rc;
+  int32_t kind;
+  int32_t locale;
+  /// 0 for cardinal, 1 for ordinal.
+  int32_t ordinal;
+  int32_t min_integer;
+  int32_t min_fraction;
+  int32_t max_fraction;
+  int32_t min_significant;
+  int32_t max_significant;
+  int32_t mode;
+};
+
+void ts_intl_plural_dup(void *v) {
+  TsPluralRules *p = v;
+  if (!p || p->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (p->rc < 0) rc_fail("dup of a PluralRules whose count is already negative", p);
+  if (p->kind != TS_OBJ_PLURAL_RULES)
+    rc_fail("dup of a PluralRules with a corrupt kind, probably already freed", p);
+#endif
+  p->rc++;
+}
+
+void ts_intl_plural_drop(void *v) {
+  TsPluralRules *p = v;
+  if (!p || p->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (p->rc < 0) rc_fail("drop of a PluralRules whose count is already negative", p);
+  if (p->kind != TS_OBJ_PLURAL_RULES)
+    rc_fail("drop of a PluralRules with a corrupt kind, probably already freed", p);
+#endif
+  if (--p->rc > 0) return;
+  ts_free(p, (int64_t)sizeof(TsPluralRules));
+}
+
+TS_ELEM_OPS(ts_elem_plural_rules, void, ts_intl_plural_dup, ts_intl_plural_drop);
+
+TsPluralRules *ts_intl_plural_new(
+  TsString *tag, double ordinal, double min_integer, double min_fraction,
+  double max_fraction, double min_significant, double max_significant, double mode
+) {
+  int at = -1;
+  if (tag && ts_str_bytes(tag) > 0) {
+    int64_t len = ts_str_bytes(tag);
+    at = tsi_resolve(tsi_cstr(tag), (size_t)len);
+  }
+  if (at < 0) at = tsi_host_locale();
+  TsPluralRules *p = ts_alloc((int64_t)sizeof(TsPluralRules));
+  memset(p, 0, sizeof *p);
+  p->rc = 1;
+  p->kind = TS_OBJ_PLURAL_RULES;
+  p->locale = at;
+  p->ordinal = (int32_t)ordinal;
+  p->min_integer = tsi_option(min_integer, 1, 21, "minimumIntegerDigits");
+  p->min_significant = (int32_t)min_significant;
+  p->max_significant = (int32_t)max_significant;
+  if (p->min_significant > 0) {
+    tsi_option(min_significant, 1, 21, "minimumSignificantDigits");
+    tsi_option(max_significant, 1, 21, "maximumSignificantDigits");
+    if (p->min_significant > p->max_significant) tsi_range("maximumSignificantDigits");
+  } else {
+    p->min_fraction = tsi_option(min_fraction, 0, 100, "minimumFractionDigits");
+    p->max_fraction = tsi_option(max_fraction, 0, 100, "maximumFractionDigits");
+    if (p->min_fraction > p->max_fraction) tsi_range("maximumFractionDigits");
+  }
+  p->mode = (int32_t)mode;
+  return p;
+}
+
+TsString *ts_intl_plural_locale(TsPluralRules *p) {
+  return ts_str_new_lit(TSI_LOCALE_TAG[p->locale]);
+}
+
+/// The six operands a rule may name, out of a formatted number.
+///
+/// `n` is the value, `i` its integer part, `v` how many fraction digits were
+/// written and `f` what they say; `w` and `t` are the same two with the
+/// trailing zeros dropped, which is why `1.0` and `1.00` are one category and
+/// `1` another. `c` and `e` are the compact exponent, which `select` never has.
+typedef struct {
+  double n;
+  double i;
+  /// The last six integer digits, which is every modulus a rule uses and is
+  /// exact where the value itself is past what a double holds.
+  int64_t low;
+  int32_t v;
+  int32_t w;
+  int64_t f;
+  int64_t t;
+} TsiOperands;
+
+static void tsi_operands(const TsiExact *e, TsiOperands *o) {
+  memset(o, 0, sizeof *o);
+  int point = e->point < 0 ? 0 : e->point;
+  double whole = 0;
+  int64_t low = 0;
+  for (int k = 0; k < point; k++) {
+    whole = whole * 10 + (e->digits[k] - '0');
+    low = (low * 10 + (e->digits[k] - '0')) % 1000000;
+  }
+  o->i = whole;
+  o->low = low;
+  o->v = e->len - point;
+  double scale = 1;
+  for (int k = point; k < e->len; k++) {
+    o->f = o->f * 10 + (e->digits[k] - '0');
+    scale *= 10;
+  }
+  int w = o->v;
+  while (w > 0 && e->digits[point + w - 1] == '0') w--;
+  o->w = w;
+  o->t = 0;
+  for (int k = point; k < point + w; k++) o->t = o->t * 10 + (e->digits[k] - '0');
+  o->n = whole + (double)o->f / scale;
+}
+
+/// One operand's value, with the relation's modulus applied.
+///
+/// Every modulus CLDR uses is a divisor of a million, so the last six integer
+/// digits answer for `i` and for a whole `n` however large the value is.
+static double tsi_operand_value(const TsiOperands *o, int operand, uint32_t modulus) {
+  double value;
+  switch (operand) {
+    case 0: value = modulus && o->v == 0 ? (double)(o->low % modulus) : o->n; break;
+    case 1: value = modulus ? (double)(o->low % modulus) : o->i; break;
+    case 2: value = o->v; break;
+    case 3: value = o->w; break;
+    case 4: value = (double)o->f; break;
+    case 5: value = (double)o->t; break;
+    default: value = 0; break;
+  }
+  if (modulus && operand != 0 && operand != 1) value = fmod(value, (double)modulus);
+  if (modulus && operand == 0 && o->v != 0) value = fmod(value, (double)modulus);
+  return value;
+}
+
+/// Whether a value is one of the integers a relation lists. A fractional value
+/// is in no range, which is what makes `n = 1` false for 1.5.
+static int tsi_in_ranges(double value, uint16_t first, uint16_t count) {
+  if (value != floor(value)) return 0;
+  for (uint16_t k = 0; k < count; k++) {
+    const TsiPluralRange *r = &TSI_PLURAL_RANGE[first + k];
+    if (value >= (double)r->lo && value <= (double)r->hi) return 1;
+  }
+  return 0;
+}
+
+static int tsi_plural_of(int set, const TsiOperands *o) {
+  for (int category = 0; category < 5; category++) {
+    TsiSpan rule = TSI_PLURAL_SET[set][category];
+    for (uint16_t g = 0; g < rule.count; g++) {
+      TsiSpan group = TSI_PLURAL_GROUP[rule.first + g];
+      int all = 1;
+      for (uint16_t r = 0; r < group.count && all; r++) {
+        const TsiPluralRelation *rel = &TSI_PLURAL_RELATION[group.first + r];
+        double value = tsi_operand_value(o, rel->operand, rel->modulus);
+        int in = tsi_in_ranges(value, rel->first, rel->count);
+        all = rel->negated ? !in : in;
+      }
+      if (all) return category;
+    }
+  }
+  return 5;
+}
+
+/// `select(n)`, which is the category of the number *as this locale's rules
+/// would write it*: the digit options decide `v` and `f`, so
+/// `{ minimumFractionDigits: 1 }` makes 1 a `other` in English and 1 a `one`
+/// without.
+TsString *ts_intl_plural_select(TsPluralRules *p, double value) {
+  if (isnan(value) || isinf(value)) return ts_str_new_lit("other");
+  TsiExact e;
+  tsi_exact(value, &e);
+  TsNumberFormat f;
+  memset(&f, 0, sizeof f);
+  f.min_integer = p->min_integer;
+  f.min_fraction = p->min_fraction;
+  f.max_fraction = p->max_fraction;
+  f.min_significant = p->min_significant;
+  f.max_significant = p->max_significant;
+  f.mode = p->mode;
+  f.increment = 1;
+  tsi_apply_digits(&f, &e, value < 0);
+  TsiOperands o;
+  tsi_operands(&e, &o);
+  const uint16_t *table = p->ordinal ? TSI_LOCALE_ORDINAL : TSI_LOCALE_CARDINAL;
+  return ts_str_new_lit(TSI_PLURAL_NAME[tsi_plural_of(table[p->locale], &o)]);
+}
+
+TsArray *ts_intl_plural_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, TSI_LOCALE_HAS_PLURAL);
+}
+
+TsArray *ts_intl_plural_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, TSI_LOCALE_HAS_PLURAL);
+}

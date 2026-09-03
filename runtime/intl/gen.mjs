@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.join(HERE, "data.h");
+const CLDR = path.join(HERE, "..", "vendor", "cldr");
 
 // The parts that are the number itself. Everything before the first and after
 // the last is the pattern's prefix and suffix, which is how CLDR writes a
@@ -194,6 +195,55 @@ function numbersOf(tag) {
   };
 }
 
+// ------------------------------------------------------------ plural rules
+
+/// CLDR's plural rule syntax, compiled.
+///
+/// A rule is an OR of ANDs of relations, and a relation is an operand, an
+/// optional modulus, and a list of values and ranges it may equal. The whole
+/// grammar is four productions and this is all four:
+///
+///   condition     = and_condition ('or' and_condition)*
+///   and_condition = relation ('and' relation)*
+///   relation      = expr ('!'? '=') range_list
+///   expr          = operand ('%' value)?
+///
+/// The `@integer` and `@decimal` samples after the rule are for documentation
+/// and are cut here. Everything before them is the rule.
+const OPERANDS = ["n", "i", "v", "w", "f", "t", "c", "e"];
+
+function parseRule(text) {
+  const rule = text.split("@")[0].trim();
+  if (rule === "") return null;
+  return rule.split(/\bor\b/).map((group) => group.split(/\band\b/).map(parseRelation));
+}
+
+function parseRelation(text) {
+  const negated = text.includes("!=");
+  const [left, right] = text.split(negated ? "!=" : "=");
+  const [operand, modulus] = left.trim().split("%").map((x) => x.trim());
+  const at = OPERANDS.indexOf(operand);
+  if (at < 0) throw new Error(`unknown plural operand ${operand} in ${text}`);
+  const ranges = right.trim().split(",").map((piece) => {
+    const bounds = piece.trim().split("..");
+    return bounds.length === 2
+      ? [Number(bounds[0]), Number(bounds[1])]
+      : [Number(bounds[0]), Number(bounds[0])];
+  });
+  return { operand: at, negated, modulus: modulus === undefined ? 0 : Number(modulus), ranges };
+}
+
+/// The five categories a rule may name, in the order they are tried. `other`
+/// has no rule of its own and is what a value matching none of them is.
+const CATEGORIES = ["zero", "one", "two", "few", "many"];
+
+function rulesOf(entry) {
+  return CATEGORIES.map((c) => {
+    const text = entry[`pluralRule-count-${c}`];
+    return text === undefined ? null : parseRule(text);
+  });
+}
+
 /// A marker no locale's list pattern contains, so splitting a formatted list
 /// on it leaves exactly the literal text CLDR wraps the items in.
 const MARK = "\u0001";
@@ -258,6 +308,145 @@ function aliases() {
   return { language, region };
 }
 
+/// CLDR's plural rules, compiled to the four flat tables the runtime walks.
+///
+/// The per-locale index is node's own resolution rather than a second one:
+/// each tag is asked what `Intl.PluralRules` settles on, and the CLDR entry is
+/// found by dropping subtags off that. What that leaves is the rule text both
+/// engines read, so agreeing with node is then a measurement.
+function compilePlurals(tags) {
+  const read = (name) => JSON.parse(fs.readFileSync(path.join(CLDR, name), "utf8")).supplemental;
+  const cardinal = read("plurals.json")["plurals-type-cardinal"];
+  const ordinal = read("ordinals.json")["plurals-type-ordinal"];
+
+  const ranges = [];
+  const relations = [];
+  const groups = [];
+  const sets = [];
+  const setByKey = new Map();
+
+  const addSet = (entry) => {
+    const rule = rulesOf(entry);
+    // Keyed on the rule rather than on what compiling it produced: the spans
+    // are fresh indices every time, so keying on those deduplicates nothing
+    // and 224 languages came out as 1,196 sets.
+    const text = JSON.stringify(rule);
+    if (setByKey.has(text)) return setByKey.get(text);
+    const spans = rule.map((one) => {
+      if (one === null) return [0, 0];
+      const first = groups.length;
+      for (const group of one) {
+        const at = relations.length;
+        for (const r of group) {
+          const from = ranges.length;
+          for (const [lo, hi] of r.ranges) ranges.push([lo, hi]);
+          relations.push([r.operand, r.negated ? 1 : 0, r.modulus, from, r.ranges.length]);
+        }
+        groups.push([at, relations.length - at]);
+      }
+      return [first, groups.length - first];
+    });
+    setByKey.set(text, sets.length);
+    sets.push(spans);
+    return sets.length - 1;
+  };
+  // Set zero is the one every locale falls back to: no rule and no category
+  // but `other`, which is what a language CLDR has nothing for answers.
+  addSet({});
+
+  const indexOf = (table, kind) => {
+    const out = [];
+    const has = [];
+    for (const tag of tags) {
+      let resolved;
+      try {
+        resolved = new Intl.PluralRules(tag, { type: kind }).resolvedOptions().locale;
+      } catch {
+        resolved = tag;
+      }
+      let key = resolved;
+      while (key !== "" && table[key] === undefined) {
+        const cut = key.lastIndexOf("-");
+        key = cut < 0 ? "" : key.slice(0, cut);
+      }
+      out.push(key === "" ? 0 : addSet(table[key]));
+      has.push(Intl.PluralRules.supportedLocalesOf([tag]).length ? 1 : 0);
+    }
+    return { out, has };
+  };
+  const card = indexOf(cardinal, "cardinal");
+  const ord = indexOf(ordinal, "ordinal");
+
+  const lines = [];
+  const w = (line = "") => lines.push(line);
+  w("/// CLDR's plural rules, flattened. A rule is a run of AND-groups, each a");
+  w("/// run of relations, each an operand, a modulus and the values it may");
+  w("/// equal. `runtime/vendor/cldr/` is where the text came from and");
+  w("/// `runtime/vendor/NOTICE` is why it is the one part read from CLDR.");
+  w("typedef struct {");
+  w("  int32_t lo;");
+  w("  int32_t hi;");
+  w("} TsiPluralRange;");
+  w();
+  w("typedef struct {");
+  w("  /// Which of `n i v w f t c e` the relation is about.");
+  w("  uint8_t operand;");
+  w("  uint8_t negated;");
+  w("  uint32_t modulus;");
+  w("  uint16_t first;");
+  w("  uint16_t count;");
+  w("} TsiPluralRelation;");
+  w();
+  w("typedef struct {");
+  w("  uint16_t first;");
+  w("  uint16_t count;");
+  w("} TsiSpan;");
+  w();
+  w(`#define TSI_PLURAL_RANGE_COUNT ${ranges.length}`);
+  w(`#define TSI_PLURAL_RELATION_COUNT ${relations.length}`);
+  w(`#define TSI_PLURAL_GROUP_COUNT ${groups.length}`);
+  w(`#define TSI_PLURAL_SET_COUNT ${sets.length}`);
+  w();
+  w("static const TsiPluralRange TSI_PLURAL_RANGE[TSI_PLURAL_RANGE_COUNT] = {");
+  for (let i = 0; i < ranges.length; i += 8) {
+    w("  " + ranges.slice(i, i + 8).map(([lo, hi]) => `{${lo}, ${hi}}`).join(", ") + ",");
+  }
+  w("};");
+  w();
+  w("static const TsiPluralRelation TSI_PLURAL_RELATION[TSI_PLURAL_RELATION_COUNT] = {");
+  for (const r of relations) w(`  {${r.join(", ")}},`);
+  w("};");
+  w();
+  w("static const TsiSpan TSI_PLURAL_GROUP[TSI_PLURAL_GROUP_COUNT] = {");
+  for (let i = 0; i < groups.length; i += 8) {
+    w("  " + groups.slice(i, i + 8).map(([a, b]) => `{${a}, ${b}}`).join(", ") + ",");
+  }
+  w("};");
+  w();
+  w("/// Per rule set, the five categories in the order they are tried: zero,");
+  w("/// one, two, few, many. A value matching none of them is `other`.");
+  w("static const TsiSpan TSI_PLURAL_SET[TSI_PLURAL_SET_COUNT][5] = {");
+  for (const spans of sets) {
+    w("  {" + spans.map(([a, b]) => `{${a}, ${b}}`).join(", ") + "},");
+  }
+  w("};");
+  w();
+  for (const [name, table] of [["CARDINAL", card], ["ORDINAL", ord]]) {
+    w(`static const uint16_t TSI_LOCALE_${name}[TSI_LOCALE_COUNT] = {`);
+    for (let i = 0; i < table.out.length; i += 24) {
+      w("  " + table.out.slice(i, i + 24).join(", ") + ",");
+    }
+    w("};");
+    w();
+  }
+  w("static const uint8_t TSI_LOCALE_HAS_PLURAL[TSI_LOCALE_COUNT] = {");
+  for (let i = 0; i < card.has.length; i += 32) {
+    w("  " + card.has.slice(i, i + 32).join(", ") + ",");
+  }
+  w("};");
+  return { lines, sets: sets.length };
+}
+
 /// A C string literal: escaped by code unit, so the file stays ASCII and a
 /// separator nobody can see is still visible in a diff.
 function cstr(s) {
@@ -288,6 +477,7 @@ function main() {
     index.push(byKey.get(key));
   }
   const alias = aliases();
+  const plurals = compilePlurals(tags);
   // `ListFormat` resolves a tag its own way, so each of the tags above is
   // asked what *it* answers and the record is that locale's. A tag with no
   // list data of its own therefore lands on whatever node lands on.
@@ -450,6 +640,8 @@ function main() {
   }
   w("};");
   w();
+  for (const line of plurals.lines) w(line);
+  w();
   w("#endif");
   w();
 
@@ -458,6 +650,7 @@ function main() {
   console.log(
     `wrote ${path.relative(process.cwd(), OUT)}: ${tags.length} locales, `
       + `${unique.length} number records, ${listUnique.length} list records, `
+      + `${plurals.sets} plural rule sets, `
       + `${alias.language.length + alias.region.length} aliases, `
       + `${bytes} bytes`,
   );

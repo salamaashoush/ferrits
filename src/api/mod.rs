@@ -522,6 +522,7 @@ macro_rules! t {
     ($r:expr, Url) => { Ty::Url };
     ($r:expr, NumberFormat) => { Ty::NumberFormat };
     ($r:expr, ListFormat) => { Ty::ListFormat };
+    ($r:expr, PluralRules) => { Ty::PluralRules };
     ($r:expr, RawJson) => { Ty::RawJson };
     ($r:expr, SearchParams) => { Ty::SearchParams };
     ($r:expr, RegExp) => { Ty::RegExp };

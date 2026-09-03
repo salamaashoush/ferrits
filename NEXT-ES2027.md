@@ -58,10 +58,10 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 529  built
- 131  declared and refused by name
+ 531  built
+ 132  declared and refused by name
   20  refused, and not in the API table at all
- 159  on a type that does not exist here
+ 156  on a type that does not exist here
   51  known to the checker, no probe could call them
  890  members in all
 

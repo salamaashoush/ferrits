@@ -45,6 +45,22 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_list_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_list_format", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_intl_list_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    // `new Intl.PluralRules(locales, { type, ...digits })`. The digit options
+    // are here because they decide the answer: `v` and `f` are read off the
+    // number *as the rules would write it*, so a minimum fraction digit moves
+    // English's 1 from `one` to `other`.
+    rt(
+        "ts_intl_plural_new",
+        "ptr",
+        &["ptr", "double", "double", "double", "double", "double", "double", "double"],
+        Flag::NONE,
+    ),
+    rt("ts_intl_plural_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_plural_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_plural_select", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_intl_plural_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_plural_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_plural_supported_many", "ptr", &["ptr"], Flag::NONE),
     // The canonical spelling of a tag, and whether there is data under it.
     // Both are about a locale rather than about a formatter, so neither takes
     // one: `Intl.getCanonicalLocales` is a static and answers for a tag no
