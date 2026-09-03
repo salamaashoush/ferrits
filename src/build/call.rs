@@ -528,6 +528,11 @@ impl<'a> Builder<'a> {
                 // shadow the global with a symbol holding nothing.
                 let as_ns = match self.sym_of_ref(obj) {
                     Some(s) => self.a.ns_imports.get(&s).cloned(),
+                    // A global the program declared has no symbol either, and
+                    // it is a value rather than a surface: `registry.push(m)`
+                    // is a method call on what the slot holds, not a member of
+                    // something the table names.
+                    None if self.a.ext_globals.contains_key(obj.name.as_str()) => None,
                     None => Some(obj.name.as_str().to_string()),
                 };
                 if let Some(as_ns) = as_ns {

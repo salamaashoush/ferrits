@@ -2116,6 +2116,12 @@ impl<'a> Infer<'a> {
 
     pub(super) fn global_name(&self, e: &'a Expression<'a>) -> Option<String> {
         let Expression::Identifier(id) = e else { return None };
+        // A global the program declared is a value, not a surface: it has no
+        // symbol, so without this it read as the bare global name and every
+        // member of it was looked for in the table.
+        if self.a.ext_globals.contains_key(id.name.as_str()) {
+            return None;
+        }
         if let Some(s) = self.sym_of(id) {
             // A name imported from a builtin module that the table knows as a
             // surface rather than as a member reaches the same place the bare
