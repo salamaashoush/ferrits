@@ -710,6 +710,28 @@ including `_idleStart`, which is a clock reading, so no two runs of node agree
 with each other about it and bun prints something else again; `console.log` says
 so rather than answering a third thing.
 
+## Accepted and `tsc` refuses it
+
+The one direction that is not a compile error and is not a runtime divergence
+either. `types.sh` says why it is the direction that matters: accepting a
+program `tsc` rejects compiles a layout the annotation does not license, and
+`examples/types/` has the `tsc-rejects: TS####` line for pinning one. A probe
+there has to pass, so what is written down here is what has no probe yet.
+
+- **A generic's constraint is never checked against what the call inferred.**
+  `f<T extends string>(x: T)` takes a number, `<T extends { n: number }>` takes
+  a string and `<T extends number>` takes a string; `tsc` refuses all three.
+  `src/infer/generic.rs` reads a constraint as the fallback for a parameter
+  nothing pins, and never as a bound on one that is pinned. Adding the check
+  where the inference settles is four lines and was tried; what it wants beside
+  it is a predicate of its own. `compatible` is the wrong one, and the four
+  probes it fails say why: `{ tag: string; body: string }` satisfies
+  `{ tag: string; body: unknown }`, `("a" | "b")[]` satisfies `string[]`, and
+  `string` satisfies `{ length: number }`, none of which is assignable. A
+  constraint is not an assignment: the body is monomorphised on the type that
+  arrives, so the bound asks for a shape rather than for a slot the pointer can
+  be reused in.
+
 ## Not implemented
 
 These are compile errors with a specific message, never silent divergence:
