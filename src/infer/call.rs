@@ -3501,7 +3501,8 @@ impl<'a> Infer<'a> {
                         return Ty::Promise(Box::new(Ty::Array(Box::new(elem))));
                     }
                     _ => {
-                        self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
+                        self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
+                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
                         return Ty::Num;
                     }
                 }
@@ -3605,7 +3606,8 @@ impl<'a> Infer<'a> {
                     let step = Ty::Shape(self.intern_shape(fields));
                     return Ty::Promise(Box::new(step));
                 }
-                self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
+                self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
+                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
                 return Ty::Num;
             }
 
@@ -3620,7 +3622,8 @@ impl<'a> Infer<'a> {
                     ];
                     return Ty::Shape(self.intern_shape(fields));
                 }
-                self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
+                self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
+                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
                 return Ty::Num;
             }
 
@@ -3638,7 +3641,8 @@ impl<'a> Infer<'a> {
                 // is what made this surface unreachable: eleven declared
                 // members and nothing that could find one.
                 if crate::api::method(&recv, &prop).is_none() {
-                    self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
+                    self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
+                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
                     return Ty::Num;
                 }
             }
@@ -3816,7 +3820,8 @@ impl<'a> Infer<'a> {
             }
 
             let Ty::Class(cname) = &recv else {
-                self.err(m.span, format!("`{}` has no method `{prop}`", self.a.show(&recv)));
+                self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
+                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
                 return Ty::Num;
             };
             // A method with type parameters of its own has no entry under the
@@ -4431,7 +4436,8 @@ impl<'a> Infer<'a> {
                 Ty::Void
             }
             _ => {
-                self.err(span, format!("`{}` has no method `{prop}`", self.a.show(recv)));
+                self.err(span, crate::api::receiver_refusal(recv, prop).unwrap_or_else(
+                    || format!("`{}` has no method `{prop}`", self.a.show(recv))));
                 Ty::Error
             }
         }

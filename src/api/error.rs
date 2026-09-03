@@ -5,6 +5,11 @@
 
 use super::*;
 
+/// Why V8's three stack-shaping statics are not built.
+const V8_STACK: &str = "it is V8's own rather than any edition of ECMAScript, and it shapes a \
+                        stack of JavaScript frames; there are none here, every one having been \
+                        compiled away";
+
 members! {
     "Error" {
         // Every type there is, which is why the parameter is `_`: a program
@@ -12,5 +17,15 @@ members! {
         // the question unaskable of anything else.
         fn isError(_) -> Bool = Lower::Custom(crate::build::lower::error::is_error);
         fn captureStackTrace(Str) -> Void = Lower::Todo;
+
+        // V8's own, which node therefore has and which no edition of
+        // ECMAScript does. They are here because the surface is measured
+        // against what a program can reach in node, and refused because
+        // shaping a stack is a decision about V8 rather than about the
+        // language: there are no JavaScript frames here to walk, every one
+        // having been compiled away.
+        prop stackTraceLimit() -> Num = Lower::Refused(V8_STACK);
+        fn prepareStackTrace(_, _) -> _ = Lower::Refused(V8_STACK);
+        fn appendStackTrace(_, _) -> Void = Lower::Refused(V8_STACK);
     }
 }

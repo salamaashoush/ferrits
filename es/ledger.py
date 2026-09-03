@@ -74,10 +74,23 @@ def check_surfaces(check, surfaces):
         ok, text = check(src)
         if ok:
             return surface, None
-        # Only a `no-type` answer speaks for the whole surface. A static
-        # surface's probe names a member that cannot exist, so `missing` there
-        # is the surface saying it is present and has never heard of that one,
-        # which is what was being asked.
+        # What the failure speaks for depends on which probe it was.
+        #
+        # A prototype surface's probe builds its receiver, so any failure at
+        # all means no member of it can be reached: the reason belongs to the
+        # type and is reported once. `Temporal.PlainDate.prototype` is why this
+        # is not just `no-type`. Declaring `Temporal.PlainDate` as a surface
+        # made `new Temporal.PlainDate(...)` answer "declared and not built"
+        # rather than "unknown class", and 49 of `ZonedDateTime`'s members
+        # stopped being attributed to their absent type and started counting as
+        # members nobody had declared.
+        #
+        # A static surface's probe calls a member that cannot exist, so only a
+        # `no-type` answer is about the surface. `undeclared` there is the
+        # surface saying it is present and has never heard of that one, which
+        # is exactly what was asked.
+        if surface in probes.RECEIVERS:
+            return surface, verdicts.first_error(text)
         if verdicts.classify(text) != "no-type":
             return surface, None
         return surface, verdicts.first_error(text)

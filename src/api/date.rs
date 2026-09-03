@@ -11,6 +11,17 @@
 
 use super::*;
 
+/// Why the three `toLocale*` members are not built.
+const NEEDS_INTL: &str = "it takes a locale and a set of options, which is `Intl` rather than \
+                          `Date`; there is no locale data here, and answering in one locale \
+                          while claiming to honour the argument would be a divergence a \
+                          program could not see";
+
+/// Why the three Annex B members are not built.
+const ANNEX_B_DATE: &str = "it is an Annex B member kept so the web does not break: `getYear` \
+                            answers the year less 1900, `setYear` is its other half, and \
+                            `toGMTString` is the name `toUTCString` had before it";
+
 // Which field `ts_date_field` answers. The names are the runtime's enum and
 // the two have to agree, which is what keeping them one line apart is for.
 const FULL_YEAR: Lit = I(0);
@@ -95,5 +106,54 @@ members! {
 
         fn getTimezoneOffset() -> Num =
             Lower::Rt("ts_date_tz_offset", &[Recv]);
-    }
+    
+        // The setters, which are the half of this surface that writes. Each
+        // takes the fields it names and leaves the rest, and the awkward one
+        // is that they clamp nothing: `setMonth(13)` rolls into the next year,
+        // which is what makes them arithmetic on the epoch rather than field
+        // stores.
+        opt1 setFullYear(Num, Num, Num) -> Num = Lower::Todo;
+        opt0 setMonth(Num, Num) -> Num = Lower::Todo;
+        fn setDate(Num) -> Num = Lower::Todo;
+        opt1 setHours(Num, Num, Num, Num) -> Num = Lower::Todo;
+        opt1 setMinutes(Num, Num, Num) -> Num = Lower::Todo;
+        opt1 setSeconds(Num, Num) -> Num = Lower::Todo;
+        fn setMilliseconds(Num) -> Num = Lower::Todo;
+        fn setTime(Num) -> Num = Lower::Todo;
+        opt1 setUTCFullYear(Num, Num, Num) -> Num = Lower::Todo;
+        opt0 setUTCMonth(Num, Num) -> Num = Lower::Todo;
+        fn setUTCDate(Num) -> Num = Lower::Todo;
+        opt1 setUTCHours(Num, Num, Num, Num) -> Num = Lower::Todo;
+        opt1 setUTCMinutes(Num, Num, Num) -> Num = Lower::Todo;
+        opt1 setUTCSeconds(Num, Num) -> Num = Lower::Todo;
+        fn setUTCMilliseconds(Num) -> Num = Lower::Todo;
+
+        // The other spellings of a date. `toISOString` is built and these are
+        // not: each is a different arrangement of the same fields, and
+        // `toString`'s is the one whose exact words a program compares against.
+        fn toString() -> Str = Lower::Todo;
+        fn toDateString() -> Str = Lower::Todo;
+        fn toTimeString() -> Str = Lower::Todo;
+        fn toUTCString() -> Str = Lower::Todo;
+
+        // Every one of these takes a locale and a set of options, which is
+        // `Intl` rather than `Date`. There is no locale data here at all, and
+        // answering in one locale while claiming to honour the argument would
+        // be a divergence a program could not see.
+        opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(NEEDS_INTL);
+        opt0 toLocaleDateString(Str, Opts) -> Str = Lower::Refused(NEEDS_INTL);
+        opt0 toLocaleTimeString(Str, Opts) -> Str = Lower::Refused(NEEDS_INTL);
+
+        // Annex B. `getYear` answers the year less 1900, which was a mistake
+        // in 1995 and is in the specification so the web does not break;
+        // `setYear` is its other half and `toGMTString` is an alias of
+        // `toUTCString` under the name it had before that one existed.
+        fn getYear() -> Num = Lower::Refused(ANNEX_B_DATE);
+        fn setYear(Num) -> Num = Lower::Refused(ANNEX_B_DATE);
+        fn toGMTString() -> Str = Lower::Refused(ANNEX_B_DATE);
+
+        // Waits on `Temporal`, which is nine types before it is a surface.
+        // `src/api/temporal.rs` says what that costs.
+        fn toTemporalInstant() -> _ = Lower::Todo;
+}
 }

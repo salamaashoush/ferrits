@@ -34,6 +34,10 @@ console.log(s.slice(7) + "|" + s.substring(0, 5) + "|" + s.substr(7, 3) + "|" + 
 console.log(s.toUpperCase() + "|" + s.toLowerCase() + "|" + s.toLocaleUpperCase() + "|" + s.toLocaleLowerCase());
 console.log(s.replace("l", "L") + "|" + s.replaceAll("l", "L") + "|" + s.repeat(2).length);
 console.log(s.padStart(15, "*") + "|" + s.padEnd(15, "*") + "|" + "  x  ".trim() + "|" + "  x  ".trimStart() + "|" + "  x  ".trimEnd());
+// Annex B's names for the same two, which every engine has and which a program
+// written before ES2019 uses. One helper and the same flags as the pair above,
+// so they cannot come to disagree about what whitespace is.
+console.log(`[${"  x  ".trimLeft()}]`, `[${"  x  ".trimRight()}]`);
 console.log(s.valueOf() + "|" + s.toString() + "|" + s.isWellFormed() + "|" + s.toWellFormed());
 console.log(s.split(", ").length + "|" + s.split("").length + "|" + s.split("l", 2).length + "|" + s.split("l", 0).length);
 console.log(s.concat("!") + "|" + s.localeCompare("Hello") + "|" + s.length);

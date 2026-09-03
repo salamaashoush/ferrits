@@ -27,7 +27,19 @@ members! {
         // An object here has no prototype to read.
         fn getPrototypeOf(Str) -> Str =
             Lower::Refused("an object here has no prototype to read");
-    }
+    
+        // The seven that reach a property or a shape by a name known only at
+        // run time, which is the dynamic tier. `ROADMAP.md` lists that under
+        // what is not implemented and `src/api/proxy.rs` says the same of
+        // `Proxy`, which is the other half of the same mechanism.
+        fn apply(_, _, _) -> _ = Lower::Todo;
+        fn construct(_, _) -> _ = Lower::Todo;
+        fn defineProperty(_, Str, _) -> Bool = Lower::Todo;
+        fn getOwnPropertyDescriptor(_, Str) -> _ = Lower::Todo;
+        fn isExtensible(_) -> Bool = Lower::Todo;
+        fn preventExtensions(_) -> Bool = Lower::Todo;
+        fn setPrototypeOf(_, _) -> Bool = Lower::Todo;
+}
 }
 
 /// The property `Reflect.get` was asked for, or the message saying why the

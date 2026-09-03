@@ -1174,6 +1174,36 @@ pub fn builtin_type(module: &str, name: &str) -> Option<crate::ty::Ty> {
         .map(|b| b.ty.clone())
 }
 
+/// The sentence a receiver's own surface answers for a member it declares and
+/// has not built.
+///
+/// The lookup for a shape, a regexp, a function or a boolean ends in "has no
+/// method", which names the member and says nothing about why. Where the table
+/// has a line for it, that line is the better answer: a `Refused` carries a
+/// sentence somebody wrote about why it will not be built, and this is the
+/// only way a program ever sees it. Without this, twenty-seven declarations
+/// were unreachable and the ledger counted them as members nobody had made a
+/// decision about.
+pub fn receiver_refusal(recv: &Ty, prop: &str) -> Option<String> {
+    let surface = prototype_surface(recv)?;
+    find(surface, prop)?.lower.unbuilt(surface, prop)
+}
+
+/// `surface_of`, plus the four whose values do not carry a builtin row.
+///
+/// Separate from `surface_of` because that one also decides which event names
+/// a receiver has, and a shape does not have events: widening it there would
+/// send every object literal through the listener path.
+fn prototype_surface(t: &Ty) -> Option<&'static str> {
+    match t.inner() {
+        Ty::Shape(_) => Some("Object.prototype"),
+        Ty::RegExp | Ty::Regex => Some("RegExp.prototype"),
+        Ty::Fn(_) => Some("Function.prototype"),
+        Ty::Bool | Ty::BoolLit(_) => Some("Boolean.prototype"),
+        _ => surface_of(t),
+    }
+}
+
 pub fn surface_of(t: &Ty) -> Option<&'static str> {
     // A builtin object's surface comes from the one row that also holds
     // its counting pair, so the two cannot name different types.

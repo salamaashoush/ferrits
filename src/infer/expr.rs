@@ -2640,7 +2640,8 @@ impl<'a> Infer<'a> {
             // at every read of the name it bound.
             (Ty::Error, _) => Ty::Error,
             (t, _) => {
-                self.err(m_span, format!("`{}` has no property `{prop}`", self.a.show(t)));
+                self.err(m_span, crate::api::receiver_refusal(t, prop).unwrap_or_else(
+                    || format!("`{}` has no property `{prop}`", self.a.show(t))));
                 Ty::Error
             }
         }

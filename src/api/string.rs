@@ -8,6 +8,11 @@
 
 use super::*;
 
+/// Why Annex B's HTML methods are not built. One sentence, thirteen members.
+const HTML_METHOD: &str = "it is an Annex B method that wraps the receiver in an HTML tag, \
+                           which is in the specification so the web does not break and has \
+                           nothing to do with strings; write the markup where the markup is";
+
 members! {
     "String.prototype" {
         fn toUpperCase() -> Str = Lower::Rt("ts_str_upper", &[Recv]);
@@ -20,6 +25,50 @@ members! {
             Lower::Rt("ts_str_trim", &[Recv, Const(B(true)), Const(B(false))]);
         fn trimEnd() -> Str =
             Lower::Rt("ts_str_trim", &[Recv, Const(B(false)), Const(B(true))]);
+        // Annex B's names for the same two, which every engine has and which a
+        // program written before ES2019 uses. One helper and the same flags,
+        // so they cannot come to disagree with the pair above.
+        fn trimLeft() -> Str =
+            Lower::Rt("ts_str_trim", &[Recv, Const(B(true)), Const(B(false))]);
+        fn trimRight() -> Str =
+            Lower::Rt("ts_str_trim", &[Recv, Const(B(false)), Const(B(true))]);
+
+        // The three that take a pattern. Each is `src/regex/`'s matcher over
+        // the receiver, and what they answer is where the work is: `match`
+        // answers an array with `index` and `input` on it, `matchAll` an
+        // iterator of those, and `search` an offset. A pattern written at the
+        // call is compiled to a matcher this compiler emits, so none of these
+        // waits on a regexp engine; they wait on the result shapes.
+        // The declared results are the shape without the extras: a match is an
+        // array of the whole match and its groups, and node hangs `index`,
+        // `input` and `groups` off that array. A `Todo` only has to be
+        // printable enough to name itself, and `_` is not: with no rule beside
+        // it that resolves to `void`, and a program was told it could not
+        // declare a variable of that type rather than which member it was
+        // waiting on.
+        fn match(_) -> ([Str]) = Lower::Todo;
+        fn matchAll(_) -> (Iter<[Str]>) = Lower::Todo;
+        fn search(_) -> Num = Lower::Todo;
+
+        // Annex B's HTML methods, which wrap the receiver in a tag. They are
+        // in the specification only so that the web does not break, every one
+        // of them builds markup by string concatenation that no program should
+        // be writing, and none has anything to do with strings. Refused rather
+        // than left undeclared so a program reaching one is told it is a
+        // decision rather than a gap.
+        fn anchor(Str) -> Str = Lower::Refused(HTML_METHOD);
+        fn big() -> Str = Lower::Refused(HTML_METHOD);
+        fn blink() -> Str = Lower::Refused(HTML_METHOD);
+        fn bold() -> Str = Lower::Refused(HTML_METHOD);
+        fn fixed() -> Str = Lower::Refused(HTML_METHOD);
+        fn fontcolor(Str) -> Str = Lower::Refused(HTML_METHOD);
+        fn fontsize(Str) -> Str = Lower::Refused(HTML_METHOD);
+        fn italics() -> Str = Lower::Refused(HTML_METHOD);
+        fn link(Str) -> Str = Lower::Refused(HTML_METHOD);
+        fn small() -> Str = Lower::Refused(HTML_METHOD);
+        fn strike() -> Str = Lower::Refused(HTML_METHOD);
+        fn sub() -> Str = Lower::Refused(HTML_METHOD);
+        fn sup() -> Str = Lower::Refused(HTML_METHOD);
 
         // The fourth argument says whether an end was written at all, which is
         // not the same as it being zero: `slice(2)` runs to the end and

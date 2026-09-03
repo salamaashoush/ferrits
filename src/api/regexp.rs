@@ -99,5 +99,32 @@ members! {
         prop lastIndex() -> Num = Lower::Rt("ts_regexp_last_index", &[Arg::Recv]);
         set lastIndex(Num) -> Void =
             Lower::Rt("ts_regexp_set_last_index", &[Arg::Recv, Arg::At(0)]);
-    }
+    
+        // What the pattern was, read back off it. A literal is compiled to a
+        // matcher this compiler emits rather than kept as a pattern object, so
+        // each of these is a constant the builder holds and not something the
+        // runtime has: they are `Todo` because the constant has to be carried
+        // to the read, not because anything has to be parsed.
+        prop source() -> Str = Lower::Todo;
+        prop flags() -> Str = Lower::Todo;
+        prop global() -> Bool = Lower::Todo;
+        prop ignoreCase() -> Bool = Lower::Todo;
+        prop multiline() -> Bool = Lower::Todo;
+        prop dotAll() -> Bool = Lower::Todo;
+        prop sticky() -> Bool = Lower::Todo;
+        prop unicode() -> Bool = Lower::Todo;
+        prop unicodeSets() -> Bool = Lower::Todo;
+        prop hasIndices() -> Bool = Lower::Todo;
+        fn toString() -> Str = Lower::Todo;
+
+        // Annex B, and the one member here that could not work whatever was
+        // built: it replaces the pattern of an existing regexp in place, and a
+        // pattern here is a matcher emitted at the call site. There is nothing
+        // to replace.
+        opt1 compile(Str, Str) -> Self = Lower::Refused(
+            "it replaces a regexp's pattern in place, and a pattern here is a matcher this \
+             compiler emitted at the call site rather than something the value carries; \
+             write a second literal where a second pattern is meant"
+        );
+}
 }

@@ -82,7 +82,15 @@ members! {
         fn some((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
         fn every((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
         opt0 sort((Fn(Elem, Elem) -> Num)) -> Self = Lower::Custom(crate::build::lower::array::method);
-    }
+    
+        // `join` with a comma, which is what both of these are. The second
+        // takes a locale as well, and there is no locale data here.
+        fn toString() -> Str = Lower::Todo;
+        opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
+            "it formats each element for a locale, and there is no locale data here; `join` \
+             is the same walk without that claim"
+        );
+}
 }
 
 /// `xs.filter(p)`, which is the receiver's own type unless `p` says otherwise.

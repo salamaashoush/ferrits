@@ -3,7 +3,53 @@
 
 use super::*;
 
+/// Why the five Annex B prototype members are not built.
+const PROTO_CHAIN: &str = "it reads or writes a prototype chain, and there is none here: a \
+                           layout has fixed offsets and a class has a vtable, and neither is \
+                           a chain a program may reach into";
+
 members! {
+    // The surface every object has, and which this compiler answers structurally
+    // rather than through a prototype: there is no `Object.prototype` object
+    // here, and a layout carries its own field names. Declared so a program
+    // reaching one of these is told which member it is waiting on.
+    "Object.prototype" {
+        // `Object.hasOwn` is the same question and is built. This is the older
+        // spelling, and it is the one a program written against a `Record`
+        // reaches for.
+        fn hasOwnProperty(Str) -> Bool = Lower::Todo;
+        fn propertyIsEnumerable(Str) -> Bool = Lower::Todo;
+        fn isPrototypeOf(_) -> Bool = Lower::Todo;
+        fn toString() -> Str = Lower::Todo;
+        fn valueOf() -> _ = Lower::Todo;
+        opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
+            "it formats for a locale, and there is no locale data here"
+        );
+
+        // Annex B, and all five are about a prototype chain this compiler does
+        // not have: a layout has fixed offsets and a class has a vtable, and
+        // neither is a chain a program may reach into and rewrite. Refused
+        // rather than left undeclared because it is a decision.
+        fn __defineGetter__(Str, _) -> Void = Lower::Refused(PROTO_CHAIN);
+        fn __defineSetter__(Str, _) -> Void = Lower::Refused(PROTO_CHAIN);
+        fn __lookupGetter__(Str) -> _ = Lower::Refused(PROTO_CHAIN);
+        fn __lookupSetter__(Str) -> _ = Lower::Refused(PROTO_CHAIN);
+        prop __proto__() -> _ = Lower::Refused(PROTO_CHAIN);
+    }
+
+    // A function is a closure here, which is a value with a code pointer and an
+    // environment rather than an object with methods on it. Each of these
+    // reaches for the object half.
+    "Function.prototype" {
+        fn call(_) -> _ = Lower::Todo;
+        fn apply(_, _) -> _ = Lower::Todo;
+        fn bind(_) -> _ = Lower::Todo;
+        fn toString() -> Str = Lower::Refused(
+            "it answers the function's own source text, which this compiler does not keep: \
+             a body is compiled and the text it came from is not carried into the binary"
+        );
+    }
+
     "Object" {
         // The property order these three agree on is the layout order, which
         // is what `for...in` walks too.
@@ -69,7 +115,18 @@ members! {
         // this answers in terms of, and the rule is what reads them.
         fn fromEntries(_) -> _ from from_entries_ty =
             Lower::Custom(crate::build::lower::object::from_entries);
-    }
+    
+        fn getOwnPropertyDescriptors(_) -> _ = Lower::Todo;
+        // Every property key here is a string and `Symbol` is not a type, so
+        // an object has no symbol keys to answer with. The empty array would
+        // be the true answer and is refused instead, because a program asking
+        // this is asking about a mechanism that is not here rather than about
+        // one that happens to be unused.
+        fn getOwnPropertySymbols(_) -> ([Str]) = Lower::Refused(
+            "every property key here is a string and `Symbol` is not a type, so there are no \
+             symbol keys for it to answer with"
+        );
+}
 }
 
 const SEAL: &str = "a layout here is fixed at compile time and carries no \

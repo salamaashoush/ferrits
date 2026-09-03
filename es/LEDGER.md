@@ -13,11 +13,11 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **296** built
-- **123** declared and refused by name
-- **157** refused, and not in the API table at all
-- **199** on a type that does not exist here
-- **33** known to the checker, no probe could call them
+- **298** built
+- **144** declared and refused by name
+- **25** refused, and not in the API table at all
+- **309** on a type that does not exist here
+- **32** known to the checker, no probe could call them
 - 808 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -81,16 +81,16 @@ built for the first time needs an example beside it.
 
 - `Symbol.dispose` no-type
 - `Symbol.asyncDispose` no-type
-- `DisposableStack.prototype.use` declared
-- `DisposableStack.prototype.adopt` declared
-- `DisposableStack.prototype.defer` declared
-- `DisposableStack.prototype.move` declared
-- `DisposableStack.prototype.dispose` declared
-- `AsyncDisposableStack.prototype.use` declared
-- `AsyncDisposableStack.prototype.adopt` declared
-- `AsyncDisposableStack.prototype.defer` declared
-- `AsyncDisposableStack.prototype.move` declared
-- `AsyncDisposableStack.prototype.disposeAsync` declared
+- `DisposableStack.prototype.use` no-type
+- `DisposableStack.prototype.adopt` no-type
+- `DisposableStack.prototype.defer` no-type
+- `DisposableStack.prototype.move` no-type
+- `DisposableStack.prototype.dispose` no-type
+- `AsyncDisposableStack.prototype.use` no-type
+- `AsyncDisposableStack.prototype.adopt` no-type
+- `AsyncDisposableStack.prototype.defer` no-type
+- `AsyncDisposableStack.prototype.move` no-type
+- `AsyncDisposableStack.prototype.disposeAsync` no-type
 - `using` (written out) undeclared — computed method names are not supported, other than `[Symbol.iterator]` and `[Symbol.asyncIterator]`
 - `await using` (written out) undeclared — computed method names are not supported, other than `[Symbol.iterator]` and `[Symbol.asyncIterator]`
 - `new SuppressedError` (written out) declared — `SuppressedError` is declared but not implemented yet
@@ -102,52 +102,14 @@ built for the first time needs an example beside it.
 
 ### Temporal — 0 of 243
 
-122 no-type, 61 declared, 57 undeclared, 3 unclear.
+209 no-type, 23 declared, 8 undeclared, 3 unclear.
 
 - `Temporal.Duration.compare` declared
 - `Temporal.Duration.from` declared
-- `Temporal.Duration.prototype.Symbol(Symbol.toStringTag)` declared
-- `Temporal.Duration.prototype.abs` declared
-- `Temporal.Duration.prototype.add` declared
-- `Temporal.Duration.prototype.blank` declared
-- `Temporal.Duration.prototype.days` declared
-- `Temporal.Duration.prototype.hours` declared
-- `Temporal.Duration.prototype.microseconds` declared
-- `Temporal.Duration.prototype.milliseconds` declared
-- `Temporal.Duration.prototype.minutes` declared
-- `Temporal.Duration.prototype.months` declared
-- `Temporal.Duration.prototype.nanoseconds` declared
-- `Temporal.Duration.prototype.negated` declared
-- `Temporal.Duration.prototype.round` declared
-- `Temporal.Duration.prototype.seconds` declared
-- `Temporal.Duration.prototype.sign` declared
-- `Temporal.Duration.prototype.subtract` declared
-- `Temporal.Duration.prototype.toJSON` declared
-- `Temporal.Duration.prototype.toLocaleString` declared
-- `Temporal.Duration.prototype.toString` declared
-- `Temporal.Duration.prototype.total` declared
-- `Temporal.Duration.prototype.valueOf` declared
-- `Temporal.Duration.prototype.weeks` declared
-- `Temporal.Duration.prototype.with` declared
-- `Temporal.Duration.prototype.years` declared
 - `Temporal.Instant.compare` declared
 - `Temporal.Instant.from` declared
 - `Temporal.Instant.fromEpochMilliseconds` declared
 - `Temporal.Instant.fromEpochNanoseconds` declared
-- `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` declared
-- `Temporal.Instant.prototype.add` declared
-- `Temporal.Instant.prototype.epochMilliseconds` declared
-- `Temporal.Instant.prototype.epochNanoseconds` declared
-- `Temporal.Instant.prototype.equals` declared
-- `Temporal.Instant.prototype.round` declared
-- `Temporal.Instant.prototype.since` declared
-- `Temporal.Instant.prototype.subtract` declared
-- `Temporal.Instant.prototype.toJSON` declared
-- `Temporal.Instant.prototype.toLocaleString` declared
-- `Temporal.Instant.prototype.toString` declared
-- `Temporal.Instant.prototype.toZonedDateTimeISO` declared
-- `Temporal.Instant.prototype.until` declared
-- `Temporal.Instant.prototype.valueOf` declared
 - `Temporal.Now.instant` declared
 - `Temporal.Now.plainDateISO` declared
 - `Temporal.Now.plainDateTimeISO` declared
@@ -176,21 +138,21 @@ is not there yet, with the sentence the compiler answers with.
 - `eval` no-type — `eval` is not defined. Did you mean `equal`?
 - `structuredClone` declared — `structuredClone` is declared and not built yet
 
-### AggregateError.prototype — 0 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
+### AggregateError.prototype — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
-- `message` unclear — `AggregateError` is only produced by `Promise.any` here; declare a                  class of your own to construct one directly
+- `message` no-type — `AggregateError` is only produced by `Promise.any` here; declare a                  class of your own to construct one directly
 
 ### Array — 3 built, 1 declared, 0 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
 - `fromAsync` declared — `Array.fromAsync` is declared and not built yet
 
-### Array.prototype — 36 built, 0 declared, 2 undeclared, 2 no type, 0 unclear
+### Array.prototype — 36 built, 2 declared, 0 undeclared, 2 no type, 0 unclear
 
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.unscopables)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` undeclared — `number[]` has no method `toLocaleString`
-- `toString` undeclared — `number[]` has no method `toString`
+- `toLocaleString` declared — `Array.prototype.toLocaleString` is declared and not built: it formats each element for a locale, and there is no locale data here; `join` is the same walk without that claim
+- `toString` declared — `Array.prototype.toString` is declared and not built yet
 
 ### ArrayBuffer — 1 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
 
@@ -200,16 +162,16 @@ is not there yet, with the sentence the compiler answers with.
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 
-### AsyncDisposableStack.prototype — 0 built, 8 declared, 0 undeclared, 0 no type, 0 unclear
+### AsyncDisposableStack.prototype — 0 built, 0 declared, 0 undeclared, 8 no type, 0 unclear
 
-- `Symbol(Symbol.asyncDispose)` declared — `AsyncDisposableStack` is declared but not implemented yet
-- `Symbol(Symbol.toStringTag)` declared — `AsyncDisposableStack` is declared but not implemented yet
-- `adopt` declared — `AsyncDisposableStack` is declared but not implemented yet
-- `defer` declared — `AsyncDisposableStack` is declared but not implemented yet
-- `disposeAsync` declared — `AsyncDisposableStack` is declared but not implemented yet
-- `disposed` declared — `AsyncDisposableStack` is declared but not implemented yet
-- `move` declared — `AsyncDisposableStack` is declared but not implemented yet
-- `use` declared — `AsyncDisposableStack` is declared but not implemented yet
+- `Symbol(Symbol.asyncDispose)` no-type — `AsyncDisposableStack` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `AsyncDisposableStack` is declared but not implemented yet
+- `adopt` no-type — `AsyncDisposableStack` is declared but not implemented yet
+- `defer` no-type — `AsyncDisposableStack` is declared but not implemented yet
+- `disposeAsync` no-type — `AsyncDisposableStack` is declared but not implemented yet
+- `disposed` no-type — `AsyncDisposableStack` is declared but not implemented yet
+- `move` no-type — `AsyncDisposableStack` is declared but not implemented yet
+- `use` no-type — `AsyncDisposableStack` is declared but not implemented yet
 
 ### Atomics — 1 built, 13 declared, 0 undeclared, 0 no type, 1 unclear
 
@@ -231,12 +193,12 @@ is not there yet, with the sentence the compiler answers with.
 ### BigInt — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### BigInt.prototype — 0 built, 0 declared, 3 undeclared, 1 no type, 0 unclear
+### BigInt.prototype — 0 built, 3 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` undeclared — `bigint` has no method `toLocaleString`
-- `toString` undeclared — `bigint` has no method `toString`
-- `valueOf` undeclared — `bigint` has no method `valueOf`
+- `toLocaleString` declared — `BigInt.prototype.toLocaleString` is declared and not built: it groups the digits for a locale, and there is no locale data here
+- `toString` declared — `BigInt.prototype.toString` is declared and not built yet
+- `valueOf` declared — `BigInt.prototype.valueOf` is declared and not built yet
 
 ### BigInt64Array — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
@@ -252,10 +214,10 @@ is not there yet, with the sentence the compiler answers with.
 ### BigUint64Array.prototype — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Boolean.prototype — 0 built, 0 declared, 2 undeclared, 0 no type, 0 unclear
+### Boolean.prototype — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `toString` undeclared — `boolean` has no method `toString`
-- `valueOf` undeclared — `boolean` has no method `valueOf`
+- `toString` declared — `Boolean.prototype.toString` is declared and not built yet
+- `valueOf` declared — `Boolean.prototype.valueOf` is declared and not built yet
 
 ### DataView — 0 built, 0 declared, 1 undeclared, 0 no type, 0 unclear
 
@@ -271,53 +233,53 @@ is not there yet, with the sentence the compiler answers with.
 
 - `parse` declared — `Date.parse` is declared and not built yet
 
-### Date.prototype — 21 built, 0 declared, 26 undeclared, 1 no type, 0 unclear
+### Date.prototype — 21 built, 26 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toPrimitive)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `getYear` undeclared — `Date` has no method `getYear`
-- `setDate` undeclared — `Date` has no method `setDate`
-- `setFullYear` undeclared — `Date` has no method `setFullYear`
-- `setHours` undeclared — `Date` has no method `setHours`
-- `setMilliseconds` undeclared — `Date` has no method `setMilliseconds`
-- `setMinutes` undeclared — `Date` has no method `setMinutes`
-- `setMonth` undeclared — `Date` has no method `setMonth`
-- `setSeconds` undeclared — `Date` has no method `setSeconds`
-- `setTime` undeclared — `Date` has no method `setTime`
-- `setUTCDate` undeclared — `Date` has no method `setUTCDate`
-- `setUTCFullYear` undeclared — `Date` has no method `setUTCFullYear`
-- `setUTCHours` undeclared — `Date` has no method `setUTCHours`
-- `setUTCMilliseconds` undeclared — `Date` has no method `setUTCMilliseconds`
-- `setUTCMinutes` undeclared — `Date` has no method `setUTCMinutes`
-- `setUTCMonth` undeclared — `Date` has no method `setUTCMonth`
-- `setUTCSeconds` undeclared — `Date` has no method `setUTCSeconds`
-- `setYear` undeclared — `Date` has no method `setYear`
-- `toDateString` undeclared — `Date` has no method `toDateString`
-- `toGMTString` undeclared — `Date` has no method `toGMTString`
-- `toLocaleDateString` undeclared — `Date` has no method `toLocaleDateString`
-- `toLocaleString` undeclared — `Date` has no method `toLocaleString`
-- `toLocaleTimeString` undeclared — `Date` has no method `toLocaleTimeString`
-- `toString` undeclared — `Date` has no method `toString`
-- `toTemporalInstant` undeclared — `Date` has no method `toTemporalInstant`
-- `toTimeString` undeclared — `Date` has no method `toTimeString`
-- `toUTCString` undeclared — `Date` has no method `toUTCString`
+- `getYear` declared — `Date.prototype.getYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
+- `setDate` declared — `Date.prototype.setDate` is declared and not built yet
+- `setFullYear` declared — `Date.prototype.setFullYear` is declared and not built yet
+- `setHours` declared — `Date.prototype.setHours` is declared and not built yet
+- `setMilliseconds` declared — `Date.prototype.setMilliseconds` is declared and not built yet
+- `setMinutes` declared — `Date.prototype.setMinutes` is declared and not built yet
+- `setMonth` declared — `Date.prototype.setMonth` is declared and not built yet
+- `setSeconds` declared — `Date.prototype.setSeconds` is declared and not built yet
+- `setTime` declared — `Date.prototype.setTime` is declared and not built yet
+- `setUTCDate` declared — `Date.prototype.setUTCDate` is declared and not built yet
+- `setUTCFullYear` declared — `Date.prototype.setUTCFullYear` is declared and not built yet
+- `setUTCHours` declared — `Date.prototype.setUTCHours` is declared and not built yet
+- `setUTCMilliseconds` declared — `Date.prototype.setUTCMilliseconds` is declared and not built yet
+- `setUTCMinutes` declared — `Date.prototype.setUTCMinutes` is declared and not built yet
+- `setUTCMonth` declared — `Date.prototype.setUTCMonth` is declared and not built yet
+- `setUTCSeconds` declared — `Date.prototype.setUTCSeconds` is declared and not built yet
+- `setYear` declared — `Date.prototype.setYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
+- `toDateString` declared — `Date.prototype.toDateString` is declared and not built yet
+- `toGMTString` declared — `Date.prototype.toGMTString` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
+- `toLocaleDateString` declared — `Date.prototype.toLocaleDateString` is declared and not built: it takes a locale and a set of options, which is `Intl` rather than `Date`; there is no locale data here, and answering in one locale while claiming to honour the argument would be a divergence a program could not see
+- `toLocaleString` declared — `Date.prototype.toLocaleString` is declared and not built: it takes a locale and a set of options, which is `Intl` rather than `Date`; there is no locale data here, and answering in one locale while claiming to honour the argument would be a divergence a program could not see
+- `toLocaleTimeString` declared — `Date.prototype.toLocaleTimeString` is declared and not built: it takes a locale and a set of options, which is `Intl` rather than `Date`; there is no locale data here, and answering in one locale while claiming to honour the argument would be a divergence a program could not see
+- `toString` declared — `Date.prototype.toString` is declared and not built yet
+- `toTemporalInstant` declared — `Date.prototype.toTemporalInstant` is declared and not built yet
+- `toTimeString` declared — `Date.prototype.toTimeString` is declared and not built yet
+- `toUTCString` declared — `Date.prototype.toUTCString` is declared and not built yet
 
-### DisposableStack.prototype — 0 built, 8 declared, 0 undeclared, 0 no type, 0 unclear
+### DisposableStack.prototype — 0 built, 0 declared, 0 undeclared, 8 no type, 0 unclear
 
-- `Symbol(Symbol.dispose)` declared — `DisposableStack` is declared but not implemented yet
-- `Symbol(Symbol.toStringTag)` declared — `DisposableStack` is declared but not implemented yet
-- `adopt` declared — `DisposableStack` is declared but not implemented yet
-- `defer` declared — `DisposableStack` is declared but not implemented yet
-- `dispose` declared — `DisposableStack` is declared but not implemented yet
-- `disposed` declared — `DisposableStack` is declared but not implemented yet
-- `move` declared — `DisposableStack` is declared but not implemented yet
-- `use` declared — `DisposableStack` is declared but not implemented yet
+- `Symbol(Symbol.dispose)` no-type — `DisposableStack` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `DisposableStack` is declared but not implemented yet
+- `adopt` no-type — `DisposableStack` is declared but not implemented yet
+- `defer` no-type — `DisposableStack` is declared but not implemented yet
+- `dispose` no-type — `DisposableStack` is declared but not implemented yet
+- `disposed` no-type — `DisposableStack` is declared but not implemented yet
+- `move` no-type — `DisposableStack` is declared but not implemented yet
+- `use` no-type — `DisposableStack` is declared but not implemented yet
 
-### Error — 1 built, 1 declared, 3 undeclared, 0 no type, 0 unclear
+### Error — 1 built, 4 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `appendStackTrace` undeclared — `Error` has no static `appendStackTrace`
+- `appendStackTrace` declared — `Error.appendStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `captureStackTrace` declared — `Error.captureStackTrace` is declared and not built yet
-- `prepareStackTrace` undeclared — `Error` has no static `prepareStackTrace`
-- `stackTraceLimit` undeclared — `Error` has no static `stackTraceLimit`
+- `prepareStackTrace` declared — `Error.prepareStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
+- `stackTraceLimit` declared — `Error.stackTraceLimit` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 
 ### Error.prototype — 1 built, 0 declared, 1 undeclared, 0 no type, 0 unclear
 
@@ -327,11 +289,11 @@ is not there yet, with the sentence the compiler answers with.
 
 - `message` no-type — unknown class `EvalError`
 
-### FinalizationRegistry.prototype — 0 built, 3 declared, 0 undeclared, 0 no type, 0 unclear
+### FinalizationRegistry.prototype — 0 built, 0 declared, 0 undeclared, 3 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` declared — `FinalizationRegistry` is declared but not implemented yet
-- `register` declared — `FinalizationRegistry` is declared but not implemented yet
-- `unregister` declared — `FinalizationRegistry` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `FinalizationRegistry` is declared but not implemented yet
+- `register` no-type — `FinalizationRegistry` is declared but not implemented yet
+- `unregister` no-type — `FinalizationRegistry` is declared but not implemented yet
 
 ### Float16Array — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
@@ -353,13 +315,13 @@ is not there yet, with the sentence the compiler answers with.
 ### Float64Array.prototype — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Function.prototype — 0 built, 0 declared, 4 undeclared, 1 no type, 0 unclear
+### Function.prototype — 0 built, 4 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.hasInstance)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `apply` undeclared — `(number) => number` has no method `apply`
-- `bind` undeclared — `(number) => number` has no method `bind`
-- `call` undeclared — `(number) => number` has no method `call`
-- `toString` undeclared — `(number) => number` has no method `toString`
+- `apply` declared — `Function.prototype.apply` is declared and not built yet
+- `bind` declared — `Function.prototype.bind` is declared and not built yet
+- `call` declared — `Function.prototype.call` is declared and not built yet
+- `toString` declared — `Function.prototype.toString` is declared and not built: it answers the function's own source text, which this compiler does not keep: a body is compiled and the text it came from is not carried into the binary
 
 ### Int16Array — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -384,15 +346,15 @@ is not there yet, with the sentence the compiler answers with.
 - `zip` declared — `Iterator.zip` is declared and not built yet
 - `zipKeyed` declared — `Iterator.zipKeyed` is declared and not built yet
 
-### Iterator.prototype — 11 built, 0 declared, 4 undeclared, 3 no type, 0 unclear
+### Iterator.prototype — 11 built, 4 declared, 0 undeclared, 3 no type, 0 unclear
 
 - `Symbol(Symbol.dispose)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `chunks` undeclared — `IterableIterator<number>` has no method `chunks`
-- `includes` undeclared — `IterableIterator<number>` has no method `includes`
-- `join` undeclared — `IterableIterator<number>` has no method `join`
-- `windows` undeclared — `IterableIterator<number>` has no method `windows`
+- `chunks` declared — `Iterator.prototype.chunks` is declared and not built yet
+- `includes` declared — `Iterator.prototype.includes` is declared and not built yet
+- `join` declared — `Iterator.prototype.join` is declared and not built yet
+- `windows` declared — `Iterator.prototype.windows` is declared and not built yet
 
 ### JSON — 2 built, 2 declared, 0 undeclared, 0 no type, 1 unclear
 
@@ -421,7 +383,7 @@ is not there yet, with the sentence the compiler answers with.
 
 - `toLocaleString` declared — `Number.prototype.toLocaleString` is declared and not built yet
 
-### Object — 6 built, 13 declared, 2 undeclared, 0 no type, 2 unclear
+### Object — 6 built, 15 declared, 0 undeclared, 0 no type, 2 unclear
 
 - `create` declared — `Object.create` is declared and not built: an object here has no prototype to read, to set, or to leave off
 - `defineProperties` declared — `Object.defineProperties` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
@@ -429,8 +391,8 @@ is not there yet, with the sentence the compiler answers with.
 - `freeze` declared — `Object.freeze` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, and a write is a store the emitter has already chosen rather than a check it could make
 - `fromEntries` unclear — `Object.fromEntries` takes 1 argument(s)
 - `getOwnPropertyDescriptor` declared — `Object.getOwnPropertyDescriptor` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
-- `getOwnPropertyDescriptors` undeclared — `Object.getOwnPropertyDescriptors` is not supported
-- `getOwnPropertySymbols` undeclared — `Object.getOwnPropertySymbols` is not supported
+- `getOwnPropertyDescriptors` declared — `Object.getOwnPropertyDescriptors` is declared and not built yet
+- `getOwnPropertySymbols` declared — `Object.getOwnPropertySymbols` is declared and not built: every property key here is a string and `Symbol` is not a type, so there are no symbol keys for it to answer with
 - `getPrototypeOf` declared — `Object.getPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
 - `groupBy` declared — `Object.groupBy` is declared and not built: an object here has no prototype to read, to set, or to leave off
 - `is` unclear — `Object.is` takes two arguments
@@ -441,19 +403,19 @@ is not there yet, with the sentence the compiler answers with.
 - `seal` declared — `Object.seal` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `setPrototypeOf` declared — `Object.setPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
 
-### Object.prototype — 0 built, 0 declared, 11 undeclared, 0 no type, 0 unclear
+### Object.prototype — 0 built, 11 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `__defineGetter__` undeclared — `{ a: number }` has no method `__defineGetter__`
-- `__defineSetter__` undeclared — `{ a: number }` has no method `__defineSetter__`
-- `__lookupGetter__` undeclared — `{ a: number }` has no method `__lookupGetter__`
-- `__lookupSetter__` undeclared — `{ a: number }` has no method `__lookupSetter__`
-- `__proto__` undeclared — `object` has no property `__proto__`
-- `hasOwnProperty` undeclared — `{ a: number }` has no method `hasOwnProperty`
-- `isPrototypeOf` undeclared — `{ a: number }` has no method `isPrototypeOf`
-- `propertyIsEnumerable` undeclared — `{ a: number }` has no method `propertyIsEnumerable`
-- `toLocaleString` undeclared — `{ a: number }` has no method `toLocaleString`
-- `toString` undeclared — `{ a: number }` has no method `toString`
-- `valueOf` undeclared — `{ a: number }` has no method `valueOf`
+- `__defineGetter__` declared — `Object.prototype.__defineGetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
+- `__defineSetter__` declared — `Object.prototype.__defineSetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
+- `__lookupGetter__` declared — `Object.prototype.__lookupGetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
+- `__lookupSetter__` declared — `Object.prototype.__lookupSetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
+- `__proto__` declared — `Object.prototype.__proto__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
+- `hasOwnProperty` declared — `Object.prototype.hasOwnProperty` is declared and not built yet
+- `isPrototypeOf` declared — `Object.prototype.isPrototypeOf` is declared and not built yet
+- `propertyIsEnumerable` declared — `Object.prototype.propertyIsEnumerable` is declared and not built yet
+- `toLocaleString` declared — `Object.prototype.toLocaleString` is declared and not built: it formats for a locale, and there is no locale data here
+- `toString` declared — `Object.prototype.toString` is declared and not built yet
+- `valueOf` declared — `Object.prototype.valueOf` is declared and not built yet
 
 ### Promise — 7 built, 0 declared, 0 undeclared, 0 no type, 2 unclear
 
@@ -477,18 +439,18 @@ is not there yet, with the sentence the compiler answers with.
 
 - `message` no-type — unknown class `ReferenceError`
 
-### Reflect — 4 built, 1 declared, 7 undeclared, 0 no type, 2 unclear
+### Reflect — 4 built, 8 declared, 0 undeclared, 0 no type, 2 unclear
 
 - `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
-- `apply` undeclared — `Reflect.apply` is not supported
-- `construct` undeclared — `Reflect.construct` is not supported
-- `defineProperty` undeclared — `Reflect.defineProperty` is not supported
+- `apply` declared — `Reflect.apply` is declared and not built yet
+- `construct` declared — `Reflect.construct` is declared and not built yet
+- `defineProperty` declared — `Reflect.defineProperty` is declared and not built yet
 - `deleteProperty` unclear — `Reflect.deleteProperty` takes 2 argument(s)
-- `getOwnPropertyDescriptor` undeclared — `Reflect.getOwnPropertyDescriptor` is not supported
+- `getOwnPropertyDescriptor` declared — `Reflect.getOwnPropertyDescriptor` is declared and not built yet
 - `getPrototypeOf` declared — `Reflect.getPrototypeOf` is declared and not built: an object here has no prototype to read
-- `isExtensible` undeclared — `Reflect.isExtensible` is not supported
-- `preventExtensions` undeclared — `Reflect.preventExtensions` is not supported
-- `setPrototypeOf` undeclared — `Reflect.setPrototypeOf` is not supported
+- `isExtensible` declared — `Reflect.isExtensible` is declared and not built yet
+- `preventExtensions` declared — `Reflect.preventExtensions` is declared and not built yet
+- `setPrototypeOf` declared — `Reflect.setPrototypeOf` is declared and not built yet
 
 ### RegExp — 1 built, 0 declared, 0 undeclared, 16 no type, 6 unclear
 
@@ -515,7 +477,7 @@ is not there yet, with the sentence the compiler answers with.
 - `multiline` no-type — `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 - `rightContext` no-type — `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 
-### RegExp.prototype — 0 built, 0 declared, 12 undeclared, 5 no type, 2 unclear
+### RegExp.prototype — 0 built, 1 declared, 11 undeclared, 5 no type, 2 unclear
 
 - `Symbol(Symbol.match)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.matchAll)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
@@ -535,7 +497,7 @@ is not there yet, with the sentence the compiler answers with.
 - `test` unclear — this pattern is not one written down
 - `toString` undeclared — `RegExp` has no method `toString` here
 - `unicode` undeclared — `RegExp` has no property `unicode`
-- `unicodeSets` undeclared — `RegExp` has no property `unicodeSets`
+- `unicodeSets` declared — `RegExp.prototype.unicodeSets` is declared and not built yet
 
 ### Set — 0 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
 
@@ -570,32 +532,30 @@ is not there yet, with the sentence the compiler answers with.
 
 - `raw` undeclared — `String.raw` is not supported
 
-### String.prototype — 31 built, 1 declared, 18 undeclared, 1 no type, 0 unclear
+### String.prototype — 33 built, 17 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `anchor` undeclared — `string` has no method `anchor`
-- `big` undeclared — `string` has no method `big`
-- `blink` undeclared — `string` has no method `blink`
-- `bold` undeclared — `string` has no method `bold`
-- `fixed` undeclared — `string` has no method `fixed`
-- `fontcolor` undeclared — `string` has no method `fontcolor`
-- `fontsize` undeclared — `string` has no method `fontsize`
-- `italics` undeclared — `string` has no method `italics`
-- `link` undeclared — `string` has no method `link`
-- `match` undeclared — `string` has no method `match`
-- `matchAll` undeclared — `string` has no method `matchAll`
+- `anchor` declared — `String.prototype.anchor` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `big` declared — `String.prototype.big` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `blink` declared — `String.prototype.blink` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `bold` declared — `String.prototype.bold` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `fixed` declared — `String.prototype.fixed` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `fontcolor` declared — `String.prototype.fontcolor` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `fontsize` declared — `String.prototype.fontsize` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `italics` declared — `String.prototype.italics` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `link` declared — `String.prototype.link` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `match` declared — `String.prototype.match` is declared and not built yet
+- `matchAll` declared — `String.prototype.matchAll` is declared and not built yet
 - `normalize` declared — `String.prototype.normalize` is declared and not built yet
-- `search` undeclared — `string` has no method `search`
-- `small` undeclared — `string` has no method `small`
-- `strike` undeclared — `string` has no method `strike`
-- `sub` undeclared — `string` has no method `sub`
-- `sup` undeclared — `string` has no method `sup`
-- `trimLeft` undeclared — `string` has no method `trimLeft`
-- `trimRight` undeclared — `string` has no method `trimRight`
+- `search` declared — `String.prototype.search` is declared and not built yet
+- `small` declared — `String.prototype.small` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `strike` declared — `String.prototype.strike` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `sub` declared — `String.prototype.sub` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
+- `sup` declared — `String.prototype.sup` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 
-### SuppressedError.prototype — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### SuppressedError.prototype — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
-- `message` declared — `SuppressedError` is declared but not implemented yet
+- `message` no-type — `SuppressedError` is declared but not implemented yet
 
 ### Symbol — 0 built, 2 declared, 0 undeclared, 15 no type, 0 unclear
 
@@ -647,32 +607,32 @@ is not there yet, with the sentence the compiler answers with.
 - `compare` declared — `Temporal.Duration.compare` is declared and not built yet
 - `from` declared — `Temporal.Duration.from` is declared and not built yet
 
-### Temporal.Duration.prototype — 0 built, 24 declared, 0 undeclared, 0 no type, 0 unclear
+### Temporal.Duration.prototype — 0 built, 0 declared, 0 undeclared, 24 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` declared — `Temporal.Duration.from` is declared and not built yet
-- `abs` declared — `Temporal.Duration.from` is declared and not built yet
-- `add` declared — `Temporal.Duration.from` is declared and not built yet
-- `blank` declared — `Temporal.Duration.from` is declared and not built yet
-- `days` declared — `Temporal.Duration.from` is declared and not built yet
-- `hours` declared — `Temporal.Duration.from` is declared and not built yet
-- `microseconds` declared — `Temporal.Duration.from` is declared and not built yet
-- `milliseconds` declared — `Temporal.Duration.from` is declared and not built yet
-- `minutes` declared — `Temporal.Duration.from` is declared and not built yet
-- `months` declared — `Temporal.Duration.from` is declared and not built yet
-- `nanoseconds` declared — `Temporal.Duration.from` is declared and not built yet
-- `negated` declared — `Temporal.Duration.from` is declared and not built yet
-- `round` declared — `Temporal.Duration.from` is declared and not built yet
-- `seconds` declared — `Temporal.Duration.from` is declared and not built yet
-- `sign` declared — `Temporal.Duration.from` is declared and not built yet
-- `subtract` declared — `Temporal.Duration.from` is declared and not built yet
-- `toJSON` declared — `Temporal.Duration.from` is declared and not built yet
-- `toLocaleString` declared — `Temporal.Duration.from` is declared and not built yet
-- `toString` declared — `Temporal.Duration.from` is declared and not built yet
-- `total` declared — `Temporal.Duration.from` is declared and not built yet
-- `valueOf` declared — `Temporal.Duration.from` is declared and not built yet
-- `weeks` declared — `Temporal.Duration.from` is declared and not built yet
-- `with` declared — `Temporal.Duration.from` is declared and not built yet
-- `years` declared — `Temporal.Duration.from` is declared and not built yet
+- `Symbol(Symbol.toStringTag)` no-type — `Temporal.Duration.from` is declared and not built yet
+- `abs` no-type — `Temporal.Duration.from` is declared and not built yet
+- `add` no-type — `Temporal.Duration.from` is declared and not built yet
+- `blank` no-type — `Temporal.Duration.from` is declared and not built yet
+- `days` no-type — `Temporal.Duration.from` is declared and not built yet
+- `hours` no-type — `Temporal.Duration.from` is declared and not built yet
+- `microseconds` no-type — `Temporal.Duration.from` is declared and not built yet
+- `milliseconds` no-type — `Temporal.Duration.from` is declared and not built yet
+- `minutes` no-type — `Temporal.Duration.from` is declared and not built yet
+- `months` no-type — `Temporal.Duration.from` is declared and not built yet
+- `nanoseconds` no-type — `Temporal.Duration.from` is declared and not built yet
+- `negated` no-type — `Temporal.Duration.from` is declared and not built yet
+- `round` no-type — `Temporal.Duration.from` is declared and not built yet
+- `seconds` no-type — `Temporal.Duration.from` is declared and not built yet
+- `sign` no-type — `Temporal.Duration.from` is declared and not built yet
+- `subtract` no-type — `Temporal.Duration.from` is declared and not built yet
+- `toJSON` no-type — `Temporal.Duration.from` is declared and not built yet
+- `toLocaleString` no-type — `Temporal.Duration.from` is declared and not built yet
+- `toString` no-type — `Temporal.Duration.from` is declared and not built yet
+- `total` no-type — `Temporal.Duration.from` is declared and not built yet
+- `valueOf` no-type — `Temporal.Duration.from` is declared and not built yet
+- `weeks` no-type — `Temporal.Duration.from` is declared and not built yet
+- `with` no-type — `Temporal.Duration.from` is declared and not built yet
+- `years` no-type — `Temporal.Duration.from` is declared and not built yet
 
 ### Temporal.Instant — 0 built, 4 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -681,22 +641,22 @@ is not there yet, with the sentence the compiler answers with.
 - `fromEpochMilliseconds` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
 - `fromEpochNanoseconds` declared — `Temporal.Instant.fromEpochNanoseconds` is declared and not built yet
 
-### Temporal.Instant.prototype — 0 built, 14 declared, 0 undeclared, 0 no type, 0 unclear
+### Temporal.Instant.prototype — 0 built, 0 declared, 0 undeclared, 14 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `add` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `epochMilliseconds` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `epochNanoseconds` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `equals` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `round` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `since` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `subtract` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `toJSON` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `toLocaleString` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `toString` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `toZonedDateTimeISO` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `until` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `valueOf` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `Symbol(Symbol.toStringTag)` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `add` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `epochMilliseconds` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `epochNanoseconds` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `equals` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `round` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `since` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `subtract` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `toJSON` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `toLocaleString` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `toString` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `toZonedDateTimeISO` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `until` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `valueOf` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
 
 ### Temporal.Now — 0 built, 6 declared, 0 undeclared, 0 no type, 1 unclear
 
@@ -874,57 +834,57 @@ is not there yet, with the sentence the compiler answers with.
 - `compare` declared — `Temporal.ZonedDateTime.compare` is declared and not built yet
 - `from` declared — `Temporal.ZonedDateTime.from` is declared and not built yet
 
-### Temporal.ZonedDateTime.prototype — 0 built, 0 declared, 49 undeclared, 0 no type, 0 unclear
+### Temporal.ZonedDateTime.prototype — 0 built, 0 declared, 0 undeclared, 49 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` undeclared — `number` has no method `toZonedDateTime`
-- `add` undeclared — `number` has no method `toZonedDateTime`
-- `calendarId` undeclared — `number` has no method `toZonedDateTime`
-- `day` undeclared — `number` has no method `toZonedDateTime`
-- `dayOfWeek` undeclared — `number` has no method `toZonedDateTime`
-- `dayOfYear` undeclared — `number` has no method `toZonedDateTime`
-- `daysInMonth` undeclared — `number` has no method `toZonedDateTime`
-- `daysInWeek` undeclared — `number` has no method `toZonedDateTime`
-- `daysInYear` undeclared — `number` has no method `toZonedDateTime`
-- `epochMilliseconds` undeclared — `number` has no method `toZonedDateTime`
-- `epochNanoseconds` undeclared — `number` has no method `toZonedDateTime`
-- `equals` undeclared — `number` has no method `toZonedDateTime`
-- `era` undeclared — `number` has no method `toZonedDateTime`
-- `eraYear` undeclared — `number` has no method `toZonedDateTime`
-- `getTimeZoneTransition` undeclared — `number` has no method `toZonedDateTime`
-- `hour` undeclared — `number` has no method `toZonedDateTime`
-- `hoursInDay` undeclared — `number` has no method `toZonedDateTime`
-- `inLeapYear` undeclared — `number` has no method `toZonedDateTime`
-- `microsecond` undeclared — `number` has no method `toZonedDateTime`
-- `millisecond` undeclared — `number` has no method `toZonedDateTime`
-- `minute` undeclared — `number` has no method `toZonedDateTime`
-- `month` undeclared — `number` has no method `toZonedDateTime`
-- `monthCode` undeclared — `number` has no method `toZonedDateTime`
-- `monthsInYear` undeclared — `number` has no method `toZonedDateTime`
-- `nanosecond` undeclared — `number` has no method `toZonedDateTime`
-- `offset` undeclared — `number` has no method `toZonedDateTime`
-- `offsetNanoseconds` undeclared — `number` has no method `toZonedDateTime`
-- `round` undeclared — `number` has no method `toZonedDateTime`
-- `second` undeclared — `number` has no method `toZonedDateTime`
-- `since` undeclared — `number` has no method `toZonedDateTime`
-- `startOfDay` undeclared — `number` has no method `toZonedDateTime`
-- `subtract` undeclared — `number` has no method `toZonedDateTime`
-- `timeZoneId` undeclared — `number` has no method `toZonedDateTime`
-- `toInstant` undeclared — `number` has no method `toZonedDateTime`
-- `toJSON` undeclared — `number` has no method `toZonedDateTime`
-- `toLocaleString` undeclared — `number` has no method `toZonedDateTime`
-- `toPlainDate` undeclared — `number` has no method `toZonedDateTime`
-- `toPlainDateTime` undeclared — `number` has no method `toZonedDateTime`
-- `toPlainTime` undeclared — `number` has no method `toZonedDateTime`
-- `toString` undeclared — `number` has no method `toZonedDateTime`
-- `until` undeclared — `number` has no method `toZonedDateTime`
-- `valueOf` undeclared — `number` has no method `toZonedDateTime`
-- `weekOfYear` undeclared — `number` has no method `toZonedDateTime`
-- `with` undeclared — `number` has no method `toZonedDateTime`
-- `withCalendar` undeclared — `number` has no method `toZonedDateTime`
-- `withPlainTime` undeclared — `number` has no method `toZonedDateTime`
-- `withTimeZone` undeclared — `number` has no method `toZonedDateTime`
-- `year` undeclared — `number` has no method `toZonedDateTime`
-- `yearOfWeek` undeclared — `number` has no method `toZonedDateTime`
+- `Symbol(Symbol.toStringTag)` no-type — `number` has no method `toZonedDateTime`
+- `add` no-type — `number` has no method `toZonedDateTime`
+- `calendarId` no-type — `number` has no method `toZonedDateTime`
+- `day` no-type — `number` has no method `toZonedDateTime`
+- `dayOfWeek` no-type — `number` has no method `toZonedDateTime`
+- `dayOfYear` no-type — `number` has no method `toZonedDateTime`
+- `daysInMonth` no-type — `number` has no method `toZonedDateTime`
+- `daysInWeek` no-type — `number` has no method `toZonedDateTime`
+- `daysInYear` no-type — `number` has no method `toZonedDateTime`
+- `epochMilliseconds` no-type — `number` has no method `toZonedDateTime`
+- `epochNanoseconds` no-type — `number` has no method `toZonedDateTime`
+- `equals` no-type — `number` has no method `toZonedDateTime`
+- `era` no-type — `number` has no method `toZonedDateTime`
+- `eraYear` no-type — `number` has no method `toZonedDateTime`
+- `getTimeZoneTransition` no-type — `number` has no method `toZonedDateTime`
+- `hour` no-type — `number` has no method `toZonedDateTime`
+- `hoursInDay` no-type — `number` has no method `toZonedDateTime`
+- `inLeapYear` no-type — `number` has no method `toZonedDateTime`
+- `microsecond` no-type — `number` has no method `toZonedDateTime`
+- `millisecond` no-type — `number` has no method `toZonedDateTime`
+- `minute` no-type — `number` has no method `toZonedDateTime`
+- `month` no-type — `number` has no method `toZonedDateTime`
+- `monthCode` no-type — `number` has no method `toZonedDateTime`
+- `monthsInYear` no-type — `number` has no method `toZonedDateTime`
+- `nanosecond` no-type — `number` has no method `toZonedDateTime`
+- `offset` no-type — `number` has no method `toZonedDateTime`
+- `offsetNanoseconds` no-type — `number` has no method `toZonedDateTime`
+- `round` no-type — `number` has no method `toZonedDateTime`
+- `second` no-type — `number` has no method `toZonedDateTime`
+- `since` no-type — `number` has no method `toZonedDateTime`
+- `startOfDay` no-type — `number` has no method `toZonedDateTime`
+- `subtract` no-type — `number` has no method `toZonedDateTime`
+- `timeZoneId` no-type — `number` has no method `toZonedDateTime`
+- `toInstant` no-type — `number` has no method `toZonedDateTime`
+- `toJSON` no-type — `number` has no method `toZonedDateTime`
+- `toLocaleString` no-type — `number` has no method `toZonedDateTime`
+- `toPlainDate` no-type — `number` has no method `toZonedDateTime`
+- `toPlainDateTime` no-type — `number` has no method `toZonedDateTime`
+- `toPlainTime` no-type — `number` has no method `toZonedDateTime`
+- `toString` no-type — `number` has no method `toZonedDateTime`
+- `until` no-type — `number` has no method `toZonedDateTime`
+- `valueOf` no-type — `number` has no method `toZonedDateTime`
+- `weekOfYear` no-type — `number` has no method `toZonedDateTime`
+- `with` no-type — `number` has no method `toZonedDateTime`
+- `withCalendar` no-type — `number` has no method `toZonedDateTime`
+- `withPlainTime` no-type — `number` has no method `toZonedDateTime`
+- `withTimeZone` no-type — `number` has no method `toZonedDateTime`
+- `year` no-type — `number` has no method `toZonedDateTime`
+- `yearOfWeek` no-type — `number` has no method `toZonedDateTime`
 
 ### TypeError.prototype — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
@@ -962,10 +922,10 @@ is not there yet, with the sentence the compiler answers with.
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 
-### WeakRef.prototype — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
+### WeakRef.prototype — 0 built, 0 declared, 0 undeclared, 2 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` declared — `WeakRef` is declared but not implemented yet
-- `deref` declared — `WeakRef` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `WeakRef` is declared but not implemented yet
+- `deref` no-type — `WeakRef` is declared but not implemented yet
 
 ### WeakSet.prototype — 3 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
