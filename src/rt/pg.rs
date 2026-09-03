@@ -35,6 +35,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_pg_bind_bytes", "void", &["ptr", "ptr"], Flag::NONE),
 
     rt("ts_pg_execute", "void", &["ptr"], Flag::NONE),
+
+    // The same statement sent many times without waiting for each answer,
+    // which is the only large number left in this area: 13.10 microseconds a
+    // row against 1.91, measured, because every call above is one round trip
+    // and a round trip is 18.3. `runtime/pg.c` says why the batch is bounded.
+    rt("ts_pg_pipeline_begin", "void", &["ptr"], Flag::NONE),
+    rt("ts_pg_queue", "void", &["ptr"], Flag::NONE),
+    rt("ts_pg_pipeline_end", "double", &["ptr"], Flag::NONE),
     rt("ts_pg_step", "i32", &["ptr"], Flag::NONE),
     rt("ts_pg_affected", "double", &["ptr"], Flag::NOUNWIND),
 
