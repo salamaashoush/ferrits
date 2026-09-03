@@ -2101,6 +2101,80 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(o, "arr{k}e:");
                 arr
             }
+            // A union, which is a pointer with the member's tag in its low
+            // three bits. The switch is on that tag and each arm converts what
+            // its member's slot holds, so a `Buffer | string` costs the test
+            // and nothing else.
+            Ty::Sum(idx) => {
+                let members = self.a.sums[*idx as usize].members.clone();
+                let slots = crate::ty::sum_slots(&members).unwrap_or_default();
+                self.rt_used("ts_napi_undefined");
+                let z = napi_tmp(o, t, format!("ptrtoint ptr {v} to i64"));
+                let tg = napi_tmp(o, t, format!("and i64 {z}, 7"));
+                *t += 1;
+                let k = *t;
+                let cases: Vec<String> = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(j, (_, _, tag))| format!("i64 {tag}, label %sum{k}m{j}"))
+                    .collect();
+                let _ = writeln!(
+                    o,
+                    "  switch i64 {tg}, label %sum{k}d [ {} ]",
+                    cases.join(" ")
+                );
+                let mut incoming: Vec<String> = Vec::new();
+                for (j, (mty, slot, _)) in slots.iter().enumerate() {
+                    let _ = writeln!(o, "sum{k}m{j}:");
+                    let h = match slot {
+                        crate::ty::SumSlot::Null => {
+                            self.rt_used("ts_napi_null");
+                            napi_tmp(o, t, "call ptr @ts_napi_null()".into())
+                        }
+                        crate::ty::SumSlot::Bool => {
+                            let m = napi_tmp(o, t, format!("and i64 {z}, -8"));
+                            let b = napi_tmp(
+                                o,
+                                t,
+                                format!(
+                                    "icmp eq i64 {m}, ptrtoint (ptr {TRUE_VALUE} to i64)"
+                                ),
+                            );
+                            self.napi_into(o, t, &b, mty, Repr::F64)
+                        }
+                        crate::ty::SumSlot::Ptr => {
+                            let m = napi_tmp(o, t, format!("and i64 {z}, -8"));
+                            let p = napi_tmp(o, t, format!("inttoptr i64 {m} to ptr"));
+                            self.napi_into(o, t, &p, mty, Repr::F64)
+                        }
+                        crate::ty::SumSlot::Box => {
+                            let m = napi_tmp(o, t, format!("and i64 {z}, -8"));
+                            let p = napi_tmp(o, t, format!("inttoptr i64 {m} to ptr"));
+                            let d = napi_tmp(o, t, format!("load double, ptr {p}"));
+                            self.napi_into(o, t, &d, mty, Repr::F64)
+                        }
+                        // Refused at the import: a described box carries a type
+                        // this side named and the addon has no name for it.
+                        crate::ty::SumSlot::Desc => {
+                            napi_tmp(o, t, "call ptr @ts_napi_undefined()".into())
+                        }
+                    };
+                    let _ = writeln!(
+                        o,
+                        "  br label %sum{k}x{j}\nsum{k}x{j}:\n  br label %sum{k}j"
+                    );
+                    incoming.push(format!("[ {h}, %sum{k}x{j} ]"));
+                }
+                let _ = writeln!(o, "sum{k}d:");
+                let u = napi_tmp(o, t, "call ptr @ts_napi_undefined()".into());
+                let _ = writeln!(o, "  br label %sum{k}j");
+                incoming.push(format!("[ {u}, %sum{k}d ]"));
+                let _ = writeln!(o, "sum{k}j:");
+                *t += 1;
+                let joined = format!("%t{t}");
+                let _ = writeln!(o, "  {joined} = phi ptr {}", incoming.join(", "));
+                joined
+            }
             // A `Date`, which crosses as the milliseconds it holds: that is
             // what node's own `napi_create_date` takes and what a `TsDate` has
             // inside it.
@@ -2413,6 +2487,90 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(o, "  store i32 {bits}, ptr {pp}");
                 }
                 obj
+            }
+            // The same union coming back, switched on what the value is
+            // rather than on a tag it carries: `ts_napi_typeof` is the answer
+            // and each member declares which of those it arrives as.
+            Ty::Sum(idx) => {
+                let idx = *idx;
+                let members = self.a.sums[idx as usize].members.clone();
+                let slots = crate::ty::sum_slots(&members).unwrap_or_default();
+                self.rt_used("ts_napi_typeof");
+                self.rt_used("ts_napi_no_member");
+                let tg = napi_tmp(o, t, format!("call i32 @ts_napi_typeof(ptr {v})"));
+                *t += 1;
+                let k = *t;
+                let cases: Vec<String> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, (mty, _, _))| {
+                        napi_value_tag(mty).map(|n| format!("i32 {n}, label %sun{k}m{j}"))
+                    })
+                    .collect();
+                let _ = writeln!(
+                    o,
+                    "  switch i32 {tg}, label %sun{k}d [ {} ]",
+                    cases.join(" ")
+                );
+                let mut incoming: Vec<String> = Vec::new();
+                for (j, (mty, slot, tag)) in slots.iter().enumerate() {
+                    if napi_value_tag(mty).is_none() {
+                        continue;
+                    }
+                    let _ = writeln!(o, "sun{k}m{j}:");
+                    // The member, then the same word `SumNew` builds: the
+                    // payload with the tag in its low three bits.
+                    let word = match slot {
+                        crate::ty::SumSlot::Null => "0".to_string(),
+                        crate::ty::SumSlot::Bool => {
+                            let b = self.napi_from(o, t, v, mty, Repr::F64);
+                            let p = napi_tmp(
+                                o,
+                                t,
+                                format!(
+                                    "select i1 {b}, ptr {TRUE_VALUE}, ptr {FALSE_VALUE}"
+                                ),
+                            );
+                            napi_tmp(o, t, format!("ptrtoint ptr {p} to i64"))
+                        }
+                        crate::ty::SumSlot::Ptr => {
+                            let p = self.napi_from(o, t, v, mty, Repr::F64);
+                            napi_tmp(o, t, format!("ptrtoint ptr {p} to i64"))
+                        }
+                        crate::ty::SumSlot::Box | crate::ty::SumSlot::Desc => {
+                            let d = self.napi_from(o, t, v, mty, Repr::F64);
+                            self.rt_used("ts_alloc_raw");
+                            let p = napi_tmp(
+                                o,
+                                t,
+                                format!("call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"),
+                            );
+                            let _ = writeln!(o, "  store double {d}, ptr {p}");
+                            napi_tmp(o, t, format!("ptrtoint ptr {p} to i64"))
+                        }
+                    };
+                    let tagged = napi_tmp(o, t, format!("or i64 {word}, {tag}"));
+                    let made = napi_tmp(o, t, format!("inttoptr i64 {tagged} to ptr"));
+                    let _ = writeln!(
+                        o,
+                        "  br label %sun{k}x{j}\nsun{k}x{j}:\n  br label %sun{k}j"
+                    );
+                    incoming.push(format!("[ {made}, %sun{k}x{j} ]"));
+                }
+                // Nothing the union names, which is a refusal rather than a
+                // member: the call never comes back from here, so the block is
+                // not a predecessor of the join.
+                let _ = writeln!(o, "sun{k}d:");
+                let _ = writeln!(
+                    o,
+                    "  call void @ts_napi_no_member(ptr {v}, i64 {mark})"
+                );
+                let _ = writeln!(o, "  unreachable");
+                let _ = writeln!(o, "sun{k}j:");
+                *t += 1;
+                let joined = format!("%t{t}");
+                let _ = writeln!(o, "  {joined} = phi ptr {}", incoming.join(", "));
+                joined
             }
             // A `Date` and a `bigint` coming back, each the mirror of the
             // conversion in.
@@ -6419,6 +6577,29 @@ fn napi_field(o: &mut String, t: &mut usize, v: &str, at: u32) -> String {
 
 /// One numbered temporary in a wrapper, which is written out of a walk rather
 /// than out of the MIR and so has no register allocator of its own.
+/// Which `TS_NV_*` a value of this type arrives under, which is what a union
+/// switches on coming back.
+///
+/// `None` for a type this boundary has no tag for at all, and the reason a
+/// union naming one is refused at the import: two members answering the same
+/// tag would be a switch with two cases on one value, which is a wrong answer
+/// rather than a slow one.
+pub(crate) fn napi_value_tag(ty: &Ty) -> Option<i32> {
+    Some(match ty.inner() {
+        Ty::Null => 1,
+        Ty::Bool | Ty::BoolLit(_) => 2,
+        Ty::Num | Ty::NumSet(_) => 3,
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 4,
+        Ty::Shape(_) | Ty::Addon(_) | Ty::Dict(_) => 5,
+        Ty::Array(_) => 6,
+        Ty::Fn(_) => 7,
+        Ty::TypedArray(_) | Ty::ArrayBuffer => 10,
+        Ty::Date => 11,
+        Ty::BigInt => 12,
+        _ => return None,
+    })
+}
+
 fn napi_tmp(o: &mut String, t: &mut usize, line: String) -> String {
     use std::fmt::Write as _;
     *t += 1;

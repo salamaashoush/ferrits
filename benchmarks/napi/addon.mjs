@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 const {
   add, shout, isEven, note, boom, describe, words, total, Rect,
   soon, greet, sized, nope, slowly, twice, tag,
-  nextDay, bump, digits, sizes, holdOn, readBack,
+  nextDay, bump, digits, sizes, holdOn, readBack, sizeOf, either,
 } =
   createRequire(import.meta.url)(
   process.argv[2],
@@ -52,3 +52,8 @@ const lens = sizes({ one: "a", two: "bb", three: "ccc" });
 console.log(lens.one, lens.two, lens.three);
 const slot = holdOn(4.5);
 console.log(readBack(slot));
+console.log(sizeOf("abcd"), sizeOf(Buffer.from([1, 2, 3])));
+const one = either(true);
+console.log(typeof one === "string" ? one.length : one);
+const two = either(false);
+console.log(typeof two === "string" ? two.length : two);

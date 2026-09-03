@@ -27,6 +27,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_napi_from_bool", "ptr", &["i32"], Flag::NOUNWIND),
     rt("ts_napi_from_string", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_napi_undefined", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_napi_null", "ptr", &[], Flag::NOUNWIND),
+    // A value under none of a union's members, refused by what `typeof` calls
+    // it. It never returns, which is what lets the block it ends be
+    // `unreachable` rather than a predecessor of the join.
+    rt("ts_napi_no_member", "void", &["ptr", "i64"], Flag::NONE),
     rt("ts_napi_to_number", "double", &["ptr", "i64"], Flag::NONE),
     rt("ts_napi_to_bool", "i32", &["ptr", "i64"], Flag::NONE),
     rt("ts_napi_to_string", "ptr", &["ptr", "i64"], Flag::NONE),

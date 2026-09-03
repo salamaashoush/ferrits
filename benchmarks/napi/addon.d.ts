@@ -36,3 +36,5 @@ export declare function sizes(names: Record<string, string>): Record<string, num
 export declare class Slot {}
 export declare function holdOn(v: number): Slot
 export declare function readBack(s: Slot): number
+export declare function sizeOf(x: string | Buffer): number
+export declare function either(flag: boolean): string | number

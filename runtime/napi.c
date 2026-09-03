@@ -405,6 +405,29 @@ int32_t ts_napi_to_bool(void *h, int64_t mark) {
   }
 }
 
+void *ts_napi_null(void) { return H(&null_v); }
+
+// What a value arriving under none of a union's members gets. `typeof` is the
+// nearest thing to a name this side has for it, which is what the message
+// carries.
+[[noreturn]] void ts_napi_no_member(void *h, int64_t mark) {
+  static const char *names[] = { "undefined", "null",     "a boolean",
+                                 "a number",  "a string", "an object",
+                                 "an array",  "a function", "an external",
+                                 "a symbol",  "bytes",    "a Date",
+                                 "a bigint" };
+  int32_t tag = V(h)->tag;
+  const char *what = tag >= 0 && tag < (int32_t)(sizeof names / sizeof *names)
+                         ? names[tag]
+                         : "a value";
+  char msg[192];
+  snprintf(msg, sizeof msg,
+           "the addon answered %s, which is none of the types the union it was "
+           "declared with names",
+           what);
+  fail(mark, msg);
+}
+
 void *ts_napi_to_string(void *h, int64_t mark) {
   TsNapiVal *v = V(h);
   if (v->tag != TS_NV_STRING)

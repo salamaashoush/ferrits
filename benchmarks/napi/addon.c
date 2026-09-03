@@ -241,6 +241,40 @@ static napi_value nope(napi_env env, napi_callback_info info) {
   return p;
 }
 
+// A union both ways, which is what `@napi-rs/lzma` and `swc.parse` take. The
+// value carries its own tag on this side, so the conversion in switches on
+// that and the one back switches on what `typeof` answers.
+static napi_value sizeOf(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  napi_valuetype kind;
+  napi_typeof(env, argv[0], &kind);
+  double n = 0;
+  if (kind == napi_string) {
+    char buf[256]; size_t len = 0;
+    napi_get_value_string_utf8(env, argv[0], buf, sizeof buf, &len);
+    n = (double)len;
+  } else {
+    void *data = NULL; size_t len = 0;
+    napi_get_buffer_info(env, argv[0], &data, &len);
+    n = (double)len;
+  }
+  napi_value out;
+  napi_create_double(env, n, &out);
+  return out;
+}
+
+static napi_value either(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  bool b = false;
+  napi_get_value_bool(env, argv[0], &b);
+  napi_value out;
+  if (b) napi_create_string_utf8(env, "yes", NAPI_AUTO_LENGTH, &out);
+  else napi_create_double(env, 7, &out);
+  return out;
+}
+
 // A `Date` and a `bigint`, each of which has a type on this side already: a
 // date crosses as the milliseconds inside it and a bigint by its words.
 static napi_value nextDay(napi_env env, napi_callback_info info) {
@@ -439,6 +473,10 @@ NAPI_MODULE_INIT() {
   napi_set_named_property(env, exports, "twice", f);
   napi_create_function(env, "tag", NAPI_AUTO_LENGTH, tag, NULL, &f);
   napi_set_named_property(env, exports, "tag", f);
+  napi_create_function(env, "sizeOf", NAPI_AUTO_LENGTH, sizeOf, NULL, &f);
+  napi_set_named_property(env, exports, "sizeOf", f);
+  napi_create_function(env, "either", NAPI_AUTO_LENGTH, either, NULL, &f);
+  napi_set_named_property(env, exports, "either", f);
   napi_create_function(env, "nextDay", NAPI_AUTO_LENGTH, nextDay, NULL, &f);
   napi_set_named_property(env, exports, "nextDay", f);
   napi_create_function(env, "bump", NAPI_AUTO_LENGTH, bump, NULL, &f);

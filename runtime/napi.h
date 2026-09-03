@@ -355,6 +355,12 @@ void *ts_napi_from_number(double v);
 void *ts_napi_from_bool(int32_t v);
 void *ts_napi_from_string(void *s);
 void *ts_napi_undefined(void);
+// `null`, which is the other value that is not there and a member a union can
+// name in its own right.
+void *ts_napi_null(void);
+// A value the addon answered that is none of the types a union names. There
+// is no member to build, so this refuses and says what arrived.
+[[noreturn]] void ts_napi_no_member(void *h, int64_t mark);
 double ts_napi_to_number(void *h, int64_t mark);
 int32_t ts_napi_to_bool(void *h, int64_t mark);
 void *ts_napi_to_string(void *h, int64_t mark);
