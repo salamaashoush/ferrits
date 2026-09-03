@@ -292,6 +292,15 @@ declared in. The checker and the builder each have their own copy of that walk
 and they have to agree, because a chain one accepts has to be a chain the other
 finds.
 
+**A regexp literal is one of two types that print the same.** `/ab+c/gi` with
+no annotation is `Ty::Regex`, a pattern the builder compiles where it is
+written; `Ty::RegExp` is one held in a variable, and only that one has a
+surface in the table. Both `Display` as `RegExp`, so `const r = /a/; r.source`
+answers "`RegExp` has no property `source`" while `const r: RegExp = /a/` reads
+it and matches node. Eleven built members looked missing because the ledger's
+probe wrote the first form. The probe is annotated now; a reader of an error
+message has no such fix, and making the two print differently would be a kindness.
+
 **`===` on an `unknown` or an `object` is box identity.** A number and an
 object with no member to name it each go into a freshly allocated slot per
 widening, so `const a: unknown = 5; const b: unknown = 5; a === b` is false
