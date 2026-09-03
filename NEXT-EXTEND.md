@@ -6,14 +6,17 @@ schema and one asks it of a type. Neither is built here, and TypeScript has an
 answer to the second already, which is what makes it a divergence rather than
 a gap.
 
-This was a research brief before it was an implementation brief. Both decisions
-are written below with their measurements, under **Item 1: the decision** and
-**Item 2: the decision**; the sections above each are the question they answer
-and are kept because the traps in them are still traps. One thing is built,
-which is the refusal item 2 said should land first whatever else was decided.
+This was a research brief and half of it is now an area. **Item 2 is built**:
+`src/infer/extend.rs` is the mechanism, `examples/types/merge_*.ts` pins what
+each of `tsc`, node, bun and this compiler does with all four of TypeScript's
+declaration-merging forms, and the section below records what shipped rather
+than what was decided. **Item 1 is a decision with its measurements** and no
+code; the section above it is the question it answers and the traps in it are
+still traps.
 
 Three of the entries under **What is true today** were wrong when this file was
-written and are corrected there, so re-run rather than quote.
+written. They are corrected there, and the ones item 2 has since changed say
+so, so re-run rather than quote.
 
 ## Read first, in this order
 
@@ -57,7 +60,9 @@ written and are corrected there, so re-run rather than quote.
 
 Re-run anything you intend to design against. Everything below was re-run
 before the decisions were written, and three of the entries this section used
-to carry were wrong.
+to carry were wrong. The item 2 entries record what was true *before* it was
+built, because that is what the decision was made against; each says what it is
+now.
 
 - `db.prepare("SELECT id, name FROM t")` answers a statement whose row is a
   **record laid out by the compiler**, with `id` and `name` at known offsets.
@@ -74,32 +79,35 @@ to carry were wrong.
   exists, that the column exists, or that the SQL parses, until the program
   runs.
 - `declare global { interface Array<T> { last(): T } }` plus
-  `Array.prototype.last = ...` is **refused by name** with the message in
-  `extension_write`, which names `src/api/array.rs` as where the line goes.
+  `Array.prototype.last = ...` was **refused by name** with the message in
+  `extension_write`, which named `src/api/array.rs` as where the line goes.
+  Item 2 builds it; the message stays for a write with no declaration.
 - **Interface merging works, and it is the floor this file was looking for.**
   `interface Box { height: number }` beside `interface Box { width: number }`
   is one type carrying both, and a literal that leaves `width` out is
   `missing property `width``.
-- **Class-and-interface merging does not work.** `class Point { x = 1 }`
-  beside `interface Point { y: number }` builds, and reading `p.y` is an
-  error saying `Point` has no property `y`: the interface contributes
-  nothing. The entry that used to be here said the opposite.
+- **Class-and-interface merging did not work.** `class Point { x = 1 }`
+  beside `interface Point { y: number }` built, and reading `p.y` was an error
+  saying `Point` has no property `y`: the interface contributed nothing. The
+  entry that used to be here said the opposite. Item 2 merges them.
 - **A module augmentation is refused rather than ignored**, which is the third
   entry this section had backwards. `declare module "node:path" { ... }` on
   its own was `this statement is outside the supported subset`, which names
   nothing. What made it look ignored is pass ordering: imports are bound
   before any statement is checked and that pass returns on its first error, so
   a program that also imported the augmented name was told only that `twice`
-  is not exported. Both halves are settled in item 2.
+  is not exported. Item 2 splits it: the half adding an export is refused by
+  name and the half adding types is performed.
 - **The type-only augmentation runs everywhere and is the one that matters.**
   `declare module "./lib.ts" { interface Request { user?: string } }` is clean
   under `tsc --strict` and prints under node and bun, adding nothing at run
-  time. It is the shape middleware in node is typed with, and it is refused
-  here as a gap rather than as a divergence.
+  time. It is the shape middleware in node is typed with, and item 2 performs
+  it: the members merge into the shape the named module registered.
 - **`declare global { var appName: string }` with `globalThis.appName = "demo"`
   beside it** is clean under `tsc` and prints `demo demo` under node, reading
-  the name both ways. Here it is `extension_write`'s refusal, which is right
-  for a program that declared nothing and wrong for this one.
+  the name both ways. It was `extension_write`'s refusal, which is right for a
+  program that declared nothing and was wrong for this one; item 2 gives it a
+  module global that both spellings read.
 - **A namespace with a value in it is refused**, unnamed, and node cannot run
   one either: `SyntaxError [ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX]: TypeScript
   namespace declaration is not supported in strip-only mode`. bun runs it.
@@ -288,7 +296,7 @@ readers then, not four, and the amalgamation the compiler links is the fifth.
 `sqlite3_column_origin_name` and `sqlite3_table_column_metadata` are available
 to the measurements above.
 
-## Item 2: what a program may add to a surface
+## Item 2: the question it answers
 
 TypeScript has four mechanisms and this compiler has to answer all four,
 because a program that uses one is a program `tsc` accepts.
@@ -332,232 +340,171 @@ The bar: `tsc --strict` and this compiler agree about every program in
 under node and bun, and two files adding the same member is a compile error
 naming both.
 
-## Item 2: the decision
+## Item 2: built
 
 **An extension is a declaration and an assignment together, both required and
-neither on its own. Three targets and not one: an instance surface, a static
-and the global object. It is in effect wherever the file carrying it is in the
-dependency graph, which is what `tsc` and node already both mean. The table
-stays a table and the lookup grows a second place to ask. A name the table
-already has is a compile error naming both sites. An augmentation adding an
-export is refused; one adding only types is the same mechanism pointed at a
-module and is the half to build first.**
+neither on its own. Four targets: an instance surface, a static, the global
+object, and a class or a module's interface. It is in effect wherever the file
+carrying it is in the dependency graph, which is what `tsc` and node both
+already mean. The table wins a tie. `src/infer/extend.rs` is the mechanism and
+`examples/types/merge_*.ts` is what pins it.**
 
-### What tsc, node and bun actually do, which settles most of it
+Nine programs, each run under `tsc` 7.0.2 with `conformance.sh`'s flags, node
+26.8.1 and bun 1.4.0. The last column is what this compiler did before any of
+this was built and what it does now:
 
-Nine programs, each run under all four. `tsc` is the 7.0.2 in `package.json`
-with `conformance.sh`'s own flags, and all nine are pinned as
-`examples/types/merge_*.ts`, so a refusal that moves is a failure of
-`just types` rather than a paragraph here that went stale.
+    interface + interface        11               11 -> 11
+    declare global + the write   3                refused -> 3
+    declare global, no write     TypeError        refused -> refused, by name
+    declare global on a static   0                refused -> 0
+    declare global var + write   demo demo        refused -> demo demo
+    class + interface            1 5 undefined    refused -> 1 5 undefined
+    declare module, an export    SyntaxError      refused -> refused, by name
+    declare module, types only   / sashoush       refused -> / sashoush
+    namespace + namespace        ERR_UNSUPPORTED  refused -> refused
 
-                                 tsc     node             bun         tsllvm
-    interface + interface        clean   11               11          11
-    declare global + the write   clean   3                3           refused, names src/api/array.rs
-    declare global, no write     clean   TypeError        TypeError   refused at the call
-    declare global on a static   clean   0                0           refused, `Date` is a type
-    declare global var + write   clean   demo demo        demo demo   refused at the write
-    class + interface            clean   1 undefined      1 undef.    refused at the read
-    declare module, an export    clean   SyntaxError      SyntaxError refused, now by name
-    declare module, types only   clean   runs             runs        refused as a gap
-    namespace + namespace        clean   ERR_UNSUPPORTED  3           refused, unnamed
+Six of the nine build now and print what node prints. The three that do not are
+the three node does not run either, which is what makes refusing them the
+compatible answer rather than the convenient one.
 
-`tsc` accepts all nine. Two of them run nowhere, one runs only in bun, one runs
-everywhere and prints a value `tsc`'s own type says it cannot hold, one runs
-and builds here, and the last four run correctly under both engines and are
-refused. Those four are the item: programs somebody has already written that
-this compiler will not build.
+### How a call is lowered
 
-Where `tsc` and the engines disagree the engines win, `tsc --strict` being the
-half of the gate that cannot tell a program which works from one which throws,
-and the refusal is written down with its reason rather than hidden behind a
-`tsc-diverges` comment nobody reads.
-
-### The three targets, because a package uses all three
-
-`Array.prototype.last` is the shape this file started from and it is the least
-common of the three in code anybody ships. All three are one mechanism:
-
-    declare global { interface Array<T> { last(): T | undefined } }
-    Array.prototype.last = function () { ... }         an instance surface
-
-    declare global { interface DateConstructor { epoch(): number } }
-    Date.epoch = function () { ... }                   a static
-
-    declare global { var appName: string }
-    globalThis.appName = "demo"                        the global object
-
-All three were run. Each is clean under `tsc --strict` and each prints under
-node and bun. Each is also refused here by a different message, which is the
-sign that they are one mechanism nobody has written rather than three separate
-gaps: `extension_write`'s line naming `src/api/array.rs`, then `Date` is a
-type, then `extension_write`'s other arm about `globalThis`. The last of the three is what a shim package actually
-writes, and node prints `demo demo` for it, reading the name through
-`globalThis` and bare.
-
-A global the program declares is a global this compiler can lay out: one slot,
-written once, read by name. `typeof appName` and `"appName" in globalThis` then
-answer off the layout the way every other global's do, which is what keeps
-point 4 below true rather than making it an exception.
-
-### Where an extension is in effect
-
-**Everywhere, if the file carrying it is in the graph.** That is what `tsc`
-means by `declare global`, a declaration being in effect for the whole program
-rather than for the file that wrote it, and it is what node means as well: a
-module that has run `Array.prototype.last = f` has patched it for everything
-loaded after. The two agree, so this compiler agrees with both, and a program
-importing a shim for its side effect gets the member everywhere. That is the
-property the whole item is for; without it the mechanism types one file and no
-package written against node works.
-
-This is where Kotlin and C# are deliberately not followed. Both make an
-extension invisible outside the file that imported it, and in the abstract that
-is the better rule: it stops one file's `last` from changing what every other
-file means. It is not the rule `declare global` has, `tsc` is half the gate,
-and the collision rule below covers the case the import rule was protecting
-against.
-
-The one place the two sources could disagree is a file reached only by
-`import type` or only as a declaration, where `tsc` counts the `declare global`
-and node never runs the assignment. The pair rule settles that without a
-special case: a declaration with no assignment is not an extension, so a
-`.d.ts` on its own registers nothing, and an assignment lives in a file that
-runs, a file the value graph does not reach not being compiled into the program
-at all.
-
-### 1. The table stays a table; the lookup is what becomes single
-
-Not a preference, a measurement of the code. `api::Member` is `'static` data
-whose signature is two bare function pointers, `params: fn(&Ty) -> Vec<Ty>` and
-`ret: fn(&Ty) -> Ty`. A program's extension has a signature that exists for one
-compilation and a bare `fn` captures nothing, so an extension cannot be a
-`Member` without either a global side table those pointers read or a different
-`Member` for everybody. Both are worse than admitting there are two stores.
-
-So there are two stores and one question. `api::method` gains a caller,
-`resolve_method(recv, name)`, which asks the table and then the program's
-extensions, and the eight places that call `api::method` today move to it:
-`src/emit.rs` twice, `src/build/call.rs`, `src/infer/check.rs` twice,
-`src/infer/call.rs` twice and `src/infer/repr.rs`. `abi-check` is untouched,
-an extension naming no runtime helper and so giving it nothing to hold.
-
-**The table wins a tie, and a tie is an error.** Kotlin and C# both resolve an
-extension statically and both let the member win, which is the right
-precedence and is written into Kotlin's own documentation as such. Whole-program
-compilation lets this go further than either: every extension is visible at
-once, so a program adding a name the table already has, or two files adding the
-same name, is a compile error naming both sites rather than a call that
-silently means one of them. That is what Rust's orphan rule buys through
-coherence, at the cost of forbidding the useful case; visibility buys it here
-without the cost.
-
-### 2. What the body is
-
-`X.prototype.m = function () { ... }`, compiled with the program, and `v.m(a)`
-lowering to a direct call of it with `v` as `this`.
+`[1, 2, 3].last()` is a direct call to a function whose first parameter is the
+receiver. There is no prototype object here to hang a body on, the layout is
+fixed, and the assignment that gave the member its body emits nothing at all.
 
 **The speed argument this file used to carry does not survive being measured
-and should not be repeated.** Fifty million calls of `last()` on a
-three-element array, this machine, ns per call:
+and is not the reason.** Fifty million calls of `last()` on a three-element
+array, ns per call:
 
                  through the prototype    as a free function
     node 26.8.1                  0.243                 0.246
     bun 1.4.0                    0.201                 0.222
 
-A monomorphic prototype call is inlined by both engines, and bun's is the
-faster of its two. The argument that does carry is the ordinary one: there is
-no prototype object here to hang a function on, the layout is fixed, and a
-direct call is the only lowering available. It is not faster than a JIT's. It
-is what this compiler can do at all.
+A monomorphic prototype call is inlined by both engines and bun's is the faster
+of its two. What a direct call buys here is not speed over a JIT, it is being
+able to compile the program at all.
 
-### 3. The value is not mutated, and the declaration alone is not enough
+### One body per receiver, which is what a generic already is
 
-No value is mutated and no prototype object exists, which this file had right.
-What it had wrong is that the declaration could register an extension on its
-own. Measured: `declare global { interface Array<T> { last(): T } }` with **no**
-assignment beside it is clean under `tsc --strict`, and node and bun both throw
+`interface Array<T> { last(): T | undefined }` says `T` and the receiver says
+what `T` is, so `[1,2,3].last()` and `["a","b"].last()` are two instantiations
+with two signatures and two bodies, exactly as two calls to a generic function
+are. Each gets a scope of its own from `fresh_scope`, and it is never zero: the
+ordinary walks reach a body through a `function` declaration and an extension's
+is an assignment, so no pass finds one by accident and there is no first
+instantiation that could use the program's own node maps.
+
+Getting that wrong is not a wrong answer, it is a build failure. Two receivers
+typing into one map produced `store double %t26` on a pointer, and the
+representation pass not walking the bodies produced `1.5e-323`, which is the
+integer 3 read as a double.
+
+### The table wins, and the collision rule
+
+`api::method` is asked first everywhere the extension store is, so a built
+member beats a program's. A `declare global` naming one that already exists is
+a redeclaration of it and is ignored, which is what merging an interface means
+and what every shipped polyfill's own `.d.ts` does for the members it patches;
+the assignment beside it is refused where it is written unless its guard folded
+it away. Two files declaring the same *new* member is a compile error naming
+both, and so is one member with two bodies. That is what Rust's orphan rule
+buys through coherence, without forbidding the useful case: whole-program
+compilation can simply see every extension at once.
+
+`api::Member` could not hold one. It is `'static` data whose signature is two
+bare function pointers, `params: fn(&Ty) -> Vec<Ty>` and `ret: fn(&Ty) -> Ty`,
+and a bare `fn` captures nothing, so a signature that exists for one
+compilation has nowhere to live in it. There are two stores and one question:
+`Analysis::extension` and `Analysis::static_extension` are asked wherever
+`api::method` is, under `api::surfaces_for`'s order, which is the table's own.
+
+### Where an extension is in effect
+
+**Everywhere, if the file carrying it is in the graph.** That is what `tsc`
+means by `declare global` and what node means by a module that has run its
+patch, so this agrees with both and a program that imports a shim for its side
+effect gets the member everywhere. Without that property the mechanism types
+one file and no package written against node works.
+
+This is where Kotlin and C# are deliberately not followed. Both make an
+extension invisible outside the file that imported it, and in the abstract that
+is the better rule: it stops one file's `last` from changing what every other
+file means. It is not the rule `declare global` has, and the collision rule
+covers the case the import rule was protecting against.
+
+A file reached only by `import type` is where the two sources could disagree,
+`tsc` counting its `declare global` and node never running its assignment. The
+pair rule settles it with no special case: a declaration with no assignment is
+not an extension, so a `.d.ts` on its own registers nothing, and an assignment
+lives in a file that runs, a file the value graph does not reach not being
+compiled into the program at all.
+
+### Both halves are required
+
+Measured: `declare global { interface Array<T> { last(): T } }` with **no**
+assignment is clean under `tsc --strict`, and node and bun both throw
 `TypeError: [1,2,3].last is not a function`. `tsc` neither requires the write
-nor looks for it, so a `declare global` with nothing behind it is not the lie
-this file assumed; it is a lie `tsc` is happy to tell.
+nor looks for it. So the declaration alone is refused, naming the assignment
+that is missing, which is stricter than `tsc` and is the program node throws
+on. A declared global with nothing writing it is refused the same way and for
+the same measurement: node answers `undefined` for `globalThis.x` and throws a
+`ReferenceError` for the bare name.
 
-The pair is therefore the unit:
-
-- `declare global { interface X { m(...): R } }` gives the signature.
-- `X.prototype.m = function () { ... }` gives the body, and emits nothing.
-- A declaration with no assignment anywhere in the program is refused, naming
-  the assignment that is missing. Stricter than `tsc` and exactly the program
-  node throws on.
-- An assignment with no declaration keeps `extension_write`'s message.
-
-`this` inside that function expression is the receiver, contextually typed from
+`this` inside the function expression is the receiver, contextually typed from
 the interface member. `tsc --strict` accepts
 `function () { return this[this.length - 1] }` with no `this` parameter even
-with `noImplicitThis` on, so this compiler may not require one either. Today
-that write reports `this` outside a method twice and a refused `-` after it,
-four errors from one line. That is the work in the checker, and it is the same
-typing a method body already gets.
+with `noImplicitThis` on, so this compiler does not require one either: the
+body is built like a method, with `this` as its first parameter, and the static
+half has none because a static has no receiver.
 
-### 4. What a polyfill does
+### The guard, and what a polyfill does
 
-`examples/modules/polyfill/` keeps working, and what makes it keep working is
-`surface_has` reading the resolved surface rather than the table. With an
-extension registered, `"last" in Array.prototype` folds to `true` and the
-assignment guarded by it becomes the dead side of an operator, exactly as
-`trimStart` does there today. Without that change the guard folds to `false`,
-the live branch assigns a member that already has a body, and the collision
-rule above turns a working polyfill into an error.
+A shipped polyfill guards its own writes, so the write is found wherever it is
+written: inside `"m" in X.prototype || (X.prototype.m = f)`, inside the `if` a
+minifier turned into that, inside a `?:` or a sequence. What the guard decides
+is whether the assignment *runs*, and it emits nothing either way.
 
-### 5. Module augmentation, which is two things and was refused as one
+`"m" in X.prototype` and `"x" in globalThis` are answered from the resolved
+surface rather than from the table alone, so a member the program declared two
+lines up reads as present. Neither side of that is a value here, so it is read
+before either is typed. `examples/modules/polyfill/` keeps working unchanged,
+and `"push" in Array.prototype` answers `true` now, which it did not before:
+that arm reached `Array` as a value and refused.
 
-The refusal that landed splits them, because they are two different facts about
-the same syntax.
+### What a program cannot add
 
-**A body that declares a value** asks for an export the module does not have,
-and node and bun both refuse the import:
-`SyntaxError: The requested module 'node:path' does not provide an export named
-'twice'` and `Export named 'twice' not found in module 'node:path'`. Refused
-the way an unsupported construct is refused: there is no behaviour to match.
+A **property** on a builtin surface, because that would be a field in a layout
+already laid out. Swift says the same of its own extensions, in the same words:
+an extension adds a computed property and never a stored one, and it may not
+override existing functionality. A layout that is fixed and a table that wins a
+tie are those two rules.
 
-**A body that declares only types** is a merge into what the module already
-exports, adds nothing at run time, and is a program node runs. Measured:
+A member with **type parameters of its own**. An extension is instantiated by
+the receiver's, so `pair<T>(a: T, b: T)` on `ArrayConstructor` has nothing to
+bind it.
 
-    declare module "./lib.ts" { interface Request { user?: string } }
+An augmentation that **adds an export**, and a namespace carrying a value.
+Both are refused because node and bun refuse them too.
 
-is clean under `tsc --strict` and prints under node and bun alike. It is also
-the shape middleware in node is typed with, `express`'s `Request` being the one
-everyone has met, so it decides whether code somebody already wrote compiles
-here. It is refused as a **gap**, saying the merge is
-not performed, rather than dropped and reported later as a property that is not
-there.
+### Class and interface, and module augmentation
 
-**Build the type-only half first.** It is item 2's own mechanism pointed at a
-module rather than at a prototype: the same declaration pass registers the
-members, the same resolution finds them, and the surface being extended is an
-interface the graph already holds rather than a row in `src/api/`. It needs no
-assignment at all, its members being types, which is what makes it the easier
-half and the one more code depends on.
+A `class C` beside an `interface C` is one thing with the members of both. The
+interface's properties are laid out where the class's own are, promising
+nothing about who writes them, which is what `x!: T` already means here; a
+method it declares and the class has no body for is refused, there being
+nowhere else for one to come from. The interface is kept out of the shape table
+while this happens: registering it put a second `C` there, and `type_ref` reads
+that before it reads the class, so every `C` in the program became the empty
+interface.
 
-`refuse_augmentations` in `src/infer/decl.rs` is where both live. It runs in
-the declaration pass rather than in `tc_stmt` because the pass that binds
-imports sits between the two and returns on its first error, which is why the
-old single refusal was invisible to every program that also imported the
-augmented name. A declaration unit is skipped in both cases: `declare module
-"x"` in a `.d.ts` is how a package with no types of its own is described,
-nothing here reads one yet, and refusing it would stop every declaration file
-in the tree.
-
-A namespace with a value in it is a separate refusal and is still unnamed. node
-refuses that one too, so the merge is not the interesting half; the message is.
-
-### Class and interface, the other thing this file was wrong about
-
-`interface Box` twice merges today; `class Point` beside `interface Point` does
-not. Keeping the second refused is right and the reason belongs here: `tsc`
-types `p.y` as `number`, nothing assigns it, and node prints `undefined`.
-Laying `y` out as a `number` would print `0`, which is a divergence, and
-leaving it out and refusing the read is a refusal. What is missing is the
-message: it reports a property that is not there, where what happened is that
-an interface beside a class contributed nothing.
+`declare module "./lib.ts" { interface Request { user?: string } }` is the same
+merge pointed at another file's shape, and it is the shape middleware in node
+is typed with. It runs after every file's own types are defined, because the
+layout being added to has to exist and hold its own fields first, and the
+members are resolved in the augmenting file's scope, which is where their names
+are written. An augmentation naming a module with no source here, or an
+interface that module does not declare, is refused naming which.
 
 ## Rejected already, so it is not re-litigated
 
@@ -595,7 +542,9 @@ just ready        # everything, once, on the final state
 ```
 
 `./benchmarks/sqlite/run.sh` prints the C floor beside every engine and is
-where item 1's number goes.
+where item 1's number goes. `examples/types/merge_*.ts` is item 2's, and
+`just types` fails in both directions: a refusal that stops firing is a line to
+delete rather than a silent pass.
 
 ## The traps
 
@@ -630,6 +579,21 @@ where item 1's number goes.
   also failed. That is what made `declare module` look as though it were read
   and ignored for as long as it did. A refusal about a declaration belongs in
   the declaration pass, which is where `refuse_augmentations` is.
+- **An extension body is reached by no ordinary walk.** It is an assignment
+  rather than a `function` declaration, so `repr_pass`, `build_functions` and
+  the checker's own file walk all miss it: each has a companion that walks
+  `a.ext_bodies` instead. Leaving the representation pass out of that set is
+  not a wrong answer, it is `1.5e-323` where the program printed 3, which is
+  the integer read as a double.
+- **Two receivers are two bodies and two scopes.** `fresh_scope` per
+  instantiation, never zero, because zero means the program's own node maps and
+  two instantiations typing into one produced `store double` on a pointer. It
+  is the same rule a generic function's instantiations follow and for the same
+  reason.
+- **A `declare global` interface naming a builtin is not a type.** Registered
+  as a shape it put a second `Array` in the table, and `type_ref` reads shapes
+  before builtins, so every `Array<number>` in the program became an empty
+  interface. The same holds for an `interface C` beside a `class C`.
 - **`Date.now()` cannot measure a row.** At a hundred thousand rows its
   millisecond tick is ten nanoseconds a row, so every number comes out a
   multiple of ten. Repeat the whole loop twenty times inside the program and

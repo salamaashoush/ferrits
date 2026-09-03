@@ -1528,6 +1528,78 @@ only against another `var`. An overload set is not one: its signatures have no
 body, node never sees them, and counting them made every overload in the corpus
 an error.
 
+## The extension decisions
+
+These settled what a program may add to a surface this compiler laid out, which
+is TypeScript's four declaration-merging forms. `NEXT-EXTEND.md` has the
+measurements; these are what the next change to `src/infer/extend.rs` starts
+from.
+
+**A declaration and an assignment are one member, and both are required.**
+`declare global { interface Array<T> { last(): T } }` gives the signature and
+`Array.prototype.last = function () { ... }` gives the body; a call is a direct
+call to a function whose first parameter is the receiver, and the assignment
+emits nothing. The declaration alone is clean under `tsc --strict` and throws
+`TypeError: last is not a function` under node and bun alike, so refusing it is
+the program the engines refuse rather than a rule of this compiler's own.
+
+**Four targets, one mechanism.** An instance surface, a static under
+`lib.d.ts`'s `XConstructor` spelling, a global under `declare global { var x }`,
+and an interface merged into a class or into another module's export. The last
+of those is what middleware in node is typed with, and the first three were
+each refused by a *different* message before this, which is what said they were
+one thing nobody had written.
+
+**A direct call is not faster than a prototype call and that is not the
+argument.** Fifty million calls of `last()` on a three-element array: node
+0.243 ns through the prototype against 0.246 free, bun 0.201 against 0.222.
+Both engines inline a monomorphic prototype call. What a direct call buys is
+that there is no prototype object here at all, so it is the only lowering
+available rather than the fast one.
+
+**One body per receiver, with a scope of its own.** `T` in the declaration is
+the receiver's element type, so `[1,2,3].last()` and `["a"].last()` are two
+signatures and two bodies, exactly as two calls to a generic function are.
+`fresh_scope` per instantiation and never zero: an extension body is an
+assignment rather than a `function` declaration, so no ordinary walk reaches
+one and there is no first instantiation that could use the program's own node
+maps. Two of them typing into one map produced `store double` on a pointer, and
+the representation pass not walking the bodies at all produced `1.5e-323`,
+which is the integer 3 read as a double.
+
+**The table wins a tie and a tie is an error.** Kotlin and C# both let a member
+beat an extension, which is the right precedence; whole-program compilation
+goes further, because every extension is visible at once, so two files
+declaring one name is a compile error naming both. A `declare global` naming a
+member the table already has is a redeclaration of it and is ignored, which is
+what merging an interface means and what a shipped polyfill's own `.d.ts` does.
+
+**An extension is in effect wherever its file is in the graph.** That is what
+`declare global` means to `tsc` and what a module that has run its patch means
+to node, so this agrees with both. Kotlin and C# scope one to the file that
+imported it, which is the better rule in the abstract and is not TypeScript's.
+
+**A guarded write is still a definition.** Every polyfill bundle that ships
+guards its own, so the walk finds one inside a `||`, an `if`, a `?:` or a
+sequence. What the guard decides is whether the assignment runs, and it emits
+nothing either way. `"m" in X.prototype` and `"x" in globalThis` are answered
+from the resolved surface rather than the table alone, so a member the program
+declared two lines up reads as present.
+
+**A property is not something an extension may add.** It would be a field in a
+layout already laid out. Swift's own extensions say the same in the same words:
+a computed property and never a stored one, and no override of what exists.
+
+**A `declare global` interface naming a builtin is not a type.** Registered as
+a shape it put a second `Array` in the table, and `type_ref` reads shapes
+before builtins, so every `Array<number>` in the program resolved to an empty
+interface. The same holds for an `interface C` standing beside a `class C`.
+
+**A module augmentation is two things.** One adding an export asks for
+something node and bun both refuse the import for, and is refused. One adding
+only types is a merge into the shape the named module registered, adds nothing
+at run time, and is performed after every file's own types are defined.
+
 ## The sqlite decisions
 
 These settled `node:sqlite` and they are here rather than in a comment because

@@ -12,12 +12,12 @@ namespace below, and `NEXT-GFX.md` is the newest area: raylib, rlgl and raygui
 bound whole, where the binding is **generated** from the C headers rather than
 written, and where the generator is the file to change.
 
-`NEXT-EXTEND.md` is a research brief rather than a built area: SQL checked
-while compiling, the way sqlx does it, and what a program may add to a surface
-this compiler laid out, which is TypeScript's four declaration-merging forms.
-Both decisions are written into it now, with what each measured, and the only
-part built is the refusal the second one landed first. `examples/types/merge_*`
-pins what each of `tsc`, node, bun and this compiler does with the four forms.
+`NEXT-EXTEND.md` is half a built area and half a research brief. Built: what a
+program may add to a surface this compiler laid out, which is TypeScript's four
+declaration-merging forms over four targets, with `src/infer/extend.rs` the
+mechanism and `examples/types/merge_*` the gate. A brief still: SQL checked
+while compiling, the way sqlx does it, whose decision is written with its
+measurements and whose code is not.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
@@ -196,6 +196,23 @@ with the releases on it.
 **What is not built is refused by name and by byte offset.** `Refusal` carries
 the offset because a wasm binary has no lines. A module using a proposal this
 compiler declines stops the build; it never runs approximately.
+
+## A program may add to the surface, and that is not the table
+
+`src/infer/extend.rs` is where a member the *program* declares lives, and it is
+deliberately not `src/api/`. A `Member` is `'static` data whose signature is
+two bare function pointers, so a signature that exists for one compilation has
+nowhere to live in it. There are two stores and one question: `api::method`
+first, then `Analysis::extension`, under `api::surfaces_for`'s order, which is
+the table's own. A built member therefore wins, and a program declaring one
+that already exists is a redeclaration rather than a shadow.
+
+What a program adds is a `declare global { interface X { m(): R } }` and the
+`X.prototype.m = function () { ... }` beside it, both required, over four
+targets: an instance surface, a static under `XConstructor`, a global under
+`declare global { var x }`, and an interface merged into a class or into
+another module's export. `examples/types/merge_*.ts` pins all of it and
+`ROADMAP.md`'s "The extension decisions" is why each is the way it is.
 
 **A constructor is still not a member.** `new X(...)` is an arm in `tc_new`
 (`src/infer/call.rs`) and in `new_expr` (`src/build/new.rs`), so those two
