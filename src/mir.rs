@@ -1278,6 +1278,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Zlib
         | Ty::Database
         | Ty::Library
+        | Ty::Session
         | Ty::Statement(_)
         | Ty::RowIter(_)
         | Ty::ClientRequest

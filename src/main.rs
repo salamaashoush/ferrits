@@ -815,6 +815,13 @@ fn abi_check() {
             flags.extend(C_FEATURE_MACROS);
             flags.push(&define);
             flags.push(&node_define);
+            // The same defines the build gives `sqlite.c`, because half of
+            // them decide what `sqlite3.h` declares: without them this cannot
+            // compile the file at all and the check that holds the two halves
+            // of the ABI together never runs.
+            if RUNTIME_UNITS[i] == "sqlite.c" {
+                flags.extend(SQLITE_DEFINES);
+            }
         } else {
             flags.push("-std=c++20");
         }
@@ -1119,8 +1126,18 @@ fn runtime_objects(
 
     // Every unit, with the flags it takes and the name its object gets.
     let mut units: Vec<Unit> = Vec::new();
+    // `runtime/sqlite.c` takes the same defines the amalgamation does, because
+    // half of them decide what `sqlite3.h` declares rather than what
+    // `sqlite3.c` compiles: without `SQLITE_ENABLE_SESSION` there is no
+    // `sqlite3_session` type at all, and the file that uses one does not
+    // build. Anything that includes a vendored header has to see the flags
+    // that header was configured with.
+    let runtime_sqlite: Vec<String> =
+        cflags.iter().cloned().chain(SQLITE_DEFINES.iter().map(|d| (*d).into())).collect();
     for (i, p) in sources.iter().enumerate() {
-        units.push(Unit::new(p, RUNTIME_UNITS[i], cflags));
+        let name = RUNTIME_UNITS[i];
+        let flags = if name == "sqlite.c" { &runtime_sqlite } else { cflags };
+        units.push(Unit::new(p, name, flags));
     }
     // raylib takes the vendor flags and four defines of its own: which platform
     // backend `rcore.c` compiles in, which GL profile `rlgl.h` targets, and
@@ -1156,54 +1173,8 @@ fn runtime_objects(
     // says too.
     let rglfw_flags: Vec<String> =
         raylib_flags.iter().filter(|f| *f != "-D_GNU_SOURCE").cloned().collect();
-    // SQLite takes a set of its own, because what decides it is node's own
-    // build rather than anything here: `PRAGMA compile_options` through
-    // `node:sqlite` is where every one of these was read off, so a program
-    // that runs under both engines meets the same feature set and the same
-    // limits. The two halves and what each measured are in
-    // `runtime/vendor/NOTICE`; the short version is that the feature half is
-    // node's, the speed half node does not have measured as noise, and
-    // `THREADSAFE` is the only define on the list that moves a number.
-    //
-    // `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` is the one node lacks, and it is the
-    // reason the amalgamation is generated rather than downloaded: the define
-    // is read while the parser is generated and does nothing afterwards.
-    let sqlite_flags: Vec<String> = vendor_flags
-        .iter()
-        .cloned()
-        .chain(
-            [
-                // Node's feature half, in the order `compile_options` prints
-                // it. `SESSION` is built on `PREUPDATE_HOOK` and fails at the
-                // first `createSession` without it, so the two travel together.
-                "-DSQLITE_ENABLE_COLUMN_METADATA=1",
-                "-DSQLITE_ENABLE_DBSTAT_VTAB=1",
-                "-DSQLITE_ENABLE_FTS3=1",
-                "-DSQLITE_ENABLE_FTS3_PARENTHESIS=1",
-                "-DSQLITE_ENABLE_FTS5=1",
-                "-DSQLITE_ENABLE_GEOPOLY=1",
-                "-DSQLITE_ENABLE_MATH_FUNCTIONS=1",
-                "-DSQLITE_ENABLE_PERCENTILE=1",
-                "-DSQLITE_ENABLE_PREUPDATE_HOOK=1",
-                "-DSQLITE_ENABLE_RBU=1",
-                "-DSQLITE_ENABLE_RTREE=1",
-                "-DSQLITE_ENABLE_SESSION=1",
-                "-DSQLITE_ENABLE_UPDATE_DELETE_LIMIT=1",
-                // Node has this one too, and it is the only member of the
-                // speed half that survived being measured against node's own
-                // build rather than against bun's.
-                "-DSQLITE_DEFAULT_MEMSTATUS=0",
-                // Multi-thread rather than node's serialized. A connection is
-                // one thread's here by construction, so the per-call mutex
-                // node pays for guards nothing, and taking it out is worth
-                // 47 ns a row to 28 on a hundred thousand of them. Not `0`,
-                // which would leave sqlite's own globals unguarded the moment
-                // a helper runs on the pool.
-                "-DSQLITE_THREADSAFE=2",
-            ]
-            .map(String::from),
-        )
-        .collect();
+    let sqlite_flags: Vec<String> =
+        vendor_flags.iter().cloned().chain(SQLITE_DEFINES.iter().map(|d| (*d).into())).collect();
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
         let flags = match name {
@@ -1824,6 +1795,53 @@ const VENDOR_UNITS: [&str; 64] = [
     // while the parser is being generated. `runtime/vendor/NOTICE` carries the
     // define set, what each half of it measured, and why `THREADSAFE` is 2.
     "vendor/sqlite/sqlite3.c",
+];
+
+/// SQLite's defines, in the one place they are written.
+///
+/// What decides them is node's own build rather than anything here: `PRAGMA
+/// compile_options` through its `node:sqlite` is where every one was read off,
+/// so a program that runs under both engines meets the same feature set and
+/// the same limits. The two halves and what each measured are in
+/// `runtime/vendor/NOTICE`; the short version is that the feature half is
+/// node's, the speed half node does not have measured as noise, and
+/// `THREADSAFE` is the only one on the list that moves a number.
+///
+/// `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` is the one node lacks, and it is why
+/// the amalgamation is generated rather than downloaded: the define is read
+/// while the parser is generated and does nothing afterwards.
+///
+/// Three consumers rather than one, and that is the point of it being a
+/// constant: the amalgamation, `runtime/sqlite.c`, which includes a header
+/// half of these change, and `runtime/tests/run.sh`, which reads this list out
+/// of here with `sed` because a second copy is what stopped every one of those
+/// tests linking.
+const SQLITE_DEFINES: [&str; 15] = [
+    // Node's feature half, in the order `compile_options` prints it.
+    // `SESSION` is built on `PREUPDATE_HOOK` and fails at the first
+    // `createSession` without it, so the two travel together.
+    "-DSQLITE_ENABLE_COLUMN_METADATA=1",
+    "-DSQLITE_ENABLE_DBSTAT_VTAB=1",
+    "-DSQLITE_ENABLE_FTS3=1",
+    "-DSQLITE_ENABLE_FTS3_PARENTHESIS=1",
+    "-DSQLITE_ENABLE_FTS5=1",
+    "-DSQLITE_ENABLE_GEOPOLY=1",
+    "-DSQLITE_ENABLE_MATH_FUNCTIONS=1",
+    "-DSQLITE_ENABLE_PERCENTILE=1",
+    "-DSQLITE_ENABLE_PREUPDATE_HOOK=1",
+    "-DSQLITE_ENABLE_RBU=1",
+    "-DSQLITE_ENABLE_RTREE=1",
+    "-DSQLITE_ENABLE_SESSION=1",
+    "-DSQLITE_ENABLE_UPDATE_DELETE_LIMIT=1",
+    // Node has this one too, and it is the only member of the speed half that
+    // survived being measured against node's own build rather than bun's.
+    "-DSQLITE_DEFAULT_MEMSTATUS=0",
+    // Multi-thread rather than node's serialized. A connection is one thread's
+    // here by construction, so the per-call mutex node pays for guards
+    // nothing, and taking it out is worth 47 ns a row to 27 on a hundred
+    // thousand of them. Not `0`, which would leave sqlite's own globals
+    // unguarded the moment a helper runs on the pool.
+    "-DSQLITE_THREADSAFE=2",
 ];
 
 /// BoringSSL, which is `node:crypto`, `crypto.subtle`, `node:tls` and

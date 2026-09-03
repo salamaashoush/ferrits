@@ -16,6 +16,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_sqlite_db_close", "void", &["ptr"], Flag::NONE),
     rt("ts_sqlite_db_location", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_sqlite_exec", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_sqlite_in_transaction", "i32", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_enable_load_extension", "void", &["ptr", "i32"], Flag::NONE),
+    rt("ts_sqlite_load_extension", "void", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_sqlite_enable_defensive", "void", &["ptr", "i32"], Flag::NONE),
+    rt("ts_sqlite_serialize", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_sqlite_deserialize", "void", &["ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_sqlite_prepare", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_sqlite_db_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_sqlite_db_drop", "void", &["ptr"], Flag::NOUNWIND),
@@ -44,6 +50,21 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The one callback with a signature that does not vary, so it needs
     // neither the cell encoding nor an arity.
     rt("ts_sqlite_authorizer", "void", &["ptr", "ptr"], Flag::NONE),
+    // The session extension, which `SQLITE_ENABLE_SESSION` and
+    // `SQLITE_ENABLE_PREUPDATE_HOOK` are both compiled in for.
+    // The one member that leaves the calling thread. A page at a time on the
+    // pool, because a whole-database copy on the loop would hold every socket
+    // for as long as it took; `SQLITE_THREADSAFE=2` is what allows it, the
+    // connection being touched from one thread at a time either way.
+    rt("ts_sqlite_backup", "ptr", &["ptr", "ptr", "ptr", "ptr", "double"],
+       f(Flag::NONE, Flag::LOOP)),
+    rt("ts_sqlite_create_session", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_sqlite_session_changeset", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_session_patchset", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_session_close", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_sqlite_session_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_sqlite_session_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_sqlite_apply_changeset", "i32", &["ptr", "ptr", "double"], Flag::NONE),
     // The aggregate, whose accumulator is the program's own type: it crosses
     // as a double where it is a number and as a pointer otherwise, which is
     // what `acc_num` says and what the two switches beside `sqlfn_call` are
@@ -83,6 +104,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_sqlite_changes", "double", &["ptr"], Flag::NONE),
     rt("ts_sqlite_last_rowid", "double", &["ptr"], Flag::NONE),
 
+    rt("ts_sqlite_stat", "double", &["ptr", "double", "i32"], Flag::NONE),
+    rt("ts_sqlite_reset_stats", "void", &["ptr"], Flag::NONE),
     rt("ts_sqlite_set_read_bigints", "void", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_sqlite_set_allow_bare", "void", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_sqlite_set_allow_unknown", "void", &["ptr", "i32"], Flag::NOUNWIND),

@@ -760,3 +760,243 @@ pub fn aggregate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     );
     Ok((rv, Ty::Void, Repr::Int))
 }
+
+/// `db.createSession(options)`.
+///
+/// Two options and both are names: which attached database to watch and which
+/// table, the second's absence meaning every table. Read at the call for the
+/// reason every options bag here is, so a key node does not have is an error
+/// naming it.
+pub fn create_session<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let db = cx.receiver(b)?;
+    let mut name = Operand::Const(Const::Str(b.intern("main")));
+    let mut table = Operand::Const(Const::Undef);
+    if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return err(
+                b.file,
+                cx.span,
+                "`createSession` takes its options written out, as `{ table: \"t\" }`",
+            );
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(b.file, cx.span, "`createSession` options take no spread");
+            };
+            let key = match p.key.static_name() {
+                Some(k) => k.to_string(),
+                None => return err(b.file, cx.span, "`createSession` options take a plain name"),
+            };
+            let (rv, t, r) = b.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+            let v = b.materialise(rv, t, r);
+            match key.as_str() {
+                "db" => name = v,
+                "table" => table = v,
+                other => {
+                    return err(
+                        b.file,
+                        cx.span,
+                        format!(
+                            "`createSession` has no `{other}` option; it takes `db` and \
+                             `table`"
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    let rv = b.rt_call("ts_sqlite_create_session", vec![db, name, table], Ty::Session, Repr::F64);
+    Ok((rv, Ty::Session, Repr::F64))
+}
+
+/// `db.applyChangeset(changeset, options)`.
+///
+/// `onConflict` is one of the four constants and not a closure. Node takes
+/// either; the closure form is the same mechanism `function` uses and is
+/// declared and not built, so a program that writes one is told which.
+pub fn apply_changeset<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let db = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`applyChangeset` needs a changeset");
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
+    let bytes = b.materialise(rv, t, r);
+    // `SQLITE_CHANGESET_ABORT`, which is what node does with no handler: a
+    // conflict stops the apply and the call answers false.
+    let mut on_conflict = Operand::Const(Const::F64(2f64.to_bits()));
+    if let Some(e) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return err(b.file, cx.span, "`applyChangeset` takes its options written out");
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(b.file, cx.span, "`applyChangeset` options take no spread");
+            };
+            let key = match p.key.static_name() {
+                Some(k) => k.to_string(),
+                None => {
+                    return err(b.file, cx.span, "`applyChangeset` options take a plain name")
+                }
+            };
+            match key.as_str() {
+                "onConflict" => {
+                    let (rv, t, r) = b.expr(&p.value)?;
+                    if matches!(t.inner(), Ty::Fn(_)) {
+                        return err(
+                            b.file,
+                            cx.span,
+                            "`onConflict` as a function is declared and not built; one of \
+                             `sqlite.constants`'s four resolutions is what this takes",
+                        );
+                    }
+                    let (rv, t, r) = b.convert(rv, t, r, &Ty::Num, Repr::F64);
+                    on_conflict = b.materialise(rv, t, r);
+                }
+                "filter" => {
+                    return err(
+                        b.file,
+                        cx.span,
+                        "`filter` is a function called per table and is declared and not \
+                         built",
+                    )
+                }
+                other => {
+                    return err(
+                        b.file,
+                        cx.span,
+                        format!("`applyChangeset` has no `{other}` option"),
+                    )
+                }
+            }
+        }
+    }
+    let rv = b.rt_call(
+        "ts_sqlite_apply_changeset",
+        vec![db, bytes, on_conflict],
+        Ty::Bool,
+        Repr::Int,
+    );
+    Ok((rv, Ty::Bool, Repr::Int))
+}
+
+/// `stmt.stat(counter[, reset])`.
+///
+/// The counter is written at the call, so which of `sqlite3_stmt_status`'s
+/// numbers it is, is settled here and no string reaches the runtime. A name
+/// the set does not hold is already a type error; this is the one place that
+/// turns the five it does into their numbers.
+pub fn stat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let stmt = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`stat` needs the name of a counter");
+    };
+    let Expression::StringLiteral(name) = e.without_parentheses() else {
+        return err(
+            b.file,
+            cx.span,
+            "`stat` takes the counter written out: which number it is, is settled \
+             while compiling",
+        );
+    };
+    // `sqlite3.h`'s own `SQLITE_STMTSTATUS_*`, which nothing may reorder.
+    let which = match name.value.as_str() {
+        "sort" => 2,
+        "autoindex" => 3,
+        "vm_step" => 4,
+        "reprepare" => 5,
+        "run" => 6,
+        "memused" => 99,
+        other => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`{other}` is not one of the counters node exposes"),
+            )
+        }
+    };
+    let reset = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Bool, Repr::Int)?;
+            b.materialise(rv, t, r)
+        }
+        None => Operand::Const(Const::Bool(false)),
+    };
+    let rv = b.rt_call(
+        "ts_sqlite_stat",
+        vec![stmt, Operand::Const(Const::F64((which as f64).to_bits())), reset],
+        Ty::Num,
+        Repr::F64,
+    );
+    Ok((rv, Ty::Num, Repr::F64))
+}
+
+/// `backup(source, path, options)`, the module's own member.
+///
+/// Three options and all three are read here: which attached database each
+/// side is, and how many pages a step copies. `progress` is node's fourth and
+/// is a closure called on the loop thread between steps, which is the callback
+/// mechanism again and is declared and not built.
+pub fn backup<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`backup` needs a database to copy");
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Database, Repr::F64)?;
+    let db = b.materialise(rv, t, r);
+    let Some(e) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`backup` needs a path to copy to");
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+    let path = b.materialise(rv, t, r);
+
+    let mut source = Operand::Const(Const::Str(b.intern("main")));
+    let mut target = Operand::Const(Const::Str(b.intern("main")));
+    let mut rate = Operand::Const(Const::F64(100f64.to_bits()));
+    if let Some(e) = cx.call.arguments.get(2).and_then(|a| a.as_expression()) {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            return err(b.file, cx.span, "`backup` takes its options written out");
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(b.file, cx.span, "`backup` options take no spread");
+            };
+            let key = match p.key.static_name() {
+                Some(k) => k.to_string(),
+                None => return err(b.file, cx.span, "`backup` options take a plain name"),
+            };
+            match key.as_str() {
+                "source" | "target" => {
+                    let (rv, t, r) = b.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+                    let v = b.materialise(rv, t, r);
+                    if key == "source" {
+                        source = v;
+                    } else {
+                        target = v;
+                    }
+                }
+                "rate" => {
+                    let (rv, t, r) = b.expr_as(&p.value, &Ty::Num, Repr::F64)?;
+                    rate = b.materialise(rv, t, r);
+                }
+                "progress" => {
+                    return err(
+                        b.file,
+                        cx.span,
+                        "`progress` is a closure called between steps and is declared \
+                         and not built",
+                    )
+                }
+                other => {
+                    return err(b.file, cx.span, format!("`backup` has no `{other}` option"))
+                }
+            }
+        }
+    }
+    let ty = Ty::Promise(Box::new(Ty::Num));
+    let rv = b.rt_call(
+        "ts_sqlite_backup",
+        vec![db, path, source, target, rate],
+        ty.clone(),
+        Repr::F64,
+    );
+    Ok((rv, ty, Repr::F64))
+}

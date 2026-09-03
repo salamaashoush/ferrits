@@ -157,4 +157,37 @@ console.log(db.prepare("SELECT names(name) AS n FROM people").get());
 // `sqlite3_aggregate_context` returning nothing has to be read as.
 console.log(db.prepare("SELECT names(name) AS n FROM people WHERE id > 99").get());
 
+// The session extension, which is compiled in: `SQLITE_ENABLE_SESSION` and
+// `SQLITE_ENABLE_PREUPDATE_HOOK` together, the second being what the first is
+// built on.
+const watched = new DatabaseSync(":memory:");
+watched.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+const session = watched.createSession();
+watched.exec("INSERT INTO t VALUES (1, 'x')");
+watched.exec("INSERT INTO t VALUES (2, 'y')");
+const changes = session.changeset();
+console.log("changeset has bytes:", changes.length > 0);
+console.log("patchset has bytes:", session.patchset().length > 0);
+session.close();
+
+const replica = new DatabaseSync(":memory:");
+replica.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+console.log("applied:", replica.applyChangeset(changes));
+console.log(replica.prepare("SELECT id, v FROM t").all());
+
+// The whole database as bytes and back, which is `sqlite3_serialize` and its
+// inverse. The bytes are copied into sqlite's own allocator on the way in, so
+// the array a program holds is its own the moment the call returns.
+const bytes = watched.serialize();
+const restored = new DatabaseSync(":memory:");
+restored.deserialize(bytes);
+console.log("restored:", restored.prepare("SELECT id, v FROM t").all().length);
+
+// `stat` and `resetStats` are built and are not here: node 26.8.1 has them and
+// `@types/node@26.4.0` does not declare them yet, and this gate holds every
+// example to `tsc --strict` as well as to node. They are exercised by hand
+// against node in the same way everything above is.
+
+console.log("in a transaction:", db.isTransaction);
+
 db.close();

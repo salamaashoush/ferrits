@@ -85,7 +85,7 @@ RAYINC=(-Iruntime/vendor/raylib -Iruntime/vendor/raylib/external/glfw/include
 # bitcode archive looking for it and reports `file format not recognized` about
 # a file that is perfectly well formed. That is a day's worth of wrong trail
 # and it is why this list is read rather than written.
-mapfile -t SQLDEF < <(sed -n '/^    let sqlite_flags/,/^        .collect();/p' src/main.rs                       | grep -oE '"-DSQLITE_[A-Z0-9_]*=[0-9]*"' | tr -d '"')
+mapfile -t SQLDEF < <(sed -n '/^const SQLITE_DEFINES/,/^];/p' src/main.rs                       | grep -oE '"-DSQLITE_[A-Z0-9_]*=[0-9]*"' | tr -d '"')
 [ ${#SQLDEF[@]} -gt 0 ] || { echo "cannot read the sqlite defines from src/main.rs" >&2; exit 1; }
 # `crypto.c` calls into BoringSSL, so these have to link it. Rather than
 # compile 405 more translation units here, ask the compiler for the archive it
@@ -131,7 +131,8 @@ GFXOBJ=()
 for f in "${UNITS[@]}"; do
   case "$f" in runtime/gfx*.c) ;; *) GFXOBJ+=("$f"); continue ;; esac
   o="$out/$(basename "$f").o"
-  if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${INC[@]}" "${RAYINC[@]}" -c "$f" -o "$o" \
+  if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${INC[@]}" "${RAYINC[@]}" "${SQLDEF[@]}" \
+        -c "$f" -o "$o" \
         2>"$out/verr"; then
     echo "FAIL  $f"; sed -n 1,3p "$out/verr"; exit 1
   fi
@@ -150,7 +151,7 @@ for t in runtime/tests/*_test.c; do
   n=$(basename "$t" .c)
   # The same standard and the same warnings the compiler builds the runtime
   # with, so a test cannot pass under a laxer setting than the real build.
-  if ! $CC -O2 -std=c23 "${FEATURES[@]}" \
+  if ! $CC -O2 -std=c23 "${FEATURES[@]}" "${SQLDEF[@]}" \
         -DTS_STATS -DTS_RC_CHECK \
         -Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion \
         -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2 \

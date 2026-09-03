@@ -284,6 +284,9 @@ pub enum Ty {
     /// `DatabaseSync`: one sqlite connection, opened by a constructor and
     /// belonging to the thread that opened it.
     Database,
+    /// What has changed in one database since a session was opened, which is
+    /// the session extension's own object.
+    Session,
     /// A statement being walked a row at a time, which is what `iterate`
     /// answers: the statement itself, mid-scan.
     ///
@@ -1266,6 +1269,7 @@ impl Ty {
             | Ty::Sum(_)
             | Ty::Database
             | Ty::Library
+            | Ty::Session
             | Ty::Foreign(_)
             | Ty::Unknown
             | Ty::Described
@@ -1523,6 +1527,7 @@ impl std::fmt::Display for Ty {
             Ty::Zlib => f.write_str("Zlib"),
             Ty::Database => f.write_str("DatabaseSync"),
             Ty::Library => f.write_str("DynamicLibrary"),
+            Ty::Session => f.write_str("Session"),
             Ty::Foreign(sig) => {
                 let ps: Vec<&str> = sig.params.iter().map(|p| p.name()).collect();
                 write!(f, "({}) => {}", ps.join(", "), sig.ret.name())
@@ -1823,6 +1828,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
     b(Ty::Database, Some("DatabaseSync.prototype"), ("ts_sqlite_db_dup", "ts_sqlite_db_drop"), "@ts_elem_sqlite_db"),
     b(Ty::Library, Some("DynamicLibrary.prototype"), ("ts_ffi_dup", "ts_ffi_drop"), "@ts_elem_library"),
+    b(Ty::Session, Some("Session.prototype"), ("ts_sqlite_session_dup", "ts_sqlite_session_drop"), "@ts_elem_sqlite_session"),
     b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),
     b(Ty::Http2Session, Some("ClientHttp2Session.prototype"), ("ts_http2_dup", "ts_http2_drop"), "@ts_elem_http2"),
     b(Ty::Http2Server, Some("Http2SecureServer.prototype"), ("ts_http2_server_dup", "ts_http2_server_drop"), "@ts_elem_http2srv"),

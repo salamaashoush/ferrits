@@ -533,6 +533,20 @@ macro_rules! t {
     ($r:expr, Zlib) => { Ty::Zlib };
     ($r:expr, Database) => { Ty::Database };
     ($r:expr, Library) => { Ty::Library };
+    ($r:expr, Session) => { Ty::Session };
+    // The five statement counters node exposes, which are the ones
+    // `sqlite3_stmt_status` has a name for here. Naming the set is what turns
+    // a misspelling into an error at the call rather than a counter that
+    // quietly reads zero. Sorted, because `StrSet` holds its members that way.
+    ($r:expr, StrSet<StatCounter>) => {
+        Ty::StrSet(vec![
+            "autoindex".into(),
+            "memused".into(),
+            "reprepare".into(),
+            "run".into(),
+            "sort".into(),
+        ])
+    };
     // What the receiver answers a row of. A statement carries its row type, so
     // one line of table serves both the laid-out row and node's own record.
     ($r:expr, Row) => { crate::api::sqlite::row_ty($r) };

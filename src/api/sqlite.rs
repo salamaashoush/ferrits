@@ -417,15 +417,13 @@ fn column_meta(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Array(Box::new(record::row_ty(r, "StatementColumn")?)))
 }
 
-const SESSION: &str = "the session extension is built into the library here and \
-                       its surface is not declared yet";
-
 members! {
     "sqlite" {
         // `backup(source, path, options)`, which is the one asynchronous
         // member of this module: it copies a page at a time so a long copy
         // does not hold the loop.
-        opt2 backup(Database, Str, Opts) -> (Promise<Num>) = Lower::Todo;
+        opt2 backup(Database, Str, Opts) -> (Promise<Num>) =
+            Lower::Custom(crate::build::lower::sqlite::backup);
     }
 
     // `sqlite.constants`, which is what `setAuthorizer` answers with and what
@@ -490,7 +488,7 @@ members! {
             Lower::Custom(crate::build::lower::sqlite::prepare);
         opt0 location(Str) -> (Null<Str>) =
             Lower::Rt("ts_sqlite_db_location", &[Recv, AtOr(0, S("main"))]);
-        prop isTransaction() -> Bool = Lower::Todo;
+        prop isTransaction() -> Bool = Lower::Rt("ts_sqlite_in_transaction", &[Recv]);
 
         // A TypeScript closure called from C, which is `registerCallback`
         // pointing the other way and is the one mechanism both halves of this
@@ -512,16 +510,28 @@ members! {
         // The session extension, which is compiled in: `SQLITE_ENABLE_SESSION`
         // and `SQLITE_ENABLE_PREUPDATE_HOOK` are both set, so what is missing
         // here is the surface and not the library.
-        opt0 createSession(Opts) -> Void = Lower::Refused(SESSION);
-        opt1 applyChangeset(Bytes, Opts) -> Bool = Lower::Refused(SESSION);
+        // The session extension, which is compiled in.
+        opt0 createSession(Opts) -> Session =
+            Lower::Custom(crate::build::lower::sqlite::create_session);
+        opt1 applyChangeset(Bytes, Opts) -> Bool =
+            Lower::Custom(crate::build::lower::sqlite::apply_changeset);
 
-        fn enableLoadExtension(Bool) -> Void = Lower::Todo;
-        fn loadExtension(Str) -> Void = Lower::Todo;
-        fn enableDefensive(Bool) -> Void = Lower::Todo;
-        fn serialize() -> Bytes = Lower::Todo;
-        fn deserialize(Bytes) -> Void = Lower::Todo;
+        fn enableLoadExtension(Bool) -> Void =
+            Lower::Rt("ts_sqlite_enable_load_extension", &[Recv, At(0)]);
+        // Node's second argument is the entry point, which sqlite defaults
+        // from the file name where it is left out.
+        opt1 loadExtension(Str, Str) -> Void =
+            Lower::Rt("ts_sqlite_load_extension", &[Recv, At(0), AtOr(1, U)]);
+        fn enableDefensive(Bool) -> Void =
+            Lower::Rt("ts_sqlite_enable_defensive", &[Recv, At(0)]);
+        opt0 serialize(Str) -> Bytes =
+            Lower::Rt("ts_sqlite_serialize", &[Recv, AtOr(0, S("main"))]);
+        opt1 deserialize(Bytes, Str) -> Void =
+            Lower::Rt("ts_sqlite_deserialize", &[Recv, AtOr(1, S("main")), At(0)]);
         // node 26's tagged-template store, which is a `prepare` behind a tag
-        // function and needs the closure half above.
+        // function: `db.sql\`SELECT ${id}\`` prepares once and caches. Declared
+        // and not built, and what it needs first is the tagged template
+        // itself rather than anything here.
         opt0 createTagStore(Num) -> Void = Lower::Todo;
     }
 
@@ -547,21 +557,36 @@ members! {
 
         fn setReadBigInts(Bool) -> Void =
             Lower::Rt("ts_sqlite_set_read_bigints", &[Recv, At(0)]);
-        fn setReturnArrays(Bool) -> Void = Lower::Todo;
+        // Refused rather than unbuilt. What it asks is that `all` answer an
+        // array per row instead of a record, and which of the two a statement
+        // answers is its *type* here, settled where the statement was
+        // prepared: a call cannot change what a program has already been
+        // compiled against. Reading a row positionally is `Object.values` of
+        // one, and the row is laid out, so that costs nothing this saves.
+        fn setReturnArrays(Bool) -> Void = Lower::Refused(
+            "what a statement answers is its type here, settled where it was \
+             prepared, and a call cannot change one a program is already compiled \
+             against; `Object.values` of a row reads it positionally",
+        );
         fn setAllowBareNamedParameters(Bool) -> Void =
             Lower::Rt("ts_sqlite_set_allow_bare", &[Recv, At(0)]);
         fn setAllowUnknownNamedParameters(Bool) -> Void =
             Lower::Rt("ts_sqlite_set_allow_unknown", &[Recv, At(0)]);
         fn close() -> Void = Lower::Rt("ts_sqlite_stmt_close", &[Recv]);
 
-        // Node 26 counts what a statement has done. Declared and not built.
-        fn stat() -> Void = Lower::Todo;
-        fn resetStats() -> Void = Lower::Todo;
+        // What a statement has done, which is `sqlite3_stmt_status` under
+        // node's own five names. `StrSet` is what makes a misspelling an
+        // error at the call rather than a counter that reads zero.
+        opt1 stat((StrSet<StatCounter>), Bool) -> Num =
+            Lower::Custom(crate::build::lower::sqlite::stat);
+        fn resetStats() -> Void = Lower::Rt("ts_sqlite_reset_stats", &[Recv]);
     }
 
     "Session.prototype" {
-        opt0 changeset() -> Bytes = Lower::Refused(SESSION);
-        opt0 patchset() -> Bytes = Lower::Refused(SESSION);
-        fn close() -> Void = Lower::Refused(SESSION);
+        fn changeset() -> Bytes = Lower::Rt("ts_sqlite_session_changeset", &[Recv]);
+        // The same changes carrying only the columns that moved, which is
+        // smaller and cannot detect the conflict a changeset would.
+        fn patchset() -> Bytes = Lower::Rt("ts_sqlite_session_patchset", &[Recv]);
+        fn close() -> Void = Lower::Rt("ts_sqlite_session_close", &[Recv]);
     }
 }

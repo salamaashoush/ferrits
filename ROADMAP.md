@@ -1615,6 +1615,30 @@ through it is a jump to zero rather than the no-op it reads as. And
 `*(void **)&bits` on a `uint64_t` is a strict-aliasing violation that behaved
 at `-O1` and did not at `-O3`. `just sanitize` named the first in one run.
 
+**The session extension, `serialize` and `backup` are the rest of it.** A
+session holds the connection, sqlite keeping a bare pointer to it; `serialize`
+copies out of sqlite's allocator and `deserialize` copies into it under
+`FREEONCLOSE`, so the array a program holds is its own the moment either
+returns. `backup` is the one member that leaves the calling thread: a page at
+a time on the pool, because a whole-database copy on the loop would hold every
+socket for as long as it took, and `SQLITE_THREADSAFE=2` is what allows it.
+
+**A define that changes a header reaches every unit that includes it.** Half
+of sqlite's set decides what `sqlite3.h` *declares* rather than what
+`sqlite3.c` compiles: without `SQLITE_ENABLE_SESSION` there is no
+`sqlite3_session` type, and `runtime/sqlite.c` does not build. `SQLITE_DEFINES`
+is the one place they are written and three things read it, the amalgamation,
+that file, and `abi-check`, with `runtime/tests/run.sh` reading the list out of
+it with `sed`. Without `COLUMN_METADATA` there is no
+`sqlite3_column_origin_name`, and what the linker then reports is that the
+bitcode archive it fell through to has an unrecognised format.
+
+**`setReturnArrays` is refused rather than unbuilt.** What a statement answers
+is its *type* here, settled where it was prepared, and a call cannot change
+one a program has already been compiled against. Reading a row positionally is
+`Object.values` of one, and the row is laid out, so that costs nothing this
+would have saved.
+
 **`sqlite3_reset` clears the error before it can be read.** Every failure
 inside a registered callback surfaced as "not an error", which is what
 `sqlite3_errmsg` answers about a connection whose error state has just been

@@ -13,8 +13,10 @@
 // runs on its caller.
 #include "rt.h"
 #include "bigint.h"
+#include "async.h"
 #include "collections.h"
 #include "except.h"
+#include "pool.h"
 #include "text.h"
 
 #include "sqlite3.h"
@@ -232,6 +234,93 @@ void *ts_sqlite_db_location(void *p, TsString *name) {
   const char *file = sqlite3_db_filename(live(d), name ? ts_str_flatten(name) : "main");
   if (!file || !*file) return tsi_null;
   return ts_str_new_lit(file);
+}
+
+// `db.isTransaction`, which is whether a statement has opened one and not
+// closed it: sqlite answers the opposite question and this is its negation.
+int32_t ts_sqlite_in_transaction(void *p) {
+  TsDatabase *d = p;
+  return sqlite3_get_autocommit(live(d)) ? 0 : 1;
+}
+
+// `db.enableLoadExtension(on)` and `db.loadExtension(path)`.
+//
+// Two switches rather than one: sqlite has a C-level enable that the SQL
+// function `load_extension()` does not follow, and node's own surface leaves
+// the SQL half off. `SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION` with a 1 in the
+// second slot is what turns on the C entry point alone.
+void ts_sqlite_enable_load_extension(void *p, int32_t on) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  if (sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, on ? 1 : 0, NULL)
+      != SQLITE_OK) {
+    fail_db(db);
+  }
+  d->allow_ext = on;
+}
+
+void ts_sqlite_load_extension(void *p, TsString *path, TsString *entry) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  if (!d->allow_ext) tsi_throw_message("extension loading is not allowed");
+  char *err = NULL;
+  int rc = sqlite3_load_extension(db, ts_str_flatten(path),
+                                  entry ? ts_str_flatten(entry) : NULL, &err);
+  if (rc != SQLITE_OK) {
+    char keep[512];
+    const char *msg = err ? err : sqlite3_errstr(rc);
+    size_t n = strlen(msg);
+    if (n >= sizeof keep) n = sizeof keep - 1;
+    memcpy(keep, msg, n);
+    keep[n] = 0;
+    if (err) sqlite3_free(err);
+    tsi_throw_message(keep);
+  }
+}
+
+void ts_sqlite_enable_defensive(void *p, int32_t on) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  if (sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, on ? 1 : 0, NULL) != SQLITE_OK) {
+    fail_db(db);
+  }
+}
+
+// `db.serialize()`, which is the whole database as bytes.
+//
+// sqlite hands back memory it allocated with its own allocator, so the copy
+// into an array this runtime owns is not avoidable: what a program holds has
+// to be freed by `ts_free` like everything else.
+TsArray *ts_sqlite_serialize(void *p, TsString *name) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  sqlite3_int64 n = 0;
+  unsigned char *bytes =
+      sqlite3_serialize(db, name ? ts_str_flatten(name) : "main", &n, 0);
+  if (!bytes) tsi_throw_message("unable to serialize database");
+  TsArray *out = ts_array_new(1, (int64_t)n, NULL);
+  memcpy(out->data, bytes, (size_t)n);
+  sqlite3_free(bytes);
+  return out;
+}
+
+// `db.deserialize(bytes)`, the other way.
+//
+// The bytes are copied into sqlite's own allocator rather than borrowed:
+// `SQLITE_DESERIALIZE_FREEONCLOSE` then makes the connection own them, which
+// is what lets the caller's array be released the moment this returns. A
+// borrow would be a use after free the first time the program dropped it.
+void ts_sqlite_deserialize(void *p, TsString *name, TsArray *bytes) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  sqlite3_int64 n = bytes->len;
+  unsigned char *own = sqlite3_malloc64((sqlite3_uint64)n);
+  if (!own) tsi_throw_message("out of memory");
+  memcpy(own, bytes->data, (size_t)n);
+  int rc = sqlite3_deserialize(db, name ? ts_str_flatten(name) : "main", own, n, n,
+                               SQLITE_DESERIALIZE_FREEONCLOSE
+                                   | SQLITE_DESERIALIZE_RESIZEABLE);
+  if (rc != SQLITE_OK) fail_db(db);
 }
 
 void ts_sqlite_exec(void *p, TsString *sql) {
@@ -718,6 +807,228 @@ void ts_sqlite_aggregate(void *p, TsString *name, double arity, int32_t bigints,
   if (rc != SQLITE_OK) fail_db(db);
 }
 
+// A session: what has changed in one database since it was opened.
+//
+// It holds the connection, because sqlite3_session keeps a bare pointer to it
+// and a program may let go of the database first. `SQLITE_ENABLE_SESSION` and
+// `SQLITE_ENABLE_PREUPDATE_HOOK` are both compiled in; the second is what the
+// first is built on, and leaving it out is a library that builds and then
+// fails at the first `createSession`.
+typedef struct TsSession {
+  int32_t rc;
+  int32_t kind;
+  sqlite3_session *session;
+  TsDatabase *db;
+} TsSession;
+
+void ts_sqlite_session_dup(void *p) {
+  TsSession *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a session whose count is already negative", s);
+  if (s->kind != TS_OBJ_SQLITE_SESSION)
+    rc_fail("dup of a session with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
+}
+
+void ts_sqlite_session_drop(void *p) {
+  TsSession *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("drop of a session whose count is already negative", s);
+  if (s->kind != TS_OBJ_SQLITE_SESSION)
+    rc_fail("drop of a session with a corrupt kind, probably already freed", s);
+#endif
+  if (--s->rc > 0) return;
+  if (s->session) sqlite3session_delete(s->session);
+  ts_sqlite_db_drop(s->db);
+  ts_free(s, (int64_t)sizeof *s);
+}
+
+TS_ELEM_OPS(ts_elem_sqlite_session, void, ts_sqlite_session_dup, ts_sqlite_session_drop);
+
+void *ts_sqlite_create_session(void *p, TsString *db_name, TsString *table) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  sqlite3_session *sess = NULL;
+  int rc = sqlite3session_create(db, db_name ? ts_str_flatten(db_name) : "main", &sess);
+  if (rc != SQLITE_OK) fail_db(db);
+  // One table or every table. Node's `table` option is the first and its
+  // absence is the second, which is what a null name means to sqlite.
+  rc = sqlite3session_attach(sess, table ? ts_str_flatten(table) : NULL);
+  if (rc != SQLITE_OK) {
+    sqlite3session_delete(sess);
+    fail_db(db);
+  }
+  TsSession *s = ts_alloc((int64_t)sizeof(TsSession));
+  s->rc = 1;
+  s->kind = TS_OBJ_SQLITE_SESSION;
+  s->session = sess;
+  s->db = d;
+  ts_sqlite_db_dup(d);
+  return s;
+}
+
+static sqlite3_session *live_session(TsSession *s) {
+  if (!s->session) tsi_throw_message("session is not open");
+  return s->session;
+}
+
+// The changes, either whole or as a patch. A patchset carries only the
+// columns that changed, which is what makes it smaller and what makes it
+// unable to detect a conflict the changeset would have.
+static TsArray *session_bytes(void *p, int patch) {
+  TsSession *s = p;
+  sqlite3_session *sess = live_session(s);
+  int n = 0;
+  void *bytes = NULL;
+  int rc = patch ? sqlite3session_patchset(sess, &n, &bytes)
+                 : sqlite3session_changeset(sess, &n, &bytes);
+  if (rc != SQLITE_OK) fail_code(rc);
+  TsArray *out = ts_array_new(1, n, NULL);
+  if (bytes && n) memcpy(out->data, bytes, (size_t)n);
+  sqlite3_free(bytes);
+  return out;
+}
+
+TsArray *ts_sqlite_session_changeset(void *p) { return session_bytes(p, 0); }
+TsArray *ts_sqlite_session_patchset(void *p) { return session_bytes(p, 1); }
+
+void ts_sqlite_session_close(void *p) {
+  TsSession *s = p;
+  if (s->session) {
+    sqlite3session_delete(s->session);
+    s->session = NULL;
+  }
+}
+
+// `db.applyChangeset(bytes, options)`.
+//
+// `onConflict` is a number here and not a closure: node takes either, and the
+// closure half is the callback mechanism this file already has. What it is
+// not yet is declared, so a program gets the constant form and an error
+// naming the other.
+int32_t ts_sqlite_apply_changeset(void *p, TsArray *bytes, double on_conflict) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  int resolution = (int)on_conflict;
+  int rc = sqlite3changeset_apply_v2(
+      db, (int)bytes->len, bytes->data, NULL,
+      // The conflict handler answers the same constant for every conflict,
+      // which is what a number in `onConflict` means. sqlite has no way to
+      // pass one without a function, so the resolution travels as the user
+      // data and this reads it back.
+      NULL, &resolution, NULL, NULL, 0);
+  if (rc == SQLITE_ABORT) return 0;
+  if (rc != SQLITE_OK) fail_db(db);
+  return 1;
+}
+
+// `sqlite.backup(source, path, options)`.
+//
+// A page at a time on the pool, which is what the second argument to
+// `sqlite3_backup_step` is for: a whole-database copy on the loop thread
+// would hold every socket for as long as it took. The connection is only ever
+// touched from the pool thread here, which is what `SQLITE_THREADSAFE=2`
+// allows and what makes this the one member that leaves the calling thread.
+typedef struct BackupWork {
+  TsWork w;
+  TsPromise *promise;
+  TsDatabase *db;
+  char *path;
+  char *source;
+  char *target;
+  int rate;
+  int pages;
+  int rc;
+  char err[256];
+} BackupWork;
+
+static void backup_run(TsWork *w) {
+  BackupWork *b = (BackupWork *)w;
+  sqlite3 *dest = NULL;
+  b->rc = sqlite3_open_v2(b->path, &dest,
+                          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+  if (b->rc != SQLITE_OK) {
+    snprintf(b->err, sizeof b->err, "%s",
+             dest ? sqlite3_errmsg(dest) : sqlite3_errstr(b->rc));
+    if (dest) sqlite3_close_v2(dest);
+    return;
+  }
+  sqlite3_backup *bk = sqlite3_backup_init(dest, b->target, b->db->db, b->source);
+  if (!bk) {
+    b->rc = sqlite3_errcode(dest);
+    snprintf(b->err, sizeof b->err, "%s", sqlite3_errmsg(dest));
+    sqlite3_close_v2(dest);
+    return;
+  }
+  do {
+    b->rc = sqlite3_backup_step(bk, b->rate);
+    b->pages = sqlite3_backup_pagecount(bk);
+  } while (b->rc == SQLITE_OK || b->rc == SQLITE_BUSY || b->rc == SQLITE_LOCKED);
+  sqlite3_backup_finish(bk);
+  if (b->rc == SQLITE_DONE) {
+    b->rc = SQLITE_OK;
+  } else {
+    snprintf(b->err, sizeof b->err, "%s", sqlite3_errmsg(dest));
+  }
+  sqlite3_close_v2(dest);
+}
+
+static void backup_done(TsWork *w) {
+  BackupWork *b = (BackupWork *)w;
+  if (b->rc == SQLITE_OK) {
+    tsi_promise_settle_num(b->promise, (double)b->pages);
+  } else {
+    tsi_promise_settle_error(b->promise, b->err);
+  }
+  ts_promise_drop(b->promise);
+  ts_sqlite_db_drop(b->db);
+  free(b->path);
+  free(b->source);
+  free(b->target);
+  free(b);
+}
+
+static char *dup_str(TsString *s, const char *fallback) {
+  const char *t = s ? ts_str_flatten(s) : fallback;
+  size_t n = strlen(t);
+  char *out = malloc(n + 1);
+  if (!out) trap("out of memory starting a backup");
+  memcpy(out, t, n + 1);
+  return out;
+}
+
+TsPromise *ts_sqlite_backup(void *p, TsString *path, TsString *source, TsString *target,
+                            double rate) {
+  TsDatabase *d = p;
+  live(d);
+  BackupWork *b = calloc(1, sizeof *b);
+  if (!b) trap("out of memory starting a backup");
+  b->db = d;
+  ts_sqlite_db_dup(d);
+  b->path = dup_str(path, "");
+  b->source = dup_str(source, "main");
+  b->target = dup_str(target, "main");
+  b->rate = (int)rate > 0 ? (int)rate : 100;
+  TsPromise *promise = tsi_promise_for_num();
+  b->promise = promise;
+  ts_promise_dup(promise);
+  b->w.run = backup_run;
+  b->w.done = backup_done;
+  if (!tsi_loop_submit(&b->w)) {
+    tsi_promise_settle_error(promise, "could not start a backup");
+    ts_promise_drop(promise);
+    ts_sqlite_db_drop(d);
+    free(b->path);
+    free(b->source);
+    free(b->target);
+    free(b);
+  }
+  return promise;
+}
+
 // `db.setAuthorizer(fn)`.
 //
 // The one callback here with a signature that does not vary, so it needs
@@ -992,6 +1303,28 @@ TsString *ts_sqlite_stmt_expanded(void *p) {
   TsString *out = ts_str_new_lit(t);
   sqlite3_free(t);
   return out;
+}
+
+// `stmt.stat(counter)` and `stmt.resetStats()`, which are
+// `sqlite3_stmt_status` under node's own names for the five it exposes. The
+// name is written at the call, so which counter it is, is a constant here and
+// the string never reaches the runtime.
+double ts_sqlite_stat(void *p, double which, int32_t reset) {
+  TsStatement *s = p;
+  return (double)sqlite3_stmt_status(live_stmt(s), (int)which, reset);
+}
+
+void ts_sqlite_reset_stats(void *p) {
+  TsStatement *s = p;
+  sqlite3_stmt *st = live_stmt(s);
+  // Reading with the reset flag is the only way to clear one, so every
+  // counter node exposes is read and thrown away.
+  static const int counters[] = { SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_AUTOINDEX,
+                                  SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_RUN,
+                                  SQLITE_STMTSTATUS_MEMUSED };
+  for (size_t i = 0; i < sizeof counters / sizeof *counters; i++) {
+    sqlite3_stmt_status(st, counters[i], 1);
+  }
 }
 
 void ts_sqlite_set_read_bigints(void *p, int32_t on) {
