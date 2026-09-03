@@ -36,6 +36,8 @@ await sql.begin(async (tx: any) => {
   }
 });
 console.log("pg_pipe:" + (Date.now() - t));
+// bun has no `COPY`, so the column it would go in is empty.
+console.log("pg_copy:-");
 await sql`DROP TABLE wb`;
 
 for (let w = 0; w < 20000; w++) await sql`SELECT name, v FROM t WHERE id = ${w % N}`;
@@ -46,5 +48,5 @@ for (let i = 0; i < N; i++) {
   if (r.length === 1) acc = acc + r[0].v;
 }
 console.log("pg_get:" + (Date.now() - t));
-console.log("check:" + acc + " " + rows.length + " " + put);
+console.log("check:" + acc + " " + rows.length + " " + put + " -");
 await sql.close();

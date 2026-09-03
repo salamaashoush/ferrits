@@ -73,28 +73,31 @@ med() {
 # about nine milliseconds and `Date.now()` ticks in whole ones.
 nsr() { [ "$1" = "-" ] && { echo -; return; }; python3 -c "print(round($1*1e6/($N*20)))"; }
 us() { [ "$1" = "-" ] && { echo -; return; }; python3 -c "print(round($1*1000/$N, 1))"; }
+us3() { [ "$1" = "-" ] && { echo -; return; }; python3 -c "print(round($1*1000/$N, 3))"; }
 
 column() {
   local label=$1; shift
-  local sums=("" "" "" "") checks=()
+  local sums=("" "" "" "" "") checks=()
   for _ in $(seq "$RUNS"); do
     local out; out=$("$@" 2>/dev/null) || return 1
     local i=0
-    for name in pg_all pg_get pg_insert pg_pipe; do
+    for name in pg_all pg_get pg_insert pg_pipe pg_copy; do
       sums[$i]="${sums[$i]} $(printf '%s\n' "$out" | grep -oE "^$name:[0-9]+" | cut -d: -f2)"
       i=$((i + 1))
     done
     checks+=("$(printf '%s\n' "$out" | grep -oE '^check:.*')")
   done
-  local a g i p
+  local a g i p y
   # shellcheck disable=SC2086
   a=$(med ${sums[0]}); g=$(med ${sums[1]}); i=$(med ${sums[2]}); p=$(med ${sums[3]})
-  printf "%-10s %12s %12s %12s %12s   %s\n" "$label" "$(nsr "$a")" "$(us "$g")" \
-    "$(us "$i")" "$(us "$p")" "${checks[0]}"
+  # shellcheck disable=SC2086
+  y=$(med ${sums[4]})
+  printf "%-10s %11s %10s %10s %10s %10s   %s\n" "$label" "$(nsr "$a")" "$(us "$g")" \
+    "$(us "$i")" "$(us "$p")" "$(us3 "$y")" "${checks[0]}"
 }
 
-printf "%-10s %12s %12s %12s %12s   %s\n" engine "select all" "point get" "insert" "pipelined" check
-printf "%-10s %12s %12s %12s %12s\n" "" "ns/row" "us/row" "us/row" "us/row"
+printf "%-10s %11s %10s %10s %10s %10s   %s\n" engine "select all" "point get" "insert" "pipelined" "copy" check
+printf "%-10s %11s %10s %10s %10s %10s\n" "" "ns/row" "us/row" "us/row" "us/row" "us/row"
 column floor "$work/floor"
 [ "$HAVE_PQ" = 1 ] && column libpq "$work/pq"
 column tsllvm "$work/a"

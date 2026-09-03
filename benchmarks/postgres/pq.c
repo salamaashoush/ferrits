@@ -108,6 +108,26 @@ int main(void) {
   clock_gettime(CLOCK_MONOTONIC, &b);
   PQclear(PQexec(c, "COMMIT"));
   printf("pg_pipe:%.0f\n", ms(a, b));
+  // The same rows through `COPY`, which libpq drives with `PQputCopyData`.
+  PQclear(PQexec(c, "TRUNCATE w"));
+  long copied = 0;
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  PQclear(PQexec(c, "COPY w (id, name, v) FROM STDIN"));
+  for (int i = 0; i < N; i++) {
+    char line[96];
+    int n = snprintf(line, sizeof line, "%s\t%s\t%s\n", ids[i], names[i], vs[i]);
+    PQputCopyData(c, line, n);
+  }
+  PQputCopyEnd(c, NULL);
+  {
+    PGresult *r;
+    while ((r = PQgetResult(c)) != NULL) {
+      if (PQresultStatus(r) == PGRES_COMMAND_OK) copied = atol(PQcmdTuples(r));
+      PQclear(r);
+    }
+  }
+  clock_gettime(CLOCK_MONOTONIC, &b);
+  printf("pg_copy:%.0f\n", ms(a, b));
   PQclear(PQexec(c, "DROP TABLE w"));
   free(ids); free(names); free(vs);
 
@@ -129,7 +149,7 @@ int main(void) {
     PQclear(res);
   }
   clock_gettime(CLOCK_MONOTONIC, &b);
-  printf("pg_get:%.0f\ncheck:%.0f %d %ld\n", ms(a, b), acc, rows, put);
+  printf("pg_get:%.0f\ncheck:%.0f %d %ld %ld\n", ms(a, b), acc, rows, put, copied);
   (void)sum;
   PQfinish(c);
   return 0;

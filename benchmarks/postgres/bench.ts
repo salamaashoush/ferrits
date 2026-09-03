@@ -47,6 +47,13 @@ t = Date.now();
 const put = ins.runMany(batch);
 console.log("pg_pipe:" + (Date.now() - t));
 db.exec("COMMIT");
+// `COPY t (a, b) FROM STDIN`, which is the fastest way rows go into postgres:
+// no `Bind`, no plan and no round trip a row, because the server reads a
+// stream and puts it straight into the table's pages. bun has no COPY at all.
+db.exec("TRUNCATE w");
+t = Date.now();
+const copied = db.copy("w", ["id", "name", "v"], batch);
+console.log("pg_copy:" + (Date.now() - t));
 db.exec("DROP TABLE w");
 
 // A point read, which is a round trip and an index lookup and almost nothing
@@ -60,5 +67,5 @@ for (let i = 0; i < N; i++) {
   if (r !== undefined && typeof r.v === "number") acc = acc + r.v;
 }
 console.log("pg_get:" + (Date.now() - t));
-console.log("check:" + acc + " " + rows.length + " " + put.changes);
+console.log("check:" + acc + " " + rows.length + " " + put.changes + " " + copied.changes);
 db.close();

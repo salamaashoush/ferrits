@@ -57,6 +57,17 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_pg_pipeline_begin", "void", &["ptr"], Flag::NONE),
     rt("ts_pg_queue", "void", &["ptr"], Flag::NONE),
     rt("ts_pg_pipeline_end", "double", &["ptr"], Flag::NONE),
+
+    // `COPY t (a, b) FROM STDIN`, which is the fastest way rows go into
+    // postgres: no `Bind`, no plan and no round trip a row, because the server
+    // reads a stream and puts it straight into the table's pages.
+    rt("ts_pg_copy_begin", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_pg_copy_null", "void", &["ptr"], Flag::NONE),
+    rt("ts_pg_copy_num", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_pg_copy_bool", "void", &["ptr", "i32"], Flag::NONE),
+    rt("ts_pg_copy_text", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_pg_copy_endrow", "void", &["ptr"], Flag::NONE),
+    rt("ts_pg_copy_end", "double", &["ptr"], Flag::NONE),
     rt("ts_pg_step", "i32", &["ptr"], Flag::NONE),
     rt("ts_pg_affected", "double", &["ptr"], Flag::NOUNWIND),
 

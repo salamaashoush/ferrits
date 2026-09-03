@@ -82,6 +82,9 @@ typedef struct TsPgConn {
   unsigned char *wbuf;
   size_t wcap, wlen;
   int32_t named;
+  // The `CopyData` message being filled, and whether the row in it is empty.
+  size_t copy_at;
+  int32_t copy_first;
   // The statements a tagged template prepared, by the interned literal that
   // wrote them. A `sql`...`` has its text before the program runs, so it is
   // one pointer per distinct query in the whole program and the scan is a
@@ -975,6 +978,121 @@ void ts_pg_simple(void *pv, TsString *sql) {
   while (next_useful(c, &tag, &body, &len))
     if (tag == 'Z') return;
   fail("postgres closed the connection");
+}
+
+// ---------------------------------------------------------------------- COPY
+
+// `COPY t (a, b) FROM STDIN`, which is the fastest way rows go into postgres.
+//
+// Neither a `Bind` nor a plan: the server reads a stream of rows and puts them
+// straight into the table's pages, so there is no per-row round trip and no
+// per-row parse. What it cannot do is take parameters, which is why the
+// statement is a constant the lowering wrote out of a table name and a column
+// list the program wrote out.
+//
+// The text format rather than the binary one. Binary would save the digits and
+// cost a table of every type postgres has, which is the same trade the result
+// format made in the other direction and lands the other way here: what is
+// being written is what postgres would have printed anyway.
+void ts_pg_copy_begin(void *pv, TsString *sql) {
+  TsPgConn *c = pv;
+  if (!c->open) fail("the postgres connection is closed");
+  size_t at = begin(c, 'Q');
+  wstr(c, ts_str_flatten(sql));
+  end(c, at);
+  flush(c);
+  unsigned char tag;
+  const unsigned char *body;
+  uint32_t len;
+  for (;;) {
+    if (!next_useful(c, &tag, &body, &len)) fail("postgres closed the connection starting a COPY");
+    if (tag == 'G') break;                          // CopyInResponse
+    if (tag == 'Z') fail("postgres did not start a COPY for that statement");
+  }
+  // A `CopyData` message under construction: its tag and the four bytes its
+  // length goes in, filled when the buffer is handed over.
+  c->copy_at = begin(c, 'd');
+  c->copy_first = 1;
+}
+
+static void copy_flush(TsPgConn *c) {
+  end(c, c->copy_at);
+  flush(c);
+  c->copy_at = begin(c, 'd');
+}
+
+// One field of the row being written, tab separated, with the four characters
+// the text format reserves escaped and `\N` for what is not there.
+static void copy_sep(TsPgConn *c) {
+  if (!c->copy_first) wbyte(c, '\t');
+  c->copy_first = 0;
+}
+
+void ts_pg_copy_null(void *pv) {
+  TsPgConn *c = pv;
+  copy_sep(c);
+  wbytes(c, "\\N", 2);
+}
+
+void ts_pg_copy_num(void *pv, double v) {
+  TsPgConn *c = pv;
+  copy_sep(c);
+  char digits[40];
+  int64_t n = tsi_num_to_buf(v, digits);
+  wbytes(c, digits, (size_t)n);
+}
+
+void ts_pg_copy_bool(void *pv, int32_t v) {
+  TsPgConn *c = pv;
+  copy_sep(c);
+  wbytes(c, v ? "t" : "f", 1);
+}
+
+void ts_pg_copy_text(void *pv, TsString *v) {
+  TsPgConn *c = pv;
+  copy_sep(c);
+  const char *t = ts_str_flatten(v);
+  int64_t n = ts_str_bytes(v);
+  for (int64_t i = 0; i < n; i++) {
+    switch (t[i]) {
+      case '\\': wbytes(c, "\\\\", 2); break;
+      case '\n': wbytes(c, "\\n", 2); break;
+      case '\r': wbytes(c, "\\r", 2); break;
+      case '\t': wbytes(c, "\\t", 2); break;
+      default: wbyte(c, (unsigned char)t[i]);
+    }
+  }
+}
+
+void ts_pg_copy_endrow(void *pv) {
+  TsPgConn *c = pv;
+  wbyte(c, '\n');
+  c->copy_first = 1;
+  // A message per batch of rows rather than per row, and the size is what a
+  // socket write wants rather than what a row is.
+  if (c->wlen - c->copy_at > (1 << 16)) copy_flush(c);
+}
+
+double ts_pg_copy_end(void *pv) {
+  TsPgConn *c = pv;
+  end(c, c->copy_at);
+  size_t at = begin(c, 'c');                        // CopyDone
+  end(c, at);
+  flush(c);
+  unsigned char tag;
+  const unsigned char *body;
+  uint32_t len;
+  double rows = 0;
+  for (;;) {
+    if (!next_useful(c, &tag, &body, &len)) fail("postgres closed the connection during a COPY");
+    if (tag == 'C') {
+      const char *t = (const char *)body;
+      const char *sp = strrchr(t, ' ');
+      rows = sp ? atof(sp + 1) : 0;
+      continue;
+    }
+    if (tag == 'Z') return rows;
+  }
 }
 
 // ----------------------------------------------------------------- pipelining

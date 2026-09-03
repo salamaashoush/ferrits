@@ -170,12 +170,12 @@ helpers and `src/build/lower/pg.rs` the binds and the field reads.
 `examples/sql/hello.ts` runs and `benchmarks/postgres/run.sh` starts its own
 postgres in docker, loads a hundred thousand rows and prints this:
 
-    engine       select all    point get       insert    pipelined
-                     ns/row       us/row       us/row       us/row
-    floor                92            -            -            -
-    libpq                96         17.6         13.3          2.1
-    tsllvm               98         16.2         12.8          1.9
-    bun                 122         22.3         18.9          6.3
+    engine      select all  point get     insert  pipelined       copy
+                    ns/row     us/row     us/row     us/row     us/row
+    floor               91          -          -          -          -
+    libpq              100       17.6       13.6        2.0       0.32
+    tsllvm             101       20.3       13.1        1.9       0.27
+    bun                124       29.7       20.0        6.6          -
 
 **Six nanoseconds a row above a client that builds nothing**, while building a
 record per row with its fields at offsets the compiler chose. The read number
@@ -183,12 +183,16 @@ is not going to improve, because 92 of the 98 belongs to postgres and the
 socket; the prediction this file made before any of it was written was "between
 91 and 127".
 
-**And the last column is the one this area was for.** `runMany` is 1.9
-microseconds a row against 12.8 for the same inserts one round trip at a time,
-which is 6.7 times, and against 6.3 for bun's fastest ergonomic form, which is
-3.3. It is also under libpq's own pipeline mode. Every column inserts the same
-hundred thousand rows inside one transaction and computes the same check
-value, which is what says they did the same work.
+**And the last two columns are what this area was for.** `runMany` is 1.9
+microseconds a row against 13.1 for the same inserts one round trip at a time
+and 6.6 for bun's fastest ergonomic form, and it is under libpq's own pipeline
+mode. `copy` is 0.27, which is seven times that again and is what postgres can
+actually do: no `Bind`, no plan and no round trip a row, because the server
+reads a stream and puts it straight into the table's pages. bun has no `COPY`
+at all, so 0.27 against its 6.6 is what a bulk load costs in each.
+
+Every column inserts the same hundred thousand rows inside one transaction and
+computes the same check value, which is what says they did the same work.
 
 ### What is in it
 
@@ -360,6 +364,25 @@ An array anywhere else is refused by name, because `${db(xs)}` in a value
 position says nothing about what it means, and the refusal points at
 `runMany` for the bulk insert it is usually reaching for.
 
+### `copy` is the fastest thing here and takes no parameters at all
+
+`db.copy("t", ["a", "b"], rows)` is `COPY t (a, b) FROM STDIN` with the rows
+streamed behind it: 0.27 microseconds a row against `runMany`'s 1.9 and bun's
+6.6, and it beats libpq's own `PQputCopyData` at 0.32.
+
+**The table and the columns are written out at the call, and that is not
+tidiness.** A `COPY` takes no parameters, so a name that came from a value
+would go into the statement itself, which is the injection every other member
+of this surface makes unwritable. Both are literals or it is a compile error
+naming which.
+
+The rows are the array of tuples `runMany` takes and for the same reason. The
+text format rather than the binary one: binary would save the digits and cost a
+table of every type postgres has, which is the same trade the *result* format
+made and lands the other way here, because what is being written is what
+postgres would have printed anyway. Tabs, newlines and backslashes are escaped
+and an absent value is `\N`, all of which round-trip.
+
 ### What the slice does not have, in the order it is worth having
 
 **Async.** Every member is synchronous and runs on its caller, which is what
@@ -371,9 +394,33 @@ here for names, against the schema a program's own source carries. Until it
 exists a column is the five-member union and `typeof` is what narrows it, which
 is what `benchmarks/postgres/bench.ts` writes.
 
-**The rest of bun's `sql`**: `.values()` for rows as arrays, `sql.unsafe` for a
-statement built at run time, `sql.file`, a pool and `sql.reserve`, `LISTEN`
-and `NOTIFY`, and `COPY`.
+**Asynchrony**, which is the one structural gap. Every member runs on its
+caller, which is what `node:sqlite` does too and is right for a script and
+wrong for a server holding a connection while a slow query runs. `await` on a
+query already compiles and answers the rows, so the source shape a bun program
+has is the shape that keeps working; what it does not yet do is yield.
+`tsi_loop_submit` is how this runtime already takes blocking C off the loop,
+`runtime/dns.c` being the shape. What needs thinking about is that a pool
+thread may not build a row: the allocator and the counts belong to the loop
+thread. So the split is the socket on the pool and the decode on the loop,
+which is a continuation and therefore a lifted body of the kind `taskGroup`
+already emits.
+
+**A pool and `sql.reserve`**, which asynchrony is the prerequisite for: one
+connection serialises every query whether or not it blocks.
+
+**The rest of bun's `sql`**: `.values()` for rows as arrays, `sql.file`, and
+`LISTEN`/`NOTIFY`. `sql.unsafe(text, params)` is `db.prepare(text)` and is
+already there under its own name: `prepare` takes a string built at run time
+and answers node's record for it, which is what `unsafe` means.
+
+**Richer decoding.** A `numeric`, a `timestamptz`, a `uuid`, a `json` and an
+array all arrive as the text postgres printed, which is exact and lossless, and
+`new Date(s)` or `JSON.parse(s)` is one call. bun converts them, and the reason
+this does not is that the cell is a union of five whose members `typeof` tells
+apart; adding a `Date` and a parsed object to it makes every row's cell wider
+for every program. What makes that worth doing is the compile-time schema,
+where the column's type is known and the cell is one member rather than five.
 
 ## What a first slice is, and what it has to answer
 

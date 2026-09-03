@@ -246,6 +246,15 @@ fn changes_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     }])))
 }
 
+/// What `copy` answers: the rows postgres said it took.
+fn copied(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Shape(r.intern_shape(vec![crate::infer::Field {
+        name: "changes".to_string(),
+        ty: Ty::Num,
+        repr: crate::ty::Repr::F64,
+    }])))
+}
+
 members! {
     "SQL.prototype" {
         // The one member whose result is a function of what was written at the
@@ -270,6 +279,12 @@ members! {
         // parameter nothing can infer.
         fn begin((Fn(Sql) -> Void)) -> Void =
             Lower::Custom(crate::build::lower::pg::begin);
+        // `COPY t (a, b) FROM STDIN`: the rows straight into the table's
+        // pages, with no `Bind`, no plan and no round trip a row. The table
+        // and the columns are written out at the call, because a `COPY`
+        // statement takes no parameters and the alternative would be a name
+        // put into the text.
+        rest copy() -> _ from copied = Lower::Custom(crate::build::lower::pg::copy);
         fn close() -> Void = Lower::Rt("ts_pg_close", &[Recv]);
     }
 

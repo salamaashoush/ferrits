@@ -274,6 +274,227 @@ pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
 }
 
+/// `db.copy(table, columns, rows)`.
+///
+/// The statement is built here out of a table name and a column list the
+/// program wrote out, because a `COPY` takes no parameters at all: what would
+/// otherwise be a bind is a name in the text, and a name in the text that came
+/// from a value is the injection every other member of this surface makes
+/// unwritable. So both are literals or it is a compile error naming which.
+///
+/// The rows are the array of tuples `runMany` takes, and for the same reason:
+/// a tuple says which column is which type, so the fields go over as the
+/// straight line of `ts_pg_copy_*` calls the types already decided.
+pub fn copy<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let conn = cx.receiver(b)?;
+    if cx.call.arguments.len() != 3 {
+        return err(b.file, cx.span, "`copy` takes a table, its columns and the rows");
+    }
+    let table = written_literal(b, cx.call.arguments.first(), cx.span, "a table name")?;
+    let columns = written_names(b, cx.call.arguments.get(1), cx.span)?;
+    let Some(rows_e) = cx.call.arguments.get(2).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`copy` needs the rows to write");
+    };
+    let (rv, ty, repr) = b.expr(rows_e)?;
+    let Ty::Array(elem) = ty.inner().clone() else {
+        return err(b.file, cx.span, format!("`copy` takes an array of rows, and this is a {ty}"));
+    };
+    let Ty::Tuple(parts) = elem.inner().clone() else {
+        return err(
+            b.file,
+            cx.span,
+            format!(
+                "`copy` takes an array of tuples, one per row, so that every column's \
+                 type is known where it is written; this is an array of {}",
+                b.a.show(elem.inner())
+            ),
+        );
+    };
+    if parts.len() != columns.len() {
+        return err(
+            b.file,
+            cx.span,
+            format!(
+                "`copy` was given {} columns and rows of {} values",
+                columns.len(),
+                parts.len()
+            ),
+        );
+    }
+    let Some(&tshape) = b.a.tuple_shape.get(&parts) else {
+        return err(b.file, cx.span, "this tuple type has no layout");
+    };
+    let sql = format!("COPY {table} ({}) FROM STDIN", columns.join(", "));
+    let text = Operand::Const(Const::Str(b.intern(&sql)));
+    let rows = b.materialise(rv, ty, repr);
+    let Some(base) = rows.local() else {
+        return err(b.file, cx.span, "`copy` needs the rows in a local");
+    };
+    let start = b.rt_call("ts_pg_copy_begin", vec![conn.clone(), text], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(start));
+
+    let len = b.into_temp(RValue::Len(rows), Ty::Num, Repr::Int);
+    let i = b.temp(Ty::Num, Repr::Int);
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))));
+    let head = b.fresh();
+    let body = b.fresh();
+    let done = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let more = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), len),
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: more, then: body, else_: done });
+
+    b.start(body);
+    let row = b.into_temp(
+        RValue::Load(Place::Index { base, index: Box::new(Operand::Copy(Place::Local(i))) }),
+        elem.inner().clone(),
+        Repr::F64,
+    );
+    let Some(rowl) = row.local() else {
+        return err(b.file, cx.span, "`copy` needs a row in a local");
+    };
+    for (k, part) in parts.iter().enumerate() {
+        let load = RValue::Load(Place::Field {
+            base: rowl,
+            index: k as u32,
+            owner: FieldOwner::Tuple(tshape),
+        });
+        copy_field(b, cx.span, &conn, load, part.clone())?;
+    }
+    let endrow = b.rt_call("ts_pg_copy_endrow", vec![conn.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(endrow));
+    let next = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        Ty::Num,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(next)));
+    b.terminate(Term::Goto(head));
+
+    b.start(done);
+    let count = b.rt_call("ts_pg_copy_end", vec![conn], Ty::Num, Repr::F64);
+    let count = b.into_temp(count, Ty::Num, Repr::F64);
+    let out = cx.ty.clone();
+    let Ty::Shape(shape) = out.inner() else {
+        return err(b.file, cx.span, "`copy` answers a record");
+    };
+    Ok((
+        RValue::Object { shape: *shape, fields: vec![count], present: 0b1, spread: Vec::new() },
+        out,
+        Repr::F64,
+    ))
+}
+
+/// One value of one row, written the way postgres's text format wants it.
+fn copy_field<'a>(
+    b: &mut Builder<'a>,
+    span: Span,
+    conn: &Operand,
+    rv: RValue,
+    ty: Ty,
+) -> R<()> {
+    let inner = ty.inner().clone();
+    if matches!(inner, Ty::Null | Ty::Undef) {
+        let call = b.rt_call("ts_pg_copy_null", vec![conn.clone()], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(call));
+        return Ok(());
+    }
+    if ty.nullish().is_some() {
+        let o = b.materialise(rv, ty.clone(), Repr::F64);
+        let cond = b.is_nullish(o.clone(), &ty);
+        let absent = b.fresh();
+        let present = b.fresh();
+        let join = b.fresh();
+        b.terminate(Term::If { cond, then: absent, else_: present });
+        b.start(absent);
+        let call = b.rt_call("ts_pg_copy_null", vec![conn.clone()], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(call));
+        b.terminate(Term::Goto(join));
+        b.start(present);
+        let (narrowed, _, _) = b.convert(RValue::Use(o), ty, Repr::F64, &inner, Repr::F64);
+        copy_present(b, span, conn, narrowed, inner)?;
+        b.terminate(Term::Goto(join));
+        b.start(join);
+        return Ok(());
+    }
+    copy_present(b, span, conn, rv, inner)
+}
+
+fn copy_present<'a>(
+    b: &mut Builder<'a>,
+    span: Span,
+    conn: &Operand,
+    rv: RValue,
+    inner: Ty,
+) -> R<()> {
+    let o = b.materialise(rv, inner.clone(), Repr::F64);
+    let (helper, value) = match &inner {
+        Ty::Num | Ty::NumSet(_) => ("ts_pg_copy_num", o),
+        Ty::Bool | Ty::BoolLit(_) => ("ts_pg_copy_bool", o),
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => ("ts_pg_copy_text", o),
+        other => {
+            return err(
+                b.file,
+                span,
+                format!("`copy` writes a null, a number, a boolean or a string, not a {other}"),
+            )
+        }
+    };
+    let call = b.rt_call(helper, vec![conn.clone(), value], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok(())
+}
+
+/// A string written out at the call, which a name in a statement has to be.
+fn written_literal<'a>(
+    b: &Builder<'a>,
+    a: Option<&'a oxc_ast::ast::Argument<'a>>,
+    span: Span,
+    what: &str,
+) -> R<String> {
+    match a.and_then(|a| a.as_expression()).map(Expression::without_parentheses) {
+        Some(Expression::StringLiteral(s)) => Ok(s.value.as_str().to_string()),
+        _ => err(
+            b.file,
+            span,
+            format!(
+                "`copy` needs {what} written out at the call: a `COPY` takes no \
+                 parameters, so a name that came from a value would go into the \
+                 statement itself"
+            ),
+        ),
+    }
+}
+
+/// The column list, which is an array of strings written out at the call.
+fn written_names<'a>(
+    b: &Builder<'a>,
+    a: Option<&'a oxc_ast::ast::Argument<'a>>,
+    span: Span,
+) -> R<Vec<String>> {
+    let Some(Expression::ArrayExpression(arr)) =
+        a.and_then(|a| a.as_expression()).map(Expression::without_parentheses)
+    else {
+        return err(b.file, span, "`copy` needs its column names written out as an array");
+    };
+    let mut out = Vec::with_capacity(arr.elements.len());
+    for e in &arr.elements {
+        match e.as_expression().map(Expression::without_parentheses) {
+            Some(Expression::StringLiteral(s)) => out.push(s.value.as_str().to_string()),
+            _ => return err(b.file, span, "every column name has to be written out at the call"),
+        }
+    }
+    if out.is_empty() {
+        return err(b.file, span, "`copy` needs at least one column");
+    }
+    Ok(out)
+}
+
 /// `db.begin(fn)`: the body inside a transaction, committed if it returns and
 /// rolled back if it throws.
 ///
