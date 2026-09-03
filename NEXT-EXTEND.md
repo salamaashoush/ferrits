@@ -6,13 +6,14 @@ schema and one asks it of a type. Neither is built here, and TypeScript has an
 answer to the second already, which is what makes it a divergence rather than
 a gap.
 
-This was a research brief and half of it is now an area. **Item 2 is built**:
-`src/infer/extend.rs` is the mechanism, `examples/types/merge_*.ts` pins what
-each of `tsc`, node, bun and this compiler does with all four of TypeScript's
-declaration-merging forms, and the section below records what shipped rather
-than what was decided. **Item 1 is a decision with its measurements** and no
-code; the section above it is the question it answers and the traps in it are
-still traps.
+This was a research brief and both halves are now areas. **Item 2 is built**:
+`src/infer/extend.rs` is the mechanism and `examples/types/merge_*.ts` pins
+what each of `tsc`, node, bun and this compiler does with all four of
+TypeScript's declaration-merging forms. **Item 1 is built too**:
+`src/infer/sql.rs` prepares every statement a program writes out against the
+schema its own source carries, and `sqlcheck/` is the sqlite it prepares them
+with. Each item keeps its decision section and gains a built one; where the
+two disagree the built one has the measurement and won.
 
 Three of the entries under **What is true today** were wrong when this file was
 written. They are corrected there, and the ones item 2 has since changed say
@@ -295,6 +296,201 @@ readers then, not four, and the amalgamation the compiler links is the fifth.
 `SQLITE_ENABLE_COLUMN_METADATA` is already in that list, which is why
 `sqlite3_column_origin_name` and `sqlite3_table_column_metadata` are available
 to the measurements above.
+
+## Item 1: built
+
+**Every statement a program writes out is prepared by sqlite while the program
+compiles, against the schema the program's own `CREATE TABLE` carries. A wrong
+table, a wrong column, a syntax error and an ambiguous column are compile
+errors with sqlite's own message and the offset it points at. Every statement
+that prepares has its result column names, `SELECT *` and a join included. A
+column of a `STRICT` table is read at the type sqlite guarantees, with no tag
+and no box.** `src/infer/sql.rs` is the pass, `sqlcheck/` is the library, and
+`examples/types/sql_*.ts` and `examples/conformance/sqlite_{schema,strict}.ts`
+are what pin it.
+
+### The build change, which was the expensive half and was not the hard one
+
+`sqlcheck` is a crate of its own, and that is the one decision the section
+above did not anticipate. The compiler forbids `unsafe`, and a `forbid` cannot
+be lifted by an `allow`; calling `sqlite3_prepare_v2` is `unsafe` whatever
+shape it takes. So the calls live behind a crate boundary and the compiler
+links a library, which keeps `unsafe_code = "forbid"` in `Cargo.toml` exactly
+what it says. Every pointer stays in `sqlcheck/sqlcheck.c`: what crosses is a
+length, a small integer and bytes copied into a buffer the caller owns, so the
+Rust beside it holds `unsafe` calls and dereferences nothing.
+
+`SQLITE_DEFINES` moved as the trap said it would, and to a file rather than a
+second constant: `sqlite_defines.rs`, which `src/main.rs` and
+`sqlcheck/build.rs` both `include!` and which `runtime/tests/run.sh` and
+`benchmarks/sqlite/run.sh` both grep. Five readers, and the benchmark was the
+one this file had not counted: it carried a fourth hand-written copy of the
+list.
+
+Measured after: `runtime/vendor/sqlite/sqlite3.c` at `-O2` is 14.0 seconds and
+the object is kept in `OUT_DIR` and reused, so a change to any other part of
+`runtime/` does not pay it again. The release binary is 37.5 MB against 35.5,
+which is what the estimate said.
+
+### One connection per database, not one schema per program
+
+Two `DatabaseSync`es in a program are two schemas, and conflating them would
+make a `t` in each a duplicate-table error about a program that is fine.
+`examples/conformance/sqlite.ts` has four connections and needed this on the
+first run.
+
+The schema is read **only** where the program provably makes the database it
+queries, which is `new DatabaseSync(":memory:")` bound to a plain name. A file
+on disk may hold tables no `CREATE` in the source mentions, and `no such
+table` about one of those is a compile error about a program that runs, which
+is the one outcome no amount of conservatism is too much for. Everything else
+gets what it got before, and every example in the tree that has no schema still
+compiles unchanged.
+
+Three more things take a database out of the set, each for the same reason:
+
+- **The name escaping.** `db` written anywhere but as the receiver of
+  `db.member(...)` is a value going somewhere this pass does not follow, and an
+  `exec` inside that somewhere would build a schema it cannot read. Passing the
+  connection to a function is the ordinary way, and it is a drop rather than a
+  guess.
+- **An `exec`, `function` or `aggregate` whose argument is not written out.**
+- **`deserialize` and `loadExtension`.** The first makes the database whatever
+  the bytes hold and the second may bring functions and tables of its own.
+  `sqlite.ts`'s `restored.deserialize(bytes)` is exactly this: the connection
+  has no `CREATE` anywhere and every statement on it would have been `no such
+  table: t`.
+
+### What is applied out of an `exec`, and what is read past
+
+`CREATE` and `ALTER`, in dependency order, and nothing else. `DROP` is
+deliberately not applied: doing so in graph order would make `create, prepare,
+drop` report a table the program has, and skipping it makes the schema the
+union of everything created, where a table dropped and remade differently is
+caught by its second `CREATE` colliding. An `INSERT` naming a table a later
+`exec` creates fails to prepare here and is a perfectly good program, so a
+statement this is not applying is not this pass's to judge and the rest of that
+text is read past quietly. A `CREATE` that will not prepare **is** the
+program's own error and is reported as one, which is `sql_bad_schema.ts`.
+
+A function the program registers gets a stub of the same name and any arity,
+because a statement calling one has to find one. What it computes is never
+asked: nothing is stepped but the schema.
+
+### The two things the section above got wrong about what a statement looks like
+
+**SQL is written between backticks.** `written_name` reads a string literal and
+nothing else, and every multi-line schema in this repository is a template. The
+pass reads a template with no substitution in it as well, which is most of
+them; a template with an expression is text this compiler does not have and is
+checked by nobody, exactly as it was.
+
+**The offset needs the literal to be plain.** sqlite counts bytes into the
+statement it was given, and mapping that back means finding the text inside the
+argument's own span. A string with an escape in it or a template with a
+substitution has no such mapping, and there the whole argument is what the
+reader is shown, which is also where `no such table` goes with its -1.
+
+### Two shapes keep node's record, and both were found by running the gate
+
+A statement with **no result columns** keeps it, because an `INSERT` has no row
+and a layout with no fields is not what node hands one of those back.
+
+**Two columns under one name** keep it, and that one is `SELECT * FROM t JOIN
+s` where both tables have an `id`. Node's record holds the last of them under
+the one key and a layout would have to invent which; the fallback is what node
+does already.
+
+### What is narrowed, and the trap that a narrowed type hides
+
+A column is narrowed where `sqlite3_column_decltype` answers, the origin table
+is `STRICT`, and the statement holds no `UNION`, `INTERSECT` or `EXCEPT`: a
+compound select answers one set of columns out of two arms and the decltype
+describes the first, so nothing here can hold the second to it. `NOT NULL` is
+taken only where the statement holds no `LEFT`, `RIGHT` or `FULL` either, which
+is the measurement this file already carries about `sqlite3_table_column_metadata`.
+
+**A `STRICT INTEGER` and a `STRICT REAL` are both `number` here, and
+`sqlite3_column_int64` on a float truncates it.** So which reader a row's field
+takes cannot be read off its type, and it is folded into the layout's interning
+key rather than filed beside it: two rows with the same names and the same
+types and different readers are two layouts. That is the argument `null_proto`
+already makes one step further down, and getting it wrong is silently wrong
+values rather than a build failure.
+
+`INTEGER` collapses to `number` where the program never writes
+`setReadBigInts`, which is the whole-program half the decision above predicted:
+the flag is a call made after the type is settled, and a program that cannot
+write the name cannot reach it. `SELECT id, v, s` over a `STRICT` table then
+emits three `sqlite3_column_*` calls and no `sqlite3_column_type` at all.
+
+### What it costs a compile, and the one place that went wrong
+
+Re-measured here, a thousand rounds each, and both reproduce what this file
+already said:
+
+    open a connection and apply a three-statement schema      23.4 us
+    sqlite3_prepare_v2 of a SELECT with a WHERE and an ORDER   1.33 us
+
+The second one was 6.9 microseconds first, and the cause is worth the sentence.
+Whether a column's table is `STRICT` is a query, `pragma_table_list`, and a
+statement asks it once per column; preparing that query per column is 5.5 of
+those 6.9. It is prepared once per connection now and its answers are memoised,
+a program having few tables and asking about them constantly. Nothing about the
+answers changed, and a per-statement cost that is five times the statement is
+the kind of thing that reads as "compiling got slower" a year later.
+
+### The measurement, and the prediction it corrects
+
+`benchmarks/sqlite/run.sh` has a fourth column now, the same statement over a
+`STRICT` table, and both `all` columns walk the table twenty times inside the
+program: one pass over a hundred thousand rows is about five milliseconds and
+`Date.now()` ticks in whole ones, so the two columns used to differ by less
+than the quantisation. Nine runs, ns/row:
+
+    engine       select all   strict all
+    C                    28           30
+    tsllvm               52           47
+    node                329          318
+    bun                 142          138
+
+The gap over the floor goes from 24 nanoseconds a row to 17. `STRICT` is 2
+ns/row dearer in C because `t` declares an `INTEGER PRIMARY KEY` and reads its
+`id` off the rowid where `s` stores one.
+
+Per cell, minimum of nine runs of twenty passes over a hundred thousand rows:
+
+                        five-member cell    narrowed
+    one column                      22.0        19.5
+    two columns                     32.0        26.0
+    three columns                   54.0        45.0
+
+**So a narrowed cell is worth 3.0 nanoseconds, not the 11.5 predicted above.**
+That prediction came of reading the 11.5 between a one-cell and a two-cell row
+as the dispatch, and most of it is the record's second field and the store into
+it, which a known type does not remove. What it does remove is a
+`sqlite3_column_type` call and the eight bytes `SumSlot::Box` puts a number in,
+and against a bump allocator and a perfectly predicted five-way chain those
+come to three.
+
+Worth having and not worth what the third of this file that argued for it cost.
+**The names are the prize and always were**: 237 nanoseconds to 70 on the
+statement everyone writes first, for no type information whatever.
+
+### `tsc` cannot type a narrowed row, and that is written down
+
+`@types/node` types every column as `SQLOutputValue`, which is
+`null | number | bigint | string | Uint8Array`, because a declaration cannot say
+that `score` was declared `REAL NOT NULL` in a `STRICT` table.
+`examples/conformance/sqlite_strict.ts` declares `tsc-diverges: TS2365 TS2339
+TS18048 TS18049` and those are one cause: the arithmetic, the string method and
+the two absent cases. Both engines run every line of it, so what this diverges
+from is what a `.d.ts` can say rather than what node does, and it is the same
+property sqlx's macros have.
+
+A program written without it is unaffected. `sqlite_schema.ts` is clean under
+`tsc --strict` and gets every name and every narrowed *read*; only reaching for
+the narrowed *type* is a program `tsc` will not take.
 
 ## Item 2: the question it answers
 
@@ -614,11 +810,21 @@ interface that module does not declare, is refused naming which.
 
 ## What is left, for whoever picks this up
 
-**Item 1 is the work.** It is decided and measured above and none of it is
-written: the compiler does not link sqlite, `SQLITE_DEFINES` has not moved to a
-file `build.rs` can `include!`, and no statement is prepared while compiling.
-Start at **The build change**, which is the expensive half and the one that
-decides whether the rest is a day or a week.
+**Item 1's second schema source is what is left of it.** The program's own
+`CREATE TABLE` is built and is the only source: a `.sql` file named in
+`tsconfig.json` is the second, for a database the program does not create, and
+a `.db` on disk is read only where that key names one. `src/loader.rs::tsconfig_types`
+already opens that file and walks its `extends` chain, so it is a key rather
+than a mechanism, and `src/infer/sql.rs::apply_sql` is where a session would
+take its statements from instead. What it needs deciding first is the key's
+name: `tsc` reports an unknown top-level key, and every example here is held to
+`tsc --strict`.
+
+**The three shapes item 1 declines are each a sentence and none is a gap.** A
+database the program did not create, a connection whose name leaves
+`db.member(...)`, and a statement whose text was not written out: each keeps
+what it had before, which is names from the token walk where it can read them
+and node's record where it cannot.
 
 **Item 2 is built and three things about it are deliberate refusals**, each
 named where a program hits it: an optional computed property, an accessor that
@@ -674,9 +880,10 @@ just ready        # everything, once, on the final state
 ```
 
 `./benchmarks/sqlite/run.sh` prints the C floor beside every engine and is
-where item 1's number goes. `examples/types/merge_*.ts` is item 2's, and
-`just types` fails in both directions: a refusal that stops firing is a line to
-delete rather than a silent pass.
+where item 1's number is. `examples/types/sql_*.ts` are its refusals and
+`examples/conformance/sqlite_{schema,strict}.ts` are what it answers;
+`examples/types/merge_*.ts` is item 2's. `just types` fails in both directions:
+a refusal that stops firing is a line to delete rather than a silent pass.
 
 ## The traps
 
@@ -686,11 +893,30 @@ delete rather than a silent pass.
   backgrounded pipeline.
 - **A runtime `.c` change needs `cargo build`, not `just warm`.**
 - **A define that changes a vendored header has to reach every unit that
-  includes it.** `SQLITE_DEFINES` in `src/main.rs` is the one place they are
-  written and four things read it, including `runtime/tests/run.sh` with
-  `sed`. Adding a schema reader to the compiler means the *compiler* links
-  sqlite too, which it does not today: that is a build change, not a code
-  change, and `build.rs`'s header comment is where the argument lives.
+  includes it.** They are `sqlite_defines.rs` now and five things read it: the
+  amalgamation a program links, `runtime/sqlite.c`, `sqlcheck/build.rs`, and
+  `runtime/tests/run.sh` and `benchmarks/sqlite/run.sh` with grep. The
+  benchmark was a fourth hand-written copy until item 1 moved the list.
+- **The compiler forbids `unsafe` and a `forbid` cannot be lifted by an
+  `allow`.** Anything the compiler has to call through C is a crate of its
+  own; `sqlcheck` is the first and the pointers in it are all in its `.c`.
+- **A narrowed row's reader cannot be read off its type.** A `STRICT INTEGER`
+  and a `STRICT REAL` are both a `number` here and `sqlite3_column_int64` on a
+  float truncates it, so the reader is part of the layout's interning key. A
+  side table keyed on the shape would have answered one statement's readers for
+  another's row, and silently.
+- **A schema this compiler cannot see is worse than no schema at all.** Every
+  drop-out in `src/infer/sql.rs` is there because a table missing from the
+  compiler's copy is `no such table` about a program that runs, which is the
+  one failure mode this feature could have that is worse than not having it.
+- **A question asked per column is asked per column.** `pragma_table_list` is
+  what says whether a table is `STRICT`, and preparing it per column was 5.5 of
+  the 6.9 microseconds a two-column `SELECT` cost. It is one prepared statement
+  and a memo now, and 1.33.
+- **A measurement taken while a gate is running measures the gate.** The same
+  prepare read 17.5 microseconds with `just sanitize` on the box and 6.9
+  without, which is 2.5 times, and the number that mattered was the 5.5 inside
+  both.
 - **`ts_obj_dup` is not every type's dup.** A count lives where the type says:
   `rc::counting_ops` is the answer, and an interned string literal has no
   header at all.

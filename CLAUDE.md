@@ -17,12 +17,15 @@ ISO calendar, and what the time zone database under `ZonedDateTime` would take.
 built yet: it is what was measured before designing against it, including that
 ICU4X carries the time zone half as well as the locale half.
 
-`NEXT-EXTEND.md` is half a built area and half a research brief. Built: what a
-program may add to a surface this compiler laid out, which is TypeScript's four
+`NEXT-EXTEND.md` is two built areas that were one brief. What a program may add
+to a surface this compiler laid out, which is TypeScript's four
 declaration-merging forms over four targets, with `src/infer/extend.rs` the
-mechanism and `examples/types/merge_*` the gate. A brief still: SQL checked
-while compiling, the way sqlx does it, whose decision is written with its
-measurements and whose code is not.
+mechanism and `examples/types/merge_*` the gate. And SQL checked while
+compiling, the way sqlx does it without the server or the cache: `src/infer/sql.rs`
+prepares every statement a program writes out against the schema the program's
+own `CREATE TABLE` carries, and `sqlcheck/` is the sqlite it prepares them
+with. What is left of it is the second schema source, a `.sql` file named in
+`tsconfig.json`.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
@@ -193,6 +196,18 @@ gates for this and not `cargo build`.
 
 A type that carries another type, `Map<K, V>` or a stream of something, is not
 in that table and still costs an arm in each of the five.
+
+## The compiler forbids `unsafe`, so C it calls is a crate
+
+`unsafe_code = "forbid"` in `Cargo.toml`, and a `forbid` cannot be lifted by an
+`allow`. Anything the *compiler* has to call through C is therefore a workspace
+member of its own rather than a block: `sqlcheck` is the first and so far the
+only one, holding the sqlite that prepares a program's statements while it
+compiles. Every pointer stays in its `.c`, so what crosses into Rust is a
+length, a small integer and bytes copied into a buffer the caller owns.
+
+That is the compiler's own boundary and not the runtime's. `runtime/` is C the
+*program* links and has no Rust in it at all.
 
 ## WebAssembly is compiled, not interpreted
 

@@ -1809,6 +1809,52 @@ it. There is nothing here that could hold it longer, so the saving is not
 available; `just rc` and `just sanitize` are the gates that would have found
 it, and neither is `cargo build`.
 
+**The statement is prepared while the program compiles, by the same sqlite
+the program will link.** `sqlcheck/` compiles `runtime/vendor/sqlite/sqlite3.c`
+with `sqlite_defines.rs` into the compiler, and `src/infer/sql.rs` opens a
+`:memory:` connection per database the program opens, applies that program's
+own `CREATE TABLE`s to it, and prepares every statement written out in the
+source. A wrong table, a wrong column, a syntax error and an ambiguous column
+are compile errors carrying sqlite's own message and the byte
+`sqlite3_error_offset` points at, mapped back through the literal that wrote
+the text. It has to be the same sqlite: an answer from a different build is not
+an answer about the program that will run, which is the objection to
+`libsqlite3-sys` with `bundled` before any other one. 14.0 seconds once per
+object, and 2 MB on a 37.5 MB binary.
+
+**It is a crate because the compiler forbids `unsafe`.** A `forbid` cannot be
+lifted by an `allow`, and every pointer stays in `sqlcheck/sqlcheck.c`: what
+crosses is a length, a small integer and bytes copied into a buffer the caller
+owns. That is the division `runtime/` already makes, where C is held to its
+pointers by the warning set rather than hiding them behind a Rust block.
+
+**The schema is the program's own, and only where the program makes the
+database.** `new DatabaseSync(":memory:")` bound to a plain name whose every
+use is `db.member(...)`, with `CREATE` and `ALTER` applied in dependency order
+and everything else read past. A file on disk may hold tables no `CREATE` in
+the source mentions, and `no such table` about one of those is a compile error
+about a program that runs. So a connection that escapes the shape, one told to
+`deserialize` or `loadExtension`, and an `exec` whose argument was not written
+out each take their database out of the set, and what is left is what a program
+had before: names from the token walk where it can read them and node's record
+where it cannot.
+
+**Names for a statement the token walk cannot read is the prize, and the cell
+is not.** With the schema applied `sqlite3_column_name` answers for `SELECT *`,
+a compound select, a join and an unaliased expression alike, and each of those
+stops being node's hash table: 237 nanoseconds a row to 70. Narrowing the cell
+needs `STRICT`, which is the one thing that makes a declared type a promise
+rather than a comment, and it is worth 3.0 nanoseconds a cell rather than the
+11.5 that was predicted for it. `select all` against `strict all` over the same
+hundred thousand rows is 52 and 47 against a C floor of 28 and 30.
+
+**Which reader a row's field takes is part of the layout's interning key.** A
+`STRICT INTEGER` and a `STRICT REAL` are both a `number` here and
+`sqlite3_column_int64` on a float truncates it, so two rows with the same names
+and the same types and different readers are two layouts, which is the argument
+`null_proto` already makes. A side table keyed on the shape alone would have
+answered one statement's readers for another statement's row, silently.
+
 **What a call does before it binds is a field read and two predicted
 branches.** The reset is for the one case that owes one, which is a walk
 abandoned part way. The bindings are cleared only where the call writes fewer
