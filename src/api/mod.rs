@@ -262,6 +262,16 @@ pub trait Ret {
     /// What the method was called on, or `void` where it was called on
     /// nothing: a static and a module function have no receiver.
     fn recv(&self) -> &Ty;
+    /// The row sqlite described for the statement written at this call.
+    ///
+    /// The one question here whose answer comes from outside the program: the
+    /// compiler links sqlite, and a `db.prepare(...)` on a database the
+    /// program's own `CREATE TABLE` built has been prepared already, against
+    /// that schema, before this rule runs. `None` is a program with no schema
+    /// in its source, a database it did not make, or a statement whose text
+    /// was not written out, and each of those is answered by the token walk
+    /// below exactly as it was before.
+    fn sql_row(&mut self) -> Option<Ty>;
     /// What a `true` from the function at argument `n` proves about its first
     /// parameter, where that function declares a type predicate.
     ///

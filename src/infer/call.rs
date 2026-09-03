@@ -30,6 +30,10 @@ struct RetCtx<'x, 'a> {
     /// reason the names are: which of three places carries the guard depends
     /// on how the function was written, not on its type.
     proves: Vec<Option<Ty>>,
+    /// The call itself, for the one rule whose answer was computed before the
+    /// typecheck ran: a statement prepared while compiling is filed under the
+    /// `prepare` that wrote it.
+    at: Option<(crate::loader::FileId, Span)>,
 }
 
 /// The string an object literal writes at `key`, where it writes a literal one.
@@ -129,6 +133,10 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     }
     fn proves(&self, n: usize) -> Option<Ty> {
         self.proves.get(n).cloned().flatten()
+    }
+    fn sql_row(&mut self) -> Option<Ty> {
+        let (file, at) = self.at?;
+        self.inf.sql_row_ty(file, at)
     }
 }
 use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON, UNDEFINED_JSON};
@@ -1350,6 +1358,7 @@ impl<'a> Infer<'a> {
                     // listener is what that stream carries.
                     recv: recv.clone(),
                     proves: Vec::new(),
+                    at: None,
                 };
             crate::api::event::listener_ty(&mut cx, ev)
         };
@@ -3224,9 +3233,10 @@ impl<'a> Infer<'a> {
                     .map(|p| p.ty)
             })
             .collect();
+        let at = Some((self.file, c.span));
         let answer = {
             let mut cx =
-                RetCtx { inf: self, args, type_args, names, opts, recv: recv.clone(), proves };
+                RetCtx { inf: self, args, type_args, names, opts, recv: recv.clone(), proves, at };
             rule(&mut cx)
         };
         Some(match answer {
@@ -3252,6 +3262,7 @@ impl<'a> Infer<'a> {
             opts: Vec::new(),
             recv: Ty::Void,
             proves: Vec::new(),
+            at: None,
         };
         crate::api::record::ty(&mut cx, name).ok()
     }
@@ -3273,6 +3284,7 @@ impl<'a> Infer<'a> {
                 opts: Vec::new(),
                 recv: Ty::Void,
                 proves: Vec::new(),
+                at: None,
             };
             rule(&mut cx)
         };

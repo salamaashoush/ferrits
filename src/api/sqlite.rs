@@ -36,9 +36,19 @@ pub fn output_members() -> Vec<Ty> {
     ]
 }
 
-/// The row a statement answers, given the cell type: node's own record where
-/// the column list could not be read, and a laid-out one where it could.
+/// The row a statement answers.
+///
+/// Three answers, in the order they are asked for. sqlite's own, where the
+/// program carries a schema for the database this was prepared on: it has the
+/// names for every statement that prepares at all, `SELECT *` and a join
+/// included, and the type of a column of a `STRICT` table. Then the token walk
+/// below, which reads a written-out column list and knows no schema and no
+/// types. Then node's record, which is a hash table and a
+/// `sqlite3_column_name` per cell.
 pub fn row_of(r: &mut dyn Ret, sql: Option<&str>) -> Ty {
+    if let Some(row) = r.sql_row() {
+        return row;
+    }
     let cell = r.intern_sum(output_members());
     let Some(names) = sql.and_then(result_columns) else {
         return Ty::Dict(Box::new(cell));
@@ -234,6 +244,26 @@ fn is_keyword(w: &str) -> bool {
     ]
     .iter()
     .any(|k| w.eq_ignore_ascii_case(k))
+}
+
+/// Every bare word of a statement, outside its string literals and its
+/// comments, or `None` for a text this cannot read that far.
+///
+/// What reads it is the decision about what may be narrowed: a compound select
+/// answers one set of columns out of two arms and `sqlite3_column_decltype`
+/// describes the first, and the right side of an outer join reads
+/// `SQLITE_NULL` however its column was declared. Both are a keyword in the
+/// text and neither is anything the column metadata says.
+pub fn words(sql: &str) -> Option<Vec<String>> {
+    Some(
+        tokens(sql)?
+            .into_iter()
+            .filter_map(|t| match t {
+                Tok::Word(w) => Some(w),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, PartialEq)]

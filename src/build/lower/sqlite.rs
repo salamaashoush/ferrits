@@ -15,6 +15,7 @@
 
 use super::super::*;
 use super::Cx;
+use crate::infer::Cell;
 
 /// `sqlite3_column_type`'s answers, which `runtime/sqlite.c` passes straight
 /// through.
@@ -22,6 +23,7 @@ const INTEGER: i64 = 1;
 const FLOAT: i64 = 2;
 const TEXT: i64 = 3;
 const BLOB: i64 = 4;
+const NULL: i64 = 5;
 
 /// The statement a member was called on, and the row it answers.
 fn stmt_of<'a>(b: &Builder<'a>, cx: &Cx<'a>) -> R<(Operand, Ty)> {
@@ -226,19 +228,37 @@ pub fn bigint_flag<'a>(b: &mut Builder<'a>, stmt: &Operand) -> Operand {
     b.into_temp(rv, Ty::Bool, Repr::Int)
 }
 
-/// One cell, as the union a column holds.
+/// The one `sqlite3_column_*` a column of a `STRICT` table takes, or `None`
+/// where nothing was guaranteed and the five-member union is the answer.
+fn narrow_reader(kind: Cell) -> Option<(&'static str, Ty)> {
+    match kind {
+        Cell::Any => None,
+        Cell::Int => Some(("ts_sqlite_col_int", Ty::Num)),
+        Cell::Real => Some(("ts_sqlite_col_double", Ty::Num)),
+        Cell::Text => Some(("ts_sqlite_col_text", Ty::Str)),
+        Cell::Blob => Some(("ts_sqlite_col_blob", Ty::TypedArray(crate::ty::Prim::U8))),
+    }
+}
+
+/// One cell, by whichever of the two the column is.
 ///
-/// `sqlite3_column_type` and then the reader its answer names, both emitted.
-/// The five arms each widen into the union through the ordinary conversion, so
-/// the tag is the one `ty::sum_slots` chose and a program narrowing the value
-/// with `typeof` reads it back the way it reads back every other union here.
+/// A column of a `STRICT` table has a type sqlite enforces at every write, so
+/// the reader is settled while compiling and there is no tag on the value and
+/// no box under it. Every other column is the five-member union, which is a
+/// `sqlite3_column_type` and the compare chain behind it: 3.0 of the 22.0
+/// nanoseconds a cell costs, measured, which is what a declared type removes
+/// where it is a guarantee rather than a comment.
 fn read_cell<'a>(
     b: &mut Builder<'a>,
     stmt: &Operand,
     at: Operand,
     cell: &Ty,
+    kind: Cell,
     bigints: &Operand,
 ) -> R<Operand> {
+    if let Some(reader) = narrow_reader(kind) {
+        return read_narrow(b, stmt, at, cell, kind, reader, bigints);
+    }
     let out = b.temp(cell.clone(), Repr::F64);
     let kind = b.rt_call(
         "ts_sqlite_col_type",
@@ -308,6 +328,80 @@ fn read_cell<'a>(
     Ok(Operand::Copy(Place::Local(out)))
 }
 
+/// One cell of a column whose type sqlite guarantees.
+///
+/// No `sqlite3_column_type` and no compare chain: which reader this is was
+/// settled where the statement was prepared. A column that still admits `null`
+/// pays one test for it, which is the only question a `STRICT` table leaves
+/// open, and `null` is where the union it is not was going anyway.
+fn read_narrow<'a>(
+    b: &mut Builder<'a>,
+    stmt: &Operand,
+    at: Operand,
+    want: &Ty,
+    kind: Cell,
+    (helper, ty): (&'static str, Ty),
+    bigints: &Operand,
+) -> R<Operand> {
+    let out = b.temp(want.clone(), Repr::F64);
+    let join = b.fresh();
+    if want.nullish().is_some() {
+        let got = b.rt_call(
+            "ts_sqlite_col_type",
+            vec![stmt.clone(), at.clone()],
+            Ty::Num,
+            Repr::Int,
+        );
+        let got = b.into_temp(got, Ty::Num, Repr::Int);
+        let cond = b.into_temp(
+            RValue::Binary(BinOp::Eq, got, Operand::Const(Const::Int(NULL))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let absent = b.fresh();
+        let present = b.fresh();
+        b.terminate(Term::If { cond, then: absent, else_: present });
+        b.start(absent);
+        let (rv, _, _) = b.convert(
+            RValue::Use(Operand::Const(Const::Null)),
+            Ty::Null,
+            Repr::F64,
+            want,
+            Repr::F64,
+        );
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join));
+        b.start(present);
+    }
+    // An `INTEGER` is a `number` or a `bigint` wherever `setReadBigInts` can
+    // be reached, which is what the row's union says and what this branch is.
+    // A program that never writes the name has a `number` here and no branch:
+    // the flag it would read is one no call can set.
+    if kind == Cell::Int && matches!(want.inner(), Ty::Sum(_)) {
+        let wide = b.fresh();
+        let plain = b.fresh();
+        b.terminate(Term::If { cond: bigints.clone(), then: wide, else_: plain });
+        b.start(wide);
+        let rv = b.rt_call(
+            "ts_sqlite_col_bigint",
+            vec![stmt.clone(), at.clone()],
+            Ty::BigInt,
+            Repr::F64,
+        );
+        let (rv, _, _) = b.convert(rv, Ty::BigInt, Repr::F64, want, Repr::F64);
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join));
+        b.start(plain);
+    }
+    let rv = b.rt_call(helper, vec![stmt.clone(), at], ty.clone(), Repr::F64);
+    let (rv, _, _) = b.convert(rv, ty, Repr::F64, want, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out), rv));
+    b.terminate(Term::Goto(join));
+
+    b.start(join);
+    Ok(Operand::Copy(Place::Local(out)))
+}
+
 /// The whole row, once stepped.
 ///
 /// For a laid-out row this is `n` cell reads and one `Object`, which is one
@@ -329,7 +423,10 @@ pub fn read_row<'a>(
                 return err(b.file, span, "a row has no layout");
             };
             let (names, fields) = (sh.keys, sh.fields);
-            let cell = fields.first().map_or(Ty::Unknown, |f| f.ty.clone());
+            // Which reader each field takes, in the layout's own order, for a
+            // row sqlite described. Empty for every other row, where the cell
+            // is the five-member union and one reader answers all of them.
+            let cells = b.a.sql_cells.get(shape).cloned().unwrap_or_default();
             // The layout is alphabetical and the statement answers in the
             // order the columns were written, so the cell read at position `i`
             // is stored in the slot the sorted name list gives it. Getting
@@ -338,10 +435,12 @@ pub fn read_row<'a>(
             let mut slots: Vec<Option<Operand>> = vec![None; fields.len()];
             for (col, name) in names.iter().enumerate() {
                 let at = Operand::Const(Const::F64((col as f64).to_bits()));
-                let value = read_cell(b, stmt, at, &cell, bigints)?;
                 let Some(slot) = fields.iter().position(|f| &f.name == name) else {
                     return err(b.file, span, "a result column has no field in its row");
                 };
+                let want = fields[slot].ty.clone();
+                let kind = cells.get(slot).copied().unwrap_or(Cell::Any);
+                let value = read_cell(b, stmt, at, &want, kind, bigints)?;
                 slots[slot] = Some(value);
             }
             let mut items = Vec::with_capacity(slots.len());
@@ -405,7 +504,7 @@ pub fn read_row<'a>(
                 Repr::F64,
             );
             let name = b.into_temp(name, Ty::Str, Repr::F64);
-            let value = read_cell(b, stmt, at, &cell, bigints)?;
+            let value = read_cell(b, stmt, at, &cell, Cell::Any, bigints)?;
             b.dict_set(row.clone(), name, value, &cell);
             let next = b.into_temp(
                 RValue::Binary(

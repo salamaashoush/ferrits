@@ -3010,7 +3010,7 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, false, false)
+        self.intern_layout(fields, false, false, Vec::new())
     }
 
     /// The same, for a layout standing for an object made without a
@@ -3019,19 +3019,52 @@ impl<'a> Infer<'a> {
     /// literal that happens to have those fields print differently, and one
     /// layout cannot print two ways.
     pub(super) fn intern_row(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, false, true)
+        self.intern_layout(fields, false, true, Vec::new())
+    }
+
+    /// The same, for a row whose cells sqlite described.
+    ///
+    /// Which reader a field takes is part of the key rather than beside it: a
+    /// `STRICT INTEGER` column and a `STRICT REAL` column are both a `number`
+    /// here, and `sqlite3_column_int64` on a float truncates it, so two rows
+    /// with the same names and the same types and different readers have to be
+    /// two layouts. It is the argument `null_proto` already makes one step
+    /// further down.
+    pub(super) fn intern_sql_row(
+        &mut self,
+        fields: Vec<Field>,
+        cells: Vec<crate::infer::Cell>,
+    ) -> u32 {
+        self.intern_layout(fields, false, true, cells)
     }
 
     /// The same, for a type every member of which was written as a method.
     /// Interned apart from the layout with the same field types, which is what
     /// keeps a record of function-typed properties a record.
     pub(super) fn intern_iface(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, true, false)
+        self.intern_layout(fields, true, false, Vec::new())
     }
 
-    fn intern_layout(&mut self, mut fields: Vec<Field>, iface: bool, null_proto: bool) -> u32 {
+    fn intern_layout(
+        &mut self,
+        fields: Vec<Field>,
+        iface: bool,
+        null_proto: bool,
+        cells: Vec<crate::infer::Cell>,
+    ) -> u32 {
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
-        fields.sort_by(layout_cmp);
+        // The cells travel with the fields through the sort, so what is
+        // recorded is in the layout's own order and a statement that writes
+        // its columns the other way round reaches the same answer.
+        let described = !cells.is_empty() && cells.len() == fields.len();
+        let mut pairs: Vec<(Field, crate::infer::Cell)> = if described {
+            fields.into_iter().zip(cells).collect()
+        } else {
+            fields.into_iter().map(|f| (f, crate::infer::Cell::Any)).collect()
+        };
+        pairs.sort_by(|a, b| layout_cmp(&a.0, &b.0));
+        let cells: Vec<crate::infer::Cell> = pairs.iter().map(|p| p.1).collect();
+        let fields: Vec<Field> = pairs.into_iter().map(|p| p.0).collect();
         let mark = if iface {
             "!"
         } else if null_proto {
@@ -3039,8 +3072,11 @@ impl<'a> Infer<'a> {
         } else {
             ""
         };
-        let key: Vec<(String, Ty)> =
-            fields.iter().map(|f| (format!("{mark}{}", f.name), f.ty.clone())).collect();
+        let key: Vec<(String, Ty)> = fields
+            .iter()
+            .zip(&cells)
+            .map(|(f, c)| (format!("{mark}{}{}", cell_mark(*c), f.name), f.ty.clone()))
+            .collect();
         if let Some(i) = self.shape_intern.get(&key) {
             let sh = &mut self.a.shapes[*i as usize];
             match merge_keys(&sh.keys, &keys) {
@@ -3060,6 +3096,9 @@ impl<'a> Infer<'a> {
             null_proto,
         });
         self.shape_intern.insert(key, idx);
+        if described {
+            self.a.sql_cells.insert(idx, cells);
+        }
         idx
     }
 
@@ -6321,6 +6360,20 @@ fn js_key_order(names: Vec<String>) -> Vec<String> {
 /// A layout's fields in the order the layout rule puts them.
 pub(super) fn sort_layout(fields: &mut [Field]) {
     fields.sort_by(layout_cmp);
+}
+
+/// How a row's reader is spelled in the interning key.
+///
+/// Empty for the cell every other layout has, so a shape that has nothing to
+/// do with sqlite keys exactly as it always did.
+fn cell_mark(c: crate::infer::Cell) -> &'static str {
+    match c {
+        crate::infer::Cell::Any => "",
+        crate::infer::Cell::Int => "i:",
+        crate::infer::Cell::Real => "r:",
+        crate::infer::Cell::Text => "t:",
+        crate::infer::Cell::Blob => "b:",
+    }
 }
 
 fn layout_cmp(a: &Field, b: &Field) -> std::cmp::Ordering {

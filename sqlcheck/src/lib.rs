@@ -316,6 +316,35 @@ mod tests {
         assert!(db.apply("CREATE TABLE t (other TEXT)").is_err());
     }
 
+    /// What the whole of this costs a compile, which is the number the
+    /// decision to prepare every statement every time rather than cache one
+    /// was made against. Printed rather than asserted: a threshold here would
+    /// fail on a loaded machine and say nothing.
+    #[test]
+    fn what_it_costs() {
+        let rounds = 1000;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            let mut s = Session::open().expect("a connection");
+            s.apply(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v REAL, s TEXT);
+                 CREATE TABLE s (id INTEGER, name TEXT);
+                 CREATE INDEX t_v ON t (v);",
+            )
+            .expect("the schema");
+        }
+        let open = start.elapsed() / rounds;
+
+        let mut db = schema();
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            db.prepare("SELECT id, v FROM t WHERE s = ?1 ORDER BY v").expect("prepared");
+        }
+        let one = start.elapsed() / rounds;
+        println!("open and apply a three-statement schema: {open:?}");
+        println!("prepare a SELECT with a WHERE and an ORDER: {one:?}");
+    }
+
     /// A statement naming a function the program registers prepares.
     #[test]
     fn a_registered_function_exists() {

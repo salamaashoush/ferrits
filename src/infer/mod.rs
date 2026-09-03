@@ -38,6 +38,7 @@ mod repr;
 mod bce;
 mod escape;
 mod closure;
+mod sql;
 pub mod extend;
 mod fill;
 use fill::Empty;
@@ -47,6 +48,7 @@ use fill::Empty;
 pub use call::compression_format;
 pub use closure::LamBody;
 pub use call::{written_name, written_prop};
+pub use sql::{Cell, SqlColumn};
 pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, field_name, symbol_spelling, well_known_symbol, is_integral, is_param_property, prop_name, symbolic};
 pub use expr::MATH_INTEGRAL;
 
@@ -704,6 +706,29 @@ pub struct Analysis {
     pub tuple_shape: HashMap<Vec<Ty>, u32>,
     /// Structural object layouts, indexed by `Ty::Shape`.
     pub shapes: Vec<Shape>,
+    /// What sqlite said the result columns of a `db.prepare(...)` are, by the
+    /// file and the call that wrote it.
+    ///
+    /// Filled by a pass before the typecheck, because `prepare`'s result *is*
+    /// its row: the schema has to be whole before the first statement is
+    /// typed, and the `exec` that creates a table is regularly in another file.
+    pub sql_rows: HashMap<(FileId, u32), Vec<SqlColumn>>,
+    /// Which reader each field of a row of a `SELECT` takes, in the layout's
+    /// own field order.
+    ///
+    /// It cannot be read off the field's type: a `STRICT INTEGER` and a
+    /// `STRICT REAL` are both a `number` here and `sqlite3_column_int64` on a
+    /// float truncates it. `intern_sql_row` folds the reader into the
+    /// interning key for the same reason, so two rows that read differently
+    /// are two layouts.
+    pub sql_cells: HashMap<u32, Vec<Cell>>,
+    /// Whether any file in the program so much as writes `setReadBigInts`.
+    ///
+    /// Which of `number` and `bigint` an `INTEGER` is, is a run-time question
+    /// wherever that call can be reached, and the cell union names both for
+    /// exactly that reason. A program that never writes the name cannot reach
+    /// the flag.
+    pub sql_bigints: bool,
     /// Discriminated unions, indexed by `Ty::Union`.
     pub unions: Vec<UnionInfo>,
     /// The types this program puts in a described `unknown` box, sorted.
@@ -1905,6 +1930,14 @@ fn analyze_once<'a>(
         *boxed_out = inf.boxed.borrow().iter().cloned().collect();
         return Err(inf.errors);
     }
+
+    // Every statement the program writes out, prepared by sqlite against the
+    // schema the program's own source carries. Before the typecheck rather
+    // than inside it: `prepare`'s result *is* its row, so the schema has to be
+    // whole before the first statement is typed. After the checkpoint above,
+    // so that a program whose imports do not bind is told that first.
+    inf.a.sql_bigints = inf.reads_bigints();
+    inf.check_sql();
 
     // Pass 0: prove which array accesses are in range. This is purely
     // syntactic, and it has to run first because whether `a[i]` has type `T`

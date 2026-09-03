@@ -319,6 +319,9 @@ pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event, recv: &Ty) -> Ty
         fn fields_of(&self, _: u32) -> Vec<crate::infer::Field> { Vec::new() }
         fn keys_of(&self, _: u32) -> Vec<String> { Vec::new() }
         fn has_class(&self, _: &str) -> bool { false }
+        // The checker has run, so a statement's row is settled and nothing an
+        // event listener takes is one.
+        fn sql_row(&mut self) -> Option<Ty> { None }
         fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32 {
             // Not an interning at all: the checker made this shape and the id
             // it gave it is the one the value carries.
