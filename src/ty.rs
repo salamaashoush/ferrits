@@ -647,6 +647,12 @@ pub enum Prim {
     U16,
     I32,
     U32,
+    /// Binary16, which is ES2025's `Float16Array`. Two bytes in the payload
+    /// and a `number` once loaded, like every other float width; what is its
+    /// own is that no scalar type in the language is this narrow, so the load
+    /// widens and the store rounds, both to nearest even, which is what
+    /// `Math.f16round` answers for the same value.
+    F16,
     F32,
     F64,
     /// The `BigInt64Array` pair, whose element is a `bigint` and not a
@@ -660,7 +666,7 @@ impl Prim {
     /// Every width, so nothing that has to cover all of them keeps a second
     /// list that can fall behind this one. `DataView` and the surface table
     /// both walk it.
-    pub const ALL: [Prim; 12] = [
+    pub const ALL: [Prim; 13] = [
         Prim::I8,
         Prim::U8,
         Prim::U8C,
@@ -669,6 +675,7 @@ impl Prim {
         Prim::U16,
         Prim::I32,
         Prim::U32,
+        Prim::F16,
         Prim::F32,
         Prim::F64,
         Prim::I64,
@@ -682,6 +689,7 @@ impl Prim {
             Prim::I8 | Prim::U8 | Prim::U8C | Prim::U8B => "i8",
             Prim::I16 | Prim::U16 => "i16",
             Prim::I32 | Prim::U32 => "i32",
+            Prim::F16 => "half",
             Prim::F32 => "float",
             Prim::F64 => "double",
             Prim::I64 | Prim::U64 => "i64",
@@ -691,7 +699,7 @@ impl Prim {
     pub fn size(self) -> i64 {
         match self {
             Prim::I8 | Prim::U8 | Prim::U8C | Prim::U8B => 1,
-            Prim::I16 | Prim::U16 => 2,
+            Prim::I16 | Prim::U16 | Prim::F16 => 2,
             Prim::I32 | Prim::U32 | Prim::F32 => 4,
             Prim::F64 | Prim::I64 | Prim::U64 => 8,
         }
@@ -707,6 +715,7 @@ impl Prim {
             Prim::U16 => "Uint16Array",
             Prim::I32 => "Int32Array",
             Prim::U32 => "Uint32Array",
+            Prim::F16 => "Float16Array",
             Prim::F32 => "Float32Array",
             Prim::F64 => "Float64Array",
             Prim::I64 => "BigInt64Array",
@@ -751,13 +760,14 @@ impl Prim {
             Prim::F64 => 8,
             Prim::I64 => 9,
             Prim::U64 => 10,
+            Prim::F16 => 12,
         }
     }
 
     /// Whether the payload holds a float. What a load does either side of this
     /// is not the same instruction, so it is a question and not a size.
     pub fn is_float(self) -> bool {
-        matches!(self, Prim::F32 | Prim::F64)
+        matches!(self, Prim::F16 | Prim::F32 | Prim::F64)
     }
 
     /// Whether a load sign-extends. False for every float width, which

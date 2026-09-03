@@ -353,6 +353,7 @@ static int64_t prim_size(TsPrim p) {
       return 1;
     case TS_P_I16:
     case TS_P_U16:
+    case TS_P_F16:
       return 2;
     case TS_P_I32:
     case TS_P_U32:
@@ -467,6 +468,8 @@ double ts_view_get(TsArray *a, double offset, int64_t width, int32_t little) {
       return (int16_t)bits;
     case TS_P_I32:
       return (int32_t)bits;
+    case TS_P_F16:
+      return tsi_f16_load((uint16_t)bits);
     case TS_P_F32: {
       uint32_t u = (uint32_t)bits;
       float f;
@@ -516,6 +519,9 @@ void ts_view_set(TsArray *a, double offset, double value, int64_t width, int32_t
   int64_t at = view_at(a, offset, n);
   uint64_t bits;
   switch (p) {
+    case TS_P_F16:
+      bits = tsi_f16_store(value);
+      break;
     case TS_P_F32: {
       float f = (float)value;
       uint32_t u;

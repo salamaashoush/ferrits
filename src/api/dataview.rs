@@ -76,11 +76,11 @@ members! {
         opt2 setBigUint64(Num, BigInt, Bool) -> Void =
             Lower::Rt("ts_view_set_big", &[Recv, At(0), At(1), Const(I(10)), AtOr(2, B(false))]);
     
-        // `Float16Array` does not exist here, and these are its width read
-        // through a view. A type costs five arms rather than one row, which
-        // `CLAUDE.md` sets out, so the pair waits on that one type rather than
-        // on anything about views.
-        opt1 getFloat16(Num, Bool) -> Num = Lower::Todo;
-        opt2 setFloat16(Num, Num, Bool) -> Void = Lower::Todo;
+        // Binary16 read through a view, which is the same helper every other
+        // width goes through and the same tag `Float16Array` carries.
+        opt1 getFloat16(Num, Bool) -> Num =
+            Lower::Rt("ts_view_get", &[Recv, At(0), Const(I(12)), AtOr(1, B(false))]);
+        opt2 setFloat16(Num, Num, Bool) -> Void =
+            Lower::Rt("ts_view_set", &[Recv, At(0), At(1), Const(I(12)), AtOr(2, B(false))]);
 }
 }

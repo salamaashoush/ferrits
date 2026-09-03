@@ -91,6 +91,11 @@ void tsi_prim_store(char *at, TsPrim p, double v) {
       memcpy(at, &x, sizeof x);
       return;
     }
+    case TS_P_F16: {
+      uint16_t x = tsi_f16_store(v);
+      memcpy(at, &x, sizeof x);
+      return;
+    }
     case TS_P_F32: {
       float x = (float)v;
       memcpy(at, &x, sizeof x);
@@ -147,6 +152,11 @@ double tsi_prim_load(const char *at, TsPrim p) {
       uint32_t x;
       memcpy(&x, at, sizeof x);
       return x;
+    }
+    case TS_P_F16: {
+      uint16_t x;
+      memcpy(&x, at, sizeof x);
+      return tsi_f16_load(x);
     }
     case TS_P_F32: {
       float x;

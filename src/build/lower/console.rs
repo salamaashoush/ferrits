@@ -1256,6 +1256,7 @@ impl<'a> Builder<'a> {
             "isUint8ClampedArray" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::U8C)),
             "isUint16Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::U16)),
             "isUint32Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::U32)),
+            "isFloat16Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::F16)),
             "isFloat32Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::F32)),
             "isFloat64Array" => matches!(ty.inner(), T::TypedArray(crate::ty::Prim::F64)),
             // No type here is one of these, so the answer is `false` rather

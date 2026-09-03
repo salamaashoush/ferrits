@@ -198,14 +198,18 @@ them is the shape of the work rather than the member count. Do not let it
 swallow a session. It probably wants an area file of its own, and this file
 saying so is not the same as starting one.
 
-**6. `Float16Array`, which is the last ES2025 straggler.** `Promise.try` and
-`Iterator.from` are built. This one does not exist as a type here, which takes
-`DataView.prototype.getFloat16` and `setFloat16` with it, and `CLAUDE.md` is
-explicit that a new builtin type costs five arms rather than one row:
-`ty::BUILTINS`, the `src/ty.rs` variant, the `t!` arm, `Display` and
-`mir::rc_managed`, two of which are exhaustive matches on purpose. It is the
-cheapest of the types left and so the one to do first if the nine Temporal
-classes look daunting.
+**6. `Float16Array`, which is built and was the last ES2025 straggler.** Not a
+type after all: every typed array here is `Ty::TypedArray(Prim)` and a width is
+a row in `Prim` with its arms, so what this cost was the variant, its size, its
+LLVM type and its runtime tag rather than the five a builtin type takes.
+`DataView.prototype.getFloat16` and `setFloat16` are the same helper every
+other width goes through with the same tag.
+
+What is its own is that no scalar type in the language is that narrow: a load
+widens and a store rounds, both to nearest even, which is what `Math.f16round`
+already answered for the same value. `runtime/rt.h` carries the conversion
+pair, using `_Float16` where the compiler has it and the bit arithmetic where
+it does not, which is the shape `Math.f16round` was already written in.
 
 **7. Then whatever the ledger counts.** Order that from `es/LEDGER.md` rather
 than from this file, and read the buckets rather than the total. What is left
@@ -333,8 +337,10 @@ class the runtime raises rather than a `throw` names had no described id, so
 including what will not be built this session. A member that refuses by name is
 the contract working; a member nobody declared is the contract broken.
 
-**A new builtin type costs five arms, not one row.** `Float16Array`,
-`DisposableStack` and every Temporal class are types. Two of the five are
+**A new builtin type costs five arms, not one row.** `DisposableStack` and
+every Temporal class are types. `Float16Array` looked like one and was not: a
+typed array is `Ty::TypedArray(Prim)`, so a width is a row in `Prim` and its
+arms, which is worth asking before counting the five. Two of the five are
 exhaustive matches, which is deliberate: the compiler refuses to build until
 both are there, and `just rc` and `just sanitize` are the gates for it rather
 than `cargo build`.

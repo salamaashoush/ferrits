@@ -781,6 +781,37 @@ impl<'a> Builder<'a> {
                                     self.runtime_array(el, "Array.from", m.span)?;
                                     self.rt_call("ts_map_keys", vec![o], ty.clone(), repr)
                                 }
+                                // A typed array's payload is its width and an
+                                // ordinary array's is a `number`, so this is a
+                                // copy element by element rather than a
+                                // snapshot: the load widens where the store
+                                // does not.
+                                Ty::TypedArray(p) => {
+                                    let elem = p.elem_ty();
+                                    self.runtime_array(&elem, "Array.from", m.span)?;
+                                    let er = self.elem_r(&elem);
+                                    let (size, _) = elem.layout(er);
+                                    let seed = self.rt_call(
+                                        "ts_array_new",
+                                        vec![
+                                            Operand::Const(Const::Int(size as i64)),
+                                            Operand::Const(Const::Int(0)),
+                                            elem_ops_operand(&elem),
+                                        ],
+                                        ty.clone(),
+                                        Repr::F64,
+                                    );
+                                    let out = self.into_temp(seed, ty.clone(), Repr::F64);
+                                    let Some(dst) = out.local() else {
+                                        return err(
+                                            self.file,
+                                            m.span,
+                                            "`Array.from` needs its answer in a local",
+                                        );
+                                    };
+                                    self.append_all(dst, o, &elem, er, m.span)?;
+                                    RValue::Use(out)
+                                }
                                 other => {
                                     return err(self.file, 
                                         m.span,

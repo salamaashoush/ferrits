@@ -83,6 +83,16 @@ f32[2] = -1e40;
 f32[3] = NaN;
 console.log("f32   ", [...f32].join(" "));
 
+// The narrowest width, whose precision is eleven significant bits: what a
+// store rounds to and a load widens back from is the double nearest the half
+// nearest the value, which `Math.f16round` answers on its own.
+const f16 = new Float16Array(4);
+f16[0] = 0.1;
+f16[1] = 1e10;
+f16[2] = -1e10;
+f16[3] = NaN;
+console.log("f16   ", [...f16].join(" "));
+
 const f64 = new Float64Array(3);
 f64[0] = 0.1;
 f64[1] = 3.7;
@@ -94,6 +104,7 @@ console.log("fill8 ", [...new Int8Array(2).fill(255)].join(" "));
 console.log("fill8c", [...new Uint8ClampedArray(2).fill(3.5)].join(" "));
 console.log("fill16", [...new Int16Array(2).fill(70000)].join(" "));
 console.log("fill32", [...new Uint32Array(2).fill(-1)].join(" "));
+console.log("fillf1", [...new Float16Array(2).fill(0.1)].join(" "));
 console.log("fillf3", [...new Float32Array(2).fill(0.1)].join(" "));
 console.log("fillf6", [...new Float64Array(2).fill(3.7)].join(" "));
 

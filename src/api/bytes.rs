@@ -74,6 +74,13 @@ members! {
             Lower::Custom(crate::build::lower::bytes::static_from);
         prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(4));
     }
+    "Float16Array" {
+        opt1 from([Num], _) -> (Prim<F16>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<F16>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(2));
+    }
     "Float32Array" {
         opt1 from([Num], _) -> (Prim<F32>) =
             Lower::Custom(crate::build::lower::bytes::static_from);

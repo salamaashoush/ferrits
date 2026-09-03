@@ -540,7 +540,80 @@ typedef enum TsPrim {
   // Node's `Buffer`, which is a byte in every way a payload cares about and a
   // surface of its own to the type checker.
   TS_P_U8B = 11,
+  // Binary16, whose two bytes no scalar type in the language is as narrow as:
+  // a load widens and a store rounds, both to nearest even.
+  TS_P_F16 = 12,
 } TsPrim;
+
+// One binary16 either way, which is the pair every width above gets from a
+// cast and this one cannot: `_Float16` is a C23 type the compiler may not
+// have, and `Math.f16round` already carries the fallback for the same reason.
+static inline double tsi_f16_load(uint16_t bits) {
+#if defined(__FLT16_MAX__) && !defined(__STDC_NO_FLOAT16__)
+  _Float16 h;
+  memcpy(&h, &bits, sizeof h);
+  return (double)h;
+#else
+  // Widening is exact, so this is bit arithmetic rather than rounding: the
+  // exponent is rebiased and the mantissa moved up, with the subnormals
+  // normalised by counting their leading zeros.
+  uint32_t sign = (uint32_t)(bits & 0x8000u) << 16;
+  uint32_t exp = (bits >> 10) & 0x1Fu;
+  uint32_t man = bits & 0x3FFu;
+  uint32_t out;
+  if (exp == 0) {
+    if (man == 0) {
+      out = sign;
+    } else {
+      int shift = 0;
+      while ((man & 0x400u) == 0) {
+        man <<= 1;
+        shift++;
+      }
+      man &= 0x3FFu;
+      out = sign | ((uint32_t)(127 - 15 - shift + 1) << 23) | (man << 13);
+    }
+  } else if (exp == 0x1Fu) {
+    out = sign | 0x7F800000u | (man << 13);
+  } else {
+    out = sign | ((exp + 127 - 15) << 23) | (man << 13);
+  }
+  float f;
+  memcpy(&f, &out, sizeof f);
+  return (double)f;
+#endif
+}
+
+double ts_math_f16round(double x);
+
+static inline uint16_t tsi_f16_store(double v) {
+#if defined(__FLT16_MAX__) && !defined(__STDC_NO_FLOAT16__)
+  _Float16 h = (_Float16)v;
+  uint16_t bits;
+  memcpy(&bits, &h, sizeof bits);
+  return bits;
+#else
+  // `ts_math_f16round` is the rounding, so what is left here is the bits of a
+  // value already exactly representable as a half.
+  double r = ts_math_f16round(v);
+  float f = (float)r;
+  uint32_t u;
+  memcpy(&u, &f, sizeof u);
+  uint16_t sign = (uint16_t)((u >> 16) & 0x8000u);
+  int exp = (int)((u >> 23) & 0xFFu) - 127;
+  uint32_t man = u & 0x7FFFFFu;
+  if (((u >> 23) & 0xFFu) == 0xFFu) {
+    return (uint16_t)(sign | 0x7C00u | (uint16_t)(man ? 0x200u : 0u));
+  }
+  if (exp > 15) return (uint16_t)(sign | 0x7C00u);
+  if (exp < -14) {
+    if (exp < -25) return sign;
+    uint32_t sub = (man | 0x800000u) >> (uint32_t)(-exp - 14 + 13);
+    return (uint16_t)(sign | (uint16_t)sub);
+  }
+  return (uint16_t)(sign | (uint16_t)((exp + 15) << 10) | (uint16_t)(man >> 13));
+#endif
+}
 
 // A view's record of what it is a view of, which only a view allocates.
 //

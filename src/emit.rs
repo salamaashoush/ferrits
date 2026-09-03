@@ -4364,7 +4364,9 @@ impl<'a> Emitter<'a> {
         let t = self.t();
         match (from, to) {
             ("i64", "i8" | "i16" | "i32") => self.line(format!("{t} = trunc i64 {v} to {to}")),
-            ("double", "float") => self.line(format!("{t} = fptrunc double {v} to float")),
+            ("double", "float" | "half") => {
+                self.line(format!("{t} = fptrunc double {v} to {to}"));
+            }
             // Every pair a width can present is above. A store of the wrong
             // shape reads back as garbage and nothing else would report it, so
             // this is a hole rather than a conversion to guess at.

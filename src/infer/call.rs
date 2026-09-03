@@ -3133,6 +3133,10 @@ impl<'a> Infer<'a> {
                         return match t.inner() {
                             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => Ty::Array(x.clone()),
                             Ty::Str => Ty::Array(Box::new(Ty::Str)),
+                            // A typed array is an iterable of its element,
+                            // which for every width but the `BigInt64Array`
+                            // pair is a `number`.
+                            Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
                             // `Array.from({ length: n })`, which is node's
                             // array-like form and the one a program writes to
                             // make a row of a fixed size. What it holds is
