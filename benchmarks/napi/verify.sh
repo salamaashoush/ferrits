@@ -109,3 +109,29 @@ published swc \
   "$(ls "$cache"/@swc/core-linux-x64-gnu*/swc.linux-x64-gnu.node 2>/dev/null | head -1)" \
   "$(ls "$cache"/@swc/core@*/binding.d.ts 2>/dev/null | head -1)" \
   getTargetTriple "$(uname -m)-unknown-linux-gnu" || exit 1
+
+# And one that does real work, through the package name rather than a path into
+# anybody's cache: the loader is read for the platform package it would have
+# opened, which is what `napi_loader` in the resolver is for.
+rspack=$(ls -d "$cache"/@rspack/binding@*/ 2>/dev/null | head -1)
+rspack_bin=$(ls -d "$cache"/@rspack/binding-linux-x64-gnu@*/ 2>/dev/null | head -1)
+if [ -n "$rspack" ] && [ -n "$rspack_bin" ]; then
+  d=$work/rspack
+  mkdir -p "$d/node_modules/@rspack"
+  cp -r "$rspack." "$d/node_modules/@rspack/binding"
+  cp -r "$rspack_bin." "$d/node_modules/@rspack/binding-linux-x64-gnu"
+  printf 'import { minifySync } from "@rspack/binding";\nconsole.log(minifySync("const x = 1 + 2;", "{}").code);\n' > "$d/p.ts"
+  if ! ./target/release/tsllvm --release "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
+    echo "FAIL  rspack did not compile"; sed -n 1,3p "$d/err"; exit 1
+  fi
+  got=$("$d/exe" 2>&1)
+  want=$(cd "$d" && node -e 'console.log(require("@rspack/binding").minifySync("const x = 1 + 2;","{}").code)' 2>&1)
+  if [ "$got" = "$want" ]; then
+    echo "ok    rspack minifySync() answers $got, as node does"
+  else
+    echo "FAIL  rspack minifySync() answered $got, node answers $want"
+    exit 1
+  fi
+else
+  echo "skip  rspack (not on this machine)"
+fi

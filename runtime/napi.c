@@ -107,6 +107,9 @@ static TsNapiObj *obj_new(void) {
   o->rc = 1;
   o->kind = TS_OBJ_NAPI;
   o->props = NULL;
+  o->elems = NULL;
+  o->len = 0;
+  o->cap = 0;
   o->wrapped = NULL;
   o->wrap_finalize = NULL;
   o->wrap_hint = NULL;
@@ -136,6 +139,13 @@ static void obj_drop(TsNapiObj *o) {
     ts_free(p, (int64_t)sizeof *p);
     p = next;
   }
+  for (int64_t i = 0; i < o->len; i++) {
+    TsNapiVal *e = &o->elems[i];
+    if (!e->owns) continue;
+    if (e->tag == TS_NV_STRING) ts_str_drop(e->p);
+    if (e->tag == TS_NV_OBJECT || e->tag == TS_NV_ARRAY) obj_drop(e->p);
+  }
+  if (o->elems) ts_free(o->elems, o->cap * (int64_t)sizeof(TsNapiVal));
   ts_free(o, (int64_t)sizeof *o);
 }
 
@@ -426,6 +436,126 @@ void ts_napi_set(void *obj, const char *name, void *value) {
   TsNapiProp *p = prop_set(V(obj)->p, name);
   if (p->value.owns) val_release(&p->value);
   val_retain_into(&p->value, V(value));
+}
+
+// An array on the addon's side: a vector of slots, grown to whatever index is
+// written. Both sides walk one a slot at a time, so this is the one place a
+// property list would have made the cost quadratic.
+static void elems_room(TsNapiObj *o, int64_t want) {
+  if (want <= o->cap) return;
+  int64_t cap = o->cap < 8 ? 8 : o->cap;
+  while (cap < want) cap *= 2;
+  TsNapiVal *grown = ts_alloc(cap * (int64_t)sizeof(TsNapiVal));
+  memset(grown, 0, (size_t)(cap * (int64_t)sizeof(TsNapiVal)));
+  if (o->elems) {
+    memcpy(grown, o->elems, (size_t)(o->len * (int64_t)sizeof(TsNapiVal)));
+    ts_free(o->elems, o->cap * (int64_t)sizeof(TsNapiVal));
+  }
+  o->elems = grown;
+  o->cap = cap;
+}
+
+void *ts_napi_array(double len) {
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_ARRAY;
+  h->owns = 1;
+  h->p = obj_new();
+  if (len > 0) elems_room(h->p, (int64_t)len);
+  return H(h);
+}
+
+void ts_napi_set_index(void *arr, int64_t at, void *value) {
+  TsNapiObj *o = V(arr)->p;
+  elems_room(o, at + 1);
+  if (at >= o->len) o->len = at + 1;
+  TsNapiVal *slot = &o->elems[at];
+  if (slot->owns) {
+    if (slot->tag == TS_NV_STRING) ts_str_drop(slot->p);
+    if (slot->tag == TS_NV_OBJECT || slot->tag == TS_NV_ARRAY) obj_drop(slot->p);
+  }
+  val_retain_into(slot, V(value));
+}
+
+double ts_napi_array_len(void *arr, int64_t mark) {
+  TsNapiVal *v = V(arr);
+  if (v->tag != TS_NV_ARRAY) fail(mark, "the addon answered something that is not an array");
+  return (double)((TsNapiObj *)v->p)->len;
+}
+
+void *ts_napi_index(void *arr, int64_t at, int64_t mark) {
+  TsNapiVal *v = V(arr);
+  if (v->tag != TS_NV_ARRAY) fail(mark, "an element was read off something that is not an array");
+  TsNapiObj *o = v->p;
+  if (at < 0 || at >= o->len) return H(&undefined_v);
+  return borrow(&o->elems[at]);
+}
+
+// ------------------------------------------------- the addon's own array
+
+napi_status napi_create_array(napi_env e, napi_value *r) {
+  (void)e;
+  *r = ts_napi_array(0);
+  return napi_ok;
+}
+
+napi_status napi_create_array_with_length(napi_env e, size_t len, napi_value *r) {
+  (void)e;
+  *r = ts_napi_array((double)len);
+  // The length a JavaScript array reports is what it was made with, holes and
+  // all, which is what an addon filling one in order relies on.
+  ((TsNapiObj *)V(*r)->p)->len = (int64_t)len;
+  return napi_ok;
+}
+
+napi_status napi_is_array(napi_env e, napi_value v, bool *r) {
+  (void)e;
+  *r = V(v)->tag == TS_NV_ARRAY;
+  return napi_ok;
+}
+
+napi_status napi_get_array_length(napi_env e, napi_value v, uint32_t *r) {
+  (void)e;
+  if (V(v)->tag != TS_NV_ARRAY) return napi_array_expected;
+  *r = (uint32_t)((TsNapiObj *)V(v)->p)->len;
+  return napi_ok;
+}
+
+napi_status napi_set_element(napi_env e, napi_value v, uint32_t at, napi_value x) {
+  (void)e;
+  if (V(v)->tag != TS_NV_ARRAY) return napi_array_expected;
+  ts_napi_set_index(v, (int64_t)at, x);
+  return napi_ok;
+}
+
+napi_status napi_get_element(napi_env e, napi_value v, uint32_t at, napi_value *r) {
+  (void)e;
+  if (V(v)->tag != TS_NV_ARRAY) return napi_array_expected;
+  TsNapiObj *o = V(v)->p;
+  *r = (int64_t)at < o->len ? borrow(&o->elems[at]) : H(&undefined_v);
+  return napi_ok;
+}
+
+napi_status napi_has_element(napi_env e, napi_value v, uint32_t at, bool *r) {
+  (void)e;
+  *r = V(v)->tag == TS_NV_ARRAY && (int64_t)at < ((TsNapiObj *)V(v)->p)->len;
+  return napi_ok;
+}
+
+napi_status napi_delete_element(napi_env e, napi_value v, uint32_t at, bool *r) {
+  (void)e;
+  if (V(v)->tag == TS_NV_ARRAY) {
+    TsNapiObj *o = V(v)->p;
+    if ((int64_t)at < o->len) {
+      TsNapiVal *slot = &o->elems[at];
+      if (slot->owns) {
+        if (slot->tag == TS_NV_STRING) ts_str_drop(slot->p);
+        if (slot->tag == TS_NV_OBJECT || slot->tag == TS_NV_ARRAY) obj_drop(slot->p);
+      }
+      memset(slot, 0, sizeof *slot);
+    }
+  }
+  if (r) *r = true;
+  return napi_ok;
 }
 
 void *ts_napi_get(void *obj, const char *name, int64_t mark) {

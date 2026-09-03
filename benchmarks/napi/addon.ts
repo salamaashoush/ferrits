@@ -1,4 +1,4 @@
-import { add, shout, isEven, note, boom, describe } from "./addon.node";
+import { add, shout, isEven, note, boom, describe, words, total } from "./addon.node";
 
 console.log(add(2, 3));
 console.log(shout("hello addon"));
@@ -14,3 +14,7 @@ const d = describe({ width: 3, height: 4, label: "panel" });
 console.log(d.area, d.summary, d.square);
 const s = describe({ width: 5, height: 5, label: "tile" });
 console.log(s.area, s.summary, s.square);
+
+const w = words("alpha beta gamma");
+console.log(w.length, w.join("|"));
+console.log(total([1, 2, 3, 4.5]));

@@ -41,4 +41,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // time, from the layout it is converting.
     rt("ts_napi_object", "ptr", &[], Flag::NOUNWIND),
     rt("ts_napi_set", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    // The same for an array, whose slots are named by index. What the compiler
+    // emits around these is a loop, so an element of any type the boundary
+    // carries goes through the conversion that type already has.
+    rt("ts_napi_array", "ptr", &["double"], Flag::NOUNWIND),
+    rt("ts_napi_set_index", "void", &["ptr", "i64", "ptr"], Flag::NOUNWIND),
+    rt("ts_napi_array_len", "double", &["ptr", "i64"], Flag::NONE),
+    rt("ts_napi_index", "ptr", &["ptr", "i64", "i64"], Flag::NONE),
 ];

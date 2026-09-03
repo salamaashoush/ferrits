@@ -1864,13 +1864,17 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(o, "  br label %opt{k}j");
             let _ = writeln!(o, "opt{k}v:");
             let h = self.napi_into(o, t, v, inner, r);
-            let _ = writeln!(o, "  br label %opt{k}j");
+            // A block of its own to arrive in, because the conversion above may
+            // have branched: a phi names the block control came from, and for
+            // anything with a loop or an optional inside it that is not the
+            // block the arm started in.
+            let _ = writeln!(o, "  br label %opt{k}x\nopt{k}x:\n  br label %opt{k}j");
             let _ = writeln!(o, "opt{k}j:");
             *t += 1;
             let joined = format!("%t{t}");
             let _ = writeln!(
                 o,
-                "  {joined} = phi ptr [ {u}, %opt{k}a ], [ {h}, %opt{k}v ]"
+                "  {joined} = phi ptr [ {u}, %opt{k}a ], [ {h}, %opt{k}x ]"
             );
             return joined;
         }
@@ -1888,6 +1892,52 @@ impl<'a> Emitter<'a> {
                 let z = napi_tmp(o, t, format!("zext i1 {v} to i32"));
                 self.rt_used("ts_napi_from_bool");
                 napi_tmp(o, t, format!("call ptr @ts_napi_from_bool(i32 {z})"))
+            }
+            Ty::Array(elem) => {
+                let elem = (**elem).clone();
+                let er = self.a.elem_repr(&elem);
+                let ll = elem.ll_repr(er);
+                self.rt_used("ts_napi_array");
+                self.rt_used("ts_napi_set_index");
+                let lenp = napi_field(o, t, v, 2);
+                let n = napi_tmp(o, t, format!("load i64, ptr {lenp}"));
+                let d = napi_tmp(o, t, format!("sitofp i64 {n} to double"));
+                let arr = napi_tmp(o, t, format!("call ptr @ts_napi_array(double {d})"));
+                let datap = napi_field(o, t, v, 5);
+                let base = napi_tmp(o, t, format!("load ptr, ptr {datap}"));
+                *t += 1;
+                let k = *t;
+                // A block of its own in front of the header, so the phi has a
+                // predecessor to name: a wrapper is written as a walk and does
+                // not otherwise know what block it is in.
+                let _ = writeln!(o, "  br label %arr{k}p\narr{k}p:\n  br label %arr{k}h");
+                let _ = writeln!(o, "arr{k}h:");
+                let _ = writeln!(
+                    o,
+                    "  %arr{k}i = phi i64 [ 0, %arr{k}p ], [ %arr{k}n, %arr{k}t ]"
+                );
+                let _ = writeln!(o, "  %arr{k}c = icmp slt i64 %arr{k}i, {n}");
+                let _ = writeln!(o, "  br i1 %arr{k}c, label %arr{k}b, label %arr{k}e");
+                let _ = writeln!(o, "arr{k}b:");
+                let slot = napi_tmp(
+                    o,
+                    t,
+                    format!("getelementptr inbounds {ll}, ptr {base}, i64 %arr{k}i"),
+                );
+                let got = napi_tmp(o, t, format!("load {ll}, ptr {slot}"));
+                let h = self.napi_into(o, t, &got, &elem, er);
+                let _ = writeln!(
+                    o,
+                    "  call void @ts_napi_set_index(ptr {arr}, i64 %arr{k}i, ptr {h})"
+                );
+                // The latch is a block of its own too, because the conversion
+                // above may have branched and the phi names the block control
+                // actually came from.
+                let _ = writeln!(o, "  br label %arr{k}t\narr{k}t:");
+                let _ = writeln!(o, "  %arr{k}n = add i64 %arr{k}i, 1");
+                let _ = writeln!(o, "  br label %arr{k}h");
+                let _ = writeln!(o, "arr{k}e:");
+                arr
             }
             Ty::Shape(shape) => {
                 let shape = *shape;
@@ -1949,14 +1999,14 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(o, "  br label %opt{k}j");
             let _ = writeln!(o, "opt{k}v:");
             let h = self.napi_from(o, t, v, inner, r);
-            let _ = writeln!(o, "  br label %opt{k}j");
+            let _ = writeln!(o, "  br label %opt{k}x\nopt{k}x:\n  br label %opt{k}j");
             let _ = writeln!(o, "opt{k}j:");
             *t += 1;
             let joined = format!("%t{t}");
             let absent = if n.undef { "null" } else { NULL_VALUE };
             let _ = writeln!(
                 o,
-                "  {joined} = phi ptr [ {absent}, %opt{k}a ], [ {h}, %opt{k}v ]"
+                "  {joined} = phi ptr [ {absent}, %opt{k}a ], [ {h}, %opt{k}x ]"
             );
             return joined;
         }
@@ -1975,6 +2025,57 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_napi_to_bool");
                 let b = napi_tmp(o, t, format!("call i32 @ts_napi_to_bool(ptr {v}, i64 %mark)"));
                 napi_tmp(o, t, format!("trunc i32 {b} to i1"))
+            }
+            Ty::Array(elem) => {
+                let elem = (**elem).clone();
+                let er = self.a.elem_repr(&elem);
+                let ll = elem.ll_repr(er);
+                let (size, _) = elem.layout(er);
+                self.rt_used("ts_napi_array_len");
+                self.rt_used("ts_napi_index");
+                self.rt_used("ts_array_new");
+                let d = napi_tmp(
+                    o,
+                    t,
+                    format!("call double @ts_napi_array_len(ptr {v}, i64 %mark)"),
+                );
+                let n = napi_tmp(o, t, format!("fptosi double {d} to i64"));
+                let ops = self.elem_ops_symbol(&elem);
+                let arr = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_array_new(i64 {size}, i64 {n}, ptr {ops})"),
+                );
+                let datap = napi_field(o, t, &arr, 5);
+                let base = napi_tmp(o, t, format!("load ptr, ptr {datap}"));
+                *t += 1;
+                let k = *t;
+                let _ = writeln!(o, "  br label %aro{k}p\naro{k}p:\n  br label %aro{k}h");
+                let _ = writeln!(o, "aro{k}h:");
+                let _ = writeln!(
+                    o,
+                    "  %aro{k}i = phi i64 [ 0, %aro{k}p ], [ %aro{k}n, %aro{k}t ]"
+                );
+                let _ = writeln!(o, "  %aro{k}c = icmp slt i64 %aro{k}i, {n}");
+                let _ = writeln!(o, "  br i1 %aro{k}c, label %aro{k}b, label %aro{k}e");
+                let _ = writeln!(o, "aro{k}b:");
+                let h = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_index(ptr {v}, i64 %aro{k}i, i64 %mark)"),
+                );
+                let value = self.napi_from(o, t, &h, &elem, er);
+                let slot = napi_tmp(
+                    o,
+                    t,
+                    format!("getelementptr inbounds {ll}, ptr {base}, i64 %aro{k}i"),
+                );
+                let _ = writeln!(o, "  store {ll} {value}, ptr {slot}");
+                let _ = writeln!(o, "  br label %aro{k}t\naro{k}t:");
+                let _ = writeln!(o, "  %aro{k}n = add i64 %aro{k}i, 1");
+                let _ = writeln!(o, "  br label %aro{k}h");
+                let _ = writeln!(o, "aro{k}e:");
+                arr
             }
             Ty::Shape(shape) => {
                 let shape = *shape;
@@ -5632,6 +5733,11 @@ fn napi_absent_test(o: &mut String, t: &mut usize, v: &str, n: crate::ty::Nullis
         });
     }
     acc.expect("an optional admits at least one absence")
+}
+
+/// A `TsArray` field by index, as a pointer.
+fn napi_field(o: &mut String, t: &mut usize, v: &str, at: u32) -> String {
+    napi_tmp(o, t, format!("getelementptr inbounds %TsArray, ptr {v}, i32 0, i32 {at}"))
 }
 
 /// One numbered temporary in a wrapper, which is written out of a walk rather

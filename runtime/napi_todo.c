@@ -46,19 +46,6 @@ napi_status node_api_create_object_with_properties(napi_env env, napi_value prot
   unbuilt("node_api_create_object_with_properties");
 }
 
-napi_status napi_create_array(napi_env env, napi_value* result) {
-  (void)env;
-  (void)result;
-  unbuilt("napi_create_array");
-}
-
-napi_status napi_create_array_with_length(napi_env env, size_t length, napi_value* result) {
-  (void)env;
-  (void)length;
-  (void)result;
-  unbuilt("napi_create_array_with_length");
-}
-
 napi_status napi_create_string_latin1(napi_env env, const char* str, size_t length, napi_value* result) {
   (void)env;
   (void)str;
@@ -203,52 +190,6 @@ napi_status napi_has_own_property(napi_env env, napi_value object, napi_value ke
   (void)key;
   (void)result;
   unbuilt("napi_has_own_property");
-}
-
-napi_status napi_set_element(napi_env env, napi_value object, uint32_t index, napi_value value) {
-  (void)env;
-  (void)object;
-  (void)index;
-  (void)value;
-  unbuilt("napi_set_element");
-}
-
-napi_status napi_has_element(napi_env env, napi_value object, uint32_t index, bool* result) {
-  (void)env;
-  (void)object;
-  (void)index;
-  (void)result;
-  unbuilt("napi_has_element");
-}
-
-napi_status napi_get_element(napi_env env, napi_value object, uint32_t index, napi_value* result) {
-  (void)env;
-  (void)object;
-  (void)index;
-  (void)result;
-  unbuilt("napi_get_element");
-}
-
-napi_status napi_delete_element(napi_env env, napi_value object, uint32_t index, bool* result) {
-  (void)env;
-  (void)object;
-  (void)index;
-  (void)result;
-  unbuilt("napi_delete_element");
-}
-
-napi_status napi_is_array(napi_env env, napi_value value, bool* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_is_array");
-}
-
-napi_status napi_get_array_length(napi_env env, napi_value value, uint32_t* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_get_array_length");
 }
 
 napi_status napi_instanceof(napi_env env, napi_value object, napi_value constructor, bool* result) {

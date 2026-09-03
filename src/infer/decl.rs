@@ -6989,11 +6989,65 @@ impl Infer<'_> {
                     );
                     continue;
                 }
+                // Every `number` the addon answers is a double, and the
+                // representation fixpoint cannot see a wrapper: it walks
+                // bodies, and a wrapper is not one. So the demotions a body
+                // would have forced are decided here, from the signature.
+                //
+                // Missing one is a wrong answer rather than a slow one, which
+                // is what `repr::demote_elem` says about the same question:
+                // `total([1, 2, 3, 4.5])` answered 10.
+                self.napi_demote(&sig);
                 if let Some(sig) = self.a.fns.get_mut(&key) {
                     sig.ll_name = format!("@ts.napi.{}.{name}", a.id);
+                    if sig.ret.is_num() {
+                        sig.ret_repr = Repr::F64;
+                    }
                 }
                 self.a.napi_fns.insert(key, (a.id, name));
             }
+        }
+    }
+
+    /// Every `number` a signature carries across this boundary, demoted.
+    ///
+    /// An array's payload and a layout's field are both held at whatever the
+    /// fixpoint decided, and neither decision saw the addon: what it answers
+    /// is a `double` and rounding it is silent. Widening a field costs
+    /// nothing in layout, `Repr::Int` and `Repr::F64` being eight bytes
+    /// either way, so this is a demotion and never a relayout.
+    fn napi_demote(&mut self, sig: &FnSig) {
+        let mut seen: Vec<u32> = Vec::new();
+        let types: Vec<Ty> = sig.params.iter().chain([&sig.ret]).cloned().collect();
+        for t in types {
+            self.napi_demote_ty(&t, &mut seen);
+        }
+    }
+
+    fn napi_demote_ty(&mut self, t: &Ty, seen: &mut Vec<u32>) {
+        match t.inner() {
+            Ty::Array(e) => {
+                if e.is_num() {
+                    self.a.num_elem = Repr::F64;
+                }
+                let e = (**e).clone();
+                self.napi_demote_ty(&e, seen);
+            }
+            Ty::Shape(i) => {
+                let i = *i;
+                if seen.contains(&i) {
+                    return;
+                }
+                seen.push(i);
+                let fields = self.a.shapes[i as usize].fields.clone();
+                for (k, f) in fields.iter().enumerate() {
+                    if f.ty.is_num() {
+                        self.a.shapes[i as usize].fields[k].repr = Repr::F64;
+                    }
+                    self.napi_demote_ty(&f.ty, seen);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -7076,6 +7130,9 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
             Ty::Shape(i) => shapes
                 .get(*i as usize)
                 .is_some_and(|s| s.fields.iter().all(|f| carries(&f.ty, shapes))),
+            // An array crosses element by element, in a loop the compiler
+            // emits, so it carries exactly when its element does.
+            Ty::Array(e) => carries(e, shapes),
             _ => false,
         }
     }
@@ -7093,7 +7150,7 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
         if !carries(p, shapes) {
             return Some(format!(
                 "its parameter {} is `{p}`, and what crosses this boundary is a `number`, \
-                 a `boolean`, a `string`, or an object whose fields are those",
+                 a `boolean`, a `string`, or an object or array of those",
                 i + 1
             ));
         }
@@ -7101,7 +7158,7 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
     if !matches!(sig.ret.inner(), Ty::Void | Ty::Undef) && !carries(&sig.ret, shapes) {
         return Some(format!(
             "it answers `{}`, and what crosses this boundary is a `number`, a `boolean`, \
-             a `string`, or an object whose fields are those",
+             a `string`, or an object or array of those",
             sig.ret
         ));
     }

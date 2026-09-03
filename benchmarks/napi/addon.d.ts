@@ -10,3 +10,6 @@ export declare function boom(): number
 export interface Box { width: number; height: number; label: string }
 export interface Described { area: number; summary: string; square: boolean }
 export declare function describe(b: Box): Described
+
+export declare function words(s: string): Array<string>
+export declare function total(ns: Array<number>): number

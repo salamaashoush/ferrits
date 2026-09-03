@@ -225,6 +225,12 @@ typedef struct TsNapiObj {
   int32_t rc;
   int32_t kind;
   TsNapiProp *props;
+  // An array's slots, which are a vector rather than more properties. An
+  // addon reads an array back a slot at a time and so does the conversion the
+  // compiler emits, and a decimal key looked up in a list makes that walk
+  // quadratic. `oxc-parser` answers arrays of thousands of nodes.
+  struct TsNapiVal *elems;
+  int64_t len, cap;
   // What `napi_wrap` attached, and the finalizer owed for it.
   void *wrapped;
   napi_finalize wrap_finalize;
@@ -281,6 +287,13 @@ void *ts_napi_get(void *obj, const char *name, int64_t mark);
 // not care what order they arrive in.
 void *ts_napi_object(void);
 void ts_napi_set(void *obj, const char *name, void *value);
+// The same for an array, whose slots are named by index. The length is a
+// `double` because that is what a `number` is here and the compiler has the
+// count as one either side of the conversion.
+void *ts_napi_array(double len);
+void ts_napi_set_index(void *arr, int64_t at, void *value);
+double ts_napi_array_len(void *arr, int64_t mark);
+void *ts_napi_index(void *arr, int64_t at, int64_t mark);
 // A class the addon defined, constructed: `new C(...)`.
 void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark);
 // What a handle is, as this compiler's `typeof` would answer it.
