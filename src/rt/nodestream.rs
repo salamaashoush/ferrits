@@ -43,6 +43,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The promise form, which is `node:stream/promises`'s and answers the
     // outcome rather than the destination.
     rt("ts_stream_pipeline_promise", "ptr", &["ptr", "ptr"], Flag::LOOP),
+    // `finished`, one per half: the argument's type says which, so nothing is
+    // asked at run time to find out.
+    rt("ts_readable_finished", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_writable_finished", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A file, read a chunk at a time, behind that shape. The open is
     // synchronous because node's own is, and a missing file is reported
     // through the stream rather than thrown.

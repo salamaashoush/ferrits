@@ -764,11 +764,17 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       is what the two answers being different types means. One pipe underneath
       either way, and the destination is taken down on a failure either way,
       which is what makes both of them a `pipeline` rather than a `pipe`.
-      `finished` is the module's other member and is declared and not built: a
-      stream's terminal states are `end`, an error, a failed open and
-      `destroy`, each of which would have to settle a promise the stream holds,
-      and node distinguishes them, one destroyed before it ended rejecting with
-      `ERR_STREAM_PREMATURE_CLOSE` rather than resolving
+      `finished` is the module's other member and takes either half, so which
+      helper it is comes from the argument rather than from the line. What it
+      answers is node's terminal state by terminal state: a stream that ran out
+      or was ended resolves, one whose read or write failed rejects with that
+      failure, and one destroyed before either rejects with `Premature close`,
+      which is the message both engines write. A stream *let go* before it
+      finished is the same premature close, because nothing is left to settle
+      the promise. Two fields beside the promise carry how it ended, so a
+      `finished` asked after the fact answers what one asked before it would
+      have: the promise is made only where something asks, and the outcome is
+      recorded whether or not anything did
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
