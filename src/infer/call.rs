@@ -2284,6 +2284,159 @@ impl<'a> Infer<'a> {
     /// the declared result and never ran the member's `from` rule, so
     /// `crypto.subtle.generateKey` was `void` where the same member reached
     /// through `import { subtle }` was the key pair.
+    /// `Iterator.zip([xs, ys])` and `Iterator.zipKeyed({ a: xs, b: ys })`.
+    ///
+    /// One step of the walk is one value taken from each source, so what comes
+    /// out is a position per source: a tuple for `zip` and an object of the
+    /// same keys for `zipKeyed`. Both are read off the argument as it is
+    /// written, which is what lets the ordinary form work: an array literal is
+    /// a list of expressions of different types, and nothing but this says so.
+    ///
+    /// The walk stops at the shortest source, which is what the specification
+    /// calls `mode: "shortest"` and is its default. The other two modes change
+    /// what the result holds, `longest` admitting `undefined` in every
+    /// position and `strict` throwing where the lengths disagree, so the
+    /// options bag is refused by name rather than accepted and ignored.
+    fn tc_zip(&mut self, c: &'a CallExpression<'a>, prop: &str, span: Span) -> Ty {
+        if c.arguments.len() > 1 {
+            self.err(
+                span,
+                format!(
+                    "`Iterator.{prop}`'s options are not built: `longest` puts an `undefined` \
+                     in every position and `strict` throws where the lengths disagree, and \
+                     neither is the type this answers. The default, which stops at the \
+                     shortest source, is what is built"
+                ),
+            );
+        }
+        let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            self.err(span, format!("`Iterator.{prop}` needs its sources"));
+            return Ty::Error;
+        };
+        // Each source typed on its own, which is the whole point of the arm:
+        // a hint would join them and lose the position.
+        let mut named: Vec<(String, Ty)> = Vec::new();
+        let mut ok = true;
+        let elem_of = |me: &mut Self, e: &'a Expression<'a>| -> Option<Ty> {
+            let t = me.tc_expr(e, None);
+            match t.inner() {
+                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => Some((**x).clone()),
+                other => {
+                    let shown = me.a.show(other).to_string();
+                    me.err(e.span(), format!("`{shown}` is not something to zip"));
+                    None
+                }
+            }
+        };
+        match (prop, arg) {
+            ("zip", Expression::ArrayExpression(a)) => {
+                for el in &a.elements {
+                    let Some(e) = el.as_expression() else {
+                        self.err(span, "`Iterator.zip` takes no spread");
+                        ok = false;
+                        continue;
+                    };
+                    match elem_of(self, e) {
+                        Some(t) => named.push((String::new(), t)),
+                        None => ok = false,
+                    }
+                }
+            }
+            ("zipKeyed", Expression::ObjectExpression(o)) => {
+                for p in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else {
+                        self.err(span, "`Iterator.zipKeyed` takes no spread");
+                        ok = false;
+                        continue;
+                    };
+                    let Some(name) = p.key.static_name().map(|n| n.to_string()) else {
+                        self.err(span, "`Iterator.zipKeyed` needs its keys written out");
+                        ok = false;
+                        continue;
+                    };
+                    match elem_of(self, &p.value) {
+                        Some(t) => named.push((name, t)),
+                        None => ok = false,
+                    }
+                }
+            }
+            ("zip", other) => {
+                // A value rather than a literal. A tuple says a position per
+                // source and an array of arrays says one type for all of them,
+                // which is what the specification answers for an iterable of
+                // iterables.
+                let t = self.tc_expr(other, None);
+                match t.inner().clone() {
+                    Ty::Tuple(items) => {
+                        for (i, m) in items.iter().enumerate() {
+                            match m.inner() {
+                                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => {
+                                    named.push((String::new(), (**x).clone()));
+                                }
+                                _ => {
+                                    let shown = self.a.show(m).to_string();
+                                    self.err(
+                                        other.span(),
+                                        format!("position {i} of this is a `{shown}`, which is not something to zip"),
+                                    );
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    Ty::Array(inner) | Ty::Iter(inner) | Ty::Set(inner) => {
+                        let Some(x) = inner.inner().clone().into_elem() else {
+                            let shown = self.a.show(&inner).to_string();
+                            self.err(
+                                other.span(),
+                                format!("`{shown}` is not something to zip"),
+                            );
+                            return Ty::Error;
+                        };
+                        return Ty::Iter(Box::new(Ty::Array(Box::new(x))));
+                    }
+                    _ => {
+                        let shown = self.a.show(&t).to_string();
+                        self.err(
+                            other.span(),
+                            format!(
+                                "`Iterator.zip` takes an array of sources; a `{shown}` says \
+                                 nothing about how many there are"
+                            ),
+                        );
+                        return Ty::Error;
+                    }
+                }
+            }
+            (_, other) => {
+                self.tc_expr(other, None);
+                self.err(span, "`Iterator.zipKeyed` takes an object of sources written out");
+                return Ty::Error;
+            }
+        }
+        if !ok {
+            return Ty::Error;
+        }
+        if prop == "zip" {
+            let items: Vec<Ty> = named.into_iter().map(|(_, t)| t).collect();
+            if items.is_empty() {
+                self.err(span, "`Iterator.zip` with no sources has nothing to walk");
+                return Ty::Error;
+            }
+            self.tuple_shape(&items);
+            return Ty::Iter(Box::new(Ty::Tuple(items)));
+        }
+        if named.is_empty() {
+            self.err(span, "`Iterator.zipKeyed` with no sources has nothing to walk");
+            return Ty::Error;
+        }
+        let fields: Vec<Field> = named
+            .into_iter()
+            .map(|(name, ty)| Field { name, ty, repr: Repr::Int })
+            .collect();
+        Ty::Iter(Box::new(Ty::Shape(self.intern_shape(fields))))
+    }
+
     pub(super) fn tc_surface_call(
         &mut self,
         surface: &str,
@@ -2922,6 +3075,19 @@ impl<'a> Infer<'a> {
                             }
                         }
                         return Ty::Bool;
+                    }
+                    // Joint Iteration, which is ES2027. It is here rather
+                    // than in the table for the reason `Array.of` is: what it
+                    // answers is read off the argument's own elements, one
+                    // type per position, and a table line declares one
+                    // parameter type and one result. A `from` rule would see
+                    // the tuple where the argument is annotated as one, and
+                    // nothing where it is the array literal nearly every call
+                    // writes: TypeScript does not infer a tuple from
+                    // `[nums, strs]` either, it gets one because its signature
+                    // asks for it, and asking is what this arm does instead.
+                    "Iterator" if prop == "zip" || prop == "zipKeyed" => {
+                        return self.tc_zip(c, prop.as_str(), m.span);
                     }
                     "Array" if prop == "isArray" => {
                         let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {

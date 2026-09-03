@@ -417,6 +417,205 @@ pub fn concat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((rv, cx.ty, cx.repr))
 }
 
+/// `Iterator.zip([xs, ys])` and `Iterator.zipKeyed({ a: xs, b: ys })`.
+///
+/// An iterator here is a snapshot over a dense array, which is what made
+/// `concat` an array join; this walks several of those at once, so the array
+/// of steps is built first and wrapped after. Each step is one value taken
+/// from each source at the same index, laid out as the tuple or the record the
+/// checker read off the argument.
+///
+/// The walk stops at the shortest source, which is the specification's default
+/// mode and the only one built: the other two change what a step holds rather
+/// than how many there are, and `tc_zip` refuses the options bag by name.
+pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Ty::Iter(step) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`Iterator.zip` answers an iterator");
+    };
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`Iterator.zip` needs its sources");
+    };
+    // The element each source contributes, in the order the step holds them.
+    // The checker built the step out of exactly these, so reading it back is
+    // what keeps the two halves saying the same thing.
+    let parts: Vec<Ty> = match step.inner() {
+        Ty::Tuple(items) => items.clone(),
+        Ty::Shape(i) => b.a.shapes[*i as usize].fields.iter().map(|f| f.ty.clone()).collect(),
+        other => {
+            return err(
+                b.file,
+                cx.span,
+                format!("a zipped step is a tuple or a record, not a `{other}`"),
+            );
+        }
+    };
+    // The sources as they were written. A record's fields are held in layout
+    // order rather than the order the literal wrote them, so the value for
+    // each field is looked up by name.
+    let mut exprs: Vec<&'a Expression<'a>> = Vec::new();
+    match arg {
+        Expression::ArrayExpression(a) => {
+            for el in &a.elements {
+                let Some(e) = el.as_expression() else {
+                    return err(b.file, cx.span, "`Iterator.zip` takes no spread");
+                };
+                exprs.push(e);
+            }
+        }
+        Expression::ObjectExpression(o) => {
+            let Ty::Shape(i) = step.inner() else {
+                return err(b.file, cx.span, "`Iterator.zipKeyed` answers a record");
+            };
+            let names: Vec<String> =
+                b.a.shapes[*i as usize].fields.iter().map(|f| f.name.clone()).collect();
+            for name in &names {
+                let mut found = None;
+                for p in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+                    if p.key.static_name().as_deref() == Some(name.as_str()) {
+                        found = Some(&p.value);
+                    }
+                }
+                let Some(e) = found else {
+                    return err(b.file, cx.span, format!("`{name}` has no source here"));
+                };
+                exprs.push(e);
+            }
+        }
+        _ => {
+            return err(
+                b.file,
+                cx.span,
+                "`Iterator.zip` needs its sources written out at the call; a value holding \
+                 them says nothing about how many there are",
+            );
+        }
+    }
+    if exprs.len() != parts.len() {
+        return err(b.file, cx.span, "the sources and the step disagree about how many");
+    }
+
+    let mut bases: Vec<LocalId> = Vec::new();
+    let mut shortest: Option<Operand> = None;
+    for (e, part) in exprs.iter().zip(&parts) {
+        let arr = Ty::Array(Box::new(part.clone()));
+        let src = b.as_source_array(e, &arr)?;
+        let Some(base) = src.local() else {
+            return err(b.file, cx.span, "this source is not supported yet in the MIR builder");
+        };
+        bases.push(base);
+        let len = b.into_temp(RValue::Len(src), Ty::Num, Repr::Int);
+        shortest = Some(match shortest {
+            None => len,
+            Some(so_far) => {
+                // The shorter of the two, which is what stops the walk where
+                // the first source runs out.
+                let less = b.into_temp(
+                    RValue::Binary(BinOp::Lt, len.clone(), so_far.clone()),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let pick = b.temp(Ty::Num, Repr::Int);
+                let (yes, no, join) = (b.fresh(), b.fresh(), b.fresh());
+                b.terminate(Term::If { cond: less, then: yes, else_: no });
+                b.start(yes);
+                b.emit(StmtKind::Assign(Place::Local(pick), RValue::Use(len)));
+                b.terminate(Term::Goto(join));
+                b.start(no);
+                b.emit(StmtKind::Assign(Place::Local(pick), RValue::Use(so_far)));
+                b.terminate(Term::Goto(join));
+                b.start(join);
+                Operand::Copy(Place::Local(pick))
+            }
+        });
+    }
+    let Some(len) = shortest else {
+        return err(b.file, cx.span, "`Iterator.zip` with no sources has nothing to walk");
+    };
+
+    let arr_ty = Ty::Array(Box::new(step.inner().clone()));
+    b.runtime_array(step.inner(), "zipping", cx.span)?;
+    let out = b.temp(arr_ty.clone(), Repr::F64);
+    let (size, _) = step.inner().layout(Repr::F64);
+    let seed = b.rt_call(
+        "ts_array_new",
+        vec![
+            Operand::Const(Const::Int(size as i64)),
+            len.clone(),
+            elem_ops_operand(step.inner()),
+        ],
+        arr_ty,
+        Repr::F64,
+    );
+    b.emit(StmtKind::Assign(Place::Local(out), seed));
+
+    let idx = b.body.new_temp(Ty::Num, Repr::Int);
+    b.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+    let head = b.fresh();
+    let body_b = b.fresh();
+    let exit = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let more = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: more, then: body_b, else_: exit });
+
+    b.start(body_b);
+    let mut items = Vec::new();
+    for (base, part) in bases.iter().zip(&parts) {
+        let v = b.into_temp(
+            RValue::Load(Place::Index {
+                base: *base,
+                index: Box::new(Operand::Copy(Place::Local(idx))),
+            }),
+            part.clone(),
+            Repr::F64,
+        );
+        items.push(v);
+    }
+    let one = match step.inner() {
+        Ty::Tuple(tys) => {
+            let Some(&shape) = b.a.tuple_shape.get(tys) else {
+                return err(b.file, cx.span, "this tuple type has no layout");
+            };
+            RValue::Tuple { shape, items }
+        }
+        Ty::Shape(i) => {
+            // Every field written, which is what a step always is: a source
+            // that ran out is what stops the walk rather than what leaves a
+            // hole.
+            let present = if items.len() >= 32 { u32::MAX } else { (1u32 << items.len()) - 1 };
+            RValue::Object { shape: *i, fields: items, present, spread: Vec::new() }
+        },
+        other => {
+            return err(b.file, cx.span, format!("a zipped step is not a `{other}`"));
+        }
+    };
+    let one = b.into_temp(one, step.inner().clone(), Repr::F64);
+    b.emit(StmtKind::Assign(
+        Place::Index { base: out, index: Box::new(Operand::Copy(Place::Local(idx))) },
+        RValue::Use(one),
+    ));
+    b.emit(StmtKind::Assign(
+        Place::Local(idx),
+        RValue::Binary(
+            BinOp::Add,
+            Operand::Copy(Place::Local(idx)),
+            Operand::Const(Const::Int(1)),
+        ),
+    ));
+    b.terminate(Term::Goto(head));
+
+    b.start(exit);
+    let src = Operand::Copy(Place::Local(out));
+    let rv = b.rt_call("ts_iter_new", vec![src], cx.ty.clone(), cx.repr);
+    Ok((rv, cx.ty, cx.repr))
+}
+
 /// `Iterator.from(x)`, the entry point to the helpers.
 ///
 /// An array is snapshotted and an iterator is already one, so the second case
@@ -461,6 +660,20 @@ impl<'a> Builder<'a> {
             let it = self.materialise(rv, t, r);
             let rest = self.rt_call("ts_iter_rest", vec![it], arr.clone(), Repr::F64);
             return Ok(self.into_temp(rest, arr.clone(), Repr::F64));
+        }
+        // A set is a table rather than a payload, so it is snapshotted the way
+        // `for...of` over one is. Converting it instead handed a `TsMap` to a
+        // walk that indexes a `TsArray`, which is a segmentation fault at the
+        // first element: `Iterator.concat` over a `Set` was that.
+        if let Ty::Set(elem) = t.inner().clone() {
+            let set = self.materialise(rv, t, r);
+            self.runtime_array(&elem, "iterating a Set", e.span())?;
+            let of = Ty::Array(elem);
+            self.used_rt.insert("ts_map_keys");
+            let snap = self.rt_call_args("ts_map_keys", vec![set]);
+            let snap = self.into_temp(snap, of.clone(), Repr::F64);
+            let (rv, t, r) = self.convert(RValue::Use(snap), of, Repr::F64, arr, Repr::F64);
+            return Ok(self.materialise(rv, t, r));
         }
         let (rv, t, r) = self.convert(rv, t, r, arr, Repr::F64);
         Ok(self.materialise(rv, t, r))

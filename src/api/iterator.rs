@@ -58,11 +58,14 @@ members! {
             Lower::Custom(crate::build::lower::iter::concat);
         fn from(_) -> _ from iter_of_elem =
             Lower::Custom(crate::build::lower::iter::from);
-        // Joint Iteration, which is ES2027 and which node 26.8.1 does not have
-        // either. Declared so the surface is one list and a program reaching
-        // one is told which member it is waiting on.
-        fn zip(_) -> _ = Lower::Todo;
-        fn zipKeyed(_) -> _ = Lower::Todo;
+        // Joint Iteration, which is ES2027 and which node 26.8.1 does not
+        // have either. What a step holds is one value per source, so the type
+        // is a position per argument and no line here can say it: `tc_zip` in
+        // `src/infer/call.rs` reads it off the argument as it is written, the
+        // way `Array.of` and `Object.is` are read, and this is the lowering it
+        // answers for.
+        fn zip(_) -> _ = Lower::Custom(crate::build::lower::iter::zip);
+        fn zipKeyed(_) -> _ = Lower::Custom(crate::build::lower::iter::zip);
     }
 
     "Iterator.prototype" {

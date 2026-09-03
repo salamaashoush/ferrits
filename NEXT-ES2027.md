@@ -77,10 +77,9 @@ is a lowering away: `fromAsync` drains an async iterable into a promise, which
 is a state machine of its own, and `rawJSON` is branded, so `stringify` telling
 it from an object with a `rawJSON` property is a builtin type and its five arms.
 
-**Two of the ES2027 four are finished**: `Atomics.pause`, which is the only
-member of that surface needing no threads, and Explicit Resource Management,
-which is the language feature among the eleven. `Iterator.zip` and `zipKeyed`
-are two members beside the helpers that already exist. Temporal is nine types
+**Three of the ES2027 four are finished**: `Atomics.pause`, which is the only
+member of that surface needing no threads, Explicit Resource Management, which
+is the language feature among the eleven, and Joint Iteration. Temporal is nine types
 before it is a surface, which is why only its statics are declared, and why
 `es/LEDGER.md` counts its instance members as an absent type rather than as
 missing ones.
@@ -167,13 +166,24 @@ a module is not a statement list the builder walks as one, and a block is.
 what this needs is the drain as a state machine of its own rather than anything
 new about iteration.
 
-**3. Joint Iteration.** `Iterator.zip` and `Iterator.zipKeyed`, beside the
-helpers `src/api/iterator.rs` has and the two statics next to them. An iterator
-here is a snapshot over a dense array, which is what made `concat` an array
-join; a zip reads two of those at once, and what it answers is a tuple per
-step, so the interesting half is the type rather than the walk. Neither node
-26.8.1 nor any tsc 7.0.2 library has it, so its example compares against bun
-and declares `TS2339`, the same shape `sum_precise.ts` already has.
+**3. Joint Iteration, which is built.** `Iterator.zip([xs, ys])` and
+`Iterator.zipKeyed({ a: xs, b: ys })`. A step is one value taken from each
+source at the same index, so what comes out is a position per source: a tuple
+for the first and a record of the same keys for the second. Neither is
+something a table line can say, a line declaring one parameter type and one
+result, so both are read off the argument as it is written by `tc_zip` in
+`src/infer/call.rs`, the way `Array.of` and `Object.is` are. A `from` rule
+would have seen the tuple where the argument is annotated as one and nothing
+where it is the array literal nearly every call writes; TypeScript does not
+infer a tuple from `[numbers, strings]` either, it gets one because its
+signature asks for it, and asking is what that arm does instead.
+
+The walk stops at the shortest source, which is the specification's default
+mode. `longest` and `strict` change what a step holds rather than how many
+there are, so the options bag is refused by name. Neither node 26.8.1 nor
+tsc 7.0.2 has the member, so `examples/conformance/iterator_zip.ts` compares
+against bun alone and declares `TS2339`, which is the shape `sum_precise.ts`
+already has.
 
 **4. JSON source text access.** The one that touches the JSON path rather than
 adding a member. `rawJSON` answers a branded value that `stringify` writes out
@@ -256,7 +266,11 @@ for that one file while the others still run it. Before it there was only
 `not-in-conformance:`, which drops every engine at once and so tests nothing.
 The skip is per file, so a member one engine is behind on cannot share a file
 with members every engine has: `sum_precise.ts` is separate from `es2026.ts`
-for exactly that reason, and `Iterator.zip` will want the same when it is built.
+for exactly that reason, and `iterator_zip.ts` from `es2027.ts`. With node
+dropped, bun is the only engine left comparing such a file, so nothing in one
+may print through bun's own inspector: it quotes a string with `"` where node
+uses `'`, and declaring that divergence would leave the file comparing against
+nothing at all.
 
 **The API table is not the whole surface.** Believing a grep here is the single
 easiest way to waste a session. The ledger exists for this.
