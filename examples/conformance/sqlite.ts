@@ -71,10 +71,11 @@ try {
 }
 
 
-// A statement whose column list this compiler cannot read: `SELECT *`, whose
-// names are the table's rather than the source's. It answers node's own
-// record instead, which is the loop node runs for every statement and the one
-// a written-out column list replaces with a store at a known offset.
+// `SELECT *`, whose names are the table's rather than the source's. The token
+// walk over the text cannot read them and sqlite can, so with this program's
+// own `CREATE TABLE` applied while compiling this is a record the compiler
+// laid out too. `sqlite_schema.ts` is what that is about; what matters here is
+// that the printed row is node's either way.
 const star = db.prepare("SELECT * FROM people WHERE id = ?").get(1);
 console.log(star);
 

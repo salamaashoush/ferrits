@@ -6,6 +6,7 @@ static double ms(struct timespec a, struct timespec b){return (b.tv_sec-a.tv_sec
 int main(void){
   sqlite3 *db; sqlite3_open(":memory:", &db);
   sqlite3_exec(db,"CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, v REAL)",0,0,0);
+  sqlite3_exec(db,"CREATE TABLE s (id INTEGER NOT NULL, name TEXT NOT NULL, v REAL NOT NULL) STRICT",0,0,0);
   sqlite3_stmt *ins; sqlite3_prepare_v2(db,"INSERT INTO t (id,name,v) VALUES (?,?,?)",-1,&ins,0);
   const int N=100000; char buf[32]; struct timespec a,b;
   clock_gettime(CLOCK_MONOTONIC,&a);
@@ -24,10 +25,25 @@ int main(void){
     const unsigned char *s=sqlite3_column_text(get,0); acc+=sqlite3_column_double(get,1)+(s[0]?0:1); sqlite3_reset(get);}
   clock_gettime(CLOCK_MONOTONIC,&b);
   printf("sqlite_get:%.0f\n", ms(a,b));
+  // Twenty passes rather than one, for the reason `bench.ts` says: a single
+  // pass over a hundred thousand rows quantises to ten nanoseconds a row.
+  const int R=20;
   sqlite3_stmt *all; sqlite3_prepare_v2(db,"SELECT id, name, v FROM t",-1,&all,0);
   int c=0; double got=acc; acc=0; clock_gettime(CLOCK_MONOTONIC,&a);
-  while(sqlite3_step(all)==SQLITE_ROW){c++; acc+=sqlite3_column_int(all,0)+sqlite3_column_double(all,2)+strlen((const char*)sqlite3_column_text(all,1));}
+  for(int r=0;r<R;r++){c=0; sqlite3_reset(all);
+    while(sqlite3_step(all)==SQLITE_ROW){c++; acc+=sqlite3_column_int(all,0)+sqlite3_column_double(all,2)+strlen((const char*)sqlite3_column_text(all,1));}}
   clock_gettime(CLOCK_MONOTONIC,&b);
-  printf("sqlite_all:%.0f\ncheck:%.0f %d\n", ms(a,b), got, c);
+  printf("sqlite_all:%.0f\n", ms(a,b));
+  // The same statement over a STRICT table. Nothing changes here: sqlite reads
+  // a column the same way whatever the table promised, and the promise is
+  // something only a compiler that read the schema can spend.
+  sqlite3_exec(db,"INSERT INTO s SELECT id, name, v FROM t",0,0,0);
+  sqlite3_stmt *st; sqlite3_prepare_v2(db,"SELECT id, name, v FROM s",-1,&st,0);
+  int sc=0; double sacc=0; clock_gettime(CLOCK_MONOTONIC,&a);
+  for(int r=0;r<R;r++){sc=0; sqlite3_reset(st);
+    while(sqlite3_step(st)==SQLITE_ROW){sc++; sacc+=sqlite3_column_int(st,0)+sqlite3_column_double(st,2)+strlen((const char*)sqlite3_column_text(st,1));}}
+  clock_gettime(CLOCK_MONOTONIC,&b);
+  printf("sqlite_strict:%.0f\ncheck:%.0f %d %d\n", ms(a,b), got, c, sc);
+  (void)sacc;
   return 0;
 }
