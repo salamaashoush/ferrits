@@ -78,10 +78,10 @@ state machine of its own.
 
 **Three of the ES2027 four are finished**: `Atomics.pause`, which is the only
 member of that surface needing no threads, Explicit Resource Management, which
-is the language feature among the eleven, and Joint Iteration. Temporal is nine types
-before it is a surface, which is why only its statics are declared, and why
-`es/LEDGER.md` counts its instance members as an absent type rather than as
-missing ones.
+is the language feature among the eleven, and Joint Iteration. Temporal is the
+one left: only its statics are declared, eight of the nine classes being built
+by one, and `es/LEDGER.md` counts its instance members as waiting on an absent
+type rather than as missing ones.
 
 `using` used to be worse than missing. It parsed as an ordinary binding and
 compiled as one, so the declaration succeeded and the disposal never ran; it
@@ -201,12 +201,32 @@ number the grammar does not admit is a `SyntaxError` naming itself.
 The reviver's third argument, which carries `source`, is the other half of the
 same proposal and waits on the reviver, which `src/api/json.rs` refuses by name.
 
-**5. Temporal.** 243 members, of which the statics are declared. Build in the
-order real programs reach for it: `Temporal.Now`, `Instant`, `PlainDate`,
-`Duration`, then the rest. Each class is a type and costs five arms, so nine of
-them is the shape of the work rather than the member count. Do not let it
-swallow a session. It probably wants an area file of its own, and this file
-saying so is not the same as starting one.
+**5. Temporal.** 243 members, of which the statics are declared. Large, not
+blocked, and **not nine builtin types**: that was one route stated as the only
+one. Measured, a plain TypeScript class carries the whole shape here, statics
+that construct, getters, methods answering new instances, a `Now` as a
+namespace object and `BigInt` nanoseconds, running byte-identically to node
+with no `ty::BUILTINS` row and no `t!`, `Display` or `mir::rc_managed` arm at
+all, because a `lib/` class is an ordinary program class. `CLAUDE.md`'s own
+rule points there: `lib/` is right wherever the surface is a data structure
+rather than a syscall, and Temporal is arithmetic over an epoch.
+
+One thing is genuinely in the way and it is one mechanism rather than nine
+types. `LIBRARIES` is reached only from an `import` specifier in
+`src/loader.rs`, nothing is auto-loaded, and node's `Temporal` is a global.
+`ns_imports` will not serve, mapping a symbol to a surface *name* rather than
+to a file. So a global has to be able to resolve to a library module, which is
+plumbing any future global-backed library would use too.
+
+The time zone database is smaller than it looks. Of 256 members
+`ZonedDateTime` is 54 and two of `Now`'s six are zoned; the other seven classes
+are 196 members of pure arithmetic needing no data at all, so an ISO-only
+Temporal is most of the surface with none of the database.
+
+Build in the order real programs reach for it: `Temporal.Now`, `Instant`,
+`PlainDate`, `Duration`, then the rest. Do not let it swallow a session. It
+probably wants an area file of its own, and this file saying so is not the same
+as starting one.
 
 **6. `Float16Array`, which is built and was the last ES2025 straggler.** Not a
 type after all: every typed array here is `Ty::TypedArray(Prim)` and a width is
@@ -347,10 +367,18 @@ class the runtime raises rather than a `throw` names had no described id, so
 including what will not be built this session. A member that refuses by name is
 the contract working; a member nobody declared is the contract broken.
 
-**A new builtin type costs five arms, not one row.** `DisposableStack` and
-every Temporal class are types. `Float16Array` looked like one and was not: a
-typed array is `Ty::TypedArray(Prim)`, so a width is a row in `Prim` and its
-arms, which is worth asking before counting the five. Two of the five are
+**A new builtin type costs five arms, and may not be a builtin type at all.**
+Two things in a row here were called blocked when they were a design choice
+stated as the only route. `Float16Array` looked like a type and was a row in
+`Prim`, every typed array being `Ty::TypedArray(Prim)`. Temporal looked like
+nine types and is a `lib/` module, a library class being an ordinary program
+class with no row and no arms. Ask whether `lib/` answers it, then whether an
+existing type carries it, and only then count the five. `DisposableStack` is
+the one left that really is a type.
+
+**Measure before recording a block.** The two above were each written down as
+impossible and each cost a session's worth of caution. Write the two-line
+program and read what the compiler says. Two of the five are
 exhaustive matches, which is deliberate: the compiler refuses to build until
 both are there, and `just rc` and `just sanitize` are the gates for it rather
 than `cargo build`.
