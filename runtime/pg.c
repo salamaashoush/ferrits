@@ -20,6 +20,7 @@
 // a row.
 #include "rt.h"
 #include "async.h"
+#include "net.h"
 #include "collections.h"
 #include "except.h"
 #include "text.h"
@@ -66,6 +67,13 @@ typedef struct TsPgConn {
   int32_t kind;
   int fd;
   int32_t open;
+  // The record layer, where the connection asked for one. Postgres asks with
+  // one 8-byte packet before the handshake and speaks its own protocol
+  // underneath, so this is the same `runtime/tls.c` a socket gets and none of
+  // the socket layer around it.
+  void *tls;
+  const TsTlsOps *tls_ops;
+  void *tlsctx;
   // Whole messages, read in chunks. A field of the current row is a pointer
   // into this, which is what makes a read a load rather than a copy; it stays
   // valid until the next message is asked for, which is exactly one row.
@@ -197,12 +205,37 @@ static size_t begin(TsPgConn *c, char tag) {
 
 static void end(TsPgConn *c, size_t at) { put32(c->wbuf + at, (uint32_t)(c->wlen - at)); }
 
+// The socket, or the record layer over it. The descriptor is blocking, so a
+// `WANT_READ` or a `WANT_WRITE` is a renegotiation or a session ticket rather
+// than a caller who has to come back: the next call is what waits.
+static ssize_t conn_write(TsPgConn *c, const void *buf, size_t n) {
+  if (!c->tls) return write(c->fd, buf, n);
+  for (;;) {
+    int64_t got = 0;
+    const char *msg = NULL;
+    int r = c->tls_ops->write(c->tls, buf, (int64_t)n, &got, &msg);
+    if (r == TS_TLS_DONE) return (ssize_t)got;
+    if (r == TS_TLS_FAILED) return -1;
+  }
+}
+
+static ssize_t conn_read(TsPgConn *c, void *buf, size_t n) {
+  if (!c->tls) return read(c->fd, buf, n);
+  for (;;) {
+    int64_t got = 0;
+    const char *msg = NULL;
+    int r = c->tls_ops->read(c->tls, buf, (int64_t)n, &got, &msg);
+    if (r == TS_TLS_DONE) return (ssize_t)got;
+    if (r == TS_TLS_FAILED) return -1;
+  }
+}
+
 static void flush(TsPgConn *c) {
   size_t at = 0;
   while (at < c->wlen) {
-    ssize_t n = write(c->fd, c->wbuf + at, c->wlen - at);
+    ssize_t n = conn_write(c, c->wbuf + at, c->wlen - at);
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (!c->tls && errno == EINTR) continue;
       fail("the connection to postgres could not be written to");
     }
     at += (size_t)n;
@@ -228,9 +261,9 @@ static int fill(TsPgConn *c) {
     c->rbuf = p;
     c->rcap = want;
   }
-  ssize_t n = read(c->fd, c->rbuf + c->rhave, c->rcap - c->rhave);
+  ssize_t n = conn_read(c, c->rbuf + c->rhave, c->rcap - c->rhave);
   if (n < 0) {
-    if (errno == EINTR) return fill(c);
+    if (!c->tls && errno == EINTR) return fill(c);
     return 0;
   }
   if (n == 0) return 0;
@@ -409,12 +442,22 @@ static void scram(TsPgConn *c, const char *password) {
 
 // `postgres://user:password@host:port/database`, and the two spellings of the
 // scheme node and everyone else accept.
+// What `sslmode` may say, which is libpq's own set and its own default.
+// `prefer` asks for TLS and carries on without it where the server says no,
+// and it does not check the certificate; `require` insists on the record layer
+// and still does not check; `verify-full` is the one that authenticates the
+// server. That is libpq's meaning of each word rather than this project's
+// preference, and a client that meant something else by them would be a trap
+// laid for everybody who has read postgres's own documentation.
+enum { SSL_DISABLE = 0, SSL_PREFER = 1, SSL_REQUIRE = 2, SSL_VERIFY = 3 };
+
 typedef struct {
   char host[256];
   char user[128];
   char password[256];
   char database[128];
   int port;
+  int sslmode;
 } PgUrl;
 
 static void decode_into(char *out, size_t cap, const char *s, size_t n) {
@@ -437,6 +480,7 @@ static void parse_url(const char *url, PgUrl *u) {
   u->password[0] = 0;
   u->database[0] = 0;
   u->port = 5432;
+  u->sslmode = SSL_PREFER;
 
   const char *at = strstr(url, "://");
   if (!at) failf("`%s` is not a postgres connection string", url);
@@ -468,6 +512,19 @@ static void parse_url(const char *url, PgUrl *u) {
     decode_into(u->database, sizeof u->database, slash + 1, (size_t)(end_db - slash - 1));
   }
   if (!u->database[0]) snprintf(u->database, sizeof u->database, "%s", u->user);
+  if (query) {
+    const char *at2 = strstr(query, "sslmode=");
+    if (at2) {
+      at2 += 8;
+      if (!strncmp(at2, "disable", 7)) u->sslmode = SSL_DISABLE;
+      else if (!strncmp(at2, "prefer", 6)) u->sslmode = SSL_PREFER;
+      else if (!strncmp(at2, "require", 7)) u->sslmode = SSL_REQUIRE;
+      else if (!strncmp(at2, "verify-ca", 9)) u->sslmode = SSL_VERIFY;
+      else if (!strncmp(at2, "verify-full", 11)) u->sslmode = SSL_VERIFY;
+      else if (!strncmp(at2, "allow", 5)) u->sslmode = SSL_PREFER;
+      else failf("`sslmode` is one of disable, allow, prefer, require, verify-ca or verify-full");
+    }
+  }
 }
 
 static int dial(const PgUrl *u) {
@@ -492,6 +549,39 @@ static int dial(const PgUrl *u) {
   return fd;
 }
 
+// `SSLRequest`, which is the one message with no tag and no reply of its own:
+// eight bytes and a single byte back, `S` to go under TLS and `N` to carry on
+// without it. It goes before the startup message because the whole protocol
+// after it is inside the record layer.
+static int ask_for_tls(TsPgConn *c, const PgUrl *u) {
+  unsigned char req[8];
+  put32(req, 8);
+  put32(req + 4, 80877103);
+  if (write(c->fd, req, 8) != 8) fail("postgres could not be asked for TLS");
+  unsigned char answer = 0;
+  ssize_t n = read(c->fd, &answer, 1);
+  if (n != 1) fail("postgres closed the connection when asked for TLS");
+  if (answer != 'S') {
+    if (u->sslmode >= SSL_REQUIRE)
+      fail("this connection asked for TLS and postgres will not do it; the server has `ssl` off, or `sslmode=disable` is what the URL wants");
+    return 0;
+  }
+  // `verify-full` is the only mode that authenticates the server, which is
+  // libpq's meaning and not a choice made here.
+  TsString *host = ts_str_new_lit(u->host);
+  c->tlsctx = ts_tlsctx_new(NULL, NULL, NULL, NULL, u->sslmode == SSL_VERIFY, 0);
+  c->tls = tsi_tls_client(c->tlsctx, c->fd, host, &c->tls_ops);
+  ts_str_drop(host);
+  if (!c->tls) fail("a TLS connection to postgres could not be started");
+  for (;;) {
+    const char *msg = NULL;
+    int r = c->tls_ops->handshake(c->tls, &msg);
+    if (r == TS_TLS_DONE) break;
+    if (r == TS_TLS_FAILED) failf("the TLS handshake with postgres failed: %s", msg ? msg : "no reason given");
+  }
+  return 1;
+}
+
 TsPgConn *ts_pg_connect(TsString *url) {
   PgUrl u;
   parse_url(ts_str_flatten(url), &u);
@@ -503,6 +593,7 @@ TsPgConn *ts_pg_connect(TsString *url) {
   c->rbuf = malloc(c->rcap);
   if (!c->rbuf) fail("out of memory opening a postgres connection");
   c->open = 1;
+  if (u.sslmode != SSL_DISABLE) ask_for_tls(c, &u);
   c->user = ts_str_new_lit(u.user);
   c->database = ts_str_new_lit(u.database);
   c->password = ts_str_new_lit(u.password);
@@ -1139,6 +1230,15 @@ void ts_pg_drop(void *p) {
   }
   free(c->cache);
   free(c->cache_key);
+  if (c->tls) {
+    c->tls_ops->shutdown(c->tls);
+    c->tls_ops->release(c->tls);
+    c->tls = NULL;
+  }
+  if (c->tlsctx) {
+    ts_tlsctx_drop(c->tlsctx);
+    c->tlsctx = NULL;
+  }
   if (c->open) {
     close(c->fd);
     c->open = 0;

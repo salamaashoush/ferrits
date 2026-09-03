@@ -77,9 +77,19 @@ double ts_watch_port(TsWatch *w);
 // is what `runtime/http.c` needs: it accepts its own connections and keeps its
 // own registration. Answers null where the connection could not be started.
 void *tsi_tls_new(void *context, int fd, const TsTlsOps **ops);
+// The client half of the same, for `runtime/pg.c`: postgres asks for TLS with
+// one packet of its own before the handshake and speaks its protocol
+// underneath, so it owns the descriptor and drives its own readiness.
+void *tsi_tls_client(void *context, int fd, TsString *servername,
+                     const TsTlsOps **ops);
 // The context's counting pair, for a server that holds one for the life of
 // its listener.
 void ts_tlsctx_dup(void *p);
+// A context of the caller's own, which is what `runtime/pg.c` needs: a
+// connection string's `sslmode` is not a `tls.connect` options object and
+// nothing in this project's surface hands one over.
+void *ts_tlsctx_new(TsString *cert, TsString *key, TsString *ca, TsString *alpn,
+                    int32_t reject_unauthorized, int32_t server);
 void ts_tlsctx_drop(void *p);
 
 // The counting pair, which is also what `rc.rs` names for a `Socket` and a

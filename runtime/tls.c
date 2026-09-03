@@ -439,6 +439,44 @@ static TsPromise *wrap(TsWatch *w, TsTlsContext *c, TsString *servername,
   return tsi_watch_handshake(w);
 }
 
+// The client half of the same record layer, for a caller that owns its own
+// descriptor and drives its own readiness.
+//
+// `runtime/pg.c` is that caller. Postgres asks for TLS with one 8-byte packet
+// before the handshake and then speaks its own protocol underneath, so what it
+// needs is the state and the table and none of the socket layer around them.
+// The name is what SNI carries and what the certificate is checked against,
+// with the address-literal rule `wrap` explains above.
+void *tsi_tls_client(void *context, int fd, TsString *servername,
+                     const TsTlsOps **ops) {
+  TsTlsContext *c = context;
+  TsTls *t = calloc(1, sizeof *t);
+  if (!t) trap("out of memory starting a TLS connection");
+  t->ssl = SSL_new(c->ctx);
+  if (!t->ssl || !SSL_set_fd(t->ssl, fd)) {
+    tls_release(t);
+    ERR_clear_error();
+    return NULL;
+  }
+  ts_tlsctx_dup(c);
+  t->ctx = c;
+  SSL_set_connect_state(t->ssl);
+  if (servername && servername->len > 0) {
+    const char *name = tsi_cstr(servername);
+    int literal = tsi_ip_kind(servername) != 0;
+    if (!literal) SSL_set_tlsext_host_name(t->ssl, name);
+    if (c->verify) {
+      if (literal) {
+        X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(t->ssl), name);
+      } else {
+        SSL_set1_host(t->ssl, name);
+      }
+    }
+  }
+  *ops = &TLS_OPS;
+  return t;
+}
+
 // The same record layer, for a server whose connections `runtime/http.c`
 // accepts itself.
 //

@@ -312,14 +312,33 @@ have one. The parameter is the half worth having, because without it `tx` is a
 parameter nothing can infer, so the result goes and a body that computes
 something assigns it to what it closed over.
 
+### TLS, and `sslmode` means what libpq means by it
+
+One 8-byte `SSLRequest` before anything else, a single byte back, and then the
+whole protocol inside the record layer `runtime/tls.c` already had.
+`tsi_tls_client` is the client half of what `runtime/http.c` was already using
+for a descriptor it owns itself, which is what postgres is: it drives its own
+readiness and speaks its own protocol underneath.
+
+    ?sslmode=disable        no record layer at all
+    ?sslmode=prefer         ask, and carry on without it; the default
+    ?sslmode=require        insist on it, and check no certificate
+    ?sslmode=verify-full    and authenticate the server
+
+**Those are libpq's meanings and not this project's preference.** `require`
+encrypting without authenticating looks like a mistake and is what postgres's
+own documentation says the word means; a client that meant something safer by
+it would be a trap laid for everybody who has read that documentation. Each was
+run against a postgres with a self-signed certificate: `prefer` and `require`
+negotiate TLS 1.3, `verify-full` refuses with `CERTIFICATE_VERIFY_FAILED`,
+`require` against a server with `ssl` off refuses by name, and `prefer` against
+the same server carries on in the clear.
+
 ### What the slice does not have, in the order it is worth having
 
 **Async.** Every member is synchronous and runs on its caller, which is what
 `node:sqlite` is too. `tsi_loop_watch` and `tsi_promise_settle_*` are what an
 asynchronous one would sit on and `runtime/dgram.c` is the shape.
-
-**TLS**, which is one 8-byte `SSLRequest` before the handshake `runtime/tls.c`
-already does.
 
 **The compile-time checking**, which is `libpg_query` for syntax and a binder
 here for names, against the schema a program's own source carries. Until it

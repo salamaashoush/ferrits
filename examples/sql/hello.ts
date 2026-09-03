@@ -18,6 +18,10 @@
 // `runMany` at the bottom.
 import { SQL } from "tsllvm:sql";
 
+// `sslmode` is libpq's own word and its own meaning: `prefer` is the default
+// and asks for TLS without checking the certificate, `require` insists on the
+// record layer and still does not check, and `verify-full` is the one that
+// authenticates the server. Every managed postgres wants one of the last two.
 const db = new SQL(process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe");
 
 db.exec("DROP TABLE IF EXISTS people");
