@@ -92,3 +92,16 @@ function firstTwo(src: Generator<string>): string {
   return (x === undefined ? "-" : x) + (y === undefined ? "-" : y);
 }
 console.log(firstTwo(words()));
+
+// A generator whose element is a union hands over a member of it, and what
+// arrives is that member: `yield "a"` writes the tag the value's own type
+// picks, and so does the `yield*` that delegates to an array of them.
+function* mixed(): Generator<string | number> {
+  yield "a";
+  yield 1;
+  yield* ["b", "c"];
+  yield 2.5;
+}
+for (const v of mixed()) {
+  console.log(typeof v === "string" ? "str " + v : "num " + v);
+}

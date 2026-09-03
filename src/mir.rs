@@ -49,6 +49,11 @@ pub struct Body {
     /// The body is a generator: it suspends at `yield` and is driven by
     /// `next()` rather than by the scheduler.
     pub is_generator: bool,
+    /// What a generator declares it hands over, which is not `ret`: a
+    /// generator returns nothing and yields many times. A `yield` converts to
+    /// it the way a `return` converts to `ret`, so `yield "a"` in a
+    /// `Generator<string | Uint8Array>` arrives tagged as the member it is.
+    pub yields: Option<Ty>,
     /// Set for a method; `this` is then `locals[0]`.
     pub self_class: Option<String>,
     /// Set for a lifted lambda: the environment is `locals[0]` and holds the
@@ -83,6 +88,7 @@ impl Body {
             ret,
             is_async: false,
             is_generator: false,
+            yields: None,
             self_class: None,
             env_shape: None,
             coroutine: None,
