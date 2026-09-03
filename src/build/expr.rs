@@ -265,6 +265,16 @@ impl<'a> Builder<'a> {
                     Some(e) => {
                         let (rv, t, r) = self.expr(e)?;
                         let o = self.owned(rv, t.clone(), r);
+                        // An async generator waits on its value before handing
+                        // it over, which is what `AsyncGeneratorYield` does and
+                        // where the turn a consumer spends per step comes from.
+                        let (o, t, r) = if self.body.is_async {
+                            let (arv, at, ar) = self.await_settled(o, t, r)?;
+                            let ao = self.materialise(arv, at.clone(), ar);
+                            (ao, at, ar)
+                        } else {
+                            (o, t, r)
+                        };
                         self.coerce(o, t, r, Repr::F64)
                     }
                     None => Operand::Const(Const::Undef),
@@ -1265,6 +1275,30 @@ impl<'a> Builder<'a> {
         let bits = self.into_temp(RValue::ToBits(o), Ty::Num, Repr::Int);
         self.used_rt.insert("ts_promise_resolved");
         self.rt_call("ts_promise_resolved", vec![bits, ops], ty, repr)
+    }
+
+    /// Waiting on one value that may or may not be a promise.
+    ///
+    /// A value that is not a promise still suspends: JavaScript wraps it in a
+    /// resolved one, so a body that waits on a plain value comes back on the
+    /// next turn rather than running straight through. `for await` over an
+    /// ordinary array and `Array.fromAsync` draining one are both this, which
+    /// is why it is here rather than written out at each.
+    pub(in crate::build) fn await_settled(
+        &mut self,
+        v: Operand,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        if let Ty::Promise(t) = ty.inner() {
+            let inner = (**t).clone();
+            let ir = self.elem_r(&inner);
+            return self.await_value(v, inner, ir);
+        }
+        let held = Ty::Promise(Box::new(ty.clone()));
+        let rv = self.resolved_promise(v, ty.clone(), repr, held.clone(), Repr::F64);
+        let p = self.materialise(rv, held, Repr::F64);
+        self.await_value(p, ty, repr)
     }
 
     /// Awaiting a promise, wherever the `await` came from.

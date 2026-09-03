@@ -100,6 +100,12 @@ void tsi_defer(void (*run)(void *), void *ctx, void (*drop)(void *));
 // repeating timer being freed nowhere else.
 void *tsi_repeat_new(double ms, void (*fn)(void *), void (*drop)(void *),
                      void *ctx);
+
+// What `performance.eventLoopUtilization` reads: how long this loop has been
+// running and how much of that it spent waiting for something to happen.
+double tsi_loop_idle_ms(void);
+double tsi_loop_elapsed_ms(void);
+int32_t tsi_loop_running(void);
 void tsi_repeat_cancel(void *h);
 void tsi_repeat_ref(void *h, int32_t on);
 

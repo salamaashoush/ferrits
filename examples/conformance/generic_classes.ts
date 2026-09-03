@@ -113,3 +113,38 @@ class Tagged<T extends { name: string } = { name: string }> {
   label(): string { return "<" + this.item.name + ">"; }
 }
 console.log(new Tagged({ name: "leaf" }).label());
+
+// A type parameter's default is what a use that says nothing means, which is
+// what `<T = void>` is for: node's own `timers/promises.setTimeout` is
+// declared that way, and without it a call with nothing to infer from is
+// "cannot tell what `T` is" rather than the declaration's own answer.
+function carried<T = void>(value?: T): Promise<T> {
+  return new Promise<T>((resolve) => { resolve(value as T); });
+}
+console.log("defaulted", await carried());
+console.log("inferred ", await carried("here"));
+console.log("written  ", await carried<number>(7));
+
+// A generic generator hands over what it was instantiated with. Its yield type
+// was read off the declaration for an ordinary one and hardcoded to nothing
+// for an instantiated one, so `for await` bound the element to a `void`.
+async function* over<T>(items: T[]): AsyncGenerator<T> {
+  for (const item of items) yield item;
+}
+const got: string[] = [];
+for await (const item of over(["a", "b"])) got.push(item.toUpperCase());
+console.log("yielded  ", got.join(" "));
+
+// A `Promise<void>` settles with a value a call may leave out rather than with
+// no value at all, which is what `carried()` above is: `resolve(value as T)`
+// with `T` defaulted to `void`. Both spellings are what tsc accepts and only
+// the second used to compile.
+await new Promise<void>((resolve) => { resolve(undefined); });
+await new Promise<void>((resolve) => { resolve(); });
+// And a call that answers nothing prints as `undefined`, which is what it is.
+function nothing(): void {}
+console.log("void     ", nothing());
+
+// Top-level `await` needs the file to be a module, which tsc is right about
+// and this is the whole of what says so.
+export {};

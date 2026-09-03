@@ -1,6 +1,8 @@
-// bun-diverges: bun words an unset mark as "No mark named 'x' exists" where
-// node says `The "x" performance mark has not been set`. Node is the reference
-// the contract names and every other line here agrees.
+// bun-diverges: two ways. bun words an unset mark as "No mark named 'x'
+// exists" where node says `The "x" performance mark has not been set`, and its
+// `eventLoopUtilization` reports no idle time at all: a fifty millisecond wait
+// leaves `idle` at zero there and at fifty in node and here. Node is the
+// reference the contract names and every other line agrees.
 //
 // `performance`'s user timing: the marks a program puts down and the spans it
 // measures between them.
@@ -15,6 +17,14 @@
 // of one is refused here where node writes `PerformanceMark { ... }`. Its four
 // properties are what a program can ask, and they are printed one at a time.
 import { performance as fromModule } from "node:perf_hooks";
+
+// The loop's own accounting, read before anything has pumped it. Node answers
+// zeroes and a utilisation of zero for every call made before its `loopStart`,
+// whatever readings it was handed, rather than the NaN the division would
+// give; the top level runs ahead of the loop in both.
+const beforeLoop = performance.eventLoopUtilization();
+console.log("elu idle  :", beforeLoop.idle, beforeLoop.active, beforeLoop.utilization);
+console.log("elu self  :", performance.eventLoopUtilization(beforeLoop, beforeLoop).utilization);
 
 performance.clearMarks();
 performance.clearMeasures();
@@ -65,3 +75,19 @@ try {
 performance.clearMeasures();
 fromModule.mark("shared");
 console.log("shared:", performance.getEntriesByName("shared").length);
+
+// The same three once the loop has run, where only the shape is the same on
+// two machines: what is pinned is that a wait is idle time, that the two add
+// up to the span, and that a reading against itself is a span of nothing.
+await new Promise<void>((done) => {
+  setTimeout(done, 50);
+});
+const ran = performance.eventLoopUtilization();
+console.log("elu waited:", ran.idle >= 40, ran.active >= 0,
+            ran.utilization >= 0 && ran.utilization <= 1);
+const since = performance.eventLoopUtilization(ran, beforeLoop);
+console.log("elu span  :", since.idle >= 40, Math.abs((since.idle + since.active)
+            - (ran.idle + ran.active)) < 1e-9);
+const nothing = performance.eventLoopUtilization(ran, ran);
+console.log("elu none  :", nothing.idle, nothing.active,
+            Number.isNaN(nothing.utilization));

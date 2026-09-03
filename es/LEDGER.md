@@ -13,11 +13,11 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **318** built
-- **143** declared and refused by name
-- **10** refused, and not in the API table at all
-- **307** on a type that does not exist here
-- **30** known to the checker, no probe could call them
+- **482** built
+- **121** declared and refused by name
+- **13** refused, and not in the API table at all
+- **154** on a type that does not exist here
+- **38** known to the checker, no probe could call them
 - 808 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -32,11 +32,11 @@ What no probe here can see is a member this compiler accepts and gets
 wrong. That is `./test.sh` and `./conformance.sh`, and it is why a member
 built for the first time needs an example beside it.
 
-## ES2026 — 15 of 16 built
+## ES2026 — 16 of 16 built
 
-### Array.fromAsync — 0 of 1
+### Array.fromAsync — 1 of 1
 
-- `Array.fromAsync` declared
+- `Array.fromAsync` built
 
 ### Error.isError — 1 of 1
 
@@ -71,7 +71,7 @@ built for the first time needs an example beside it.
 - `WeakMap.prototype.getOrInsert` built
 - `WeakMap.prototype.getOrInsertComputed` built
 
-## ES2027 — 3 of 258 built
+## ES2027 — 166 of 258 built
 
 ### Atomics.pause — 1 of 1
 
@@ -100,31 +100,173 @@ built for the first time needs an example beside it.
 - `Iterator.zip` built
 - `Iterator.zipKeyed` built
 
-### Temporal — 0 of 243
+### Temporal — 163 of 243
 
-209 no-type, 23 declared, 8 undeclared, 3 unclear.
+163 built, 56 no-type, 11 unclear, 11 undeclared, 2 declared.
 
-- `Temporal.Duration.compare` declared
-- `Temporal.Duration.from` declared
-- `Temporal.Instant.compare` declared
-- `Temporal.Instant.from` declared
-- `Temporal.Instant.fromEpochMilliseconds` declared
-- `Temporal.Instant.fromEpochNanoseconds` declared
-- `Temporal.Now.instant` declared
-- `Temporal.Now.plainDateISO` declared
-- `Temporal.Now.plainDateTimeISO` declared
-- `Temporal.Now.plainTimeISO` declared
-- `Temporal.Now.timeZoneId` declared
-- `Temporal.Now.zonedDateTimeISO` declared
-- `Temporal.PlainDate.compare` declared
-- `Temporal.PlainDate.from` declared
-- `Temporal.PlainDateTime.compare` declared
-- `Temporal.PlainDateTime.from` declared
-- `Temporal.PlainMonthDay.from` declared
-- `Temporal.PlainTime.compare` declared
-- `Temporal.PlainTime.from` declared
-- `Temporal.PlainYearMonth.compare` declared
-- `Temporal.PlainYearMonth.from` declared
+- `Temporal.Duration.compare` built
+- `Temporal.Duration.from` built
+- `Temporal.Duration.prototype.abs` built
+- `Temporal.Duration.prototype.add` built
+- `Temporal.Duration.prototype.blank` built
+- `Temporal.Duration.prototype.days` built
+- `Temporal.Duration.prototype.hours` built
+- `Temporal.Duration.prototype.microseconds` built
+- `Temporal.Duration.prototype.milliseconds` built
+- `Temporal.Duration.prototype.minutes` built
+- `Temporal.Duration.prototype.months` built
+- `Temporal.Duration.prototype.nanoseconds` built
+- `Temporal.Duration.prototype.negated` built
+- `Temporal.Duration.prototype.round` built
+- `Temporal.Duration.prototype.seconds` built
+- `Temporal.Duration.prototype.sign` built
+- `Temporal.Duration.prototype.subtract` built
+- `Temporal.Duration.prototype.toJSON` built
+- `Temporal.Duration.prototype.toString` built
+- `Temporal.Duration.prototype.total` built
+- `Temporal.Duration.prototype.valueOf` built
+- `Temporal.Duration.prototype.weeks` built
+- `Temporal.Duration.prototype.with` built
+- `Temporal.Duration.prototype.years` built
+- `Temporal.Instant.compare` built
+- `Temporal.Instant.from` built
+- `Temporal.Instant.fromEpochMilliseconds` built
+- `Temporal.Instant.fromEpochNanoseconds` built
+- `Temporal.Instant.prototype.add` built
+- `Temporal.Instant.prototype.epochMilliseconds` built
+- `Temporal.Instant.prototype.epochNanoseconds` built
+- `Temporal.Instant.prototype.equals` built
+- `Temporal.Instant.prototype.round` built
+- `Temporal.Instant.prototype.since` built
+- `Temporal.Instant.prototype.subtract` built
+- `Temporal.Instant.prototype.toJSON` built
+- `Temporal.Instant.prototype.toString` built
+- `Temporal.Instant.prototype.until` built
+- `Temporal.Instant.prototype.valueOf` built
+- `Temporal.Now.instant` built
+- `Temporal.Now.plainDateISO` built
+- `Temporal.Now.plainDateTimeISO` built
+- `Temporal.Now.plainTimeISO` built
+- `Temporal.Now.timeZoneId` built
+- `Temporal.PlainDate.compare` built
+- `Temporal.PlainDate.from` built
+- `Temporal.PlainDate.prototype.add` built
+- `Temporal.PlainDate.prototype.calendarId` built
+- `Temporal.PlainDate.prototype.day` built
+- `Temporal.PlainDate.prototype.dayOfWeek` built
+- `Temporal.PlainDate.prototype.dayOfYear` built
+- `Temporal.PlainDate.prototype.daysInMonth` built
+- `Temporal.PlainDate.prototype.daysInWeek` built
+- `Temporal.PlainDate.prototype.daysInYear` built
+- `Temporal.PlainDate.prototype.equals` built
+- `Temporal.PlainDate.prototype.era` built
+- `Temporal.PlainDate.prototype.eraYear` built
+- `Temporal.PlainDate.prototype.inLeapYear` built
+- `Temporal.PlainDate.prototype.month` built
+- `Temporal.PlainDate.prototype.monthCode` built
+- `Temporal.PlainDate.prototype.monthsInYear` built
+- `Temporal.PlainDate.prototype.since` built
+- `Temporal.PlainDate.prototype.subtract` built
+- `Temporal.PlainDate.prototype.toJSON` built
+- `Temporal.PlainDate.prototype.toPlainDateTime` built
+- `Temporal.PlainDate.prototype.toPlainMonthDay` built
+- `Temporal.PlainDate.prototype.toPlainYearMonth` built
+- `Temporal.PlainDate.prototype.toString` built
+- `Temporal.PlainDate.prototype.until` built
+- `Temporal.PlainDate.prototype.valueOf` built
+- `Temporal.PlainDate.prototype.weekOfYear` built
+- `Temporal.PlainDate.prototype.with` built
+- `Temporal.PlainDate.prototype.withCalendar` built
+- `Temporal.PlainDate.prototype.year` built
+- `Temporal.PlainDate.prototype.yearOfWeek` built
+- `Temporal.PlainDateTime.compare` built
+- `Temporal.PlainDateTime.from` built
+- `Temporal.PlainDateTime.prototype.add` built
+- `Temporal.PlainDateTime.prototype.calendarId` built
+- `Temporal.PlainDateTime.prototype.day` built
+- `Temporal.PlainDateTime.prototype.dayOfWeek` built
+- `Temporal.PlainDateTime.prototype.dayOfYear` built
+- `Temporal.PlainDateTime.prototype.daysInMonth` built
+- `Temporal.PlainDateTime.prototype.daysInWeek` built
+- `Temporal.PlainDateTime.prototype.daysInYear` built
+- `Temporal.PlainDateTime.prototype.equals` built
+- `Temporal.PlainDateTime.prototype.era` built
+- `Temporal.PlainDateTime.prototype.eraYear` built
+- `Temporal.PlainDateTime.prototype.hour` built
+- `Temporal.PlainDateTime.prototype.inLeapYear` built
+- `Temporal.PlainDateTime.prototype.microsecond` built
+- `Temporal.PlainDateTime.prototype.millisecond` built
+- `Temporal.PlainDateTime.prototype.minute` built
+- `Temporal.PlainDateTime.prototype.month` built
+- `Temporal.PlainDateTime.prototype.monthCode` built
+- `Temporal.PlainDateTime.prototype.monthsInYear` built
+- `Temporal.PlainDateTime.prototype.nanosecond` built
+- `Temporal.PlainDateTime.prototype.round` built
+- `Temporal.PlainDateTime.prototype.second` built
+- `Temporal.PlainDateTime.prototype.since` built
+- `Temporal.PlainDateTime.prototype.subtract` built
+- `Temporal.PlainDateTime.prototype.toJSON` built
+- `Temporal.PlainDateTime.prototype.toPlainDate` built
+- `Temporal.PlainDateTime.prototype.toPlainTime` built
+- `Temporal.PlainDateTime.prototype.toString` built
+- `Temporal.PlainDateTime.prototype.until` built
+- `Temporal.PlainDateTime.prototype.valueOf` built
+- `Temporal.PlainDateTime.prototype.weekOfYear` built
+- `Temporal.PlainDateTime.prototype.with` built
+- `Temporal.PlainDateTime.prototype.withCalendar` built
+- `Temporal.PlainDateTime.prototype.withPlainTime` built
+- `Temporal.PlainDateTime.prototype.year` built
+- `Temporal.PlainDateTime.prototype.yearOfWeek` built
+- `Temporal.PlainMonthDay.from` built
+- `Temporal.PlainMonthDay.prototype.calendarId` built
+- `Temporal.PlainMonthDay.prototype.day` built
+- `Temporal.PlainMonthDay.prototype.equals` built
+- `Temporal.PlainMonthDay.prototype.monthCode` built
+- `Temporal.PlainMonthDay.prototype.toJSON` built
+- `Temporal.PlainMonthDay.prototype.toPlainDate` built
+- `Temporal.PlainMonthDay.prototype.toString` built
+- `Temporal.PlainMonthDay.prototype.valueOf` built
+- `Temporal.PlainMonthDay.prototype.with` built
+- `Temporal.PlainTime.compare` built
+- `Temporal.PlainTime.from` built
+- `Temporal.PlainTime.prototype.add` built
+- `Temporal.PlainTime.prototype.equals` built
+- `Temporal.PlainTime.prototype.hour` built
+- `Temporal.PlainTime.prototype.microsecond` built
+- `Temporal.PlainTime.prototype.millisecond` built
+- `Temporal.PlainTime.prototype.minute` built
+- `Temporal.PlainTime.prototype.nanosecond` built
+- `Temporal.PlainTime.prototype.round` built
+- `Temporal.PlainTime.prototype.second` built
+- `Temporal.PlainTime.prototype.since` built
+- `Temporal.PlainTime.prototype.subtract` built
+- `Temporal.PlainTime.prototype.toJSON` built
+- `Temporal.PlainTime.prototype.toString` built
+- `Temporal.PlainTime.prototype.until` built
+- `Temporal.PlainTime.prototype.valueOf` built
+- `Temporal.PlainTime.prototype.with` built
+- `Temporal.PlainYearMonth.compare` built
+- `Temporal.PlainYearMonth.from` built
+- `Temporal.PlainYearMonth.prototype.add` built
+- `Temporal.PlainYearMonth.prototype.calendarId` built
+- `Temporal.PlainYearMonth.prototype.daysInMonth` built
+- `Temporal.PlainYearMonth.prototype.daysInYear` built
+- `Temporal.PlainYearMonth.prototype.equals` built
+- `Temporal.PlainYearMonth.prototype.era` built
+- `Temporal.PlainYearMonth.prototype.eraYear` built
+- `Temporal.PlainYearMonth.prototype.inLeapYear` built
+- `Temporal.PlainYearMonth.prototype.month` built
+- `Temporal.PlainYearMonth.prototype.monthCode` built
+- `Temporal.PlainYearMonth.prototype.monthsInYear` built
+- `Temporal.PlainYearMonth.prototype.since` built
+- `Temporal.PlainYearMonth.prototype.subtract` built
+- `Temporal.PlainYearMonth.prototype.toJSON` built
+- `Temporal.PlainYearMonth.prototype.toPlainDate` built
+- `Temporal.PlainYearMonth.prototype.toString` built
+- `Temporal.PlainYearMonth.prototype.until` built
+- `Temporal.PlainYearMonth.prototype.valueOf` built
+- `Temporal.PlainYearMonth.prototype.with` built
+- `Temporal.PlainYearMonth.prototype.year` built
 - `Temporal.ZonedDateTime.compare` declared
 - `Temporal.ZonedDateTime.from` declared
 
@@ -142,10 +284,9 @@ is not there yet, with the sentence the compiler answers with.
 
 - `message` no-type — `AggregateError` is only produced by `Promise.any` here; declare a                  class of your own to construct one directly
 
-### Array — 3 built, 1 declared, 0 undeclared, 0 no type, 1 unclear
+### Array — 4 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
-- `fromAsync` declared — `Array.fromAsync` is declared and not built yet
 
 ### Array.prototype — 36 built, 2 declared, 0 undeclared, 2 no type, 0 unclear
 
@@ -569,245 +710,82 @@ is not there yet, with the sentence the compiler answers with.
 
 - `message` no-type — unknown class `SyntaxError`
 
-### Temporal — 0 built, 0 declared, 8 undeclared, 0 no type, 2 unclear
+### Temporal — 0 built, 0 declared, 0 undeclared, 0 no type, 10 unclear
 
-- `Duration` undeclared — `Temporal.Duration` is not supported
-- `Instant` undeclared — `Temporal.Instant` is not supported
-- `Now` unclear — `Temporal.Now` is a namespace rather than a value
-- `PlainDate` undeclared — `Temporal.PlainDate` is not supported
-- `PlainDateTime` undeclared — `Temporal.PlainDateTime` is not supported
-- `PlainMonthDay` undeclared — `Temporal.PlainMonthDay` is not supported
-- `PlainTime` undeclared — `Temporal.PlainTime` is not supported
-- `PlainYearMonth` undeclared — `Temporal.PlainYearMonth` is not supported
+- `Duration` unclear — `Duration` is not a function
+- `Instant` unclear — `Instant` is not a function
+- `Now` unclear — `Now` has to be imported by name to be used here
+- `PlainDate` unclear — `PlainDate` is not a function
+- `PlainDateTime` unclear — `PlainDateTime` is not a function
+- `PlainMonthDay` unclear — `PlainMonthDay` is not a function
+- `PlainTime` unclear — `PlainTime` is not a function
+- `PlainYearMonth` unclear — `PlainYearMonth` is not a function
 - `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
-- `ZonedDateTime` undeclared — `Temporal.ZonedDateTime` is not supported
+- `ZonedDateTime` unclear — `ZonedDateTime` is not exported by the `Temporal` global
 
-### Temporal.Duration — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
+### Temporal.Duration — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` declared — `Temporal.Duration.compare` is declared and not built yet
-- `from` declared — `Temporal.Duration.from` is declared and not built yet
 
-### Temporal.Duration.prototype — 0 built, 0 declared, 0 undeclared, 24 no type, 0 unclear
+### Temporal.Duration.prototype — 22 built, 0 declared, 1 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Temporal.Duration.from` is declared and not built yet
-- `abs` no-type — `Temporal.Duration.from` is declared and not built yet
-- `add` no-type — `Temporal.Duration.from` is declared and not built yet
-- `blank` no-type — `Temporal.Duration.from` is declared and not built yet
-- `days` no-type — `Temporal.Duration.from` is declared and not built yet
-- `hours` no-type — `Temporal.Duration.from` is declared and not built yet
-- `microseconds` no-type — `Temporal.Duration.from` is declared and not built yet
-- `milliseconds` no-type — `Temporal.Duration.from` is declared and not built yet
-- `minutes` no-type — `Temporal.Duration.from` is declared and not built yet
-- `months` no-type — `Temporal.Duration.from` is declared and not built yet
-- `nanoseconds` no-type — `Temporal.Duration.from` is declared and not built yet
-- `negated` no-type — `Temporal.Duration.from` is declared and not built yet
-- `round` no-type — `Temporal.Duration.from` is declared and not built yet
-- `seconds` no-type — `Temporal.Duration.from` is declared and not built yet
-- `sign` no-type — `Temporal.Duration.from` is declared and not built yet
-- `subtract` no-type — `Temporal.Duration.from` is declared and not built yet
-- `toJSON` no-type — `Temporal.Duration.from` is declared and not built yet
-- `toLocaleString` no-type — `Temporal.Duration.from` is declared and not built yet
-- `toString` no-type — `Temporal.Duration.from` is declared and not built yet
-- `total` no-type — `Temporal.Duration.from` is declared and not built yet
-- `valueOf` no-type — `Temporal.Duration.from` is declared and not built yet
-- `weeks` no-type — `Temporal.Duration.from` is declared and not built yet
-- `with` no-type — `Temporal.Duration.from` is declared and not built yet
-- `years` no-type — `Temporal.Duration.from` is declared and not built yet
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `toLocaleString` undeclared — `Duration` has no method `toLocaleString`
 
-### Temporal.Instant — 0 built, 4 declared, 0 undeclared, 0 no type, 0 unclear
+### Temporal.Instant — 4 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` declared — `Temporal.Instant.compare` is declared and not built yet
-- `from` declared — `Temporal.Instant.from` is declared and not built yet
-- `fromEpochMilliseconds` declared — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `fromEpochNanoseconds` declared — `Temporal.Instant.fromEpochNanoseconds` is declared and not built yet
 
-### Temporal.Instant.prototype — 0 built, 0 declared, 0 undeclared, 14 no type, 0 unclear
+### Temporal.Instant.prototype — 11 built, 0 declared, 2 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `add` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `epochMilliseconds` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `epochNanoseconds` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `equals` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `round` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `since` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `subtract` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `toJSON` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `toLocaleString` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `toString` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `toZonedDateTimeISO` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `until` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
-- `valueOf` no-type — `Temporal.Instant.fromEpochMilliseconds` is declared and not built yet
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `toLocaleString` undeclared — `Instant` has no method `toLocaleString`
+- `toZonedDateTimeISO` undeclared — `Instant` has no method `toZonedDateTimeISO`
 
-### Temporal.Now — 0 built, 6 declared, 0 undeclared, 0 no type, 1 unclear
+### Temporal.Now — 5 built, 0 declared, 1 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
-- `instant` declared — `Temporal.Now.instant` is declared and not built yet
-- `plainDateISO` declared — `Temporal.Now.plainDateISO` is declared and not built yet
-- `plainDateTimeISO` declared — `Temporal.Now.plainDateTimeISO` is declared and not built yet
-- `plainTimeISO` declared — `Temporal.Now.plainTimeISO` is declared and not built yet
-- `timeZoneId` declared — `Temporal.Now.timeZoneId` is declared and not built yet
-- `zonedDateTimeISO` declared — `Temporal.Now.zonedDateTimeISO` is declared and not built yet
+- `zonedDateTimeISO` undeclared — `Now` has no static `zonedDateTimeISO`
 
-### Temporal.PlainDate — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
+### Temporal.PlainDate — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` declared — `Temporal.PlainDate.compare` is declared and not built yet
-- `from` declared — `Temporal.PlainDate.from` is declared and not built yet
 
-### Temporal.PlainDate.prototype — 0 built, 0 declared, 0 undeclared, 32 no type, 0 unclear
+### Temporal.PlainDate.prototype — 29 built, 0 declared, 2 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `Temporal.PlainDate`
-- `add` no-type — unknown class `Temporal.PlainDate`
-- `calendarId` no-type — unknown class `Temporal.PlainDate`
-- `day` no-type — unknown class `Temporal.PlainDate`
-- `dayOfWeek` no-type — unknown class `Temporal.PlainDate`
-- `dayOfYear` no-type — unknown class `Temporal.PlainDate`
-- `daysInMonth` no-type — unknown class `Temporal.PlainDate`
-- `daysInWeek` no-type — unknown class `Temporal.PlainDate`
-- `daysInYear` no-type — unknown class `Temporal.PlainDate`
-- `equals` no-type — unknown class `Temporal.PlainDate`
-- `era` no-type — unknown class `Temporal.PlainDate`
-- `eraYear` no-type — unknown class `Temporal.PlainDate`
-- `inLeapYear` no-type — unknown class `Temporal.PlainDate`
-- `month` no-type — unknown class `Temporal.PlainDate`
-- `monthCode` no-type — unknown class `Temporal.PlainDate`
-- `monthsInYear` no-type — unknown class `Temporal.PlainDate`
-- `since` no-type — unknown class `Temporal.PlainDate`
-- `subtract` no-type — unknown class `Temporal.PlainDate`
-- `toJSON` no-type — unknown class `Temporal.PlainDate`
-- `toLocaleString` no-type — unknown class `Temporal.PlainDate`
-- `toPlainDateTime` no-type — unknown class `Temporal.PlainDate`
-- `toPlainMonthDay` no-type — unknown class `Temporal.PlainDate`
-- `toPlainYearMonth` no-type — unknown class `Temporal.PlainDate`
-- `toString` no-type — unknown class `Temporal.PlainDate`
-- `toZonedDateTime` no-type — unknown class `Temporal.PlainDate`
-- `until` no-type — unknown class `Temporal.PlainDate`
-- `valueOf` no-type — unknown class `Temporal.PlainDate`
-- `weekOfYear` no-type — unknown class `Temporal.PlainDate`
-- `with` no-type — unknown class `Temporal.PlainDate`
-- `withCalendar` no-type — unknown class `Temporal.PlainDate`
-- `year` no-type — unknown class `Temporal.PlainDate`
-- `yearOfWeek` no-type — unknown class `Temporal.PlainDate`
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `toLocaleString` undeclared — `PlainDate` has no method `toLocaleString`
+- `toZonedDateTime` undeclared — `PlainDate` has no method `toZonedDateTime`
 
-### Temporal.PlainDateTime — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
+### Temporal.PlainDateTime — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` declared — `Temporal.PlainDateTime.compare` is declared and not built yet
-- `from` declared — `Temporal.PlainDateTime.from` is declared and not built yet
 
-### Temporal.PlainDateTime.prototype — 0 built, 0 declared, 0 undeclared, 39 no type, 0 unclear
+### Temporal.PlainDateTime.prototype — 36 built, 0 declared, 2 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `Temporal.PlainDateTime`
-- `add` no-type — unknown class `Temporal.PlainDateTime`
-- `calendarId` no-type — unknown class `Temporal.PlainDateTime`
-- `day` no-type — unknown class `Temporal.PlainDateTime`
-- `dayOfWeek` no-type — unknown class `Temporal.PlainDateTime`
-- `dayOfYear` no-type — unknown class `Temporal.PlainDateTime`
-- `daysInMonth` no-type — unknown class `Temporal.PlainDateTime`
-- `daysInWeek` no-type — unknown class `Temporal.PlainDateTime`
-- `daysInYear` no-type — unknown class `Temporal.PlainDateTime`
-- `equals` no-type — unknown class `Temporal.PlainDateTime`
-- `era` no-type — unknown class `Temporal.PlainDateTime`
-- `eraYear` no-type — unknown class `Temporal.PlainDateTime`
-- `hour` no-type — unknown class `Temporal.PlainDateTime`
-- `inLeapYear` no-type — unknown class `Temporal.PlainDateTime`
-- `microsecond` no-type — unknown class `Temporal.PlainDateTime`
-- `millisecond` no-type — unknown class `Temporal.PlainDateTime`
-- `minute` no-type — unknown class `Temporal.PlainDateTime`
-- `month` no-type — unknown class `Temporal.PlainDateTime`
-- `monthCode` no-type — unknown class `Temporal.PlainDateTime`
-- `monthsInYear` no-type — unknown class `Temporal.PlainDateTime`
-- `nanosecond` no-type — unknown class `Temporal.PlainDateTime`
-- `round` no-type — unknown class `Temporal.PlainDateTime`
-- `second` no-type — unknown class `Temporal.PlainDateTime`
-- `since` no-type — unknown class `Temporal.PlainDateTime`
-- `subtract` no-type — unknown class `Temporal.PlainDateTime`
-- `toJSON` no-type — unknown class `Temporal.PlainDateTime`
-- `toLocaleString` no-type — unknown class `Temporal.PlainDateTime`
-- `toPlainDate` no-type — unknown class `Temporal.PlainDateTime`
-- `toPlainTime` no-type — unknown class `Temporal.PlainDateTime`
-- `toString` no-type — unknown class `Temporal.PlainDateTime`
-- `toZonedDateTime` no-type — unknown class `Temporal.PlainDateTime`
-- `until` no-type — unknown class `Temporal.PlainDateTime`
-- `valueOf` no-type — unknown class `Temporal.PlainDateTime`
-- `weekOfYear` no-type — unknown class `Temporal.PlainDateTime`
-- `with` no-type — unknown class `Temporal.PlainDateTime`
-- `withCalendar` no-type — unknown class `Temporal.PlainDateTime`
-- `withPlainTime` no-type — unknown class `Temporal.PlainDateTime`
-- `year` no-type — unknown class `Temporal.PlainDateTime`
-- `yearOfWeek` no-type — unknown class `Temporal.PlainDateTime`
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `toLocaleString` undeclared — `PlainDateTime` has no method `toLocaleString`
+- `toZonedDateTime` undeclared — `PlainDateTime` has no method `toZonedDateTime`
 
-### Temporal.PlainMonthDay — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### Temporal.PlainMonthDay — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `from` declared — `Temporal.PlainMonthDay.from` is declared and not built yet
 
-### Temporal.PlainMonthDay.prototype — 0 built, 0 declared, 0 undeclared, 11 no type, 0 unclear
+### Temporal.PlainMonthDay.prototype — 9 built, 0 declared, 1 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `Temporal.PlainMonthDay`
-- `calendarId` no-type — unknown class `Temporal.PlainMonthDay`
-- `day` no-type — unknown class `Temporal.PlainMonthDay`
-- `equals` no-type — unknown class `Temporal.PlainMonthDay`
-- `monthCode` no-type — unknown class `Temporal.PlainMonthDay`
-- `toJSON` no-type — unknown class `Temporal.PlainMonthDay`
-- `toLocaleString` no-type — unknown class `Temporal.PlainMonthDay`
-- `toPlainDate` no-type — unknown class `Temporal.PlainMonthDay`
-- `toString` no-type — unknown class `Temporal.PlainMonthDay`
-- `valueOf` no-type — unknown class `Temporal.PlainMonthDay`
-- `with` no-type — unknown class `Temporal.PlainMonthDay`
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `toLocaleString` undeclared — `PlainMonthDay` has no method `toLocaleString`
 
-### Temporal.PlainTime — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
+### Temporal.PlainTime — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` declared — `Temporal.PlainTime.compare` is declared and not built yet
-- `from` declared — `Temporal.PlainTime.from` is declared and not built yet
 
-### Temporal.PlainTime.prototype — 0 built, 0 declared, 0 undeclared, 18 no type, 0 unclear
+### Temporal.PlainTime.prototype — 16 built, 0 declared, 1 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `Temporal.PlainTime`
-- `add` no-type — unknown class `Temporal.PlainTime`
-- `equals` no-type — unknown class `Temporal.PlainTime`
-- `hour` no-type — unknown class `Temporal.PlainTime`
-- `microsecond` no-type — unknown class `Temporal.PlainTime`
-- `millisecond` no-type — unknown class `Temporal.PlainTime`
-- `minute` no-type — unknown class `Temporal.PlainTime`
-- `nanosecond` no-type — unknown class `Temporal.PlainTime`
-- `round` no-type — unknown class `Temporal.PlainTime`
-- `second` no-type — unknown class `Temporal.PlainTime`
-- `since` no-type — unknown class `Temporal.PlainTime`
-- `subtract` no-type — unknown class `Temporal.PlainTime`
-- `toJSON` no-type — unknown class `Temporal.PlainTime`
-- `toLocaleString` no-type — unknown class `Temporal.PlainTime`
-- `toString` no-type — unknown class `Temporal.PlainTime`
-- `until` no-type — unknown class `Temporal.PlainTime`
-- `valueOf` no-type — unknown class `Temporal.PlainTime`
-- `with` no-type — unknown class `Temporal.PlainTime`
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `toLocaleString` undeclared — `PlainTime` has no method `toLocaleString`
 
-### Temporal.PlainYearMonth — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
+### Temporal.PlainYearMonth — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `compare` declared — `Temporal.PlainYearMonth.compare` is declared and not built yet
-- `from` declared — `Temporal.PlainYearMonth.from` is declared and not built yet
 
-### Temporal.PlainYearMonth.prototype — 0 built, 0 declared, 0 undeclared, 22 no type, 0 unclear
+### Temporal.PlainYearMonth.prototype — 20 built, 0 declared, 1 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `Temporal.PlainYearMonth`
-- `add` no-type — unknown class `Temporal.PlainYearMonth`
-- `calendarId` no-type — unknown class `Temporal.PlainYearMonth`
-- `daysInMonth` no-type — unknown class `Temporal.PlainYearMonth`
-- `daysInYear` no-type — unknown class `Temporal.PlainYearMonth`
-- `equals` no-type — unknown class `Temporal.PlainYearMonth`
-- `era` no-type — unknown class `Temporal.PlainYearMonth`
-- `eraYear` no-type — unknown class `Temporal.PlainYearMonth`
-- `inLeapYear` no-type — unknown class `Temporal.PlainYearMonth`
-- `month` no-type — unknown class `Temporal.PlainYearMonth`
-- `monthCode` no-type — unknown class `Temporal.PlainYearMonth`
-- `monthsInYear` no-type — unknown class `Temporal.PlainYearMonth`
-- `since` no-type — unknown class `Temporal.PlainYearMonth`
-- `subtract` no-type — unknown class `Temporal.PlainYearMonth`
-- `toJSON` no-type — unknown class `Temporal.PlainYearMonth`
-- `toLocaleString` no-type — unknown class `Temporal.PlainYearMonth`
-- `toPlainDate` no-type — unknown class `Temporal.PlainYearMonth`
-- `toString` no-type — unknown class `Temporal.PlainYearMonth`
-- `until` no-type — unknown class `Temporal.PlainYearMonth`
-- `valueOf` no-type — unknown class `Temporal.PlainYearMonth`
-- `with` no-type — unknown class `Temporal.PlainYearMonth`
-- `year` no-type — unknown class `Temporal.PlainYearMonth`
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `toLocaleString` undeclared — `PlainYearMonth` has no method `toLocaleString`
 
 ### Temporal.ZonedDateTime — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -816,55 +794,55 @@ is not there yet, with the sentence the compiler answers with.
 
 ### Temporal.ZonedDateTime.prototype — 0 built, 0 declared, 0 undeclared, 49 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `number` has no method `toZonedDateTime`
-- `add` no-type — `number` has no method `toZonedDateTime`
-- `calendarId` no-type — `number` has no method `toZonedDateTime`
-- `day` no-type — `number` has no method `toZonedDateTime`
-- `dayOfWeek` no-type — `number` has no method `toZonedDateTime`
-- `dayOfYear` no-type — `number` has no method `toZonedDateTime`
-- `daysInMonth` no-type — `number` has no method `toZonedDateTime`
-- `daysInWeek` no-type — `number` has no method `toZonedDateTime`
-- `daysInYear` no-type — `number` has no method `toZonedDateTime`
-- `epochMilliseconds` no-type — `number` has no method `toZonedDateTime`
-- `epochNanoseconds` no-type — `number` has no method `toZonedDateTime`
-- `equals` no-type — `number` has no method `toZonedDateTime`
-- `era` no-type — `number` has no method `toZonedDateTime`
-- `eraYear` no-type — `number` has no method `toZonedDateTime`
-- `getTimeZoneTransition` no-type — `number` has no method `toZonedDateTime`
-- `hour` no-type — `number` has no method `toZonedDateTime`
-- `hoursInDay` no-type — `number` has no method `toZonedDateTime`
-- `inLeapYear` no-type — `number` has no method `toZonedDateTime`
-- `microsecond` no-type — `number` has no method `toZonedDateTime`
-- `millisecond` no-type — `number` has no method `toZonedDateTime`
-- `minute` no-type — `number` has no method `toZonedDateTime`
-- `month` no-type — `number` has no method `toZonedDateTime`
-- `monthCode` no-type — `number` has no method `toZonedDateTime`
-- `monthsInYear` no-type — `number` has no method `toZonedDateTime`
-- `nanosecond` no-type — `number` has no method `toZonedDateTime`
-- `offset` no-type — `number` has no method `toZonedDateTime`
-- `offsetNanoseconds` no-type — `number` has no method `toZonedDateTime`
-- `round` no-type — `number` has no method `toZonedDateTime`
-- `second` no-type — `number` has no method `toZonedDateTime`
-- `since` no-type — `number` has no method `toZonedDateTime`
-- `startOfDay` no-type — `number` has no method `toZonedDateTime`
-- `subtract` no-type — `number` has no method `toZonedDateTime`
-- `timeZoneId` no-type — `number` has no method `toZonedDateTime`
-- `toInstant` no-type — `number` has no method `toZonedDateTime`
-- `toJSON` no-type — `number` has no method `toZonedDateTime`
-- `toLocaleString` no-type — `number` has no method `toZonedDateTime`
-- `toPlainDate` no-type — `number` has no method `toZonedDateTime`
-- `toPlainDateTime` no-type — `number` has no method `toZonedDateTime`
-- `toPlainTime` no-type — `number` has no method `toZonedDateTime`
-- `toString` no-type — `number` has no method `toZonedDateTime`
-- `until` no-type — `number` has no method `toZonedDateTime`
-- `valueOf` no-type — `number` has no method `toZonedDateTime`
-- `weekOfYear` no-type — `number` has no method `toZonedDateTime`
-- `with` no-type — `number` has no method `toZonedDateTime`
-- `withCalendar` no-type — `number` has no method `toZonedDateTime`
-- `withPlainTime` no-type — `number` has no method `toZonedDateTime`
-- `withTimeZone` no-type — `number` has no method `toZonedDateTime`
-- `year` no-type — `number` has no method `toZonedDateTime`
-- `yearOfWeek` no-type — `number` has no method `toZonedDateTime`
+- `Symbol(Symbol.toStringTag)` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `add` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `calendarId` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `day` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `dayOfWeek` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `dayOfYear` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `daysInMonth` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `daysInWeek` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `daysInYear` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `epochMilliseconds` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `epochNanoseconds` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `equals` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `era` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `eraYear` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `getTimeZoneTransition` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `hour` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `hoursInDay` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `inLeapYear` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `microsecond` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `millisecond` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `minute` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `month` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `monthCode` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `monthsInYear` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `nanosecond` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `offset` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `offsetNanoseconds` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `round` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `second` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `since` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `startOfDay` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `subtract` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `timeZoneId` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `toInstant` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `toJSON` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `toLocaleString` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `toPlainDate` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `toPlainDateTime` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `toPlainTime` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `toString` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `until` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `valueOf` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `weekOfYear` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `with` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `withCalendar` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `withPlainTime` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `withTimeZone` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `year` no-type — `PlainDateTime` has no method `toZonedDateTime`
+- `yearOfWeek` no-type — `PlainDateTime` has no method `toZonedDateTime`
 
 ### TypeError.prototype — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 

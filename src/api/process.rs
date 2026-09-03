@@ -159,9 +159,16 @@ members! {
             Lower::Refused("a compiled program has no JavaScript frames for a \
                             source map to name");
 
-        // Declared and not built. The channel to a parent that spawned this
-        // with an IPC pipe, which needs `child_process` first.
-        prop connected() -> Bool = Lower::Todo;
+        // Declared and not built. The channel to whoever spawned this with an
+        // IPC pipe, which is not `child_process` and never was: node finds it
+        // through `NODE_CHANNEL_FD` in the environment, so what a compiled
+        // program needs is that descriptor and node's own framing over it,
+        // newline-delimited JSON with a handle-passing case beside it.
+        //
+        // All three are `undefined` in node where there is no channel rather
+        // than a function that answers false, which is why `connected` says
+        // `_` here: `boolean | undefined` is what it would have to be.
+        prop connected() -> _ = Lower::Todo;
         fn disconnect() -> Void = Lower::Todo;
         fn send(Str) -> Bool = Lower::Todo;
         // Node's own `.env` parser, which is neither dotenv's nor a line

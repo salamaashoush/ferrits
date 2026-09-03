@@ -27,6 +27,12 @@
 
 use super::*;
 
+/// What all three shapes of `eventLoopUtilization` answer, which is also what
+/// the two optional arguments are: a reading is compared with a reading.
+fn elu_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "Elu")
+}
+
 members! {
     "performance" {
         fn now() -> Num = Lower::Rt("ts_perf_now", &[]);
@@ -59,10 +65,16 @@ members! {
             Lower::Rt("ts_perf_entries_by_name", &[At(0), AtOr(1, U)]);
         fn getEntriesByType(Str) -> [PerfEntry] =
             Lower::Rt("ts_perf_entries_by_type", &[At(0)]);
-        // The loop's own accounting, which this loop does not keep:
-        // `pump_once` measures nothing about how long it spent idle, and
-        // answering a made-up utilisation would be worse than saying so.
-        opt0 eventLoopUtilization(_, _) -> _ = Lower::Todo;
+        // The loop's own accounting, which the loop keeps now: the instant
+        // either side of every wait it takes, which is what libuv's
+        // `uv_metrics_idle_time` is and what node reads for this.
+        //
+        // Three shapes at one name, and the runtime reads which from what it
+        // was handed: nothing is the whole loop so far, one reading is what
+        // has happened since it, and two is the span between them with the
+        // later one first.
+        opt0 eventLoopUtilization(_, _) -> _ from elu_ty =
+            Lower::Custom(crate::build::lower::process::elu);
         prop nodeTiming() -> _ = Lower::Todo;
         // Node's answer carries `nodeTiming`, so this waits on that one rather
         // than on anything of its own.
@@ -87,7 +99,8 @@ members! {
             Lower::Rt("ts_perf_entries_by_name", &[At(0), AtOr(1, U)]);
         fn getEntriesByType(Str) -> [PerfEntry] =
             Lower::Rt("ts_perf_entries_by_type", &[At(0)]);
-        opt0 eventLoopUtilization(_, _) -> _ = Lower::Todo;
+        opt0 eventLoopUtilization(_, _) -> _ from elu_ty =
+            Lower::Custom(crate::build::lower::process::elu);
         prop nodeTiming() -> _ = Lower::Todo;
         fn toJSON() -> _ = Lower::Todo;
     }

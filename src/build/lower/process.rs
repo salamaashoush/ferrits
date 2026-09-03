@@ -201,3 +201,30 @@ pub fn init_groups<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)>
     b.emit(StmtKind::Eval(rv));
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
+
+/// `performance.eventLoopUtilization([since[, before]])`.
+///
+/// The arguments are readings this one answered earlier, so what they are is
+/// checked here rather than declared: a record in a parameter position has no
+/// `Ret` to intern it, and `_` alone would let a number through to a helper
+/// that reads a pointer.
+pub fn elu<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(want) = crate::api::record::interned(&b.a.shapes, "Elu") else {
+        return err(b.file, cx.span, "the `Elu` record was never interned");
+    };
+    let mut args = Vec::new();
+    for i in 0..2 {
+        match cx.call.arguments.get(i).and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+                args.push(b.materialise(rv, t, r));
+            }
+            // The reading that was not given, as the null pointer the runtime
+            // reads as "no earlier one".
+            None => args.push(Operand::Const(Const::Undef)),
+        }
+    }
+    let out = cx.ty.clone();
+    let rv = b.rt_call("ts_perf_elu", args, out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}

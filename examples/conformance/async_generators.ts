@@ -111,6 +111,19 @@ async function main(): Promise<void> {
     console.log("array", v);
   }
 
+  // And over an array of things that are not promises, which is the same
+  // syntax and the common case for it. Each element is wrapped in a resolved
+  // promise before it is waited on, exactly as `await 5` is: handing the value
+  // over unwrapped read a double as a promise, so a `number[]` did not
+  // assemble and a `string[]` walked off a header that was never there and
+  // printed nothing at all.
+  for await (const v of [1, 2, 3]) {
+    console.log("plain", v);
+  }
+  for await (const s of ["a", "b"]) {
+    console.log("plain", s);
+  }
+
   console.log("done");
 }
 

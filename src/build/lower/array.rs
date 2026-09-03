@@ -1275,3 +1275,279 @@ pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let elem = crate::api::elem_of(&cx.recv_ty);
     b.array_method(cx.name(), recv, &elem, cx.call, cx.ty, cx.repr, cx.span)
 }
+
+impl<'a> Builder<'a> {
+    /// `Array.fromAsync(src)` and `Array.fromAsync(src, map)`.
+    ///
+    /// A coroutine of its own rather than a loop in the caller. The member
+    /// answers a promise from synchronous code, so a drain written where the
+    /// call is would run every wait in the caller's turn and settle before the
+    /// caller had the promise back. `taskGroup` is built the same way and for
+    /// the same reason.
+    ///
+    /// The source and the mapper go into the frame; everything else the drain
+    /// needs is a local, and `coro::split` spills the ones that are live
+    /// across a wait exactly as it does for a body a program wrote.
+    fn array_from_async(&mut self, cx: &Cx<'a>) -> R<(RValue, Ty, Repr)> {
+        let Ty::Promise(out_ty) = cx.ty.inner().clone() else {
+            return err(self.file, cx.span, "`Array.fromAsync` answers with a promise");
+        };
+        let out_ty = *out_ty;
+        if !matches!(out_ty.inner(), Ty::Array(_)) {
+            return err(self.file, cx.span, "`Array.fromAsync` answers with an array");
+        }
+        let Some(se) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, cx.span, "`Array.fromAsync` needs a source to drain");
+        };
+        let (srv, src_ty, src_repr) = self.expr(se)?;
+        let src = self.materialise(srv, src_ty.clone(), src_repr);
+        let mapper = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+            None => None,
+            Some(me) => {
+                let (mrv, mty, mrr) = self.expr(me)?;
+                let m = self.materialise(mrv, mty.clone(), mrr);
+                Some((m, mty, mrr))
+            }
+        };
+
+        let frame = self.frames.len() as u32;
+        let mut slots = vec![FrameSlot {
+            ll: src_ty.ll_repr(src_repr),
+            ty: src_ty.clone(),
+            cell: false,
+        }];
+        if let Some((_, mty, mrr)) = &mapper {
+            slots.push(FrameSlot { ll: mty.ll_repr(*mrr), ty: mty.clone(), cell: false });
+        }
+        self.frames.push(slots);
+        let name = format!("ts.fromasync.{frame}");
+
+        let map_ty = mapper.as_ref().map(|(_, t, r)| (t.clone(), *r));
+        let saved = self.swap_out();
+        let built =
+            self.from_async_body(&name, frame, (&src_ty, src_repr), map_ty, &out_ty, cx.span);
+        self.swap_in(saved);
+        self.extra.push(built?);
+
+        let fr = self.into_temp(
+            RValue::Call {
+                func: Callee::Runtime("ts_alloc"),
+                args: vec![Operand::Const(Const::FrameSize(frame))],
+            },
+            Ty::Undef,
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_alloc");
+        let Some(fr_l) = fr.local() else {
+            return err(self.file, cx.span, "the `Array.fromAsync` frame needs a local");
+        };
+        self.emit(StmtKind::Assign(
+            Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame) },
+            RValue::Use(src),
+        ));
+        if let Some((m, _, _)) = mapper {
+            self.emit(StmtKind::Assign(
+                Place::Field { base: fr_l, index: 1, owner: FieldOwner::Frame(frame) },
+                RValue::Use(m),
+            ));
+        }
+        self.used_rt.insert("ts_spawn");
+        let call = self.rt_call(
+            "ts_spawn",
+            vec![
+                Operand::Const(Const::FnRef(format!("{name}.body"))),
+                fr,
+                Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
+                Operand::Const(Const::ElemOps(out_ty)),
+            ],
+            cx.ty.clone(),
+            Repr::F64,
+        );
+        Ok((call, cx.ty.clone(), cx.repr))
+    }
+
+    /// The drain itself: one value per turn, appended as it arrives.
+    fn from_async_body(
+        &mut self,
+        name: &str,
+        frame: u32,
+        src: (&Ty, Repr),
+        map: Option<(Ty, Repr)>,
+        out_ty: &Ty,
+        span: Span,
+    ) -> R<Body> {
+        let (src_ty, src_repr) = src;
+        let Ty::Array(elem) = out_ty.inner().clone() else {
+            return err(self.file, span, "`Array.fromAsync` answers with an array");
+        };
+        let elem = &*elem;
+        self.body = Body::new(format!("{name}.body"), (out_ty.clone(), Repr::F64));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls: vec!["ptr"], state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let source = self.body.new_local(src_ty.clone(), src_repr, Some("source".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(source),
+            RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
+        ));
+        let mapper = map.as_ref().map(|(mty, mrr)| {
+            let m = self.body.new_local(mty.clone(), *mrr, Some("map".into()));
+            self.emit(StmtKind::Assign(
+                Place::Local(m),
+                RValue::Load(Place::Field { base: fr, index: 1, owner: FieldOwner::Frame(frame) }),
+            ));
+            m
+        });
+
+        let elem_repr = self.elem_r(elem);
+        let (size, _) = elem.layout(elem_repr);
+        let made = self.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(size as i64)),
+                Operand::Const(Const::Int(0)),
+                Operand::Const(Const::ElemOps(elem.clone())),
+            ],
+            out_ty.clone(),
+            Repr::F64,
+        );
+        let out = self.body.new_local(out_ty.clone(), Repr::F64, Some("out".into()));
+        self.emit(StmtKind::Assign(Place::Local(out), made));
+
+        // The index the mapper is handed, which both source shapes count and
+        // only the array one steps with.
+        let idx = self.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+
+        // A stream is locked for the length of the drain and released at the
+        // end of it, which is the same pair `for await` over one holds.
+        let steps = Self::async_steps(src_ty).map(|(p, _)| p);
+        if let Some(lock) = steps.and_then(|p| p.lock) {
+            let rv = self.rt_call_args(lock, vec![Operand::Copy(Place::Local(source))]);
+            self.emit(StmtKind::Eval(rv));
+            self.used_rt.insert(lock);
+        }
+
+        let head = self.fresh();
+        let step = self.fresh();
+        let exit = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let taken = if let Some((pair, stepped)) = Self::async_steps(src_ty) {
+            let (p, bits) =
+                self.agen_step(Operand::Copy(Place::Local(source)), &stepped, span, pair.next)?;
+            let done =
+                self.into_temp(self.rt_call_args(pair.done, vec![p]), Ty::Bool, Repr::Int);
+            self.used_rt.insert(pair.done);
+            self.terminate(Term::If { cond: done, then: exit, else_: step });
+            self.start(step);
+            let sr = self.elem_r(&stepped);
+            let raw = self.into_temp(
+                RValue::FromBits(bits, stepped.clone()),
+                stepped.clone(),
+                Repr::F64,
+            );
+            let (rv, t, r) =
+                self.convert(RValue::Use(raw), stepped.clone(), Repr::F64, &stepped, sr);
+            (self.materialise(rv, t, r), stepped, sr)
+        } else if let Ty::Array(held) = src_ty.inner().clone() {
+            // An array is walked by index and each element waited on, which is
+            // what makes `Array.fromAsync([p, q])` the same drain as
+            // `Array.fromAsync(gen())` rather than a second mechanism.
+            let len =
+                self.into_temp(RValue::Len(Operand::Copy(Place::Local(source))), Ty::Num, Repr::Int);
+            let more = self.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond: more, then: step, else_: exit });
+            self.start(step);
+            let hr = self.elem_r(&held);
+            let load = RValue::Load(Place::Index {
+                base: source,
+                index: Box::new(Operand::Copy(Place::Local(idx))),
+            });
+            let v = self.into_temp(load, (*held).clone(), hr);
+            let (rv, t, r) = self.await_settled(v, (*held).clone(), hr)?;
+            (self.materialise(rv, t.clone(), r), t, r)
+        } else {
+            return err(
+                self.file,
+                span,
+                format!("`Array.fromAsync` cannot drain `{src_ty}` yet"),
+            );
+        };
+
+        let (value, vty, vr) = taken;
+        // A mapper is called with the value and its index, and whatever it
+        // answers is waited on by the same rule the source's steps are: an
+        // `async` mapper is the reason the member takes one at all.
+        let (value, vty, vr) = match mapper {
+            None => (value, vty, vr),
+            Some(m) => {
+                let Ty::Fn(f) = self.body.locals[m as usize].ty.inner().clone() else {
+                    return err(self.file, span, "`Array.fromAsync`'s mapper is not a function");
+                };
+                let ret = f.ret.clone();
+                let rr = self.elem_r(&ret);
+                let call = self.indirect_call(
+                    Callee::Closure(Operand::Copy(Place::Local(m))),
+                    vec![value, Operand::Copy(Place::Local(idx))],
+                    ret.clone(),
+                    rr,
+                );
+                let got = self.materialise(call, ret.clone(), rr);
+                let (rv, t, r) = self.await_settled(got, ret, rr)?;
+                (self.materialise(rv, t.clone(), r), t, r)
+            }
+        };
+
+        let (conv, _, _) = self.convert(RValue::Use(value), vty, vr, elem, elem_repr);
+        let held = self.materialise(conv, elem.clone(), elem_repr);
+        let arr = Operand::Copy(Place::Local(out));
+        let slot = self.slot_temp(elem.clone(), elem_repr, &arr);
+        let push = self.rt_call("ts_array_push_slot", vec![arr], elem.clone(), elem_repr);
+        self.emit(StmtKind::Assign(Place::Local(slot), push));
+        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(held)));
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(idx)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(exit);
+        if let Some(unlock) = steps.and_then(|p| p.unlock) {
+            let rv = self.rt_call_args(unlock, vec![Operand::Copy(Place::Local(source))]);
+            self.emit(StmtKind::Eval(rv));
+            self.used_rt.insert(unlock);
+        }
+        self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+}
+
+/// `Array.fromAsync`, whose drain is a coroutine the builder writes.
+pub fn from_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    b.array_from_async(&cx)
+}

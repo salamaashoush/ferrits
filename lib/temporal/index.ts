@@ -1,0 +1,34 @@
+// `Temporal`, as a `lib/` module rather than a table.
+//
+// Nine classes, a namespace object for the clock, and arithmetic over an epoch
+// under all of it. That is what `lib/` is for: there is no syscall here except
+// the two `Now` makes, so a table would have been a line per member and a call
+// boundary in the middle of every `add`. A class here is an ordinary program
+// class, which is why the whole surface costs no `ty::BUILTINS` row and no
+// `t!`, `Display` or `mir::rc_managed` arm.
+//
+// A program reaches it as the global node has, `Temporal.PlainDate.from(...)`,
+// which is `GLOBAL_LIBRARIES` in `src/api/mod.rs`: the loader makes this file
+// a dependency of any file naming `Temporal` and the name resolves to this
+// module's namespace. `tsllvm:temporal` is the same surface under a specifier,
+// for a program that would rather write the import.
+//
+// **The calendar is ISO 8601 and nothing else.** Every other calendar is a
+// data table, `calendarId` answers `"iso8601"`, and `withCalendar` is not
+// here: that is the ISO-only half said out loud rather than a calendar that
+// quietly is not the one asked for. `ZonedDateTime` is the other half of the
+// same missing data and is declared in `src/api/temporal.rs`, so a program
+// reaching for one is told by name.
+
+export { Duration } from "./duration.ts";
+export type {
+  DurationLike, DurationRoundOptions, DurationTotalOptions, RoundingMode, TimeUnit,
+} from "./duration.ts";
+export { Instant } from "./instant.ts";
+export type { InstantDifferenceOptions } from "./instant.ts";
+export { PlainDate, PlainDateTime, PlainMonthDay, PlainTime, PlainYearMonth } from "./plain.ts";
+export type {
+  AssignOptions, CalendarName, DifferenceOptions, Overflow, PlainDateLike, PlainDateTimeLike,
+  PlainTimeLike, RoundOptions, ShowCalendar,
+} from "./plain.ts";
+export { Now } from "./now.ts";

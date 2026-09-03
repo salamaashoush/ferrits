@@ -13,6 +13,12 @@
 // in one order and `resourceUsage` has sixteen.
 
 import { totalmem } from "node:os";
+import {
+  isInternalThread,
+  isMainThread,
+  threadId,
+  threadName,
+} from "node:worker_threads";
 
 console.log(typeof process.pid, typeof process.ppid, process.pid > 0);
 console.log(process.arch, process.platform, typeof process.title);
@@ -107,3 +113,9 @@ const allowed = process.constrainedMemory();
 console.log("constrained:", typeof allowed);
 console.log("unlimited, or a limit this machine could hold:",
             allowed === 2 ** 64 || (allowed > 0 && allowed <= totalmem()));
+
+// `node:worker_threads`, whose main-thread half is four constants. A program
+// compiled here cannot make a worker, so it is always the main thread and
+// these are node's own answers for it rather than a stand-in for one.
+console.log("main thread:", isMainThread, threadId,
+            JSON.stringify(threadName), isInternalThread);

@@ -130,6 +130,12 @@ records! {
         ffree: Num,
     }
 
+    // What `performance.eventLoopUtilization` answers: how long the loop has
+    // been busy, how long it has been waiting, and the first over their sum.
+    // `utilization` is NaN over a span of nothing, which is node's answer for
+    // a reading taken against itself.
+    Elu { idle: Num, active: Num, utilization: Num }
+
     // What `path.parse` answers. Every member is a string and an absent one
     // is empty rather than missing, which is node's own shape: `parse("x")`
     // answers `{ root: '', dir: '', base: 'x', ext: '', name: 'x' }` and

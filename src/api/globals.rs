@@ -46,8 +46,11 @@ members! {
         fn parseFloat(Str) -> Num = Lower::Custom(crate::build::lower::globals::call);
         fn isNaN(Num) -> Bool = Lower::Custom(crate::build::lower::globals::call);
         fn isFinite(Num) -> Bool = Lower::Custom(crate::build::lower::globals::call);
-        fn String(Num) -> Str = Lower::Custom(crate::build::lower::globals::call);
-        fn Number(Str) -> Num = Lower::Custom(crate::build::lower::globals::call);
+        fn String(_) -> Str = Lower::Custom(crate::build::lower::globals::call);
+        // `_` for the same reason `String`'s is: the conversion is one arm per
+        // shape and a written parameter type would refuse `Number(10n)`, which
+        // node answers `10` for and `tsc` types.
+        fn Number(_) -> Num = Lower::Custom(crate::build::lower::globals::call);
         // The truthiness test written as a call, which is the one conversion
         // that never allocates and never fails: every value here has a truthy
         // half and `if (x)` already asks for it.

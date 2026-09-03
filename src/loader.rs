@@ -127,6 +127,22 @@ impl Unit<'_> {
     }
 
     pub fn display(&self) -> String {
+        // A file this binary unpacked itself is named by what a program calls
+        // it rather than by where the unpacking put it: nothing can be done
+        // with `~/.cache/tsllvm/runtime/<hash>/lib/temporal/index.ts`, and it
+        // is a different path on every machine and after every rebuild.
+        if let Ok(rel) = self.path.strip_prefix(crate::runtime_dir()) {
+            let rel = rel.to_string_lossy();
+            if let Some((name, _)) = crate::api::LIBRARIES.iter().find(|(_, p)| *p == rel) {
+                return (*name).to_string();
+            }
+            if let Some((name, _)) =
+                crate::api::GLOBAL_LIBRARIES.iter().find(|(_, p)| *p == rel)
+            {
+                return format!("the `{name}` global");
+            }
+            return rel.to_string();
+        }
         let cwd = std::env::current_dir().unwrap_or_default();
         match self.path.strip_prefix(&cwd) {
             Ok(p) => p.display().to_string(),
@@ -604,6 +620,26 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
             specs.extend(references(u.program, u.source));
         }
         l.units[id as usize].value_deps = values;
+        // The `lib/` modules this file reaches by naming a global rather than
+        // by importing one. Each is added here rather than as a specifier
+        // because it is not one: no program can write the key these are filed
+        // under, and the only way to the module is the global's name.
+        //
+        // The body runs, so it is an ordering constraint like any import, and
+        // it is added before the written specifiers are walked so that the
+        // module is in place by the time anything asks for it.
+        for name in globals_used(&l.units[id as usize].semantic) {
+            let key = crate::api::global_library_key(name);
+            if l.units[id as usize].dep(&key).is_some() {
+                continue;
+            }
+            let Some(rel) = crate::api::global_library(name) else { continue };
+            let path = crate::runtime_dir().join(rel);
+            if let Some(f) = l.add(&path, None) {
+                l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
+                l.units[id as usize].value_deps.insert(key);
+            }
+        }
         l.timing.scan += t.elapsed();
         l.timing.specifiers += specs.len();
         let file = l.units[id as usize].path.clone();
@@ -682,6 +718,16 @@ impl<'a> Loader<'a> {
         span: Span,
         type_only: bool,
     ) -> Option<Dep> {
+        // The TypeScript half first, because a name may be in both lists and
+        // only one of them can answer it: `timers/promises` is a `lib/` file
+        // and is also in `MODULES`, which is what `module.builtinModules` is
+        // and what node lists it in. Reading `MODULES` first made the import
+        // find a table with no members in it.
+        if let Some((_, rel)) = crate::api::LIBRARIES.iter().find(|(n, _)| *n == spec) {
+            let path = crate::runtime_dir().join(rel);
+            let id = self.add(&path, Some((from, span)))?;
+            return Some(Dep::File(id));
+        }
         if let Some(m) = builtin(spec) {
             return Some(Dep::Builtin(m));
         }
@@ -691,15 +737,6 @@ impl<'a> Loader<'a> {
         // specifier does, because nothing on disk is ever called `tsllvm:tui`
         // and the message that came back would be about a package. What is
         // useful here is the list, which is short.
-        // The half of the namespace that is TypeScript. It is compiled with the
-        // program rather than called into, so what a specifier answers here is
-        // a file like any other, and the file is in the tree this binary
-        // unpacked itself into.
-        if let Some((_, rel)) = crate::api::LIBRARIES.iter().find(|(n, _)| *n == spec) {
-            let path = crate::runtime_dir().join(rel);
-            let id = self.add(&path, Some((from, span)))?;
-            return Some(Dep::File(id));
-        }
         if spec.starts_with(crate::api::TSLLVM_NS) {
             let have = crate::api::tsllvm_modules().join("`, `");
             self.err(
@@ -1344,6 +1381,20 @@ fn references(program: &Program<'_>, source: &str) -> Vec<(String, Span)> {
         out.push((spec, c.span));
     }
     out
+}
+
+/// The `lib/` modules a file reaches by naming a global rather than by
+/// importing one.
+///
+/// A name the file binds itself is not one of these: it resolves, so it is not
+/// in the unresolved set, and the program's own binding is what it means.
+fn globals_used(sem: &Semantic<'_>) -> Vec<&'static str> {
+    let free = sem.scoping().root_unresolved_references();
+    crate::api::GLOBAL_LIBRARIES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| free.contains_key(*name))
+        .collect()
 }
 
 fn specifiers<'a>(

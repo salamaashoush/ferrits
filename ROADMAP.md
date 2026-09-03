@@ -740,15 +740,15 @@ generator rather than copied:
 <!-- ledger:counts -->
 
 ```
- 318  built
- 143  declared and refused by name
-  10  refused, and not in the API table at all
- 307  on a type that does not exist here
-  30  known to the checker, no probe could call them
+ 482  built
+ 121  declared and refused by name
+  13  refused, and not in the API table at all
+ 154  on a type that does not exist here
+  38  known to the checker, no probe could call them
  808  members in all
 
-ES2026    15 of 16 built
-ES2027     3 of 258 built
+ES2026    16 of 16 built
+ES2027   166 of 258 built
 ```
 
 Every one of those is a compile error naming the member, so nothing measured is

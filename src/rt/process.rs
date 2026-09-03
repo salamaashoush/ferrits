@@ -41,6 +41,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_constrained_memory", "double", &[], Flag::NOUNWIND),
     rt("ts_perf_now", "double", &[], Flag::NOUNWIND),
     rt("ts_perf_time_origin", "double", &[], Flag::NOUNWIND),
+    // The two optional readings this is a span between, as null pointers where
+    // the call left them out.
+    rt("ts_perf_elu", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // The user timing half: the entries a program marks and measures, and the
     // buffer they go into. `measure` names a mark that was never set the way
     // node does, which is a `SyntaxError` and so the one of these that throws.

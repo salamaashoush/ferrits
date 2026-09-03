@@ -1656,8 +1656,20 @@ impl<'a> Infer<'a> {
                 Some(a) => self.resolve(&a.params[0]),
                 None => Ty::Void,
             };
+            // A `Promise<void>` settles with a value a call may leave out
+            // rather than with no value at all, which is one parameter of the
+            // promise's own type and a minimum of none. Declaring no parameter
+            // made `resolve(undefined)` an arity error where tsc accepts it,
+            // and that is the shape every `Promise<void>` helper written over a
+            // callback takes:
+            // `new Promise<void>((done) => rs.on("end", () => done(undefined)))`.
             let resolve = if t == Ty::Void {
-                Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)))
+                Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
+                    vec![Ty::Void],
+                    Ty::Void,
+                    0,
+                    false,
+                )))
             } else {
                 Ty::Fn(Box::new(crate::ty::FnTy::new(vec![t.clone()], Ty::Void)))
             };
@@ -3670,7 +3682,7 @@ impl<'a> Infer<'a> {
                                 // `build.rs` emits. What is left here is what
                                 // has no written form yet, and each says so by
                                 // name.
-                                if matches!(t.inner(), Ty::Class(_) | Ty::Void) {
+                                if matches!(t.inner(), Ty::Class(_)) {
                                     self.err(e.span(), format!("console.log cannot print a `{}`", self.a.show(&t)));
                                 }
                             }

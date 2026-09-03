@@ -101,6 +101,30 @@ ARGS = {
     "Error": ['new Error("e")', '"e"'],
     "Symbol": ['"s"'],
     "Function.prototype": ["({ a: 1 })", "[1, 2]"],
+    # Temporal. Every one of these takes a value of its own type or an object
+    # naming its fields, so the palette is that value: the second round can
+    # rewrite from an `expected` message but the first has to get far enough
+    # to produce one.
+    "Temporal.Duration": ["({ hours: 1 })", "({ minutes: 30 })"],
+    "Temporal.Duration.prototype": ["({ hours: 1 })", '"hours"'],
+    "Temporal.Instant": ["0", "1"],
+    "Temporal.Instant.prototype":
+        ["Temporal.Instant.fromEpochMilliseconds(1)", "({ hours: 1 })"],
+    "Temporal.PlainDate": ['"2026-01-01"', '"2026-06-01"'],
+    "Temporal.PlainDate.prototype":
+        ["new Temporal.PlainDate(2026, 6, 1)", "({ day: 2 })"],
+    "Temporal.PlainTime": ['"01:00"', '"02:00"'],
+    "Temporal.PlainTime.prototype":
+        ["new Temporal.PlainTime(2, 0, 0)", "({ hour: 3 })"],
+    "Temporal.PlainDateTime": ['"2026-01-01T00:00"', '"2026-06-01T00:00"'],
+    "Temporal.PlainDateTime.prototype":
+        ["new Temporal.PlainDateTime(2026, 6, 1)", "({ day: 2 })"],
+    "Temporal.PlainYearMonth": ['"2026-01"', '"2026-06"'],
+    "Temporal.PlainYearMonth.prototype":
+        ["new Temporal.PlainYearMonth(2026, 6)", "({ day: 1 })"],
+    "Temporal.PlainMonthDay": ['"01-01"', '"06-01"'],
+    "Temporal.PlainMonthDay.prototype":
+        ["new Temporal.PlainMonthDay(6, 1)", "({ year: 2026 })"],
     "DisposableStack.prototype": ["({ [Symbol.dispose]() {} })"],
     "AsyncDisposableStack.prototype":
         ["({ async [Symbol.asyncDispose]() {} })"],
@@ -127,6 +151,34 @@ EXACT = {
     ("Iterator", "zipKeyed"): ['({ n: [1, 2], s: ["a", "b"] })'],
 }
 
+# Temporal's own, which are the same problem in bulk. A palette holds one
+# expression per surface and half of these members take a value of the
+# receiver's type while the other half take a duration, a fields object or a
+# unit name. Neither is guessable from the other and the union in the message
+# names no single type to rewrite from, so each is written out.
+_DURATION = '({ hours: 1 })'
+_ROUND = '({ smallestUnit: "seconds" })'
+for _surface, _fields in [
+    ("Temporal.Instant", '({ hours: 1 })'),
+    ("Temporal.PlainDate", '({ day: 2 })'),
+    ("Temporal.PlainTime", '({ hour: 2 })'),
+    ("Temporal.PlainDateTime", '({ day: 2 })'),
+    ("Temporal.PlainYearMonth", '({ month: 2 })'),
+    ("Temporal.PlainMonthDay", '({ day: 2 })'),
+    ("Temporal.Duration", '({ hours: 2 })'),
+]:
+    _proto = f"{_surface}.prototype"
+    EXACT[(_proto, "add")] = [_DURATION]
+    EXACT[(_proto, "subtract")] = [_DURATION]
+    EXACT[(_proto, "with")] = [_fields]
+    EXACT[(_proto, "round")] = [_ROUND]
+    EXACT[(_proto, "withCalendar")] = ['"iso8601"']
+EXACT[("Temporal.Duration.prototype", "total")] = ['"hours"']
+EXACT[("Temporal.Instant", "from")] = ['"2026-01-01T00:00:00Z"']
+EXACT[("Temporal.PlainYearMonth.prototype", "toPlainDate")] = ['({ day: 1 })']
+EXACT[("Temporal.PlainMonthDay.prototype", "toPlainDate")] = ['({ year: 2026 })']
+EXACT[("Temporal.PlainDateTime.prototype", "withPlainTime")] = ['({ hour: 2 })']
+
 # An expression of each type the checker names in an `expected` message. What
 # the second round of a probe is written from.
 WITNESS = {
@@ -145,6 +197,17 @@ WITNESS = {
     "ArrayBuffer": "new ArrayBuffer(8)",
     "Date": "new Date(0)",
     "RegExp": "/a/",
+    # Temporal's types are `lib/temporal/` classes, so the checker names them
+    # by their bare class name rather than by a path. Each is built by a static
+    # or a constructor and none of them by a literal, so every one has to be
+    # written down here.
+    "Duration": "Temporal.Duration.from({ hours: 1 })",
+    "Instant": "Temporal.Instant.fromEpochMilliseconds(0)",
+    "PlainDate": "new Temporal.PlainDate(2026, 1, 1)",
+    "PlainTime": "new Temporal.PlainTime(1, 0, 0)",
+    "PlainDateTime": "new Temporal.PlainDateTime(2026, 1, 1)",
+    "PlainYearMonth": "new Temporal.PlainYearMonth(2026, 1)",
+    "PlainMonthDay": "new Temporal.PlainMonthDay(1, 1)",
 }
 
 _IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
@@ -241,7 +304,13 @@ def read_source(target):
     return f"const v = {target};\nconsole.log(typeof v);\n"
 
 
-_ARITY = re.compile(r"takes (\d+)(?:\.\.(\d+))? argument")
+# Two spellings, because a member of a `lib/` class is checked as a program
+# function rather than as a table row: the table says `takes 1..2 argument(s)`
+# and a class method says `expects at least 1 argument(s), got 0`. Reading only
+# the first left every built Temporal method answering `unclear`.
+_ARITY = re.compile(
+    r"takes (\d+)(?:\.\.(\d+))? argument|expects at least (\d+) argument"
+)
 _EXPECTED = re.compile(r"expected `([^`]+)`, found")
 # Every way the compiler says it wanted a function where it got something
 # else. `Promise.try` says "takes a function", the iterator helpers say "needs
@@ -261,7 +330,7 @@ def next_round(surface, error, tried):
 
     m = _ARITY.search(error)
     if m:
-        want = int(m.group(2) or m.group(1))
+        want = int(m.group(2) or m.group(1) or m.group(3))
         pool = (palette * 4)[:want] if palette else ["1"] * want
         out.append(list(pool[:want]))
 

@@ -23,10 +23,12 @@ members! {
     // `src/infer/call.rs` says where it does it.
     //
     // `fromAsync` is ES2026 and is a promise of an array built by draining an
-    // async iterable. `for await` is built, so what this needs is the drain as
-    // a state machine of its own rather than anything new about iteration.
+    // async iterable. The drain is a coroutine of its own rather than code in
+    // the caller: the member answers a promise from synchronous code, so
+    // inlining the `for await` would move every wait into the caller's turn.
     "Array" {
-        opt1 fromAsync(_, _) -> _ = Lower::Todo;
+        opt1 fromAsync(_, _) -> _ from from_async_ty =
+            Lower::Custom(crate::build::lower::array::from_async);
     }
 
     "Array.prototype" {
@@ -91,6 +93,57 @@ members! {
              is the same walk without that claim"
         );
 }
+}
+
+/// `Array.fromAsync(src)`, and `Array.fromAsync(src, map)`.
+///
+/// Every step is awaited, so what a source of promises drains to is what they
+/// settle with: `Promise<T>[]` and `AsyncGenerator<T>` both answer `T[]`. A
+/// mapper decides the element instead, and its own result is awaited on the
+/// same rule, which is what makes an `async` mapper answer `U[]` rather than
+/// `Promise<U>[]`.
+///
+/// The five async sources are the ones `for await` already walks, which is one
+/// list in `Builder::async_steps` rather than one per consumer: a stream, a
+/// readline interface, a `Readable` and a directory collect the same way an
+/// async generator does.
+fn from_async_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args().to_vec();
+    let Some(src) = args.first() else {
+        return Err("`Array.fromAsync` needs a source to drain".into());
+    };
+    let stepped = match src.inner() {
+        Ty::AsyncGen(t) | Ty::ReadableStream(t) | Ty::Readable(t) | Ty::Array(t) => settled(t),
+        Ty::Readline => Ty::Str,
+        Ty::Dir => Ty::Dirent,
+        other => {
+            return Err(format!(
+                "`Array.fromAsync` drains an async source or an array, and `{other}` is \
+                 neither"
+            ));
+        }
+    };
+    let elem = match args.get(1) {
+        None => stepped,
+        Some(m) => match m.inner() {
+            Ty::Fn(f) => settled(&f.ret),
+            other => {
+                return Err(format!(
+                    "`Array.fromAsync`'s second argument maps each value, and `{other}` is not \
+                     a function"
+                ));
+            }
+        },
+    };
+    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(elem)))))
+}
+
+/// What awaiting a value of this type answers with.
+fn settled(t: &Ty) -> Ty {
+    match t.inner() {
+        Ty::Promise(v) => (**v).clone(),
+        _ => t.clone(),
+    }
 }
 
 /// `xs.filter(p)`, which is the receiver's own type unless `p` says otherwise.

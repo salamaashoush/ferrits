@@ -2060,14 +2060,7 @@ impl<'a> Infer<'a> {
         // is a difference TypeScript does not make.
         if let Expression::StaticMemberExpression(m) = e {
             if let Expression::Identifier(ns) = &m.object {
-                if let Some(f) = self
-                    .sym_of(ns)
-                    .and_then(|s| self.a.namespaces.get(&s).copied())
-                    .and_then(|d| match d {
-                        crate::loader::Dep::File(f) => Some(f),
-                        _ => None,
-                    })
-                {
+                if let Some(f) = self.namespace_file(ns) {
                     return self.exports[f as usize]
                         .get(m.property.name.as_str())
                         .and_then(|x| x.class.clone());

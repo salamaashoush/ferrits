@@ -42,5 +42,11 @@ for (let i = 0; i < TURNS; i++) {
 
   performance.clearMarks();
   performance.clearMeasures();
+
+  // A reading is a counted record built by the runtime, and all three shapes
+  // build one: the two the arguments name are read and let go here, not held.
+  const elu = performance.eventLoopUtilization();
+  seen += performance.eventLoopUtilization(elu).idle >= 0 ? 1 : 0;
+  seen += performance.eventLoopUtilization(elu, elu).active >= 0 ? 1 : 0;
 }
 console.log("seen:", seen > 0);
