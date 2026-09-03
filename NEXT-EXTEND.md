@@ -450,6 +450,24 @@ not an extension, so a `.d.ts` on its own registers nothing, and an assignment
 lives in a file that runs, a file the value graph does not reach not being
 compiled into the program at all.
 
+### Registering a global is not bare; using one is
+
+`globalThis.x = ...` is what gives a declared global its value, and every use
+after that is the bare name: `registry.push(m)`, `conf.level = 9`,
+`greet("world")`, `hits = hits + 1`, from a function, an arrow, a class method
+or another file. The asymmetry is the engines' rather than this compiler's.
+`declare global` appears nowhere but a module, TS2669 being what `tsc` answers
+anywhere else, and a bare write to an undeclared name in a module is
+`ReferenceError: appName is not defined` under node and bun both. So the write
+that registers one has to name `globalThis`, and nothing after it does.
+
+A global the program declared has no symbol in any file's scope, so six places
+answer from `ext_globals` by name instead: `undefined`, `ident`, `ident_place`,
+`member_place`, `global_name` and the builder's namespace dispatch. The last of
+those is the one that made `registry.push` read as a member of a *surface*
+called `registry` rather than a method on a value, while `hits = hits + 1`
+beside it worked.
+
 ### Both halves are required
 
 Measured: `declare global { interface Array<T> { last(): T } }` with **no**
