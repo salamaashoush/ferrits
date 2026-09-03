@@ -155,6 +155,9 @@ pub struct Emitter<'a> {
     /// Which `bigint` literals already have a slot, so one is declared once
     /// however many times the literal is written.
     bigint_slots: std::collections::BTreeSet<u32>,
+    /// The same, for a formatter built from a locale and a skeleton the
+    /// compiler could see. `Const::IntlSlot` is why.
+    intl_slots: std::collections::BTreeSet<u32>,
     /// Which of the runtime's element-operation tables this module named.
     rt_eops_used: std::collections::BTreeSet<String>,
     /// Stack slots for objects the escape analysis kept out of the heap. They
@@ -277,6 +280,7 @@ impl<'a> Emitter<'a> {
             pending_globals: Vec::new(),
             tbaa: HashMap::default(),
             bigint_slots: std::collections::BTreeSet::new(),
+            intl_slots: std::collections::BTreeSet::new(),
             rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
             eops: std::collections::BTreeMap::new(),
@@ -4844,6 +4848,13 @@ impl<'a> Emitter<'a> {
                 }
                 sym
             }
+            Const::IntlSlot(i) => {
+                let sym = format!("@ts.intl.{i}");
+                if self.intl_slots.insert(*i) {
+                    self.pending_globals.push(format!("{sym} = internal global ptr null\n"));
+                }
+                sym
+            }
             Const::FrameSize(i) => {
                 (self.frames.get(*i as usize).map_or(1, |f| f.len().max(1)) * 8).to_string()
             }
@@ -5806,7 +5817,8 @@ fn const_ll(c: &Const) -> String {
         | Const::Global(_)
         | Const::ElemOps(_)
         | Const::AnyOps(_)
-        | Const::BigIntSlot(_) => "ptr".into(),
+        | Const::BigIntSlot(_)
+        | Const::IntlSlot(_) => "ptr".into(),
     }
 }
 

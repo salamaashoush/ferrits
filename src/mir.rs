@@ -936,6 +936,19 @@ pub enum Const {
     /// in a loop was parsed on every iteration, which is an allocation and a
     /// free per digit.
     BigIntSlot(u32),
+    /// Where a formatter built from constants is kept, by the index of the
+    /// string its locale and skeleton interned to.
+    ///
+    /// The same idea as `BigIntSlot` one line up and for the same reason. A
+    /// `new Intl.NumberFormat("de-DE")` in a loop was an ICU open and close on
+    /// every iteration, which is 6.9 microseconds against 0.2 to format with
+    /// the result; the slot makes "built once" true for the program rather
+    /// than for the expression. Two call sites written the same way share it,
+    /// interning having already made the key one string.
+    ///
+    /// Only a locale the compiler can see is cached. A tag read out of a
+    /// request header passes no slot and is opened per call.
+    IntlSlot(u32),
     /// The size of a coroutine frame. Not a number when the spawner is built:
     /// the frame grows a slot per local that turns out to live across an
     /// `await`, and that is only known once `coro.rs` has split the body.
@@ -1535,6 +1548,7 @@ impl std::fmt::Display for Const {
             Const::ElemOps(t) => write!(f, "@eops({t})"),
             Const::AnyOps(t) => write!(f, "@anyops({t})"),
             Const::BigIntSlot(i) => write!(f, "@bigint#{i}"),
+            Const::IntlSlot(i) => write!(f, "@intl#{i}"),
             Const::FrameSize(i) => write!(f, "sizeof(frame {i})"),
         }
     }

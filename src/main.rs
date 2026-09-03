@@ -592,6 +592,12 @@ fn main() {
         // program with no `ts_gfx_` call in it therefore links exactly what it
         // did before this existed.
         .args(gl_libraries(&ir))
+        // ICU, for a program that reached `Intl`. Asked for by what the module
+        // emitted rather than by what it imported, as the display libraries
+        // above are: a program with no `ts_intl_` call in it links none of it,
+        // and `runtime/intl.c` is a translation unit of its own so the archive
+        // member is not taken either.
+        .args(icu_libraries(&ir))
         // `ada` is the only thing left asking for this, and it asks for the
         // whole standard library rather than a corner of it: it is C++ and it
         // builds `std::string`. A program that never mentions a URL reaches no
@@ -2494,6 +2500,19 @@ fn napi_link(graph: &loader::Graph<'_>) -> Vec<String> {
     out.push("-Wl,--export-dynamic-symbol=napi_*".to_string());
     out.push("-Wl,--export-dynamic-symbol=node_api_*".to_string());
     out
+}
+
+/// What `Intl` links, which is the same ICU4C node bundles.
+///
+/// The version has to be node's for the output to be node's, and this build
+/// takes the machine's: ICU 78.3 here against node 26.8.1's ICU 78.3. That is
+/// a coincidence of an up-to-date box rather than a rule, and it is why the
+/// library is to be vendored rather than found. `NEXT-ICU.md` carries it.
+fn icu_libraries(ir: &str) -> Vec<String> {
+    if !ir.contains("@ts_intl_") {
+        return Vec::new();
+    }
+    ["-licui18n", "-licuuc", "-licudata"].iter().map(|s| (*s).to_string()).collect()
 }
 
 fn gl_libraries(ir: &str) -> Vec<String> {
