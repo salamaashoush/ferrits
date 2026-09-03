@@ -45,6 +45,33 @@ pub enum Dep {
     /// section says what every export is and the functions become code rather
     /// than something an engine reads later. See `src/wasm/`.
     Wasm(u32),
+    /// A `.node` file: the addon's index in `Graph::addons`, and the
+    /// declaration file its surface is read from.
+    ///
+    /// A Node-API addon is linked into the program rather than opened at run
+    /// time: its registration runs once before the program's first statement.
+    /// What the compiler knows about its surface is the `.d.ts`, which napi-rs
+    /// generates from the same attributes that generated the addon, so the two
+    /// cannot disagree about arity. See `NEXT-NAPI.md`.
+    ///
+    /// The file is in the variant rather than only on the addon because it is
+    /// an ordering edge: its declarations have to be collected before the
+    /// import that names them is bound, and `deps_of` is what says so.
+    Napi(u32, FileId),
+}
+
+/// One Node-API addon the program named.
+#[derive(Clone)]
+pub struct Addon {
+    pub id: u32,
+    /// The `.node` file, which is what the linker is handed.
+    pub path: PathBuf,
+    /// What an error message calls it.
+    pub display: String,
+    /// The declarations its surface is read from. A normal unit: its types
+    /// resolve the way any other declaration file's do, and nothing about it
+    /// is special except that the code behind it exists and is this addon's.
+    pub dts: FileId,
 }
 
 /// Where a load spent its time, and on how much.
@@ -182,6 +209,8 @@ pub struct Graph<'a> {
     /// Every `.wasm` file the program names, in the order they were reached,
     /// which is the order their instantiation runs in.
     pub wasm: Vec<crate::wasm::Instance>,
+    /// Every `.node` addon it names, in the order their registration runs in.
+    pub addons: Vec<Addon>,
     pub timing: Timing,
 }
 
@@ -310,6 +339,9 @@ const SOURCE_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "c
 /// that is not source is still refused rather than guessed at, which is what
 /// the comment on `as_file` about `./data.json` is.
 const WASM_EXT: &str = "wasm";
+
+/// A compiled Node-API addon, which is a shared object under another name.
+const NODE_EXT: &str = "node";
 
 /// The other one, which is data rather than a module. `src/api/` is the node
 /// surface and this is not part of it: a `.json` import is read here, at
@@ -604,6 +636,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         by_path: HashMap::default(),
         wasm: Vec::new(),
         by_wasm: HashMap::default(),
+        addons: Vec::new(),
+        by_napi: HashMap::default(),
         errors: Vec::new(),
         // Node id 0 belongs to no file. A node the semantic builder never
         // reached keeps it, and a lookup with it finds nothing, which is what
@@ -625,7 +659,14 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     }
     if l.add(&entry, None).is_none() {
         return (
-            Graph { units: l.units, order: Vec::new(), cycle: false, wasm: l.wasm, timing: l.timing },
+            Graph {
+                units: l.units,
+                order: Vec::new(),
+                cycle: false,
+                wasm: l.wasm,
+                addons: l.addons,
+                timing: l.timing,
+            },
             l.errors,
         );
     }
@@ -693,7 +734,14 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
 
     if !l.errors.is_empty() {
         return (
-            Graph { units: l.units, order: Vec::new(), cycle: false, wasm: l.wasm, timing: l.timing },
+            Graph {
+                units: l.units,
+                order: Vec::new(),
+                cycle: false,
+                wasm: l.wasm,
+                addons: l.addons,
+                timing: l.timing,
+            },
             l.errors,
         );
     }
@@ -701,11 +749,26 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     let sorted = order(&l.units);
     l.timing.order = t.elapsed();
     match sorted {
-        Ok((order, cycle)) => {
-            (Graph { units: l.units, order, cycle, wasm: l.wasm, timing: l.timing }, Vec::new())
-        }
+        Ok((order, cycle)) => (
+            Graph {
+                units: l.units,
+                order,
+                cycle,
+                wasm: l.wasm,
+                addons: l.addons,
+                timing: l.timing,
+            },
+            Vec::new(),
+        ),
         Err(e) => (
-            Graph { units: l.units, order: Vec::new(), cycle: false, wasm: l.wasm, timing: l.timing },
+            Graph {
+                units: l.units,
+                order: Vec::new(),
+                cycle: false,
+                wasm: l.wasm,
+                addons: l.addons,
+                timing: l.timing,
+            },
             vec![e],
         ),
     }
@@ -717,6 +780,8 @@ struct Loader<'a> {
     by_path: HashMap<PathBuf, FileId>,
     wasm: Vec<crate::wasm::Instance>,
     by_wasm: HashMap<PathBuf, u32>,
+    addons: Vec<Addon>,
+    by_napi: HashMap<PathBuf, u32>,
     errors: Vec<Error>,
     node_base: usize,
     sym_base: usize,
@@ -819,6 +884,9 @@ impl<'a> Loader<'a> {
         };
         if path.extension().is_some_and(|e| e == WASM_EXT) {
             return self.add_wasm(&path, from, span).map(Dep::Wasm);
+        }
+        if path.extension().is_some_and(|e| e == NODE_EXT) {
+            return self.add_napi(&path, from, span).map(|(a, dts)| Dep::Napi(a, dts));
         }
         if path.extension().is_some_and(|e| e == JSON_EXT) {
             return self.add_json(&path, from, span).map(Dep::File);
@@ -1023,6 +1091,58 @@ impl<'a> Loader<'a> {
                 None
             }
         }
+    }
+
+    /// A `.node` file: a Node-API addon, plus the declarations its surface is
+    /// read from.
+    ///
+    /// The addon itself says nothing about what it exports. Everything a
+    /// program will name is built by running its registration function, so
+    /// there is no type section to read the way there is for a `.wasm`, and
+    /// the only honest source is the declaration file its build generated. A
+    /// `.node` with none beside it is refused naming both paths that were
+    /// tried, because the alternative is discovering the surface at run time.
+    fn add_napi(&mut self, path: &Path, from: FileId, span: Span) -> Option<(u32, FileId)> {
+        let path = absolute(path);
+        if let Some(id) = self.by_napi.get(&path) {
+            return Some((*id, self.addons[*id as usize].dts));
+        }
+        if !path.exists() {
+            self.err(from, span, format!("{}: no such file", shortest(&path)));
+            return None;
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let dir = path.parent().unwrap_or(Path::new("."));
+        // `x.node` beside `x.d.ts` is what a hand-written addon looks like, and
+        // `index.d.ts` in the same directory is what a generated one does.
+        let beside = dir.join(format!("{stem}.d.ts"));
+        let index = dir.join("index.d.ts");
+        let dts_path = if beside.exists() {
+            beside
+        } else if index.exists() {
+            index
+        } else {
+            self.err(
+                from,
+                span,
+                format!(
+                    "{} is a Node-API addon and its declarations are not beside it: \
+                     neither {} nor {} exists. An addon says nothing about its own \
+                     surface, so the declaration file its build generated is the only \
+                     description of it there is",
+                    shortest(&path),
+                    shortest(&beside),
+                    shortest(&index)
+                ),
+            );
+            return None;
+        };
+        let display = shortest(&path);
+        let dts = self.add(&dts_path, Some((from, span)))?;
+        let id = self.addons.len() as u32;
+        self.by_napi.insert(path.clone(), id);
+        self.addons.push(Addon { id, path, display, dts });
+        Some((id, dts))
     }
 
     /// A `.json` becomes the one constant it is, at compile time.
@@ -2012,13 +2132,17 @@ fn deps_of(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {
         push(&mut v, d);
     }
     for (_, d) in &u.deps {
-        if let Dep::File(f) = d {
-            if let Some(t) = units[*f as usize].types {
-                push(&mut v, t);
-            }
-            if !v.contains(f) {
-                v.push(*f);
-            }
+        // An addon's declarations are an edge like any other: the signatures
+        // have to be collected before the import that names them is bound.
+        let f = match d {
+            Dep::File(f) | Dep::Napi(_, f) => f,
+            _ => continue,
+        };
+        if let Some(t) = units[*f as usize].types {
+            push(&mut v, t);
+        }
+        if !v.contains(f) {
+            v.push(*f);
         }
     }
     v

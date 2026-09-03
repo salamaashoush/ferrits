@@ -1,0 +1,218 @@
+// Node-API's ABI, written out rather than included.
+//
+// `js_native_api_types.h` belongs to whichever node happens to be installed,
+// and this runtime is built with the compiler rather than against a node. The
+// declarations below are the ABI a published addon was compiled against, so
+// they are a contract this file states and not a dependency it takes: an
+// enumerator out of order here is a wrong answer at run time and nothing would
+// say so, which is why every one of them is copied in the order the standard
+// fixes and why `napi_status` carries its full list rather than the three this
+// runtime returns.
+#ifndef TS_NAPI_H
+#define TS_NAPI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct napi_env__ *napi_env;
+typedef struct napi_env__ *node_api_basic_env;
+typedef struct napi_value__ *napi_value;
+typedef struct napi_ref__ *napi_ref;
+typedef struct napi_handle_scope__ *napi_handle_scope;
+typedef struct napi_escapable_handle_scope__ *napi_escapable_handle_scope;
+typedef struct napi_callback_info__ *napi_callback_info;
+typedef struct napi_deferred__ *napi_deferred;
+typedef struct napi_threadsafe_function__ *napi_threadsafe_function;
+
+typedef enum {
+  napi_default = 0,
+  napi_writable = 1 << 0,
+  napi_enumerable = 1 << 1,
+  napi_configurable = 1 << 2,
+  napi_static = 1 << 10,
+  napi_default_method = napi_writable | napi_configurable,
+  napi_default_jsproperty = napi_writable | napi_enumerable | napi_configurable,
+} napi_property_attributes;
+
+typedef enum {
+  napi_undefined,
+  napi_null,
+  napi_boolean,
+  napi_number,
+  napi_string,
+  napi_symbol,
+  napi_object,
+  napi_function,
+  napi_external,
+  napi_bigint,
+} napi_valuetype;
+
+typedef enum {
+  napi_ok,
+  napi_invalid_arg,
+  napi_object_expected,
+  napi_string_expected,
+  napi_name_expected,
+  napi_function_expected,
+  napi_number_expected,
+  napi_boolean_expected,
+  napi_array_expected,
+  napi_generic_failure,
+  napi_pending_exception,
+  napi_cancelled,
+  napi_escape_called_twice,
+  napi_handle_scope_mismatch,
+  napi_callback_scope_mismatch,
+  napi_queue_full,
+  napi_closing,
+  napi_bigint_expected,
+  napi_date_expected,
+  napi_arraybuffer_expected,
+  napi_detachable_arraybuffer_expected,
+  napi_would_deadlock,
+  napi_no_external_buffers_allowed,
+  napi_cannot_run_js,
+} napi_status;
+
+typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
+typedef void (*napi_finalize)(napi_env, void *data, void *hint);
+typedef napi_value (*napi_addon_register_func)(napi_env, napi_value);
+typedef void (*napi_cleanup_hook)(void *arg);
+
+typedef struct {
+  const char *utf8name;
+  napi_value name;
+  napi_callback method;
+  napi_callback getter;
+  napi_callback setter;
+  napi_value value;
+  napi_property_attributes attributes;
+  void *data;
+} napi_property_descriptor;
+
+typedef struct {
+  const char *error_message;
+  void *engine_reserved;
+  uint32_t engine_error_code;
+  napi_status error_code;
+} napi_extended_error_info;
+
+typedef struct napi_module {
+  int nm_version;
+  unsigned int nm_flags;
+  const char *nm_filename;
+  napi_addon_register_func nm_register_func;
+  const char *nm_modname;
+  void *nm_priv;
+  void *reserved[4];
+} napi_module;
+
+#define NAPI_AUTO_LENGTH SIZE_MAX
+
+// ------------------------------------------------------- this side of it
+
+// What a handle points at. One tag and one payload, in a cell a scope owns.
+//
+// A `napi_value` is a pointer to one of these and nothing else, so a handle is
+// eight bytes and comparing two is comparing addresses, which is what
+// `napi_strict_equals` needs for an object.
+enum {
+  TS_NV_UNDEFINED,
+  TS_NV_NULL,
+  TS_NV_BOOL,
+  TS_NV_NUMBER,
+  TS_NV_STRING,
+  TS_NV_OBJECT,
+  TS_NV_ARRAY,
+  TS_NV_FUNCTION,
+  TS_NV_EXTERNAL,
+  TS_NV_SYMBOL,
+};
+
+typedef struct TsNapiProp TsNapiProp;
+
+typedef struct TsNapiVal {
+  int32_t tag;
+  // Whether the payload is this scope's to release. A singleton and a value
+  // read back out of an object are not.
+  int32_t owns;
+  union {
+    double num;
+    // A `TsString` for a string and a `TsNapiObj` for the two container tags,
+    // both counted; a bare pointer for an external.
+    void *p;
+    struct {
+      napi_callback cb;
+      void *data;
+    } fn;
+  };
+} TsNapiVal;
+
+// An object on the addon's side of the boundary, which is a property list and
+// not one of this compiler's layouts.
+//
+// Deliberately not a `Dict`. An addon builds its exports with string keys at
+// run time and reads them back the same way, and a program reads a field the
+// compiler placed; conflating the two would make every field access a lookup,
+// which is the thing the layout exists to avoid. What crosses is converted
+// where the crossing is written, and this never reaches a program.
+typedef struct TsNapiObj {
+  int32_t rc;
+  int32_t kind;
+  TsNapiProp *props;
+  // What `napi_wrap` attached, and the finalizer owed for it.
+  void *wrapped;
+  napi_finalize wrap_finalize;
+  void *wrap_hint;
+} TsNapiObj;
+
+struct TsNapiProp {
+  char *key;
+  TsNapiVal value;
+  napi_callback getter, setter;
+  void *data;
+  TsNapiProp *next;
+};
+
+// The scope a wrapper opens around one call, which is a mark into the handle
+// arena. Closing it releases every handle taken since, in one walk.
+int64_t ts_napi_scope_open(void);
+void ts_napi_scope_close(int64_t mark);
+
+// One addon's registration, run once before the program's first statement.
+// `path` is the `.node` file the linker was handed: the image is already
+// mapped, so what this does with it is take a handle and read the entry out of
+// that image rather than out of whichever addon the loader saw first.
+void *ts_napi_register(void *path, const char *name);
+// One export off what that answered, by name, held for the life of the
+// program: a wrapper resolves its own once and calls through it after.
+void *ts_napi_export(void *exports, const char *name, int64_t mark);
+
+// The conversions a wrapper is written out of. Each takes what this compiler
+// holds and answers a handle in the open scope, or the other way about.
+//
+// The ones that can throw take the scope's mark and close it on the way out.
+// A throw here is `_Unwind_RaiseException` and the wrapper's own close is on
+// the path it no longer takes, so without this every failed conversion would
+// leak the run of handles the call had taken.
+void *ts_napi_from_number(double v);
+void *ts_napi_from_bool(int32_t v);
+void *ts_napi_from_string(void *s);
+void *ts_napi_undefined(void);
+double ts_napi_to_number(void *h, int64_t mark);
+int32_t ts_napi_to_bool(void *h, int64_t mark);
+void *ts_napi_to_string(void *h, int64_t mark);
+
+// The call itself: a handle for the function, the arguments already converted,
+// and the answer. A pending exception becomes this compiler's own throw here,
+// which is why the wrappers are seeded into `mir::unwinding_bodies`.
+void *ts_napi_call(void *fn, int64_t argc, void **argv, int64_t mark);
+// A property off a handle, which is a call wherever the addon declared an
+// accessor and a lookup otherwise.
+void *ts_napi_get(void *obj, const char *name, int64_t mark);
+// A class the addon defined, constructed: `new C(...)`.
+void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark);
+// What a handle is, as this compiler's `typeof` would answer it.
+int32_t ts_napi_typeof(void *h);
+
+#endif

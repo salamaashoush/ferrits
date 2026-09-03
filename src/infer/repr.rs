@@ -1192,6 +1192,11 @@ impl<'a> Infer<'a> {
                             Dep::File(f) => self.a.exports[f as usize]
                                 .get(m.property.name.as_str())
                                 .and_then(|e| e.class.clone()),
+                            // An addon's classes are its declaration file's,
+                            // which is what `dep_types` answers with.
+                            Dep::Napi(_, dts) => self.a.exports[dts as usize]
+                                .get(m.property.name.as_str())
+                                .and_then(|e| e.class.clone()),
                             Dep::Builtin(_) | Dep::Wasm(_) => None,
                         })
                         .unwrap_or_default(),
@@ -1640,6 +1645,9 @@ impl<'a> Infer<'a> {
                 let key = match dep {
                     Dep::File(f) => self.a.exports[f as usize].get(&prop).and_then(|e| e.func.clone()),
                     Dep::Wasm(w) => Some(crate::wasm::fn_key(w, &prop)),
+                    Dep::Napi(_, dts) => self.a.exports[dts as usize]
+                        .get(&prop)
+                        .and_then(|e| e.func.clone()),
                     Dep::Builtin(_) => None,
                 };
                 let Some(key) = key.filter(|k| self.a.fns.contains_key(k)) else {

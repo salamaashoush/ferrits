@@ -834,6 +834,24 @@ pub struct Analysis {
     /// the demotion the fixpoint applies to a body it can rewrite would leave
     /// the call site passing a double to a function expecting an integer.
     pub wasm_fns: HashSet<String>,
+    /// The declaration file of each Node-API addon, by the addon it describes.
+    ///
+    /// Two questions read this. Whether a value may leave a declaration file,
+    /// which it may exactly when an addon is what carries the code; and which
+    /// addon a wrapper belongs to, which is what the emitter writes the
+    /// registration and the export resolve from.
+    pub napi_dts: HashMap<crate::loader::FileId, u32>,
+    /// Every function key that is a Node-API export, and which addon and name
+    /// it is. The signature in `fns` is the declaration's; what these add is
+    /// where the body comes from, which is a wrapper the emitter writes.
+    pub napi_fns: HashMap<String, (u32, String)>,
+    /// An export whose signature says something this boundary cannot carry,
+    /// and the sentence the program gets. Reported where the import is written
+    /// rather than here, which is the line a reader can act on.
+    pub napi_refused: HashMap<String, String>,
+    /// The addons themselves, so the emitter can write the registration and
+    /// `main.rs` can hand each `.node` file to the linker.
+    pub napi_addons: Vec<crate::loader::Addon>,
     /// Every pattern the program writes, and which one each literal and each
     /// `const` bound to one is.
     ///
@@ -1803,7 +1821,11 @@ fn analyze_once<'a>(
     // they go in before any file is read: an import of one then resolves the
     // way an import of a source file's function does, and the call is direct.
     inf.a.wasm = graph.wasm.clone();
+    inf.a.napi_addons = graph.addons.clone();
     inf.declare_wasm();
+    // Which declaration file describes which addon, before any import is
+    // bound: the guard that keeps a value from leaving a `.d.ts` reads it.
+    inf.declare_napi_files();
     // What a declaration introduces is local to the file that writes it, so
     // every name in the graph is registered before any import is bound. A
     // cycle closing through `import type` is allowed and has no order that
@@ -1887,6 +1909,12 @@ fn analyze_once<'a>(
         inf.define_classes(body);
         inf.collect_fns(body);
         inf.collect_exports(body);
+        // An addon's exports, whose signatures were collected with every other
+        // declaration: what this adds is that the body is a wrapper rather
+        // than a function nothing defines, and that a signature this boundary
+        // cannot carry is a sentence at the import rather than a symbol the
+        // assembler cannot find.
+        inf.declare_napi(f);
         inf.empties |= inf.has_empty();
     }
     // A `.d.ts` has no bodies to check and nothing to run. Its types are

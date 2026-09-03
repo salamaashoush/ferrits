@@ -1658,6 +1658,13 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
             Dep::Builtin(m) => m,
+            // An addon's surface is the declaration file beside it, so the
+            // question is asked of that file. What differs is only where the
+            // body comes from, and `declare_napi` has already said so by
+            // writing the wrapper's name into the signature.
+            Dep::Napi(_, dts) => {
+                return self.module_call(Dep::File(dts), member, c, ty, repr);
+            }
             // A namespace import of a source file is resolved at compile time,
             // so `m.parse(s)` is the same direct call `parse(s)` would be.
             // A wasm export is a signature the binary already carries, so this
@@ -2318,6 +2325,9 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
             Dep::Builtin(m) => m,
+            Dep::Napi(_, dts) => {
+                return self.module_property(Dep::File(dts), name, span);
+            }
             // A memory or a global answers through a function of its own,
             // because both change: `memory.grow` replaces the buffer and the
             // module's own code writes a mutable global.
@@ -2405,6 +2415,16 @@ impl<'a> Builder<'a> {
 
     /// The module an expression names, whether through a namespace import or
     /// the bare global.
+    /// The other half of `infer::decl::dep_types`: an addon's surface is the
+    /// declaration file beside it, so every question about what it exports
+    /// goes there and only the emitter cares that an addon is behind it.
+    pub(in crate::build) fn dep_types(&self, d: Dep) -> Dep {
+        match d {
+            Dep::Napi(_, dts) => Dep::File(dts),
+            other => other,
+        }
+    }
+
     pub(in crate::build) fn module_of(&self, e: &'a Expression<'a>) -> Option<Dep> {
         // The other half of `infer::decl::module_of`: a module named where it
         // stands rather than through a binding.

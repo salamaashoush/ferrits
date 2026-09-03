@@ -574,6 +574,8 @@ fn main() {
     let status = cc
         .args(&objects)
         .args(&runtime)
+        // Every Node-API addon the program imports, linked rather than opened.
+        .args(napi_link(&graph))
         .arg("-lm")
         // The display and the driver, for a program that reached `tsllvm:gfx`.
         //
@@ -1698,6 +1700,11 @@ const RUNTIME_UNITS: [&str; 69] = [
     // `node:ffi`. Three calls and no marshalling: what a foreign call costs is
     // the instruction the emitter wrote through the address this resolved.
     "ffi.c",
+    // Node-API. Its own unit because it is two things nothing else here wants:
+    // an object model on the addon's side of the boundary, and the sixty-odd
+    // `napi_*` symbols a published addon resolves against this program. A
+    // program that imports no `.node` file reaches none of it.
+    "napi.c",
     // `node:stream`'s own shape over the web streams, and the file that feeds
     // one. Its own unit because neither half belongs to the other two:
     // `stream.c` is the Streams Standard and knows nothing of listeners, and
@@ -2468,6 +2475,50 @@ fn locate_boringssl_asm() -> Vec<PathBuf> {
 /// is the driver and `libX11` is the display server's client library; both are
 /// the machine's, and a program that carried its own copy would be talking to
 /// the wrong one.
+/// The linker flags a program that imports a Node-API addon needs.
+///
+/// Three things, and leaving out any one of them produces a program that
+/// builds and then does not work.
+///
+/// The addon goes on the command line as a shared object, which is what it is,
+/// so the dynamic loader maps it before `main` and binds its `napi_*` calls to
+/// this program. `--no-as-needed` around it because nothing in the program has
+/// an undefined symbol the addon satisfies: the entry is read through a handle
+/// rather than by reference, and `--as-needed` would drop the whole dependency.
+///
+/// The runpath, because the `.node` file is wherever the package put it and
+/// `NEEDED` records the name rather than the path when the addon has a
+/// `SONAME`, which `bufferutil` and `classic-level` both do.
+///
+/// And the export list. napi-rs's `dyn-symbols` builds, which is half the
+/// addons published today, resolve the whole table with `dlsym` against the
+/// running image, so the host has to publish it. Naming the two prefixes costs
+/// 8 KB of `.dynsym` where `-rdynamic` costs 12 and publishes everything else
+/// in the program besides.
+fn napi_link(graph: &loader::Graph<'_>) -> Vec<String> {
+    if graph.addons.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec!["-Wl,--no-as-needed".to_string()];
+    let mut dirs: Vec<String> = Vec::new();
+    for a in &graph.addons {
+        out.push(a.path.to_string_lossy().to_string());
+        if let Some(d) = a.path.parent() {
+            let d = d.to_string_lossy().to_string();
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    out.push("-Wl,--as-needed".to_string());
+    for d in dirs {
+        out.push(format!("-Wl,-rpath,{d}"));
+    }
+    out.push("-Wl,--export-dynamic-symbol=napi_*".to_string());
+    out.push("-Wl,--export-dynamic-symbol=node_api_*".to_string());
+    out
+}
+
 fn gl_libraries(ir: &str) -> Vec<String> {
     if !ir.contains("@ts_gfx_") {
         return Vec::new();

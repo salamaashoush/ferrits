@@ -1,0 +1,40 @@
+//! Node-API, which is an addon linked into the program rather than opened.
+//!
+//! Only the helpers a wrapper is written out of are here. The other side of
+//! `runtime/napi.c` is the 60-odd `napi_*` symbols a published addon resolves
+//! against this program, and none of those is called by anything the compiler
+//! emits: they are the addon's calls inward, so they are not in this table and
+//! `abi-check` has nothing to hold them against. What holds them instead is
+//! the addon itself, which fails to link without one it imports and prints the
+//! name of one it cannot `dlsym`.
+
+use super::{Flag, Rt, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    // The scope a wrapper takes around one call. Opening it is reading a
+    // counter and closing it is the walk back to that mark, which is what a
+    // handle costs here where an engine pays a write barrier and a root.
+    rt("ts_napi_scope_open", "i64", &[], Flag::NOUNWIND),
+    rt("ts_napi_scope_close", "void", &["i64"], Flag::NOUNWIND),
+    // Registration, once, before the program's first statement, and the one
+    // resolve per export that follows it.
+    rt("ts_napi_register", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_napi_export", "ptr", &["ptr", "ptr", "i64"], Flag::NONE),
+    // The conversions, each named by what this compiler holds rather than by
+    // what Node-API calls it: the signature in the `.d.ts` decides which of
+    // these a crossing gets, and it decides it while compiling.
+    rt("ts_napi_from_number", "ptr", &["double"], Flag::NOUNWIND),
+    rt("ts_napi_from_bool", "ptr", &["i32"], Flag::NOUNWIND),
+    rt("ts_napi_from_string", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_undefined", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_napi_to_number", "double", &["ptr", "i64"], Flag::NONE),
+    rt("ts_napi_to_bool", "i32", &["ptr", "i64"], Flag::NONE),
+    rt("ts_napi_to_string", "ptr", &["ptr", "i64"], Flag::NONE),
+    rt("ts_napi_typeof", "i32", &["ptr"], Flag::NOUNWIND),
+    // The call, the construction and the property read. Each can throw: the
+    // addon's pending exception becomes this compiler's own here, which is
+    // why the wrappers are seeded into `mir::unwinding_bodies`.
+    rt("ts_napi_call", "ptr", &["ptr", "i64", "ptr", "i64"], Flag::NONE),
+    rt("ts_napi_construct", "ptr", &["ptr", "i64", "ptr", "i64"], Flag::NONE),
+    rt("ts_napi_get", "ptr", &["ptr", "ptr", "i64"], Flag::NONE),
+];

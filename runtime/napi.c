@@ -1,0 +1,1061 @@
+// Node-API, on this side of the boundary.
+//
+// A published addon is linked into the program rather than opened at run time,
+// so `napi_register_module_v1` is a symbol the linker resolved and the whole
+// of what happens here at startup is calling it. What that costs is the
+// registration; what a call costs is the conversions the compiler emitted
+// around it, which is `src/build/lower/napi.rs`.
+//
+// Two things are deliberately not shared with the rest of this runtime.
+//
+// An object here is a property list rather than a `Dict`. An addon builds its
+// exports with string keys at run time and reads them back the same way, while
+// a program reads a field the compiler placed at an offset; one structure
+// serving both would make every field access a lookup. What crosses is
+// converted where the crossing is written and a `TsNapiObj` never reaches a
+// program.
+//
+// A handle is a cell in an arena a scope owns rather than a counted object.
+// There is no collector here to hold a value against, which is the whole of
+// what a handle scope exists for in an engine, so a scope is a mark and
+// closing one is a walk from that mark releasing what the run took.
+#include "napi.h"
+
+#include "rt.h"
+#include "except.h"
+#include "text.h"
+
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+// ------------------------------------------------------------- the arena
+
+// Blocks rather than one array, because a handle is a pointer into this and a
+// `realloc` that moved would invalidate every one an addon is still holding.
+enum { TSI_NAPI_BLOCK = 1024 };
+
+typedef struct Block {
+  struct Block *next;
+  TsNapiVal cells[TSI_NAPI_BLOCK];
+} Block;
+
+static Block *blocks;
+static int64_t block_count;
+static int64_t top;
+
+static Block *block_at(int64_t i) {
+  Block *b = blocks;
+  for (int64_t k = 0; k < i && b; k++) b = b->next;
+  return b;
+}
+
+static TsNapiVal *cell(int64_t i) {
+  Block *b = block_at(i / TSI_NAPI_BLOCK);
+  return b ? &b->cells[i % TSI_NAPI_BLOCK] : NULL;
+}
+
+static void obj_drop(TsNapiObj *o);
+
+static TsNapiVal *fresh(void) {
+  if (top / TSI_NAPI_BLOCK >= block_count) {
+    Block *b = ts_alloc((int64_t)sizeof(Block));
+    b->next = NULL;
+    if (!blocks) {
+      blocks = b;
+    } else {
+      Block *last = blocks;
+      while (last->next) last = last->next;
+      last->next = b;
+    }
+    block_count++;
+  }
+  TsNapiVal *v = cell(top++);
+  memset(v, 0, sizeof *v);
+  return v;
+}
+
+// The three a handle can name without allocating. Not in the arena, so a scope
+// close never reaches them and `napi_get_undefined` costs one load.
+static TsNapiVal undefined_v = { .tag = TS_NV_UNDEFINED };
+static TsNapiVal null_v = { .tag = TS_NV_NULL };
+static TsNapiVal true_v = { .tag = TS_NV_BOOL, .num = 1 };
+static TsNapiVal false_v = { .tag = TS_NV_BOOL, .num = 0 };
+
+#define V(h) ((TsNapiVal *)(h))
+#define H(v) ((napi_value)(v))
+
+static void val_release(TsNapiVal *v) {
+  if (!v->owns) return;
+  if (v->tag == TS_NV_STRING) ts_str_drop(v->p);
+  if (v->tag == TS_NV_OBJECT || v->tag == TS_NV_ARRAY) obj_drop(v->p);
+  v->owns = 0;
+}
+
+int64_t ts_napi_scope_open(void) { return top; }
+
+void ts_napi_scope_close(int64_t mark) {
+  for (int64_t i = top; i > mark; i--) val_release(cell(i - 1));
+  top = mark;
+}
+
+// ------------------------------------------------------------- objects
+
+static TsNapiObj *obj_new(void) {
+  TsNapiObj *o = ts_alloc((int64_t)sizeof(TsNapiObj));
+  o->rc = 1;
+  o->kind = TS_OBJ_NAPI;
+  o->props = NULL;
+  o->wrapped = NULL;
+  o->wrap_finalize = NULL;
+  o->wrap_hint = NULL;
+  return o;
+}
+
+static void obj_dup(TsNapiObj *o) {
+  if (o && o->rc != TS_RC_PERSISTENT) o->rc++;
+}
+
+static void obj_drop(TsNapiObj *o) {
+  if (!o || o->rc == TS_RC_PERSISTENT) return;
+  if (--o->rc > 0) return;
+  // The finalizer the addon is owed, run before what it was attached to goes.
+  // A `napi_wrap` without one leaks by the addon's own choice, which is what
+  // node does too.
+  if (o->wrap_finalize) o->wrap_finalize(NULL, o->wrapped, o->wrap_hint);
+  TsNapiProp *p = o->props;
+  while (p) {
+    TsNapiProp *next = p->next;
+    if (p->value.owns) {
+      if (p->value.tag == TS_NV_STRING) ts_str_drop(p->value.p);
+      if (p->value.tag == TS_NV_OBJECT || p->value.tag == TS_NV_ARRAY)
+        obj_drop(p->value.p);
+    }
+    ts_free(p->key, (int64_t)strlen(p->key) + 1);
+    ts_free(p, (int64_t)sizeof *p);
+    p = next;
+  }
+  ts_free(o, (int64_t)sizeof *o);
+}
+
+static TsNapiProp *prop_of(TsNapiObj *o, const char *key) {
+  for (TsNapiProp *p = o->props; p; p = p->next)
+    if (!strcmp(p->key, key)) return p;
+  return NULL;
+}
+
+// A property's value is the object's, not the scope's: the handle handed back
+// borrows it, which is what `owns` is for. Storing takes the reference the
+// caller's handle was holding a copy of, so both are live and the release
+// happens twice on two counts.
+static TsNapiProp *prop_set(TsNapiObj *o, const char *key) {
+  TsNapiProp *p = prop_of(o, key);
+  if (p) return p;
+  size_t n = strlen(key) + 1;
+  p = ts_alloc((int64_t)sizeof *p);
+  memset(p, 0, sizeof *p);
+  p->key = ts_alloc((int64_t)n);
+  memcpy(p->key, key, n);
+  p->next = o->props;
+  o->props = p;
+  return p;
+}
+
+static void val_retain_into(TsNapiVal *dst, const TsNapiVal *src) {
+  *dst = *src;
+  dst->owns = 1;
+  if (src->tag == TS_NV_STRING) ts_str_dup(src->p);
+  else if (src->tag == TS_NV_OBJECT || src->tag == TS_NV_ARRAY) obj_dup(src->p);
+  else dst->owns = 0;
+}
+
+// A handle onto a value somebody else owns. The scope releases nothing for it,
+// which is what keeps a property read from taking a reference it never gives
+// back.
+static napi_value borrow(const TsNapiVal *src) {
+  TsNapiVal *v = fresh();
+  *v = *src;
+  v->owns = 0;
+  return H(v);
+}
+
+// ------------------------------------------------- the pending exception
+
+// Node-API's protocol is a status and a pending exception checked after each
+// call, and this compiler's is `_Unwind_RaiseException`. The two meet in the
+// wrapper: everything here records, and `ts_napi_call` is where a recorded
+// throw becomes one of ours.
+static TsNapiVal pending;
+static int has_pending;
+
+static void set_pending(const TsNapiVal *v) {
+  if (has_pending) return;
+  val_retain_into(&pending, v);
+  has_pending = 1;
+}
+
+// The message an addon's error carries, for the throw that replaces it. An
+// `Error` the addon built is an object with a `message`; anything else is
+// reported as what it was.
+static void pending_message(char *out, size_t room) {
+  if (pending.tag == TS_NV_OBJECT) {
+    TsNapiProp *p = prop_of(pending.p, "message");
+    if (p && p->value.tag == TS_NV_STRING) {
+      snprintf(out, room, "%s", ts_str_flatten(p->value.p));
+      return;
+    }
+  }
+  if (pending.tag == TS_NV_STRING) {
+    snprintf(out, room, "%s", ts_str_flatten(pending.p));
+    return;
+  }
+  snprintf(out, room, "the addon threw a value that is not an error");
+}
+
+// A throw out of the addon, as one of this compiler's. `mark` is the scope the
+// wrapper opened: unwinding past its own close is what would otherwise leak
+// every handle the call took.
+static void take_pending(int64_t mark) {
+  if (!has_pending) return;
+  char msg[512];
+  pending_message(msg, sizeof msg);
+  has_pending = 0;
+  val_release(&pending);
+  memset(&pending, 0, sizeof pending);
+  ts_napi_scope_close(mark);
+  tsi_throw_message(msg);
+}
+
+// The same for a refusal of this side's own, which is every message below that
+// says what the addon answered rather than what it threw.
+[[noreturn]] static void fail(int64_t mark, const char *msg) {
+  ts_napi_scope_close(mark);
+  tsi_throw_message(msg);
+}
+
+// --------------------------------------------------------- registration
+
+// The module a constructor handed over before `main`, for an addon built with
+// the older `NAPI_MODULE(...)` macro: the entry is not a symbol to look up,
+// it arrives on its own and this is where it lands.
+static napi_module *handed_over;
+
+void napi_module_register(napi_module *m) { handed_over = m; }
+
+void *ts_napi_register(void *path, const char *name) {
+  // The addon is already mapped: the linker made it a `NEEDED` entry and the
+  // dynamic loader brought it in before `main`, along with the relocations
+  // that bind its `napi_*` calls to this program. `RTLD_NOLOAD` therefore
+  // costs a handle lookup and no load at all.
+  //
+  // A handle rather than the symbol directly, because every addon exports
+  // `napi_register_module_v1` under that one name: a program naming two would
+  // bind both references to whichever the loader saw first and register one of
+  // them twice. What tells them apart is which image the symbol is found in.
+  void *lib = dlopen((const char *)path, RTLD_NOLOAD | RTLD_NOW);
+  napi_addon_register_func reg = NULL;
+  if (lib) {
+    *(void **)&reg = dlsym(lib, "napi_register_module_v1");
+    dlclose(lib);
+  }
+  // The older `NAPI_MODULE(...)` macro registers from a constructor, so for
+  // one of those the module arrived before `main` and there is no symbol.
+  if (!reg && handed_over) reg = handed_over->nm_register_func;
+  if (!reg) {
+    char msg[512];
+    snprintf(msg, sizeof msg,
+             "%s has no Node-API entry point: neither `napi_register_module_v1` "
+             "nor a module registered from a constructor. A V8-ABI addon is the "
+             "usual reason, and no Node-API implementation can load one",
+             name);
+    tsi_throw_message(msg);
+  }
+  handed_over = NULL;
+  TsNapiVal *exports = fresh();
+  exports->tag = TS_NV_OBJECT;
+  exports->owns = 1;
+  exports->p = obj_new();
+  napi_value out = reg(NULL, H(exports));
+  // An addon may answer a different object than it was given, which node
+  // takes as the module's exports. `oxc-parser` does.
+  return out ? out : H(exports);
+}
+
+void *ts_napi_export(void *exports, const char *name, int64_t mark) {
+  TsNapiVal *e = V(exports);
+  char msg[256];
+  if (e->tag != TS_NV_OBJECT) {
+    snprintf(msg, sizeof msg, "the addon's exports are not an object, so `%s` "
+                              "cannot be read off them", name);
+    fail(mark, msg);
+  }
+  TsNapiProp *p = prop_of(e->p, name);
+  if (!p) {
+    snprintf(msg, sizeof msg,
+             "`%s` is declared for this addon and the addon does not export it",
+             name);
+    fail(mark, msg);
+  }
+  // Held for the life of the program rather than for a scope: the registration
+  // runs in the base scope, which never closes, so a pointer into it stays
+  // valid and the wrapper resolves its own export once.
+  return &p->value;
+}
+
+// ---------------------------------------------------------- conversions
+
+void *ts_napi_undefined(void) { return H(&undefined_v); }
+
+void *ts_napi_from_number(double v) {
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_NUMBER;
+  h->num = v;
+  return H(h);
+}
+
+void *ts_napi_from_bool(int32_t v) { return H(v ? &true_v : &false_v); }
+
+void *ts_napi_from_string(void *s) {
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_STRING;
+  h->owns = 1;
+  h->p = s;
+  ts_str_dup(s);
+  return H(h);
+}
+
+double ts_napi_to_number(void *h, int64_t mark) {
+  TsNapiVal *v = V(h);
+  if (v->tag == TS_NV_NUMBER) return v->num;
+  if (v->tag == TS_NV_BOOL) return v->num;
+  if (v->tag == TS_NV_UNDEFINED || v->tag == TS_NV_NULL) return 0;
+  fail(mark, "the addon answered something that is not a number");
+}
+
+int32_t ts_napi_to_bool(void *h, int64_t mark) {
+  (void)mark;
+  TsNapiVal *v = V(h);
+  switch (v->tag) {
+    case TS_NV_BOOL: return v->num != 0;
+    case TS_NV_NUMBER: return v->num != 0;
+    case TS_NV_UNDEFINED:
+    case TS_NV_NULL: return 0;
+    case TS_NV_STRING: return ((TsString *)v->p)->len != 0;
+    default: return 1;
+  }
+}
+
+void *ts_napi_to_string(void *h, int64_t mark) {
+  TsNapiVal *v = V(h);
+  if (v->tag != TS_NV_STRING)
+    fail(mark, "the addon answered something that is not a string");
+  // Handed over owned, because that is what a call answers here and the
+  // handle holding it goes when the scope closes.
+  ts_str_dup(v->p);
+  return v->p;
+}
+
+int32_t ts_napi_typeof(void *h) { return V(h)->tag; }
+
+// ----------------------------------------------------------- the call
+
+// What a callback reads its arguments back out of. Not copied on the way in:
+// the wrapper's own array is what `napi_get_cb_info` walks.
+typedef struct CbInfo {
+  int64_t argc;
+  const napi_value *argv;
+  napi_value self;
+  void *data;
+  napi_value new_target;
+} CbInfo;
+
+static void *call_through(TsNapiVal *f, int64_t argc, const napi_value *argv,
+                          napi_value self, napi_value new_target, int64_t mark) {
+  if (f->tag != TS_NV_FUNCTION)
+    fail(mark, "the addon's export is not a function");
+  CbInfo info = { argc, argv, self, f->fn.data, new_target };
+  napi_value out = f->fn.cb(NULL, (napi_callback_info)&info);
+  take_pending(mark);
+  return out ? out : H(&undefined_v);
+}
+
+void *ts_napi_call(void *fn, int64_t argc, void **argv, int64_t mark) {
+  return call_through(V(fn), argc, (const napi_value *)argv, H(&undefined_v), NULL,
+                      mark);
+}
+
+void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark) {
+  TsNapiVal *self = fresh();
+  self->tag = TS_NV_OBJECT;
+  self->owns = 1;
+  self->p = obj_new();
+  napi_value out =
+      call_through(V(cls), argc, (const napi_value *)argv, H(self), H(self), mark);
+  // JavaScript's own rule, and what napi-rs relies on: a constructor answers
+  // `this` unless it answered an object of its own.
+  int32_t t = V(out)->tag;
+  return (t == TS_NV_OBJECT || t == TS_NV_ARRAY) ? out : H(self);
+}
+
+void *ts_napi_get(void *obj, const char *name, int64_t mark) {
+  TsNapiVal *v = V(obj);
+  if (v->tag != TS_NV_OBJECT && v->tag != TS_NV_ARRAY) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "`%s` was read off something that is not an object",
+             name);
+    fail(mark, msg);
+  }
+  TsNapiProp *p = prop_of(v->p, name);
+  if (!p) return H(&undefined_v);
+  if (!p->getter) return borrow(&p->value);
+  // An accessor, which is a call and not a load. That is the whole
+  // performance story on this boundary and it is the addon's choice, not
+  // this compiler's: napi-rs declares one for every field of a class.
+  CbInfo info = { 0, NULL, H(v), p->data, NULL };
+  napi_value out = p->getter(NULL, (napi_callback_info)&info);
+  take_pending(mark);
+  return out ? out : H(&undefined_v);
+}
+
+// ================================================== the Node-API surface
+//
+// Everything from here down is a symbol a published addon resolves against
+// this program, either because the linker resolved it or because napi-rs asked
+// for it by name with `dlsym`. What is not here is not silently absent: a
+// linked addon fails to link without it, and a `dyn-symbols` addon prints the
+// name it could not load and answers `napi_invalid_arg`.
+
+napi_status napi_get_undefined(napi_env e, napi_value *r) {
+  (void)e;
+  *r = H(&undefined_v);
+  return napi_ok;
+}
+
+napi_status napi_get_null(napi_env e, napi_value *r) {
+  (void)e;
+  *r = H(&null_v);
+  return napi_ok;
+}
+
+// The global object, which this compiler does not have: a program's globals are
+// bindings the compiler placed rather than properties of an object. An addon
+// reading one off it gets `undefined`, which is what an engine answers for a
+// global that is not there, and writing one is the addon's own bookkeeping.
+static TsNapiVal global_v;
+
+napi_status napi_get_global(napi_env e, napi_value *r) {
+  (void)e;
+  if (!global_v.p) {
+    global_v.tag = TS_NV_OBJECT;
+    global_v.owns = 1;
+    global_v.p = obj_new();
+    ((TsNapiObj *)global_v.p)->rc = TS_RC_PERSISTENT;
+  }
+  *r = H(&global_v);
+  return napi_ok;
+}
+
+napi_status napi_get_boolean(napi_env e, bool b, napi_value *r) {
+  (void)e;
+  *r = H(b ? &true_v : &false_v);
+  return napi_ok;
+}
+
+napi_status napi_create_double(napi_env e, double v, napi_value *r) {
+  (void)e;
+  *r = ts_napi_from_number(v);
+  return napi_ok;
+}
+
+napi_status napi_create_int32(napi_env e, int32_t v, napi_value *r) {
+  return napi_create_double(e, v, r);
+}
+
+napi_status napi_create_uint32(napi_env e, uint32_t v, napi_value *r) {
+  return napi_create_double(e, v, r);
+}
+
+napi_status napi_create_int64(napi_env e, int64_t v, napi_value *r) {
+  return napi_create_double(e, (double)v, r);
+}
+
+napi_status napi_create_object(napi_env e, napi_value *r) {
+  (void)e;
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_OBJECT;
+  h->owns = 1;
+  h->p = obj_new();
+  *r = H(h);
+  return napi_ok;
+}
+
+napi_status napi_create_string_utf8(napi_env e, const char *s, size_t n,
+                                    napi_value *r) {
+  (void)e;
+  if (n == NAPI_AUTO_LENGTH) n = strlen(s);
+  char *bytes = NULL;
+  TsString *out = tsi_str_grow((int64_t)n, &bytes);
+  memcpy(bytes, s, n);
+  out->len = (int64_t)n;
+  out->u16len = u16_len_of(bytes, (int64_t)n);
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_STRING;
+  h->owns = 1;
+  h->p = out;
+  *r = H(h);
+  return napi_ok;
+}
+
+// A symbol is held as the string it was made from. Nothing on this side reads
+// one back: an addon uses them as private keys on its own objects, and two
+// handles for the same description compare by address there as they do here.
+napi_status node_api_symbol_for(napi_env e, const char *d, size_t n,
+                                napi_value *r) {
+  napi_status s = napi_create_string_utf8(e, d, n, r);
+  if (s == napi_ok) V(*r)->tag = TS_NV_SYMBOL;
+  return s;
+}
+
+napi_status napi_create_symbol(napi_env e, napi_value desc, napi_value *r) {
+  (void)desc;
+  return node_api_symbol_for(e, "", 0, r);
+}
+
+napi_status napi_create_function(napi_env e, const char *name, size_t len,
+                                 napi_callback cb, void *data, napi_value *r) {
+  (void)e;
+  (void)name;
+  (void)len;
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_FUNCTION;
+  h->fn.cb = cb;
+  h->fn.data = data;
+  *r = H(h);
+  return napi_ok;
+}
+
+napi_status napi_set_named_property(napi_env e, napi_value o, const char *k,
+                                    napi_value v) {
+  (void)e;
+  if (V(o)->tag != TS_NV_OBJECT && V(o)->tag != TS_NV_ARRAY)
+    return napi_object_expected;
+  TsNapiProp *p = prop_set(V(o)->p, k);
+  if (p->value.owns) val_release(&p->value);
+  val_retain_into(&p->value, V(v));
+  return napi_ok;
+}
+
+napi_status napi_get_named_property(napi_env e, napi_value o, const char *k,
+                                    napi_value *r) {
+  (void)e;
+  if (V(o)->tag != TS_NV_OBJECT && V(o)->tag != TS_NV_ARRAY)
+    return napi_object_expected;
+  *r = ts_napi_get(o, k, ts_napi_scope_open());
+  return napi_ok;
+}
+
+napi_status napi_has_named_property(napi_env e, napi_value o, const char *k,
+                                    bool *r) {
+  (void)e;
+  *r = V(o)->tag == TS_NV_OBJECT && prop_of(V(o)->p, k) != NULL;
+  return napi_ok;
+}
+
+// A key that is a value rather than a name, which is what node-addon-api uses
+// throughout: its `Object::Set` takes a `Napi::Value`. A symbol key is the
+// string it carries, which keeps an addon's private keys apart from its
+// ordinary ones only by what it chose to describe them as.
+static const char *key_of(napi_value k) {
+  TsNapiVal *v = V(k);
+  if (v->tag == TS_NV_STRING || v->tag == TS_NV_SYMBOL)
+    return ts_str_flatten(v->p);
+  return "";
+}
+
+napi_status napi_set_property(napi_env e, napi_value o, napi_value k,
+                              napi_value v) {
+  return napi_set_named_property(e, o, key_of(k), v);
+}
+
+napi_status napi_get_property(napi_env e, napi_value o, napi_value k,
+                              napi_value *r) {
+  return napi_get_named_property(e, o, key_of(k), r);
+}
+
+napi_status napi_has_property(napi_env e, napi_value o, napi_value k, bool *r) {
+  return napi_has_named_property(e, o, key_of(k), r);
+}
+
+napi_status napi_typeof(napi_env e, napi_value x, napi_valuetype *r) {
+  (void)e;
+  // A callback that answers nothing answers a null handle, which napi-rs does
+  // for every method returning `()`. Reading that as anything but `undefined`
+  // faults inside the addon.
+  if (!x) {
+    *r = napi_undefined;
+    return napi_ok;
+  }
+  switch (V(x)->tag) {
+    case TS_NV_UNDEFINED: *r = napi_undefined; break;
+    case TS_NV_NULL: *r = napi_null; break;
+    case TS_NV_BOOL: *r = napi_boolean; break;
+    case TS_NV_NUMBER: *r = napi_number; break;
+    case TS_NV_STRING: *r = napi_string; break;
+    case TS_NV_SYMBOL: *r = napi_symbol; break;
+    case TS_NV_FUNCTION: *r = napi_function; break;
+    case TS_NV_EXTERNAL: *r = napi_external; break;
+    default: *r = napi_object; break;
+  }
+  return napi_ok;
+}
+
+napi_status napi_get_value_double(napi_env e, napi_value x, double *r) {
+  (void)e;
+  if (V(x)->tag != TS_NV_NUMBER) return napi_number_expected;
+  *r = V(x)->num;
+  return napi_ok;
+}
+
+napi_status napi_get_value_int32(napi_env e, napi_value x, int32_t *r) {
+  double d = 0;
+  napi_status s = napi_get_value_double(e, x, &d);
+  *r = (int32_t)d;
+  return s;
+}
+
+napi_status napi_get_value_uint32(napi_env e, napi_value x, uint32_t *r) {
+  double d = 0;
+  napi_status s = napi_get_value_double(e, x, &d);
+  *r = (uint32_t)d;
+  return s;
+}
+
+napi_status napi_get_value_int64(napi_env e, napi_value x, int64_t *r) {
+  double d = 0;
+  napi_status s = napi_get_value_double(e, x, &d);
+  *r = (int64_t)d;
+  return s;
+}
+
+napi_status napi_get_value_bool(napi_env e, napi_value x, bool *r) {
+  (void)e;
+  if (V(x)->tag != TS_NV_BOOL) return napi_boolean_expected;
+  *r = V(x)->num != 0;
+  return napi_ok;
+}
+
+napi_status napi_get_value_string_utf8(napi_env e, napi_value x, char *buf,
+                                       size_t size, size_t *copied) {
+  (void)e;
+  if (V(x)->tag != TS_NV_STRING && V(x)->tag != TS_NV_SYMBOL)
+    return napi_string_expected;
+  TsString *s = V(x)->p;
+  size_t n = (size_t)s->len;
+  if (!buf) {
+    if (copied) *copied = n;
+    return napi_ok;
+  }
+  size_t c = size ? (n < size - 1 ? n : size - 1) : 0;
+  memcpy(buf, ts_str_flatten(s), c);
+  if (size) buf[c] = 0;
+  if (copied) *copied = c;
+  return napi_ok;
+}
+
+napi_status napi_coerce_to_string(napi_env e, napi_value x, napi_value *r) {
+  if (V(x)->tag == TS_NV_STRING) {
+    *r = x;
+    return napi_ok;
+  }
+  char buf[64];
+  if (V(x)->tag == TS_NV_NUMBER) snprintf(buf, sizeof buf, "%g", V(x)->num);
+  else snprintf(buf, sizeof buf, "[object]");
+  return napi_create_string_utf8(e, buf, NAPI_AUTO_LENGTH, r);
+}
+
+napi_status napi_strict_equals(napi_env e, napi_value a, napi_value b,
+                               bool *r) {
+  (void)e;
+  TsNapiVal *x = V(a), *y = V(b);
+  if (x->tag != y->tag) {
+    *r = false;
+    return napi_ok;
+  }
+  switch (x->tag) {
+    case TS_NV_UNDEFINED:
+    case TS_NV_NULL: *r = true; break;
+    case TS_NV_BOOL:
+    case TS_NV_NUMBER: *r = x->num == y->num; break;
+    case TS_NV_FUNCTION: *r = x->fn.cb == y->fn.cb && x->fn.data == y->fn.data; break;
+    default: *r = x->p == y->p; break;
+  }
+  return napi_ok;
+}
+
+// ------------------------------------------------- properties and classes
+
+napi_status napi_define_properties(napi_env e, napi_value o, size_t n,
+                                   const napi_property_descriptor *d) {
+  if (V(o)->tag != TS_NV_OBJECT) return napi_object_expected;
+  for (size_t i = 0; i < n; i++) {
+    const char *name = d[i].utf8name ? d[i].utf8name
+                                     : (d[i].name ? key_of(d[i].name) : NULL);
+    if (!name) continue;
+    TsNapiProp *p = prop_set(V(o)->p, name);
+    if (p->value.owns) val_release(&p->value);
+    memset(&p->value, 0, sizeof p->value);
+    p->getter = d[i].getter;
+    p->setter = d[i].setter;
+    p->data = d[i].data;
+    if (d[i].method) {
+      p->value.tag = TS_NV_FUNCTION;
+      p->value.fn.cb = d[i].method;
+      p->value.fn.data = d[i].data;
+    } else if (d[i].value) {
+      val_retain_into(&p->value, V(d[i].value));
+    }
+    (void)e;
+  }
+  return napi_ok;
+}
+
+napi_status napi_define_class(napi_env e, const char *name, size_t len,
+                              napi_callback ctor, void *data, size_t n,
+                              const napi_property_descriptor *d,
+                              napi_value *r) {
+  (void)len;
+  napi_value cls;
+  napi_create_function(e, name, NAPI_AUTO_LENGTH, ctor, data, &cls);
+  // A class value carries its members on itself, and an instance copies them.
+  // A real prototype chain would share them instead; nothing an addon does
+  // reads the difference, and what it costs is one walk per construction.
+  TsNapiVal *proto = fresh();
+  proto->tag = TS_NV_OBJECT;
+  proto->owns = 1;
+  proto->p = obj_new();
+  napi_define_properties(e, H(proto), n, d);
+  // Held on the class handle's payload slot, which a function does not use.
+  V(cls)->p = proto->p;
+  obj_dup(proto->p);
+  *r = cls;
+  return napi_ok;
+}
+
+napi_status napi_new_instance(napi_env e, napi_value cons, size_t argc,
+                              const napi_value *argv, napi_value *r) {
+  (void)e;
+  TsNapiVal *self = fresh();
+  self->tag = TS_NV_OBJECT;
+  self->owns = 1;
+  self->p = obj_new();
+  // The class's own members onto the instance, which is what standing in for
+  // a prototype chain costs.
+  if (V(cons)->p) {
+    for (TsNapiProp *p = ((TsNapiObj *)V(cons)->p)->props; p; p = p->next) {
+      TsNapiProp *q = prop_set(self->p, p->key);
+      q->getter = p->getter;
+      q->setter = p->setter;
+      q->data = p->data;
+      val_retain_into(&q->value, &p->value);
+    }
+  }
+  napi_value out =
+      call_through(V(cons), (int64_t)argc, argv, H(self), H(self), ts_napi_scope_open());
+  int32_t t = V(out)->tag;
+  *r = (t == TS_NV_OBJECT || t == TS_NV_ARRAY) ? out : H(self);
+  return napi_ok;
+}
+
+napi_status napi_wrap(napi_env e, napi_value o, void *native, napi_finalize fin,
+                      void *hint, napi_ref *r) {
+  (void)e;
+  if (V(o)->tag != TS_NV_OBJECT) return napi_object_expected;
+  TsNapiObj *obj = V(o)->p;
+  obj->wrapped = native;
+  obj->wrap_finalize = fin;
+  obj->wrap_hint = hint;
+  if (r) *r = (napi_ref)obj;
+  return napi_ok;
+}
+
+napi_status napi_unwrap(napi_env e, napi_value o, void **r) {
+  (void)e;
+  if (V(o)->tag != TS_NV_OBJECT) return napi_object_expected;
+  *r = ((TsNapiObj *)V(o)->p)->wrapped;
+  return napi_ok;
+}
+
+napi_status napi_remove_wrap(napi_env e, napi_value o, void **r) {
+  napi_status s = napi_unwrap(e, o, r);
+  if (s == napi_ok) {
+    TsNapiObj *obj = V(o)->p;
+    obj->wrapped = NULL;
+    obj->wrap_finalize = NULL;
+  }
+  return s;
+}
+
+napi_status napi_get_cb_info(napi_env e, napi_callback_info info, size_t *argc,
+                             napi_value *argv, napi_value *self, void **data) {
+  (void)e;
+  CbInfo *ci = (CbInfo *)info;
+  if (argv) {
+    size_t want = argc ? *argc : 0;
+    for (size_t i = 0; i < want; i++)
+      argv[i] = (int64_t)i < ci->argc ? ci->argv[i] : H(&undefined_v);
+  }
+  if (argc) *argc = (size_t)ci->argc;
+  if (self) *self = ci->self;
+  if (data) *data = ci->data;
+  return napi_ok;
+}
+
+napi_status napi_get_new_target(napi_env e, napi_callback_info info,
+                                napi_value *r) {
+  (void)e;
+  *r = ((CbInfo *)info)->new_target;
+  return napi_ok;
+}
+
+napi_status napi_call_function(napi_env e, napi_value self, napi_value fn,
+                               size_t argc, const napi_value *argv,
+                               napi_value *r) {
+  (void)e;
+  napi_value out =
+      call_through(V(fn), (int64_t)argc, argv, self, NULL, ts_napi_scope_open());
+  if (r) *r = out;
+  return napi_ok;
+}
+
+// ---------------------------------------------------- references and hooks
+
+// A reference is a count on what it names. There is no collector here, so what
+// it buys an addon is that the value outlives the scope it was made in, which
+// is the count and nothing else.
+typedef struct Ref {
+  TsNapiVal v;
+  uint32_t count;
+} Ref;
+
+napi_status napi_create_reference(napi_env e, napi_value v, uint32_t init,
+                                  napi_ref *r) {
+  (void)e;
+  Ref *ref = ts_alloc((int64_t)sizeof *ref);
+  memset(ref, 0, sizeof *ref);
+  val_retain_into(&ref->v, V(v));
+  ref->count = init;
+  *r = (napi_ref)ref;
+  return napi_ok;
+}
+
+napi_status napi_get_reference_value(napi_env e, napi_ref r, napi_value *out) {
+  (void)e;
+  *out = borrow(&((Ref *)r)->v);
+  return napi_ok;
+}
+
+napi_status napi_delete_reference(napi_env e, napi_ref r) {
+  (void)e;
+  Ref *ref = (Ref *)r;
+  val_release(&ref->v);
+  ts_free(ref, (int64_t)sizeof *ref);
+  return napi_ok;
+}
+
+napi_status napi_reference_ref(napi_env e, napi_ref r, uint32_t *out) {
+  (void)e;
+  uint32_t c = ++((Ref *)r)->count;
+  if (out) *out = c;
+  return napi_ok;
+}
+
+napi_status napi_reference_unref(napi_env e, napi_ref r, uint32_t *out) {
+  (void)e;
+  Ref *ref = (Ref *)r;
+  uint32_t c = ref->count ? --ref->count : 0;
+  if (out) *out = c;
+  return napi_ok;
+}
+
+napi_status napi_add_finalizer(napi_env e, napi_value o, void *data,
+                               napi_finalize fin, void *hint, napi_ref *r) {
+  return napi_wrap(e, o, data, fin, hint, r);
+}
+
+// The hooks an addon installs to be told the program is going. Recorded and
+// run at exit, which is when node runs them.
+enum { TSI_NAPI_HOOKS = 64 };
+static struct {
+  napi_cleanup_hook fn;
+  void *arg;
+} hooks[TSI_NAPI_HOOKS];
+static int hook_count;
+
+// Registered with `atexit` the first time an addon asks for a hook, rather
+// than called from anything the emitter writes: which addons a program has is
+// not something the exit path should have to know, and a program that installs
+// none pays nothing.
+static void run_hooks(void) {
+  for (int i = hook_count; i > 0; i--)
+    if (hooks[i - 1].fn) hooks[i - 1].fn(hooks[i - 1].arg);
+  hook_count = 0;
+}
+
+napi_status napi_add_env_cleanup_hook(node_api_basic_env e, napi_cleanup_hook fn,
+                                      void *arg) {
+  (void)e;
+  if (!hook_count) atexit(run_hooks);
+  if (hook_count < TSI_NAPI_HOOKS) {
+    hooks[hook_count].fn = fn;
+    hooks[hook_count].arg = arg;
+    hook_count++;
+  }
+  return napi_ok;
+}
+
+napi_status napi_remove_env_cleanup_hook(node_api_basic_env e,
+                                         napi_cleanup_hook fn, void *arg) {
+  (void)e;
+  for (int i = 0; i < hook_count; i++)
+    if (hooks[i].fn == fn && hooks[i].arg == arg) hooks[i].fn = NULL;
+  return napi_ok;
+}
+
+// ------------------------------------------------------------- throwing
+
+napi_status napi_throw(napi_env e, napi_value err) {
+  (void)e;
+  set_pending(V(err));
+  return napi_ok;
+}
+
+static napi_status make_error(napi_env e, const char *code, const char *msg,
+                              napi_value *r) {
+  napi_value o, m;
+  napi_create_object(e, &o);
+  napi_create_string_utf8(e, msg ? msg : "", NAPI_AUTO_LENGTH, &m);
+  napi_set_named_property(e, o, "message", m);
+  if (code) {
+    napi_value c;
+    napi_create_string_utf8(e, code, NAPI_AUTO_LENGTH, &c);
+    napi_set_named_property(e, o, "code", c);
+  }
+  *r = o;
+  return napi_ok;
+}
+
+napi_status napi_create_error(napi_env e, napi_value code, napi_value msg,
+                              napi_value *r) {
+  (void)code;
+  return make_error(e, NULL, msg && V(msg)->tag == TS_NV_STRING
+                                 ? ts_str_flatten(V(msg)->p) : "", r);
+}
+
+napi_status napi_create_type_error(napi_env e, napi_value code, napi_value msg,
+                                   napi_value *r) {
+  return napi_create_error(e, code, msg, r);
+}
+
+napi_status napi_create_range_error(napi_env e, napi_value code, napi_value msg,
+                                    napi_value *r) {
+  return napi_create_error(e, code, msg, r);
+}
+
+napi_status napi_throw_error(napi_env e, const char *code, const char *msg) {
+  napi_value err;
+  make_error(e, code, msg, &err);
+  return napi_throw(e, err);
+}
+
+napi_status napi_throw_type_error(napi_env e, const char *code, const char *m) {
+  return napi_throw_error(e, code, m);
+}
+
+napi_status napi_throw_range_error(napi_env e, const char *code, const char *m) {
+  return napi_throw_error(e, code, m);
+}
+
+napi_status napi_is_exception_pending(napi_env e, bool *r) {
+  (void)e;
+  *r = has_pending != 0;
+  return napi_ok;
+}
+
+napi_status napi_get_and_clear_last_exception(napi_env e, napi_value *r) {
+  (void)e;
+  if (!has_pending) {
+    *r = H(&undefined_v);
+    return napi_ok;
+  }
+  napi_value out = borrow(&pending);
+  has_pending = 0;
+  return (*r = out), napi_ok;
+}
+
+napi_status napi_is_error(napi_env e, napi_value v, bool *r) {
+  bool has = false;
+  napi_has_named_property(e, v, "message", &has);
+  *r = V(v)->tag == TS_NV_OBJECT && has;
+  return napi_ok;
+}
+
+static const napi_extended_error_info last_error = {
+  "", NULL, 0, napi_ok
+};
+
+napi_status napi_get_last_error_info(node_api_basic_env e,
+                                     const napi_extended_error_info **r) {
+  (void)e;
+  *r = &last_error;
+  return napi_ok;
+}
+
+// --------------------------------------------------------- handle scopes
+
+// An addon's own scopes, which are the same mark this compiler's wrappers take.
+// A handle is not a root against a collector here, so nesting one costs a load
+// and closing one costs the walk over what it took.
+napi_status napi_open_handle_scope(napi_env e, napi_handle_scope *r) {
+  (void)e;
+  *r = (napi_handle_scope)(intptr_t)ts_napi_scope_open();
+  return napi_ok;
+}
+
+napi_status napi_close_handle_scope(napi_env e, napi_handle_scope s) {
+  (void)e;
+  ts_napi_scope_close((int64_t)(intptr_t)s);
+  return napi_ok;
+}
+
+napi_status napi_open_escapable_handle_scope(napi_env e,
+                                             napi_escapable_handle_scope *r) {
+  (void)e;
+  *r = (napi_escapable_handle_scope)(intptr_t)ts_napi_scope_open();
+  return napi_ok;
+}
+
+napi_status napi_close_escapable_handle_scope(napi_env e,
+                                              napi_escapable_handle_scope s) {
+  (void)e;
+  (void)s;
+  // Deliberately not closed. What escaped is a cell inside the run this would
+  // release, and finding it would mean walking the scope; leaving the handles
+  // to the enclosing scope costs the cells and loses nothing.
+  return napi_ok;
+}
+
+napi_status napi_escape_handle(napi_env e, napi_escapable_handle_scope s,
+                               napi_value v, napi_value *r) {
+  (void)e;
+  (void)s;
+  *r = v;
+  return napi_ok;
+}
+
+// The version an addon asks for, which decides which of its own paths it takes.
+napi_status napi_get_version(napi_env e, uint32_t *r) {
+  (void)e;
+  *r = 9;
+  return napi_ok;
+}

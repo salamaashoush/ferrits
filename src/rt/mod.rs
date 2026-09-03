@@ -175,6 +175,7 @@ mod iter;
 mod json;
 mod regex;
 mod math;
+mod napi;
 mod net;
 mod nodestream;
 mod os;
@@ -228,6 +229,7 @@ static TABLES: &[&[Rt]] = &[
     json::MEMBERS,
     regex::MEMBERS,
     math::MEMBERS,
+    napi::MEMBERS,
     net::MEMBERS,
     nodestream::MEMBERS,
     os::MEMBERS,

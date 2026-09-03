@@ -23,6 +23,7 @@ impl<'a> Infer<'a> {
         self.graph.unit(self.file).dep(spec)
     }
 
+
     /// Binds every name an `import` brings into this file. A name that comes
     /// from another source file is bound to the exporting file's declaration,
     /// so the two are one thing rather than two that have to agree.
@@ -106,6 +107,16 @@ impl<'a> Infer<'a> {
                             // exports and nothing else.
                             Dep::Wasm(_) => self
                                 .err(ds.span, "a `.wasm` module has no default export"),
+                            // node's `require` of an addon answers the exports
+                            // object, which is the namespace rather than a
+                            // member of it. `import * as m` is that, and
+                            // spelling it `default` would give one addon two
+                            // names for the same thing.
+                            Dep::Napi(..) => self.err(
+                                ds.span,
+                                "a Node-API addon has no default export; reach its \
+                                 surface with `import * as m from ...` or by name",
+                            ),
                         }
                     }
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
@@ -272,6 +283,7 @@ impl<'a> Infer<'a> {
                 self.bind_wasm_import(w, name, local, span);
                 return;
             }
+            Dep::Napi(_, dts) => dts,
             Dep::File(f) => f,
         };
         let e = self.export_of(from, name);
@@ -294,12 +306,27 @@ impl<'a> Infer<'a> {
         // the code. Trusting it for layout is how this segfaults on someone
         // else's package, so a value that crosses that boundary is an error
         // naming it rather than a call into nothing.
-        if e.is_value() && self.graph.unit(from).declaration {
+        //
+        // Unless the code does exist and is an addon's. A `.node` file's
+        // surface is only ever a declaration file, its build generated that
+        // file from the same attributes it generated the addon from, and what
+        // crosses is converted by Node-API's ABI rather than read at this
+        // compiler's offsets. That is the one boundary where trusting a
+        // declaration is trusting the thing that produced it.
+        if e.is_value() && self.graph.unit(from).declaration && !self.a.napi_dts.contains_key(&from)
+        {
             let what = self.graph.unit(from).display();
             self.err(
                 span,
                 format!("`{name}` is declared in {what} but its implementation is not compiled"),
             );
+            return;
+        }
+        // An addon export whose signature the boundary cannot carry. Reported
+        // here rather than where `declare_napi` found it, because this is the
+        // line the program wrote and the one a reader can act on.
+        if let Some(why) = e.func.as_ref().and_then(|k| self.a.napi_refused.get(k)).cloned() {
+            self.err(span, why);
             return;
         }
         let file = self.file as usize;
@@ -415,6 +442,7 @@ impl<'a> Infer<'a> {
                             self.err(d.span, "re-exporting a `.wasm` module is not supported");
                             continue;
                         }
+                        Some(Dep::Napi(_, dts)) => dts,
                         None => continue,
                     };
                     for sp in &d.specifiers {
@@ -595,6 +623,9 @@ impl<'a> Infer<'a> {
                 }
             },
             Dep::Wasm(w) => self.wasm_member_ty(w, prop, span),
+            Dep::Napi(_, dts) => {
+                self.module_member_ty(Dep::File(dts), prop, span)
+            }
             Dep::File(f) => {
                 let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
                 if let Some(v) = e.var {
@@ -650,6 +681,9 @@ impl<'a> Infer<'a> {
             }
         }
         let (params, ret, min, variadic) = match dep {
+            Dep::Napi(_, dts) => {
+                return self.tc_module_call(Dep::File(dts), prop, c, span);
+            }
             Dep::Builtin(m) => match crate::api::callable(m, prop) {
                 Some(sg) => (sg.params, sg.ret, sg.min, sg.variadic),
                 None => {
@@ -6767,6 +6801,82 @@ impl Infer<'_> {
         self.a.fn_scope[file].insert(local.to_string(), key);
     }
 
+    /// Which declaration file describes which addon, before any import is
+    /// bound.
+    ///
+    /// The guard in `bind_import` reads this: a value may leave a declaration
+    /// file exactly when an addon is what carries the code behind it. Two
+    /// addons cannot share one declaration file, because the wrapper an export
+    /// gets has to name one registration and there would be no way to say
+    /// which.
+    pub(super) fn declare_napi_files(&mut self) {
+        for a in self.graph.addons.clone() {
+            if let Some(first) = self.a.napi_dts.get(&a.dts).copied() {
+                let other = self.graph.addons[first as usize].display.clone();
+                let (from, span) = (a.dts, Span::default());
+                let f = self.file;
+                self.file = from;
+                self.err(
+                    span,
+                    format!(
+                        "{} and {} both take their surface from this declaration file, \
+                         and an export of it can only be one of them",
+                        other, a.display
+                    ),
+                );
+                self.file = f;
+                continue;
+            }
+            self.a.napi_dts.insert(a.dts, a.id);
+        }
+    }
+
+    /// Every exported function of one addon's declaration file.
+    ///
+    /// The signature is the declaration's and was resolved with everything
+    /// else; what this changes is where the body comes from. A declaration
+    /// file has none, so the symbol the signature names is one nothing
+    /// defines, and this points it at the wrapper `emit` writes instead: the
+    /// scope, the conversions the signature decides, the call and the scope
+    /// again.
+    ///
+    /// Called as soon as the file's own exports are collected rather than
+    /// after the whole walk, because the declaration file is a dependency of
+    /// whatever imports the addon: what a signature this boundary cannot carry
+    /// gets is a sentence at the import, and the import is bound next.
+    pub(super) fn declare_napi(&mut self, file: FileId) {
+        let Some(id) = self.a.napi_dts.get(&file).copied() else { return };
+        {
+            let a = self.graph.addons[id as usize].clone();
+            // `self.exports`, not `self.a.exports`: the analysis's copy is
+            // taken at the end of the whole walk, and this runs as soon as
+            // this file's own exports are collected, which is before the
+            // import that names them is bound.
+            let named: Vec<(String, String)> = self.exports[a.dts as usize]
+                .iter()
+                .filter_map(|(n, e)| e.func.clone().map(|k| (n.clone(), k)))
+                .collect();
+            for (name, key) in named {
+                let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
+                // What the boundary can carry, which the signature decides
+                // while compiling. A type it cannot is not an approximation
+                // here: the export keeps the body it does not have, and the
+                // sentence below is what the import gets.
+                if let Some(why) = napi_unbuildable(&sig) {
+                    self.a.napi_refused.insert(
+                        key,
+                        format!("`{name}` is exported by {} and {why}", a.display),
+                    );
+                    continue;
+                }
+                if let Some(sig) = self.a.fns.get_mut(&key) {
+                    sig.ll_name = format!("@ts.napi.{}.{name}", a.id);
+                }
+                self.a.napi_fns.insert(key, (a.id, name));
+            }
+        }
+    }
+
     /// The type of `m.prop` where `m` is a namespace import of a `.wasm` file.
     pub(super) fn wasm_member_ty(&mut self, w: u32, prop: &str, span: Span) -> Ty {
         let inst = self.wasm_at(w).clone();
@@ -6800,4 +6910,49 @@ fn dotted(t: &TSTypeName<'_>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether an addon export's signature says something this boundary cannot
+/// carry yet, and what to tell the program if so.
+///
+/// Node-API converts by value at every crossing, so what a wrapper can be
+/// written for is exactly what `runtime/napi.c` has a conversion pair for.
+/// Everything else is a member declared and not built, in the same voice
+/// `src/api/` uses for one: the alternative is a wrapper that reads a handle
+/// as a shape it is not.
+fn napi_unbuildable(sig: &crate::infer::FnSig) -> Option<String> {
+    fn carries(t: &Ty) -> bool {
+        matches!(
+            t.inner(),
+            Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Str | Ty::StrLit(_)
+                | Ty::StrSet(_)
+        ) && !matches!(t, Ty::Opt(..))
+    }
+    if sig.is_async || sig.is_generator {
+        return Some(
+            "is asynchronous, which is the half of Node-API this compiler has not built: \
+             a promise from an addon is settled on a loop that is node's and not this one"
+                .into(),
+        );
+    }
+    if sig.rest {
+        return Some("takes a rest parameter, which Node-API has no arity for".into());
+    }
+    for (i, p) in sig.params.iter().enumerate() {
+        if !carries(p) {
+            return Some(format!(
+                "its parameter {} is `{p}`, and what crosses this boundary is a `number`, \
+                 a `boolean` or a `string`",
+                i + 1
+            ));
+        }
+    }
+    if !matches!(sig.ret.inner(), Ty::Void | Ty::Undef) && !carries(&sig.ret) {
+        return Some(format!(
+            "it answers `{}`, and what crosses this boundary is a `number`, a `boolean` \
+             or a `string`",
+            sig.ret
+        ));
+    }
+    None
 }

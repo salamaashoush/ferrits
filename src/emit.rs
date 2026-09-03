@@ -186,6 +186,12 @@ pub struct Emitter<'a> {
     wasm_ir: String,
     wasm_inits: Vec<String>,
     wasm_unwinding: Vec<String>,
+    /// One registration per addon, called from the entry before anything the
+    /// program wrote runs, in the order the loader reached them.
+    napi_inits: Vec<String>,
+    /// The wrappers, which are bodies the MIR has never seen and every one of
+    /// which can throw.
+    napi_unwinding: Vec<String>,
 }
 
 /// LLVM name for a local's slot.
@@ -218,6 +224,8 @@ impl<'a> Emitter<'a> {
             wasm_ir: String::new(),
             wasm_inits: Vec::new(),
             wasm_unwinding: Vec::new(),
+            napi_inits: Vec::new(),
+            napi_unwinding: Vec::new(),
             used_rt: BTreeSet::new(),
             drains_loop: true,
             sets_exit_code: false,
@@ -464,6 +472,12 @@ impl<'a> Emitter<'a> {
         // goes to. Written before the bodies because a body may call one.
         m.push_str(&self.wasm_ir);
 
+        // Every Node-API addon it imports: the registration that runs before
+        // the program's first statement, and one wrapper per export. Written
+        // here for the same reason.
+        let napi = self.napi_module();
+        m.push_str(&napi);
+
         // `s[i]`, inline. The whole of it for a string that is already flat
         // and all ASCII is a load and an index into the shared characters, and
         // the call it replaces cost more than the work: a scan was three times
@@ -530,10 +544,13 @@ impl<'a> Emitter<'a> {
         let mut seeds: HashSet<String> = self
             .wasm_unwinding
             .iter()
+            .chain(self.napi_unwinding.iter())
             .map(|w| w.trim_start_matches('@').to_string())
             .collect();
         // An instantiation runs before the program's first statement, and a
-        // start function can trap there, so the entry body inherits it.
+        // start function can trap there, so the entry body inherits it. An
+        // addon's registration is the same: it runs there and it throws when
+        // the file has no Node-API entry point.
         if !seeds.is_empty() {
             if let Some(entry) = bodies.iter().find(|b| b.is_entry) {
                 seeds.insert(entry.name.trim_start_matches('@').to_string());
@@ -853,6 +870,11 @@ impl<'a> Emitter<'a> {
             // statement, in the order the loader reached them, which is the
             // order a dependency's body runs in.
             for init in self.wasm_inits.clone() {
+                let _ = writeln!(entry, "  call void @{init}()");
+            }
+            // And every addon's registration, which is the one thing that has
+            // to have happened before a wrapper can resolve its export.
+            for init in self.napi_inits.clone() {
                 let _ = writeln!(entry, "  call void @{init}()");
             }
             // Where an `Error` keeps its message, how big one is, and how to
@@ -1749,6 +1771,198 @@ impl<'a> Emitter<'a> {
     ///
     /// One set per distinct signature, so two `registerCallback`s of the same
     /// shape share sixteen thunks rather than having sixteen each.
+    /// Every Node-API addon the program names: the registration that runs
+    /// before its first statement, and one wrapper per export.
+    ///
+    /// A `.node` file is linked rather than opened, so the image is already
+    /// mapped when this runs and registration is a call. What each wrapper is
+    /// is the conversions the declaration's signature decided, around one call
+    /// through the handle it resolved: no discovery, no dispatch, and nothing
+    /// at run time asking what a value is.
+    fn napi_module(&mut self) -> String {
+        use std::fmt::Write as _;
+        if self.a.napi_addons.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let addons = self.a.napi_addons.clone();
+        for a in &addons {
+            let id = a.id;
+            let path = a.path.to_string_lossy().to_string();
+            let _ = write!(out, "{}", Self::napi_cstr(&format!("ts.napi.{id}.path"), &path));
+            let _ = write!(out, "{}", Self::napi_cstr(&format!("ts.napi.{id}.name"), &a.display));
+            let _ = writeln!(out, "@ts.napi.{id}.exports = internal global ptr null");
+            let _ = writeln!(out, "\ndefine internal void @ts.napi.init.{id}() {{");
+            let _ = writeln!(out, "entry:");
+            let _ = writeln!(
+                out,
+                "  %e = call ptr @ts_napi_register(ptr @ts.napi.{id}.path, ptr @ts.napi.{id}.name)"
+            );
+            let _ = writeln!(out, "  store ptr %e, ptr @ts.napi.{id}.exports");
+            let _ = writeln!(out, "  ret void\n}}\n");
+            self.rt_used("ts_napi_register");
+            self.napi_inits.push(format!("ts.napi.init.{id}"));
+        }
+        // In the order the table hands them out, sorted so two builds of the
+        // same program emit the same module.
+        let mut exports: Vec<(String, u32, String)> = self
+            .a
+            .napi_fns
+            .iter()
+            .map(|(k, (a, n))| (k.clone(), *a, n.clone()))
+            .collect();
+        exports.sort();
+        for (key, addon, name) in exports {
+            let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
+            out.push_str(&self.napi_wrapper(addon, &name, &sig));
+        }
+        out
+    }
+
+    /// A NUL-terminated constant, which is what the runtime reads a path and a
+    /// name out of.
+    fn napi_cstr(sym: &str, text: &str) -> String {
+        let bytes = text.as_bytes();
+        format!(
+            "@{sym} = private unnamed_addr constant [{} x i8] c\"{}\\00\"\n",
+            bytes.len() + 1,
+            escape(bytes)
+        )
+    }
+
+    /// One export, as the function this compiler's own call site goes to.
+    ///
+    /// The handle is resolved on the first call and kept, rather than at
+    /// registration: an addon exports more than a program names, and resolving
+    /// one nothing calls would stop the program over a name it never wrote.
+    fn napi_wrapper(&mut self, addon: u32, name: &str, sig: &crate::infer::FnSig) -> String {
+        use std::fmt::Write as _;
+        let sym = format!("ts.napi.{addon}.{name}");
+        let n = sig.params.len();
+        let mut o = String::new();
+        let _ = write!(o, "{}", Self::napi_cstr(&format!("{sym}.name"), name));
+        let _ = writeln!(o, "@{sym}.handle = internal global ptr null");
+        let params: Vec<String> = sig
+            .params
+            .iter()
+            .zip(&sig.param_repr)
+            .enumerate()
+            .map(|(i, (t, r))| format!("{} %arg{i}", t.ll_repr(*r)))
+            .collect();
+        let void_ret = matches!(sig.ret.inner(), Ty::Void | Ty::Undef);
+        let ret_ll = if void_ret { "void" } else { sig.ret.ll_repr(sig.ret_repr) };
+        // `#1` rather than `#0`: a call into an addon can throw, so claiming
+        // `nounwind` here is what would let LLVM delete the unwind edge of the
+        // `try` around it along with the releases on it. The seed below is the
+        // other half, for the callers.
+        let _ = writeln!(o, "\ndefine internal {ret_ll} @{sym}({}) #1 {{", params.join(", "));
+        let _ = writeln!(o, "entry:");
+        // The argument vector, in the entry block so it dominates every use.
+        if n > 0 {
+            let _ = writeln!(o, "  %argv = alloca [{n} x ptr]");
+        }
+        let _ = writeln!(o, "  %mark = call i64 @ts_napi_scope_open()");
+        let _ = writeln!(o, "  %h0 = load ptr, ptr @{sym}.handle");
+        let _ = writeln!(o, "  %miss = icmp eq ptr %h0, null");
+        let _ = writeln!(o, "  br i1 %miss, label %resolve, label %go");
+        let _ = writeln!(o, "resolve:");
+        let _ = writeln!(o, "  %ex = load ptr, ptr @ts.napi.{addon}.exports");
+        let _ = writeln!(
+            o,
+            "  %h1 = call ptr @ts_napi_export(ptr %ex, ptr @{sym}.name, i64 %mark)"
+        );
+        let _ = writeln!(o, "  store ptr %h1, ptr @{sym}.handle");
+        let _ = writeln!(o, "  br label %go");
+        let _ = writeln!(o, "go:");
+        let _ = writeln!(o, "  %fn = phi ptr [ %h0, %entry ], [ %h1, %resolve ]");
+        self.rt_used("ts_napi_scope_open");
+        self.rt_used("ts_napi_scope_close");
+        self.rt_used("ts_napi_export");
+        self.rt_used("ts_napi_call");
+        let mut t = 0usize;
+        let mut tmp = |o: &mut String, line: String| {
+            t += 1;
+            let v = format!("%t{t}");
+            let _ = writeln!(o, "  {v} = {line}");
+            v
+        };
+        for (i, (ty, r)) in sig.params.iter().zip(&sig.param_repr).enumerate() {
+            let h = match ty.inner() {
+                Ty::Num | Ty::NumSet(_) => {
+                    let d = if *r == Repr::Int {
+                        tmp(&mut o, format!("sitofp i64 %arg{i} to double"))
+                    } else {
+                        format!("%arg{i}")
+                    };
+                    self.rt_used("ts_napi_from_number");
+                    tmp(&mut o, format!("call ptr @ts_napi_from_number(double {d})"))
+                }
+                Ty::Bool | Ty::BoolLit(_) => {
+                    let z = tmp(&mut o, format!("zext i1 %arg{i} to i32"));
+                    self.rt_used("ts_napi_from_bool");
+                    tmp(&mut o, format!("call ptr @ts_napi_from_bool(i32 {z})"))
+                }
+                _ => {
+                    self.rt_used("ts_napi_from_string");
+                    tmp(&mut o, format!("call ptr @ts_napi_from_string(ptr %arg{i})"))
+                }
+            };
+            let slot = tmp(
+                &mut o,
+                format!("getelementptr inbounds [{n} x ptr], ptr %argv, i64 0, i64 {i}"),
+            );
+            let _ = writeln!(o, "  store ptr {h}, ptr {slot}");
+        }
+        let argv = if n > 0 { "ptr %argv" } else { "ptr null" };
+        let r = tmp(
+            &mut o,
+            format!("call ptr @ts_napi_call(ptr %fn, i64 {n}, {argv}, i64 %mark)"),
+        );
+        // The answer, converted before the scope closes: the handle it is in
+        // is one of the cells that close releases.
+        let answer = if void_ret {
+            None
+        } else {
+            Some(match sig.ret.inner() {
+                Ty::Num | Ty::NumSet(_) => {
+                    self.rt_used("ts_napi_to_number");
+                    let d = tmp(&mut o, format!("call double @ts_napi_to_number(ptr {r}, i64 %mark)"));
+                    if sig.ret_repr == Repr::Int {
+                        tmp(&mut o, format!("fptosi double {d} to i64"))
+                    } else {
+                        d
+                    }
+                }
+                Ty::Bool | Ty::BoolLit(_) => {
+                    self.rt_used("ts_napi_to_bool");
+                    let b = tmp(&mut o, format!("call i32 @ts_napi_to_bool(ptr {r}, i64 %mark)"));
+                    tmp(&mut o, format!("trunc i32 {b} to i1"))
+                }
+                _ => {
+                    self.rt_used("ts_napi_to_string");
+                    tmp(&mut o, format!("call ptr @ts_napi_to_string(ptr {r}, i64 %mark)"))
+                }
+            })
+        };
+        let _ = writeln!(o, "  call void @ts_napi_scope_close(i64 %mark)");
+        match answer {
+            Some(v) => {
+                let _ = writeln!(o, "  ret {ret_ll} {v}");
+            }
+            None => {
+                let _ = writeln!(o, "  ret void");
+            }
+        }
+        let _ = writeln!(o, "}}\n");
+        // A call into an addon can throw, and a wasm body is not the only
+        // thing outside the MIR: without the seed the caller keeps `nounwind`
+        // and LLVM deletes the landing pad of the `try` around it along with
+        // the releases on it.
+        self.napi_unwinding.push(sym);
+        self.unwind_attr_used = true;
+        o
+    }
+
     fn ffi_pool(&mut self, sig: &crate::ty::ForeignSig) -> String {
         let key = format!("{:?}{:?}", sig.params, sig.ret);
         if let Some(n) = self.ffi_pools.get(&key) {
