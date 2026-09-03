@@ -1889,21 +1889,24 @@ fn order(units: &[Unit<'_>]) -> Result<(Vec<FileId>, bool), Error> {
     let mut cut: HashSet<(FileId, FileId)> = HashSet::default();
     loop {
         match walk_order(units, &cut)? {
-            Ok(out) => return Ok((out, !cut.is_empty())),
-            Err(edge) => {
-                cut.insert(edge);
+            Walked::Order(out) => return Ok((out, !cut.is_empty())),
+            Walked::Cut(from, to) => {
+                cut.insert((from, to));
             }
         }
     }
 }
 
-/// One pass of the walk. `Ok` is the order, `Err` is the edge to cut and go
-/// round again.
-#[allow(clippy::type_complexity)]
-fn walk_order(
-    units: &[Unit<'_>],
-    cut: &HashSet<(FileId, FileId)>,
-) -> Result<Result<Vec<FileId>, (FileId, FileId)>, Error> {
+/// What one pass of the walk found.
+enum Walked {
+    /// The order, every file after the ones whose bodies it reads.
+    Order(Vec<FileId>),
+    /// A cycle, and the edge to cut before going round again.
+    Cut(FileId, FileId),
+}
+
+/// One pass of the walk.
+fn walk_order(units: &[Unit<'_>], cut: &HashSet<(FileId, FileId)>) -> Result<Walked, Error> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
         None,
@@ -1953,7 +1956,7 @@ fn walk_order(
                         ring.push(k);
                         let loose = ring.windows(2).find(|e| !runs_before(units, e[0], e[1]));
                         if let Some(e) = loose {
-                            return Ok(Err((e[0], e[1])));
+                            return Ok(Walked::Cut(e[0], e[1]));
                         }
                         let names: Vec<String> = path[start..]
                             .iter()
@@ -1982,7 +1985,7 @@ fn walk_order(
             }
         }
     }
-    Ok(Ok(out))
+    Ok(Walked::Order(out))
 }
 
 /// What one file needs collected before it, which is its dependencies and the
