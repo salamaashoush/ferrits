@@ -5,8 +5,10 @@
 // Both of those are read out of a binding written once before the program
 // runs, so counting either buys nothing: the binding holds its reference for
 // the whole run and the value cannot go while the call is in it. The frame
-// below emitted 48 counting operations and emits 20, which is 1.11 billion
-// instructions against 545 million.
+// below emitted 48 counting operations, then 20 once the singleton was
+// borrowed, and emits none now the rectangle out of the array is borrowed
+// too: 1.11 billion instructions retired, then 530 million, now 235 million,
+// and 27 ms, then 13, now 12.
 class Rect {
   x: number;
   y: number;

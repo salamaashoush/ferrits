@@ -792,6 +792,43 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `finished` asked after the fact answers what one asked before it would
       have: the promise is made only where something asks, and the outcome is
       recorded whether or not anything did
+- [x] BS. An element of a module-level array is borrowed too, which is the half
+      `confined` cannot answer. `mark_element_borrows` asks whether the
+      container is one this body made and never let out, and a global is not:
+      anything at all could pop it while the borrow is open, and `const r =
+      RECTS; r.pop()` does it through a name the binding never had. So the
+      question moves to the program. `frozen_globals` asks, of every local that
+      may name what a binding holds, whether it is only ever mentioned in one
+      of four shapes -- the load that names it, a copy of that name, an element
+      read, and its length -- and takes the binding out for anything else, a
+      call of any kind included. `pop` is a runtime helper, so the allowance
+      `confined` makes for one cannot be made here.
+
+      What that buys is not a wider region but no region at all. The array
+      holds the element until the program ends, so the borrow crosses calls,
+      joins and loops with nothing to follow it through them:
+      `mark_frozen_element_borrows` is `mark_global_borrows` one level in
+      rather than `mark_element_borrows` one level out, and the only other
+      thing it asks is that nothing in the group keeps the value. That is what
+      reaches through the diamond `a[i]!` compiles to, which a region walk
+      stops at: the arm answering `undefined` is a copy like the arm answering
+      the element, and a group holding one and not the other is a group the
+      join undoes.
+
+      What a body's assignments do not account for is the trap, and a
+      parameter is where it bites: what arrives in one is not an assignment, so
+      `function f(xs: T[]) { const a = xs[0]; xs = FROZEN; }` read every
+      definition of `xs` as the frozen binding and borrowed an element of the
+      caller's array. That is a free rather than a leak, and `--rc-check`
+      answered a poisoned word where the field should have been. A cell and an
+      interior pointer are the same gap by another route, so all four are
+      refused together.
+
+      `benchmarks/micro/singleton.ts` went from 20 counting operations to none,
+      530 million instructions retired to 235 million, and 13 ms to 12 against
+      node's and bun's 17. `examples/conformance/element_borrows.ts` carries
+      the seven shapes that have to keep their counting, and `just rc`
+      compiles it with the poison on
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
