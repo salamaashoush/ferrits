@@ -58,6 +58,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::TransformStream(..)
             | Ty::TransformController(_)
             | Ty::Statement(_)
+            | Ty::RowIter(_)
             | Ty::Group(_)
             | Ty::Map(..)
             | Ty::AsyncLocalStorage(_)
@@ -120,7 +121,11 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // of one is letting go of both: a statement outliving its database
         // would be a use after free inside sqlite rather than anything this
         // pass could see.
-        Ty::Statement(_) => Some(("ts_sqlite_stmt_dup", "ts_sqlite_stmt_drop")),
+        // The same object under both types: what `iterate` answers is the
+        // statement, walked, so letting go of one is letting go of it.
+        Ty::Statement(_) | Ty::RowIter(_) => {
+            Some(("ts_sqlite_stmt_dup", "ts_sqlite_stmt_drop"))
+        }
         Ty::ReadableStream(_) => Some(("ts_stream_dup", "ts_stream_drop")),
         // Node's own shape over that stream, which is a second object: it
         // holds the stream and the listeners, and letting go of it is letting

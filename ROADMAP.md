@@ -1562,12 +1562,63 @@ after it is positional, so a column list this compiler read wrongly would put
 one column's value under another column's name, silently. Once per statement
 and never per row.
 
-**A statement whose text cannot be read is refused by name, not answered
-slowly.** `SELECT *`, a compound select, a computed string: each answers
-node's own `Record<string, SQLOutputValue>` to the checker and a compile error
-at `get`, `all` or `iterate` naming what to write instead. That is the
-contract, and building the hash-per-cell half before the laid-out one is
-measured would have settled nothing.
+**A statement whose text cannot be read gets node's own row.** `SELECT *`, a
+compound select, a computed string: each answers
+`Record<string, SQLOutputValue>`, which is a hash table with the same cells
+emitted into it and a `sqlite3_column_name` per cell. It is the loop node runs
+for every statement, and it is written second on purpose: the laid-out row is
+the claim and this is the fallback.
+
+**`iterate` is the statement, walked, and not an array already built.** It is
+its own type carrying the row, so a `for...of` over one steps sqlite where the
+loop consumes it and a `break` leaves the rest of the result unread. The rows
+are built the same way `all` builds them, which is what keeps the lazy half as
+fast as the eager one.
+
+**A named parameter is resolved by name and the rest fill what is left.** Node
+takes `$a` and `a` for the same parameter, the bare spelling being what a
+program writes because `$` and `:` need quoting in an object key, so the bare
+one is tried under each prefix sqlite could have given it. What follows the
+object binds to the parameters sqlite gave *no* name to, in order:
+`SELECT ?, $n` with `({ n: 5 }, 7)` puts the 7 in the `?`.
+
+**A closure sqlite calls back into needs no trampoline, because sqlite has a
+slot for one.** `sqlite3_create_function_v2` takes a `void *` of its own and
+`sqlite3_user_data` gives it back, so what sqlite calls is a C function in
+`runtime/sqlite.c` and that function looks the closure up. Every argument and
+every answer is the same five-shape cell, which is a pointer at the ABI either
+way, so the call is a switch on arity and nothing else. That slot is the whole
+difference between this and `ffi.registerCallback`, which hands a bare address
+to a library with nowhere to put one.
+
+**The cell encoding is handed over, once, the way `unknown`'s is.** sqlite
+calls the closure, so a value has to be built where there is no emitted code
+to build one, and a sum's tags are `ty::sum_slots`'s and vary with the member
+list. `Flag::SQLCELL` is what makes a program that registers a callback pay
+for it and every other program not.
+
+**An aggregate's accumulator is the program's own type.** Node's
+`AggregateOptions<T>` infers `T` from `start` and this reads the same thing,
+which is what makes `(acc, v) => acc + v` compile at all: a column value in
+its place would refuse the addition and so refuse every aggregate anyone
+writes. It crosses into sqlite as one machine word, a double where it is a
+number and a pointer otherwise, which is why the step has two switches rather
+than one. `tsc` needs the type argument written, node's first overload taking
+`T` as the whole of `SQLInputValue`, and the checker reads that where it is.
+
+**Three ways to get a count wrong, all found by a gate and none by
+`cargo build`.** `ts_obj_dup` on a `start: ""` reads the eight bytes before an
+interned literal, which is a global with no allocator header: the counting
+pair belongs to the type and `rc::counting_ops` is where it is written.
+`elem_ops` for a `number` answers a table whose pair is null, and calling
+through it is a jump to zero rather than the no-op it reads as. And
+`*(void **)&bits` on a `uint64_t` is a strict-aliasing violation that behaved
+at `-O1` and did not at `-O3`. `just sanitize` named the first in one run.
+
+**`sqlite3_reset` clears the error before it can be read.** Every failure
+inside a registered callback surfaced as "not an error", which is what
+`sqlite3_errmsg` answers about a connection whose error state has just been
+cleared. The message is taken first now.
 
 **The cell is a union of five and not an `unknown`.** Two of node's
 `SQLOutputValue` members are outside the six shapes an `unknown` names: an

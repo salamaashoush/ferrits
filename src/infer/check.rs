@@ -739,6 +739,25 @@ impl<'a> Infer<'a> {
             // A value that may be absent is one an `unknown` admits: absent is
             // the null pointer there too, and what is present has to fit.
             (Ty::Opt(inner, _), Ty::Unknown) => self.compatible(inner, want),
+            // An option into a union that names both halves of it. `number |
+            // null` is not a `Sum` here, being a double with a spare NaN, so
+            // it reached the arm below and was asked to be one member: it is
+            // two, and neither test passed. What has to hold is that each of
+            // them is a member, which is the same rule a `Sum` into a wider
+            // `Sum` follows one arm up. `unknown` is not here because the arm
+            // above already takes it, that one being the closed set of shapes
+            // rather than a union a program wrote.
+            (Ty::Opt(gi, gn), Ty::Sum(_)) => {
+                match self.a.tagged_members(want) {
+                    Some(ms) => {
+                        let has = |t: &Ty| ms.iter().any(|m| m == t);
+                        (!gn.null || has(&Ty::Null))
+                            && (!gn.undef || has(&Ty::Undef))
+                            && ms.iter().any(|m| self.compatible(gi, m))
+                    }
+                    None => false,
+                }
+            }
             (g, Ty::Sum(_) | Ty::Unknown) => match self.a.tagged_members(want) {
                 Some(ms) => ms.iter().any(|m| self.compatible(g, m)),
                 None => false,
@@ -1337,6 +1356,9 @@ impl<'a> Infer<'a> {
                             }
                         }
                     }
+                    // A statement being walked, which `iterate` answers: the
+                    // row it steps to, built where the loop consumes it.
+                    Ty::RowIter(row) => (**row).clone(),
                     Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
                     // The same pairs a `Map` walks, and for the same reason:
                     // a query is a list of name and value.

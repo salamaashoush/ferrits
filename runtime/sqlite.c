@@ -49,6 +49,10 @@ typedef struct TsDatabase {
   TsString *path;
   int32_t read_bigints;
   int32_t allow_ext;
+  // The authorizer, held: sqlite keeps a bare pointer to it and a program may
+  // have let go of the lambda. One per connection, so setting a second
+  // releases the first.
+  TsClosureRef *authorizer;
 } TsDatabase;
 
 typedef struct TsStatement {
@@ -98,6 +102,7 @@ void ts_sqlite_db_drop(void *p) {
   // first is not, and `close` would answer SQLITE_BUSY and leak the whole
   // connection rather than closing it when the last statement goes.
   if (d->db) sqlite3_close_v2(d->db);
+  if (d->authorizer) ts_closure_drop(d->authorizer);
   if (d->path) ts_str_drop(d->path);
   ts_free(d, (int64_t)sizeof *d);
 }
@@ -298,6 +303,485 @@ void ts_sqlite_pin_columns(void *p, TsArray *names) {
 
 
 
+// How a column value is held, handed over by the module the way `unknown`'s
+// encoding is and for the same reason: a sum's tags are `ty::sum_slots`'s and
+// vary with the member list, so nothing here could write them down.
+//
+// Only a program that registers a callback pays for this. Everywhere else the
+// cells are emitted at the call, where the compiler has the tags in hand; this
+// exists because sqlite calls *us*, and what it calls has to build a value
+// before there is any emitted code to build one.
+enum { CELL_NULL, CELL_NUM, CELL_BIGINT, CELL_STR, CELL_BYTES, CELL_KINDS };
+static int32_t cell_tag[CELL_KINDS];
+static const TsElemOps *cell_ops;
+
+void ts_sqlite_set_cell_layout(const int32_t *tags, const TsElemOps *ops) {
+  for (int i = 0; i < CELL_KINDS; i++) cell_tag[i] = tags[i];
+  cell_ops = ops;
+}
+
+// A pointer under one of those tags, which is the encoding `emit.rs` writes:
+// the tag is the low three bits and the block is sixteen-byte aligned, so they
+// are free.
+static void *tagged(const void *p, int kind) {
+  return (void *)((uintptr_t)p | (uintptr_t)(uint32_t)cell_tag[kind]);
+}
+
+// One sqlite value as a cell. `NULL` is the singleton and not the null
+// pointer: the second is `undefined` here and a program can tell them apart.
+//
+// `bigints` is node's `useBigIntArguments`, and it is off by default there:
+// an integer no double holds throws rather than arriving as a `bigint`, which
+// is the same rule a column read follows and the same message.
+static void *cell_of(sqlite3_value *v, int bigints) {
+  switch (sqlite3_value_type(v)) {
+    case SQLITE_INTEGER: {
+      sqlite3_int64 n = sqlite3_value_int64(v);
+      if (bigints) return tagged(ts_bigint_from_i64(n), CELL_BIGINT);
+      if (n > 9007199254740992LL || n < -9007199254740992LL) {
+        char msg[128];
+        char digits[24];
+        int64_t len = tsi_int_to_buf((int64_t)n, digits);
+        digits[len] = 0;
+        snprintf(msg, sizeof msg,
+                 "Value is too large to be represented as a JavaScript number: %s",
+                 digits);
+        tsi_throw_named("RangeError", msg);
+      }
+      double *box = ts_alloc_raw(8, TS_OBJ_PLAIN);
+      *box = (double)n;
+      return tagged(box, CELL_NUM);
+    }
+    case SQLITE_FLOAT: {
+      double *box = ts_alloc_raw(8, TS_OBJ_PLAIN);
+      *box = sqlite3_value_double(v);
+      return tagged(box, CELL_NUM);
+    }
+    case SQLITE_TEXT: {
+      const unsigned char *t = sqlite3_value_text(v);
+      int n = sqlite3_value_bytes(v);
+      char *bytes = NULL;
+      TsString *out = tsi_str_grow((int64_t)n, &bytes);
+      if (t && n) memcpy(bytes, t, (size_t)n);
+      out->len = n;
+      out->u16len = u16_len_of(bytes, n);
+      return tagged(out, CELL_STR);
+    }
+    case SQLITE_BLOB: {
+      const void *b = sqlite3_value_blob(v);
+      int n = sqlite3_value_bytes(v);
+      TsArray *out = ts_array_new(1, n, NULL);
+      if (b && n) memcpy(out->data, b, (size_t)n);
+      return tagged(out, CELL_BYTES);
+    }
+    default: return tsi_null;
+  }
+}
+
+// A cell back out, as this function's answer. What a program may return is
+// node's `SQLInputValue`, which is the same five shapes.
+static void result_of(sqlite3_context *ctx, void *cell) {
+  uintptr_t w = (uintptr_t)cell;
+  int32_t t = (int32_t)(w & 7);
+  void *bare = (void *)(w & ~(uintptr_t)7);
+  if (!cell || t == cell_tag[CELL_NULL]) {
+    sqlite3_result_null(ctx);
+  } else if (t == cell_tag[CELL_NUM]) {
+    double d;
+    memcpy(&d, bare, sizeof d);
+    sqlite3_result_double(ctx, d);
+  } else if (t == cell_tag[CELL_BIGINT]) {
+    sqlite3_result_int64(ctx, ts_bigint_to_i64_wrap(bare));
+  } else if (t == cell_tag[CELL_STR]) {
+    TsString *str = bare;
+    sqlite3_result_text64(ctx, ts_str_flatten(str), (sqlite3_uint64)str->len,
+                          SQLITE_TRANSIENT, SQLITE_UTF8);
+  } else if (t == cell_tag[CELL_BYTES]) {
+    TsArray *a = bare;
+    sqlite3_result_blob64(ctx, a->data, (sqlite3_uint64)a->len, SQLITE_TRANSIENT);
+  } else {
+    sqlite3_result_error(ctx, "a function answered a value node:sqlite cannot store", -1);
+  }
+}
+
+// What a registered function carries: the closure and how many arguments it
+// declared. Held rather than borrowed, because sqlite keeps the registration
+// until the connection closes and the program may have let go of the lambda.
+typedef struct TsSqlFn {
+  TsClosureRef *fn;
+  int arity;
+  int bigints;
+} TsSqlFn;
+
+static void sqlfn_free(void *p) {
+  TsSqlFn *f = p;
+  if (f->fn) ts_closure_drop(f->fn);
+  ts_free(f, (int64_t)sizeof *f);
+}
+
+// A TypeScript closure called from C, which is the mechanism `node:ffi`'s
+// `registerCallback` wants too and the one this half can have without it.
+//
+// sqlite hands the registration a `void *` of its own, so there is somewhere
+// to put the closure and no trampoline is needed: what sqlite calls is this,
+// and this looks the closure up. Every argument and the answer are the same
+// five-shape cell, which is a pointer at the ABI either way, so the call is a
+// switch on arity and nothing else.
+static void *call_closure(const TsClosureRef *c, void **a, int n) {
+  void *e = c->env;
+  void *f = c->code;
+  switch (n) {
+    case 0: return ((void *(*)(void *))f)(e);
+    case 1: return ((void *(*)(void *, void *))f)(e, a[0]);
+    case 2: return ((void *(*)(void *, void *, void *))f)(e, a[0], a[1]);
+    case 3: return ((void *(*)(void *, void *, void *, void *))f)(e, a[0], a[1], a[2]);
+    case 4:
+      return ((void *(*)(void *, void *, void *, void *, void *))f)(e, a[0], a[1], a[2],
+                                                                    a[3]);
+    case 5:
+      return ((void *(*)(void *, void *, void *, void *, void *, void *))f)(
+          e, a[0], a[1], a[2], a[3], a[4]);
+    case 6:
+      return ((void *(*)(void *, void *, void *, void *, void *, void *, void *))f)(
+          e, a[0], a[1], a[2], a[3], a[4], a[5]);
+    case 7:
+      return ((void *(*)(void *, void *, void *, void *, void *, void *, void *,
+                         void *))f)(e, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    default:
+      return ((void *(*)(void *, void *, void *, void *, void *, void *, void *, void *,
+                         void *))f)(e, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+  }
+}
+
+// The most a registration may declare, which is what bounds the switch above.
+#define TS_SQL_MAX_ARGS 8
+
+static void sqlfn_call(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  TsSqlFn *f = sqlite3_user_data(ctx);
+  void *cells[TS_SQL_MAX_ARGS];
+  int n = argc > TS_SQL_MAX_ARGS ? TS_SQL_MAX_ARGS : argc;
+  for (int i = 0; i < n; i++) cells[i] = cell_of(argv[i], f->bigints);
+  void *r = call_closure(f->fn, cells, n);
+  result_of(ctx, r);
+  // The cells and the answer belong to this call, and the closure took a
+  // reference to whatever it kept. Releasing them through the element
+  // operations the module handed over is the release the emitted code does.
+  if (cell_ops) {
+    for (int i = 0; i < n; i++) cell_ops->drop(cells[i]);
+    cell_ops->drop(r);
+  }
+}
+
+// `db.function(name, options, fn)`.
+//
+// `nArg` is the arity the closure declared, which node reads off `fn.length`
+// and this compiler knows outright: a lambda's parameter list is in the
+// source. `-1` is what `varargs` asks for, and the switch above is what caps
+// how many of them reach the closure.
+void ts_sqlite_function(void *p, TsString *name, double arity, int32_t deterministic,
+                        int32_t direct_only, int32_t bigints, void *closure) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  TsSqlFn *f = ts_alloc((int64_t)sizeof(TsSqlFn));
+  f->fn = closure;
+  f->arity = (int)arity;
+  f->bigints = bigints;
+  int flags = SQLITE_UTF8;
+  if (deterministic) flags |= SQLITE_DETERMINISTIC;
+  if (direct_only) flags |= SQLITE_DIRECTONLY;
+  int rc = sqlite3_create_function_v2(db, ts_str_flatten(name), (int)arity, flags, f,
+                                      sqlfn_call, NULL, NULL, sqlfn_free);
+  // `create_function_v2` runs the destructor itself when it fails, so the
+  // closure has been given back already and must not be a second time.
+  if (rc != SQLITE_OK) fail_db(db);
+}
+
+// What a registered aggregate carries.
+//
+// The accumulator is the program's own type rather than a column value, which
+// is what node's `AggregateOptions<T>` says and what makes `(acc, v) => acc +
+// v` compile: `T` is `number` there. Two things follow. It crosses the closure
+// ABI as a double where it is a number and as a pointer otherwise, which is
+// why `acc_num` is here; and where it is counted, this holds a reference for
+// as long as the aggregation is running, which is what `acc_ops` is for.
+typedef struct TsSqlAgg {
+  TsClosureRef *step;
+  // `null` where the aggregate has none, and then the accumulator is the
+  // answer and has to be a column value in its own right.
+  TsClosureRef *result;
+  // `start` as a function, called once per aggregation. Where it is a plain
+  // value instead, `start_bits` holds it and every aggregation takes a
+  // reference to the same one.
+  TsClosureRef *start_fn;
+  uint64_t start_bits;
+  const TsElemOps *acc_ops;
+  int arity;
+  int bigints;
+  int acc_num;
+} TsSqlAgg;
+
+// One aggregation's state. sqlite zeroes this the first time it hands it over,
+// so `ready` is what says the accumulator has been started.
+typedef struct TsSqlAccum {
+  int ready;
+  uint64_t bits;
+} TsSqlAccum;
+
+// The accumulator, as the three shapes it crosses in.
+//
+// Every one of these is a `memcpy` and none is a cast through a pointer to
+// another type. `*(void **)&bits` reads a `uint64_t` object as a `void *`,
+// which is undefined however well it behaves at `-O1`: the release build
+// inlines the aggregate's whole path and the string accumulator then faulted,
+// where the development build ran. `runtime/text.c` says the same thing about
+// the eight bytes in front of a growable buffer.
+static double bits_num(uint64_t b) {
+  double d;
+  memcpy(&d, &b, sizeof d);
+  return d;
+}
+
+static uint64_t num_bits(double d) {
+  uint64_t b;
+  memcpy(&b, &d, sizeof b);
+  return b;
+}
+
+static void *bits_ptr(uint64_t b) {
+  void *p;
+  memcpy(&p, &b, sizeof p);
+  return p;
+}
+
+static uint64_t ptr_bits(void *p) {
+  uint64_t b;
+  memcpy(&b, &p, sizeof b);
+  return b;
+}
+
+static void sqlagg_free(void *p) {
+  TsSqlAgg *a = p;
+  if (a->step) ts_closure_drop(a->step);
+  if (a->result) ts_closure_drop(a->result);
+  if (a->start_fn) ts_closure_drop(a->start_fn);
+  if (!a->start_fn && a->acc_ops && a->acc_ops->drop) {
+    a->acc_ops->drop(bits_ptr(a->start_bits));
+  }
+  ts_free(a, (int64_t)sizeof *a);
+}
+
+// `start`, per aggregation. A function is called and a value is taken a
+// reference to, which is what lets every aggregation over one registration
+// share the same starting object.
+static void accum_start(const TsSqlAgg *g, TsSqlAccum *acc) {
+  if (acc->ready) return;
+  acc->ready = 1;
+  if (g->start_fn) {
+    const TsClosureRef *c = g->start_fn;
+    if (g->acc_num) {
+      acc->bits = num_bits(((double (*)(void *))c->code)(c->env));
+    } else {
+      acc->bits = ptr_bits(((void *(*)(void *))c->code)(c->env));
+    }
+    return;
+  }
+  acc->bits = g->start_bits;
+  // A table with no pair is what a type that is not counted answers, and a
+  // `number` is one: calling through it is a jump to zero.
+  if (g->acc_ops && g->acc_ops->dup) g->acc_ops->dup(bits_ptr(acc->bits));
+}
+
+// The step, which takes the accumulator first and answers the next one.
+//
+// Two switches rather than one, because the closure ABI passes a number as a
+// double and everything else as a pointer, and which of the two the
+// accumulator is, is the program's own choice. Everything after the
+// accumulator is a column value and so a pointer either way.
+static uint64_t call_step(const TsSqlAgg *g, uint64_t acc, void **a, int n) {
+  const TsClosureRef *c = g->step;
+  void *e = c->env;
+  void *f = c->code;
+  if (g->acc_num) {
+    double d = bits_num(acc);
+    switch (n) {
+      case 0: return num_bits(((double (*)(void *, double))f)(e, d));
+      case 1: return num_bits(((double (*)(void *, double, void *))f)(e, d, a[0]));
+      case 2:
+        return num_bits(((double (*)(void *, double, void *, void *))f)(e, d, a[0], a[1]));
+      case 3:
+        return num_bits(
+            ((double (*)(void *, double, void *, void *, void *))f)(e, d, a[0], a[1], a[2]));
+      default:
+        return num_bits(((double (*)(void *, double, void *, void *, void *, void *))f)(
+            e, d, a[0], a[1], a[2], a[3]));
+    }
+  }
+  void *p = bits_ptr(acc);
+  void *r;
+  switch (n) {
+    case 0: r = ((void *(*)(void *, void *))f)(e, p); break;
+    case 1: r = ((void *(*)(void *, void *, void *))f)(e, p, a[0]); break;
+    case 2: r = ((void *(*)(void *, void *, void *, void *))f)(e, p, a[0], a[1]); break;
+    case 3:
+      r = ((void *(*)(void *, void *, void *, void *, void *))f)(e, p, a[0], a[1], a[2]);
+      break;
+    default:
+      r = ((void *(*)(void *, void *, void *, void *, void *, void *))f)(e, p, a[0], a[1],
+                                                                        a[2], a[3]);
+      break;
+  }
+  return ptr_bits(r);
+}
+
+// The most an aggregate's step may take past its accumulator.
+#define TS_SQL_MAX_AGG_ARGS 4
+
+static void sqlagg_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  TsSqlAgg *g = sqlite3_user_data(ctx);
+  TsSqlAccum *acc = sqlite3_aggregate_context(ctx, (int)sizeof(TsSqlAccum));
+  if (!acc) {
+    sqlite3_result_error_nomem(ctx);
+    return;
+  }
+  accum_start(g, acc);
+  void *cells[TS_SQL_MAX_AGG_ARGS];
+  int n = argc > TS_SQL_MAX_AGG_ARGS ? TS_SQL_MAX_AGG_ARGS : argc;
+  for (int i = 0; i < n; i++) cells[i] = cell_of(argv[i], g->bigints);
+  uint64_t next = call_step(g, acc->bits, cells, n);
+  // The accumulator the step answered replaces the one it was given, so the
+  // old one is released here: the step took no reference to it and this is
+  // the only place holding one.
+  if (g->acc_ops && g->acc_ops->drop && next != acc->bits) {
+    g->acc_ops->drop(bits_ptr(acc->bits));
+  }
+  acc->bits = next;
+  if (cell_ops) {
+    for (int i = 0; i < n; i++) cell_ops->drop(cells[i]);
+  }
+}
+
+static void sqlagg_final(sqlite3_context *ctx) {
+  TsSqlAgg *g = sqlite3_user_data(ctx);
+  // Zero, so this does not allocate: an aggregation over no rows never
+  // stepped, and node still starts the accumulator and runs `result` on it.
+  TsSqlAccum *held = sqlite3_aggregate_context(ctx, 0);
+  TsSqlAccum empty = { 0, 0 };
+  TsSqlAccum *acc = held ? held : &empty;
+  accum_start(g, acc);
+  void *answer;
+  if (g->result) {
+    const TsClosureRef *c = g->result;
+    if (g->acc_num) {
+      answer = ((void *(*)(void *, double))c->code)(c->env, bits_num(acc->bits));
+    } else {
+      answer = ((void *(*)(void *, void *))c->code)(c->env, bits_ptr(acc->bits));
+    }
+  } else if (g->acc_num) {
+    // No `result`, so the accumulator is the answer. A number has to be put
+    // under a tag to be one, which is the same box a column read builds.
+    double *box = ts_alloc_raw(8, TS_OBJ_PLAIN);
+    *box = bits_num(acc->bits);
+    answer = tagged(box, CELL_NUM);
+  } else {
+    answer = bits_ptr(acc->bits);
+    if (cell_ops) cell_ops->dup(answer);
+  }
+  result_of(ctx, answer);
+  if (cell_ops) cell_ops->drop(answer);
+  if (g->acc_ops && g->acc_ops->drop) g->acc_ops->drop(bits_ptr(acc->bits));
+}
+
+// `db.aggregate(name, options)`.
+void ts_sqlite_aggregate(void *p, TsString *name, double arity, int32_t bigints,
+                         int32_t acc_num, const TsElemOps *acc_ops, void *start_fn,
+                         double start_num, void *start_ptr, void *step, void *result) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  TsSqlAgg *g = ts_alloc((int64_t)sizeof(TsSqlAgg));
+  memset(g, 0, sizeof *g);
+  g->step = step;
+  g->result = result;
+  g->start_fn = start_fn;
+  // The starting accumulator in whichever form it crosses, which `acc_num`
+  // is what says: a number is its own bits and everything else is a pointer.
+  if (acc_num) {
+    g->start_bits = num_bits(start_num);
+  } else {
+    g->start_bits = ptr_bits(start_ptr);
+  }
+  g->acc_ops = acc_ops;
+  g->arity = (int)arity;
+  g->bigints = bigints;
+  g->acc_num = acc_num;
+  int rc = sqlite3_create_function_v2(db, ts_str_flatten(name), (int)arity, SQLITE_UTF8, g,
+                                      NULL, sqlagg_step, sqlagg_final, sqlagg_free);
+  if (rc != SQLITE_OK) fail_db(db);
+}
+
+// `db.setAuthorizer(fn)`.
+//
+// The one callback here with a signature that does not vary, so it needs
+// neither the cell encoding nor an arity: five arguments, four of them a
+// string or `null`, and a number back. sqlite keeps one authorizer per
+// connection, so the previous closure is released when a new one replaces it.
+static void authorizer_free(void *p) {
+  if (p) ts_closure_drop(p);
+}
+
+// `null` and not the null pointer for a parameter sqlite left out, which is
+// what node hands the callback and what a program compares against.
+static void *auth_str(const char *p) {
+  return p ? (void *)ts_str_new_lit(p) : tsi_null;
+}
+
+static int authorizer_call(void *ud, int action, const char *a, const char *b,
+                           const char *c, const char *d) {
+  const TsClosureRef *fn = ud;
+  void *pa = auth_str(a), *pb = auth_str(b), *pc = auth_str(c), *pd = auth_str(d);
+  double r = ((double (*)(void *, double, void *, void *, void *, void *))fn->code)(
+      fn->env, (double)action, pa, pb, pc, pd);
+  ts_str_drop(pa == tsi_null ? NULL : pa);
+  ts_str_drop(pb == tsi_null ? NULL : pb);
+  ts_str_drop(pc == tsi_null ? NULL : pc);
+  ts_str_drop(pd == tsi_null ? NULL : pd);
+  return (int)r;
+}
+
+void ts_sqlite_authorizer(void *p, void *closure) {
+  TsDatabase *d = p;
+  sqlite3 *db = live(d);
+  if (sqlite3_set_authorizer(db, authorizer_call, closure) != SQLITE_OK) {
+    ts_closure_drop(closure);
+    fail_db(db);
+  }
+  authorizer_free(d->authorizer);
+  d->authorizer = closure;
+}
+
+// The row a statement whose column list could not be read answers, which is
+// node's own `Record<string, SQLOutputValue>` and a hash table here.
+//
+// Made by the runtime rather than emitted because the null-prototype bit lives
+// on the table: `console.log` prints `[Object: null prototype]` in front of one
+// and a program can see the difference. The cells are still emitted, one at a
+// time, by the loop `src/build/lower/sqlite.rs` writes.
+TsMap *ts_sqlite_row_new(const TsElemOps *vops) {
+  TsMap *m = ts_map_new(1, NULL, vops);
+  tsi_map_null_proto(m);
+  return m;
+}
+
+double ts_sqlite_column_count(void *p) {
+  TsStatement *s = p;
+  return (double)sqlite3_column_count(live_stmt(s));
+}
+
+TsString *ts_sqlite_column_name(void *p, double i) {
+  TsStatement *s = p;
+  const char *n = sqlite3_column_name(s->stmt, (int)i);
+  return ts_str_new_lit(n ? n : "");
+}
+
 // `stmt.columns()`, one record per result column.
 //
 // Built here rather than emitted, unlike everything else on this boundary,
@@ -341,6 +825,55 @@ TsArray *ts_sqlite_columns(void *p, const TsElemOps *ops) {
 
 
 
+
+// Where a named parameter is, resolved once at the call.
+//
+// Node takes the name with its prefix and without: `$a` and `a` are the same
+// parameter, and the bare spelling is what a program writes because `$` and
+// `:` need quoting in an object key. sqlite knows only the prefixed form, so
+// the bare one is tried under each prefix it could have had.
+double ts_sqlite_bind_index(void *p, TsString *name) {
+  TsStatement *s = p;
+  sqlite3_stmt *st = live_stmt(s);
+  const char *n = ts_str_flatten(name);
+  int at = sqlite3_bind_parameter_index(st, n);
+  if (!at) {
+    char pre[128];
+    size_t len = strlen(n);
+    if (len + 2 <= sizeof pre) {
+      for (const char *c = "$:@"; *c && !at; c++) {
+        pre[0] = *c;
+        memcpy(pre + 1, n, len + 1);
+        at = sqlite3_bind_parameter_index(st, pre);
+      }
+    }
+  }
+  if (!at) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "Unknown named parameter '%s'", n);
+    tsi_throw_message(msg);
+  }
+  return (double)at;
+}
+
+// Where the k-th anonymous parameter is, which is not k: node binds an object
+// of names first and then fills what is left in order, so `SELECT ?, $n` with
+// `({ n: 5 }, 7)` puts the 7 in the `?`. sqlite answers NULL for a parameter
+// with no name, which is what says which those are.
+double ts_sqlite_anon_index(void *p, double k) {
+  TsStatement *s = p;
+  sqlite3_stmt *st = live_stmt(s);
+  int want = (int)k;
+  int seen = 0;
+  for (int i = 1; i <= s->params; i++) {
+    if (sqlite3_bind_parameter_name(st, i)) continue;
+    if (seen++ == want) return (double)i;
+  }
+  char msg[128];
+  snprintf(msg, sizeof msg,
+           "the statement has %d anonymous parameter(s) and was given more", seen);
+  tsi_throw_message(msg);
+}
 
 // The binds. One per type the compiler already knows, which is what makes a
 // bound argument a call and not a marshalling pass: `stmt.run(i, name, v)`
@@ -395,10 +928,18 @@ int32_t ts_sqlite_step(void *p) {
   }
   s->stepping = 0;
   if (rc == SQLITE_DONE) return 0;
-  // The reset is what carries the error out of the statement, `step` having
-  // reported only that something went wrong.
+  // The message before the reset, not after. `sqlite3_reset` clears the
+  // connection's error state, so reading it afterwards answers "not an error"
+  // about a statement that plainly had one: every failure inside a registered
+  // callback came out under that name.
+  char keep[512];
+  const char *msg = sqlite3_errmsg(sqlite3_db_handle(st));
+  size_t n = strlen(msg ? msg : "");
+  if (n >= sizeof keep) n = sizeof keep - 1;
+  memcpy(keep, msg ? msg : "", n);
+  keep[n] = 0;
   sqlite3_reset(st);
-  fail_db(sqlite3_db_handle(st));
+  tsi_throw_message(keep);
 }
 
 // What a call does before it binds, which is as close to nothing as it can be.

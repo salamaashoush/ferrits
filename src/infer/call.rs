@@ -194,6 +194,264 @@ impl<'a> Infer<'a> {
         sig.ret.ts()
     }
 
+    /// `db.function(name[, options], fn)`, whose callback's own arity is what
+    /// the registration declares.
+    ///
+    /// Node reads `fn.length` for that, which is the same question this asks
+    /// of the parameter list in the source. It is an arm rather than a line
+    /// because the signature depends on how many parameters were written: a
+    /// table can spell one arity and this has to accept any of them, and the
+    /// parameters themselves are the interned union a column value is, which a
+    /// `'static` table cannot spell either.
+    fn tc_sqlite_function(&mut self, c: &'a CallExpression<'a>, span: Span) -> Ty {
+        match c.arguments.first().and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                if !matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                    self.err(
+                        e.span(),
+                        format!("`function` takes a name; this is a {}", self.a.show(&got)),
+                    );
+                }
+            }
+            None => self.err(span, "`function` needs a name to register"),
+        }
+        let last = c.arguments.len().saturating_sub(1);
+        if c.arguments.len() < 2 || c.arguments.len() > 3 {
+            self.err(span, "`function` takes a name, its options and a function");
+            return Ty::Void;
+        }
+        if c.arguments.len() == 3 {
+            if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_flag_options(
+                    e,
+                    &["deterministic", "directOnly", "useBigIntArguments", "varargs"],
+                    "function",
+                );
+            }
+        }
+        let Some(e) = c.arguments.get(last).and_then(|a| a.as_expression()) else {
+            self.err(span, "`function` needs a function to register");
+            return Ty::Void;
+        };
+        let Some(n) = self.written_arity(e) else {
+            self.err(
+                e.span(),
+                "`function` takes a function written out at the call: its parameter \
+                 list is what declares how many arguments sqlite will pass, which is \
+                 what node reads `fn.length` for",
+            );
+            return Ty::Void;
+        };
+        if n > 8 {
+            self.err(e.span(), "`function` registers at most eight parameters");
+            return Ty::Void;
+        }
+        let cell = Ty::Sum(self.intern_sum(crate::api::sqlite::output_members()));
+        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![cell.clone(); n], cell.clone())));
+        // The expectation types the parameters, and what comes back is checked
+        // on its return rather than as a whole function type. A body answering
+        // `number | null` is a perfectly good column value and is not the
+        // five-member union the expectation names, so comparing the two
+        // function types would refuse every callback that narrows.
+        let got = self.tc_expr(e, Some(&want));
+        let Ty::Fn(f) = got.inner().clone() else {
+            self.err(
+                e.span(),
+                format!("`function` registers a function, and this is a {}", self.a.show(&got)),
+            );
+            return Ty::Void;
+        };
+        if !f.ret.assignable_to(&cell) {
+            self.err(
+                e.span(),
+                format!(
+                    "`function` answers a column value, which is \
+                     `number | bigint | string | null | Uint8Array`, and this answers a {}",
+                    self.a.show(&f.ret)
+                ),
+            );
+        }
+        Ty::Void
+    }
+
+    /// `db.aggregate(name, options)`, whose accumulator is the program's own
+    /// type and whose step's arity is its parameter list less that.
+    ///
+    /// `T` comes from `start`, which is node's own rule: `AggregateOptions<T>`
+    /// infers it there and `step` and `result` are typed from it. That is what
+    /// makes `(acc, v) => acc + v` compile, `T` being `number`; a column value
+    /// in its place would refuse the addition and refuse every aggregate
+    /// anyone writes.
+    fn tc_sqlite_aggregate(&mut self, c: &'a CallExpression<'a>, span: Span) -> Ty {
+        match c.arguments.first().and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                if !matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                    self.err(
+                        e.span(),
+                        format!("`aggregate` takes a name; this is a {}", self.a.show(&got)),
+                    );
+                }
+            }
+            None => self.err(span, "`aggregate` needs a name to register"),
+        }
+        let Some(opts) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+            self.err(span, "`aggregate` needs its options: `start` and `step` at least");
+            return Ty::Void;
+        };
+        let Expression::ObjectExpression(o) = opts.without_parentheses() else {
+            self.err(
+                opts.span(),
+                "`aggregate` takes its options written out at the call, as \
+                 `{ start: 0, step: (acc, v) => acc + v }`",
+            );
+            return Ty::Void;
+        };
+        let mut at: Vec<(String, &'a Expression<'a>)> = Vec::new();
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(opts.span(), "`aggregate` options take no spread");
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(opts.span(), "`aggregate` options take a plain name");
+                continue;
+            };
+            at.push((name.to_string(), &p.value));
+        }
+        let find = |k: &str| at.iter().find(|(n, _)| n == k).map(|(_, e)| *e);
+        for (name, _) in &at {
+            const KNOWN: &[&str] = &[
+                "start", "step", "result", "inverse", "deterministic", "directOnly",
+                "useBigIntArguments", "varargs",
+            ];
+            if !KNOWN.contains(&name.as_str()) {
+                self.err(opts.span(), format!("`aggregate` has no `{name}` option"));
+            }
+        }
+        if let Some(e) = find("inverse") {
+            self.err(
+                e.span(),
+                "`inverse` makes this a window function, which is \
+                 `sqlite3_create_window_function` and is declared and not built here",
+            );
+        }
+        let Some(start) = find("start") else {
+            self.err(opts.span(), "`aggregate` needs a `start`");
+            return Ty::Void;
+        };
+        // `start` is a value or a function answering one, and either way what
+        // it settles is the accumulator's type.
+        //
+        // Unless the call wrote one. Node's declaration has two overloads and
+        // the first takes `T` as the whole of `SQLInputValue`, so `tsc` reads
+        // `start: 0` as a union rather than as a number and a program that
+        // wants the narrower one writes `aggregate<number>`. Reading it here
+        // is what keeps the two checkers agreeing about the same source.
+        let started = self.tc_expr(start, None);
+        let written = c
+            .type_arguments
+            .as_ref()
+            .and_then(|t| t.params.first())
+            .map(|t| self.resolve(t));
+        let acc = match written {
+            Some(t) => t,
+            None => match started.inner() {
+                Ty::Fn(f) if f.params.is_empty() => f.ret.clone(),
+                Ty::Fn(_) => {
+                    self.err(start.span(), "`start` as a function takes no arguments");
+                    return Ty::Void;
+                }
+                other => other.clone(),
+            },
+        };
+        if matches!(acc, Ty::Bool | Ty::BoolLit(_) | Ty::Void | Ty::Never) {
+            self.err(
+                start.span(),
+                format!(
+                    "an accumulator is a number or a value with an address, and this \
+                     is a {}: it crosses into sqlite as one machine word and a \
+                     `boolean` is neither",
+                    self.a.show(&acc)
+                ),
+            );
+            return Ty::Void;
+        }
+        let Some(step) = find("step") else {
+            self.err(opts.span(), "`aggregate` needs a `step`");
+            return Ty::Void;
+        };
+        let Some(n) = self.written_arity(step) else {
+            self.err(
+                step.span(),
+                "`step` has to be written out at the call: its parameter list is what \
+                 declares how many arguments sqlite will pass past the accumulator",
+            );
+            return Ty::Void;
+        };
+        if n == 0 || n > 5 {
+            self.err(step.span(), "`step` takes an accumulator and up to four arguments");
+            return Ty::Void;
+        }
+        let cell = Ty::Sum(self.intern_sum(crate::api::sqlite::output_members()));
+        let mut params = vec![acc.clone()];
+        params.extend(std::iter::repeat_n(cell.clone(), n - 1));
+        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(params, acc.clone())));
+        let got = self.tc_expr(step, Some(&want));
+        if let Ty::Fn(f) = got.inner() {
+            if !f.ret.assignable_to(&acc) {
+                self.err(
+                    step.span(),
+                    format!(
+                        "`step` answers the accumulator, which is a {}, and this \
+                         answers a {}",
+                        self.a.show(&acc),
+                        self.a.show(&f.ret)
+                    ),
+                );
+            }
+        }
+        if let Some(result) = find("result") {
+            let want =
+                Ty::Fn(Box::new(crate::ty::FnTy::new(vec![acc], cell.clone())));
+            let got = self.tc_expr(result, Some(&want));
+            if let Ty::Fn(f) = got.inner() {
+                if !f.ret.assignable_to(&cell) {
+                    self.err(
+                        result.span(),
+                        format!(
+                            "`result` answers a column value, and this answers a {}",
+                            self.a.show(&f.ret)
+                        ),
+                    );
+                }
+            }
+        } else if !self.compatible(&acc, &cell) {
+            self.err(
+                opts.span(),
+                format!(
+                    "without a `result` the accumulator is the answer, and a {} is \
+                     not a column value",
+                    self.a.show(&acc)
+                ),
+            );
+        }
+        Ty::Void
+    }
+
+    /// How many parameters a function written at the call declares.
+    ///
+    /// `None` for anything that is not written out there, which is a function
+    /// whose arity this cannot see and so a registration it cannot make.
+    fn written_arity(&self, e: &'a Expression<'a>) -> Option<usize> {
+        match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(a) => Some(a.params.items.len()),
+            Expression::FunctionExpression(f) => Some(f.params.items.len()),
+            _ => None,
+        }
+    }
+
     /// `dlopen(path, definitions)`, whose result is the definitions.
     ///
     /// `{ lib, functions }`, where `functions` is a record with one field per
@@ -3944,6 +4202,14 @@ impl<'a> Infer<'a> {
                 return Ty::Str;
             }
 
+            // `db.function(name[, options], fn)`, whose callback's arity is
+            // what the registration declares and so cannot be a table line.
+            if recv.inner() == &Ty::Database && prop == "function" {
+                return self.tc_sqlite_function(c, m.span);
+            }
+            if recv.inner() == &Ty::Database && prop == "aggregate" {
+                return self.tc_sqlite_aggregate(c, m.span);
+            }
             if let Ty::AsyncGen(t) = &recv {
                 if prop == "next" {
                     if !c.arguments.is_empty() {

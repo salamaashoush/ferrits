@@ -5,7 +5,7 @@
 //! cell at a time and the loop that would have walked them does not exist.
 //! `src/api/sqlite.rs` is the surface these are behind.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // The connection. `ts_sqlite_open` takes its options as flags rather than
@@ -31,10 +31,42 @@ pub(super) static MEMBERS: &[Rt] = &[
     // read once, where a loop in C is smaller than five emitted calls a
     // column. `Arg::Ops` is how the layout crosses.
     rt("ts_sqlite_columns", "ptr", &["ptr", "ptr"], Flag::NONE),
+    // The other row, for a statement whose column list could not be read: a
+    // hash table carrying the bit that says it has no prototype, which is a
+    // property of the table rather than of the type.
+    rt("ts_sqlite_row_new", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The cell encoding, handed over once by a program that registers a
+    // callback. Nothing else needs it: everywhere else the cells are emitted
+    // at the call, where the compiler has the tags in hand.
+    rt("ts_sqlite_set_cell_layout", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A TypeScript closure sqlite will call. `Flag::SQLCELL` is what makes the
+    // module hand the encoding over before anything runs.
+    // The one callback with a signature that does not vary, so it needs
+    // neither the cell encoding nor an arity.
+    rt("ts_sqlite_authorizer", "void", &["ptr", "ptr"], Flag::NONE),
+    // The aggregate, whose accumulator is the program's own type: it crosses
+    // as a double where it is a number and as a pointer otherwise, which is
+    // what `acc_num` says and what the two switches beside `sqlfn_call` are
+    // for.
+    rt("ts_sqlite_aggregate", "void",
+       &["ptr", "ptr", "double", "i32", "i32", "ptr", "ptr", "double", "ptr", "ptr",
+         "ptr"],
+       f(Flag::NONE, Flag::SQLCELL)),
+    rt("ts_sqlite_function", "void",
+       &["ptr", "ptr", "double", "i32", "i32", "i32", "ptr"],
+       f(Flag::NONE, Flag::SQLCELL)),
+    rt("ts_sqlite_column_count", "double", &["ptr"], Flag::NONE),
+    rt("ts_sqlite_column_name", "ptr", &["ptr", "double"], Flag::NONE),
 
     // One bind per type the compiler already has in hand. That is the whole
     // point of the pair of them: `run(i, name, v)` is three calls and nothing
     // between them, where a signature read at run time would be a switch each.
+    // Where a parameter is. A named one is resolved by name, with the prefix
+    // and without, and an anonymous one is found by counting the parameters
+    // sqlite gives no name to: node binds the named object first and fills
+    // what is left in order.
+    rt("ts_sqlite_bind_index", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_sqlite_anon_index", "double", &["ptr", "double"], Flag::NONE),
     rt("ts_sqlite_bind_null", "void", &["ptr", "double"], Flag::NONE),
     rt("ts_sqlite_bind_int", "void", &["ptr", "double", "double"], Flag::NONE),
     rt("ts_sqlite_bind_double", "void", &["ptr", "double", "double"], Flag::NONE),

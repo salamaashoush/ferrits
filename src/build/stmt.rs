@@ -1020,6 +1020,56 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// `for (const row of stmt.iterate())`, one `sqlite3_step` per turn.
+    ///
+    /// The reset on the way out is what gives the read transaction back, and
+    /// it is on every exit rather than only the end: a `break` leaves the
+    /// statement mid-scan otherwise, and the next call on it would carry on
+    /// from where this loop stopped.
+    fn for_of_rows(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        d: &'a VariableDeclarator<'a>,
+        subject: Operand,
+        row: Ty,
+    ) -> R<()> {
+        let bigints = crate::build::lower::sqlite::bigint_flag(self, &subject);
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let end = self.fresh();
+        let after = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let call =
+            self.rt_call("ts_sqlite_step", vec![subject.clone()], Ty::Bool, Repr::Int);
+        let got = self.into_temp(call, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: got, then: body_b, else_: end });
+
+        self.start(body_b);
+        let v = crate::build::lower::sqlite::read_row(
+            self, "iterate", s.span, &subject, &row, &bigints,
+        )?;
+        self.bind_pattern(&d.id, v, &row, Repr::F64)?;
+
+        self.loops.push(LoopTargets {
+            brk: end,
+            cont: Some(head),
+            finally_depth: self.cleanups.len(),
+        });
+        self.stmt(&s.body)?;
+        self.loops.pop();
+        self.terminate(Term::Goto(head));
+
+        self.start(end);
+        let reset =
+            self.rt_call("ts_sqlite_reset_keep", vec![subject], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(reset));
+        self.terminate(Term::Goto(after));
+        self.start(after);
+        Ok(())
+    }
+
     /// `for await (const v of asyncGen())`, one step per turn.
     ///
     /// A step is a promise rather than a value, because the body may `await`
@@ -1306,6 +1356,14 @@ impl<'a> Builder<'a> {
         // Node's own `Readable`, which steps the stream underneath it.
         if let Ty::Readable(e) = subject_ty.inner().clone() {
             return self.for_of_async_generator(s, d, subject, *e, StepPair::READABLE);
+        }
+        // A statement being walked, which `iterate` answers. The row is built
+        // here rather than by the runtime, exactly as `get` and `all` build
+        // theirs, so a written-out column list is stores at known offsets here
+        // too; what `iterate` buys over `all` is that a `break` leaves the
+        // rest of the result unread.
+        if let Ty::RowIter(row) = subject_ty.inner().clone() {
+            return self.for_of_rows(s, d, subject, *row);
         }
         // And a directory, which is the fourth: `for await (const entry of
         // dir)` is what `opendir` exists to be read with.

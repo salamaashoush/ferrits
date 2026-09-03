@@ -1279,6 +1279,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Database
         | Ty::Library
         | Ty::Statement(_)
+        | Ty::RowIter(_)
         | Ty::ClientRequest
         | Ty::Http2Session
         | Ty::Http2Server

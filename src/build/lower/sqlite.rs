@@ -89,10 +89,9 @@ fn bind<'a>(
     b: &mut Builder<'a>,
     cx: &Cx<'a>,
     stmt: &Operand,
-    at: usize,
+    index: Operand,
     e: &'a Expression<'a>,
 ) -> R<()> {
-    let index = Operand::Const(Const::F64(((at + 1) as f64).to_bits()));
     let (rv, ty, repr) = b.expr(e)?;
     let inner = ty.inner().clone();
     if matches!(inner, Ty::Null | Ty::Undef) {
@@ -154,21 +153,63 @@ fn begin<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand) {
 
 fn bind_all<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand) -> R<()> {
     let n = cx.visible.unwrap_or(cx.call.arguments.len());
-    for at in 0..n {
+    let mut first = 0;
+    // Node takes an object of named parameters in the first position and then
+    // whatever is left by position, so the two halves are bound in that order
+    // and the second half is numbered over the parameters sqlite gives no name
+    // to rather than over 1..n.
+    if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        if let Expression::ObjectExpression(o) = e.without_parentheses() {
+            first = 1;
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return err(
+                        b.file,
+                        cx.span,
+                        format!("`{}`'s named parameters take no spread", cx.name()),
+                    );
+                };
+                let Some(name) = p.key.static_name() else {
+                    return err(
+                        b.file,
+                        cx.span,
+                        format!(
+                            "a named parameter of `{}` has to be written out; a \
+                             computed key is a name this compiler cannot read",
+                            cx.name()
+                        ),
+                    );
+                };
+                let name = b.intern(name.as_ref());
+                let rv = b.rt_call(
+                    "ts_sqlite_bind_index",
+                    vec![stmt.clone(), Operand::Const(Const::Str(name))],
+                    Ty::Num,
+                    Repr::F64,
+                );
+                let at = b.into_temp(rv, Ty::Num, Repr::F64);
+                bind(b, cx, stmt, at, &p.value)?;
+            }
+        }
+    }
+    for (k, at) in (first..n).enumerate() {
         let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
             return err(b.file, cx.span, format!("`{}` takes values, not a spread", cx.name()));
         };
-        if let Expression::ObjectExpression(_) = e.without_parentheses() {
-            return err(
-                b.file,
-                cx.span,
-                format!(
-                    "`{}` does not bind named parameters yet; pass them by position",
-                    cx.name()
-                ),
+        // The k-th parameter with no name, which is k+1 only where the
+        // statement has no named ones.
+        let index = if first == 0 {
+            Operand::Const(Const::F64(((k + 1) as f64).to_bits()))
+        } else {
+            let rv = b.rt_call(
+                "ts_sqlite_anon_index",
+                vec![stmt.clone(), Operand::Const(Const::F64((k as f64).to_bits()))],
+                Ty::Num,
+                Repr::F64,
             );
-        }
-        bind(b, cx, stmt, at, e)?;
+            b.into_temp(rv, Ty::Num, Repr::F64)
+        };
+        bind(b, cx, stmt, index, e)?;
     }
     Ok(())
 }
@@ -180,7 +221,7 @@ fn bind_all<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand) -> R<()> {
 /// makes after the type is settled, so the union names both `number` and
 /// `bigint` and this is what picks between them; hoisting it out of the walk is
 /// what keeps the cost to one predicted branch.
-fn bigint_flag<'a>(b: &mut Builder<'a>, stmt: &Operand) -> Operand {
+pub fn bigint_flag<'a>(b: &mut Builder<'a>, stmt: &Operand) -> Operand {
     let rv = b.rt_call("ts_sqlite_reads_bigints", vec![stmt.clone()], Ty::Bool, Repr::Int);
     b.into_temp(rv, Ty::Bool, Repr::Int)
 }
@@ -194,12 +235,11 @@ fn bigint_flag<'a>(b: &mut Builder<'a>, stmt: &Operand) -> Operand {
 fn read_cell<'a>(
     b: &mut Builder<'a>,
     stmt: &Operand,
-    col: usize,
+    at: Operand,
     cell: &Ty,
     bigints: &Operand,
 ) -> R<Operand> {
     let out = b.temp(cell.clone(), Repr::F64);
-    let at = Operand::Const(Const::F64((col as f64).to_bits()));
     let kind = b.rt_call(
         "ts_sqlite_col_type",
         vec![stmt.clone(), at.clone()],
@@ -274,17 +314,19 @@ fn read_cell<'a>(
 /// allocation and `n` stores at offsets the compiler chose. For node's record
 /// it is the same reads into a hash table, which is what a statement whose
 /// text could not be read pays and what node pays for every statement.
-fn read_row<'a>(
+pub fn read_row<'a>(
     b: &mut Builder<'a>,
-    cx: &Cx<'a>,
+    what: &str,
+    span: Span,
     stmt: &Operand,
     row: &Ty,
     bigints: &Operand,
 ) -> R<Operand> {
+    let row_ty = row.clone();
     match row.inner() {
         Ty::Shape(shape) => {
             let Some(sh) = b.a.shapes.get(*shape as usize).cloned() else {
-                return err(b.file, cx.span, "a row has no layout");
+                return err(b.file, span, "a row has no layout");
             };
             let (names, fields) = (sh.keys, sh.fields);
             let cell = fields.first().map_or(Ty::Unknown, |f| f.ty.clone());
@@ -295,9 +337,10 @@ fn read_row<'a>(
             // failure, which is why `api::record` says the same thing twice.
             let mut slots: Vec<Option<Operand>> = vec![None; fields.len()];
             for (col, name) in names.iter().enumerate() {
-                let value = read_cell(b, stmt, col, &cell, bigints)?;
+                let at = Operand::Const(Const::F64((col as f64).to_bits()));
+                let value = read_cell(b, stmt, at, &cell, bigints)?;
                 let Some(slot) = fields.iter().position(|f| &f.name == name) else {
-                    return err(b.file, cx.span, "a result column has no field in its row");
+                    return err(b.file, span, "a result column has no field in its row");
                 };
                 slots[slot] = Some(value);
             }
@@ -305,7 +348,7 @@ fn read_row<'a>(
             for s in slots {
                 match s {
                     Some(o) => items.push(o),
-                    None => return err(b.file, cx.span, "a row field has no result column"),
+                    None => return err(b.file, span, "a row field has no result column"),
                 }
             }
             let present = if fields.len() >= 32 { u32::MAX } else { (1u32 << fields.len()) - 1 };
@@ -316,23 +359,73 @@ fn read_row<'a>(
             ))
         }
         // Node's own record, for a statement whose column list this could not
-        // read. Declared and not built: what it needs is the hash insert per
-        // cell that the laid-out row exists to avoid, and building the slow
-        // half before the fast one is measured would settle nothing.
-        Ty::Dict(_) => err(
-            b.file,
-            cx.span,
-            format!(
-                "`{}` needs the statement's column list, and this one's text \
-                 could not be read: write the columns out rather than `*`, in a \
-                 string literal, and it takes the laid-out row",
-                cx.name()
-            ),
-        ),
+        // read: `SELECT *`, a compound select, a text the program computed.
+        //
+        // The same cell reads, into a hash table rather than into slots, and
+        // the loop this is the loop node runs for every statement. It costs a
+        // `sqlite3_column_name` and a hash insert per cell, which is the 371
+        // of node's 424 nanoseconds a row that a written-out column list
+        // replaces with a store at a known offset. Written second and on
+        // purpose: the fast half is the claim and this is the fallback.
+        Ty::Dict(cell) => {
+            let cell = (**cell).clone();
+            let row = b.rt_call(
+                "ts_sqlite_row_new",
+                vec![elem_ops_operand(&cell)],
+                row.clone(),
+                Repr::F64,
+            );
+            let row = b.into_temp(row, row_ty, Repr::F64);
+            let n = b.rt_call("ts_sqlite_column_count", vec![stmt.clone()], Ty::Num, Repr::F64);
+            let n = b.into_temp(n, Ty::Num, Repr::F64);
+            let i = b.temp(Ty::Num, Repr::F64);
+            b.emit(StmtKind::Assign(
+                Place::Local(i),
+                RValue::Use(Operand::Const(Const::F64(0f64.to_bits()))),
+            ));
+            let head = b.fresh();
+            let body = b.fresh();
+            let done = b.fresh();
+            b.terminate(Term::Goto(head));
+
+            b.start(head);
+            let more = b.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), n),
+                Ty::Bool,
+                Repr::Int,
+            );
+            b.terminate(Term::If { cond: more, then: body, else_: done });
+
+            b.start(body);
+            let at = Operand::Copy(Place::Local(i));
+            let name = b.rt_call(
+                "ts_sqlite_column_name",
+                vec![stmt.clone(), at.clone()],
+                Ty::Str,
+                Repr::F64,
+            );
+            let name = b.into_temp(name, Ty::Str, Repr::F64);
+            let value = read_cell(b, stmt, at, &cell, bigints)?;
+            b.dict_set(row.clone(), name, value, &cell);
+            let next = b.into_temp(
+                RValue::Binary(
+                    BinOp::Add,
+                    Operand::Copy(Place::Local(i)),
+                    Operand::Const(Const::F64(1f64.to_bits())),
+                ),
+                Ty::Num,
+                Repr::F64,
+            );
+            b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(next)));
+            b.terminate(Term::Goto(head));
+
+            b.start(done);
+            Ok(row)
+        }
         other => err(
             b.file,
-            cx.span,
-            format!("a statement answers a row, and this one answers a {other}"),
+            span,
+            format!("`{what}` answers a row, and this statement answers a {other}"),
         ),
     }
 }
@@ -385,7 +478,7 @@ pub fn get<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.terminate(Term::If { cond, then: have, else_: none });
 
     b.start(have);
-    let value = read_row(b, &cx, &stmt, &row, &bigints)?;
+    let value = read_row(b, cx.name(), cx.span, &stmt, &row, &bigints)?;
     let (rv, _, _) = b.convert(RValue::Use(value), row.clone(), Repr::F64, &ty, Repr::F64);
     b.emit(StmtKind::Assign(Place::Local(out), rv));
     let reset = b.rt_call("ts_sqlite_reset_keep", vec![stmt.clone()], Ty::Void, Repr::Int);
@@ -423,7 +516,7 @@ pub fn all<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.terminate(Term::If { cond, then: body, else_: done });
 
     b.start(body);
-    let value = read_row(b, &cx, &stmt, &row, &bigints)?;
+    let value = read_row(b, cx.name(), cx.span, &stmt, &row, &bigints)?;
     let slot = b.slot_temp(row.clone(), Repr::F64, &rows);
     let call = b.rt_call("ts_array_push_slot", vec![rows.clone()], row.clone(), Repr::F64);
     b.emit(StmtKind::Assign(Place::Local(slot), call));
@@ -436,11 +529,234 @@ pub fn all<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(rows), ty, Repr::F64))
 }
 
+/// `stmt.iterate(...)`, which is the statement itself under another type.
+///
+/// Nothing is read here. The binds happen and the walk is left at its start,
+/// and each step is emitted where the rows are consumed, which is what makes
+/// this the lazy half of `all`: a `break` leaves the rest of the result
+/// unread rather than having built it first.
 pub fn iterate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let _ = stmt_of(b, &cx)?;
-    err(
-        b.file,
-        cx.span,
-        "`iterate` is declared and not built yet; `all` answers the same rows",
-    )
+    let (stmt, row) = stmt_of(b, &cx)?;
+    begin(b, &cx, &stmt);
+    bind_all(b, &cx, &stmt)?;
+    let ty = Ty::RowIter(Box::new(row));
+    Ok((RValue::Use(stmt), ty, Repr::F64))
+}
+
+
+/// `db.function(name[, options], fn)`.
+///
+/// The closure goes into sqlite's own `void *` slot and `sqlite3_user_data`
+/// is what gets it back, so there is no trampoline here: what sqlite calls is
+/// a C function in `runtime/sqlite.c` that looks the closure up. That slot is
+/// the whole difference between this and `ffi.registerCallback`, which hands
+/// a bare address to a library that has nowhere to put one.
+pub fn function<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let db = cx.receiver(b)?;
+    let Some(name) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`function` needs a name to register");
+    };
+    let (rv, t, r) = b.expr_as(name, &Ty::Str, Repr::F64)?;
+    let name = b.materialise(rv, t, r);
+
+    let last = cx.call.arguments.len().saturating_sub(1);
+    let opts = if cx.call.arguments.len() == 3 {
+        cx.call.arguments.get(1).and_then(|a| a.as_expression())
+    } else {
+        None
+    };
+    let flag = |key: &str| -> bool {
+        let Some(Expression::ObjectExpression(o)) = opts.map(Expression::without_parentheses)
+        else {
+            return false;
+        };
+        o.properties.iter().any(|p| {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { return false };
+            p.key.static_name().as_deref() == Some(key)
+                && matches!(&p.value, Expression::BooleanLiteral(v) if v.value)
+        })
+    };
+
+    let Some(e) = cx.call.arguments.get(last).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`function` needs a function to register");
+    };
+    let arity = match e.without_parentheses() {
+        Expression::ArrowFunctionExpression(a) => a.params.items.len(),
+        Expression::FunctionExpression(f) => f.params.items.len(),
+        _ => return err(b.file, cx.span, "`function` takes a function written out at the call"),
+    };
+    let (rv, t, r) = b.expr(e)?;
+    let closure = b.materialise(rv, t, r);
+    // The registration outlives the statement that made it, so it takes a
+    // reference of its own: `sqlfn_free` is what gives it back, and sqlite
+    // runs that when the function is replaced or the connection closes.
+    let dup = b.rt_call("ts_obj_dup", vec![closure.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(dup));
+    // `-1` is sqlite's "any number of arguments", which is what `varargs`
+    // asks for; otherwise the parameter list is the arity, exactly as node
+    // reads `fn.length`.
+    let n = if flag("varargs") { -1f64 } else { arity as f64 };
+    let rv = b.rt_call(
+        "ts_sqlite_function",
+        vec![
+            db,
+            name,
+            Operand::Const(Const::F64(n.to_bits())),
+            Operand::Const(Const::Bool(flag("deterministic"))),
+            Operand::Const(Const::Bool(flag("directOnly"))),
+            Operand::Const(Const::Bool(flag("useBigIntArguments"))),
+            closure,
+        ],
+        Ty::Void,
+        Repr::Int,
+    );
+    Ok((rv, Ty::Void, Repr::Int))
+}
+
+/// `db.setAuthorizer(fn)`, which is the same closure-from-C the functions are
+/// and needs none of their machinery: the signature is fixed, so there is no
+/// arity to read and no cell encoding to hand over.
+pub fn authorizer<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let db = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`setAuthorizer` needs a function");
+    };
+    let (rv, t, r) = b.expr(e)?;
+    let closure = b.materialise(rv, t, r);
+    // The registration outlives the statement that made it, and sqlite keeps
+    // a bare pointer: the connection is what gives this back.
+    let dup = b.rt_call("ts_obj_dup", vec![closure.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(dup));
+    let rv = b.rt_call("ts_sqlite_authorizer", vec![db, closure], Ty::Void, Repr::Int);
+    Ok((rv, Ty::Void, Repr::Int))
+}
+
+/// `db.aggregate(name, options)`.
+///
+/// The accumulator crosses as one machine word, in whichever form its own type
+/// has: a double where it is a number and a pointer otherwise. Which of the
+/// two is a constant here, so the runtime's two switches are picked between
+/// once at the registration rather than per row.
+pub fn aggregate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let db = cx.receiver(b)?;
+    let Some(name) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`aggregate` needs a name to register");
+    };
+    let (rv, t, r) = b.expr_as(name, &Ty::Str, Repr::F64)?;
+    let name = b.materialise(rv, t, r);
+
+    let Some(opts) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`aggregate` needs its options");
+    };
+    let Expression::ObjectExpression(o) = opts.without_parentheses() else {
+        return err(b.file, cx.span, "`aggregate` takes its options written out");
+    };
+    let mut at: Vec<(String, &'a Expression<'a>)> = Vec::new();
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else {
+            return err(b.file, cx.span, "`aggregate` options take no spread");
+        };
+        let Some(key) = p.key.static_name() else {
+            return err(b.file, cx.span, "`aggregate` options take a plain name");
+        };
+        at.push((key.to_string(), &p.value));
+    }
+    let find = |k: &str| at.iter().find(|(n, _)| n == k).map(|(_, e)| *e);
+    let flag = |k: &str| {
+        find(k).is_some_and(|e| matches!(e, Expression::BooleanLiteral(v) if v.value))
+    };
+
+    let Some(step) = find("step") else {
+        return err(b.file, cx.span, "`aggregate` needs a `step`");
+    };
+    let arity = match step.without_parentheses() {
+        Expression::ArrowFunctionExpression(a) => a.params.items.len(),
+        Expression::FunctionExpression(f) => f.params.items.len(),
+        _ => return err(b.file, cx.span, "`step` has to be written out at the call"),
+    };
+    let Some(start) = find("start") else {
+        return err(b.file, cx.span, "`aggregate` needs a `start`");
+    };
+
+    // The accumulator's type, which is `start`'s or what a `start` function
+    // answers. It is what decides the machine form and the counting.
+    let started = b.node_ty(start.node_id());
+    let acc = match started.inner() {
+        Ty::Fn(f) => f.ret.clone(),
+        other => other.clone(),
+    };
+    let acc_num = acc.is_num();
+
+    // `start` as a function is called once per aggregation; as a value it is
+    // held and every aggregation takes a reference to the same one.
+    let (start_fn, start_num, start_ptr) = if matches!(started.inner(), Ty::Fn(_)) {
+        let (rv, t, r) = b.expr(start)?;
+        let v = b.materialise(rv, t, r);
+        let dup = b.rt_call("ts_obj_dup", vec![v.clone()], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(dup));
+        (v, Operand::Const(Const::F64(0f64.to_bits())), Operand::Const(Const::Undef))
+    } else if acc_num {
+        let (rv, t, r) = b.expr_as(start, &acc, Repr::F64)?;
+        let v = b.materialise(rv, t, r);
+        (Operand::Const(Const::Undef), v, Operand::Const(Const::Undef))
+    } else {
+        let (rv, t, r) = b.expr_as(start, &acc, Repr::F64)?;
+        let v = b.materialise(rv, t, r);
+        // The accumulator's own pair and not `ts_obj_dup`. Where a count lives
+        // is the type's business: a `TsString`'s is its first field and an
+        // object the compiler laid out keeps its own in the eight bytes before
+        // the pointer, and an interned literal has no header at all. `start:
+        // ""` is exactly that, and retaining it the wrong way reads outside
+        // the global the literal is.
+        if let Some((dup, _)) = crate::rc::counting_ops(&acc) {
+            let call = b.rt_call(dup, vec![v.clone()], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(call));
+        }
+        (Operand::Const(Const::Undef), Operand::Const(Const::F64(0f64.to_bits())), v)
+    };
+
+    let (rv, t, r) = b.expr(step)?;
+    let step = b.materialise(rv, t, r);
+    let dup = b.rt_call("ts_obj_dup", vec![step.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(dup));
+
+    let result = match find("result") {
+        Some(e) => {
+            let (rv, t, r) = b.expr(e)?;
+            let v = b.materialise(rv, t, r);
+            let dup = b.rt_call("ts_obj_dup", vec![v.clone()], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(dup));
+            v
+        }
+        None => Operand::Const(Const::Undef),
+    };
+
+    let n = if flag("varargs") { -1f64 } else { (arity - 1) as f64 };
+    let rv = b.rt_call(
+        "ts_sqlite_aggregate",
+        vec![
+            db,
+            name,
+            Operand::Const(Const::F64(n.to_bits())),
+            Operand::Const(Const::Bool(flag("useBigIntArguments"))),
+            Operand::Const(Const::Bool(acc_num)),
+            // Only where the accumulator is actually counted. `elem_ops` for
+            // a `number` answers `ts_elem_int`, whose pair is null because
+            // there is nothing to count, and calling through it is a jump to
+            // zero rather than the no-op it reads as.
+            if crate::rc::runtime_counts(&acc) {
+                elem_ops_operand(&acc)
+            } else {
+                Operand::Const(Const::Undef)
+            },
+            start_fn,
+            start_num,
+            start_ptr,
+            step,
+            result,
+        ],
+        Ty::Void,
+        Repr::Int,
+    );
+    Ok((rv, Ty::Void, Repr::Int))
 }

@@ -42,6 +42,13 @@ impl Flag {
     /// none of it, which is what keeps a hello world from linking the
     /// collections.
     pub const UNKNOWN: Flag = Flag(64);
+    /// The helper registers a TypeScript closure that sqlite will call, so the
+    /// module has to hand the runtime the cell encoding first: the tags
+    /// `ty::sum_slots` gave the five shapes a column value has, and the
+    /// element operations for one. It is `UNKNOWN`'s problem under another
+    /// name, and for the same reason: sqlite calls the closure, so a value has
+    /// to be built where there is no emitted code to build one.
+    pub const SQLCELL: Flag = Flag(128);
 
     pub fn has(self, f: Flag) -> bool {
         self.0 & f.0 != 0

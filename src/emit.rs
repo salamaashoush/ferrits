@@ -82,6 +82,8 @@ pub struct Emitter<'a> {
     /// Whether the program reaches a helper that builds an `unknown`, and so
     /// has to hand the runtime that type's encoding before anything runs.
     builds_unknown: bool,
+    builds_sql_cell: bool,
+    sql_cell_tags_written: bool,
     /// Whether the tag table that call points at has been written.
     unknown_tags_written: bool,
     /// Types the module needs, emitted once at the top.
@@ -238,6 +240,8 @@ impl<'a> Emitter<'a> {
             cells: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
             builds_unknown: false,
+            builds_sql_cell: false,
+            sql_cell_tags_written: false,
             unknown_tags_written: false,
             pending_globals: Vec::new(),
             tbaa: HashMap::default(),
@@ -330,6 +334,7 @@ impl<'a> Emitter<'a> {
         self.drains_loop = drains_loop(bodies);
         self.sets_exit_code = reaches_helper(bodies, |n| n == "ts_set_exit_code");
         self.builds_unknown = builds_unknown(bodies);
+        self.builds_sql_cell = builds_sql_cell(bodies);
         self.desc_types = described_types(bodies, self.a);
         let mut m = String::new();
         let _ = writeln!(m, "; ModuleID = '{module_name}'");
@@ -899,6 +904,21 @@ impl<'a> Emitter<'a> {
             if big >= 0 {
                 self.rt_used("ts_set_bigint_desc");
                 let _ = writeln!(entry, "  call void @ts_set_bigint_desc(i64 {big})");
+            }
+            // The same for a column value, which `node:sqlite` needs only
+            // where a program registers a closure sqlite will call: sqlite
+            // calls it, so a cell has to be built where there is no emitted
+            // code to build one. Everywhere else they are emitted at the call.
+            if self.builds_sql_cell {
+                if let Some(cell) = self.sql_cell_ty() {
+                    self.rt_used("ts_sqlite_set_cell_layout");
+                    let ops = self.elem_ops_symbol(&cell);
+                    let tags = self.sql_cell_tags();
+                    let _ = writeln!(
+                        entry,
+                        "  call void @ts_sqlite_set_cell_layout(ptr {tags}, ptr {ops})"
+                    );
+                }
             }
             if let Some((c_off, c_size, c_vt, c_ops)) = self.cancel_layout() {
                 self.rt_used("ts_set_cancel_layout");
@@ -1629,7 +1649,7 @@ impl<'a> Emitter<'a> {
             Ty::Iter(_) => self.rt_eops("@ts_elem_iter"),
             Ty::Gen(_) => self.rt_eops("@ts_elem_gen"),
             Ty::AsyncGen(_) => self.rt_eops("@ts_elem_agen"),
-            Ty::Statement(_) => self.rt_eops("@ts_elem_sqlite_stmt"),
+            Ty::Statement(_) | Ty::RowIter(_) => self.rt_eops("@ts_elem_sqlite_stmt"),
             Ty::ReadableStream(_) => self.rt_eops("@ts_elem_stream"),
             Ty::Readable(_) => self.rt_eops("@ts_elem_readable"),
             Ty::Writable(_) => self.rt_eops("@ts_elem_node_writable"),
@@ -1713,6 +1733,31 @@ impl<'a> Emitter<'a> {
     /// out by what retaining each member costs, so the numbers would move if
     /// the member list or `rc_before_pointer` did, and a copy in the runtime
     /// would be a second source that could not be checked against this one.
+    /// The interned sum a column value is, if this program has one.
+    fn sql_cell_ty(&self) -> Option<Ty> {
+        self.a.sum_of(&crate::api::sqlite::output_members()).map(Ty::Sum)
+    }
+
+    /// The tags that sum's five members were given, in the order
+    /// `api::sqlite::output_members` lists them, which is the order
+    /// `runtime/sqlite.c` reads them back in.
+    fn sql_cell_tags(&mut self) -> String {
+        let sym = "@ts.sqlite.cell.tags";
+        if self.sql_cell_tags_written {
+            return sym.to_string();
+        }
+        self.sql_cell_tags_written = true;
+        let members = crate::api::sqlite::output_members();
+        let slots = crate::ty::sum_slots(&members).expect("a column value fits in a tag");
+        let tags: Vec<String> = slots.iter().map(|(_, _, t)| format!("i32 {t}")).collect();
+        self.pending_globals.push(format!(
+            "{sym} = internal unnamed_addr constant [{} x i32] [{}]\n",
+            tags.len(),
+            tags.join(", ")
+        ));
+        sym.to_string()
+    }
+
     fn unknown_tags(&mut self) -> String {
         let sym = "@ts.unknown.tags";
         if self.unknown_tags_written {
@@ -4877,6 +4922,14 @@ fn desc_is_symbol(ask: &crate::mir::DescAsk, tag: u8) -> String {
 fn builds_unknown(bodies: &[Body]) -> bool {
     reaches_helper(bodies, |n| {
         crate::rt::find(n).is_some_and(|r| r.flags.has(crate::rt::Flag::UNKNOWN))
+    })
+}
+
+/// Whether the program registers a closure `node:sqlite` will call back into,
+/// which is the one thing that needs the cell encoding at run time.
+fn builds_sql_cell(bodies: &[Body]) -> bool {
+    reaches_helper(bodies, |n| {
+        crate::rt::find(n).is_some_and(|r| r.flags.has(crate::rt::Flag::SQLCELL))
     })
 }
 

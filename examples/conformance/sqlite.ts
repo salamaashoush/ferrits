@@ -15,7 +15,7 @@
 // prototype, a BLOB is a `Uint8Array`, an absent column metadata field is
 // `null` rather than `undefined`, and an integer no double can hold throws
 // rather than rounding.
-import { DatabaseSync } from "node:sqlite";
+import { constants, DatabaseSync } from "node:sqlite";
 
 const db = new DatabaseSync(":memory:");
 console.log("in memory, so no file:", db.location());
@@ -69,5 +69,92 @@ try {
 } catch (e) {
   console.log("too large:", e instanceof Error ? e.message : "");
 }
+
+
+// A statement whose column list this compiler cannot read: `SELECT *`, whose
+// names are the table's rather than the source's. It answers node's own
+// record instead, which is the loop node runs for every statement and the one
+// a written-out column list replaces with a store at a known offset.
+const star = db.prepare("SELECT * FROM people WHERE id = ?").get(1);
+console.log(star);
+
+// The lazy half of `all`. A `break` leaves the rest of the result unread, and
+// the walk starts again from the top the next time.
+for (const row of db.prepare("SELECT id, name FROM people").iterate()) {
+  if (row.id === 3) break;
+  console.log("iterate:", row.id, row.name);
+}
+for (const row of db.prepare("SELECT id FROM people").iterate()) console.log("again:", row.id);
+
+// Named parameters, which node takes with the prefix and without, and mixed
+// with anonymous ones: the object binds by name and what is left fills the
+// parameters sqlite gave no name to, in order.
+const named = db.prepare("SELECT $a AS a, :b AS b");
+console.log(named.get({ a: 1, b: "two" }));
+console.log(named.get({ $a: 3, ":b": "four" }));
+console.log(db.prepare("SELECT ? AS p, $n AS n").get({ n: 5 }, 7));
+try {
+  named.get({ nope: 1 });
+} catch (e) {
+  console.log("unknown parameter:", e instanceof Error ? e.message : "");
+}
+
+// A TypeScript closure sqlite calls back into. There is a place to put it,
+// which is what `sqlite3_create_function_v2`'s own `void *` is for, so no
+// trampoline is needed and no memory has to be both writable and executable.
+db.function("plus_one", (v) => (typeof v === "number" ? v + 1 : null));
+console.log(db.prepare("SELECT plus_one(41) AS n").get());
+db.function("shape", (v) => {
+  if (v === null) return "null";
+  if (typeof v === "bigint") return "bigint";
+  if (typeof v === "number") return "number";
+  if (typeof v === "string") return "string";
+  return "bytes:" + v.length;
+});
+console.log(db.prepare("SELECT shape(1) AS a, shape('s') AS b, shape(NULL) AS c, shape(x'0102') AS d").get());
+
+// An integer no double holds is a `RangeError` naming it rather than a rounded
+// answer, in an argument as in a column, unless the registration asked for
+// BigInts.
+db.function("wide", { useBigIntArguments: true }, (v) => String(v));
+console.log(db.prepare("SELECT wide(9007199254740993) AS w").get());
+
+// The authorizer, which is the one callback whose signature does not vary.
+db.setAuthorizer((action, table) =>
+  action === constants.SQLITE_READ && table === "people"
+    ? constants.SQLITE_DENY
+    : constants.SQLITE_OK,
+);
+try {
+  db.prepare("SELECT name FROM people").get();
+} catch (e) {
+  console.log("authorizer:", e instanceof Error ? e.message : "");
+}
+db.setAuthorizer(() => constants.SQLITE_OK);
+console.log("allowed again:", db.prepare("SELECT 1 AS n").get());
+
+// An aggregate, whose accumulator is the program's own type rather than a
+// column value: `T` is what `start` settles, which is what makes
+// `(acc, v) => acc + v` compile at all. It crosses into sqlite as one machine
+// word, a double where it is a number and a pointer otherwise.
+//
+// The type argument is written because node's declaration has two overloads
+// and the first takes `T` as the whole of `SQLInputValue`: `tsc` reads
+// `start: 0` as a union without it, and a program this compiler accepts that
+// `tsc` rejects is a bug in the same way the reverse is.
+db.aggregate<number>("total", {
+  start: 0,
+  step: (acc, v) => acc + (typeof v === "number" ? v : 0),
+});
+console.log(db.prepare("SELECT total(score) AS t FROM people").get());
+db.aggregate<string>("names", {
+  start: "",
+  step: (acc, v) => (acc === "" ? String(v) : acc + "," + String(v)),
+  result: (acc) => "[" + acc + "]",
+});
+console.log(db.prepare("SELECT names(name) AS n FROM people").get());
+// An aggregation over no rows still starts and still answers, which is what
+// `sqlite3_aggregate_context` returning nothing has to be read as.
+console.log(db.prepare("SELECT names(name) AS n FROM people WHERE id > 99").get());
 
 db.close();

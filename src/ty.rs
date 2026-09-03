@@ -284,6 +284,14 @@ pub enum Ty {
     /// `DatabaseSync`: one sqlite connection, opened by a constructor and
     /// belonging to the thread that opened it.
     Database,
+    /// A statement being walked a row at a time, which is what `iterate`
+    /// answers: the statement itself, mid-scan.
+    ///
+    /// Not `Ty::Iter`, which is an index into an array that has already been
+    /// built. The whole point of `iterate` over `all` is that the rows are not
+    /// built until they are asked for, so a `for...of` over one steps sqlite
+    /// and a `break` leaves the rest unread.
+    RowIter(Box<Ty>),
     /// `StatementSync`, carrying the type of the row it answers.
     ///
     /// That parameter is the whole reason this is not one row in `BUILTINS`.
@@ -1230,6 +1238,7 @@ impl Ty {
             // one here: `Statement` is in this arm rather than the leaf one
             // below for the reason the comment above gives.
             | Ty::Statement(t)
+            | Ty::RowIter(t)
             | Ty::Group(t) => t.refused(),
             Ty::Map(k, v) | Ty::TransformStream(k, v) => k.refused() || v.refused(),
             Ty::Tuple(ts) => ts.iter().any(Ty::refused),
@@ -1519,6 +1528,7 @@ impl std::fmt::Display for Ty {
                 write!(f, "({}) => {}", ps.join(", "), sig.ret.name())
             }
             Ty::Statement(_) => f.write_str("StatementSync"),
+            Ty::RowIter(e) => write!(f, "Iterator<{e}>"),
             Ty::ClientRequest => f.write_str("http.ClientRequest"),
             Ty::Http2Session => f.write_str("ClientHttp2Session"),
             Ty::Http2Server => f.write_str("Http2SecureServer"),

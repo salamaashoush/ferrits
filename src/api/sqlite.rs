@@ -385,7 +385,10 @@ fn many_rows(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 fn row_iter(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Iter(Box::new(row_ty(r.recv()))))
+    // The statement, walked, rather than an iterator over an array that has
+    // already been built: the rows are not made until they are asked for,
+    // which is the whole of what this member has over `all`.
+    Ok(Ty::RowIter(Box::new(row_ty(r.recv()))))
 }
 
 /// What `run` answers: `{ changes, lastInsertRowid }`, both numbers.
@@ -425,6 +428,58 @@ members! {
         opt2 backup(Database, Str, Opts) -> (Promise<Num>) = Lower::Todo;
     }
 
+    // `sqlite.constants`, which is what `setAuthorizer` answers with and what
+    // `applyChangeset`'s conflict handler is told. Numbers sqlite fixes, so
+    // they are read at compile time rather than through a helper: node's own
+    // values, checked against `require("node:sqlite").constants`.
+    "sqlite.constants" {
+        prop SQLITE_CHANGESET_OMIT() -> Num = Lower::Const(I(0));
+        prop SQLITE_CHANGESET_REPLACE() -> Num = Lower::Const(I(1));
+        prop SQLITE_CHANGESET_ABORT() -> Num = Lower::Const(I(2));
+        prop SQLITE_CHANGESET_DATA() -> Num = Lower::Const(I(1));
+        prop SQLITE_CHANGESET_NOTFOUND() -> Num = Lower::Const(I(2));
+        prop SQLITE_CHANGESET_CONFLICT() -> Num = Lower::Const(I(3));
+        prop SQLITE_CHANGESET_CONSTRAINT() -> Num = Lower::Const(I(4));
+        prop SQLITE_CHANGESET_FOREIGN_KEY() -> Num = Lower::Const(I(5));
+        prop SQLITE_OK() -> Num = Lower::Const(I(0));
+        prop SQLITE_DENY() -> Num = Lower::Const(I(1));
+        prop SQLITE_IGNORE() -> Num = Lower::Const(I(2));
+        prop SQLITE_CREATE_INDEX() -> Num = Lower::Const(I(1));
+        prop SQLITE_CREATE_TABLE() -> Num = Lower::Const(I(2));
+        prop SQLITE_CREATE_TEMP_INDEX() -> Num = Lower::Const(I(3));
+        prop SQLITE_CREATE_TEMP_TABLE() -> Num = Lower::Const(I(4));
+        prop SQLITE_CREATE_TEMP_TRIGGER() -> Num = Lower::Const(I(5));
+        prop SQLITE_CREATE_TEMP_VIEW() -> Num = Lower::Const(I(6));
+        prop SQLITE_CREATE_TRIGGER() -> Num = Lower::Const(I(7));
+        prop SQLITE_CREATE_VIEW() -> Num = Lower::Const(I(8));
+        prop SQLITE_DELETE() -> Num = Lower::Const(I(9));
+        prop SQLITE_DROP_INDEX() -> Num = Lower::Const(I(10));
+        prop SQLITE_DROP_TABLE() -> Num = Lower::Const(I(11));
+        prop SQLITE_DROP_TEMP_INDEX() -> Num = Lower::Const(I(12));
+        prop SQLITE_DROP_TEMP_TABLE() -> Num = Lower::Const(I(13));
+        prop SQLITE_DROP_TEMP_TRIGGER() -> Num = Lower::Const(I(14));
+        prop SQLITE_DROP_TEMP_VIEW() -> Num = Lower::Const(I(15));
+        prop SQLITE_DROP_TRIGGER() -> Num = Lower::Const(I(16));
+        prop SQLITE_DROP_VIEW() -> Num = Lower::Const(I(17));
+        prop SQLITE_INSERT() -> Num = Lower::Const(I(18));
+        prop SQLITE_PRAGMA() -> Num = Lower::Const(I(19));
+        prop SQLITE_READ() -> Num = Lower::Const(I(20));
+        prop SQLITE_SELECT() -> Num = Lower::Const(I(21));
+        prop SQLITE_TRANSACTION() -> Num = Lower::Const(I(22));
+        prop SQLITE_UPDATE() -> Num = Lower::Const(I(23));
+        prop SQLITE_ATTACH() -> Num = Lower::Const(I(24));
+        prop SQLITE_DETACH() -> Num = Lower::Const(I(25));
+        prop SQLITE_ALTER_TABLE() -> Num = Lower::Const(I(26));
+        prop SQLITE_REINDEX() -> Num = Lower::Const(I(27));
+        prop SQLITE_ANALYZE() -> Num = Lower::Const(I(28));
+        prop SQLITE_CREATE_VTABLE() -> Num = Lower::Const(I(29));
+        prop SQLITE_DROP_VTABLE() -> Num = Lower::Const(I(30));
+        prop SQLITE_FUNCTION() -> Num = Lower::Const(I(31));
+        prop SQLITE_SAVEPOINT() -> Num = Lower::Const(I(32));
+        prop SQLITE_COPY() -> Num = Lower::Const(I(0));
+        prop SQLITE_RECURSIVE() -> Num = Lower::Const(I(33));
+    }
+
     "DatabaseSync.prototype" {
         fn open() -> Void = Lower::Rt("ts_sqlite_db_open", &[Recv]);
         fn close() -> Void = Lower::Rt("ts_sqlite_db_close", &[Recv]);
@@ -440,9 +495,19 @@ members! {
         // A TypeScript closure called from C, which is `registerCallback`
         // pointing the other way and is the one mechanism both halves of this
         // area share. Declared and not built.
-        opt2 function(Str, Opts, (Fn(Unknown) -> Unknown)) -> Void = Lower::Todo;
-        opt2 aggregate(Str, Opts) -> Void = Lower::Todo;
-        fn setAuthorizer((Fn(Num, Str, Str, Str, Str) -> Num)) -> Void = Lower::Todo;
+        // The callback's arity is what the registration declares, so neither
+        // half of this is a signature: `tc_sqlite_function` reads the
+        // parameter list where node reads `fn.length`.
+        opt2 function(Str, Opts, (Fn(Unknown) -> Unknown)) -> Void =
+            Lower::Custom(crate::build::lower::sqlite::function);
+        // The accumulator is the program's own type, so neither half of this
+        // is a signature either: `tc_sqlite_aggregate` reads `start` for it.
+        opt2 aggregate(Str, Opts) -> Void =
+            Lower::Custom(crate::build::lower::sqlite::aggregate);
+        // Five arguments and a number back, which does not vary with what was
+        // written at the call: the one callback here that is a table line.
+        fn setAuthorizer((Fn(Num, (Null<Str>), (Null<Str>), (Null<Str>), (Null<Str>)) -> Num))
+            -> Void = Lower::Custom(crate::build::lower::sqlite::authorizer);
 
         // The session extension, which is compiled in: `SQLITE_ENABLE_SESSION`
         // and `SQLITE_ENABLE_PREUPDATE_HOOK` are both set, so what is missing
