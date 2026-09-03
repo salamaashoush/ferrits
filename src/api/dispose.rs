@@ -8,15 +8,27 @@
 //! order relative to those releases. `just rc` and `just sanitize` are the
 //! gates for it rather than `cargo build`.
 //!
-//! Two things are in the way before any of that, and neither is here.
-//! `[Symbol.dispose]() {}` is a computed method name, which this compiler
-//! accepts only for `[Symbol.iterator]` and `[Symbol.asyncIterator]`; and
-//! `Symbol` is not a type, which `src/api/symbol.rs` says and `ROADMAP.md`
-//! lists. So the well-known symbol half has to be decided before the syntax
-//! half is worth writing.
+//! `using` is built. `[Symbol.dispose]` and `[Symbol.asyncDispose]` are read
+//! as method names beside the two iteration symbols, and each `using` opens a
+//! scope over what follows it, so the reverse order and the `SuppressedError`
+//! that a disposal throwing over an exception makes both fall out of the
+//! nesting rather than being arranged. `examples/conformance/using_disposal.ts`
+//! holds the whole of it against node.
 //!
-//! The three classes are declared so that `new DisposableStack()` names what
-//! it is waiting on rather than reading as a class nobody wrote.
+//! Three things are still refused by name. `await using` suspends where its
+//! scope exits, so every path out of one becomes a state the coroutine has to
+//! carry. `using` at the top level of a module is not a statement list this
+//! builder walks as one, and a block is. And `for (using x of xs)` binds
+//! outside the turn the disposal belongs to.
+//!
+//! `SuppressedError` is the program's own `Error` with its `name` set, which
+//! is the choice `JSON.parse` makes for a `SyntaxError`. Its `error` and
+//! `suppressed` are own properties of the instance and that class has no slots
+//! for them, so both are declared here and refused by name; `name`, `message`
+//! and what an uncaught one prints are node's.
+//!
+//! The two stacks are declared so that `new DisposableStack()` names what it
+//! is waiting on rather than reading as a class nobody wrote.
 
 use super::*;
 

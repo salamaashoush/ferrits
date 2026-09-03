@@ -1059,6 +1059,24 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Whether `using` can take a value of this type.
+    ///
+    /// A class that declares `[Symbol.dispose]()`, or one of the two values the
+    /// specification lets through and disposes nothing of. An option of either
+    /// is both: the absent case is the second and the present case the first,
+    /// which is what `using r = maybeOpen()` is.
+    pub(super) fn disposable(&self, ty: &Ty) -> bool {
+        match ty.inner() {
+            Ty::Null | Ty::Undef | Ty::Error | Ty::Never => true,
+            Ty::Class(c) => self
+                .a
+                .classes
+                .get(c)
+                .is_some_and(|ci| ci.methods.contains_key(crate::infer::DISPOSE)),
+            _ => false,
+        }
+    }
+
     pub(super) fn tc_stmt(&mut self, stmt: &'a Statement<'a>) {
         match stmt {
             Statement::VariableDeclaration(decl) => self.tc_var_decl(decl),
@@ -1191,6 +1209,26 @@ impl<'a> Infer<'a> {
                 });
             }
             Statement::ForOfStatement(s) => {
+                // `for (using x of xs)` disposes at the end of every turn, and
+                // the loop binds its variable directly rather than through a
+                // scope this builder opens. Accepting it would compile the
+                // binding and drop the disposal, which is the failure the
+                // refusal exists to stop; the same loop with the declaration
+                // moved into the body is built.
+                if let ForStatementLeft::VariableDeclaration(d) = &s.left {
+                    if matches!(
+                        d.kind,
+                        VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing
+                    ) {
+                        self.err(
+                            d.span,
+                            "`using` in a `for...of` head is not built: the turn is where the \
+                             disposal belongs and the loop binds its name outside one. Write \
+                             `for (const x of xs) { using held = x; ... }`, which is the same \
+                             scope said out loud",
+                        );
+                    }
+                }
                 let arr = self.tc_expr(&s.right, None);
                 // Iterating one of these walks a null pointer, and the match
                 // below reads through `inner()`, so without this a nullable
@@ -1736,22 +1774,13 @@ impl<'a> Infer<'a> {
         // throwing path as well as the normal one, which is where the release
         // this compiler already emits through its landing pads has to be
         // ordered against a call the program can see.
-        if matches!(
-            decl.kind,
-            VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing
-        ) {
-            let what = if decl.kind == VariableDeclarationKind::AwaitUsing {
-                "`await using`"
-            } else {
-                "`using`"
-            };
+        if decl.kind == VariableDeclarationKind::AwaitUsing {
             self.err(
                 decl.span,
-                format!(
-                    "{what} is declared and not built: the binding would compile and the \
-                     disposal at scope exit would not run, which is a leak the program \
-                     could not see"
-                ),
+                "`await using` is declared and not built: its disposal is awaited, so a \
+                 scope holding one suspends where it exits and every path out of it \
+                 becomes a state the coroutine has to carry. `using` is built; a resource \
+                 that closes asynchronously wants an explicit `await` for now",
             );
         }
         for d in &decl.declarations {
@@ -1880,6 +1909,21 @@ impl<'a> Infer<'a> {
                              `const` bound to one written down",
                         ),
                     }
+                }
+                // `using r = x` calls `r[Symbol.dispose]()` at scope exit, so
+                // the value has to have one. `null` and `undefined` are the
+                // two the specification lets through and they dispose nothing,
+                // which is how a resource that was not acquired is written.
+                if decl.kind == VariableDeclarationKind::Using && !self.disposable(&ty) {
+                    let shown = self.a.show(&ty).to_string();
+                    self.err(
+                        d.span,
+                        format!(
+                            "`using` disposes at scope exit, and a `{shown}` has no \
+                             `[Symbol.dispose]()` to call; `null` and `undefined` are the \
+                             two values it takes without one"
+                        ),
+                    );
                 }
                 self.set_var_ty(s, ty);
                 self.a

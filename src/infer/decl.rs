@@ -5928,7 +5928,8 @@ fn pattern_names(p: &BindingPattern<'_>, out: &mut Vec<(String, Span)>) {
 /// at, so the one computed name this compiler reads is the one whose slot is
 /// settled by what it says.
 pub(super) const COMPUTED_NAME: &str = "computed method names are not supported, other than \
-     `[Symbol.iterator]` and `[Symbol.asyncIterator]`";
+     `[Symbol.iterator]`, `[Symbol.asyncIterator]`, `[Symbol.dispose]` and \
+     `[Symbol.asyncDispose]`";
 
 /// The number an array-index-like key names, if it is one.
 fn key_index(s: &str) -> Option<u64> {
@@ -6290,6 +6291,8 @@ pub fn well_known_symbol(m: &oxc_ast::ast::StaticMemberExpression<'_>) -> Option
     match m.property.name.as_str() {
         "iterator" => Some(ITERATOR),
         "asyncIterator" => Some(ASYNC_ITERATOR),
+        "dispose" => Some(DISPOSE),
+        "asyncDispose" => Some(ASYNC_DISPOSE),
         _ => None,
     }
 }
@@ -6306,6 +6309,11 @@ pub const ITERATOR: &str = "@@iterator";
 /// The same for `[Symbol.asyncIterator]`, which is what `for await` reaches
 /// for first and what a class holding a source rather than a snapshot writes.
 pub const ASYNC_ITERATOR: &str = "@@asyncIterator";
+
+/// What `using` calls at scope exit, and what a class writes to say it can be
+/// one. The asynchronous half is `await using`'s and is refused by name.
+pub const DISPOSE: &str = "@@dispose";
+pub const ASYNC_DISPOSE: &str = "@@asyncDispose";
 
 pub fn is_integral(v: f64) -> bool {
     v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 && v.is_finite()

@@ -35,12 +35,7 @@ impl<'a> Builder<'a> {
                 }
                 Ok(())
             }
-            Statement::BlockStatement(b) => {
-                for s in &b.body {
-                    self.stmt(s)?;
-                }
-                Ok(())
-            }
+            Statement::BlockStatement(b) => self.scoped(&b.body),
             Statement::EmptyStatement(_) => Ok(()),
             Statement::IfStatement(s) => self.if_stmt(s),
             Statement::WhileStatement(s) => self.while_stmt(s),
@@ -154,8 +149,195 @@ impl<'a> Builder<'a> {
             if boxed {
                 boxed_locals.push(l);
             }
+            // What `scoped` opens a scope over. A `using` declares one name,
+            // the grammar allowing no second declarator after it, so the last
+            // one is the one.
+            if decl.kind == VariableDeclarationKind::Using {
+                self.last_using = Some((l, ty.clone()));
+            }
         }
         Ok(boxed_locals)
+    }
+
+    /// A statement list, with each `using` in it opening a scope over what
+    /// follows.
+    ///
+    /// `{ s; using a = A; t; using b = B; u }` is built as
+    /// `{ s; using a = A; { t; using b = B; { u } } }`, one resource per scope.
+    /// That is what makes the order fall out rather than being arranged: the
+    /// inner scope disposes `b` and the outer one `a`, which is reverse
+    /// declaration order, and an error from the inner disposal is already in
+    /// flight when the outer one runs, which is what `SuppressedError` is made
+    /// out of.
+    ///
+    /// It also settles which resources are live where a scope is left by
+    /// throwing. One per scope means the answer is always "this one": a pad
+    /// covering several would have to know how far the body got before the
+    /// throw, and a resource whose declaration had not run yet is a local with
+    /// nothing in it.
+    pub(in crate::build) fn scoped(&mut self, stmts: &'a [Statement<'a>]) -> R<()> {
+        let Some(i) = stmts.iter().position(is_using) else {
+            for st in stmts {
+                self.stmt(st)?;
+            }
+            return Ok(());
+        };
+        for st in &stmts[..i] {
+            self.stmt(st)?;
+        }
+        let Statement::VariableDeclaration(decl) = &stmts[i] else {
+            return err(self.file, stmts[i].span(), "a `using` declaration was expected here");
+        };
+        self.var_decl(decl)?;
+        let Some(resource) = self.last_using.take() else {
+            // A declarator that bound nothing, which is a declaration the
+            // checker has already reported on.
+            return self.scoped(&stmts[i + 1..]);
+        };
+        let (local, ty) = resource;
+
+        let body_b = self.fresh();
+        let pad_b = self.fresh();
+        let end_b = self.fresh();
+        // The pad takes the exception rather than passing it on, because what
+        // leaves this scope need not be what arrived: a disposal that throws
+        // replaces it, and one that throws while an exception is in flight
+        // makes a third value out of the two.
+        self.body.blocks[pad_b as usize].catches = true;
+        self.terminate(Term::Goto(body_b));
+
+        self.start(body_b);
+        self.unwind.push(pad_b);
+        let depth = self.cleanups.len();
+        self.cleanups.push(Cleanup::Dispose { local, ty: ty.clone() });
+        self.scoped(&stmts[i + 1..])?;
+        self.cleanups.truncate(depth);
+        self.unwind.pop();
+        // The way out that ran no cleanups of its own.
+        self.dispose_sequence(local, &ty, false)?;
+        self.terminate(Term::Goto(end_b));
+
+        self.start(pad_b);
+        self.dispose_sequence(local, &ty, true)?;
+        // Unreachable: seeded, the sequence always has an error to leave with.
+        self.terminate(Term::Goto(end_b));
+
+        self.start(end_b);
+        Ok(())
+    }
+
+    /// One resource disposed, and what the scope leaves with afterwards.
+    ///
+    /// `seeded` says an exception is already in flight, which the pad takes
+    /// over before anything else can raise. Then a disposal that throws does
+    /// not replace it: the two become a `SuppressedError`, whose `error` is the
+    /// later of them and whose `suppressed` is the earlier, which is what node
+    /// answers and the order this reads them in.
+    fn dispose_sequence(&mut self, local: LocalId, ty: &Ty, seeded: bool) -> R<()> {
+        let saved = self.temp(Ty::Unknown, Repr::F64);
+        if seeded {
+            let e = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(saved), e));
+        } else {
+            // No error yet. `undefined` is the null pointer an `unknown` holds
+            // for it, and no throw can put one there, so it is the answer to
+            // "did anything go wrong" as well as a value.
+            self.emit(StmtKind::Assign(
+                Place::Local(saved),
+                RValue::Use(Operand::Const(Const::Undef)),
+            ));
+        }
+        let pad = self.fresh();
+        let after = self.fresh();
+        self.body.blocks[pad as usize].catches = true;
+        self.unwind.push(pad);
+        let called = self.dispose_call(local, ty)?;
+        self.unwind.pop();
+        self.terminate(Term::Goto(after));
+
+        self.start(pad);
+        if called {
+            let now = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+            let now = self.into_temp(now, Ty::Unknown, Repr::F64);
+            let combined = self.rt_call(
+                "ts_suppress",
+                vec![now, Operand::Copy(Place::Local(saved))],
+                Ty::Unknown,
+                Repr::F64,
+            );
+            self.emit(StmtKind::Assign(Place::Local(saved), combined));
+        }
+        self.terminate(Term::Goto(after));
+
+        self.start(after);
+        let none = self.into_temp(
+            RValue::Binary(
+                BinOp::Eq,
+                Operand::Copy(Place::Local(saved)),
+                Operand::Const(Const::Undef),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let clean = self.fresh();
+        let raise = self.fresh();
+        self.terminate(Term::If { cond: none, then: clean, else_: raise });
+
+        self.start(raise);
+        let v = self.owned(
+            RValue::Use(Operand::Copy(Place::Local(saved))),
+            Ty::Unknown,
+            Repr::F64,
+        );
+        let unwind = self.catch_target();
+        self.terminate(Term::Throw { value: v, unwind });
+        self.stop();
+
+        self.start(clean);
+        Ok(())
+    }
+
+    /// `r[Symbol.dispose]()`, where there is one to call.
+    ///
+    /// `using r = null` and `using r = undefined` dispose nothing, which the
+    /// specification allows and is how a resource that was not acquired is
+    /// written. So a value that may be absent is tested first and one that
+    /// cannot be is called outright.
+    fn dispose_call(&mut self, local: LocalId, ty: &Ty) -> R<bool> {
+        let Ty::Class(cname) = ty.inner().clone() else {
+            return Ok(false);
+        };
+        let Some(sig) =
+            self.a.classes.get(&cname).and_then(|ci| ci.methods.get(crate::infer::DISPOSE)).cloned()
+        else {
+            return Ok(false);
+        };
+        let recv = Operand::Copy(Place::Local(local));
+        let (here, join) = if ty.is_opt() {
+            let absent = self.is_nullish(recv.clone(), ty);
+            let here = self.fresh();
+            let join = self.fresh();
+            self.terminate(Term::If { cond: absent, then: join, else_: here });
+            self.start(here);
+            (here, Some(join))
+        } else {
+            (0, None)
+        };
+        let _ = here;
+        let member = crate::infer::VSlot::Method(crate::infer::DISPOSE.to_string());
+        let func = match self.virtual_slot(&cname, &member) {
+            Some(slot) => Callee::Virtual { recv: recv.clone(), class: cname.clone(), slot },
+            None => Callee::Static(
+                self.exact_impl(&cname, &member).unwrap_or_else(|| sig.ll_name.clone()),
+            ),
+        };
+        let rv = self.call_with(func, vec![recv], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        if let Some(join) = join {
+            self.terminate(Term::Goto(join));
+            self.start(join);
+        }
+        Ok(true)
     }
 
     /// `for (let i = ...)` gives every iteration its own `i`, so a closure made
@@ -677,9 +859,7 @@ impl<'a> Builder<'a> {
         if let Some(f) = &t.finalizer {
             self.cleanups.push(Cleanup::Finally(f));
         }
-        for st in &t.block.body {
-            self.stmt(st)?;
-        }
+        self.scoped(&t.block.body)?;
         // Falling off the end owes the same work every other exit does.
         self.run_cleanups(depth)?;
         self.cleanups.truncate(depth);
@@ -726,9 +906,7 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_discard_exc", vec![], Ty::Void, Repr::F64);
                 self.emit(StmtKind::Eval(rv));
             }
-            for st in &handler.body.body {
-                self.stmt(st)?;
-            }
+            self.scoped(&handler.body.body)?;
         }
         self.run_cleanups(catch_depth)?;
         self.cleanups.truncate(catch_depth);
@@ -1526,9 +1704,7 @@ impl<'a> Builder<'a> {
         self.loops.push(LoopTargets { brk: exit, cont: None, finally_depth: self.cleanups.len() });
         for (i, case) in s.cases.iter().enumerate() {
             self.start(bodies[i]);
-            for st in &case.consequent {
-                self.stmt(st)?;
-            }
+            self.scoped(&case.consequent)?;
             let fallthrough = bodies.get(i + 1).copied().unwrap_or(exit);
             self.terminate(Term::Goto(fallthrough));
         }
@@ -1601,11 +1777,20 @@ impl<'a> Builder<'a> {
     /// Run everything owed above `depth`, innermost first.
     fn run_cleanups(&mut self, depth: usize) -> R<()> {
         for i in (depth..self.cleanups.len()).rev() {
-            match self.cleanups[i] {
+            match &self.cleanups[i] {
                 Cleanup::Finally(block) => {
+                    let block = *block;
                     for st in &block.body {
                         self.stmt(st)?;
                     }
+                }
+                // A `return`, a `break` or a `continue` leaves the scope the
+                // same way falling off the end does, so it owes the same
+                // disposal. Nothing is in flight on this path, so a disposal
+                // that throws is the error the scope leaves with.
+                Cleanup::Dispose { local, ty } => {
+                    let (local, ty) = (*local, ty.clone());
+                    self.dispose_sequence(local, &ty, false)?;
                 }
             }
         }
@@ -1707,4 +1892,10 @@ impl<'a> Builder<'a> {
         ));
     }
 
+}
+
+/// Whether a statement is a `using` declaration, which is the one kind that
+/// opens a scope over what follows it.
+pub(in crate::build) fn is_using(st: &Statement<'_>) -> bool {
+    matches!(st, Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Using)
 }

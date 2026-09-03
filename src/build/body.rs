@@ -149,6 +149,20 @@ impl<'a> Builder<'a> {
                 {
                     continue;
                 }
+                // A scope is what a `using` disposes at the end of, and the
+                // top level of a module is not one this builder walks as a
+                // list: the statements come from several files and the
+                // declarations among them are emitted as bodies of their own.
+                // A block is, and wrapping the declaration in one is what says
+                // where the disposal belongs.
+                if crate::build::is_using(stmt) {
+                    return err(
+                        self.file,
+                        stmt.span(),
+                        "`using` at the top level of a module is not built; put it in a \
+                         block, whose closing brace is then where it is disposed",
+                    );
+                }
                 self.stmt(stmt)?;
             }
         }
@@ -609,9 +623,7 @@ impl<'a> Builder<'a> {
             ));
         }
         if let Some((_, fbody)) = declared {
-            for st in &fbody.statements {
-                self.stmt(st)?;
-            }
+            self.scoped(&fbody.statements)?;
         }
         self.terminate(Term::Return(None));
         self.this_local = None;
@@ -717,9 +729,7 @@ impl<'a> Builder<'a> {
         self.flush_param_cells();
         self.unpack_params()?;
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
-        for st in &fbody.statements {
-            self.stmt(st)?;
-        }
+        self.scoped(&fbody.statements)?;
         if out && optional {
             let no = self.into_temp(
                 RValue::Use(Operand::Const(Const::Bool(false))),
@@ -916,9 +926,7 @@ impl<'a> Builder<'a> {
         self.flush_param_cells();
         self.unpack_params()?;
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
-        for st in &fbody.statements {
-            self.stmt(st)?;
-        }
+        self.scoped(&fbody.statements)?;
         // Falling off the end is only legal when nothing was promised.
         if out && optional {
             let no = self.into_temp(

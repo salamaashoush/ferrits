@@ -77,17 +77,19 @@ is a lowering away: `fromAsync` drains an async iterable into a promise, which
 is a state machine of its own, and `rawJSON` is branded, so `stringify` telling
 it from an object with a `rawJSON` property is a builtin type and its five arms.
 
-**One of the ES2027 four is finished**: `Atomics.pause`, which is the only
-member of that surface needing no threads. The other three are declared and
-not built. Explicit Resource Management is the one to do next, and the one this
-compiler is most exposed to. `Iterator.zip` and `zipKeyed` are two members
-beside the helpers that already exist. Temporal is nine types before it is a
-surface, which is why only its statics are declared, and why `es/LEDGER.md`
-counts its instance members as an absent type rather than as missing ones.
+**Two of the ES2027 four are finished**: `Atomics.pause`, which is the only
+member of that surface needing no threads, and Explicit Resource Management,
+which is the language feature among the eleven. `Iterator.zip` and `zipKeyed`
+are two members beside the helpers that already exist. Temporal is nine types
+before it is a surface, which is why only its statics are declared, and why
+`es/LEDGER.md` counts its instance members as an absent type rather than as
+missing ones.
 
 `using` used to be worse than missing. It parsed as an ordinary binding and
-compiled as one, so the declaration succeeded and the disposal never ran; it is
-refused by name now, and `examples/types/u_using_declaration.ts` pins that.
+compiled as one, so the declaration succeeded and the disposal never ran; it
+was then refused by name, and it is built now.
+`examples/conformance/using_disposal.ts` holds the scope exit against node and
+`examples/leaks/using_disposal.ts` holds what it gives back.
 
 ## How the ledger is built, and why not by grep
 
@@ -137,44 +139,28 @@ member is missing by name rather than being told the surface has no such method.
 That is the working loop `CLAUDE.md` describes and it is what makes the order
 below safe to interrupt.
 
-**1. Explicit Resource Management.** Highest value of what is left and the one
-with real design in it. `using` is a declaration whose scope exit disposes, in
-reverse declaration order, on the normal path and on the throwing path alike.
-The throwing path is the whole of the risk: this compiler releases through
-landing pads already, and a disposal is another thing that has to happen there
-in a fixed order relative to those releases. `SuppressedError` is what a
-`dispose` that throws while an exception is already in flight produces, and its
-`error` and `suppressed` are own properties of the instance rather than of the
-prototype, so an engine dump walks past them and the ledger asks for them by
-writing the program instead.
+**1. Explicit Resource Management, which is built.** `using` disposes at the
+end of the scope holding it, in reverse declaration order, on the normal path
+and on the throwing path alike. Each `using` opens a scope over what follows
+it rather than the whole block sharing one, and that is what makes the order
+and the `SuppressedError` fall out of the nesting instead of being arranged:
+the inner scope disposes the later resource, and an error from that disposal is
+already in flight when the outer one runs, which is what the pair is made out
+of. It also settles which resources are live where a scope is left by throwing,
+one per scope meaning the answer is always this one.
 
-Two things are in the way and both are smaller than the feature.
-`class R { [Symbol.dispose]() {} }` is refused, computed method names being
-accepted only for `[Symbol.iterator]` and `[Symbol.asyncIterator]`; adding the
-two disposal symbols to that list is the smaller half. `Symbol` is not a type
-here at all, which `ROADMAP.md` lists under "Not implemented", so what a
-program can say about disposal has to be decided before the scope exit is worth
-writing. `examples/types/u_using_declaration.ts` and
-`u_symbol_dispose_method.ts` pin both refusals, so both fail this gate the day
-either stops firing.
+`SuppressedError` is the program's own `Error` with its `name` set, which is
+the choice `JSON.parse` makes for a `SyntaxError`: `name`, `message` and what
+an uncaught one prints are node's, and `error` and `suppressed` are own
+properties of the instance that this class has no slots for, so both are
+declared in `src/api/dispose.rs` and refused by name.
 
-What the scope exit has to do, measured against node 26.8.1 rather than read
-off the proposal:
-
-```
-declaration order a then b        disposes b then a
-body throws                       still disposes b then a, then rethrows
-dispose throws, body did not      that error propagates
-dispose throws, body threw        SuppressedError { error: the dispose's,
-                                                    suppressed: the body's }
-both disposals throw              SuppressedError { error: the later-run one,
-                                                    suppressed: the earlier }
-using x = null, using x = undefined   disposes nothing, no error
-```
-
-The scope is a block and not a function, so `{ using a = ... }` disposes at the
-closing brace. `just rc` and `just sanitize` are the gates for this rather than
-`cargo build`.
+Three things are still refused by name, and each is a sentence naming what to
+write instead. `await using` suspends where its scope exits, so every path out
+of one becomes a state the coroutine has to carry. `using` at the top level of
+a module is not a statement list the builder walks as one, and a block is.
+`for (using x of xs)` binds outside the turn the disposal belongs to.
+`DisposableStack` and `AsyncDisposableStack` are still `Todo`.
 
 **2. `Array.fromAsync`.** A promise of an array drained from an async iterable.
 `for await` is built and reuses the lowering an async generator's loop uses, so

@@ -1,23 +1,39 @@
-// tsllvm-refuses: computed method names are not supported
-//
 // `[Symbol.dispose]` as a method name, which is how a class says it can be
-// disposed and so is the other half of what `using` waits on. Only
-// `[Symbol.iterator]` and `[Symbol.asyncIterator]` are accepted here, those
-// two being how iteration is spelled rather than symbols this compiler has:
-// `Symbol` is not a type, which `src/api/symbol.rs` says and `ROADMAP.md`
-// lists under what is not implemented.
+// the subject of a `using`.
 //
-// Adding the two disposal symbols to that list is the smaller half of
-// Explicit Resource Management. The larger half is the scope exit itself, in
-// reverse declaration order and on the throwing path as well as the normal
-// one, which `u_using_declaration.ts` is about.
+// A computed method name has no slot to be at, so this compiler reads only the
+// ones whose slot the specification settles: the two iteration symbols and
+// these two. `Symbol` itself is still not a type here and none of these is a
+// value; what the source writes is a spelling, and what it names is a member
+// filed under `@@dispose`, which no identifier and no string key can collide
+// with.
+//
+// The asynchronous half is accepted as a name and refused as a declaration:
+// `await using` suspends where its scope exits, so every path out of one
+// becomes a state the coroutine has to carry.
 
-class Handle {
-  constructor(private readonly name: string) {}
+class Latch {
+  open: boolean;
+
+  constructor() {
+    this.open = true;
+  }
 
   [Symbol.dispose](): void {
-    console.log("closed", this.name);
+    this.open = false;
+    console.log("latched");
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    this.open = false;
+    return Promise.resolve();
   }
 }
 
-console.log(new Handle("one") instanceof Handle);
+const latch = new Latch();
+console.log("open", latch.open);
+{
+  using held = latch;
+  console.log("held", held.open);
+}
+console.log("open", latch.open);

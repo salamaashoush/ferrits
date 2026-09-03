@@ -36,6 +36,7 @@ impl<'a> Builder<'a> {
             witnesses: std::collections::BTreeMap::new(),
             str_index_used: false,
             cleanups: Vec::new(),
+            last_using: None,
             strings: Vec::new(),
             string_index: HashMap::default(),
             used_rt: std::collections::BTreeSet::new(),

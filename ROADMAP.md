@@ -706,6 +706,12 @@ These are compile errors with a specific message, never silent divergence:
   merge sort of our own
 - `async function*` and `yield*`
 - regular expressions, `Symbol`, `Proxy`, `eval`
+- `await using`, `using` at the top level of a module, and `for (using x of
+  xs)`. `using` in a block or a function body is built and disposes at the end
+  of the scope holding it, in reverse declaration order and on the throwing
+  path as well as the normal one. The three above each name what to write
+  instead: an explicit `await`, a block, and the declaration moved into the
+  turn. `DisposableStack` and `AsyncDisposableStack` are declared and not built
 - `next(v)` sending a value into a generator, and `return v` out of one
 - cancelling a task, and any scope that owns its children
 - threads: every count is thread-local, and the encoding's negative half

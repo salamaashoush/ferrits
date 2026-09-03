@@ -67,9 +67,15 @@ struct SavedState<'a> {
 /// Leaving by falling off the end is the easy case. A return, a break or a
 /// continue also leaves, and each has to run any finally on the way out or it
 /// silently does not happen.
-#[derive(Clone, Copy)]
+pub(in crate::build) use stmt::is_using;
+
+#[derive(Clone)]
 enum Cleanup<'x> {
     Finally(&'x BlockStatement<'x>),
+    /// A `using` binding, disposed at every way out of the scope that declared
+    /// it. The stack is walked innermost first, which is the reverse
+    /// declaration order the specification asks for.
+    Dispose { local: LocalId, ty: Ty },
 }
 
 /// The runtime helpers one stepping loop is written against.
@@ -275,6 +281,10 @@ pub struct Builder<'a> {
     unwind_entry: Vec<BlockId>,
     /// Handler pops and finally blocks owed by the enclosing `try`s.
     cleanups: Vec<Cleanup<'a>>,
+    /// The local a `using` declaration just bound, for `scoped` to open its
+    /// scope over. Set where the declaration is built and taken there, so the
+    /// two halves need no second walk to find each other.
+    last_using: Option<(LocalId, Ty)>,
     /// How many elements of an array the emitted inspection walks before it
     /// stops and counts the rest.
     ///

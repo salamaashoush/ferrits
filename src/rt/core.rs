@@ -38,6 +38,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // binds and what lets a program see that a string was thrown. It builds
     // the tag, so a program that reaches it builds an `unknown`.
     rt("ts_current_exc_unknown", "ptr", &[], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    // A `using` disposal that threw with an exception already in flight. Both
+    // sides are borrowed and what comes back is the one the scope leaves with.
+    rt("ts_suppress", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     // What a handler with no binding does instead of taking the value: see
     // `ts_discard_exc` in `except.c`.
     rt("ts_discard_exc", "void", &[], Flag::NOUNWIND),

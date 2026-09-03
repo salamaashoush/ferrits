@@ -389,9 +389,7 @@ impl<'a> Builder<'a> {
 
         match body {
             LamBody::Block(fb) => {
-                for st in &fb.statements {
-                    self.stmt(st)?;
-                }
+                self.scoped(&fb.statements)?;
                 if lam.ret == Ty::Void {
                     self.terminate(Term::Return(None));
                 } else if crate::infer::check::voidable_ret(&lam.ret) {
@@ -413,9 +411,7 @@ impl<'a> Builder<'a> {
                 // `x => e` carries the expression directly; its value is the
                 // result.
                 ArrowFunctionBody::FunctionBody(fb) => {
-                    for st in &fb.statements {
-                        self.stmt(st)?;
-                    }
+                    self.scoped(&fb.statements)?;
                     if lam.ret == Ty::Void {
                         self.terminate(Term::Return(None));
                     } else if crate::infer::check::voidable_ret(&lam.ret) {
@@ -589,9 +585,7 @@ impl<'a> Builder<'a> {
             self.bind_pattern(&p.pattern, v, &ty, repr)?;
         }
 
-        for st in &fbody.statements {
-            self.stmt(st)?;
-        }
+        self.scoped(&fbody.statements)?;
         self.terminate(Term::Return(None));
         self.this_local = None;
         let _ = span;
