@@ -76,7 +76,28 @@ typedef struct TsPromise {
   // is node's unhandled rejection, which prints and exits non-zero rather than
   // being swallowed.
   int32_t handled;
+  // The count a `Promise.all` is waiting on, where this is one of its inputs.
+  // Borrowed and cleared where it settles, or by the group on its way out.
+  //
+  // It exists because that wait used to be a scan: every input looked at after
+  // every turn of the loop, and one input settles per turn, so a hundred
+  // thousand timers each resolving one of them was quadratic. Seven seconds
+  // against node's fifty milliseconds, and the whole of it was the rescan.
+  struct TsGroupWait *group;
 } TsPromise;
+
+/// What a `Promise.all` is still waiting for: how many of its inputs have not
+/// settled, and whether one of them rejected. Both are written by the settle
+/// rather than read by a scan.
+typedef struct TsGroupWait {
+  int64_t pending;
+  int32_t failed;
+  // The input that rejected, which is the first *in time* and not the lowest
+  // index: node answers the one that rejected first, and a pump can settle
+  // more than one, so a scan afterwards would answer whichever came earlier in
+  // the array. Borrowed; the array being waited on holds the reference.
+  TsPromise *bad;
+} TsGroupWait;
 
 struct TsTask {
   void (*resume)(void *);   // the body, re-entered at its dispatch switch
@@ -539,6 +560,14 @@ static void settle(TsPromise *p, int32_t state, uint64_t v, void *err,
   p->value = v;
   p->error = err;
   p->error_ops = err_ops;
+  if (p->group) {
+    p->group->pending--;
+    if (state == 2 && !p->group->failed) {
+      p->group->failed = 1;
+      p->group->bad = p;
+    }
+    p->group = NULL;
+  }
   for (int32_t i = 0; i < p->nwaiters; i++) {
     p->waiters[i]->waiting_on = NULL;
     ready_push(p->waiters[i]);
@@ -1834,7 +1863,51 @@ TsPromise *ts_promise_all(TsArray *ps) {
   // meantime did finish: the answer was the same and the side effects were
   // not. Nothing is allocated until the wait is over, so the raising path has
   // no output array to strand.
-  for (;;) {
+  //
+  // What each input is asked to report rather than looked at. The scan this
+  // replaces ran once per turn of the loop over every input, and one input
+  // settles per turn, so a hundred thousand timers each resolving one was
+  // quadratic: seven seconds against node's fifty milliseconds.
+  //
+  // An input another `Promise.all` is already waiting on keeps that one's
+  // count, and this falls back to the scan for the whole call rather than
+  // carrying two mechanisms at once. Two groups over one promise is legal and
+  // rare, and getting it wrong would be a wait that never ends.
+  TsGroupWait w = {0, 0, NULL};
+  int mine = 1;
+  for (int64_t i = 0; i < ps->len && mine; i++) {
+    TsPromise *p = ts_load_ptr(ps->data + i * 8);
+    if (!p->state && p->group) mine = 0;
+  }
+  if (mine) {
+    for (int64_t i = 0; i < ps->len; i++) {
+      TsPromise *p = ts_load_ptr(ps->data + i * 8);
+      // One that had already rejected before the call, where the lowest index
+      // is the answer: none of them rejected first in time.
+      if (p->state == 2 && !w.failed) {
+        w.failed = 1;
+        w.bad = p;
+      }
+      if (p->state) continue;
+      p->group = &w;
+      w.pending++;
+    }
+    while (!w.failed && w.pending > 0) {
+      if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
+          && !tsi_pool_outstanding(&lp->pool))
+        exit(13);
+      pump_once(1);
+    }
+    // Every claim given back before anything below can raise: `w` is this
+    // frame's, and an input still holding a pointer to it would write through
+    // a frame that has gone.
+    for (int64_t i = 0; i < ps->len; i++) {
+      TsPromise *p = ts_load_ptr(ps->data + i * 8);
+      if (p->group == &w) p->group = NULL;
+    }
+    if (w.bad) ts_await_value(w.bad);  // raises
+  }
+  while (!mine) {
     int64_t pending = 0, bad = -1;
     for (int64_t i = 0; i < ps->len; i++) {
       TsPromise *p = ts_load_ptr(ps->data + i * 8);
