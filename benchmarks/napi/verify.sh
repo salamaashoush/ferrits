@@ -74,6 +74,31 @@ else
   exit 1
 fi
 
+# The declarations one package away. napi-rs publishes the binary alone in a
+# platform package and generates the `.d.ts` into the family beside the
+# loader, so a `.node` named by its own path has nothing next to it and its
+# surface is in `@swc/core`.
+cache=${BUN_INSTALL_CACHE:-$HOME/.cache/.bun/install/cache}
+fam=$work/family
+mkdir -p "$fam/node_modules/@swc"
+famok=1
+for p in "@swc/core" "@swc/core-linux-x64-gnu"; do
+  src=$(ls -d "$cache/$p"@*/ 2>/dev/null | head -1)
+  [ -n "$src" ] || famok=0
+  [ -n "$src" ] && cp -r "$src." "$fam/node_modules/$p"
+done
+if [ "$famok" = 1 ]; then
+  printf 'import { getTargetTriple } from "@swc/core-linux-x64-gnu/swc.linux-x64-gnu.node";\nconsole.log(getTargetTriple());\n' > "$fam/p.ts"
+  if ./target/release/tsllvm --release "$fam/p.ts" -o "$fam/exe" > "$fam/err" 2>&1 \
+     && [ "$("$fam/exe")" = "$(uname -m)-unknown-linux-gnu" ]; then
+    echo "ok    an addon in a platform package finds its family's declarations"
+  else
+    echo "FAIL  the family's declarations were not found"; sed -n 1,3p "$fam/err"; exit 1
+  fi
+else
+  echo "skip  the family's declarations (@swc/core not on this machine)"
+fi
+
 # And two published addons, unmodified, where this machine has them. Skipped
 # rather than failed when it does not: they come from a package manager's cache
 # and nothing here installs one.
@@ -108,7 +133,6 @@ published() {
   fi
 }
 
-cache=${BUN_INSTALL_CACHE:-$HOME/.cache/.bun/install/cache}
 # `oxc-parser`'s declarations import `@oxc-project/types` for the AST, which is
 # a package of its own.
 types=$(ls -d "$cache"/@oxc-project/types@*/ 2>/dev/null | head -1)
