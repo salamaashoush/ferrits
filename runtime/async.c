@@ -193,6 +193,13 @@ typedef struct Timer {
   // owned by a value the caller released on the next line, so the callback ran
   // against freed captures the moment it closed over anything.
   void *cb;
+  // The same thing for a repeating action of this runtime's own rather than a
+  // program's. `fs.watchFile` is one: node polls a stat every interval and
+  // there is no descriptor for the poller to hold, so the loop's timer list is
+  // where it belongs. `ndrop` releases whatever `nctx` is a reference to.
+  void (*native)(void *ctx);
+  void *nctx;
+  void (*ndrop)(void *ctx);
   // Two timers with the same deadline fire in the order they were made, which
   // `due_ms` cannot say on its own: `setTimeout(f, 0)` twice in a row reads
   // the same clock twice. Node fires those in creation order, and the list
@@ -1275,6 +1282,9 @@ static void timer_free(Timer *t) {
     t->handle->timer = NULL;
     t->handle = NULL;
   }
+  if (t->ndrop) t->ndrop(t->nctx);
+  t->ndrop = NULL;
+  t->nctx = NULL;
   if (t->cb) ts_closure_drop(t->cb);
   tsi_als_release(t->ctx);
   ts_promise_drop(t->promise);
@@ -1342,7 +1352,9 @@ static int fire_one_timer(void) {
   TsAlsFrame *was_ctx = lp->als_cur;
   lp->als_cur = t->ctx;
   ts_promise_resolve(t->promise, 0);
-  if (t->cb) {
+  if (t->native) {
+    t->native(t->nctx);
+  } else if (t->cb) {
     TsClosureRef *c = t->cb;
     void (*f)(void *) = (void (*)(void *))c->code;
     f(c->env);
@@ -1913,6 +1925,44 @@ void ts_clear_timeout(void *p) {
   t->repeat_ms = 0;
   cur_loop()->ncancelled++;
   ts_promise_resolve(t->promise, 0);
+}
+
+// A repeating action of this runtime's own, on the loop's own timer list.
+//
+// The handle is the timer, which is safe to hold only because a repeating one
+// is freed nowhere but the cancel below: it re-arms itself otherwise. Whoever
+// cancels clears its own pointer on the next line, so the window in which a
+// pruned timer is still named is one in which nothing reads it.
+void *tsi_repeat_new(double ms, void (*fn)(void *), void (*drop)(void *),
+                     void *ctx) {
+  Timer *t = timer_new(ms);
+  t->native = fn;
+  t->ndrop = drop;
+  t->nctx = ctx;
+  t->repeat_ms = (!(ms >= 1.0) || ms > 2147483647.0) ? 1.0 : ms;
+  return t;
+}
+
+void tsi_repeat_cancel(void *h) {
+  Timer *t = h;
+  if (!t || t->cancelled) return;
+  t->cancelled = 1;
+  t->repeat_ms = 0;
+  cur_loop()->ncancelled++;
+  ts_promise_resolve(t->promise, 0);
+  // Released here rather than at the free. A cancelled timer is pruned only
+  // once it reaches the head of the heap, so a program that cancels one and
+  // then ends would hold what the timer captured until a prune that never
+  // comes.
+  if (t->ndrop) t->ndrop(t->nctx);
+  t->native = NULL;
+  t->ndrop = NULL;
+  t->nctx = NULL;
+}
+
+void tsi_repeat_ref(void *h, int32_t on) {
+  Timer *t = h;
+  if (t) t->refed = on ? 1 : 0;
 }
 
 // `unref` and `ref`. A timer that is not referenced still fires if the loop is

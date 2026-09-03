@@ -205,6 +205,27 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Whether a call's last argument is the callback node's overloads are
+    /// told apart by, which there is `typeof cb === "function"`.
+    ///
+    /// A function written at the call says so outright and a name says so
+    /// through what it was bound to. Nothing else is one, which is what makes
+    /// `watchFile(p, { interval: 30 })` the error node throws for rather than
+    /// a call with no listener.
+    pub(super) fn tail_is_callback(&self, c: &CallExpression<'a>) -> bool {
+        let Some(e) = c.arguments.last().and_then(|a| a.as_expression()) else {
+            return false;
+        };
+        match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+            Expression::Identifier(id) => self
+                .sym_of(id)
+                .and_then(|s| self.var_ty_of(s))
+                .is_some_and(|t| matches!(t.inner(), Ty::Fn(_))),
+            _ => false,
+        }
+    }
+
     pub(super) fn var_ty_of(&self, s: SymbolId) -> Option<&Ty> {
         if self.scope != 0 {
             if let Some(t) = self.a.scoped_var_ty.get(&(self.scope, s)) {

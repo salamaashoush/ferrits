@@ -973,3 +973,110 @@ pub fn callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.callback_reaction(promise, &value, cb, cx.span)?;
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
+
+/// `bigint: true`, refused by name rather than left out of the allowed list.
+///
+/// Node has it and this does not, and the reason is not that nobody wrote it:
+/// a `Stats` here carries the doubles node exposes, and node's bigint form is
+/// a second set of fields with `Ns` suffixes rather than the same ones read
+/// another way.
+fn no_bigint_stats<'a>(
+    b: &Builder<'a>,
+    e: &'a Expression<'a>,
+    what: &str,
+    span: Span,
+) -> R<()> {
+    let Expression::ObjectExpression(o) = e.without_parentheses() else { return Ok(()) };
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+        let Some(name) = p.key.static_name() else { continue };
+        if name == "bigint" {
+            return err(
+                b.file,
+                span,
+                format!(
+                    "`{what}` has no `bigint` option: a `Stats` here carries the \
+                     numbers node exposes, and node's bigint form is a second \
+                     set of fields rather than the same ones read another way"
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The listener both of these take, which is the same pair either way.
+fn stats_listener() -> Ty {
+    Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Stats, Ty::Stats], Ty::Void)))
+}
+
+/// `fs.watchFile(path[, options], listener)`.
+///
+/// The options sit between the path and the listener, which is node's shape
+/// and the one `crate::api::param_at` exists for. Written out at the call, so
+/// the interval reaches the runtime as a number and the two flags as what they
+/// are rather than as an object to walk.
+pub fn watch_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, "watchFile")?;
+    let Some(cbe) = cx.call.arguments.last().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`watchFile` needs a listener");
+    };
+    let (crv, ct, cr) = b.expr_as(cbe, &stats_listener(), Repr::F64)?;
+    let cb = b.materialise(crv, ct, cr);
+    let opts = (cx.call.arguments.len() > 2)
+        .then(|| arg_at(&cx, 1))
+        .flatten();
+    if let Some(o) = opts {
+        no_bigint_stats(b, o, "watchFile", cx.span)?;
+        b.reject_unknown_options(o, &["interval", "persistent"], "watchFile", cx.span)?;
+    }
+    // Node's own default is 5007 and not 5000, and the prime is the point: two
+    // watchers made at the same instant with the default do not settle onto
+    // one tick and stat together for ever.
+    let interval = b
+        .option_num(opts, "interval", cx.span)?
+        .unwrap_or(Operand::Const(Const::F64(5007f64.to_bits())));
+    let persistent = b
+        .option_as(opts, "persistent", &Ty::Bool, Repr::Int, cx.span)?
+        .unwrap_or(Operand::Const(Const::Bool(true)));
+    let rv = b.rt_call(
+        "ts_watch_file",
+        vec![path, interval, persistent, cb],
+        Ty::StatWatcher,
+        Repr::F64,
+    );
+    Ok((rv, Ty::StatWatcher, Repr::F64))
+}
+
+/// `fs.unwatchFile(path[, listener])`, which is the watcher's own `stop` where
+/// no listener is named.
+pub fn unwatch_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, "unwatchFile")?;
+    let cb = match arg_at(&cx, 1) {
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &stats_listener(), Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        // The absent listener as the null pointer rather than the `null`
+        // value: `Const::Null` is an object the runtime would read as a
+        // listener that is there, so `unwatchFile(path)` took nothing off and
+        // stopped nothing.
+        None => Operand::Const(Const::Undef),
+    };
+    let call = b.rt_call("ts_unwatch_file", vec![path, cb], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+/// `ref` and `unref` on the watcher, which answer the receiver as node's do.
+pub fn watcher<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let helper = if cx.name() == "ref" {
+        "ts_statwatcher_ref"
+    } else {
+        "ts_statwatcher_unref"
+    };
+    let call = b.rt_call(helper, vec![recv.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), Ty::StatWatcher, cx.repr))
+}

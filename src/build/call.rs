@@ -332,11 +332,22 @@ impl<'a> Builder<'a> {
         reprs: &[Repr],
     ) -> R<Vec<Operand>> {
         let mut out = Vec::new();
+        // The same shift `crate::api::param_at` describes, decided here off
+        // the type `infer` already gave the last argument rather than off its
+        // shape: by this point every argument has one.
+        let tail_fn = c
+            .arguments
+            .last()
+            .and_then(|a| a.as_expression())
+            .is_some_and(|e| matches!(self.node_ty(e.node_id()).inner(), Ty::Fn(_)));
+        let given = c.arguments.len();
         for (i, arg) in c.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else {
                 return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
             };
-            let want = params.get(i).cloned().unwrap_or(Ty::Void);
+            let want = crate::api::param_at(params, given, i, tail_fn)
+                .cloned()
+                .unwrap_or(Ty::Void);
             let wr = reprs.get(i).copied().unwrap_or(Repr::F64);
             let (rv, t, r) = self.expr_as(e, &want, wr)?;
             let o = self.materialise(rv, t.clone(), r);

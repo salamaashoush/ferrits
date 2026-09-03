@@ -322,6 +322,13 @@ pub enum Ty {
     /// completion on the loop thread like any other value a pool thread's work
     /// produces.
     Stats,
+    /// What `fs.watchFile` answers: a path, the stat its last poll saw, and
+    /// the repeating timer that takes the next one.
+    ///
+    /// Node's own is a poll and not a notification, so this carries no
+    /// descriptor: `uv_fs_poll` has none for a poller to hold, which is why
+    /// node documents a change as reported up to `interval` late.
+    StatWatcher,
     /// One entry of a directory: its name, the directory it was found in, and
     /// the kind `readdir` reported with it. What `readdirSync` answers under
     /// `withFileTypes`.
@@ -1236,6 +1243,7 @@ impl Ty {
             | Ty::Stdio
             | Ty::Date
             | Ty::Stats
+            | Ty::StatWatcher
             | Ty::Dirent
             | Ty::ChildProcess
             | Ty::PerfEntry
@@ -1379,6 +1387,7 @@ impl std::fmt::Display for Ty {
             Ty::Controller => f.write_str("AbortController"),
             Ty::Signal => f.write_str("AbortSignal"),
             Ty::Stats => f.write_str("Stats"),
+            Ty::StatWatcher => f.write_str("StatWatcher"),
             Ty::Dirent => f.write_str("Dirent"),
             Ty::PerfEntry => f.write_str("PerformanceEntry"),
             Ty::ChildProcess => f.write_str("ChildProcess"),
@@ -1561,6 +1570,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Stdio, Some("WriteStream.prototype"), ("ts_stdio_dup", "ts_stdio_drop"), "@ts_elem_stdio"),
     b(Ty::Date, Some("Date.prototype"), ("ts_date_dup", "ts_date_drop"), "@ts_elem_date"),
     b(Ty::Stats, Some("Stats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),
+    b(Ty::StatWatcher, Some("StatWatcher.prototype"), ("ts_statwatcher_dup", "ts_statwatcher_drop"), "@ts_elem_statwatcher"),
     b(Ty::Dirent, Some("Dirent.prototype"), ("ts_dirent_dup", "ts_dirent_drop"), "@ts_elem_dirent"),
     b(Ty::PerfEntry, Some("PerformanceEntry.prototype"), ("ts_perf_entry_dup", "ts_perf_entry_drop"), "@ts_elem_perf_entry"),
     b(Ty::ChildProcess, Some("ChildProcess.prototype"), ("ts_child_dup", "ts_child_drop"), "@ts_elem_child"),

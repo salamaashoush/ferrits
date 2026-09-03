@@ -14,6 +14,7 @@
 #include "async.h"
 #include "buffer.h"
 #include "collections.h"
+#include "emitter.h"
 #include "except.h"
 #include "fs.h"
 #include "pool.h"
@@ -4205,4 +4206,208 @@ double ts_write_sync(double fd, TsArray *from, double offset, double length,
     fs_throw(errno, "write", FS_BARE, "", NULL);
   }
   return (double)n;
+}
+
+// ---------------------------------------------------------- `fs.watchFile`
+//
+// A stat every interval rather than a notification, which is node's own shape
+// and not a shortcut around one. `uv_fs_poll` has no descriptor for a poller
+// to hold, and that is why node documents this one as reporting a change up to
+// `interval` late and `fs.watch` as the one to prefer. So it is a repeating
+// timer of the loop's own, and what it compares is the stat it took last time.
+//
+// One watcher per path however many listeners it has, because node keys them
+// that way: a second `watchFile` over a path joins the first, and
+// `unwatchFile` with no listener stops the lot.
+
+typedef struct TsStatWatcher {
+  int32_t rc;
+  int32_t kind;
+  // The live list, which is how a path finds the watcher it already has.
+  // Borrowed both ways: an entry takes itself off at its stop and at its free.
+  struct TsStatWatcher *next;
+  char *path;
+  // Borrowed. The timer holds a reference to this watcher, so a count that
+  // reached zero means the timer has already gone.
+  void *timer;
+  // What the previous poll saw. A path that is not there answers zeroes rather
+  // than nothing: node hands a listener a `Stats` either way, and the fields
+  // are what say which it was.
+  TsStats *last;
+  int32_t stopped;
+  TsListener *on_change;
+} TsStatWatcher;
+
+static TsStatWatcher *sw_live;
+
+void ts_statwatcher_dup(void *p) {
+  TsStatWatcher *w = p;
+  if (!w || w->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (w->rc < 0) rc_fail("dup of a StatWatcher whose count is already negative", w);
+  if (w->kind != TS_OBJ_STATWATCHER)
+    rc_fail("dup of a StatWatcher with a corrupt kind, probably already freed", w);
+#endif
+  w->rc++;
+}
+
+static void sw_unlink(TsStatWatcher *w) {
+  for (TsStatWatcher **at = &sw_live; *at; at = &(*at)->next) {
+    if (*at == w) {
+      *at = w->next;
+      w->next = NULL;
+      return;
+    }
+  }
+}
+
+void ts_statwatcher_drop(void *p) {
+  TsStatWatcher *w = p;
+  if (!w || w->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (w->rc < 0) rc_fail("drop of a StatWatcher whose count is already negative", w);
+  if (w->kind != TS_OBJ_STATWATCHER)
+    rc_fail("drop of a StatWatcher with a corrupt kind, probably already freed", w);
+#endif
+  if (--w->rc > 0) return;
+  sw_unlink(w);
+  tsi_listeners_free(&w->on_change);
+  if (w->last) ts_stats_drop(w->last);
+  free(w->path);
+  ts_free(w, (int64_t)sizeof(TsStatWatcher));
+}
+
+TS_ELEM_OPS(ts_elem_statwatcher, void, ts_statwatcher_dup, ts_statwatcher_drop);
+
+// What libuv compares, which is not every field it read. A plain read moves
+// `atime` and node fires for none of those, so `atime` is out; `blocks` and
+// `blksize` follow the size they are derived from and are out with it.
+// Comparing all fourteen made every read of a watched file an event.
+static int sw_same(const TsStats *a, const TsStats *b) {
+  static const int fields[] = {
+      TS_STAT_DEV,      TS_STAT_INO,      TS_STAT_MODE,        TS_STAT_NLINK,
+      TS_STAT_UID,      TS_STAT_GID,      TS_STAT_RDEV,        TS_STAT_SIZE,
+      TS_STAT_MTIME_MS, TS_STAT_CTIME_MS, TS_STAT_BIRTHTIME_MS};
+  for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
+    if (a->f[fields[i]] != b->f[fields[i]]) return 0;
+  }
+  return 1;
+}
+
+// The stat as node reports it, which for a path that is not there is a `Stats`
+// of zeroes rather than an error: the listener's two arguments are always a
+// pair of them.
+static TsStats *sw_stat(const char *path) {
+  struct stat st;
+  memset(&st, 0, sizeof st);
+  if (stat(path, &st) != 0) memset(&st, 0, sizeof st);
+  return stats_new(&st);
+}
+
+static void sw_poll(void *ctx) {
+  TsStatWatcher *w = ctx;
+  if (w->stopped) return;
+  TsStats *now = sw_stat(w->path);
+  if (sw_same(now, w->last)) {
+    ts_stats_drop(now);
+    return;
+  }
+  TsStats *was = w->last;
+  w->last = now;
+  // Borrowed by the listener, exactly as every other event's arguments are,
+  // and the one this call took over is let go once the walk is done.
+  void *args[2] = {now, was};
+  ts_statwatcher_dup(w);
+  tsi_emit(&w->on_change, args, 2);
+  ts_stats_drop(was);
+  ts_statwatcher_drop(w);
+}
+
+// A path that was not there when the watch began is node's one immediate
+// answer: `uv_fs_poll` reports that first failed stat rather than storing it,
+// so a listener hears once about a file that was missing all along and hears
+// nothing more until it appears. A path that was there says nothing until it
+// changes.
+static void sw_first(void *ctx) {
+  TsStatWatcher *w = ctx;
+  if (w->stopped) return;
+  void *args[2] = {w->last, w->last};
+  tsi_emit(&w->on_change, args, 2);
+}
+
+static void sw_release(void *ctx) { ts_statwatcher_drop(ctx); }
+
+void ts_statwatcher_stop(TsStatWatcher *w) {
+  if (!w || w->stopped) return;
+  w->stopped = 1;
+  sw_unlink(w);
+  void *t = w->timer;
+  w->timer = NULL;
+  // The cancel hands the timer's reference back, which may be the last one, so
+  // this call holds one of its own across it.
+  ts_statwatcher_dup(w);
+  tsi_repeat_cancel(t);
+  tsi_listeners_free(&w->on_change);
+  ts_statwatcher_drop(w);
+}
+
+void ts_statwatcher_ref(TsStatWatcher *w) {
+  if (w && w->timer) tsi_repeat_ref(w->timer, 1);
+}
+
+void ts_statwatcher_unref(TsStatWatcher *w) {
+  if (w && w->timer) tsi_repeat_ref(w->timer, 0);
+}
+
+void ts_statwatcher_on_change(void *w, void *cb, double mode,
+                              const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen(&((TsStatWatcher *)w)->on_change, cb, (int32_t)mode);
+}
+
+TsStatWatcher *ts_watch_file(TsString *path, double interval,
+                             int32_t persistent, void *cb) {
+  const char *p = ts_str_flatten(path);
+  for (TsStatWatcher *w = sw_live; w; w = w->next) {
+    if (strcmp(w->path, p) != 0) continue;
+    if (cb) tsi_listen(&w->on_change, cb, TS_LISTEN_ON);
+    ts_statwatcher_dup(w);
+    return w;
+  }
+  TsStatWatcher *w = ts_alloc((int64_t)sizeof(TsStatWatcher));
+  memset(w, 0, sizeof *w);
+  w->rc = 1;
+  w->kind = TS_OBJ_STATWATCHER;
+  w->path = strdup(p);
+  if (cb) tsi_listen(&w->on_change, cb, TS_LISTEN_ON);
+  struct stat st;
+  int missing = stat(p, &st) != 0;
+  w->last = sw_stat(p);
+  w->next = sw_live;
+  sw_live = w;
+  // The timer's own reference, given back where it is cancelled.
+  ts_statwatcher_dup(w);
+  w->timer = tsi_repeat_new(interval, sw_poll, sw_release, w);
+  if (!persistent) tsi_repeat_ref(w->timer, 0);
+  if (missing) {
+    ts_statwatcher_dup(w);
+    tsi_defer(sw_first, w, sw_release);
+  }
+  return w;
+}
+
+void ts_unwatch_file(TsString *path, void *cb) {
+  const char *p = ts_str_flatten(path);
+  for (TsStatWatcher *w = sw_live; w; w = w->next) {
+    if (strcmp(w->path, p) != 0) continue;
+    // Node takes the one listener off and leaves the watcher running where
+    // others are still on it; with no listener named it stops the watcher and
+    // every listener with it.
+    if (cb) {
+      tsi_listen(&w->on_change, cb, TS_LISTEN_OFF);
+      if (tsi_listening(w->on_change)) return;
+    }
+    ts_statwatcher_stop(w);
+    return;
+  }
 }

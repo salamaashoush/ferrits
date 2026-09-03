@@ -123,6 +123,7 @@ enum {
   TS_OBJ_PIPE_SRC = 0x7D,
   TS_OBJ_CHILD = 0x7E,
   TS_OBJ_CHILD_WAIT = 0x7F,
+  TS_OBJ_STATWATCHER = 0x80,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

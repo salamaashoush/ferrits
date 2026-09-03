@@ -93,6 +93,14 @@ events! {
     // A readline interface, which node makes an `EventEmitter`. `line` is the
     // one that carries a value; `close` fires when the input ends or the
     // program closes the interface, whichever comes first.
+    // `fs.watchFile`'s watcher, whose one event is the poll finding a
+    // difference. Both parameters are a `Stats`: a path that is not there
+    // stats as zeroes rather than as an error, so a listener always has two of
+    // them to compare.
+    args "StatWatcher.prototype" {
+        change(Stats, Stats) = "ts_statwatcher_on_change";
+    }
+
     args "Interface.prototype" {
         line(Str) = "ts_readline_on_line";
         close() = "ts_readline_on_close";

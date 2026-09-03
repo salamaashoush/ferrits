@@ -111,6 +111,17 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_stats_mode_is", "i32", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+
+    // `watchFile`'s watcher: the path, the interval, whether it keeps the loop
+    // up, and the listener the call was given.
+    rt("ts_watch_file", "ptr", &["ptr", "double", "i32", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_unwatch_file", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_statwatcher_stop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_statwatcher_ref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_statwatcher_unref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_statwatcher_on_change", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_statwatcher_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_statwatcher_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `Dirent`, which `readdir` answers under `withFileTypes`. The kind comes
     // back with the entry, so the questions read bits rather than a `stat`.
     rt("ts_dirent_name", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

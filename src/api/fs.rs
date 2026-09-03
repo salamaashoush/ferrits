@@ -145,12 +145,26 @@ members! {
         opt1 opendirSync(Str, Opts) -> Dir =
             Lower::Custom(crate::build::lower::fs::opendir);
 
-        // Declared and not built: each watches a path and delivers events for
-        // it, which needs the platform's own notification interface behind a
-        // surface nothing here has yet.
+        // Declared and not built: it watches a path and delivers an event per
+        // change, which needs the platform's own notification interface,
+        // `inotify` here and `kqueue` on Darwin, and node's own answer differs
+        // between the two. The pair below was grouped with it and is not that
+        // at all: node's `watchFile` is a stat every interval, which is why
+        // node documents this one as the one to prefer.
         fn watch(Str) -> Void = Lower::Todo;
-        fn watchFile(Str) -> Void = Lower::Todo;
-        fn unwatchFile(Str) -> Void = Lower::Todo;
+
+        // A stat every `interval`, compared with the one the last poll took.
+        // The listener is `(curr, prev)` and both are a `Stats` whatever
+        // happened: a path that is not there answers zeroes rather than an
+        // error, which is what makes a file appearing an event of its own.
+        opt2 watchFile(Str, Opts, (Fn(Stats, Stats) -> Void)) -> StatWatcher =
+            Lower::Custom(crate::build::lower::fs::watch_file);
+        // The same watcher named from the module rather than from the handle.
+        // Given a listener it takes that one off and leaves the watcher
+        // running for whatever else is on it; given none it stops the watcher
+        // and every listener with it.
+        opt1 unwatchFile(Str, (Fn(Stats, Stats) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::fs::unwatch_file);
 
         // macOS alone has this, and node refuses it everywhere else.
         fn lchmodSync(Str, Num) -> Void = Lower::Todo;
@@ -181,15 +195,14 @@ members! {
         // answers nothing. `src/build/lower/fs.rs` reads which off these
         // lines, so the declaration is the only place it is written.
         //
-        // **The options form of one of these is not declared.** Node puts the
-        // callback last, so `mkdir(p, opts, cb)` and `mkdir(p, cb)` are one
-        // name at two arities with the callback in two different positions,
-        // and a parameter list cannot say that. Where the options also change
+        // **The options form of one of these is not declared**, and the
+        // reason is no longer the arity. `crate::api::param_at` says how node
+        // puts the callback last, so `mkdir(p, opts, cb)` and `mkdir(p, cb)`
+        // are one line now; what still stops these is that the options change
         // what the value *is*, as `readdir`'s `withFileTypes` and
-        // `readFile`'s encoding do, the table has no way to spell the
-        // callback at all: it can say what a member answers as a rule and
-        // cannot say what a member's callback takes. `fs/promises` is the
-        // built way to ask for either.
+        // `readFile`'s encoding do, and the table can say what a member
+        // answers as a rule and cannot say what a member's callback takes.
+        // `fs/promises` is the built way to ask for either.
         fn readFile(Str, (Fn((Null<Error>), Buffer) -> Void)) -> Void =
             Lower::Custom(crate::build::lower::fs::callback);
         fn writeFile(Str, _, (Fn((Null<Error>)) -> Void)) -> Void =

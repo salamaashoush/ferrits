@@ -94,6 +94,15 @@ int32_t tsi_promise_ended(TsPromise *p);
 // happen on the loop rather than inside the call that asked for a line.
 void tsi_defer(void (*run)(void *), void *ctx, void (*drop)(void *));
 
+// A repeating action of this runtime's own, on the loop's own timer list.
+// `fs.watchFile` is what asks: node polls a stat every interval, so there is no
+// descriptor for the poller to hold. The handle is good until the cancel, a
+// repeating timer being freed nowhere else.
+void *tsi_repeat_new(double ms, void (*fn)(void *), void (*drop)(void *),
+                     void *ctx);
+void tsi_repeat_cancel(void *h);
+void tsi_repeat_ref(void *h, int32_t on);
+
 // Carrying on in C when a promise settles.
 //
 // `resume(ctx)` is entered by the scheduler once `p` has an outcome, in a turn

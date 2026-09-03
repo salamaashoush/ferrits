@@ -2073,6 +2073,12 @@ that nobody wrote down is the failure mode, not the approximation.
 
 ## Traps that have already cost a day
 
+- `Const::Null` is the `null` value and not a null pointer. A helper taking an
+  optional pointer wants `Const::Undef`, and passing the other one hands it an
+  object it reads as a thing that is there: `unwatchFile(path)` with no
+  listener took nothing off the list and so stopped no watcher, silently and
+  with the program then never ending. `src/build/lower/readline.rs` had already
+  paid for this one.
 - A typed array is not an array of slots. `ts_array_join` and everything shaped
   like it read one slot per element, which is eight bytes, and a view's element
   is its own width: sending a `Uint8Array` through one read eight bytes at a

@@ -2485,6 +2485,7 @@ impl<'a> Infer<'a> {
         }
         // A variadic member repeats its last parameter, which
         // is what lets one line describe any number of them.
+        let tail_fn = self.tail_is_callback(c);
         for (i, arg) in c.arguments.iter().enumerate() {
             // A spread stands for however many arguments it
             // holds, so only a variadic member can take one.
@@ -2515,7 +2516,9 @@ impl<'a> Infer<'a> {
                 // constraint is the helper's rather than the table's. A `_`
                 // parameter says the same thing one argument at a time, which
                 // is what `util.types.isDate` takes.
-                let want = sig.params.get(i).or_else(|| sig.params.last()).cloned();
+                let want = crate::api::param_at(&sig.params, n, i, tail_fn)
+                    .or_else(|| sig.params.last())
+                    .cloned();
                 let Some(want) = want.filter(|w| *w != Ty::Void) else {
                     self.tc_expr(e, None);
                     continue;
@@ -4062,9 +4065,10 @@ impl<'a> Infer<'a> {
                     // not only the check -- an expression nobody typed has no
                     // type on its node, so a module-level `const` it reads is
                     // never marked as captured and the builder cannot find it.
+                    let tail_fn = self.tail_is_callback(c);
                     for (i, arg) in c.arguments.iter().enumerate() {
                         let Some(e) = arg.as_expression() else { continue };
-                        match sg.params.get(i) {
+                        match crate::api::param_at(&sg.params, n, i, tail_fn) {
                             // A `_` parameter is the table saying it has
                             // nothing true to write in that position, and the
                             // member's own lowering is what reads it. The

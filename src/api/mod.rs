@@ -173,6 +173,27 @@ pub struct Sig {
     pub variadic: bool,
 }
 
+/// Which parameter an argument answers to.
+///
+/// Positional, but for the one shape node has that a parameter list cannot
+/// say. Node puts the callback last, so `(path, options, callback)` is also
+/// `(path, callback)` and the slot that goes is the options one in the middle.
+/// `fs.watchFile`, `fs.readFile` and `child_process.exec` are all that shape,
+/// and declaring the short form on its own is why `interval`, `encoding` and
+/// `cwd` could not be passed to any of them.
+///
+/// What says which of the two was written is the last argument being a
+/// function, which is `typeof cb === "function"` in node's own overload and is
+/// as decidable here. Only that last argument moves: everything ahead of it is
+/// still at the position it was declared in.
+pub fn param_at(params: &[Ty], given: usize, i: usize, tail_is_fn: bool) -> Option<&Ty> {
+    let short = given > 0 && given < params.len();
+    if tail_is_fn && short && i + 1 == given && matches!(params.last(), Some(Ty::Fn(_))) {
+        return params.last();
+    }
+    params.get(i)
+}
+
 /// What a member's result is allowed to depend on when the receiver cannot
 /// say what it is.
 ///
@@ -456,6 +477,7 @@ macro_rules! t {
     ($r:expr, Void) => { Ty::Void };
     ($r:expr, Never) => { Ty::Never };
     ($r:expr, Stats) => { Ty::Stats };
+    ($r:expr, StatWatcher) => { Ty::StatWatcher };
     ($r:expr, Dirent) => { Ty::Dirent };
     ($r:expr, PerfEntry) => { Ty::PerfEntry };
     ($r:expr, ChildProcess) => { Ty::ChildProcess };
@@ -694,6 +716,7 @@ const fn min_of(kind: &str, params: &[&str]) -> usize {
         b"opt0" => 0,
         b"opt1" => 1,
         b"opt2" => 2,
+        b"opt3" => 3,
         b"prop" => 0,
         _ => params.len(),
     }
@@ -766,6 +789,7 @@ mod reflect;
 mod regexp;
 mod set;
 mod dir;
+mod statwatcher;
 mod dirent;
 pub mod stats;
 mod stdio;
@@ -844,6 +868,7 @@ static TABLES: &[&[Member]] = &[
     set::MEMBERS,
     stats::MEMBERS,
     dir::MEMBERS,
+    statwatcher::MEMBERS,
     dirent::MEMBERS,
     stdio::MEMBERS,
     stream::MEMBERS,
