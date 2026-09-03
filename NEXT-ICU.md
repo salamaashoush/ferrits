@@ -194,28 +194,35 @@ transition data for *every* IANA zone. There is nothing to slice: a program
 that touches `ZonedDateTime` can carry the whole database and not notice.
 That, and the offsets calculator above, is why this half goes first.
 
-**It also means no static library, for this half at least.** The shape of
-`TimezonePeriods` decides it: a zero-trie from zone name to an entry, a list of
-periods per zone that is *enumerated chronologically* rather than a rule set,
-and a deduplicated table of 99 unique offset pairs indexed by a `u8`. That is a
-sorted array and a binary search. The compiler is Rust, so it can depend on
-`icu_time` directly and **emit** the table into the program as constant data,
-the way `src/regex/` emits a matcher, and the runtime stays C with a lookup in
-it. Linking `icu_capi` as a staticlib is the other route and is not needed to
-answer this question.
+**The precision is not enough for `ZonedDateTime`, and that is measured.**
+`ZoneNameTimestamp` is *quarter-hours* since the epoch and says so itself: "As
+this type is only used for time zone name resolution, it does not store a
+full-precision timestamp internally". Its `epoch_seconds` carries a fixup table
+for exactly nine historical transitions that do not land on a quarter hour.
 
-**Verify the precision before building on it.** `ZoneNameTimestamp` is
-*quarter-hours* since the epoch and its own documentation says so: "As this
-type is only used for time zone name resolution, it does not store a
-full-precision timestamp internally", and `epoch_seconds` carries a hardcoded
-fixup for nine historical transitions that do not land on a quarter hour. Most
-real transitions are on the boundary and the fixups are presumably the rest,
-but that is an inference and `ZonedDateTime` needs the exact instant: node
-answers a transition to the second and a program can see the difference across
-one. **Diff ICU4X's transitions against `/usr/share/zoneinfo` for every zone
-before choosing it.** If it is lossy, the fallback is reading TZif directly,
-RFC 8536, pinned to node's `process.versions.tz`, which is a reader and a
-binary search and no dependency at all.
+The IANA database has rather more than nine. Counted from
+`/usr/share/zoneinfo` with `zdump -V`, tzdata 2026c:
+
+```
+all transitions   221085    off a quarter hour   963
+1970 and later    210894    off a quarter hour   185
+```
+
+`America/Goose_Bay` changed at one minute past the hour through the 1980s and
+`Africa/Monrovia` has a transition at 00:44:30 in 1972. Rounded to a quarter
+hour, a program asking for the offset an hour either side of one of those gets
+a different answer here than in node, silently, which is the failure the
+contract exists to refuse.
+
+**So the tz half does not use ICU4X.** Read TZif directly: RFC 8536,
+`/usr/share/zoneinfo`, pinned to node's `process.versions.tz`. It is a header,
+a sorted transition array, a type table and a POSIX rule string for beyond the
+last transition, and the lookup is a binary search. No dependency, exact, and
+`runtime/` stays C.
+
+That decouples the two halves entirely: **Temporal can be finished without the
+ICU decision at all**, and `Intl` picks up ICU4X on its own schedule.
+(`Intl.DateTimeFormat`'s `timeZone` option then reads the same TZif tables.)
 
 `decimal`, `plurals` and `list` are the same story at every locale, so
 `NumberFormat`, `PluralRules` and `ListFormat` need no slicing either.

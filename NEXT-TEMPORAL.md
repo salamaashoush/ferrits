@@ -121,6 +121,14 @@ the version has to be pinned to node's for the output to be node's. This
 machine has tzdata 2026c and node 26.8.1 reports `process.versions.tz` as
 2026c, which is a coincidence of an up-to-date box rather than a rule.
 
+**Read TZif, not ICU4X.** That was measured rather than assumed and
+`NEXT-ICU.md` carries the numbers: ICU4X holds zone timestamps to a quarter
+hour because its table exists for name resolution, and 963 of the IANA
+database's 221,085 transitions do not land on one, 185 of them since 1970.
+`America/Goose_Bay` changed at a minute past the hour through the 1980s. So
+this half needs no ICU4X and no locale data, and Temporal can be finished
+before any of that is decided.
+
 What a `ZonedDateTime` needs from it is narrow: the offset in effect at an
 instant, the transition list around a wall-clock time, and the disambiguation
 a repeated or skipped hour needs (`compatible`, `earlier`, `later`, `reject`).
