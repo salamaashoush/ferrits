@@ -163,6 +163,84 @@ not pin is a build nobody else can repeat. A connection string in
 `tsconfig.json` could be an opt-in later; it is not the default and never the
 only source.
 
+## The slice, built
+
+`runtime/pg.c` is the protocol, `src/api/pg.rs` the surface, `src/rt/pg.rs` the
+helpers and `src/build/lower/pg.rs` the binds and the field reads.
+`examples/sql/hello.ts` runs and `benchmarks/postgres/run.sh` starts its own
+postgres in docker, loads a hundred thousand rows and prints this:
+
+    engine       select all    point get   check
+                     ns/row       us/row
+    floor                90            -   check:7499925000 100000
+    libpq                95         17.0   check:7499925000 100000
+    tsllvm               92         16.3   check:7499925000 100000
+    bun                 122         22.1   check:7499925000 100000
+
+**Two nanoseconds a row above a client that builds nothing**, while building a
+record per row with its fields at offsets the compiler chose. That is 1.33
+times bun on the read and 1.36 on the point get, and the read number is not
+going to improve because 90 of the 92 belongs to postgres and the socket. The
+prediction this file made before any of it was written was "between 91 and
+127", which is what it did.
+
+Every column computes the same check value, which is what says they did the
+same work.
+
+### What is in it
+
+`new SQL("postgres://user:pass@host:port/db")` connects, authenticates and is a
+`Ty::Sql`. `prepare` is `Parse` and `Describe` in one round trip, so the
+parameter and result types are known before the first `Bind`, and `run`, `get`
+and `all` are the members `node:sqlite` has under the same names. A `SELECT`
+whose column list is written out is a record the compiler laid out and
+`ts_pg_pin_columns` holds the prediction against what postgres named, once, for
+the reason `ts_sqlite_pin_columns` exists.
+
+SCRAM-SHA-256 works and is the only password method: `runtime/crypto.c` already
+had HMAC-SHA-256 and PBKDF2 out of the vendored BoringSSL, so it is forty lines
+rather than a dependency. MD5 is refused by name, being broken and not the
+default since postgres 14.
+
+**The result format is chosen per column**, which is a Bind field rather than a
+connection setting. `int2`, `int4`, `int8`, `oid`, `float4`, `float8` and
+`bool` are asked for binary and decoded straight out of the socket buffer.
+Everything else is asked for text, which is what postgres would have printed,
+so a `numeric` and a `timestamptz` arrive as their own digits and reading a row
+needs no table of every type postgres has.
+
+**A parameter goes over as text, always.** Postgres casts it from the type it
+declared for that position, which `Describe` already read; a binary parameter
+would have to match that type's wire form exactly. The saving would be a few
+bytes on the way out.
+
+**A field of the current row is a pointer into the read buffer.** That is what
+makes a read a load rather than a copy, and it is why nothing may hold one
+across a step: the compaction in `fill` moves what has not been read yet, and
+the row before this one is not that.
+
+### What the slice does not have, in the order it is worth having
+
+**Pipelining**, which is the whole of the win this file measured: 13.10
+microseconds a row against 1.91. Every call here is one round trip, so `run` in
+a loop is the 13.10. It is an API question as much as a protocol one.
+
+**Async.** Every member is synchronous and runs on its caller, which is what
+`node:sqlite` is too. `tsi_loop_watch` and `tsi_promise_settle_*` are what an
+asynchronous one would sit on and `runtime/dgram.c` is the shape.
+
+**TLS**, which is one 8-byte `SSLRequest` before the handshake `runtime/tls.c`
+already does.
+
+**The compile-time checking**, which is `libpg_query` for syntax and a binder
+here for names, against the schema a program's own source carries. Until it
+exists a column is the five-member union and `typeof` is what narrows it, which
+is what `benchmarks/postgres/bench.ts` writes.
+
+**The tagged template.** `sql` is the reason the API is worth having and it is
+the next thing after the checking, because the two are one mechanism: the
+static strings are the statement and the substitutions are the parameters.
+
 ## What a first slice is, and what it has to answer
 
 Connect, authenticate, run one extended-query statement, read the rows binary,

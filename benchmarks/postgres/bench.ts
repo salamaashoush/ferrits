@@ -1,0 +1,38 @@
+// A hundred thousand rows out of postgres, against the wire underneath it.
+//
+// The floor column is the point of this one. `floor.c` speaks the same
+// protocol, walks the same message framing and builds nothing at all, so it is
+// what the transport and the server cost together and no client can go below
+// it. What the row column adds to that is one record per row with its fields
+// at offsets the compiler chose, which is the whole of what this compiler does
+// differently: postgres names every result column in its `RowDescription` and
+// a `SELECT` whose column list is written in the source has those names before
+// the program runs, so a field read is a load rather than a hash lookup.
+import { SQL } from "tsllvm:sql";
+
+const url = process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe";
+const db = new SQL(url);
+const N = 100000;
+const R = 20;
+
+// Twenty passes rather than one: a pass over a hundred thousand rows is about
+// nine milliseconds and `Date.now()` ticks in whole ones.
+const all = db.prepare("SELECT id, name, v FROM t");
+let rows = all.all();
+let t = Date.now();
+for (let r = 0; r < R; r++) rows = all.all();
+console.log("pg_all:" + (Date.now() - t));
+
+// A point read, which is a round trip and an index lookup and almost nothing
+// else: what it measures is how much a client puts in front of the socket.
+const get = db.prepare("SELECT name, v FROM t WHERE id = $1");
+for (let w = 0; w < 20000; w++) get.get(w % N);
+t = Date.now();
+let acc = 0;
+for (let i = 0; i < N; i++) {
+  const r = get.get(i);
+  if (r !== undefined && typeof r.v === "number") acc = acc + r.v;
+}
+console.log("pg_get:" + (Date.now() - t));
+console.log("check:" + acc + " " + rows.length);
+db.close();

@@ -1,0 +1,61 @@
+// postgres, over the protocol rather than over libpq.
+//
+// Not under `examples/conformance/` and not in `test.sh`'s lists, for the
+// reason `examples/gfx/` is not: it needs something the gate cannot have, and
+// here that is a server. `benchmarks/postgres/run.sh` starts one in docker and
+// is where this is exercised.
+//
+//   docker run -d --name pg -e POSTGRES_HOST_AUTH_METHOD=trust \
+//     -e POSTGRES_DB=probe -p 55433:5432 postgres:17-alpine
+//   ./target/release/tsllvm run examples/sql/hello.ts
+//
+// What to look at is the row. `SELECT id, name, v` has its column list written
+// out, so the row is a record this compiler laid out and each field is a load
+// at an offset it chose; `SELECT *` answers a hash table instead, which is what
+// every other client answers for every statement there is. Measured on a
+// hundred thousand rows, that is 92 nanoseconds a row against a floor of 90 for
+// a client that builds nothing at all, and 122 for bun's.
+import { SQL } from "tsllvm:sql";
+
+const db = new SQL(process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe");
+
+db.exec("DROP TABLE IF EXISTS people");
+db.exec(`
+  CREATE TABLE people (
+    id integer PRIMARY KEY,
+    name text NOT NULL,
+    score double precision NOT NULL,
+    note text
+  )
+`);
+
+// A parameter's type is known where it is bound, so each of these is one
+// `ts_pg_bind_*` call and nothing between them. Every parameter goes over as
+// text and postgres casts it from the type it declared for that position,
+// which `Describe` read at `prepare`.
+const add = db.prepare("INSERT INTO people (id, name, score, note) VALUES ($1, $2, $3, $4)");
+console.log(add.run(1, "ada", 99.5, "first"));
+console.log(add.run(2, "grace", 98, null));
+console.log(add.run(3, "alan", 97.25, null));
+
+// A laid-out row: `id`, `name` and `score` are at offsets the compiler chose
+// and `ts_pg_pin_columns` held the prediction against what postgres named,
+// once, at `prepare`.
+for (const row of db.prepare("SELECT id, name, score FROM people ORDER BY id").all()) {
+  console.log(row.id, row.name, row.score);
+}
+
+// A parameter, and the row that answers or does not.
+const one = db.prepare("SELECT name, note FROM people WHERE id = $1");
+console.log(one.get(2));
+console.log(one.get(99));
+
+// A statement whose column list this could not read answers a hash table, and
+// what each cell is comes from the type postgres declared for that column
+// rather than from a guess about the bytes.
+console.log(db.prepare("SELECT * FROM people WHERE id = 1").get());
+
+console.log(db.prepare("UPDATE people SET score = score + 1 WHERE id > $1").run(1));
+
+db.exec("DROP TABLE people");
+db.close();

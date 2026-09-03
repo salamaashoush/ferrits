@@ -27,14 +27,16 @@ own `CREATE TABLE` carries, and `sqlcheck/` is the sqlite it prepares them
 with. What is left of it is the second schema source, a `.sql` file named in
 `tsconfig.json`.
 
-`NEXT-POSTGRES.md` is a brief with its measurements and no code, and the
-measurements are the point: a client that builds nothing costs 87 nanoseconds a
-row where bun costs 127, so a `SELECT` has almost no room in it, and pipelining
-takes a hundred thousand inserts from 13.1 microseconds a row to 1.91. The win
-is round trips. It decides protocol v3 on this project's own socket rather than
-libpq, `libpg_query` for syntax and a binder written here for names, and a
-tagged template under `tsllvm:sql` so the statement and its parameters are both
-known while compiling.
+`NEXT-POSTGRES.md` is postgres, and the measurements are the point of it: a
+client that builds nothing costs 90 nanoseconds a row where bun costs 122, so a
+`SELECT` has almost no room in it, and pipelining takes a hundred thousand
+inserts from 13.10 microseconds a row to 1.91. The win is round trips. A slice
+is built: `runtime/pg.c` is protocol v3 on this project's own socket rather
+than libpq, with SCRAM-SHA-256, `Parse`/`Describe` at `prepare` and a laid-out
+row, and it reads at 92 against that floor of 90. What is left is pipelining,
+async, TLS, the compile-time checking through `libpg_query` and a binder
+written here, and the tagged template under `tsllvm:sql` that the last two are
+one mechanism with.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
