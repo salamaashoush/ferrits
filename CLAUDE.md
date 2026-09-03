@@ -31,13 +31,16 @@ with. What is left of it is the second schema source, a `.sql` file named in
 client that builds nothing costs 90 nanoseconds a row where bun costs 122, so a
 `SELECT` has almost no room in it, and pipelining takes a hundred thousand
 inserts from 13.10 microseconds a row to 1.91. The win is round trips. `runtime/pg.c` is protocol v3
-on this project's own socket rather than libpq, with SCRAM-SHA-256,
-`Parse`/`Describe` at `prepare`, a laid-out row that reads at 98 against that
-floor of 92, and `runMany`, which is the pipeline: 1.9 microseconds a row
-against 12.8 for the same inserts one at a time and 6.3 for bun's fastest. What
-is left is async, TLS, the compile-time checking through `libpg_query` and a
-binder written here, and the tagged template under `tsllvm:sql` that the last
-two are one mechanism with.
+on this project's own socket rather than libpq: TLS with libpq's own
+`sslmode` words, SCRAM-SHA-256, `Parse`/`Describe` at `prepare`, and a
+laid-out row that reads at 101 nanoseconds against a floor of 91.
+``sql`SELECT ... ${x}` `` is bun's spelling and is prepared once for the whole
+program, `${sql(obj)}` and `${sql(xs)}` are bun's two fragments, `begin` is a
+transaction with the rollback on a landing pad, and the three ways rows go in
+are 13.1, 1.9 and 0.27 microseconds a row: one at a time, `runMany` pipelined,
+and `copy`. What is left is asynchrony, which everything else waits behind, a
+pool, and the compile-time checking through `libpg_query` and a binder written
+here.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
