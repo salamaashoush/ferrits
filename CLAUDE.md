@@ -8,9 +8,11 @@ a general `EventEmitter`, and the type-system frontier Hono's source reaches.
 Crypto and the protocols over it had a file and no longer need one: what it
 decided is in `ROADMAP.md` under "The crypto and protocol decisions" and its
 traps are in that file's trap list. `NEXT-TUI.md` introduced the `tsllvm:`
-namespace below, and `NEXT-GFX.md` is the newest area: raylib, rlgl and raygui
-bound whole, where the binding is **generated** from the C headers rather than
-written, and where the generator is the file to change.
+namespace below, and `NEXT-GFX.md` is raylib, rlgl and raygui bound whole,
+where the binding is **generated** from the C headers rather than written and
+the generator is the file to change. `NEXT-TEMPORAL.md` is the newest area and
+the one that introduced a global backed by a library: what it decided about the
+ISO calendar, and what the time zone database under `ZonedDateTime` would take.
 
 `NEXT-EXTEND.md` is a research brief rather than a built area: SQL checked
 while compiling, the way sqlx does it, and what a program may add to a surface
@@ -147,6 +149,27 @@ where a suite is a tree of closures and a run is a walk over it.
 project's, and it carries the prefix because node's does: `require("test")` is
 `MODULE_NOT_FOUND`, so the bare name stays a program's own. `PREFIX_ONLY` is
 where that asymmetry is written down, and `module.isBuiltin` reads it.
+
+**A surface that is a global rather than a module** is the same file plus a row
+in `GLOBAL_LIBRARIES`, which maps the global's name to it. `Temporal` is the
+one: node has it as a global and no program imports it, so the loader adds the
+module to any file whose *unresolved* references name it, and `module_of`,
+`namespace_of` and `class_value` fall back to it through one `namespace_file`
+helper on each of the checker's and the builder's sides.
+
+It gets no specifier at all. `Temporal` is ECMAScript's name rather than this
+project's, so a `tsllvm:temporal` would be claiming one of the standard's
+names under a prefix that means the opposite, and it would be a second spelling
+for a thing node has one of. The dependency is filed under a key no program can
+write, and a program that binds the name shadows the global as it does for
+every other global here.
+
+The library is the surface and the table is what has been decided and not
+built: `namespace_of` asks the module for a name first and falls through to
+`src/api/` for one it does not export, so `Temporal.ZonedDateTime` still
+answers `is declared and not built yet`. That fall-through is at the namespace
+level and does not reach an instance member, so a class the library exports
+carries its whole surface or the rest reads as undeclared.
 
 **A new builtin type** that carries no type of its own, which is most of them,
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its

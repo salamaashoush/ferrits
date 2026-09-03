@@ -127,6 +127,22 @@ impl Unit<'_> {
     }
 
     pub fn display(&self) -> String {
+        // A file this binary unpacked itself is named by what a program calls
+        // it rather than by where the unpacking put it: nothing can be done
+        // with `~/.cache/tsllvm/runtime/<hash>/lib/temporal/index.ts`, and it
+        // is a different path on every machine and after every rebuild.
+        if let Ok(rel) = self.path.strip_prefix(crate::runtime_dir()) {
+            let rel = rel.to_string_lossy();
+            if let Some((name, _)) = crate::api::LIBRARIES.iter().find(|(_, p)| *p == rel) {
+                return (*name).to_string();
+            }
+            if let Some((name, _)) =
+                crate::api::GLOBAL_LIBRARIES.iter().find(|(_, p)| *p == rel)
+            {
+                return format!("the `{name}` global");
+            }
+            return rel.to_string();
+        }
         let cwd = std::env::current_dir().unwrap_or_default();
         match self.path.strip_prefix(&cwd) {
             Ok(p) => p.display().to_string(),

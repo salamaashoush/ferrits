@@ -58,27 +58,33 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 319  built
- 142  declared and refused by name
-  10  refused, and not in the API table at all
- 307  on a type that does not exist here
-  30  known to the checker, no probe could call them
+ 482  built
+ 121  declared and refused by name
+  13  refused, and not in the API table at all
+ 154  on a type that does not exist here
+  38  known to the checker, no probe could call them
  808  members in all
 
 ES2026    16 of 16 built
-ES2027     3 of 258 built
+ES2027   166 of 258 built
 ```
 
 **All seven ES2026 proposals are finished**: `Math.sumPrecise`,
 `Error.isError`, all six base64 and hex members, both upsert pairs,
 `Iterator.concat`, JSON source text access, and `Array.fromAsync`.
 
-**Three of the ES2027 four are finished**: `Atomics.pause`, which is the only
-member of that surface needing no threads, Explicit Resource Management, which
-is the language feature among the eleven, and Joint Iteration. Temporal is the
-one left: only its statics are declared, eight of the nine classes being built
-by one, and `es/LEDGER.md` counts its instance members as waiting on an absent
-type rather than as missing ones.
+**All four ES2027 proposals are built or nearly so**: `Atomics.pause`, which is
+the only member of that surface needing no threads, Explicit Resource
+Management, Joint Iteration, and Temporal, which is 163 of its 243 members.
+What is left of Temporal is `ZonedDateTime`, which is 51 of them and waits on
+the IANA time zone database, and the `toLocaleString` on each class, which
+waits on `Intl`. `NEXT-TEMPORAL.md` is the area file and says what the database
+would take.
+
+Temporal is a `lib/` module reached by the global rather than nine builtin
+types: `GLOBAL_LIBRARIES` in `src/api/mod.rs` lets a global resolve to a
+library module, and a library class is an ordinary program class with no
+`ty::BUILTINS` row and no `t!`, `Display` or `mir::rc_managed` arm.
 
 `using` used to be worse than missing. It parsed as an ordinary binding and
 compiled as one, so the declaration succeeded and the disposal never ran; it
@@ -208,32 +214,24 @@ number the grammar does not admit is a `SyntaxError` naming itself.
 The reviver's third argument, which carries `source`, is the other half of the
 same proposal and waits on the reviver, which `src/api/json.rs` refuses by name.
 
-**5. Temporal.** 243 members, of which the statics are declared. Large, not
-blocked, and **not nine builtin types**: that was one route stated as the only
-one. Measured, a plain TypeScript class carries the whole shape here, statics
-that construct, getters, methods answering new instances, a `Now` as a
-namespace object and `BigInt` nanoseconds, running byte-identically to node
-with no `ty::BUILTINS` row and no `t!`, `Display` or `mir::rc_managed` arm at
-all, because a `lib/` class is an ordinary program class. `CLAUDE.md`'s own
-rule points there: `lib/` is right wherever the surface is a data structure
-rather than a syscall, and Temporal is arithmetic over an epoch.
+**5. Temporal, which is built but for one class.** 163 of 243 members, and not
+nine builtin types: that was one route stated as the only one. A plain
+TypeScript class carries the whole shape here, statics that construct, getters,
+methods answering new instances and `BigInt` nanoseconds, so `lib/temporal/` is
+five files and the surface costs no row and no arm at all.
 
-One thing is genuinely in the way and it is one mechanism rather than nine
-types. `LIBRARIES` is reached only from an `import` specifier in
-`src/loader.rs`, nothing is auto-loaded, and node's `Temporal` is a global.
-`ns_imports` will not serve, mapping a symbol to a surface *name* rather than
-to a file. So a global has to be able to resolve to a library module, which is
-plumbing any future global-backed library would use too.
+What was in the way was one mechanism. `LIBRARIES` is reached only from an
+`import` specifier and node's `Temporal` is a global, so `GLOBAL_LIBRARIES`
+maps the name to the file: the loader adds the module to any file whose
+unresolved references name it, and three name walks fall back to it through one
+`namespace_file` helper on each side. There is no importable spelling, because
+`Temporal` is ECMAScript's name and not this project's.
 
-The time zone database is smaller than it looks. Of 256 members
-`ZonedDateTime` is 54 and two of `Now`'s six are zoned; the other seven classes
-are 196 members of pure arithmetic needing no data at all, so an ISO-only
-Temporal is most of the surface with none of the database.
-
-Build in the order real programs reach for it: `Temporal.Now`, `Instant`,
-`PlainDate`, `Duration`, then the rest. Do not let it swallow a session. It
-probably wants an area file of its own, and this file saying so is not the same
-as starting one.
+`ZonedDateTime` is what is left, and it is the time zone database rather than
+the type: an instant, a calendar and a **time zone**, where a time zone is the
+offset at a moment, the transitions either side and the two readings a repeated
+hour has. `NEXT-TEMPORAL.md` carries what that would take and the four calendar
+rules that were measured rather than guessed.
 
 **6. `Float16Array`, which is built and was the last ES2025 straggler.** Not a
 type after all: every typed array here is `Ty::TypedArray(Prim)` and a width is
