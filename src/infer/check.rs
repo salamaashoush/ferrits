@@ -626,6 +626,11 @@ impl<'a> Infer<'a> {
 
     fn compatible_inner(&self, got: &Ty, want: &Ty) -> bool {
         match (got, want) {
+            // `undefined` is assignable to `void` and not the other way round,
+            // which is TypeScript's own rule. A `Promise<void>` settles with
+            // exactly that value, so `resolve(undefined)` is what tsc accepts
+            // beside `resolve()`, and only the second used to compile here.
+            (Ty::Undef, Ty::Void) => true,
             // A `Buffer` is a `Uint8Array`, which is what node's own
             // declaration says and what makes `writeFile(p, buf)` compile.
             // Nothing goes the other way: a `Uint8Array` has no `readUInt32BE`
@@ -800,7 +805,14 @@ impl<'a> Infer<'a> {
             (Ty::Promise(a), Ty::Promise(b)) if **a == Ty::Never || **b == Ty::Never => true,
             (Ty::Promise(a), Ty::Promise(b)) => self.compatible(a, b),
             (Ty::Fn(a), Ty::Fn(b)) => {
-                a.params.len() <= b.params.len()
+                // The source's *required* parameters, not all of them: one
+                // with more than the target has is assignable where the extra
+                // ones are optional, which is TypeScript's own rule.
+                // `Promise<void>`'s `resolve` is exactly that shape, and
+                // `new Promise<void>((done) => setTimeout(done, 5))` is the
+                // call that showed it: `done` takes an optional value and the
+                // position wants a `() => void`.
+                a.min_args <= b.params.len()
                     // Either way round, which is what TypeScript does for a
                     // member declared as a method: `cleanup?(ctx: C<T>)` and
                     // `cleanup?(ctx: C<U>)` are one type there, and the

@@ -242,14 +242,24 @@ impl<'a> Infer<'a> {
                 self.type_params.pop();
                 self.type_params.pop();
                 self.file = save_file;
-                let ret = super::decl::unwrap_async(declared, f.r#async);
+                // What it hands over, off the return type it declared, which
+                // is the same question `decl.rs` asks of every generator that
+                // is not generic. Hardcoding `Ty::Void` here made an
+                // instantiated `AsyncGenerator<T>` hand over nothing:
+                // `for await (const x of g("tick"))` bound `x` to a `void`.
+                let yields = self.yields_of(&declared, f, m.span);
+                let ret = if f.generator {
+                    Ty::Void
+                } else {
+                    super::decl::unwrap_async(declared, f.r#async)
+                };
                 let n = mparams.len();
                 let sig = FnSig {
                     min_args: super::decl::required_args(&f.params),
                     rest: f.params.rest.is_some(),
                     is_async: f.r#async,
                     is_generator: f.generator,
-                    yields: Ty::Void,
+                    yields,
                     ll_name: format!(
                         "@ts.{cname}.{}",
                         crate::infer::symbolic(&mangled)
@@ -539,6 +549,24 @@ impl<'a> Infer<'a> {
         }
         for p in g_params {
             if out.contains_key(&p.name) {
+                continue;
+            }
+            // Nothing to read it from, so what the declaration says a use
+            // that says nothing means. `TypeParam` has carried this since it
+            // was written and no caller asked for it, so
+            // `function f<T = void>(a?: number, v?: T)` called as `f(1)` was
+            // "cannot tell what `T` is" rather than `void`. That signature is
+            // node's own for `timers/promises.setTimeout`, and the default is
+            // why `await setTimeout(100)` is a `Promise<void>` there.
+            //
+            // Ahead of the constraint, which is a bound and not an answer:
+            // `<T extends string = "a">` is `"a"` where nothing says otherwise.
+            if let Some(def) = p.default {
+                let save = self.file;
+                self.file = g_file;
+                let t = self.resolve(def);
+                self.file = save;
+                out.insert(p.name.clone(), t);
                 continue;
             }
             // A parameter with a constraint and nothing to read it from is the
@@ -946,7 +974,14 @@ impl<'a> Infer<'a> {
         self.type_params.pop();
         self.file = save_file;
 
-        let ret = super::decl::unwrap_async(declared, g.decl.r#async);
+        // The same question, for a free function. A generator's `ret` is
+        // nothing and what a caller sees is built from `yields`.
+        let yields = self.yields_of(&declared, g.decl, g.decl.span);
+        let ret = if g.decl.generator {
+            Ty::Void
+        } else {
+            super::decl::unwrap_async(declared, g.decl.r#async)
+        };
         let n = params.len();
         self.a.fns.insert(
             name.clone(),
@@ -955,7 +990,7 @@ impl<'a> Infer<'a> {
                 rest: g.decl.params.rest.is_some(),
                 is_async: g.decl.r#async,
                 is_generator: g.decl.generator,
-                yields: Ty::Void,
+                yields,
                 ll_name: format!("@ts.{name}"),
                 params,
                 ret,

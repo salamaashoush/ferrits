@@ -53,7 +53,11 @@ impl<'a> Builder<'a> {
     /// null print as themselves, and anything else is read out of the option
     /// first, which for a number means reading the box.
     fn log_one(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
-        if *ty == Ty::Undef {
+        // `void` prints as `undefined`, which is what it is at run time: the
+        // result of a call that answers nothing is the same value node prints
+        // for it. `console.log(f())` over a `void` function was refused where
+        // node prints `undefined` and tsc accepts the call.
+        if *ty == Ty::Undef || *ty == Ty::Void {
             return self.log_word("undefined");
         }
         if *ty == Ty::Null {
@@ -234,7 +238,7 @@ impl<'a> Builder<'a> {
             b.emit(StmtKind::Eval(rv));
         };
 
-        if *ty == Ty::Undef {
+        if *ty == Ty::Undef || *ty == Ty::Void {
             word(self, "undefined");
             return Ok(());
         }

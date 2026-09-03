@@ -4404,7 +4404,7 @@ impl<'a> Infer<'a> {
     /// `Ty::Void` for anything that is not a generator, which is what a
     /// signature carries when nothing yields: the field is read only where
     /// `is_generator` says to.
-    fn yields_of(&mut self, declared: &Ty, f: &Function<'a>, span: Span) -> Ty {
+    pub(super) fn yields_of(&mut self, declared: &Ty, f: &Function<'a>, span: Span) -> Ty {
         if !f.generator {
             return Ty::Void;
         }
