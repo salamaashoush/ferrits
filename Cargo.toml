@@ -3,12 +3,14 @@ name = "tsllvm"
 version = "0.1.0"
 edition = "2021"
 
-# One member, and it exists so that `unsafe_code = "forbid"` below can stay
-# exactly what it says. Preparing a program's SQL while compiling means calling
-# sqlite, and a `forbid` cannot be lifted by an `allow`; `sqlcheck` holds those
-# calls and links the same amalgamation a program links.
+# Two members, and they exist so that `unsafe_code = "forbid"` below can stay
+# exactly what it says. Checking a program's SQL while compiling means calling
+# sqlite and postgres's own parser, and a `forbid` cannot be lifted by an
+# `allow`; `sqlcheck` and `pgcheck` hold those calls, the first linking the
+# same amalgamation a program links and the second the parser postgres itself
+# is built from.
 [workspace]
-members = ["sqlcheck"]
+members = ["sqlcheck", "pgcheck"]
 
 [dependencies]
 oxc_allocator = "=0.147.0"
@@ -64,6 +66,12 @@ tokio = { version = "=1.53.1", features = ["rt-multi-thread"] }
 # compiles the program's copy with: an answer from a different build is not an
 # answer about the program that will run.
 sqlcheck = { path = "sqlcheck" }
+
+# postgres's own parser, so a statement written for postgres is checked by the
+# thing that will run it. There is no embeddable postgres the way there is an
+# embeddable sqlite, so this is the syntax half only: `pg_query_parse` resolves
+# no name at all, and the binder that does is `src/infer/pgsql.rs`.
+pgcheck = { path = "pgcheck" }
 
 # The compiler carries `runtime/` inside it, which is 18 MB of C, C++ and
 # assembly across 764 files, and 3.3 MB of it deflated. Pure Rust and no build

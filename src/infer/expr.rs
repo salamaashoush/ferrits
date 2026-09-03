@@ -2134,6 +2134,22 @@ impl<'a> Infer<'a> {
             frags.push(self.tc_sql_frag(e, quasis.get(i).map_or("", String::as_str)));
         }
         let sql = crate::api::pg::template_sql(&quasis, &frags);
+        // Held against postgres's own parser here rather than in
+        // `src/infer/pgsql.rs`, and it has to be here: a query's text is
+        // `$1` where the program wrote `${x}` and `(a, b) VALUES ($1, $2)`
+        // where it wrote `${sql(o)}`, so the statement does not exist until
+        // the substitutions have been typed. What the reader is shown is the
+        // whole template, the mapping from postgres's cursor back into the
+        // source being one a substitution breaks.
+        // Each quasi's own source, so postgres's cursor lands on the word it
+        // is about rather than on the whole query: `$1` is not text the
+        // program wrote, so the statement maps back one piece at a time.
+        let offsets = crate::api::pg::template_offsets(&quasis, &frags);
+        let parts: Vec<(usize, u32)> = offsets
+            .into_iter()
+            .zip(t.quasi.quasis.iter().map(|q| q.span.start))
+            .collect();
+        self.pg_syntax(self.file, &sql, t.span, &parts);
         let cell = Ty::Sum(self.intern_sum(crate::api::pg::output_members()));
         let row = match crate::api::sqlite::result_columns(&sql) {
             Some(names) => {

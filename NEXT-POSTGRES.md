@@ -570,12 +570,122 @@ than absent, so a program that writes it is told which member is missing.
   would run the program's own callbacks in the middle of a statement, which is
   a reentrancy every other member here refuses.
 
+## The syntax half of the compile-time checking, built
+
+**Every statement a program writes on a postgres connection is parsed by
+postgres's own parser while the program compiles, and what comes back for one
+postgres will not take is postgres's own message at postgres's own cursor.**
+`pgcheck/` is the crate, `src/infer/pgsql.rs` is the pass, and
+`examples/sql/refused/` is what pins it.
+
+    SELEC id, name FROM people WHERE id = ${id}
+    postgres: syntax error at or near "SELEC"
+
+That is a whole class of error moved off the round trip that discovers it in
+production, and it needs no schema, no server and no cache.
+
+### `libpg_query` is 56 units and no protobuf, which corrects this file
+
+The estimate above said 88 translation units and named `protobuf/` and
+`vendor/protobuf-c/` among them. Measured on 17-6.1.0: **56 units, 102,031
+lines of C and 94,682 of headers, 6 seconds at `-O2` serially and 1 with eight
+jobs**, where sqlite's amalgamation is 14. The protobuf half is not vendored at
+all. `pg_query_parse.c` defines `pg_query_parse_protobuf` beside the entry
+point this uses, and that one symbol is what drags in the generated
+`pg_query.pb-c.c` and `protobuf-c`, fourteen megabytes of C for a function
+nothing here calls. A four-line stub in `pgcheck.c` answering an empty buffer
+is the whole of what replaces them.
+
+`vendor/xxhash` is not needed either, that being the fingerprinting.
+
+### It is under `pgcheck/` and not `runtime/vendor/`
+
+`build.rs` packs every `.c` and `.h` under `runtime/` into the compiler binary,
+because `runtime/` is what a *program* links. This is what the *compiler*
+links, so 9.5 MB of postgres headers there would be nine megabytes inside every
+binary and every unpacked runtime that nothing ever reads. The release binary
+grew 39.7 MB to 41.1 with the parser linked in.
+
+### What it costs a compile
+
+    pg_query_parse of a SELECT with a WHERE and an ORDER BY   1.85 us
+    pg_query_parse of a four-column CREATE TABLE              2.10 us
+
+against sqlite's 1.33 to prepare and 23.4 to open a connection and apply a
+three-statement schema. A program with a hundred statements in it pays two
+tenths of a millisecond. The parser is opened on the first statement written
+for a postgres connection, so a program with none pays nothing.
+
+### A name is never an error here, and that is the difference from sqlite
+
+sqlite can say `no such table` because `new DatabaseSync(":memory:")` is a
+database the program provably creates. A postgres database is a server the
+program did not make and whose tables may be older than the source, so the same
+message would be a compile error about a program that runs, which is the one
+failure this feature could have that is worse than not having it.
+
+So this half reports syntax and nothing else. The binder that will read names
+and types out of the tree has to answer the same question, and the answer it
+will give is the one `src/infer/sql.rs` already gives everywhere it cannot
+speak: nothing at all, and the row stays what it was.
+
+### Which statements it can see, and where each is checked
+
+`exec` and `prepare` are read before the typecheck, where `src/infer/sql.rs`
+runs, because a syntax error is a fact about the text and needs no type. **A
+tagged template cannot be**, and that is not an oversight: a query's statement
+is `$1` where the program wrote `${x}` and `(a, b) VALUES ($1, $2)` where it
+wrote `${sql(o)}`, so the text does not exist until the substitutions have been
+typed. `tc_sql_template` calls the same checker on the statement it builds.
+
+**Postgres's cursor is mapped back through the quasi that holds it**, which is
+what makes the error point at the word rather than at the whole query.
+`api::pg::template_offsets` answers where each quasi begins in the statement,
+walking exactly as `template_sql` does so the two cannot disagree, and a unit
+test holds every fragment shape to it. The mapping is then checked against the
+source before it is used: a quasi with an escape in it is shorter cooked than
+written, and there the whole query is what the reader is shown.
+
+    SELECT id FROM people WHERE id = ${id} ORDR BY id
+                                            ^ here, past a bind
+    INSERT INTO people ${db(o)} RETURNIG id
+                                ^ here, past a column list
+    SELECT id FROM people WHERE id IN ${db(xs)} ORDR BY id
+                                                ^ here, past a fragment that
+                                                  took the `IN` back off
+
+### The pool's name comes from the import, and `DatabaseSync`'s does not
+
+`src/infer/sql.rs` takes the word `DatabaseSync` on trust. This does not:
+`SQL` is a name a program might well have of its own, and reporting postgres's
+opinion of somebody else's `exec("...")` would be an error about a program that
+runs. So the walk reads the local names `tsllvm:sql` was imported under, which
+covers `import { SQL }`, a rename, and `import * as pg`. A re-export through a
+file of the program's own is not found, and that is the safe direction: what is
+not found is not checked, which is what every statement had before.
+
+`new pg.SQL(url)` through a namespace import is refused by the checker as
+`` `SQL` is not a class``, and that is older than this and not about postgres:
+the same holds for `new DatabaseSync` reached that way.
+
+### How it is gated, which is a gate of its own
+
+`tsc` cannot resolve `tsllvm:sql` at all, so a probe importing it fails
+`types.sh`'s first check for a reason that says nothing about this compiler;
+and neither engine has the surface, so `conformance.sh` cannot run one either.
+`benchmarks/postgres/check.sh` is what does, and it needs no server: every
+refusal in `examples/sql/refused/` pinned to its own message, and every example
+under `examples/sql/` still compiling, which is the half that would catch a
+checker that refused everything. `just pg` runs it and `just ready` includes
+it, where `benchmarks/postgres/run.sh` cannot be.
+
 ### What the slice does not have, in the order it is worth having
 
-**The compile-time checking**, which is `libpg_query` for syntax and a binder
-here for names, against the schema a program's own source carries. Until it
-exists a column is the five-member union and `typeof` is what narrows it, which
-is what `benchmarks/postgres/bench.ts` writes.
+**The binder**, which is names and types out of the tree above against the
+schema the program's own source carries. Until it exists a column is the
+five-member union and `typeof` is what narrows it, which is what
+`benchmarks/postgres/bench.ts` writes, and a `SELECT *` answers node's hash
+table where a laid-out row was possible.
 
 **The rest of bun's `sql`**: `.values()` for rows as arrays, `sql.file`, and
 `LISTEN`/`NOTIFY`. `sql.unsafe(text, params)` is `db.prepare(text)` and is

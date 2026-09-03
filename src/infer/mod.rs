@@ -38,6 +38,7 @@ mod repr;
 mod bce;
 mod escape;
 mod closure;
+mod pgsql;
 mod sql;
 pub mod extend;
 mod fill;
@@ -1422,6 +1423,14 @@ pub struct Infer<'a> {
     /// errors held against each. See `Infer::deferring`.
     deferring_at: Option<(FileId, String)>,
     deferred_errs: HashMap<(FileId, String), Vec<Error>>,
+    /// postgres's own parser, opened on the first statement written for one
+    /// and kept for the rest of the compilation.
+    ///
+    /// Two layers of `Option` and both mean something: the outer is whether
+    /// this has been asked for at all, so a program with no postgres in it
+    /// never links a parser's worth of work into its compile, and the inner is
+    /// whether opening one answered.
+    pg: Option<Option<pgcheck::Parser>>,
     /// The pairs the assignability rule is already deciding.
     ///
     /// A layout that holds itself, which `CommandDef.subCommands` is, walks
@@ -1814,6 +1823,7 @@ fn analyze_once<'a>(
         lambda_n: 0,
         initializing: Vec::new(),
         a: Analysis::default(),
+        pg: None,
         errors: Vec::new(),
         cur_fn: None,
         cur_class: None,
@@ -2011,6 +2021,11 @@ fn analyze_once<'a>(
     // so that a program whose imports do not bind is told that first.
     inf.a.sql_bigints = inf.reads_bigints();
     inf.check_sql();
+    // The same for postgres, which is the syntax half only: what is linked
+    // there is postgres's own parser rather than postgres, and a parser
+    // resolves no name. `src/infer/pgsql.rs` says why a name is never an
+    // error there.
+    inf.check_pg();
 
     // Pass 0: prove which array accesses are in range. This is purely
     // syntactic, and it has to run first because whether `a[i]` has type `T`

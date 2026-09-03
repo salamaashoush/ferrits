@@ -169,6 +169,80 @@ pub fn template_sql(quasis: &[String], frags: &[Frag]) -> String {
     out
 }
 
+/// Where in the statement each quasi's own text begins.
+///
+/// The same walk `template_sql` makes, answering offsets rather than text, so
+/// the two cannot disagree about where a quasi landed. What reads it is the
+/// syntax check: postgres points at a character of the statement it was given,
+/// and a statement with `$1` in it where the program wrote `${x}` has no
+/// mapping back to the source unless the quasi that holds the character is
+/// known.
+pub fn template_offsets(quasis: &[String], frags: &[Frag]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(quasis.len());
+    let mut at = 0usize;
+    let mut n = 0usize;
+    for (i, q) in quasis.iter().enumerate() {
+        if i > 0 {
+            let before = at;
+            let _ = before;
+            at += substitution_len(&frags[i - 1], &mut n, quasis, i);
+        }
+        out.push(at);
+        at += q.len();
+    }
+    out
+}
+
+/// How many characters one substitution puts into the statement, and what it
+/// takes back off the text before it.
+///
+/// `IN` and `NOT IN` are the one place a fragment edits what the program
+/// wrote, so the length it contributes is negative in exactly that amount;
+/// this answers the net change to the offset of everything after it.
+fn substitution_len(f: &Frag, n: &mut usize, quasis: &[String], i: usize) -> usize {
+    let digits = |k: usize| k.to_string().len();
+    match f {
+        Frag::Bind => {
+            *n += 1;
+            1 + digits(*n)
+        }
+        Frag::Values(keys) => {
+            let mut len = 1 + keys.join(", ").len() + ") VALUES (".len() + 1;
+            for k in 0..keys.len() {
+                if k > 0 {
+                    len += 2;
+                }
+                *n += 1;
+                len += 1 + digits(*n);
+            }
+            len
+        }
+        Frag::Assign(keys) => {
+            let mut len = 0;
+            for (k, key) in keys.iter().enumerate() {
+                if k > 0 {
+                    len += 2;
+                }
+                *n += 1;
+                len += key.len() + " = $".len() + digits(*n);
+            }
+            len
+        }
+        // The `IN` the program wrote is taken back off, and so is the
+        // whitespace `trim_end` removed with it, so what this contributes is
+        // measured against the text that was there.
+        Frag::Any | Frag::NotAny => {
+            let before = &quasis[i - 1];
+            let kept = before.trim_end();
+            let cut = if matches!(f, Frag::NotAny) { "NOT IN".len() } else { "IN".len() };
+            let removed = before.len() - (kept.len() - cut);
+            *n += 1;
+            let op = if matches!(f, Frag::NotAny) { "<> ALL($" } else { "= ANY($" };
+            (op.len() + digits(*n) + 1).wrapping_sub(removed)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +282,48 @@ mod tests {
             template_sql(&q(&["SELECT * FROM t WHERE id NOT IN ", ""]), &[Frag::NotAny]),
             "SELECT * FROM t WHERE id <> ALL($1)"
         );
+    }
+
+    /// The offsets have to agree with the text, because a disagreement is a
+    /// syntax error pointed at the wrong character of the program's own
+    /// source. So this checks them the one way that cannot drift: every quasi
+    /// is where the offset says it is in the statement `template_sql` built.
+    #[test]
+    fn where_each_quasi_lands_in_the_statement() {
+        let cases: Vec<(Vec<String>, Vec<Frag>)> = vec![
+            (q(&["SELECT * FROM t WHERE id = ", " AND n = ", ""]), vec![Frag::Bind, Frag::Bind]),
+            (
+                q(&["INSERT INTO t ", " RETURNING id"]),
+                vec![Frag::Values(vec!["a".into(), "bb".into()])],
+            ),
+            (
+                q(&["UPDATE t SET ", " WHERE id = ", ""]),
+                vec![Frag::Assign(vec!["a".into(), "bb".into()]), Frag::Bind],
+            ),
+            (q(&["SELECT * FROM t WHERE id IN ", " ORDER BY id"]), vec![Frag::Any]),
+            (q(&["SELECT * FROM t WHERE id NOT IN ", " ORDER BY id"]), vec![Frag::NotAny]),
+        ];
+        for (quasis, frags) in cases {
+            let sql = template_sql(&quasis, &frags);
+            let offs = template_offsets(&quasis, &frags);
+            for (i, q) in quasis.iter().enumerate() {
+                let at = offs[i];
+                // The one place a fragment edits what the program wrote is
+                // the `IN` before it, so the quasi that precedes one is held
+                // to what survives rather than to what was written.
+                let mut want = q.trim_end();
+                match frags.get(i) {
+                    Some(Frag::NotAny) => want = want[..want.len() - "NOT IN".len()].trim_end(),
+                    Some(Frag::Any) => want = want[..want.len() - "IN".len()].trim_end(),
+                    _ => {}
+                }
+                assert!(
+                    sql.get(at..at + want.len()) == Some(want),
+                    "quasi {i} of `{sql}` is not at {at}: {:?}",
+                    sql.get(at..)
+                );
+            }
+        }
     }
 
     #[test]

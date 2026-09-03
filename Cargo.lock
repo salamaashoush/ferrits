@@ -3066,6 +3066,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pgcheck"
+version = "0.1.0"
+
+[[package]]
 name = "phf"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4992,6 +4996,7 @@ dependencies = [
  "oxc_semantic",
  "oxc_span",
  "oxc_syntax",
+ "pgcheck",
  "rustc-hash",
  "serde_json",
  "sqlcheck",
