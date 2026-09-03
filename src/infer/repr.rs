@@ -87,10 +87,19 @@ impl<'a> Infer<'a> {
     /// back holds doubles whatever the fixpoint decided.
     fn demote_for_snapshot(&mut self, t: &Ty) {
         let holds_num = match t.inner() {
-            // A generator carries its values as raw bits read back as a
-            // double, exactly as a promise does, so a number that came out of
-            // one is a double whatever the rest of the program decided.
-            Ty::Set(e) | Ty::Iter(e) | Ty::Gen(e) | Ty::AsyncGen(e) => e.is_num(),
+            // An `AsyncGen` carries its values through a promise, which a
+            // program's own `resolve` hands a `double` to, so a number that
+            // came out of one is a double whatever the rest of the program
+            // decided. A `Set`, a `Map` and an iterator are the runtime's own
+            // containers and it writes doubles into them.
+            //
+            // A synchronous generator is neither. `ts_gen_yield` takes an
+            // `i64` and `ts_gen_value` answers one, and the runtime never
+            // looks at the bits: both ends are this compiler's, so the
+            // fixpoint decides the element the way it decides an array's.
+            // Forcing the double here made every integer loop over a generator
+            // convert on the way out, and `(s + v) % n` a call to `fmod`.
+            Ty::Set(e) | Ty::Iter(e) | Ty::AsyncGen(e) => e.is_num(),
             Ty::Map(k, v) => k.is_num() || v.is_num(),
             Ty::Dict(v) => v.is_num(),
             _ => false,
