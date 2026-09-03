@@ -95,7 +95,15 @@ pub fn template<'a>(
             None => return err(b.file, t.span, "this query has an escape with no cooked form"),
         }
     }
-    let sql = crate::api::pg::template_sql(&quasis);
+    // The same walk the checker made, and it has to reach the same statement:
+    // the row's field names come from that text and a disagreement would read
+    // one column under another's name. `api::pg::template_sql` is the one
+    // place either of them builds it.
+    let mut frags = Vec::with_capacity(t.quasi.expressions.len());
+    for (i, e) in t.quasi.expressions.iter().enumerate() {
+        frags.push(frag_of(b, e, quasis.get(i).map_or("", String::as_str)));
+    }
+    let sql = crate::api::pg::template_sql(&quasis, &frags);
     let text = Operand::Const(Const::Str(b.intern(&sql)));
     let rows_ty = b.node_ty(t.node_id());
     let Ty::Array(row) = rows_ty.inner().clone() else {
@@ -107,8 +115,16 @@ pub fn template<'a>(
 
     let reset = b.rt_call("ts_pg_bind_reset", vec![stmt.clone()], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(reset));
-    for e in &t.quasi.expressions {
-        bind(b, "a query", t.span, &stmt, e)?;
+    for (i, e) in t.quasi.expressions.iter().enumerate() {
+        match &frags[i] {
+            crate::api::pg::Frag::Bind => bind(b, "a query", t.span, &stmt, e)?,
+            crate::api::pg::Frag::Any | crate::api::pg::Frag::NotAny => {
+                bind_set(b, t.span, &stmt, e)?
+            }
+            crate::api::pg::Frag::Values(keys) | crate::api::pg::Frag::Assign(keys) => {
+                bind_fields(b, t.span, &stmt, e, &keys.clone())?
+            }
+        }
     }
     let run = b.rt_call("ts_pg_execute", vec![stmt.clone()], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(run));
@@ -138,6 +154,106 @@ pub fn template<'a>(
 
     b.start(done);
     Ok((RValue::Use(rows), rows_ty, Repr::F64))
+}
+
+/// What one `${...}` of a query becomes, read the way the checker read it.
+fn frag_of<'a>(b: &mut Builder<'a>, e: &'a Expression<'a>, before: &str) -> crate::api::pg::Frag {
+    use crate::api::pg::Frag;
+    let tail = crate::api::pg::tail_keyword(before);
+    let Some(inner) = fragment_arg(b, e) else { return Frag::Bind };
+    match b.node_ty(inner.node_id()).inner().clone() {
+        Ty::Shape(idx) => {
+            let keys = b.a.shapes.get(idx as usize).map(|s| s.keys.clone()).unwrap_or_default();
+            if tail == "SET" { Frag::Assign(keys) } else { Frag::Values(keys) }
+        }
+        Ty::Array(_) if tail == "NOT IN" => Frag::NotAny,
+        Ty::Array(_) => Frag::Any,
+        _ => Frag::Bind,
+    }
+}
+
+/// The argument of a `sql(x)` written inside a query.
+fn fragment_arg<'a>(b: &Builder<'a>, e: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
+    let Expression::CallExpression(c) = e.without_parentheses() else { return None };
+    let Expression::Identifier(id) = &c.callee else { return None };
+    if b.sym_of_ref(id).map(|s| b.var_ty(s)).as_ref().map(Ty::inner) != Some(&Ty::Sql) {
+        return None;
+    }
+    c.arguments.first().and_then(|a| a.as_expression())
+}
+
+/// An object fragment: one bind per property, in the order the text named
+/// them, which is the order the layout enumerates rather than the alphabetical
+/// one the fields are stored in.
+fn bind_fields<'a>(
+    b: &mut Builder<'a>,
+    span: Span,
+    stmt: &Operand,
+    e: &'a Expression<'a>,
+    keys: &[String],
+) -> R<()> {
+    let Some(inner) = fragment_arg(b, e) else {
+        return err(b.file, span, "a fragment is `sql(o)`");
+    };
+    let (rv, ty, repr) = b.expr(inner)?;
+    let o = b.materialise(rv, ty.clone(), repr);
+    let Ty::Shape(idx) = ty.inner().clone() else {
+        return err(b.file, span, "an object fragment needs a layout");
+    };
+    let Some(shape) = b.a.shapes.get(idx as usize).cloned() else {
+        return err(b.file, span, "an object fragment needs a layout");
+    };
+    let Some(base) = o.local() else {
+        return err(b.file, span, "an object fragment needs a local");
+    };
+    for key in keys {
+        let Some(at) = shape.fields.iter().position(|f| &f.name == key) else {
+            return err(b.file, span, format!("this object has no property `{key}`"));
+        };
+        let f = shape.fields[at].clone();
+        let load = RValue::Load(Place::Field {
+            base,
+            index: at as u32,
+            owner: FieldOwner::Shape(idx),
+        });
+        bind_value(b, "a fragment", span, stmt, load, f.ty, f.repr)?;
+    }
+    Ok(())
+}
+
+/// An array fragment, which crosses as one parameter rather than as a
+/// statement per length: postgres reads `{1,2,3}` for an array of any of the
+/// types this binds, so `= ANY($1)` is one plan whatever it holds.
+fn bind_set<'a>(
+    b: &mut Builder<'a>,
+    span: Span,
+    stmt: &Operand,
+    e: &'a Expression<'a>,
+) -> R<()> {
+    let Some(inner) = fragment_arg(b, e) else {
+        return err(b.file, span, "a fragment is `sql(xs)`");
+    };
+    let (rv, ty, repr) = b.expr(inner)?;
+    let Ty::Array(elem) = ty.inner().clone() else {
+        return err(b.file, span, format!("an `IN` fragment is an array, and this is a {ty}"));
+    };
+    let o = b.materialise(rv, ty, repr);
+    let helper = match elem.inner() {
+        Ty::Num | Ty::NumSet(_) => "ts_pg_bind_nums",
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "ts_pg_bind_texts",
+        other => {
+            return err(
+                b.file,
+                span,
+                format!("an `IN` fragment holds numbers or strings, and this holds {other}"),
+            )
+        }
+    };
+    let elem_repr = b.a.elem_repr(elem.inner());
+    let ints = Operand::Const(Const::Bool(elem_repr == Repr::Int));
+    let call = b.rt_call(helper, vec![stmt.clone(), o, ints], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok(())
 }
 
 /// `db.exec(sql)`, through the simple query protocol.

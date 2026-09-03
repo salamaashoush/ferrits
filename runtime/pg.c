@@ -827,6 +827,62 @@ void ts_pg_bind_text(void *p, TsString *v) {
 
 void ts_pg_bind_bool(void *p, int32_t v) { slot(p, v ? "t" : "f", 1); }
 
+// An array as one parameter, in postgres's own text form: `{1,2,3}` and
+// `{"a","b"}`. What that buys over the expansion bun writes is one statement:
+// `id = ANY($1)` has one plan whatever the array holds, where `id IN ($1, $2,
+// $3)` is a different statement for every length and a prepared one for none.
+void ts_pg_bind_nums(void *p, TsArray *v, int32_t ints) {
+  TsPgStatement *s = p;
+  if (s->pcount >= PG_MAX_PARAMS) fail("more parameters than this binds");
+  // Twenty-four characters holds any double this prints and any integer.
+  pgrow(s, (size_t)v->len * 26 + 3);
+  char *out = (char *)s->pbuf + s->plen;
+  int64_t w = 0;
+  out[w++] = '{';
+  for (int64_t i = 0; i < v->len; i++) {
+    if (i) out[w++] = ',';
+    double x = ints ? (double)((const int64_t *)(const void *)v->data)[i]
+                    : ((const double *)(const void *)v->data)[i];
+    w += tsi_num_to_buf(x, out + w);
+  }
+  out[w++] = '}';
+  s->poff[s->pcount] = (int32_t)s->plen;
+  s->psize[s->pcount] = (int32_t)w;
+  s->pcount++;
+  s->plen += (size_t)w;
+}
+
+void ts_pg_bind_texts(void *p, TsArray *v, int32_t ints) {
+  TsPgStatement *s = p;
+  (void)ints;
+  if (s->pcount >= PG_MAX_PARAMS) fail("more parameters than this binds");
+  TsString **items = (TsString **)(void *)v->data;
+  size_t want = 3;
+  for (int64_t i = 0; i < v->len; i++) want += (size_t)ts_str_bytes(items[i]) * 2 + 4;
+  pgrow(s, want);
+  char *out = (char *)s->pbuf + s->plen;
+  int64_t w = 0;
+  out[w++] = '{';
+  for (int64_t i = 0; i < v->len; i++) {
+    if (i) out[w++] = ',';
+    // Quoted always, because an element that is empty, holds a comma or a
+    // brace, or spells `NULL` is a different value unquoted.
+    out[w++] = '"';
+    const char *t = ts_str_flatten(items[i]);
+    int64_t n = ts_str_bytes(items[i]);
+    for (int64_t k = 0; k < n; k++) {
+      if (t[k] == '"' || t[k] == '\\') out[w++] = '\\';
+      out[w++] = t[k];
+    }
+    out[w++] = '"';
+  }
+  out[w++] = '}';
+  s->poff[s->pcount] = (int32_t)s->plen;
+  s->psize[s->pcount] = (int32_t)w;
+  s->pcount++;
+  s->plen += (size_t)w;
+}
+
 void ts_pg_bind_bytes(void *p, TsArray *v) {
   // `bytea`'s hex input, which is what postgres reads for a text-format
   // parameter of that type and is two characters a byte.

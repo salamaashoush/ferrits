@@ -57,6 +57,51 @@ pub fn row_ty(recv: &Ty) -> Ty {
     }
 }
 
+/// What one `${...}` of a query becomes.
+///
+/// A substitution is a value and never text, which is the whole safety
+/// argument; these are the four shapes where the *statement* still has to say
+/// something about it, and each keeps that property: what the program wrote
+/// goes over as a parameter and what this adds is a fixed number of characters
+/// the compiler chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Frag {
+    /// `$n`, which is every ordinary substitution.
+    Bind,
+    /// `(a, b) VALUES ($n, $n+1)` after an `INSERT INTO t`, which is bun's
+    /// `sql(obj)`. The names are the object's own and are known while
+    /// compiling, so the text is still a constant.
+    Values(Vec<String>),
+    /// `a = $n, b = $n+1` after a `SET`, which is the same helper in the shape
+    /// an `UPDATE` wants.
+    Assign(Vec<String>),
+    /// `= ANY($n)` in place of the `IN` that preceded it.
+    ///
+    /// bun writes `IN ($1, $2, $3)`, whose text grows with the array and is a
+    /// different statement for every length. `= ANY($1)` is one parameter, one
+    /// statement and one plan whatever the array holds, which is what lets the
+    /// prepared statement be kept.
+    Any,
+    /// The same for a `NOT IN`, which is `<> ALL($n)`.
+    NotAny,
+}
+
+/// The word a quasi ends on, which is what says what the `${...}` after it is.
+///
+/// Read from the text the program wrote rather than from the type, because
+/// `INSERT INTO t ${sql(o)}` and `UPDATE t SET ${sql(o)}` hand over the same
+/// object and want different halves of a statement. bun reads it the same way.
+pub fn tail_keyword(q: &str) -> &'static str {
+    let words: Vec<String> =
+        q.split_whitespace().rev().take(2).map(|w| w.to_ascii_uppercase()).collect();
+    match (words.first().map(String::as_str), words.get(1).map(String::as_str)) {
+        (Some("IN"), Some("NOT")) => "NOT IN",
+        (Some("IN"), _) => "IN",
+        (Some("SET"), _) => "SET",
+        _ => "",
+    }
+}
+
 /// The statement a tagged template writes, with its substitutions numbered.
 ///
 /// `sql`SELECT id FROM t WHERE id = ${x}`` is `SELECT id FROM t WHERE id = $1`
@@ -64,16 +109,115 @@ pub fn row_ty(recv: &Ty) -> Ty {
 /// static strings are the statement and the substitutions are the values,
 /// separated by the syntax rather than by a parser. A program cannot write an
 /// injection into one, because what it interpolates never reaches the text.
-pub fn template_sql(quasis: &[String]) -> String {
+pub fn template_sql(quasis: &[String], frags: &[Frag]) -> String {
     let mut out = String::new();
+    let mut n = 0usize;
     for (i, q) in quasis.iter().enumerate() {
         if i > 0 {
-            out.push('$');
-            out.push_str(&i.to_string());
+            match &frags[i - 1] {
+                Frag::Bind => {
+                    n += 1;
+                    out.push('$');
+                    out.push_str(&n.to_string());
+                }
+                Frag::Values(keys) => {
+                    out.push('(');
+                    out.push_str(&keys.join(", "));
+                    out.push_str(") VALUES (");
+                    for (k, _) in keys.iter().enumerate() {
+                        if k > 0 {
+                            out.push_str(", ");
+                        }
+                        n += 1;
+                        out.push('$');
+                        out.push_str(&n.to_string());
+                    }
+                    out.push(')');
+                }
+                Frag::Assign(keys) => {
+                    for (k, key) in keys.iter().enumerate() {
+                        if k > 0 {
+                            out.push_str(", ");
+                        }
+                        n += 1;
+                        out.push_str(key);
+                        out.push_str(" = $");
+                        out.push_str(&n.to_string());
+                    }
+                }
+                // The `IN` this replaces is the program's own and is taken
+                // back off the text before it: `id IN ${sql(xs)}` is
+                // `id = ANY($1)`, which is one statement whatever the array
+                // holds where the expansion bun writes is one per length.
+                Frag::Any | Frag::NotAny => {
+                    let keep = out.trim_end();
+                    let cut = match &frags[i - 1] {
+                        Frag::NotAny => "NOT IN".len(),
+                        _ => "IN".len(),
+                    };
+                    out.truncate(keep.len() - cut);
+                    n += 1;
+                    let op = if frags[i - 1] == Frag::NotAny { "<> ALL($" } else { "= ANY($" };
+                    out.push_str(op);
+                    out.push_str(&n.to_string());
+                    out.push(')');
+                }
+            }
         }
         out.push_str(q);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_string()).collect()
+    }
+
+    /// The two callers of `template_sql` are the checker and the builder, and
+    /// a statement they disagreed about would be a row read under the wrong
+    /// names. These are what say they cannot.
+    #[test]
+    fn what_a_substitution_becomes() {
+        assert_eq!(
+            template_sql(&q(&["SELECT * FROM t WHERE id = ", ""]), &[Frag::Bind]),
+            "SELECT * FROM t WHERE id = $1"
+        );
+        assert_eq!(
+            template_sql(
+                &q(&["INSERT INTO t ", ""]),
+                &[Frag::Values(vec!["a".into(), "b".into()])]
+            ),
+            "INSERT INTO t (a, b) VALUES ($1, $2)"
+        );
+        assert_eq!(
+            template_sql(
+                &q(&["UPDATE t SET ", " WHERE id = ", ""]),
+                &[Frag::Assign(vec!["a".into(), "b".into()]), Frag::Bind]
+            ),
+            "UPDATE t SET a = $1, b = $2 WHERE id = $3"
+        );
+        assert_eq!(
+            template_sql(&q(&["SELECT * FROM t WHERE id IN ", ""]), &[Frag::Any]),
+            "SELECT * FROM t WHERE id = ANY($1)"
+        );
+        assert_eq!(
+            template_sql(&q(&["SELECT * FROM t WHERE id NOT IN ", ""]), &[Frag::NotAny]),
+            "SELECT * FROM t WHERE id <> ALL($1)"
+        );
+    }
+
+    #[test]
+    fn which_word_the_text_ended_on() {
+        assert_eq!(tail_keyword("UPDATE t SET "), "SET");
+        assert_eq!(tail_keyword("SELECT * FROM t WHERE id IN "), "IN");
+        assert_eq!(tail_keyword("SELECT * FROM t WHERE id NOT IN "), "NOT IN");
+        assert_eq!(tail_keyword("INSERT INTO t "), "");
+        assert_eq!(tail_keyword(""), "");
+    }
 }
 
 fn prepared(r: &mut dyn Ret) -> Result<Ty, String> {

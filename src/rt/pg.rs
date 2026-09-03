@@ -39,6 +39,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_pg_bind_text", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_pg_bind_bool", "void", &["ptr", "i32"], Flag::NONE),
     rt("ts_pg_bind_bytes", "void", &["ptr", "ptr"], Flag::NONE),
+    // An array as one parameter, in postgres's own text form. `id = ANY($1)`
+    // is one statement whatever it holds, where the `IN ($1, $2, $3)` bun
+    // writes is a different one for every length.
+    rt("ts_pg_bind_nums", "void", &["ptr", "ptr", "i32"], Flag::NONE),
+    rt("ts_pg_bind_texts", "void", &["ptr", "ptr", "i32"], Flag::NONE),
 
     rt("ts_pg_execute", "void", &["ptr"], Flag::NONE),
     // The simple query protocol, for a text that takes no parameters and has

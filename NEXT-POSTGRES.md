@@ -334,6 +334,32 @@ negotiate TLS 1.3, `verify-full` refuses with `CERTIFICATE_VERIFY_FAILED`,
 `require` against a server with `ssl` off refuses by name, and `prefer` against
 the same server carries on in the clear.
 
+### `sql(obj)` and `sql(array)`, which are bun's and are better here
+
+Two places the *statement* still has to say something about a substitution, and
+both keep the property that what the program wrote goes over as a parameter:
+
+    db`INSERT INTO users ${db(user)}`     (id, name) VALUES ($1, $2)
+    db`UPDATE users SET ${db(patch)}`     name = $1, age = $2
+    db`... WHERE id IN ${db(xs)}`         ... WHERE id = ANY($1)
+    db`... WHERE id NOT IN ${db(xs)}`     ... WHERE id <> ALL($1)
+
+The object's properties are known while compiling, so the columns are, and the
+text is still a constant. Which of the first two it is comes from the word the
+preceding text ended on, `SET` or not, which is how bun reads it too.
+
+**The array is one parameter rather than an expansion, and that is the half
+this does better.** bun writes `IN ($1, $2, $3)`, whose text grows with the
+array: a different statement for every length, a plan for every length, and a
+prepared statement for none of them. `= ANY($1)` is one statement whatever the
+array holds, so the query keeps the cache above. The `IN` the program wrote is
+taken back off the text, which is the one place a fragment edits what was
+written.
+
+An array anywhere else is refused by name, because `${db(xs)}` in a value
+position says nothing about what it means, and the refusal points at
+`runMany` for the bulk insert it is usually reaching for.
+
 ### What the slice does not have, in the order it is worth having
 
 **Async.** Every member is synchronous and runs on its caller, which is what
@@ -345,9 +371,9 @@ here for names, against the schema a program's own source carries. Until it
 exists a column is the five-member union and `typeof` is what narrows it, which
 is what `benchmarks/postgres/bench.ts` writes.
 
-**Everything else of bun's `sql`**: `sql(obj)` expanding to an insert's
-columns, `sql(array)` for an `IN`, `sql.begin`, `.values()`, `sql.unsafe` and
-`sql.file`.
+**The rest of bun's `sql`**: `.values()` for rows as arrays, `sql.unsafe` for a
+statement built at run time, `sql.file`, a pool and `sql.reserve`, `LISTEN`
+and `NOTIFY`, and `COPY`.
 
 ## What a first slice is, and what it has to answer
 

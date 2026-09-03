@@ -2086,34 +2086,11 @@ impl<'a> Infer<'a> {
                 }
             }
         }
-        for e in &t.quasi.expressions {
-            let got = self.tc_expr(e, None);
-            let inner = got.inner().clone();
-            let ok = matches!(
-                inner,
-                Ty::Num
-                    | Ty::NumSet(_)
-                    | Ty::Bool
-                    | Ty::BoolLit(_)
-                    | Ty::Str
-                    | Ty::StrLit(_)
-                    | Ty::StrSet(_)
-                    | Ty::TypedArray(_)
-                    | Ty::Null
-                    | Ty::Undef
-                    | Ty::Error
-            );
-            if !ok {
-                let shown = self.a.show(&got).to_string();
-                self.err(
-                    e.span(),
-                    format!(
-                        "a query binds a number, a string, a boolean, bytes or nothing,                          and this is a {shown}"
-                    ),
-                );
-            }
+        let mut frags = Vec::with_capacity(t.quasi.expressions.len());
+        for (i, e) in t.quasi.expressions.iter().enumerate() {
+            frags.push(self.tc_sql_frag(e, quasis.get(i).map_or("", String::as_str)));
         }
-        let sql = crate::api::pg::template_sql(&quasis);
+        let sql = crate::api::pg::template_sql(&quasis, &frags);
         let cell = Ty::Sum(self.intern_sum(crate::api::pg::output_members()));
         let row = match crate::api::sqlite::result_columns(&sql) {
             Some(names) => {
@@ -2126,6 +2103,91 @@ impl<'a> Infer<'a> {
             None => Ty::Dict(Box::new(cell)),
         };
         Ty::Array(Box::new(row))
+    }
+
+    /// One `${...}` of a query: an ordinary value, or one of bun's fragments.
+    ///
+    /// `sql(obj)` and `sql(xs)` are the two the *statement* has to say
+    /// something about, and what it says is decided by the word the text
+    /// before them ended on. Everything else is a bind and the text says `$n`.
+    fn tc_sql_frag(&mut self, e: &'a Expression<'a>, before: &str) -> crate::api::pg::Frag {
+        use crate::api::pg::Frag;
+        let tail = crate::api::pg::tail_keyword(before);
+        if let Some(inner) = self.sql_fragment_arg(e) {
+            let got = self.tc_expr(inner, None);
+            let shown = self.a.show(&got).to_string();
+            match got.inner() {
+                Ty::Shape(idx) => {
+                    let keys = self.a.shapes[*idx as usize].keys.clone();
+                    if keys.is_empty() {
+                        self.err(e.span(), "this object has no properties to write");
+                        return Frag::Bind;
+                    }
+                    return if tail == "SET" { Frag::Assign(keys) } else { Frag::Values(keys) };
+                }
+                Ty::Array(_) if tail == "IN" => return Frag::Any,
+                Ty::Array(_) if tail == "NOT IN" => return Frag::NotAny,
+                Ty::Array(_) => {
+                    self.err(
+                        e.span(),
+                        "an array fragment goes after an `IN` or a `NOT IN`, which is what \
+                         says it is a set of values; a bulk insert is `stmt.runMany(rows)`",
+                    );
+                    return Frag::Bind;
+                }
+                _ => {
+                    self.err(
+                        e.span(),
+                        format!(
+                            "a fragment is an object, whose properties become the columns, \
+                             or an array after an `IN`; this is a {shown}"
+                        ),
+                    );
+                    return Frag::Bind;
+                }
+            }
+        }
+        let got = self.tc_expr(e, None);
+        let ok = matches!(
+            got.inner(),
+            Ty::Num
+                | Ty::NumSet(_)
+                | Ty::Bool
+                | Ty::BoolLit(_)
+                | Ty::Str
+                | Ty::StrLit(_)
+                | Ty::StrSet(_)
+                | Ty::TypedArray(_)
+                | Ty::Null
+                | Ty::Undef
+                | Ty::Error
+        );
+        if !ok {
+            let shown = self.a.show(&got).to_string();
+            self.err(
+                e.span(),
+                format!(
+                    "a query binds a number, a string, a boolean, bytes or nothing, and \
+                     this is a {shown}. An object or an array is a fragment and goes \
+                     through the connection: `${{sql(o)}}`"
+                ),
+            );
+        }
+        Frag::Bind
+    }
+
+    /// The argument of a `sql(x)` written inside a query, where that is what
+    /// the expression is.
+    pub(super) fn sql_fragment_arg(
+        &self,
+        e: &'a Expression<'a>,
+    ) -> Option<&'a Expression<'a>> {
+        let Expression::CallExpression(c) = e.without_parentheses() else { return None };
+        let Expression::Identifier(id) = &c.callee else { return None };
+        if self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner) != Some(&Ty::Sql) {
+            return None;
+        }
+        c.arguments.first().and_then(|a| a.as_expression())
     }
 
     /// The enum an expression names.

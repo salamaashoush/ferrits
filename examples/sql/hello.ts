@@ -88,6 +88,15 @@ for (const row of db`SELECT id, name FROM people WHERE id = ${wanted}`) {
 const dodgy = "1; DROP TABLE people";
 console.log(db`SELECT count(*) AS n FROM people WHERE name = ${dodgy}`);
 
+// bun's `sql(obj)` and `sql(array)`, which are the two places the *statement*
+// still has to say something about a substitution. The object's properties are
+// known while compiling, so the columns are, and an array goes over as one
+// parameter: `id = ANY($1)` is one statement whatever it holds where the
+// `IN ($1, $2, $3)` bun writes is a different one for every length.
+db`INSERT INTO people ${db({ id: 7, name: "edsger", score: 93, note: null })}`;
+db`UPDATE people SET ${db({ score: 94 })} WHERE id = ${7}`;
+console.log(db`SELECT id, name, score FROM people WHERE id IN ${db([1, 7])} ORDER BY id`);
+
 const more: [number, string, number, string | null][] = [
   [4, "edsger", 96, "queued"],
   [5, "barbara", 95, null],
