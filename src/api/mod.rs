@@ -827,6 +827,7 @@ mod dirent;
 pub mod stats;
 mod stdio;
 mod stream;
+mod stream_promises;
 mod string;
 mod string_decoder;
 mod symbol;
@@ -909,6 +910,7 @@ static TABLES: &[&[Member]] = &[
     dirent::MEMBERS,
     stdio::MEMBERS,
     stream::MEMBERS,
+    stream_promises::MEMBERS,
     string::MEMBERS,
     string_decoder::MEMBERS,
     symbol::MEMBERS,
@@ -987,6 +989,10 @@ pub static MODULES: &[&str] = &[
     "ffi",
     "sqlite",
     "stream",
+    // The promise half of `node:stream`, whose two members answer the outcome
+    // rather than the destination: a different member and not a wrapper, which
+    // `src/api/stream_promises.rs` says why.
+    "stream/promises",
     // Every class the standard's stream layer has is already a global here, so
     // this specifier is the whole of what was missing. `MODULE_CLASSES` is
     // what says which, and the five node also exports and this compiler has

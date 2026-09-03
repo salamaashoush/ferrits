@@ -677,6 +677,19 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       now reads. `examples/conformance/immediates.ts` holds all of it against
       node and bun, and nothing in it races a timer: node's answer for that one
       depends on how long the module body took and is not the same twice
+- [x] BN. `node:stream/promises`, whose `pipeline` answers the outcome. The
+      callback form answers the destination, so that a program may go on
+      listening to it, and this one answers a promise that resolves where the
+      source ran out and the sink took everything and rejects with the source's
+      own error where it did not: a different member and not a wrapper, which
+      is what the two answers being different types means. One pipe underneath
+      either way, and the destination is taken down on a failure either way,
+      which is what makes both of them a `pipeline` rather than a `pipe`.
+      `finished` is the module's other member and is declared and not built: a
+      stream's terminal states are `end`, an error, a failed open and
+      `destroy`, each of which would have to settle a promise the stream holds,
+      and node distinguishes them, one destroyed before it ended rejecting with
+      `ERR_STREAM_PREMATURE_CLOSE` rather than resolving
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and

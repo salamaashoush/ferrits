@@ -1148,6 +1148,11 @@ typedef struct {
   // `pipeline`'s callback, or NULL for `pipe`, which reports a failure through
   // the destination alone.
   void *cb;
+  // What `stream/promises`'s `pipeline` answers, and NULL for the other two.
+  // The promise form reports through this rather than through a callback and
+  // takes the destination down the same way, which is node's shape: what it
+  // answers is the outcome and not the destination.
+  TsPromise *out;
 } PipeWatch;
 
 static void pipe_watch_drop(void *ctx) {
@@ -1155,6 +1160,7 @@ static void pipe_watch_drop(void *ctx) {
   ts_promise_drop(w->p);
   ts_node_writable_drop(w->dst);
   if (w->cb) ts_closure_drop(w->cb);
+  if (w->out) ts_promise_drop(w->out);
   free(w);
 }
 
@@ -1170,14 +1176,16 @@ static void pipe_settled(void *ctx) {
     // Nothing at all where the pipe ran to the end, which is `undefined` and
     // not `null`: node's `pipeline` callback is handed no argument.
     if (w->cb) call_cb(w->cb, NULL);
+    if (w->out) tsi_promise_settle_void(w->out);
     return;
   }
   void *err = ts_promise_take_error(w->p);
   // Only a `pipeline` takes the destination down with the source. Node's
   // `pipe` forwards no error at all, which its own documentation warns about
   // and is the whole reason `pipeline` exists: a destination there stays open
-  // and a program may go on writing to it.
-  if (w->cb && !w->dst->finished) {
+  // and a program may go on writing to it. The promise form is a `pipeline`
+  // too and takes it down the same way.
+  if ((w->cb || w->out) && !w->dst->finished) {
     w->dst->finished = 1;
     tsi_emit1(&w->dst->on_error, err);
     tsi_emit0(&w->dst->on_close);
@@ -1186,11 +1194,23 @@ static void pipe_settled(void *ctx) {
   // After the destination's own two, which is node's order: `error` and
   // `close` there, and then the callback.
   if (w->cb) call_cb(w->cb, err);
+  if (w->out) {
+    // Hands the reference over rather than lending it, which is what
+    // `ts_promise_take_error` produced.
+    tsi_promise_reject_owned(w->out, err);
+    return;
+  }
   if (err && tsi_error_ops) tsi_error_ops->drop(err);
 }
 
-static void pipe_watch(TsReadable *r, TsNodeWritable *dst, void *cb) {
-  if (!r->inner || !dst->inner) return;
+static void pipe_watch(TsReadable *r, TsNodeWritable *dst, void *cb, TsPromise *out) {
+  if (!r->inner || !dst->inner) {
+    // Nothing to pipe, so the promise form settles now rather than never:
+    // a stream already finished has run to its end as far as a caller
+    // awaiting one can tell.
+    if (out) tsi_promise_settle_void(out);
+    return;
+  }
   PipeWatch *w = calloc(1, sizeof *w);
   if (!w) return;
   w->dst = dst;
@@ -1199,12 +1219,16 @@ static void pipe_watch(TsReadable *r, TsNodeWritable *dst, void *cb) {
     ts_obj_dup(cb);
     w->cb = cb;
   }
+  if (out) {
+    ts_promise_dup(out);
+    w->out = out;
+  }
   w->p = ts_stream_pipe_to(r->inner, dst->inner);
   tsi_promise_continue(w->p, pipe_settled, w, pipe_watch_drop);
 }
 
 void ts_readable_pipe(TsReadable *r, TsNodeWritable *dst) {
-  pipe_watch(r, dst, NULL);
+  pipe_watch(r, dst, NULL, NULL);
 }
 
 // `pipeline(source, destination, callback)`, which is that pipe with the
@@ -1213,5 +1237,16 @@ void ts_readable_pipe(TsReadable *r, TsNodeWritable *dst) {
 // destination, which is what makes the result something a program can go on
 // listening to.
 void ts_stream_pipeline(TsReadable *r, TsNodeWritable *dst, void *cb) {
-  pipe_watch(r, dst, cb);
+  pipe_watch(r, dst, cb, NULL);
+}
+
+// The same pipe under `node:stream/promises`, whose answer is the outcome
+// rather than the destination: it resolves where the source ran out and the
+// sink took everything, and rejects with the source's own error where it did
+// not. A different member and not a wrapper for exactly that reason, and the
+// destination is taken down either way, which is what makes it a `pipeline`.
+TsPromise *ts_stream_pipeline_promise(TsReadable *r, TsNodeWritable *dst) {
+  TsPromise *out = tsi_promise_for_void();
+  pipe_watch(r, dst, NULL, out);
+  return out;
 }
