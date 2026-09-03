@@ -58,6 +58,16 @@ fn locale_list<'a>(
     Ok((rv, out, Repr::F64))
 }
 
+/// `(1234.5).toLocaleString(locales, options)`, which is the same formatter
+/// with no object left over.
+pub fn number_to_locale<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let mut args = vec![recv];
+    args.extend(format_args(b, cx.call.arguments.first(), cx.call.arguments.get(1), cx.span)?);
+    let rv = b.rt_call("ts_intl_number_once", args, Ty::Str, Repr::F64);
+    Ok((rv, Ty::Str, Repr::F64))
+}
+
 /// `new Intl.NumberFormat(locales, options)`, as the thirteen constants the
 /// runtime takes.
 ///
@@ -69,8 +79,17 @@ pub fn number_format_args<'a>(
     b: &mut Builder<'a>,
     n: &'a NewExpression<'a>,
 ) -> R<Vec<Operand>> {
-    let span = n.span;
-    let tag = match n.arguments.first().and_then(|a| a.as_expression()) {
+    format_args(b, n.arguments.first(), n.arguments.get(1), n.span)
+}
+
+/// The thirteen the runtime takes, out of the two arguments both forms have.
+fn format_args<'a>(
+    b: &mut Builder<'a>,
+    locales: Option<&'a Argument<'a>>,
+    options: Option<&'a Argument<'a>>,
+    span: Span,
+) -> R<Vec<Operand>> {
+    let tag = match locales.and_then(|a| a.as_expression()) {
         Some(e) => {
             let (rv, ty, repr) = b.expr(e)?;
             let (rv, _, _) = b.convert(rv, ty, repr, &Ty::Str, Repr::F64);
@@ -78,7 +97,7 @@ pub fn number_format_args<'a>(
         }
         None => Operand::Const(Const::Undef),
     };
-    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    let opts = options.and_then(|a| a.as_expression());
     let mut args = vec![tag];
     args.push(named(b, opts, "style", STYLE, 0, span)?);
     args.push(named(b, opts, "notation", NOTATION, 0, span)?);

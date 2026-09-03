@@ -71,6 +71,21 @@ RECEIVERS.update({
     "Temporal.ZonedDateTime.prototype": '(new Temporal.PlainDateTime(2026, 1, 1)).toZonedDateTime("UTC")',
 })
 
+# `Intl`'s instances are all `new C(locales, options)`, and every one of them
+# formats something different, so the receiver is named per surface.
+RECEIVERS.update({
+    "Intl.NumberFormat.prototype": 'new Intl.NumberFormat("en")',
+    "Intl.DateTimeFormat.prototype": 'new Intl.DateTimeFormat("en")',
+    "Intl.Collator.prototype": 'new Intl.Collator("en")',
+    "Intl.PluralRules.prototype": 'new Intl.PluralRules("en")',
+    "Intl.ListFormat.prototype": 'new Intl.ListFormat("en")',
+    "Intl.RelativeTimeFormat.prototype": 'new Intl.RelativeTimeFormat("en")',
+    "Intl.DisplayNames.prototype": 'new Intl.DisplayNames("en", { type: "region" })',
+    "Intl.Segmenter.prototype": 'new Intl.Segmenter("en")',
+    "Intl.Locale.prototype": 'new Intl.Locale("en")',
+    "Intl.DurationFormat.prototype": 'new Intl.DurationFormat("en")',
+})
+
 # Plausible arguments, by surface. Round one tries prefixes of these.
 ARGS = {
     "": ['"1"'],
@@ -125,6 +140,28 @@ ARGS = {
     "Temporal.PlainMonthDay": ['"01-01"', '"06-01"'],
     "Temporal.PlainMonthDay.prototype":
         ["new Temporal.PlainMonthDay(6, 1)", "({ year: 2026 })"],
+    # `Intl`. A locale tag is what every static takes and a value of the kind
+    # the formatter formats is what every instance method takes.
+    "Intl": ['"en"', '"de"'],
+    "Intl.NumberFormat": ['"en"', '"de"'],
+    "Intl.NumberFormat.prototype": ["1234.5", "2000"],
+    "Intl.DateTimeFormat": ['"en"', '"de"'],
+    "Intl.DateTimeFormat.prototype": ["0", "1000"],
+    "Intl.Collator": ['"en"', '"de"'],
+    "Intl.Collator.prototype": ['"a"', '"b"'],
+    "Intl.PluralRules": ['"en"', '"de"'],
+    "Intl.PluralRules.prototype": ["1", "2"],
+    "Intl.ListFormat": ['"en"', '"de"'],
+    "Intl.ListFormat.prototype": ['["a", "b"]'],
+    "Intl.RelativeTimeFormat": ['"en"', '"de"'],
+    "Intl.RelativeTimeFormat.prototype": ["1", '"day"'],
+    "Intl.DisplayNames": ['"en"', '({ type: "region" })'],
+    "Intl.DisplayNames.prototype": ['"US"'],
+    "Intl.Segmenter": ['"en"', '"de"'],
+    "Intl.Segmenter.prototype": ['"a b"'],
+    "Intl.Locale": ['"en"', '"de"'],
+    "Intl.DurationFormat": ['"en"', '"de"'],
+    "Intl.DurationFormat.prototype": ["({ hours: 1 })"],
     "DisposableStack.prototype": ["({ [Symbol.dispose]() {} })"],
     "AsyncDisposableStack.prototype":
         ["({ async [Symbol.asyncDispose]() {} })"],

@@ -414,11 +414,11 @@ static int32_t tsi_option(double written, int32_t low, int32_t high, const char 
 /// Every argument past the tag is a constant the caller folded, the options
 /// being read where they are written. An empty tag is the no-argument form and
 /// means the host's locale.
-TsNumberFormat *ts_intl_number_new(
-  TsString *tag, double style, double notation, double sign, double grouping,
-  double mode, double trailing, double min_integer, double min_fraction,
-  double max_fraction, double min_significant, double max_significant,
-  double increment
+static void tsi_number_init(
+  TsNumberFormat *f, TsString *tag, double style, double notation, double sign,
+  double grouping, double mode, double trailing, double min_integer,
+  double min_fraction, double max_fraction, double min_significant,
+  double max_significant, double increment
 ) {
   int at = -1;
   if (tag && ts_str_bytes(tag) > 0) {
@@ -426,7 +426,6 @@ TsNumberFormat *ts_intl_number_new(
     at = tsi_resolve(tsi_cstr(tag), (size_t)len);
   }
   if (at < 0) at = tsi_host_locale();
-  TsNumberFormat *f = ts_alloc((int64_t)sizeof(TsNumberFormat));
   memset(f, 0, sizeof *f);
   f->rc = 1;
   f->kind = TS_OBJ_NUMBER_FORMAT;
@@ -456,6 +455,17 @@ TsNumberFormat *ts_intl_number_new(
   if (f->increment != 1 && (f->min_significant > 0 || f->min_fraction != f->max_fraction)) {
     tsi_range("maximumFractionDigits");
   }
+}
+
+TsNumberFormat *ts_intl_number_new(
+  TsString *tag, double style, double notation, double sign, double grouping,
+  double mode, double trailing, double min_integer, double min_fraction,
+  double max_fraction, double min_significant, double max_significant,
+  double increment
+) {
+  TsNumberFormat *f = ts_alloc((int64_t)sizeof(TsNumberFormat));
+  tsi_number_init(f, tag, style, notation, sign, grouping, mode, trailing, min_integer,
+                  min_fraction, max_fraction, min_significant, max_significant, increment);
   return f;
 }
 
@@ -905,4 +915,22 @@ TsString *ts_intl_number_format(TsNumberFormat *f, double value) {
   }
   tsi_put_str(&o, a->suffix);
   return tsi_str_take(bytes, (int64_t)o.at);
+}
+
+/// `(1234.5).toLocaleString(locales, options)`, which is one construction and
+/// one format and no object left over.
+///
+/// The formatter lives on the stack: everything it holds is a small integer
+/// the caller folded, so there is nothing to count and nothing to free. Node
+/// builds a whole `Intl.NumberFormat` here and throws it away.
+TsString *ts_intl_number_once(
+  double value, TsString *tag, double style, double notation, double sign,
+  double grouping, double mode, double trailing, double min_integer,
+  double min_fraction, double max_fraction, double min_significant,
+  double max_significant, double increment
+) {
+  TsNumberFormat f;
+  tsi_number_init(&f, tag, style, notation, sign, grouping, mode, trailing, min_integer,
+                  min_fraction, max_fraction, min_significant, max_significant, increment);
+  return ts_intl_number_format(&f, value);
 }

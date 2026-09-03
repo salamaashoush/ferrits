@@ -21,7 +21,9 @@ members! {
         opt0 toString(Num) -> Str = Lower::Todo;
         fn valueOf() -> _ = Lower::Todo;
         opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
-            "it groups the digits for a locale, and there is no locale data here"
+            "it groups the digits of a value a double cannot hold, and the formatter here \
+             takes one; `Number.prototype.toLocaleString` is the built half and is exact \
+             below 2^53"
         );
     }
 

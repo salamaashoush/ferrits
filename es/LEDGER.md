@@ -13,12 +13,12 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **523** built
-- **119** declared and refused by name
-- **10** refused, and not in the API table at all
-- **106** on a type that does not exist here
-- **50** known to the checker, no probe could call them
-- 808 members in all
+- **527** built
+- **130** declared and refused by name
+- **20** refused, and not in the API table at all
+- **162** on a type that does not exist here
+- **51** known to the checker, no probe could call them
+- 890 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -331,7 +331,7 @@ is not there yet, with the sentence the compiler answers with.
 
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.unscopables)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` declared — `Array.prototype.toLocaleString` is declared and not built: it formats each element for a locale, and there is no locale data here; `join` is the same walk without that claim
+- `toLocaleString` declared — `Array.prototype.toLocaleString` is declared and not built: it calls `toLocaleString` on each element, and which surface that is depends on the element type; `join` is the same walk without that claim, and `map(x => x.toLocaleString(l))` is the one with it
 - `toString` declared — `Array.prototype.toString` is declared and not built yet
 
 ### ArrayBuffer — 1 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
@@ -376,7 +376,7 @@ is not there yet, with the sentence the compiler answers with.
 ### BigInt.prototype — 0 built, 3 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` declared — `BigInt.prototype.toLocaleString` is declared and not built: it groups the digits for a locale, and there is no locale data here
+- `toLocaleString` declared — `BigInt.prototype.toLocaleString` is declared and not built: it groups the digits of a value a double cannot hold, and the formatter here takes one; `Number.prototype.toLocaleString` is the built half and is exact below 2^53
 - `toString` declared — `BigInt.prototype.toString` is declared and not built yet
 - `valueOf` declared — `BigInt.prototype.valueOf` is declared and not built yet
 
@@ -433,9 +433,9 @@ is not there yet, with the sentence the compiler answers with.
 - `setYear` declared — `Date.prototype.setYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
 - `toDateString` declared — `Date.prototype.toDateString` is declared and not built yet
 - `toGMTString` declared — `Date.prototype.toGMTString` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
-- `toLocaleDateString` declared — `Date.prototype.toLocaleDateString` is declared and not built: it takes a locale and a set of options, which is `Intl` rather than `Date`; there is no locale data here, and answering in one locale while claiming to honour the argument would be a divergence a program could not see
-- `toLocaleString` declared — `Date.prototype.toLocaleString` is declared and not built: it takes a locale and a set of options, which is `Intl` rather than `Date`; there is no locale data here, and answering in one locale while claiming to honour the argument would be a divergence a program could not see
-- `toLocaleTimeString` declared — `Date.prototype.toLocaleTimeString` is declared and not built: it takes a locale and a set of options, which is `Intl` rather than `Date`; there is no locale data here, and answering in one locale while claiming to honour the argument would be a divergence a program could not see
+- `toLocaleDateString` declared — `Date.prototype.toLocaleDateString` is declared and not built: it takes a locale and a set of options, which is `Intl.DateTimeFormat` rather than `Date`, and that surface is not built yet; answering in one locale while claiming to honour the argument would be a divergence a program could not see
+- `toLocaleString` declared — `Date.prototype.toLocaleString` is declared and not built: it takes a locale and a set of options, which is `Intl.DateTimeFormat` rather than `Date`, and that surface is not built yet; answering in one locale while claiming to honour the argument would be a divergence a program could not see
+- `toLocaleTimeString` declared — `Date.prototype.toLocaleTimeString` is declared and not built: it takes a locale and a set of options, which is `Intl.DateTimeFormat` rather than `Date`, and that surface is not built yet; answering in one locale while claiming to honour the argument would be a divergence a program could not see
 - `toString` declared — `Date.prototype.toString` is declared and not built yet
 - `toTemporalInstant` declared — `Date.prototype.toTemporalInstant` is declared and not built yet
 - `toTimeString` declared — `Date.prototype.toTimeString` is declared and not built yet
@@ -517,6 +517,145 @@ is not there yet, with the sentence the compiler answers with.
 ### Int8Array.prototype — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
+### Intl — 1 built, 1 declared, 10 undeclared, 0 no type, 1 unclear
+
+- `Collator` undeclared — `Intl.Collator` is not supported
+- `DateTimeFormat` undeclared — `Intl.DateTimeFormat` is not supported
+- `DisplayNames` undeclared — `Intl.DisplayNames` is not supported
+- `DurationFormat` undeclared — `Intl.DurationFormat` is not supported
+- `ListFormat` undeclared — `Intl.ListFormat` is not supported
+- `Locale` undeclared — `Intl.Locale` is not supported
+- `NumberFormat` undeclared — `Intl.NumberFormat` is not supported
+- `PluralRules` undeclared — `Intl.PluralRules` is not supported
+- `RelativeTimeFormat` undeclared — `Intl.RelativeTimeFormat` is not supported
+- `Segmenter` undeclared — `Intl.Segmenter` is not supported
+- `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
+- `supportedValuesOf` declared — `Intl.supportedValuesOf` is declared and not built yet
+
+### Intl.Collator — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+
+- `supportedLocalesOf` declared — `Intl.Collator.supportedLocalesOf` is declared and not built yet
+
+### Intl.Collator.prototype — 0 built, 0 declared, 0 undeclared, 3 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — `Intl.Collator` is declared but not implemented yet
+- `compare` no-type — `Intl.Collator` is declared but not implemented yet
+- `resolvedOptions` no-type — `Intl.Collator` is declared but not implemented yet
+
+### Intl.DateTimeFormat — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+
+- `supportedLocalesOf` declared — `Intl.DateTimeFormat.supportedLocalesOf` is declared and not built yet
+
+### Intl.DateTimeFormat.prototype — 0 built, 0 declared, 0 undeclared, 6 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
+- `format` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
+- `formatRange` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
+- `formatRangeToParts` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
+- `formatToParts` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
+- `resolvedOptions` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
+
+### Intl.DisplayNames — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+
+- `supportedLocalesOf` declared — `Intl.DisplayNames.supportedLocalesOf` is declared and not built yet
+
+### Intl.DisplayNames.prototype — 0 built, 0 declared, 0 undeclared, 3 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — `Intl.DisplayNames` is declared but not implemented yet
+- `of` no-type — `Intl.DisplayNames` is declared but not implemented yet
+- `resolvedOptions` no-type — `Intl.DisplayNames` is declared but not implemented yet
+
+### Intl.DurationFormat — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
+
+- `supportedLocalesOf` no-type — `Intl` is a type here rather than a value: there is no `Intl` to call or read, only values that are one
+
+### Intl.DurationFormat.prototype — 0 built, 0 declared, 0 undeclared, 4 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — unknown class `Intl.DurationFormat`
+- `format` no-type — unknown class `Intl.DurationFormat`
+- `formatToParts` no-type — unknown class `Intl.DurationFormat`
+- `resolvedOptions` no-type — unknown class `Intl.DurationFormat`
+
+### Intl.ListFormat — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+
+- `supportedLocalesOf` declared — `Intl.ListFormat.supportedLocalesOf` is declared and not built yet
+
+### Intl.ListFormat.prototype — 0 built, 0 declared, 0 undeclared, 4 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — `Intl.ListFormat` is declared but not implemented yet
+- `format` no-type — `Intl.ListFormat` is declared but not implemented yet
+- `formatToParts` no-type — `Intl.ListFormat` is declared but not implemented yet
+- `resolvedOptions` no-type — `Intl.ListFormat` is declared but not implemented yet
+
+### Intl.Locale.prototype — 0 built, 0 declared, 0 undeclared, 23 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — unknown class `Intl.Locale`
+- `baseName` no-type — unknown class `Intl.Locale`
+- `calendar` no-type — unknown class `Intl.Locale`
+- `caseFirst` no-type — unknown class `Intl.Locale`
+- `collation` no-type — unknown class `Intl.Locale`
+- `firstDayOfWeek` no-type — unknown class `Intl.Locale`
+- `getCalendars` no-type — unknown class `Intl.Locale`
+- `getCollations` no-type — unknown class `Intl.Locale`
+- `getHourCycles` no-type — unknown class `Intl.Locale`
+- `getNumberingSystems` no-type — unknown class `Intl.Locale`
+- `getTextInfo` no-type — unknown class `Intl.Locale`
+- `getTimeZones` no-type — unknown class `Intl.Locale`
+- `getWeekInfo` no-type — unknown class `Intl.Locale`
+- `hourCycle` no-type — unknown class `Intl.Locale`
+- `language` no-type — unknown class `Intl.Locale`
+- `maximize` no-type — unknown class `Intl.Locale`
+- `minimize` no-type — unknown class `Intl.Locale`
+- `numberingSystem` no-type — unknown class `Intl.Locale`
+- `numeric` no-type — unknown class `Intl.Locale`
+- `region` no-type — unknown class `Intl.Locale`
+- `script` no-type — unknown class `Intl.Locale`
+- `toString` no-type — unknown class `Intl.Locale`
+- `variants` no-type — unknown class `Intl.Locale`
+
+### Intl.NumberFormat — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
+
+
+### Intl.NumberFormat.prototype — 1 built, 4 declared, 0 undeclared, 1 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `formatRange` declared — `Intl.NumberFormat.prototype.formatRange` is declared and not built yet
+- `formatRangeToParts` declared — `Intl.NumberFormat.prototype.formatRangeToParts` is declared and not built yet
+- `formatToParts` declared — `Intl.NumberFormat.prototype.formatToParts` is declared and not built yet
+- `resolvedOptions` declared — `Intl.NumberFormat.prototype.resolvedOptions` is declared and not built yet
+
+### Intl.PluralRules — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+
+- `supportedLocalesOf` declared — `Intl.PluralRules.supportedLocalesOf` is declared and not built yet
+
+### Intl.PluralRules.prototype — 0 built, 0 declared, 0 undeclared, 4 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — `Intl.PluralRules` is declared but not implemented yet
+- `resolvedOptions` no-type — `Intl.PluralRules` is declared but not implemented yet
+- `select` no-type — `Intl.PluralRules` is declared but not implemented yet
+- `selectRange` no-type — `Intl.PluralRules` is declared but not implemented yet
+
+### Intl.RelativeTimeFormat — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+
+- `supportedLocalesOf` declared — `Intl.RelativeTimeFormat.supportedLocalesOf` is declared and not built yet
+
+### Intl.RelativeTimeFormat.prototype — 0 built, 0 declared, 0 undeclared, 4 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — `Intl.RelativeTimeFormat` is declared but not implemented yet
+- `format` no-type — `Intl.RelativeTimeFormat` is declared but not implemented yet
+- `formatToParts` no-type — `Intl.RelativeTimeFormat` is declared but not implemented yet
+- `resolvedOptions` no-type — `Intl.RelativeTimeFormat` is declared but not implemented yet
+
+### Intl.Segmenter — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+
+- `supportedLocalesOf` declared — `Intl.Segmenter.supportedLocalesOf` is declared and not built yet
+
+### Intl.Segmenter.prototype — 0 built, 0 declared, 0 undeclared, 3 no type, 0 unclear
+
+- `Symbol(Symbol.toStringTag)` no-type — `Intl.Segmenter` is declared but not implemented yet
+- `resolvedOptions` no-type — `Intl.Segmenter` is declared but not implemented yet
+- `segment` no-type — `Intl.Segmenter` is declared but not implemented yet
+
 ### Iterator — 4 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
@@ -551,9 +690,8 @@ is not there yet, with the sentence the compiler answers with.
 ### Number — 14 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Number.prototype — 5 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### Number.prototype — 6 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `toLocaleString` declared — `Number.prototype.toLocaleString` is declared and not built yet
 
 ### Object — 6 built, 15 declared, 0 undeclared, 0 no type, 2 unclear
 
@@ -585,7 +723,7 @@ is not there yet, with the sentence the compiler answers with.
 - `hasOwnProperty` declared — `Object.prototype.hasOwnProperty` is declared and not built yet
 - `isPrototypeOf` declared — `Object.prototype.isPrototypeOf` is declared and not built yet
 - `propertyIsEnumerable` declared — `Object.prototype.propertyIsEnumerable` is declared and not built yet
-- `toLocaleString` declared — `Object.prototype.toLocaleString` is declared and not built: it formats for a locale, and there is no locale data here
+- `toLocaleString` declared — `Object.prototype.toLocaleString` is declared and not built: on a plain object it is `toString` under another name, which answers `[object Object]` and tells a reader nothing; the members that mean something are `Number.prototype.toLocaleString` and the `Intl` surfaces
 - `toString` declared — `Object.prototype.toString` is declared and not built yet
 - `valueOf` declared — `Object.prototype.valueOf` is declared and not built yet
 

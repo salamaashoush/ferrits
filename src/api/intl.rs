@@ -56,29 +56,60 @@ members! {
         fn resolvedOptions() -> _ = Lower::Todo;
     }
 
-    // The seven that wait on data this build does not carry.
+    // The seven that wait on data this build does not carry. Each is declared
+    // as a surface as well as a prototype, so `Intl.Collator.supportedLocalesOf`
+    // is a member the table has and answers for rather than a namespace the
+    // walk cannot resolve.
+    "Intl.DateTimeFormat" {
+        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+    }
+
     "Intl.DateTimeFormat.prototype" {
         fn format(Num) -> Str = Lower::Todo;
+    }
+
+    "Intl.Collator" {
+        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
     }
 
     "Intl.Collator.prototype" {
         fn compare(Str, Str) -> Num = Lower::Todo;
     }
 
+    "Intl.PluralRules" {
+        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+    }
+
     "Intl.PluralRules.prototype" {
         fn select(Num) -> Str = Lower::Todo;
+    }
+
+    "Intl.ListFormat" {
+        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
     }
 
     "Intl.ListFormat.prototype" {
         fn format([Str]) -> Str = Lower::Todo;
     }
 
+    "Intl.RelativeTimeFormat" {
+        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+    }
+
     "Intl.RelativeTimeFormat.prototype" {
         fn format(Num, Str) -> Str = Lower::Todo;
     }
 
+    "Intl.DisplayNames" {
+        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+    }
+
     "Intl.DisplayNames.prototype" {
         fn of(Str) -> Str = Lower::Todo;
+    }
+
+    "Intl.Segmenter" {
+        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
     }
 
     "Intl.Segmenter.prototype" {

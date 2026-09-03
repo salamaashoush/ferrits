@@ -86,11 +86,13 @@ members! {
         opt0 sort((Fn(Elem, Elem) -> Num)) -> Self = Lower::Custom(crate::build::lower::array::method);
     
         // `join` with a comma, which is what both of these are. The second
-        // takes a locale as well, and there is no locale data here.
+        // calls `toLocaleString` on each element, so what it answers depends on
+        // the element type: a number has one and a `Date` does not yet.
         fn toString() -> Str = Lower::Todo;
         opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
-            "it formats each element for a locale, and there is no locale data here; `join` \
-             is the same walk without that claim"
+            "it calls `toLocaleString` on each element, and which surface that is depends on \
+             the element type; `join` is the same walk without that claim, and \
+             `map(x => x.toLocaleString(l))` is the one with it"
         );
 }
 }

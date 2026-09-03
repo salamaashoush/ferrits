@@ -136,6 +136,19 @@ console.log("many", Intl.getCanonicalLocales(["iw", "DE-de", "ja"]).join(","));
 console.log("supported", Intl.NumberFormat.supportedLocalesOf(["de-DE", "zz", "ja"]).join(","));
 console.log("supported one", Intl.NumberFormat.supportedLocalesOf("fr").join(","));
 
+// `Number.prototype.toLocaleString`, which is the same formatter with no
+// object left over: node builds a whole `Intl.NumberFormat` here and throws it
+// away, and this holds one on the stack. The no-argument form is the host's
+// locale, so what is compared is the shape of the answer.
+for (const l of ["en-US", "de-DE", "hi-IN", "ar-EG", "tok"]) {
+  for (const v of values) {
+    console.log(l, "toLocale", v, v.toLocaleString(l),
+      v.toLocaleString(l, { style: "percent" }),
+      v.toLocaleString(l, { minimumFractionDigits: 2, maximumFractionDigits: 4 }));
+  }
+}
+console.log("host", (1234.5).toLocaleString().length >= 5);
+
 // What the standard refuses, and each names itself.
 try {
   new Intl.NumberFormat("en", { minimumFractionDigits: 5, maximumFractionDigits: 2 });

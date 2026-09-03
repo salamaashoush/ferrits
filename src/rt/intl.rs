@@ -21,6 +21,18 @@ pub(super) static MEMBERS: &[Rt] = &[
         ],
         Flag::NONE,
     ),
+    // The same without an object: `toLocaleString` builds one formatter,
+    // formats once and throws it away, so this holds it on the stack and
+    // allocates nothing at all.
+    rt(
+        "ts_intl_number_once",
+        "ptr",
+        &[
+            "double", "ptr", "double", "double", "double", "double", "double", "double",
+            "double", "double", "double", "double", "double", "double",
+        ],
+        Flag::NONE,
+    ),
     rt("ts_intl_number_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_number_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_number_format", "ptr", &["ptr", "double"], Flag::NOUNWIND),
