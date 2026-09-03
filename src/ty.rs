@@ -1648,8 +1648,9 @@ impl std::fmt::Display for Ty {
 /// disagree.
 pub struct Builtin {
     pub ty: Ty,
-    /// The API table's name for its members. `AbortController` and
-    /// `AbortSignal` have none: their methods are still arms in `method_on`.
+    /// The API table's name for its members. `AbortController` has none, and
+    /// `AbortSignal` has one holding only its listener: the rest of both is
+    /// still arms in `method_on`.
     pub surface: Option<&'static str>,
     /// The counting pair. Rows share one where several types are one runtime
     /// object: a `Request` and a `Response`, a `Socket` and a `Listener`.
@@ -1866,7 +1867,16 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::ListFormat, Some("Intl.ListFormat.prototype"), ("ts_intl_list_dup", "ts_intl_list_drop"), "@ts_elem_list_format"),
     b(Ty::PluralRules, Some("Intl.PluralRules.prototype"), ("ts_intl_plural_dup", "ts_intl_plural_drop"), "@ts_elem_plural_rules"),
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
-    b(Ty::Signal, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
+    // The signal's surface is `src/api/signal.rs` and holds its listener and
+    // nothing else: an event's listener signature is looked up by surface, so
+    // `addEventListener("abort", ...)` needs one. The controller has none,
+    // having no events, and both types' other members are still arms.
+    b(
+        Ty::Signal,
+        Some("AbortSignal.prototype"),
+        ("ts_signal_dup", "ts_signal_drop"),
+        "@ts_elem_signal",
+    ),
     b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),
     b(Ty::BigInt, Some("BigInt.prototype"), ("ts_bigint_dup", "ts_bigint_drop"), "@ts_elem_bigint"),
     b(Ty::ArrayBuffer, Some("ArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),

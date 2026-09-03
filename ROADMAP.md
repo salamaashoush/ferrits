@@ -2248,6 +2248,19 @@ Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
 
+- **An `abort` listener that throws leaves `abort()` here, and is reported
+  after it returns there.** The engines run the listeners inside
+  `dispatchEvent`, which swallows what one raises and reports it as an uncaught
+  exception: node queues it on a tick, bun prints it at once, and under both
+  `controller.abort(reason)` returns, the statement after it runs, and the
+  process exits 1. Here the listeners are called from `runtime/emitter.c`
+  through a function pointer, and C cannot catch what one of them raises, so
+  the throw unwinds out of `abort()` and a `try` around the call takes it.
+  `examples/divergent/abort_listener_throws.ts` pins it. Closing it means a
+  landing pad in a frame the emitter does not have, in every emitter here, and
+  a queue for what it caught; a callback the loop calls rather than the program
+  already agrees, which is why `setTimeout(() => { throw ... })` does not
+  appear here.
 - **A module with a top-level `await` drains its microtasks before its ticks,
   and node's drains them the other way round.** Node evaluates such a module as
   a promise job, so a `then` queued before the first suspension runs ahead of a

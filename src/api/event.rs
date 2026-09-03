@@ -267,6 +267,18 @@ events! {
         close() = "ts_writable_on_close";
     }
 
+    // An `AbortSignal`, whose one event is the whole of its surface. The
+    // standard's spelling only: a signal is an `EventTarget` there and not an
+    // `EventEmitter`, so `signal.on("abort", f)` is a `TypeError` in node and
+    // is a name this surface does not have here.
+    //
+    // The listener is handed an `Event` whose `type` is `abort`. `reason` is
+    // not on it: node puts the reason on the signal and not on the event, and
+    // a listener reads `signal.reason` for it.
+    dom "AbortSignal.prototype" {
+        abort(Event) = "ts_signal_add_abort";
+    }
+
     args "net.Socket.prototype" {
         data(Bytes) = "ts_socket_on_data";
         end() = "ts_socket_on_end";

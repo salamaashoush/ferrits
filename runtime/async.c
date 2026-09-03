@@ -10,6 +10,8 @@
 #include "except.h"
 #include "dgram.h"
 #include "dns.h"
+#include "emitter.h"
+#include "event.h"
 #include "http.h"
 #include "net.h"
 #include "nodestream.h"
@@ -2506,6 +2508,11 @@ struct TsSignal {
     void *ctx;
   } *watchers;
   int32_t nwatch, wcap;
+  // What the *program* is waiting on it for, which the watchers above cannot
+  // be: those are C function pointers, and this is the same listener list
+  // every other emitter here has, so `addEventListener("abort", f)` and
+  // `signal.onabort = f` share one and run in the order they were registered.
+  TsListener *on_abort;
   struct TsSignal *sig_next;
 };
 
@@ -2558,6 +2565,7 @@ void ts_signal_drop(TsSignal *s) {
   }
   if (s->reason_ops && s->reason) s->reason_ops->drop(s->reason);
   s->reason = NULL;
+  tsi_listeners_free(&s->on_abort);
   free(s->bound);
   s->bound = NULL;
   free(s->watchers);
@@ -2576,6 +2584,14 @@ int32_t ts_signal_aborted(TsSignal *s) {
 void *ts_signal_reason(TsSignal *s) {
   if (s->reason && s->reason_ops) s->reason_ops->dup(s->reason);
   return s->reason;
+}
+
+// What a listener registered the standard's way is handed. One `Event` whose
+// `type` is `abort`, built inside the walk so that a signal nothing listens to
+// the standard's way allocates none.
+static void *signal_abort_event(void *ctx) {
+  (void)ctx;
+  return tsi_event_new("abort");
 }
 
 // `abort(reason)`. The reason is required, because node's default is a
@@ -2600,6 +2616,23 @@ void ts_signal_abort(TsSignal *s, void *reason, const TsElemOps *ops) {
   s->nwatch = s->wcap = 0;
   for (int32_t i = 0; i < n; i++) w[i].on_abort(w[i].ctx);
   free(w);
+  // The program's own listeners last, which is the order the standard gives:
+  // the abort algorithms run and then the event is fired. The event object is
+  // built inside the walk and only if something wants one.
+  tsi_emit0_at(&s->on_abort, signal_abort_event, ts_event_drop, tsi_event_phase,
+               NULL);
+}
+
+// `signal.addEventListener("abort", f)`, `removeEventListener` and the
+// `onabort` attribute, which is the mode the caller passes.
+//
+// A signal that has already aborted registers nothing new: the event fired
+// once and does not fire again, so a listener added afterwards never runs.
+// That is the standard's rule and node's behaviour, and it falls out of
+// `ts_signal_abort` emptying nothing: the list is simply never walked again.
+void ts_signal_add_abort(void *s, void *cb, double mode, const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen_as(&((TsSignal *)s)->on_abort, cb, (int32_t)mode, TS_SHAPE_EVENT);
 }
 
 // What the runtime waits on a signal for, where the waiter is not a task.

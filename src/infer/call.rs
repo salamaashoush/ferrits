@@ -4389,7 +4389,13 @@ impl<'a> Infer<'a> {
                 }
             }
 
-            if recv == Ty::Controller || recv == Ty::Signal {
+            // Only the two names these arms answer. A signal also has a
+            // listener, and that one is in `src/api/signal.rs` because an
+            // event's listener signature is looked up by surface; a guard on
+            // the receiver alone swallowed it before the table was reached.
+            if matches!(recv, Ty::Controller | Ty::Signal)
+                && matches!(prop.as_str(), "abort" | "throwIfAborted")
+            {
                 return self.tc_abort_method(&recv, &prop, c, m.span);
             }
 

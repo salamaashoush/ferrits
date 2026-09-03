@@ -50,7 +50,17 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_signal_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_signal_aborted", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_signal_reason", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_signal_abort", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // Not `NOUNWIND`: aborting runs the program's own `abort` listeners, and
+    // one of those may throw. Claiming otherwise deletes the landing pad and
+    // the releases on it from every frame between here and the handler.
+    rt("ts_signal_abort", "void", &["ptr", "ptr", "ptr"], Flag::LOOP),
+    // Registering one is a store into a list and calls nothing back.
+    rt(
+        "ts_signal_add_abort",
+        "void",
+        &["ptr", "ptr", "double", "ptr"],
+        f(Flag::NOUNWIND, Flag::LOOP),
+    ),
     rt("ts_signal_check", "void", &["ptr"], Flag::LOOP),
     rt("ts_set_cancel_layout", "void", &["i64", "i64", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // Structured concurrency. `collect` and `join` raise the first child

@@ -817,6 +817,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod set;
+mod signal;
 pub mod sqlite;
 mod dir;
 mod statwatcher;
@@ -897,6 +898,7 @@ static TABLES: &[&[Member]] = &[
     reflect::MEMBERS,
     regexp::MEMBERS,
     set::MEMBERS,
+    signal::MEMBERS,
     sqlite::MEMBERS,
     stats::MEMBERS,
     dir::MEMBERS,
@@ -1235,7 +1237,10 @@ fn surfaces() -> &'static rustc_hash::FxHashSet<&'static str> {
 ///
 /// A type absent here has no methods the table names, and its call falls
 /// through to whatever `method_on` does with it: the iterator, generator,
-/// promise, group and signal surfaces are still arms there.
+/// promise and group surfaces are still arms there. `AbortSignal` is half and
+/// half: the table holds its listener, because an event's listener signature
+/// is looked up by surface, and `aborted`, `reason` and `throwIfAborted` are
+/// still arms.
 /// The representation a member's helper actually takes and answers, by call
 /// argument position, from the one table that declares it.
 ///

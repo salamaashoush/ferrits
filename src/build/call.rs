@@ -2782,7 +2782,12 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            Ty::Controller | Ty::Signal => {
+            // The two names the arms answer, and nothing else: a signal's
+            // listener is a member of `src/api/signal.rs` and is lowered
+            // through `lower::event::on` like every other one.
+            Ty::Controller | Ty::Signal
+                if matches!(prop.as_str(), "abort" | "throwIfAborted") =>
+            {
                 match prop.as_str() {
                     "abort" => {
                         let want = Ty::Class("Error".into());
