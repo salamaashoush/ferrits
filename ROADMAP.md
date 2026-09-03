@@ -1590,6 +1590,14 @@ any file's scope, so `undefined`, `ident`, `ident_place`, `member_place`,
 `ext_globals` by name; the last of those was what made `registry.push` read as
 a member of a surface rather than a method on a value.
 
+**The two halves are paired over the graph, not within a file.** Two passes
+before any body is typed, so a `.d.ts` may declare what the `.js` beside it
+implements, `@types/acme` may declare what `acme` implements, and the order the
+files are imported in decides nothing. Both dangling directions refuse: a
+declaration nothing implements is reported against the line that wrote it, even
+inside `node_modules`, and an implementation nothing imports is not in the graph
+at all.
+
 **A `lib/` module may contribute to the surface.** A `declare global` and its
 write inside `lib/temporal/index.ts` reach every program that names `Temporal`,
 because naming it is what puts that file in the graph; a program that does not

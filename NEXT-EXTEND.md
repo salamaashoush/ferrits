@@ -443,6 +443,28 @@ being the mechanism rather than the member. The other direction works too: a
 program augmenting `tsllvm:gfx/gui`'s `TextResult` with a field of its own
 compiles and prints.
 
+**The two halves may live anywhere in the graph, and usually do.** They are
+paired over the whole graph before any body is typed, in two passes, so which
+file each is in does not matter and neither does the order they are imported
+in. Run and byte-identical to node:
+
+    declaration, implementation and use in three files
+    a `.d.ts` declaring what the `.js` beside it implements
+    a node_modules package declaring and implementing both a member and a global
+    `@types/acme` declaring what `acme` implements, which is DefinitelyTyped's split
+    the implementation imported first, with neither file importing the other
+
+Both dangling directions refuse. A declaration nothing implements is
+`Array.prototype.promised is declared and nothing gives it a body`, reported
+against the `.d.ts` line inside `node_modules` that wrote it, and node throws
+`[1].promised is not a function` on the same program. An implementation in a
+file nothing imports is not in the graph, so the call is `number[] has no
+method orphan`.
+
+`examples/modules/extension/` is the package shape under `conformance.sh` and
+`examples/types/merge_split_*.ts` is the three-file one under `just types`,
+where the declaration half compiled alone is a refusal that names itself.
+
 A file reached only by `import type` is where the two sources could disagree,
 `tsc` counting its `declare global` and node never running its assignment. The
 pair rule settles it with no special case: a declaration with no assignment is
