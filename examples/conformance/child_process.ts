@@ -158,3 +158,22 @@ console.log("fed:", await watched("cat", [], (c, seen) => {
 console.log("late:", await watched("sh", ["-c", "(sleep 0.06; echo late) & exit 4"], (c, seen) => {
   c.stdout.on("data", (d) => seen.push("out:" + d.toString().trim()));
 }));
+
+// The options sit between the command and the callback, which is node's shape
+// and the one arity a parameter list cannot say on its own. Both arities of
+// both members, so the slot that goes is exercised either way.
+await new Promise<void>((done) => {
+  exec("pwd", { cwd: "/tmp" }, (err, out) => {
+    console.log("exec cwd:  ", err === null, out.trim());
+    exec("echo plain", (e2, o2) => {
+      console.log("exec plain:", e2 === null, o2.trim());
+      execFile("pwd", [], { cwd: "/usr" }, (e3, o3) => {
+        console.log("file cwd:  ", e3 === null, o3.trim());
+        execFile("echo", ["hi"], (e4, o4) => {
+          console.log("file plain:", e4 === null, o4.trim());
+          done();
+        });
+      });
+    });
+  });
+});

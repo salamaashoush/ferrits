@@ -148,10 +148,17 @@ pub fn exec_file_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
 /// promise has.
 pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let command = arg_as(b, &cx, 0, &Ty::Str, "`exec` needs a command")?;
-    let cb = callback_of(b, &cx, 1)?;
+    // The options sit between the command and the callback, which is the shape
+    // `crate::api::param_at` is for: the callback is last either way, so it is
+    // the middle slot that goes when there are two arguments rather than three.
+    let opts = (cx.call.arguments.len() > 2)
+        .then(|| cx.call.arguments.get(1).and_then(|a| a.as_expression()))
+        .flatten();
+    let (cwd, input) = cwd_and_input(b, &cx, opts)?;
+    let cb = callback_of(b, &cx, cx.call.arguments.len() - 1)?;
     let call = b.rt_call(
         "ts_exec_async",
-        vec![command, Operand::Const(Const::Undef), Operand::Const(Const::Undef), cb],
+        vec![command, cwd, input, cb],
         Ty::Void,
         Repr::Int,
     );
@@ -163,10 +170,14 @@ pub fn exec_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let file = arg_as(b, &cx, 0, &Ty::Str, "`execFile` needs a file to run")?;
     let want = Ty::Array(Box::new(Ty::Str));
     let args = arg_as(b, &cx, 1, &want, "`execFile` needs its arguments")?;
-    let cb = callback_of(b, &cx, 2)?;
+    let opts = (cx.call.arguments.len() > 3)
+        .then(|| cx.call.arguments.get(2).and_then(|a| a.as_expression()))
+        .flatten();
+    let (cwd, input) = cwd_and_input(b, &cx, opts)?;
+    let cb = callback_of(b, &cx, cx.call.arguments.len() - 1)?;
     let call = b.rt_call(
         "ts_exec_file_async",
-        vec![file, args, Operand::Const(Const::Undef), Operand::Const(Const::Undef), cb],
+        vec![file, args, cwd, input, cb],
         Ty::Void,
         Repr::Int,
     );
@@ -191,10 +202,10 @@ fn arg_as<'a>(
 /// The callback, typed against what its member declares it takes so that a
 /// lambda written at the call has parameters at all.
 fn callback_of<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
-    let want = (cx.member.params)(&Ty::Void)
-        .get(i)
-        .cloned()
-        .unwrap_or(Ty::Void);
+    // The declared last parameter and not the one at this index: with the
+    // options left out the callback has moved up a slot, and what it is
+    // declared as has not changed.
+    let want = (cx.member.params)(&Ty::Void).last().cloned().unwrap_or(Ty::Void);
     arg_as(b, cx, i, &want, "`exec` needs a callback")
 }
 

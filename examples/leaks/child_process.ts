@@ -59,6 +59,20 @@ for (let i = 0; i < TURNS; i++) {
       done();
     }),
   );
+  // The options form of each, which materialises a `cwd` string the call has
+  // to let go of whether or not the child ever started.
+  await once((done) =>
+    exec("pwd", { cwd: "/tmp" }, (e, out) => {
+      seen += out.length + (e === null ? 0 : 1);
+      done();
+    }),
+  );
+  await once((done) =>
+    execFile("pwd", [], { cwd: "/tmp" }, (e, out) => {
+      seen += out.length + (e === null ? 0 : 1);
+      done();
+    }),
+  );
   await once((done) =>
     execFile("echo", ["a"], (e, out) => {
       seen += out.length + (e === null ? 0 : 1);

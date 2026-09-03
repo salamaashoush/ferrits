@@ -58,18 +58,20 @@ members! {
         // strings by default where `execSync` answers a `Buffer`, and the
         // standard error is captured without also being forwarded.
         //
-        // The options are not declared, for the reason `fs`'s callback forms
-        // give: node puts the callback last, so `exec(cmd, options, cb)` and
-        // `exec(cmd, cb)` are one name at two arities with the callback in two
-        // positions. `execSync` takes them.
+        // The options sit between the command and the callback, which is
+        // node's shape and used to be the reason they were not declared at
+        // all: the callback is last either way, so the two arities put it in
+        // two different positions. `crate::api::param_at` is where that is
+        // written down now, and the same `cwd` and `input` the synchronous
+        // pair reads are honoured here.
         //
         // Node answers a `ChildProcess` from both and this answers nothing, so
         // `const p = exec(...)` is a compile error naming it rather than a
         // handle that does not work: the object is an emitter over a child
         // whose exit is an event, which is `spawn` below.
-        fn exec(Str, (Fn((Null<Error>), Str, Str) -> Void)) -> Void =
+        opt2 exec(Str, Opts, (Fn((Null<Error>), Str, Str) -> Void)) -> Void =
             Lower::Custom(crate::build::lower::child::exec);
-        fn execFile(Str, [Str], (Fn((Null<Error>), Str, Str) -> Void)) -> Void =
+        opt3 execFile(Str, [Str], Opts, (Fn((Null<Error>), Str, Str) -> Void)) -> Void =
             Lower::Custom(crate::build::lower::child::exec_file);
 
         // The streaming one, which answers a `ChildProcess`: an emitter whose
