@@ -1836,6 +1836,41 @@ fn analyze_once<'a>(
         inf.collect_imports(&graph.unit(f).program.body);
     }
     inf.errors.truncate(quiet);
+    // The same again for what a signature needs, and only where there is a
+    // cycle to need it.
+    //
+    // Dependency-first order puts a file after the ones it reads declarations
+    // from, and a cycle has no such order: one of its files is walked before
+    // the file it imports a function from has had `collect_fns` run, and the
+    // import reads as `is not exported by`. `lib/temporal/` is three files
+    // that name each other, `PlainDate.toZonedDateTime` against
+    // `ZonedDateTime.toPlainDate`, and this is what that cost. One pass
+    // collects everything and the pass below binds against it; the errors it
+    // can raise are the ones that pass raises again, so they are dropped.
+    if graph.cycle {
+        let quiet = inf.errors.len();
+        let taken = inf.taken.clone();
+        for f in graph.order.clone() {
+            inf.file = f;
+            let body = &graph.unit(f).program.body;
+            inf.collect_imports(body);
+            inf.declare_consts(body);
+            inf.define_types(body);
+            inf.define_classes(body);
+            inf.collect_fns(body);
+            inf.collect_exports(body);
+        }
+        inf.errors.truncate(quiet);
+        // Everything the pass below writes to a key it writes again. Two
+        // things here do not, and both make the second pass disagree with the
+        // first about a name rather than repeat it: a global name is handed
+        // out by `unique`, which would answer `dateFrom$2` the second time and
+        // define the function under a symbol its callers never reach, and an
+        // overload signature is pushed onto a list, which would hold each of
+        // them twice.
+        inf.taken = taken;
+        inf.a.overloads.clear();
+    }
     // Dependency-first, so that by the time a file's imports are bound the
     // file they name has had its declarations collected.
     for f in graph.order.clone() {
