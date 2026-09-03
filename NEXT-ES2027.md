@@ -58,23 +58,20 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 318  built
- 143  declared and refused by name
+ 319  built
+ 142  declared and refused by name
   10  refused, and not in the API table at all
  307  on a type that does not exist here
   30  known to the checker, no probe could call them
  808  members in all
 
-ES2026    15 of 16 built
+ES2026    16 of 16 built
 ES2027     3 of 258 built
 ```
 
-**Six of the seven ES2026 proposals are finished**: `Math.sumPrecise`,
+**All seven ES2026 proposals are finished**: `Math.sumPrecise`,
 `Error.isError`, all six base64 and hex members, both upsert pairs,
-`Iterator.concat`, and JSON source text access. What is left is
-`Array.fromAsync`, which is declared and refused by name rather than absent and
-is not a lowering away: it drains an async iterable into a promise, which is a
-state machine of its own.
+`Iterator.concat`, JSON source text access, and `Array.fromAsync`.
 
 **Three of the ES2027 four are finished**: `Atomics.pause`, which is the only
 member of that surface needing no threads, Explicit Resource Management, which
@@ -160,10 +157,20 @@ a module is not a statement list the builder walks as one, and a block is.
 `for (using x of xs)` binds outside the turn the disposal belongs to.
 `DisposableStack` and `AsyncDisposableStack` are still `Todo`.
 
-**2. `Array.fromAsync`.** A promise of an array drained from an async iterable.
-`for await` is built and reuses the lowering an async generator's loop uses, so
-what this needs is the drain as a state machine of its own rather than anything
-new about iteration.
+**2. `Array.fromAsync`, which is built.** A promise of an array drained from a
+source that hands its values over one at a time. It answers that promise from
+synchronous code, so the drain cannot be a loop where the call is written: that
+would run every wait in the caller's turn and settle before the caller had the
+promise back. It is a coroutine of its own instead, built the way `taskGroup`
+is, with the source and the mapper in a frame and `coro::split` spilling what
+is live across a wait.
+
+What it drains is the five sources `for await` already walks and an array
+besides. Those five are one list in `Builder::async_steps` now rather than the
+five `if`s `for_of` held, so a stream, a readline interface, a `Readable` and a
+directory collect through the same pair of helpers an async generator does.
+Every step is waited on, which is what makes `Promise<T>[]` answer `T[]` and an
+`async` mapper answer `U[]` rather than `Promise<U>[]`.
 
 **3. Joint Iteration, which is built.** `Iterator.zip([xs, ys])` and
 `Iterator.zipKeyed({ a: xs, b: ys })`. A step is one value taken from each

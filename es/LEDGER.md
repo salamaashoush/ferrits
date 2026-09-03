@@ -13,8 +13,8 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **318** built
-- **143** declared and refused by name
+- **319** built
+- **142** declared and refused by name
 - **10** refused, and not in the API table at all
 - **307** on a type that does not exist here
 - **30** known to the checker, no probe could call them
@@ -32,11 +32,11 @@ What no probe here can see is a member this compiler accepts and gets
 wrong. That is `./test.sh` and `./conformance.sh`, and it is why a member
 built for the first time needs an example beside it.
 
-## ES2026 — 15 of 16 built
+## ES2026 — 16 of 16 built
 
-### Array.fromAsync — 0 of 1
+### Array.fromAsync — 1 of 1
 
-- `Array.fromAsync` declared
+- `Array.fromAsync` built
 
 ### Error.isError — 1 of 1
 
@@ -142,10 +142,9 @@ is not there yet, with the sentence the compiler answers with.
 
 - `message` no-type — `AggregateError` is only produced by `Promise.any` here; declare a                  class of your own to construct one directly
 
-### Array — 3 built, 1 declared, 0 undeclared, 0 no type, 1 unclear
+### Array — 4 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
-- `fromAsync` declared — `Array.fromAsync` is declared and not built yet
 
 ### Array.prototype — 36 built, 2 declared, 0 undeclared, 2 no type, 0 unclear
 
