@@ -175,6 +175,17 @@ pub struct Emitter<'a> {
     /// Whether anything in the module named a personality, which is what the
     /// `declare` for it waits on.
     personality_used: bool,
+    /// The pads a `throw` in this body branches to rather than unwinds into.
+    ///
+    /// A `landingpad` may be entered only from an unwind edge, so a pad
+    /// something branches to is written in two halves: the pad itself, which
+    /// the unwinder enters and which takes the exception object apart, and a
+    /// `.body` label after it that both ways in reach. `fast_throws` is what
+    /// says which pads need the second half.
+    fast_pads: std::collections::BTreeSet<BlockId>,
+    /// Whether anything in the module threw that way, which is what the two
+    /// `external global` lines wait on.
+    direct_throw_used: bool,
     /// The bodies an exception can leave, which are the ones that must not
     /// claim `nounwind`.
     unwinding: HashSet<String>,
@@ -224,6 +235,8 @@ impl<'a> Emitter<'a> {
             tmp: 0,
             invoke: None,
             has_pads: false,
+            fast_pads: std::collections::BTreeSet::new(),
+            direct_throw_used: false,
             personality_used: false,
             unwinding: HashSet::default(),
             unwind_attr_used: false,
@@ -736,6 +749,13 @@ impl<'a> Emitter<'a> {
         if self.personality_used {
             m.push_str("\ndeclare i32 @tsi_personality(...)\n");
         }
+        // What a `throw` whose handler is in the same frame writes instead of
+        // raising. `runtime/except.c` owns both and `ts_throw` sets the same
+        // two, so a handler cannot tell which way it was reached.
+        if self.direct_throw_used {
+            m.push_str("\n@tsi_exc = external global ptr\n");
+            m.push_str("@tsi_exc_ops = external global ptr\n");
+        }
         if !self.cyclic.is_empty() {
             m.push_str("\ndeclare void @tsi_cycle_candidate(ptr)\n");
             m.push_str("declare void @tsi_cycle_finish()\n");
@@ -961,6 +981,7 @@ impl<'a> Emitter<'a> {
             }
         }
         let pads = crate::mir::pad_blocks(b);
+        self.fast_pads = crate::mir::fast_throw_pads(b);
         self.has_pads = !pads.is_empty();
         if self.has_pads {
             let _ = writeln!(entry, "  {EH_SLOT} = alloca {{ ptr, i32 }}");
@@ -980,6 +1001,13 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(self.body, "{}:", label(id));
             if pads.contains(&id) {
                 self.landing_pad(b, id);
+                // The half a direct throw jumps to. Everything above it is
+                // about the unwinder's exception object and has no meaning for
+                // a throw that never made one.
+                if self.fast_pads.contains(&id) {
+                    self.line(format!("br label %{}.body", label(id)));
+                    let _ = writeln!(self.body, "{}.body:", label(id));
+                }
             }
             for s in &blk.stmts {
                 self.stmt(b, &s.kind);
@@ -5533,6 +5561,19 @@ impl<'a> Emitter<'a> {
                         None => "null".into(),
                     },
                 };
+                // A handler in this same frame needs no unwinder at all. The
+                // two globals are what `ts_throw` sets before it raises and
+                // what the handler reads back, and the pad this would have
+                // unwound into is the block the branch goes to, so the same
+                // releases run on the way. 290 ns of `_Unwind_RaiseException`
+                // and `_Unwind_Find_FDE` becomes two stores and a jump.
+                if let Some(u) = unwind.filter(|u| self.fast_pads.contains(u)) {
+                    self.direct_throw_used = true;
+                    self.line(format!("store ptr {v}, ptr @tsi_exc"));
+                    self.line(format!("store ptr {ops}, ptr @tsi_exc_ops"));
+                    self.line(format!("br label %{}.body", label(u)));
+                    return;
+                }
                 self.rt_used("ts_throw");
                 if let Some(u) = unwind {
                     let cont = self.cont_label();

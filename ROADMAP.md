@@ -621,6 +621,24 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       afterwards only where there is anything to shorten is what the promise
       half already did, and the same loop in C is 11 ms either way it is
       written
+- [x] BK. A `throw` whose handler is in the same frame does not unwind. The
+      raise was 290 ns and `perf` put 40% of it in `_Unwind_RaiseException`
+      and `_Unwind_Find_FDE`, which is a search for a handler this compiler
+      had already found: `Term::Throw` carries the pad it would unwind into,
+      so the MIR knows. What the handler reads is `tsi_exc` and `tsi_exc_ops`,
+      which the raise sets before it starts looking, so the fast path is those
+      two stores and a jump. The pad is written in two halves for it, because
+      a `landingpad` may be entered only from an unwind edge: the pad itself,
+      which takes the unwinder's exception object apart, and a `.body` label
+      after it that both ways in reach, so the releases between the throw and
+      the handler are the same block either way rather than a copy that could
+      drift. Only a pad that stops the exception, which `pad_catches` already
+      answers: a `finally` with nothing catching under it ends in a `resume`,
+      and a `resume` needs the `_Unwind_Exception` a branch never allocated.
+      A hundred thousand throws caught went from 28 ms to under one, and two
+      million caught and read in the handler are 6 ms: 3 ns a throw against
+      bun's 171 and node's 1,677, on the row where bun led. `await` of a rejected promise still raises: `ts_await_value` is a C
+      frame and the exception has to cross it
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and

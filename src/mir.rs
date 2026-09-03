@@ -617,6 +617,32 @@ pub fn pad_blocks(body: &Body) -> std::collections::BTreeSet<BlockId> {
     out
 }
 
+/// The pads a `throw` reaches by branching rather than by unwinding.
+///
+/// A throw whose handler is in this same frame has no use for the unwinder:
+/// what the handler reads is `tsi_exc` and `tsi_exc_ops`, which the raise sets
+/// before it starts looking, and the pad the `invoke` would have unwound into
+/// is a block in this function that the throw can simply jump to. What that
+/// skips is `_Unwind_RaiseException` and the `_Unwind_Find_FDE` search under
+/// it, which is where 40% of a throw goes.
+///
+/// Only a pad that stops the exception. A `finally` with nothing catching
+/// under it ends in a `resume`, and a `resume` needs the `_Unwind_Exception`
+/// the raise allocated: the branch never made one, so the answer there has to
+/// stay the raise. `pad_catches` is exactly that question and follows the same
+/// chain of release blocks the unwinder would run.
+pub fn fast_throw_pads(body: &Body) -> std::collections::BTreeSet<BlockId> {
+    let mut out = std::collections::BTreeSet::new();
+    for b in &body.blocks {
+        if let Term::Throw { unwind: Some(u), .. } = &b.term {
+            if pad_catches(body, *u) {
+                out.insert(*u);
+            }
+        }
+    }
+    out
+}
+
 /// Every block something reaches by an ordinary branch rather than by
 /// unwinding.
 pub fn plain_branch_targets(body: &Body) -> std::collections::BTreeSet<BlockId> {
