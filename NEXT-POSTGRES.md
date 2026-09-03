@@ -383,6 +383,42 @@ made and lands the other way here, because what is being written is what
 postgres would have printed anyway. Tabs, newlines and backslashes are escaped
 and an absent value is `\N`, all of which round-trip.
 
+### A query suspends in a body that can and blocks in one that cannot
+
+The continuation this file said the decode would need turned out not to be
+needed. **The program's own `await` is not where the suspension has to go.**
+The lowering suspends the *enclosing* body itself, so the code after the round
+trip is the same emitted straight line it always was, in the same function,
+with the rows laid out exactly as before.
+
+    if !b.body.is_async {  ts_pg_execute        }   // blocks on its caller
+    else                {  await ts_pg_execute_async  }   // yields the loop
+
+One expression, two shapes, and the program writes neither. A query in an
+`async` function yields; the same query in a script blocks, which is what a
+script wants and what `node:sqlite` does throughout. No type changes, so
+``await sql`...` `` and ``for (const r of sql`...`)`` both still mean what they
+did.
+
+**The pool thread does bytes and nothing else.** It may not build a row,
+because the allocator and the counts belong to the loop thread, so `pg_run`
+writes the buffer out and reads until a whole `ReadyForQuery` has arrived,
+walking the framing and reading nothing that a message *says*. Then the emitted
+`ts_pg_step` loop runs on the loop thread over bytes that are already there. It
+throws nothing and allocates nothing but a `realloc`, which is the C allocator
+rather than this one.
+
+Measured: a 200-millisecond `pg_sleep` awaited in an `async` body lets a
+ten-millisecond timer through and the same query in a script lets none through,
+which is the whole question asked directly. What suspending costs a fast query
+is inside the noise on this machine: 16.8 microseconds blocking against 17.9
+suspending on a quiet run, so it is at most about one on a round trip of
+seventeen.
+
+**One connection is one conversation.** A second query while one is in flight
+is refused by name rather than queued, which is what libpq says too, and a pool
+is what the answer to two of them is.
+
 ### What the slice does not have, in the order it is worth having
 
 **Async.** Every member is synchronous and runs on its caller, which is what
@@ -394,20 +430,9 @@ here for names, against the schema a program's own source carries. Until it
 exists a column is the five-member union and `typeof` is what narrows it, which
 is what `benchmarks/postgres/bench.ts` writes.
 
-**Asynchrony**, which is the one structural gap. Every member runs on its
-caller, which is what `node:sqlite` does too and is right for a script and
-wrong for a server holding a connection while a slow query runs. `await` on a
-query already compiles and answers the rows, so the source shape a bun program
-has is the shape that keeps working; what it does not yet do is yield.
-`tsi_loop_submit` is how this runtime already takes blocking C off the loop,
-`runtime/dns.c` being the shape. What needs thinking about is that a pool
-thread may not build a row: the allocator and the counts belong to the loop
-thread. So the split is the socket on the pool and the decode on the loop,
-which is a continuation and therefore a lifted body of the kind `taskGroup`
-already emits.
-
-**A pool and `sql.reserve`**, which asynchrony is the prerequisite for: one
-connection serialises every query whether or not it blocks.
+**A pool and `sql.reserve`.** One connection is one conversation: a second
+query on the same one while the first is in flight is refused by name, which is
+what libpq says too. A pool is the answer and it is the next thing here.
 
 **The rest of bun's `sql`**: `.values()` for rows as arrays, `sql.file`, and
 `LISTEN`/`NOTIFY`. `sql.unsafe(text, params)` is `db.prepare(text)` and is
@@ -455,6 +480,19 @@ out back to back, and how does that read.
   is what let a raw-protocol probe skip SCRAM while measuring the read loop.
 - **A measurement taken while a gate is running measures the gate.** Recorded
   in `NEXT-EXTEND.md` and true again here.
+- **A `ts_alloc` before a throw is a leak, and nothing here unwinds C.**
+  `ts_pg_prepare` built its statement and then read the reply, and the reply to
+  a statement that will not parse is an `ErrorResponse` that throws: every
+  query naming a column the table has not got leaked 1,432 bytes. It reads into
+  the stack now and allocates after, which is the shape any C that throws in
+  the middle has to have. `just sanitize` does not reach it, because the gate
+  has no postgres; the probes have to be run under `--sanitize` by hand.
+- **A tagged template's tag has to be typed through the ordinary path.**
+  Reading its type out of `var_ty_of` and going on is not enough: `tc_expr` on
+  an identifier is also what records that a function body reads it, and without
+  that the connection stayed in `main`'s frame rather than becoming a module
+  global. Every query inside any lifted body was then
+  `` `sql` is not supported yet in the MIR builder``.
 - **A value that may be absent has to be tested before it is bound.**
   `ts_str_flatten` of the singleton a `string | null` holds when it is absent
   reads a header that is not there, and what the program gets is a

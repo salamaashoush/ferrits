@@ -85,6 +85,9 @@ typedef struct TsPgConn {
   // The `CopyData` message being filled, and whether the row in it is empty.
   size_t copy_at;
   int32_t copy_first;
+  // How far the pool thread has walked the framing, and whether it is running.
+  size_t scan;
+  int32_t busy;
   // The statements a tagged template prepared, by the interned literal that
   // wrote them. A `sql`...`` has its text before the program runs, so it is
   // one pointer per distinct query in the whole program and the scan is a
@@ -142,6 +145,9 @@ void ts_pg_drop(void *p);
 void ts_pg_stmt_dup(void *p);
 void ts_pg_stmt_drop(void *p);
 void *ts_pg_prepare(void *p, TsString *sql);
+// What a statement is freed with, which the connection needs for the ones it
+// cached: their count is persistent, so a drop of one does nothing.
+static void stmt_free(TsPgStatement *s);
 
 [[noreturn, gnu::format(printf, 1, 2)]] static void failf(const char *fmt, ...) {
   char msg[512];
@@ -666,61 +672,96 @@ static void drain(TsPgConn *c) {
 void *ts_pg_prepare(void *p, TsString *sql) {
   TsPgConn *c = p;
   if (!c->open) fail("the postgres connection is closed");
-  TsPgStatement *s = ts_alloc((int64_t)sizeof *s);
-  s->kind = TS_OBJ_PG_STMT;
-  s->rc = 1;
-  s->c = c;
-  ts_pg_dup(c);
-  snprintf(s->name, sizeof s->name, "s%d", ++c->named);
+  char name[24];
+  snprintf(name, sizeof name, "s%d", ++c->named);
 
   size_t at = begin(c, 'P');
-  wstr(c, s->name);
+  wstr(c, name);
   wstr(c, ts_str_flatten(sql));
   w16(c, 0);
   end(c, at);
   at = begin(c, 'D');
   wbyte(c, 'S');
-  wstr(c, s->name);
+  wstr(c, name);
   end(c, at);
   at = begin(c, 'S');
   end(c, at);
   flush(c);
 
+  // Read into the stack first and allocate afterwards, because a statement
+  // that will not parse answers an `ErrorResponse` here and `next_useful`
+  // throws on it. A `TsPgStatement` built before that point is 1,432 bytes
+  // nothing can reach, which is what `just sanitize` said about every query
+  // that named a column the table has not got.
+  int32_t nparams = 0, ncols = 0;
+  int32_t ptype[PG_MAX_PARAMS], ctype[PG_MAX_PARAMS];
+  int16_t cformat[PG_MAX_PARAMS];
+  char *cname[PG_MAX_PARAMS];
   unsigned char tag;
   const unsigned char *body;
   uint32_t len;
   while (next_useful(c, &tag, &body, &len)) {
     if (tag == 'Z') break;
     if (tag == 't') {                               // ParameterDescription
-      s->nparams = get16(body);
-      if (s->nparams > PG_MAX_PARAMS) fail("more parameters than this binds");
-      s->ptype = ts_alloc((int64_t)sizeof(int32_t) * (s->nparams ? s->nparams : 1));
-      for (int i = 0; i < s->nparams; i++) s->ptype[i] = (int32_t)get32(body + 2 + 4 * i);
+      nparams = get16(body);
+      if (nparams > PG_MAX_PARAMS) fail("more parameters than this binds");
+      for (int i = 0; i < nparams; i++) ptype[i] = (int32_t)get32(body + 2 + 4 * i);
     } else if (tag == 'T') {                        // RowDescription
-      s->ncols = get16(body);
-      s->ctype = ts_alloc((int64_t)sizeof(int32_t) * (s->ncols ? s->ncols : 1));
-      s->cformat = ts_alloc((int64_t)sizeof(int16_t) * (s->ncols ? s->ncols : 1));
-      s->cname = ts_alloc((int64_t)sizeof(char *) * (s->ncols ? s->ncols : 1));
+      ncols = get16(body);
+      // Checked before anything is copied, so the throw leaks nothing.
+      if (ncols > PG_MAX_PARAMS) fail("more result columns than this reads");
       const unsigned char *at2 = body + 2;
-      for (int i = 0; i < s->ncols; i++) {
+      for (int i = 0; i < ncols; i++) {
         size_t n = strlen((const char *)at2);
-        char *name = ts_alloc((int64_t)n + 1);
-        memcpy(name, at2, n + 1);
-        s->cname[i] = name;
+        char *held = malloc(n + 1);
+        if (!held) {
+          for (int k = 0; k < i; k++) free(cname[k]);
+          fail("out of memory describing a statement");
+        }
+        memcpy(held, at2, n + 1);
+        cname[i] = held;
         at2 += n + 1;
         int32_t oid = (int32_t)get32(at2 + 6);
-        s->ctype[i] = oid;
+        ctype[i] = oid;
         // Binary for the fixed-width types this decodes and text for the rest,
         // which is a choice the Bind message makes per column: a `numeric` and
         // a `timestamptz` arrive as the digits postgres would have printed and
         // an `int4` as four bytes.
-        s->cformat[i] = (int16_t)(oid == OID_BOOL || oid == OID_INT2 || oid == OID_INT4
-                                          || oid == OID_INT8 || oid == OID_FLOAT4
-                                          || oid == OID_FLOAT8 || oid == OID_OID
-                                      ? 1
-                                      : 0);
+        cformat[i] = (int16_t)(oid == OID_BOOL || oid == OID_INT2 || oid == OID_INT4
+                                       || oid == OID_INT8 || oid == OID_FLOAT4
+                                       || oid == OID_FLOAT8 || oid == OID_OID
+                                   ? 1
+                                   : 0);
         at2 += 18;
       }
+    }
+  }
+
+  // From here nothing throws, so what is allocated is reachable.
+  TsPgStatement *s = ts_alloc((int64_t)sizeof *s);
+  s->kind = TS_OBJ_PG_STMT;
+  s->rc = 1;
+  s->c = c;
+  ts_pg_dup(c);
+  memcpy(s->name, name, sizeof s->name);
+  s->nparams = nparams;
+  s->ncols = ncols;
+  if (nparams) {
+    s->ptype = ts_alloc((int64_t)sizeof(int32_t) * nparams);
+    memcpy(s->ptype, ptype, sizeof(int32_t) * (size_t)nparams);
+  }
+  if (ncols) {
+    s->ctype = ts_alloc((int64_t)sizeof(int32_t) * ncols);
+    s->cformat = ts_alloc((int64_t)sizeof(int16_t) * ncols);
+    s->cname = ts_alloc((int64_t)sizeof(char *) * ncols);
+    memcpy(s->ctype, ctype, sizeof(int32_t) * (size_t)ncols);
+    memcpy(s->cformat, cformat, sizeof(int16_t) * (size_t)ncols);
+    for (int i = 0; i < ncols; i++) {
+      size_t n = strlen(cname[i]) + 1;
+      char *held = ts_alloc((int64_t)n);
+      memcpy(held, cname[i], n);
+      s->cname[i] = held;
+      free(cname[i]);
     }
   }
   return s;
@@ -736,10 +777,7 @@ void *ts_pg_prepare(void *p, TsString *sql) {
 void *ts_pg_prepare_cached(void *pv, TsString *sql) {
   TsPgConn *c = pv;
   for (int i = 0; i < c->cache_n; i++) {
-    if (c->cache_key[i] == sql) {
-      ts_pg_stmt_dup(c->cache[i]);
-      return c->cache[i];
-    }
+    if (c->cache_key[i] == sql) return c->cache[i];
   }
   TsPgStatement *s = ts_pg_prepare(c, sql);
   // The statement holds the connection and the connection is about to hold
@@ -759,7 +797,13 @@ void *ts_pg_prepare_cached(void *pv, TsString *sql) {
   c->cache[c->cache_n] = s;
   c->cache_key[c->cache_n] = sql;
   c->cache_n++;
-  ts_pg_stmt_dup(s);
+  // Counted by nobody, because a cached statement's lifetime is the
+  // connection's rather than the expression's: `dup` and `drop` both answer a
+  // persistent count by doing nothing, so the reference the emitted code takes
+  // and gives back costs a load and a compare and can be forgotten on the way
+  // out of a query that threw. `stmt_free` is what the connection frees them
+  // with, a `drop` of one being a no-op by construction.
+  s->rc = TS_RC_PERSISTENT;
   return s;
 }
 
@@ -978,6 +1022,149 @@ void ts_pg_simple(void *pv, TsString *sql) {
   while (next_useful(c, &tag, &body, &len))
     if (tag == 'Z') return;
   fail("postgres closed the connection");
+}
+
+// --------------------------------------------------------------- off the loop
+
+// The socket, on a pool thread, with nothing allocated and nothing thrown.
+//
+// What a query costs is the round trip, and a round trip is the loop standing
+// still. `tsi_loop_submit` is how this runtime already takes blocking C off it,
+// `runtime/dns.c` being the shape; what is different here is that a pool thread
+// may not build a row, because the allocator and the counts belong to the loop
+// thread. So the split is the bytes on the pool and the decode on the loop:
+// this reads the whole answer into the buffer and every `ts_pg_step` after it
+// walks bytes that are already there.
+typedef struct {
+  TsWork w;
+  TsPgConn *c;
+  TsPromise *promise;
+  const char *err;
+} PgWork;
+
+// Whether a whole `ReadyForQuery` has arrived, which is where an answer ends.
+// Framing only: nothing here reads what a message says.
+static int answer_complete(TsPgConn *c) {
+  size_t at = c->scan;
+  while (c->rhave - at >= 5) {
+    uint32_t l = get32(c->rbuf + at + 1);
+    if (l < 4 || c->rhave - at < (size_t)l + 1) break;
+    unsigned char tag = c->rbuf[at];
+    at += (size_t)l + 1;
+    c->scan = at;
+    if (tag == 'Z') return 1;
+  }
+  c->scan = at;
+  return 0;
+}
+
+static void pg_run(TsWork *w) {
+  PgWork *p = (PgWork *)w;
+  TsPgConn *c = p->c;
+  size_t at = 0;
+  while (at < c->wlen) {
+    ssize_t n = conn_write(c, c->wbuf + at, c->wlen - at);
+    if (n < 0) {
+      if (!c->tls && errno == EINTR) continue;
+      p->err = "the connection to postgres could not be written to";
+      return;
+    }
+    at += (size_t)n;
+  }
+  c->wlen = 0;
+  while (!answer_complete(c)) {
+    // Room for what is still coming. The read cursor does not move here, so
+    // nothing already buffered is dropped and `scan` stays where it points.
+    if (c->rhave == c->rcap) {
+      unsigned char *bigger = realloc(c->rbuf, c->rcap * 2);
+      if (!bigger) {
+        p->err = "out of memory reading from postgres";
+        return;
+      }
+      c->rbuf = bigger;
+      c->rcap *= 2;
+    }
+    ssize_t n = conn_read(c, c->rbuf + c->rhave, c->rcap - c->rhave);
+    if (n <= 0) {
+      if (n < 0 && !c->tls && errno == EINTR) continue;
+      p->err = "postgres closed the connection";
+      return;
+    }
+    c->rhave += (size_t)n;
+  }
+}
+
+static void pg_done(TsWork *w) {
+  PgWork *p = (PgWork *)w;
+  p->c->busy = 0;
+  if (p->err) {
+    tsi_promise_settle_error(p->promise, p->err);
+  } else {
+    tsi_promise_settle_void(p->promise);
+  }
+  ts_promise_drop(p->promise);
+  ts_pg_drop(p->c);
+  free(p);
+}
+
+// `Bind`, `Execute` and `Sync` written here and sent from the pool, with the
+// answer read there too. What comes back is a promise of nothing: the rows are
+// built by the emitted code afterwards, out of the buffer this filled.
+TsPromise *ts_pg_execute_async(void *pv) {
+  TsPgStatement *s = pv;
+  TsPgConn *c = s->c;
+  TsPromise *out = tsi_promise_for_void();
+  if (!c->open) {
+    tsi_promise_settle_error(out, "the postgres connection is closed");
+    return out;
+  }
+  if (c->busy) {
+    // One connection is one conversation. libpq says the same and a pool is
+    // what the answer to two of them is.
+    tsi_promise_settle_error(
+        out, "this connection already has a query in flight; a second one at the same time needs a second connection");
+    return out;
+  }
+  if (s->running) {
+    drain(c);
+    s->running = 0;
+  }
+  write_bind_execute(s);
+  size_t at = begin(c, 'S');
+  end(c, at);
+
+  PgWork *p = calloc(1, sizeof *p);
+  if (!p) {
+    tsi_promise_settle_error(out, "out of memory starting a query");
+    return out;
+  }
+  p->c = c;
+  p->promise = out;
+  p->w.run = pg_run;
+  p->w.done = pg_done;
+  ts_promise_dup(out);
+  ts_pg_dup(c);
+  // Compacted before the read starts, so `scan` and the read cursor are the
+  // same offset and the pool thread never moves what the loop is reading.
+  if (c->rat > 0) {
+    memmove(c->rbuf, c->rbuf + c->rat, c->rhave - c->rat);
+    c->rhave -= c->rat;
+    c->rat = 0;
+  }
+  c->scan = c->rhave;
+  s->running = 1;
+  s->have_row = 0;
+  s->affected = 0;
+  c->busy = 1;
+  if (!tsi_loop_submit(&p->w)) {
+    c->busy = 0;
+    s->running = 0;
+    ts_promise_drop(out);
+    ts_pg_drop(c);
+    free(p);
+    tsi_promise_settle_error(out, "could not start a query");
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------- COPY
@@ -1398,9 +1585,8 @@ void ts_pg_drop(void *p) {
   // these counts the connection not at all, so this is the whole of what frees
   // them.
   for (int i = 0; i < c->cache_n; i++) {
-    c->cache[i]->cached = 0;
     c->cache[i]->c = NULL;
-    ts_pg_stmt_drop(c->cache[i]);
+    stmt_free(c->cache[i]);
   }
   free(c->cache);
   free(c->cache_key);
@@ -1447,6 +1633,10 @@ void ts_pg_stmt_drop(void *p) {
     rc_fail("drop of a postgres statement with a corrupt kind, probably already freed", s);
 #endif
   if (--s->rc > 0) return;
+  stmt_free(s);
+}
+
+static void stmt_free(TsPgStatement *s) {
   // The names and the two type tables are the statement's own, and the
   // parameter buffer is `malloc`'s rather than the allocator's.
   for (int i = 0; i < s->ncols; i++) ts_free(s->cname[i], (int64_t)strlen(s->cname[i]) + 1);

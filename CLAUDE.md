@@ -41,9 +41,11 @@ laid-out row that reads at 101 nanoseconds against a floor of 91.
 program, `${sql(obj)}` and `${sql(xs)}` are bun's two fragments, `begin` is a
 transaction with the rollback on a landing pad, and the three ways rows go in
 are 13.1, 1.9 and 0.27 microseconds a row: one at a time, `runMany` pipelined,
-and `copy`. What is left is asynchrony, which everything else waits behind, a
-pool, and the compile-time checking through `libpg_query` and a binder written
-here.
+and `copy`. A query in an `async` body goes to a pool thread and yields the
+loop; the same query in a script blocks, which is one expression in two shapes
+and no type change. What is left is a connection pool, one connection being one
+conversation, and the compile-time checking through `libpg_query` and a binder
+written here.
 
 `NEXT-NAPI.md` is no longer a brief: a `.node` addon is linked into the program
 while compiling, its declaration file is the signature table, and a call is a

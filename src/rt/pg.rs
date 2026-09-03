@@ -49,6 +49,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The simple query protocol, for a text that takes no parameters and has
     // no plan worth keeping: `exec`, and the three words `begin` sends.
     rt("ts_pg_simple", "void", &["ptr", "ptr"], Flag::NONE),
+    // The same query with the socket on a pool thread, for a body that can
+    // suspend. What comes back is a promise of nothing: the rows are built by
+    // the emitted code afterwards out of the buffer this filled, because a
+    // pool thread may not build one.
+    rt("ts_pg_execute_async", "ptr", &["ptr"], Flag::NONE),
 
     // The same statement sent many times without waiting for each answer,
     // which is the only large number left in this area: 13.10 microseconds a

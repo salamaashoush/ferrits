@@ -137,5 +137,19 @@ try {
 }
 console.log(db`SELECT id, score FROM people WHERE id = ${1}`);
 
+// A query in a body that can suspend goes to the pool and yields the loop, and
+// the same query in a script blocks on its caller. One expression, two shapes,
+// and the program writes neither: no type changes, so `await` on a query and a
+// `for...of` over one both mean what they did.
+//
+// Measured, a 200-millisecond query awaited here lets a ten-millisecond timer
+// through and the same query in a script lets none through.
+async function busy(): Promise<number> {
+  const rows = await db`SELECT count(*) AS n FROM people`;
+  const one = rows[0];
+  return one !== undefined && typeof one.n === "number" ? one.n : -1;
+}
+console.log("awaited:", await busy());
+
 db.exec("DROP TABLE people");
 db.close();

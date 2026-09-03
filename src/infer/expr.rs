@@ -2111,6 +2111,11 @@ impl<'a> Infer<'a> {
     /// the alternative every other client offers is putting the value in the
     /// text.
     fn tc_sql_template(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Ty {
+        // The tag typed through the ordinary path, which is what records that
+        // a function body reads it. Without this the connection stayed in
+        // `main`'s frame, `a.captured` never naming it, and a query inside any
+        // lifted body was `\`sql\` is not supported yet in the MIR builder`.
+        self.tc_expr(&t.tag, None);
         let mut quasis = Vec::with_capacity(t.quasi.quasis.len());
         for q in &t.quasi.quasis {
             match q.value.cooked.as_ref() {

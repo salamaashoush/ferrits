@@ -126,8 +126,7 @@ pub fn template<'a>(
             }
         }
     }
-    let run = b.rt_call("ts_pg_execute", vec![stmt.clone()], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(run));
+    execute(b, &stmt, t.span)?;
 
     let rows = b.into_temp(
         RValue::Array { elem: (*row).clone(), elem_repr: Repr::F64, items: Vec::new() },
@@ -662,8 +661,31 @@ fn bind_all<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand) -> R<()> {
         };
         bind(b, &format!("`{}`", cx.name()), cx.span, stmt, e)?;
     }
-    let run = b.rt_call("ts_pg_execute", vec![stmt.clone()], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(run));
+    execute(b, stmt, cx.span)
+}
+
+/// The round trip, which is where a query spends its time and where the loop
+/// would otherwise stand still.
+///
+/// In a body that can suspend it goes to the pool and this awaits it, so the
+/// loop keeps turning; anywhere else it blocks on its caller, which is what a
+/// script wants and what `node:sqlite` does throughout. Both leave the whole
+/// answer in the buffer, so the row reads after this one are the same emitted
+/// straight line either way and neither touches the socket.
+///
+/// One expression, two shapes, and the program writes neither: `await` on a
+/// query is legal and answers the rows before this and after it, because
+/// `await` of a value is the value.
+fn execute<'a>(b: &mut Builder<'a>, stmt: &Operand, span: Span) -> R<()> {
+    if !b.body.is_async {
+        let run = b.rt_call("ts_pg_execute", vec![stmt.clone()], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(run));
+        return Ok(());
+    }
+    let held = Ty::Promise(Box::new(Ty::Void));
+    let rv = b.rt_call("ts_pg_execute_async", vec![stmt.clone()], held.clone(), Repr::F64);
+    let p = b.into_temp(rv, held, Repr::F64);
+    b.await_one(p, &Ty::Void, Repr::F64, span)?;
     Ok(())
 }
 
