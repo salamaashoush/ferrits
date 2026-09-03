@@ -141,6 +141,18 @@ verify:
 values:
     ./benchmarks/values/run.sh
 
+# A Node-API addon linked into a compiled program, against the same addon under
+# node. Not under `examples/`, because the program needs a `.node` file that has
+# to be built first and every gate that walks that directory compiles what it
+# finds; this builds the addon with plain clang and then compiles the program
+# that imports it.
+#
+# Three builds, because the gates with an opinion about this boundary are not
+# `cargo build`: a handle owns a count and a scope releases a run of them.
+[doc("Node-API: an addon linked while compiling, byte-identical to node")]
+napi: build
+    ./benchmarks/napi/verify.sh
+
 # node has no `tsllvm:tui`, so `conformance.sh` cannot see this surface at all
 # and the gate has to be built. What it holds is the bytes: a renderer that
 # draws the right thing while emitting six times as many of them is a
@@ -269,7 +281,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance types testrunner reproducible rc runtime _linux verify values sanitize tui _gfx
+ready: clippy abi test conformance types testrunner reproducible rc runtime _linux verify values napi sanitize tui _gfx
     @echo "ready"
 
 [doc("Delete build output")]
