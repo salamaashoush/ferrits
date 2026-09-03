@@ -1446,6 +1446,40 @@ pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
     on_surface(recv, name, Half::Callable)
 }
 
+/// Every surface a receiver reaches, its own before the one it inherits.
+///
+/// The lookup order `on_surface` walks, handed out rather than walked, because
+/// a member a *program* declared is not in this table and has to be looked for
+/// under the same names in the same order. `Uint8Array` reaching
+/// `Uint8Array.prototype` before `TypedArray.prototype` is the property that
+/// matters: an extension on the narrower one wins, the way a built member on
+/// it already does.
+pub fn surfaces_for(recv: &Ty) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = own_surfaces_of(recv).to_vec();
+    if let Some(s) = surface_of(recv) {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The surface a `declare global { interface X { ... } }` extends, or `None`
+/// where `X` is a name the program is declaring for itself.
+///
+/// Two spellings, both `lib.d.ts`'s. `interface Array<T>` is the instance
+/// surface and `interface ArrayConstructor` is the static one, which is how
+/// TypeScript separates `[].map` from `Array.from`. A name matching neither is
+/// an ordinary global interface and keeps meaning what it means today.
+pub fn extended_surface(name: &str) -> Option<&'static str> {
+    let proto = format!("{name}.prototype");
+    if let Some(s) = surface_name(&proto) {
+        return Some(s);
+    }
+    let stem = name.strip_suffix("Constructor")?;
+    surface_name(stem)
+}
+
 /// Whether a witness can carry this member.
 ///
 /// A value satisfies a structural type by having its methods, and what crosses

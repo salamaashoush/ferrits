@@ -531,6 +531,16 @@ impl<'a> Builder<'a> {
                     None => Some(obj.name.as_str().to_string()),
                 };
                 if let Some(as_ns) = as_ns {
+                    // A static the program added, before the table's own arms
+                    // for the same reason the checker reads it there: each of
+                    // those is a `match` on the name ending in a refusal, and
+                    // an extension is on none of them.
+                    if let Some(sig) = self.a.static_extension(&as_ns, &prop).cloned() {
+                        let mut args = self.args_for(c, &sig)?;
+                        self.pad_and_count(&mut args, &sig, c.arguments.len());
+                        let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+                        return Ok((rv, ty, repr));
+                    }
                     match as_ns.as_str() {
                         // Every `console` member, reached the same way whether
                         // it came from the global or from `node:console`.
@@ -2587,6 +2597,18 @@ impl<'a> Builder<'a> {
                 ),
                 _ => self.table_method(m, recv, &base, c, ty, repr, m_span),
             };
+        }
+
+        // A member the program added to that surface. One direct call with
+        // the receiver as its first argument, which is what a method on a
+        // class already is: there is no prototype object here to look one up
+        // on, and the assignment that gave it a body emitted nothing.
+        if let Some(sig) = self.a.extension(&base, &prop).cloned() {
+            let mut args = vec![recv];
+            args.extend(self.args_for(c, &sig)?);
+            self.pad_and_count(&mut args, &sig, c.arguments.len());
+            let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+            return Ok((rv, ty, repr));
         }
 
         // What the table does not name. `map`, `reduce` and the rest of the

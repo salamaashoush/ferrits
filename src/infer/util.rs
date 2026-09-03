@@ -46,6 +46,12 @@ impl<'a> Infer<'a> {
     /// have something to say about one. Hono's four `throw PATH_ERROR`s
     /// reported six sites that way.
     pub(super) fn undefined(&mut self, span: Span, name: &str) -> Ty {
+        // A global the program declared and wrote, which no file's scope holds
+        // a symbol for: `declare global { var x: T }` binds a name and nothing
+        // else, so the name is what it is looked up by.
+        if let Some(g) = self.a.ext_globals.get(name) {
+            return g.ty.clone();
+        }
         if let Some(module) = crate::api::exported_by(name) {
             self.err(
                 span,

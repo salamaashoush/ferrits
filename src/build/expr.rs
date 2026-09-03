@@ -217,7 +217,24 @@ impl<'a> Builder<'a> {
                 self.expr(last)
             }
             Expression::UnaryExpression(u) => self.unary(u),
-            Expression::AssignmentExpression(a) => self.assign(a),
+            Expression::AssignmentExpression(a) => {
+                // The definition site of an extension, wherever it is written:
+                // a shipped polyfill guards its own writes, so this is as
+                // likely to be the live side of an `||` as a statement of its
+                // own. It emits nothing either way; the body is a function
+                // `build_extensions` writes and there is no prototype object
+                // here to store into.
+                if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
+                    if self.is_ext_write(m) {
+                        return Ok((
+                            RValue::Use(Operand::Const(Const::Undef)),
+                            Ty::Void,
+                            Repr::Int,
+                        ));
+                    }
+                }
+                self.assign(a)
+            }
             Expression::ConditionalExpression(c) => self.conditional(c),
             Expression::UpdateExpression(u) => self.update(u),
             Expression::CallExpression(c) => self.call(c),
@@ -1333,6 +1350,11 @@ impl<'a> Builder<'a> {
     }
 
     fn ident(&mut self, id: &'a IdentifierReference<'a>) -> R<(RValue, Ty, Repr)> {
+        // A global the program declared, which has no symbol to look up: the
+        // name is the binding.
+        if let Some(g) = self.a.ext_globals.get(id.name.as_str()).cloned() {
+            return Ok((RValue::Load(Place::Global(g.slot)), g.ty, g.repr));
+        }
         let Some(sym) = self.sym_of_ref(id) else {
             return err(self.file, 
                 id.span,
@@ -1468,6 +1490,27 @@ impl<'a> Builder<'a> {
         let node = node_id_of_binary(b);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+
+        // `"m" in X.prototype`, which the checker answered from the surface:
+        // there is no prototype object to walk and `X` is not a value, so
+        // neither side can be lowered. `loader::fold_bool` kills this where it
+        // guards something; here is what is left when a program reads it.
+        if b.operator == BinaryOperator::In {
+            if let Ty::BoolLit(v) = ty.inner() {
+                let proto = matches!(&b.right, Expression::StaticMemberExpression(m)
+                    if m.property.name.as_str() == "prototype");
+                let global = matches!(&b.right, Expression::Identifier(o)
+                    if matches!(o.name.as_str(), "globalThis" | "global"));
+                if proto || global {
+                    let v = *v;
+                    return Ok((
+                        RValue::Use(Operand::Const(Const::Bool(v))),
+                        Ty::Bool,
+                        Repr::Int,
+                    ));
+                }
+            }
+        }
 
         // Decided by the operands rather than by the result, a comparison of
         // two `bigint`s answering a `boolean`.
@@ -3024,6 +3067,11 @@ impl<'a> Builder<'a> {
     /// module-level `let` that `n = n + 1` assigned to perfectly well. The two
     /// paths share this now, which is what stops them disagreeing again.
     pub(in crate::build) fn ident_place(&mut self, id: &IdentifierReference<'a>) -> R<(Place, Ty, Repr)> {
+        // The bare half of a global the program declared, which is the same
+        // slot `globalThis.x` names.
+        if let Some(g) = self.a.ext_globals.get(id.name.as_str()).cloned() {
+            return Ok((Place::Global(g.slot), g.ty, g.repr));
+        }
         let Some(sym) = self.sym_of_ref(id) else {
             return err(self.file, id.span, format!("`{}` is not a value", id.name));
         };

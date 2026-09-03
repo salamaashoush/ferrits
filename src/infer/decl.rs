@@ -19,7 +19,7 @@ impl<'a> Infer<'a> {
     /// What a specifier in the file being walked names. The loader already
     /// resolved and reported it, so a miss here is a specifier that failed to
     /// resolve and has an error against it already.
-    fn dep_of(&self, spec: &str) -> Option<Dep> {
+    pub(super) fn dep_of(&self, spec: &str) -> Option<Dep> {
         self.graph.unit(self.file).dep(spec)
     }
 
@@ -898,8 +898,20 @@ impl<'a> Infer<'a> {
                 // `declare global { interface Window {} }` carries no prefix,
                 // because that is what it means: the members are the ones a
                 // program writes without qualifying them.
+                //
+                // An interface naming a builtin surface is not a type at all,
+                // it is an extension, and `extend.rs` is what reads it. Left
+                // here it registered a second `Array`, which then won every
+                // `Array<number>` in the program: the annotation resolved to
+                // an empty shape and every method on it was missing.
                 Statement::TSGlobalDeclaration(g) => {
-                    Self::collect_type_decls(&g.body.body, prefix, out);
+                    let mut inner = Vec::new();
+                    Self::collect_type_decls(&g.body.body, prefix, &mut inner);
+                    inner.retain(|(n, _)| {
+                        let bare = n.rsplit('.').next().unwrap_or(n);
+                        crate::api::extended_surface(bare).is_none()
+                    });
+                    out.extend(inner);
                 }
                 _ => {}
             }
@@ -914,7 +926,7 @@ impl<'a> Infer<'a> {
     /// and is the program node runs; a body with a `function` or a `const` in
     /// it asks for an export the module does not have, and node refuses the
     /// import.
-    fn augments_a_value(body: &'a [Statement<'a>]) -> bool {
+    pub(super) fn augments_a_value(body: &'a [Statement<'a>]) -> bool {
         body.iter().any(|s| match s {
             Statement::TSInterfaceDeclaration(_) | Statement::TSTypeAliasDeclaration(_) => false,
             Statement::ExportDeclaration(d) => !matches!(
@@ -945,13 +957,12 @@ impl<'a> Infer<'a> {
     /// export named 'twice'` under node and `Export named 'twice' not found in
     /// module 'node:path'` under bun. There is no behaviour to match.
     ///
-    /// A body declaring only **types** is refused as a gap, because node and
-    /// bun both run it: `declare module "./lib.ts" { interface Request { user?:
-    /// string } }` merges into an interface the module already exports, emits
-    /// nothing, and prints. It is the shape every middleware package in node
-    /// is typed with. Until the mechanism in `NEXT-EXTEND.md`'s item 2 exists
-    /// the merge is not performed, and saying so here is better than dropping
-    /// it and reporting a missing property somewhere else.
+    /// A body declaring only **types** is a merge into what the module already
+    /// exports, adds nothing at run time, and is the program node runs, so it
+    /// is performed rather than refused: `apply_augmentations` is the other
+    /// half. What is refused there is an augmentation naming something this
+    /// compiler cannot merge into, a module with no source of its own or an
+    /// interface it does not export.
     ///
     /// A declaration file is left alone in both cases. `declare module "x"`
     /// there is how a package with no types of its own is described, nothing
@@ -980,12 +991,9 @@ impl<'a> Infer<'a> {
                      would describe: {fix}"
                 )
             } else {
-                format!(
-                    "the types this adds to `{spec}` are not merged into it yet, so a program \
-                     reading one would be told the property is not there. node and bun both run \
-                     this, so it is a gap and not a divergence: NEXT-EXTEND.md's item 2 is where \
-                     the mechanism is decided"
-                )
+                // Merged rather than refused; `apply_augmentations` does it
+                // and reports what it cannot reach.
+                continue;
             };
             self.err(m.span, msg);
         }
@@ -996,7 +1004,23 @@ impl<'a> Infer<'a> {
     pub(super) fn declare_types(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
         let cyclic = Self::cyclic_layout_aliases(body);
-        let decls = Self::type_decls(body);
+        let mut decls = Self::type_decls(body);
+        // `class C {}` beside `interface C {}` is one thing with the members
+        // of both, so the interface is not a layout of its own: registering it
+        // would put a second `C` in the shape table, and `type_ref` reads that
+        // before it reads the class, so every `C` in the program became the
+        // empty interface.
+        let class_names: HashSet<String> =
+            Self::class_decls(body).into_iter().map(|(_, n)| n).collect();
+        decls.retain(|(n, stmt)| {
+            let Statement::TSInterfaceDeclaration(d) = stmt else { return true };
+            if !class_names.contains(n) || d.type_parameters.is_some() {
+                return true;
+            }
+            self.class_ifaces[file].insert(n.clone(), d);
+            false
+        });
+        let decls = decls;
         // The bare name each namespace member is reachable by from inside its
         // own namespace, where that name means one thing. `ns_bare` says why
         // this is a rewrite rather than a second registration: two names for
@@ -1507,6 +1531,15 @@ impl<'a> Infer<'a> {
             }
             _ => Some(joined),
         }
+    }
+
+    /// The same, for `extend.rs`, which builds the fields an augmentation
+    /// contributes and has nowhere else to get them from.
+    pub(super) fn signature_fields_pub(
+        &mut self,
+        members: &'a [TSSignature<'a>],
+    ) -> Vec<Field> {
+        self.signature_fields(members)
     }
 
     fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
@@ -5219,6 +5252,51 @@ impl<'a> Infer<'a> {
                 }
                 self.file = save;
             }
+            // The `interface C` beside this `class C`. Its properties are
+            // fields of the class, laid out after the class's own and
+            // promising nothing about who writes them, which is exactly what
+            // `x!: T` already means here. A method it declares has no body:
+            // the class is where one would be, so one the class does not have
+            // is refused rather than laid out as a slot nothing fills.
+            if let Some(iface) = self.class_ifaces[self.file as usize].get(local).copied() {
+                let mut extra: Vec<Field> = Vec::new();
+                for member in &iface.body.body {
+                    match member {
+                        TSSignature::TSPropertySignature(p) => {
+                            let Some(fname) = field_name(&p.key) else { continue };
+                            if fields.iter().any(|f| f.name == fname)
+                                || statics.iter().any(|f| f.name == fname)
+                            {
+                                continue;
+                            }
+                            let Some(ann) = &p.type_annotation else {
+                                self.err(p.span, format!("`{name}.{fname}` needs a type"));
+                                continue;
+                            };
+                            let mut ty = self.resolve(&ann.type_annotation);
+                            if p.optional {
+                                ty = ty.opt_with(Nullish::UNDEF);
+                            }
+                            extra.push(Field { name: fname, ty, repr: Repr::Int });
+                        }
+                        TSSignature::TSMethodSignature(m) => {
+                            let Some(mname) = field_name(&m.key) else { continue };
+                            if !methods.contains_key(&mname) {
+                                self.err(
+                                    m.span,
+                                    format!(
+                                        "`{name}.{mname}` is declared on the interface beside \
+                                         the class and the class has no body for it. A method \
+                                         merged in this way has nowhere else to come from"
+                                    ),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                fields.extend(extra);
+            }
             let c = self.a.classes.get_mut(&name).unwrap();
             c.statics = statics;
             c.static_methods = static_methods;
@@ -6225,6 +6303,11 @@ fn js_key_order(names: Vec<String>) -> Vec<String> {
 /// by its number, everything else alphabetically. Two literals that spell the
 /// same properties in different orders therefore share one set of offsets, and
 /// a tuple, whose keys are its positions, keeps them in order.
+/// A layout's fields in the order the layout rule puts them.
+pub(super) fn sort_layout(fields: &mut [Field]) {
+    fields.sort_by(layout_cmp);
+}
+
 fn layout_cmp(a: &Field, b: &Field) -> std::cmp::Ordering {
     match (key_index(&a.name), key_index(&b.name)) {
         (Some(x), Some(y)) => x.cmp(&y),

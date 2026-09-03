@@ -220,6 +220,41 @@ impl<'a> Builder<'a> {
         Some(self.a.alias.get(&g).copied().unwrap_or(g))
     }
 
+    /// Whether this write is the body half of an extension, which emits
+    /// nothing. The checker asks the same question of the same syntax; this
+    /// answers it from `ext_instances`, the store that survives into the
+    /// build.
+    pub(in crate::build) fn is_ext_write(&self, m: &StaticMemberExpression<'a>) -> bool {
+        let name = m.property.name.as_str();
+        let (base, proto) = match &m.object {
+            Expression::StaticMemberExpression(inner)
+                if inner.property.name.as_str() == "prototype" =>
+            {
+                let Expression::Identifier(b) = &inner.object else { return false };
+                (b.name.as_str().to_string(), true)
+            }
+            Expression::Identifier(b) => (b.name.as_str().to_string(), false),
+            _ => return false,
+        };
+        let iface = if proto { base } else { format!("{base}Constructor") };
+        let Some(surface) = crate::api::extended_surface(&iface) else { return false };
+        self.a.ext_bodies.iter().any(|i| i.surface == surface && i.name == name)
+    }
+
+    /// The slot `globalThis.x` names, where `x` is a global the program
+    /// declared.
+    pub(in crate::build) fn ext_global_slot(
+        &self,
+        obj: &Expression<'a>,
+        prop: &str,
+    ) -> Option<crate::infer::ExtGlobal> {
+        let Expression::Identifier(o) = obj else { return None };
+        if !matches!(o.name.as_str(), "globalThis" | "global") {
+            return None;
+        }
+        self.a.ext_globals.get(prop).cloned()
+    }
+
     pub(in crate::build) fn fn_key(&self, name: &str) -> Option<&String> {
         self.a.fn_scope[self.file as usize].get(name)
     }

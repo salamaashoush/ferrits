@@ -247,6 +247,10 @@ impl<'a> Builder<'a> {
         let _ty = self.node_ty(node);
         let _repr = self.node_repr(node);
         let prop = m.property.name.as_str();
+        // `globalThis.x`, which reads the same slot the bare name does.
+        if let Some(g) = self.ext_global_slot(&m.object, prop) {
+            return Ok((RValue::Load(Place::Global(g.slot)), g.ty, g.repr));
+        }
         // `super.v` is the base's accessor called on this instance. It never
         // goes through the vtable, which is the whole point of writing it:
         // `super` names the implementation one level up.

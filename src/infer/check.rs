@@ -1564,6 +1564,12 @@ impl<'a> Infer<'a> {
             // `declare` has statements that run and is not this.
             Statement::TSNamespaceDeclaration(m) if m.declare || self.graph.unit(self.file).declaration => {}
             Statement::TSGlobalDeclaration(g) if g.declare || self.graph.unit(self.file).declaration => {}
+            // `declare module "./lib.ts" { interface X { ... } }`, which
+            // `apply_augmentations` performed and which runs nothing: the
+            // members are types and the merge happened before any body was
+            // typed. The half that declares a value is refused where it is
+            // declared, by `refuse_augmentations`.
+            Statement::TSExternalModuleDeclaration(_) => {}
             Statement::BreakStatement(_)
             | Statement::ContinueStatement(_)
             | Statement::EmptyStatement(_)

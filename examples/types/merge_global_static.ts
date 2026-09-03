@@ -1,9 +1,6 @@
-// tsllvm-refuses: `Date` is a type
-//
-// The static half of the same mechanism, and it is refused by a different
-// message than the instance half and the global half, which is the sign that
-// the three are one thing nobody has written rather than three gaps. Clean
-// under `tsc` and prints `0` under node and bun.
+// The static half of the same mechanism, which `lib.d.ts` spells
+// `XConstructor`. No receiver, so the body takes none and `this` inside it is
+// what `this` in any other function here is.
 declare global {
   interface DateConstructor {
     epoch(): number;

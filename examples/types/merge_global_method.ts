@@ -1,9 +1,7 @@
-// tsllvm-refuses: a program cannot add `last` to `Array.prototype`
-//
-// The shape `NEXT-EXTEND.md`'s item 2 decides: a `declare global` giving the
-// signature and a prototype write giving the body. node and bun both run this
-// one, so the refusal is the gap rather than a divergence, and the line that
-// would build it goes in `src/api/array.rs` until the mechanism exists.
+// A member a program adds to a builtin surface: the `declare global` gives it
+// a signature, the write gives it a body, and the call is a direct call with
+// the receiver as its first argument. There is no prototype object here for
+// the write to have written to, so it emits nothing.
 declare global {
   interface Array<T> {
     last(): T | undefined;
@@ -15,5 +13,6 @@ Array.prototype.last = function () {
 };
 
 console.log([1, 2, 3].last());
+console.log(["a", "b"].last());
 
 export {};

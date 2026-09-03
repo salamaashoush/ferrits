@@ -101,6 +101,15 @@ impl<'a> Builder<'a> {
             .map(|(n, t, r)| (n.clone(), t.ll_repr(*r)))
             .collect();
         out.extend(self.static_globals.iter().map(|(n, t)| (n.clone(), *t)));
+        // A global the program declared, which has no symbol in any file's
+        // scope and so is not in `globals` above: `declare global` binds a
+        // name and nothing else.
+        out.extend(
+            self.a
+                .ext_globals
+                .values()
+                .map(|g| (g.slot.clone(), g.ty.ll_repr(g.repr))),
+        );
         out.sort();
         out.dedup();
         out
@@ -146,6 +155,7 @@ impl<'a> Builder<'a> {
                 // checker draws the same line and for the same reason.
                 if matches!(stmt, Statement::TSNamespaceDeclaration(m) if m.declare)
                     || matches!(stmt, Statement::TSGlobalDeclaration(g) if g.declare)
+                    || matches!(stmt, Statement::TSExternalModuleDeclaration(_))
                 {
                     continue;
                 }
@@ -195,7 +205,105 @@ impl<'a> Builder<'a> {
         })?;
         out.extend(self.build_instances()?);
         out.extend(self.build_method_instances()?);
+        out.extend(self.build_extensions()?);
         Ok(out)
+    }
+
+    /// One body per instantiation of a member a program added to a builtin
+    /// surface.
+    ///
+    /// Shaped like a method and not like a function: the first parameter is
+    /// the receiver, and `this` inside the body is that parameter. What it is
+    /// not is a class, so the type of `this` is whatever the receiver was
+    /// instantiated for, a `number[]` or a `Map<string, number>` rather than a
+    /// `Ty::Class`.
+    fn build_extensions(&mut self) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for inst in self.a.ext_bodies.clone() {
+            let Some(sig) = self.a.fns.get(&inst.key).cloned() else { continue };
+            let save = self.file;
+            let save_scope = self.scope;
+            self.file = inst.body_file;
+            self.scope = inst.scope;
+            let body = &self.graph.unit(inst.body_file).program.body;
+            let found = crate::infer::extend::ext_writes(body)
+                .into_iter()
+                .find(|w| w.func.node_id() == inst.body_node);
+            if let Some(w) = found {
+                if let Some(fb) = &w.func.body {
+                    out.push(self.build_extension(&inst.recv, &sig, &w.func.params, fb, w.span)?);
+                }
+            }
+            self.scope = save_scope;
+            self.file = save;
+        }
+        Ok(out)
+    }
+
+    fn build_extension(
+        &mut self,
+        recv: &Ty,
+        sig: &FnSig,
+        params: &'a FormalParameters<'a>,
+        fbody: &'a FunctionBody<'a>,
+        span: Span,
+    ) -> R<Body> {
+        let name = sig.ll_name.trim_start_matches('@').to_string();
+        self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.ret_slot = None;
+        self.ret_slot_optional = false;
+
+        // A static extension has no receiver: `Date.epoch()` is a call to a
+        // function and `this` inside it is what `this` in a `function` here
+        // always is, which is nothing. `Ty::Void` is what the instantiation
+        // filed it under and is what says so.
+        if *recv != Ty::Void {
+            let this = self.body.new_local(recv.clone(), Repr::F64, Some("this".into()));
+            self.body.params.push(this);
+            self.this_local = Some(this);
+        }
+
+        for (i, p) in params.items.iter().enumerate() {
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            self.bind_param(&p.pattern, ty, repr);
+        }
+        if let Some(rest) = &params.rest {
+            let i = params.items.len();
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            self.bind_param(&rest.rest.argument, ty, repr);
+        }
+
+        self.reserve_argc(sig.min_args, sig.params.len());
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+        self.create_param_cells();
+        self.flush_param_cells();
+        self.unpack_params()?;
+        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
+        self.scoped(&fbody.statements)?;
+        if sig.ret == Ty::Void {
+            self.terminate(Term::Return(None));
+        } else if crate::infer::check::voidable_ret(&sig.ret) {
+            let v = self.into_temp(
+                RValue::Use(Operand::Const(Const::Undef)),
+                sig.ret.clone(),
+                Repr::F64,
+            );
+            self.terminate(Term::Return(Some(v)));
+        } else {
+            self.terminate(Term::Unreachable);
+        }
+        self.this_local = None;
+        let _ = span;
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
     /// One body per instantiation of a method that has type parameters of its

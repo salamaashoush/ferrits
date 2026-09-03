@@ -13,6 +13,13 @@ impl<'a> Builder<'a> {
     /// exist.
     pub(in crate::build) fn member_place(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(Place, Ty, Repr)> {
             let prop = m.property.name.as_str().to_string();
+            // `globalThis.x` is the slot the declaration reserved, and the
+            // same slot the bare name reads: a store through either goes
+            // through the ordinary machinery, releases what was there and
+            // counts what replaces it.
+            if let Some(g) = self.ext_global_slot(&m.object, &prop) {
+                return Ok((Place::Global(g.slot), g.ty, g.repr));
+            }
             if let Some(c) = self.class_value(&m.object) {
                 let Some((owner, f)) = self.a.static_field(&c, &prop) else {
                     return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));

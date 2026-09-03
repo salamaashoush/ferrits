@@ -895,6 +895,13 @@ impl<'a> Infer<'a> {
                 // reported nine errors none of which said what the program had
                 // done. This says it once and says what would fix it.
                 if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
+                    // The assignment half of an extension, whose declaration
+                    // was found and whose body is typed once per receiver by
+                    // `drain_extensions`. It emits nothing and there is no
+                    // prototype object for it to have written to.
+                    if self.is_ext_write(m) {
+                        return Ty::Void;
+                    }
                     if let Some(msg) = self.extension_write(m) {
                         self.err(m.span, msg);
                         // The right side is still typed, so a mistake inside
@@ -1424,6 +1431,33 @@ impl<'a> Infer<'a> {
 
     fn tc_binary(&mut self, b: &'a BinaryExpression<'a>) -> Ty {
         use BinaryOperator as B;
+        // `"m" in X.prototype` is a question about a surface rather than about
+        // a value, so neither side is typed as one: there is no prototype
+        // object here to look in. What answers is the table plus whatever the
+        // program added to it, because reading only the table would say
+        // `false` about a member the program declared two lines up. Read
+        // before either side, `X` not being a value.
+        if b.operator == B::In {
+            if let Some((surface, name)) = self.proto_query(b) {
+                let has = crate::api::surface_has(&surface, &name) == Some(true)
+                    || self.has_ext_decl(&surface, &name);
+                return Ty::BoolLit(has);
+            }
+            // `"x" in globalThis`, the same question about the global object,
+            // which is not a value here either.
+            if let (Expression::StringLiteral(name), Expression::Identifier(o)) =
+                (&b.left, &b.right)
+            {
+                if matches!(o.name.as_str(), "globalThis" | "global")
+                    && self.sym_of(o).is_none()
+                {
+                    let n = name.value.as_str();
+                    let has = crate::api::global_typeof(n).is_some_and(|t| t != "undefined")
+                        || self.a.ext_globals.contains_key(n);
+                    return Ty::BoolLit(has);
+                }
+            }
+        }
         // The right of `instanceof` names a class, which is not a value here,
         // so it is read before either side is typed as one.
         if b.operator == B::Instanceof {
@@ -1697,12 +1731,67 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The type of `globalThis.x` where `x` is a global the program declared.
+    pub(super) fn ext_global_ty(&self, obj: &'a Expression<'a>, prop: &str) -> Option<Ty> {
+        let Expression::Identifier(o) = obj else { return None };
+        if !matches!(o.name.as_str(), "globalThis" | "global") {
+            return None;
+        }
+        self.a.ext_globals.get(prop).map(|g| g.ty.clone())
+    }
+
+    /// `"m" in X.prototype`, as the surface and the member it asks about.
+    fn proto_query(&self, b: &'a BinaryExpression<'a>) -> Option<(String, String)> {
+        let Expression::StringLiteral(name) = &b.left else { return None };
+        let Expression::StaticMemberExpression(m) = &b.right else { return None };
+        if m.property.name.as_str() != "prototype" {
+            return None;
+        }
+        let Expression::Identifier(base) = &m.object else { return None };
+        // A binding of the program's own shadows the builtin, so a local
+        // called `Array` is a value with a `prototype` field and not this
+        // question at all.
+        if self.sym_of(base).is_some() {
+            return None;
+        }
+        let surface = format!("{}.prototype", base.name);
+        crate::api::has_surface(&surface).then(|| (surface, name.value.as_str().to_string()))
+    }
+
+    /// Whether this write is the body half of an extension the program also
+    /// declared.
+    ///
+    /// The pattern is `extend::ext_writes`'s, asked of one target rather than
+    /// walked over a file, because this is the checker meeting the same
+    /// assignment from the other direction.
+    pub(super) fn is_ext_write(&self, m: &StaticMemberExpression<'a>) -> bool {
+        let name = m.property.name.as_str();
+        let (base, proto) = match &m.object {
+            Expression::StaticMemberExpression(inner)
+                if inner.property.name.as_str() == "prototype" =>
+            {
+                let Expression::Identifier(b) = &inner.object else { return false };
+                (b.name.as_str().to_string(), true)
+            }
+            Expression::Identifier(b) => (b.name.as_str().to_string(), false),
+            _ => return false,
+        };
+        let iface = if proto { base } else { format!("{base}Constructor") };
+        let Some(surface) = crate::api::extended_surface(&iface) else { return false };
+        self.has_ext_decl(surface, name)
+    }
+
     /// The message for a write that would extend a surface this compiler laid
     /// out, or `None` where the target is an ordinary property.
     fn extension_write(&self, m: &StaticMemberExpression<'a>) -> Option<String> {
         let prop = m.property.name.as_str();
         // `globalThis.x = v`, where `globalThis` is not a value here at all.
         if let Expression::Identifier(id) = &m.object {
+            // Unless the program declared `x`, in which case there is a slot
+            // to store into and this is the write that fills it.
+            if self.ext_global_ty(&m.object, prop).is_some() {
+                return None;
+            }
             if matches!(id.name.as_str(), "globalThis" | "global") {
                 return Some(format!(
                     "a program cannot add `{prop}` to `{}`; the global surface is fixed \
@@ -1758,6 +1847,9 @@ impl<'a> Infer<'a> {
                 None => self.undefined(id.span, &id.name),
             },
             AssignmentTarget::StaticMemberExpression(m) => {
+                if let Some(t) = self.ext_global_ty(&m.object, m.property.name.as_str()) {
+                    return t;
+                }
                 if let Some(c) = self.class_value(&m.object) {
                     let prop = m.property.name.as_str();
                     return self.static_member_ty(&c, prop, m.span);
@@ -2121,6 +2213,12 @@ impl<'a> Infer<'a> {
 
     fn tc_static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
         let prop = m.property.name.as_str().to_string();
+        // `globalThis.x`, where `x` is a global the program declared. Read
+        // before the object is typed, `globalThis` not being a value here: it
+        // is the same slot the bare name reads and the two cannot disagree.
+        if let Some(t) = self.ext_global_ty(&m.object, &prop) {
+            return t;
+        }
         if is_import_meta(&m.object) {
             if self.graph.unit(self.file).meta(&prop).is_none() {
                 self.err(m.span, format!("`import.meta.{prop}` is not supported"));

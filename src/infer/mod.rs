@@ -38,6 +38,7 @@ mod repr;
 mod bce;
 mod escape;
 mod closure;
+pub mod extend;
 mod fill;
 use fill::Empty;
 
@@ -104,6 +105,37 @@ pub struct FnSig {
 }
 
 /// One signature of an overload set: what a call site may write.
+/// One instantiation of an extension, in the order it was made.
+#[derive(Clone)]
+pub struct ExtInstance {
+    pub key: String,
+    pub surface: String,
+    pub name: String,
+    pub recv: Ty,
+    /// Where the assignment that gives it a body was written. The builder and
+    /// the representation pass each walk back to that syntax, which is what a
+    /// generic function's instantiations already do.
+    pub body_file: FileId,
+    pub body_node: NodeId,
+    /// The scope its body's node types live under.
+    ///
+    /// Never zero. The ordinary walks reach a body through a `function`
+    /// declaration and an extension's is an assignment, so no pass finds one
+    /// by accident and there is no first instantiation that could have the
+    /// program's own maps: two receivers are two answers for the same nodes,
+    /// which is exactly what a generic function's instantiations are.
+    pub scope: u32,
+}
+
+/// A binding a program added to the global object.
+#[derive(Clone)]
+pub struct ExtGlobal {
+    /// The module global its value lives in.
+    pub slot: String,
+    pub ty: Ty,
+    pub repr: Repr,
+}
+
 #[derive(Clone)]
 pub struct Overload {
     pub params: Vec<Ty>,
@@ -641,6 +673,16 @@ pub struct Analysis {
     /// The bodies `stack_call` names, which are emitted a second time taking
     /// that storage as their first parameter.
     pub out_bodies: HashSet<String>,
+    /// One instantiation of a program-declared extension per receiver type:
+    /// the surface, the member and the receiver, to the key its signature is
+    /// filed under in `fns`.
+    pub ext_instances: HashMap<(String, String, Ty), String>,
+    /// The same instantiations in the order they were made, which is what the
+    /// builder walks to emit one body each.
+    pub ext_bodies: Vec<ExtInstance>,
+    /// A global a `declare global { var x: T }` declared and an assignment
+    /// gave a value, by the name a program reads it under.
+    pub ext_globals: HashMap<String, ExtGlobal>,
     pub unchecked_index: bool,
     /// Layout index for each tuple type that appears in the program.
     pub tuple_shape: HashMap<Vec<Ty>, u32>,
@@ -1124,6 +1166,30 @@ pub struct Lambda {
 }
 
 impl Analysis {
+    /// The signature of a member a program added to a builtin surface, under
+    /// the same surface order the table itself is walked in.
+    ///
+    /// The table is asked first everywhere this is: a built member wins, and a
+    /// program declaring one that already exists was refused where it was
+    /// declared rather than shadowed here.
+    pub fn extension(&self, recv: &Ty, name: &str) -> Option<&FnSig> {
+        let recv = recv.inner().widen_lits();
+        for surface in crate::api::surfaces_for(&recv) {
+            let key = (surface.to_string(), name.to_string(), recv.clone());
+            if let Some(k) = self.ext_instances.get(&key) {
+                return self.fns.get(k);
+            }
+        }
+        None
+    }
+
+    /// The same for a static surface, whose receiver is the constructor and
+    /// carries no type arguments.
+    pub fn static_extension(&self, surface: &str, name: &str) -> Option<&FnSig> {
+        let k = self.ext_instances.get(&(surface.to_string(), name.to_string(), Ty::Void))?;
+        self.fns.get(k)
+    }
+
     /// How an element of `T[]` is held. Only `number` has a choice; every
     /// other element type has one shape, and `Repr` says nothing about it.
     pub fn elem_repr(&self, elem: &Ty) -> Repr {
@@ -1392,6 +1458,18 @@ pub struct Infer<'a> {
     instantiations: HashMap<(FileId, String, Vec<Ty>), u32>,
     /// The type each parameter in scope stands for, innermost last.
     type_params: Vec<HashMap<String, Ty>>,
+    /// An `interface C` standing beside a `class C`, by the name both carry.
+    ///
+    /// TypeScript merges the two and so does this: the interface's properties
+    /// become the class's, laid out where the class's own are. Kept here
+    /// rather than registered as a shape, because two things of one name are
+    /// one thing and a layout compared by index has to be one.
+    class_ifaces: Vec<HashMap<String, &'a TSInterfaceDeclaration<'a>>>,
+    /// Every member a program declared on a builtin surface, paired with the
+    /// assignment that gives it a body. `extend.rs` is the whole of it.
+    ext_decls: HashMap<(String, String), extend::ExtDecl<'a>>,
+    /// Instantiations whose body has not been typed yet.
+    pending_ext: Vec<String>,
     /// How many generic *aliases* are being expanded right now.
     ///
     /// A generic interface reserves its layout before it resolves its fields,
@@ -1630,6 +1708,9 @@ fn analyze_once<'a>(
         pending_instances: Vec::new(),
         instantiations: HashMap::default(),
         type_params: Vec::new(),
+        class_ifaces: vec![HashMap::default(); n],
+        ext_decls: HashMap::default(),
+        pending_ext: Vec::new(),
         alias_depth: 0,
         expanding: HashSet::default(),
         cells: 0,
@@ -1738,6 +1819,15 @@ fn analyze_once<'a>(
     // for one, which `bind_import` reports against the import rather than
     // here, where there is nothing to point at.
     inf.code = graph.order.iter().copied().filter(|f| !graph.unit(*f).declaration).collect();
+    // Every member a program adds to a builtin surface, over the whole graph
+    // rather than per file: an extension is in effect wherever the file
+    // carrying it is reachable, so the file that declares one is rarely the
+    // file that calls it.
+    inf.collect_extensions();
+    // And what a program adds to another module's types, after every file's
+    // own are defined: the shape being merged into has to exist and hold its
+    // own fields before anything is added to it.
+    inf.apply_augmentations();
     inf.resolve_hierarchy();
     // A parameter with no annotation is settled from the calls that reach it,
     // before anything reads a parameter type: the layouts, the representation
@@ -1793,7 +1883,10 @@ fn analyze_once<'a>(
         inf.drain_class_instances();
         inf.drain_instances();
         inf.drain_methods();
-        if inf.pending_classes.is_empty() {
+        // An extension body may reach another extension, and typing it is
+        // what queues the second, so this drains in the same loop.
+        inf.drain_extensions();
+        if inf.pending_classes.is_empty() && inf.pending_ext.is_empty() {
             break;
         }
     }
@@ -1819,6 +1912,7 @@ fn analyze_once<'a>(
             // walked under the scope it was typed in, so two of them may hold
             // a number differently: which one they are is what decides it.
             inf.rp_fn_instances();
+            inf.rp_ext_instances();
             inf.rp_class_instances();
             inf.rp_method_instances();
             if !inf.changed {
@@ -1830,6 +1924,7 @@ fn analyze_once<'a>(
     inf.recording = true;
     inf.each_file(|inf, p| inf.repr_pass(p));
     inf.rp_fn_instances();
+    inf.rp_ext_instances();
     inf.rp_class_instances();
     inf.rp_method_instances();
 

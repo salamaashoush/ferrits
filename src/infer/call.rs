@@ -3591,6 +3591,17 @@ impl<'a> Infer<'a> {
                 return self.tc_call_args_min(c, &sg.params, sg.min_args, out, &what);
             }
             if let Some(g) = self.global_name(&m.object) {
+                // A static a program added, which is the instance case
+                // pointed at `XConstructor` instead of at `X`. Before the
+                // table's own arms, because those are a `match` on the name
+                // with a refusal at the end of each: an extension is not on
+                // any of them, and a name the table already has was skipped
+                // where it was declared.
+                if let Some(key) = self.static_extension_for(&g, &prop) {
+                    let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
+                    let what = format!("`{g}.{prop}`");
+                    return self.tc_sig_call(c, &sig, &what);
+                }
                 // The table is the inventory of the whole surface, including
                 // what is declared and not built. Reaching one of those is an
                 // error naming it rather than a member that is silently not
@@ -4566,6 +4577,18 @@ impl<'a> Infer<'a> {
                     }
                 }
                 return if make_opt { sg.ret.opt() } else { sg.ret };
+            }
+
+            // A member the *program* added to that surface, which is the same
+            // lookup one rung down: the table first, so a built member wins a
+            // name a program also declared, and a program that declared one
+            // anyway was refused where it declared it. `extend.rs` has the
+            // whole mechanism.
+            if let Some(key) = self.extension_for(&recv, &prop) {
+                let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
+                let what = format!("`{}.{prop}`", self.a.show(&recv));
+                let t = self.tc_sig_call(c, &sig, &what);
+                return if make_opt { t.opt() } else { t };
             }
 
             // A field holding a C function, which `dlopen` is what puts there.

@@ -311,6 +311,46 @@ impl<'a> Infer<'a> {
     /// The first is walked with the file it was declared in, from `repr_pass`
     /// above, because it types into the program's own maps and everything
     /// downstream sees it as an ordinary function.
+    /// Every extension body, with `this` bound to the receiver it was
+    /// instantiated for.
+    ///
+    /// The same walk `rp_fn_instances` does one line down, and it has to
+    /// happen: without it a body whose parameters the signature declares as
+    /// `Repr::Int` is walked by nothing, and the pass that decides how a
+    /// number is held never sees the one place it is read.
+    pub(super) fn rp_ext_instances(&mut self) {
+        for inst in self.a.ext_bodies.clone() {
+            let Some(sig) = self.a.fns.get(&inst.key).cloned() else { continue };
+            let save = self.file;
+            let save_scope = self.scope;
+            self.file = inst.body_file;
+            self.scope = inst.scope;
+            let body = &self.graph.unit(inst.body_file).program.body;
+            let found = super::extend::ext_writes(body)
+                .into_iter()
+                .find(|w| w.func.node_id() == inst.body_node);
+            if let Some(w) = found {
+                let prev = self.cur_fn.replace(FnKey::Free(inst.key.clone()));
+                let has_this = inst.recv != Ty::Void;
+                if has_this {
+                    self.this_sym.push(inst.recv.clone());
+                }
+                self.bind_param_reprs(&w.func.params, &sig.params, &sig.param_repr);
+                if let Some(b) = &w.func.body {
+                    for st in &b.statements {
+                        self.rp_stmt(st);
+                    }
+                }
+                if has_this {
+                    self.this_sym.pop();
+                }
+                self.cur_fn = prev;
+            }
+            self.scope = save_scope;
+            self.file = save;
+        }
+    }
+
     pub(super) fn rp_fn_instances(&mut self) {
         for inst in self.a.instances.clone() {
             if inst.scope == 0 {
@@ -1600,6 +1640,26 @@ impl<'a> Infer<'a> {
             }
             let obj_ty = self.ty_at_opt(m.object.node_id());
             self.rp_expr(&m.object);
+            // A member the program added, which is a top-level function under
+            // a key `ext_instances` holds, so it goes through the same
+            // fixpoint an ordinary call does. Without it the call answered
+            // `F64` for a body settled on an `i64` and the caller read the
+            // bits as a double, which is the same failure the static-method
+            // comment below records. It runs before the builtin arms because
+            // those answer for their own surface and an extension is not on
+            // it; it cannot shadow one, a member the table already has being
+            // refused where it was declared.
+            let ext = obj_ty
+                .as_ref()
+                .and_then(|t| self.a.extension(t, prop.as_str()))
+                .or_else(|| {
+                    let Expression::Identifier(o) = &m.object else { return None };
+                    self.a.static_extension(o.name.as_str(), prop.as_str())
+                })
+                .map(|s| s.ll_name.trim_start_matches("@ts.").to_string());
+            if let Some(key) = ext.filter(|k| self.a.fns.contains_key(k)) {
+                return self.rp_named_call(&key, c);
+            }
             if let Some(Ty::Array(el)) = &obj_ty {
                 let el = el.clone();
                 // The loop that runs a callback is one the compiler wrote, and
