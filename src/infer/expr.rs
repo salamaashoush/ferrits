@@ -110,6 +110,28 @@ impl<'a> Infer<'a> {
         self.set_ty(id, t)
     }
 
+    /// Whether an optional link on this chain can stop it before the end.
+    ///
+    /// `?.` on something that cannot be nullish stops nothing, and `tsc` types
+    /// it as though it were not written, so the question is about the object's
+    /// type as well as about the syntax.
+    fn chain_bails(&self, e: &Expression<'a>) -> bool {
+        let stops =
+            |o: &Expression<'a>, optional: bool| optional && self.ty_at(o.node_id()).is_opt();
+        match e {
+            Expression::StaticMemberExpression(m) => {
+                stops(&m.object, m.optional) || self.chain_bails(&m.object)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                stops(&m.object, m.optional) || self.chain_bails(&m.object)
+            }
+            Expression::CallExpression(c) => {
+                stops(&c.callee, c.optional) || self.chain_bails(&c.callee)
+            }
+            _ => false,
+        }
+    }
+
     /// The member of a tagged type a literal is going to be.
     ///
     /// The expression is checked before the type: this runs for every
@@ -529,7 +551,20 @@ impl<'a> Infer<'a> {
             Expression::ChainExpression(ch) => match &ch.expression {
                 ChainElement::CallExpression(c) => {
                     let t = self.tc_call(c, None);
-                    self.set_ty(c.node_id(), t)
+                    let t = self.set_ty(c.node_id(), t);
+                    // The call's own node keeps the return type, because the
+                    // builder emits the call from it. The chain answers
+                    // `undefined` instead wherever a link before the call
+                    // stops it, which is what `a?.b()` means and what this
+                    // used to leave out: the value came back typed `string`
+                    // with nothing in it, and printing it read a null pointer.
+                    if self.chain_bails(&c.callee)
+                        || (c.optional && self.ty_at(c.callee.node_id()).is_opt())
+                    {
+                        t.opt()
+                    } else {
+                        t
+                    }
                 }
                 ChainElement::TSNonNullExpression(t) => {
                     let r = self.tc_expr(&t.expression, hint).inner().clone();
