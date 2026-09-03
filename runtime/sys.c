@@ -12,6 +12,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <math.h>
 #include <limits.h>
 #include <locale.h>
 #include <signal.h>
@@ -973,6 +974,53 @@ double ts_process_uptime(void) {
 double ts_perf_now(void) { return ts_process_uptime() * 1e3; }
 
 double ts_perf_time_origin(void) { return start_wall_ms(); }
+
+// ---------------------------------------------- `eventLoopUtilization`
+//
+// Alphabetical, which is the layout order rather than node's enumeration
+// order. `src/api/record.rs` carries the other one and `abi-check` compares
+// the two.
+typedef struct {
+  double active;
+  double idle;
+  double utilization;
+} TsRecElu;
+
+// The three, from a span of idle time and a span of loop time. `utilization`
+// is NaN over a span of nothing, which is node's answer and not zero: a loop
+// that has not run has no fraction of itself to report, and
+// `eventLoopUtilization(a, a)` is exactly that case.
+static TsRecElu *elu_new(double idle, double total) {
+  TsRecElu *r = ts_alloc((int64_t)sizeof *r);
+  r->idle = idle;
+  r->active = total - idle;
+  r->utilization = total > 0.0 ? r->active / total
+                               : (tsi_loop_running() ? (double)NAN : 0.0);
+  return r;
+}
+
+// Node's three shapes at one name. With nothing, the whole of the loop so far;
+// with one, what has happened since that reading; with two, the span between
+// them, the later one first.
+TsRecElu *ts_perf_elu(TsRecElu *since, TsRecElu *before) {
+  // Before the loop has begun there is nothing to be a fraction of, and node
+  // answers zeroes with a utilisation of zero rather than the NaN the division
+  // would give. It is the same answer whatever it was handed, which is why
+  // this is ahead of both branches.
+  if (!tsi_loop_running()) return elu_new(0.0, 0.0);
+  if (since && before) {
+    double idle = since->idle - before->idle;
+    double busy = since->active - before->active;
+    return elu_new(idle, idle + busy);
+  }
+  double idle = tsi_loop_idle_ms();
+  double total = tsi_loop_elapsed_ms();
+  if (since) {
+    idle -= since->idle;
+    total -= since->idle + since->active;
+  }
+  return elu_new(idle, total);
+}
 
 // --------------------------------------------------------- the user timing
 //

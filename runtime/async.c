@@ -349,6 +349,16 @@ typedef struct TsLoop {
   // reason `cur_task` does: two loops on two threads have two of everything a
   // running body can see, and a context is exactly that.
   TsAlsFrame *als_cur;
+  // How long this loop has spent waiting for something to happen, and when it
+  // started. `performance.eventLoopUtilization` is the whole reason: node
+  // reads libuv's `uv_metrics_idle_time`, which is the time in the event
+  // provider, and this is the same instant either side of the same wait.
+  //
+  // The `nanosleep` in `ts_loop_pump` counts too. It stands in for a poll of
+  // under a millisecond and is idle by any reading; leaving it out would make
+  // a frame loop look busy for the time it spent asleep.
+  double idle_ms;
+  double loop_start_ms;
 } TsLoop;
 
 static TsLoop the_loop;
@@ -1457,8 +1467,35 @@ static void deliver(TsPollEvent *evs, int n) {
   }
 }
 
+// When the loop began and how long of that it has been idle.
+//
+// The start is the first pump and not `ts_run_loop`, because that one is not
+// where the loop always begins: a top-level `await` drives `pump_once` from
+// `ts_await` long before the body it is in returns, so a program that awaited
+// anything reported a loop that had never run. Node's `loopStart` is its own
+// first iteration for the same reason.
+static void loop_started(TsLoop *lp) {
+  if (lp->loop_start_ms == 0.0) lp->loop_start_ms = now_ms_f();
+}
+
+double tsi_loop_idle_ms(void) { return cur_loop()->idle_ms; }
+
+// Zero until the loop has actually begun rather than the instant a program
+// first asked. Node reports that state instead of measuring it: every
+// `eventLoopUtilization` call made before `loopStart` answers zeroes and a
+// utilisation of zero, whatever readings it was handed, and the top level runs
+// ahead of the loop in both.
+int32_t tsi_loop_running(void) { return cur_loop()->loop_start_ms != 0.0; }
+
+double tsi_loop_elapsed_ms(void) {
+  TsLoop *lp = cur_loop();
+  if (lp->loop_start_ms == 0.0) return 0.0;
+  return now_ms_f() - lp->loop_start_ms;
+}
+
 static void pump_once(int block) {
   TsLoop *lp = cur_loop();
+  loop_started(lp);
   // The tick queue first, and the whole of it: node drains `process.nextTick`
   // to exhaustion before anything else runs, and a tick queued from inside a
   // tick joins the same drain rather than waiting for the next turn.
@@ -1557,7 +1594,9 @@ static void pump_once(int block) {
     // keeps one task per pump and so puts the microtask drain between two
     // timer callbacks the way node does.
     TsPollEvent evs[32];
+    double waited = now_ms_f();
     int n = tsi_poll_wait(&lp->poll, wait, evs, 32);
+    lp->idle_ms += now_ms_f() - waited;
     deliver(evs, n);
   }
   fire_one_timer();
@@ -1624,14 +1663,18 @@ void ts_loop_pump(double ms) {
     if (left <= 0) continue;
     if (left > 1.0 && (lp->poll.watched || tsi_pool_outstanding(&lp->pool))) {
       TsPollEvent evs[32];
+      double waited = now_ms_f();
       int n = tsi_poll_wait(&lp->poll, left - 1.0, evs, 32);
+      lp->idle_ms += now_ms_f() - waited;
       deliver(evs, n);
       continue;
     }
     struct timespec ts;
     ts.tv_sec = (time_t)(left / 1000.0);
     ts.tv_nsec = (long)((left - (double)ts.tv_sec * 1000.0) * 1e6);
+    double slept = now_ms_f();
     nanosleep(&ts, NULL);
+    lp->idle_ms += now_ms_f() - slept;
   }
 }
 
