@@ -809,6 +809,27 @@ void ts_pg_execute(void *p) {
   s->affected = 0;
 }
 
+// One or more statements through the simple query protocol.
+//
+// `Q` rather than `Parse`/`Bind`/`Execute`, which is what `exec` wants: the
+// text may hold several statements, none of them takes a parameter, and there
+// is no plan worth keeping. `BEGIN`, `COMMIT` and `ROLLBACK` are the same
+// shape and are what `begin` sends.
+void ts_pg_simple(void *pv, TsString *sql) {
+  TsPgConn *c = pv;
+  if (!c->open) fail("the postgres connection is closed");
+  size_t at = begin(c, 'Q');
+  wstr(c, ts_str_flatten(sql));
+  end(c, at);
+  flush(c);
+  unsigned char tag;
+  const unsigned char *body;
+  uint32_t len;
+  while (next_useful(c, &tag, &body, &len))
+    if (tag == 'Z') return;
+  fail("postgres closed the connection");
+}
+
 // ----------------------------------------------------------------- pipelining
 
 // How many statements go out before their answers are read.

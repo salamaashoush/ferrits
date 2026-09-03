@@ -1206,7 +1206,7 @@ impl<'a> Builder<'a> {
         };
         // `sql`SELECT ...``, which the checker has already typed and whose
         // text it built the same way this does.
-        if self.sym_of_ref(id).and_then(|s| self.a.var_ty.get(&s)) == Some(&Ty::Sql) {
+        if self.sym_of_ref(id).map(|s| self.var_ty(s)).as_ref().map(Ty::inner) == Some(&Ty::Sql) {
             return crate::build::lower::pg::template(self, t);
         }
         let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {

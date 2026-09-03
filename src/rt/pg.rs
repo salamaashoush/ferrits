@@ -41,6 +41,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_pg_bind_bytes", "void", &["ptr", "ptr"], Flag::NONE),
 
     rt("ts_pg_execute", "void", &["ptr"], Flag::NONE),
+    // The simple query protocol, for a text that takes no parameters and has
+    // no plan worth keeping: `exec`, and the three words `begin` sends.
+    rt("ts_pg_simple", "void", &["ptr", "ptr"], Flag::NONE),
 
     // The same statement sent many times without waiting for each answer,
     // which is the only large number left in this area: 13.10 microseconds a

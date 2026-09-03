@@ -112,6 +112,20 @@ members! {
         // simple-query path would take several statements at once; this is the
         // extended one, so it is one statement and one round trip.
         fn exec(Str) -> Void = Lower::Custom(crate::build::lower::pg::exec);
+        // The body inside a transaction, committed where it returns and
+        // rolled back where it throws, which is bun's own shape. The callback
+        // takes the connection because bun's takes one; there is no pool yet,
+        // so it is this connection.
+        //
+        // It answers nothing where bun's answers what the body answered. What
+        // stops that is `ret_rule_on`'s own rule: a callback whose declared
+        // result is `void` is deliberately left unhinted so a rule can read
+        // what the body really returned, and a callback that *is* hinted has
+        // its result imposed on the body. A transaction wants both halves, and
+        // the parameter is the half worth having: without it `tx` is a
+        // parameter nothing can infer.
+        fn begin((Fn(Sql) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::pg::begin);
         fn close() -> Void = Lower::Rt("ts_pg_close", &[Recv]);
     }
 

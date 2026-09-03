@@ -283,6 +283,35 @@ is not a promise is the value, which JavaScript already says, so a program
 written against bun's asynchronous shape compiles here unchanged and keeps
 working when the asynchronous half lands.
 
+### `exec` is the simple query protocol, and `begin` is a landing pad
+
+`Q` rather than `Parse`/`Bind`/`Execute` for a text that takes no parameters
+and has no plan worth keeping: `exec` may hold several statements now, which is
+what a schema is written as, and `BEGIN`, `COMMIT` and `ROLLBACK` are the same
+shape.
+
+`db.begin(fn)` runs the body in a transaction, commits where it returns and
+rolls back where it throws. The rollback is a landing pad this lowering pushes
+around the call, which is why it is a member and not three `exec`s somebody
+remembers to write: a transaction that does not roll back on the way out is
+worse than none.
+
+**The pad takes the exception and rethrows it rather than branching into the
+enclosing one.** A landing pad is entered by the unwinder and never by a
+branch, so jumping into an outer pad is IR the verifier refuses, which it said
+as `bb86: is both a landing pad and an ordinary branch target`. `using`'s
+disposal has the same shape for the same reason: catch, clean up, throw what
+was caught, and the ordinary route reaches the same handler.
+
+**`begin` answers nothing where bun's answers what the body answered**, and
+what stops that is a rule in `ret_rule_on` worth reading before changing. A
+callback whose declared result is `void` is deliberately left *unhinted* so a
+`from` rule can read what the body really returned; a callback that is hinted
+has its result imposed on the body. A transaction wants both halves and can
+have one. The parameter is the half worth having, because without it `tx` is a
+parameter nothing can infer, so the result goes and a body that computes
+something assigns it to what it closed over.
+
 ### What the slice does not have, in the order it is worth having
 
 **Async.** Every member is synchronous and runs on its caller, which is what

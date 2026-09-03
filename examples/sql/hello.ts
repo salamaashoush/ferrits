@@ -92,5 +92,22 @@ const more: [number, string, number, string | null][] = [
 console.log(add.runMany(more));
 console.log(db.prepare("SELECT count(*) AS n FROM people").get());
 
+// A transaction, committed where the body returns and rolled back where it
+// throws. The rollback is a landing pad of the lowering's own, which is why
+// this is a member rather than three `exec`s somebody remembers to write: a
+// transaction that does not roll back on the way out is worse than none.
+db.begin((tx) => {
+  tx`UPDATE people SET score = score + ${1} WHERE id = ${1}`;
+});
+try {
+  db.begin((tx) => {
+    tx`UPDATE people SET score = ${0}`;
+    throw new Error("changed my mind");
+  });
+} catch (e) {
+  console.log("rolled back:", e instanceof Error ? e.message : "");
+}
+console.log(db`SELECT id, score FROM people WHERE id = ${1}`);
+
 db.exec("DROP TABLE people");
 db.close();

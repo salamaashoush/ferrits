@@ -2019,7 +2019,7 @@ impl<'a> Infer<'a> {
         // string: the static strings are the statement and the substitutions
         // are the values, so neither can be mistaken for the other and the
         // whole query is a constant the compiler has.
-        if self.sym_of(id).and_then(|s| self.a.var_ty.get(&s)) == Some(&Ty::Sql) {
+        if self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner) == Some(&Ty::Sql) {
             return self.tc_sql_template(t);
         }
         let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {

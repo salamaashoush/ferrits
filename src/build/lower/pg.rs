@@ -140,11 +140,12 @@ pub fn template<'a>(
     Ok((RValue::Use(rows), rows_ty, Repr::F64))
 }
 
-/// `db.exec(sql)`: prepared, run for its effect and closed.
+/// `db.exec(sql)`, through the simple query protocol.
 ///
-/// The extended query rather than the simple one, so this is one statement and
-/// not several. What a program wants several of is several calls, and the
-/// simple-query path would have to answer a different shape for each.
+/// `Q` rather than the extended one, which is what `exec` is for: the text may
+/// hold several statements, none of them takes a parameter, and there is no
+/// plan worth keeping. A statement with a parameter is `prepare` or a
+/// template.
 pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
@@ -152,18 +153,71 @@ pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     };
     let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
     let sql = b.materialise(rv, t, r);
-    let stmt_ty = Ty::PgStatement(Box::new(Ty::Void));
-    let rv = b.rt_call("ts_pg_prepare", vec![recv, sql], stmt_ty.clone(), Repr::F64);
-    let stmt = b.into_temp(rv, stmt_ty, Repr::F64);
-    let reset = b.rt_call("ts_pg_bind_reset", vec![stmt.clone()], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(reset));
-    let run = b.rt_call("ts_pg_execute", vec![stmt.clone()], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(run));
-    let step = b.rt_call("ts_pg_step", vec![stmt.clone()], Ty::Bool, Repr::Int);
-    b.emit(StmtKind::Eval(step));
-    let close = b.rt_call("ts_pg_stmt_close", vec![stmt], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(close));
+    let call = b.rt_call("ts_pg_simple", vec![recv, sql], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
+/// `db.begin(fn)`: the body inside a transaction, committed if it returns and
+/// rolled back if it throws.
+///
+/// The rollback is a landing pad of this lowering's own, which is what a `try`
+/// around the call would have built and is why `begin` is a member rather than
+/// a function somebody writes: a transaction that does not roll back on the
+/// way out is worse than none. `catches` is inherited rather than set, because
+/// the unwinder decides per frame in its first pass whether to stop at all and
+/// a pad that says only `cleanup` is passed straight over.
+pub fn begin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let conn = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`begin` needs a body to run in the transaction");
+    };
+    let (crv, ct, cr) = b.expr(e)?;
+    let Ty::Fn(f) = ct.inner().clone() else {
+        return err(
+            b.file,
+            cx.span,
+            format!("`begin` takes a function and this is a {}", ct),
+        );
+    };
+    let cb = b.materialise(crv, ct, cr);
+    simple(b, &conn, "BEGIN");
+    let pad = b.fresh();
+    let join = b.fresh();
+    // The pad takes the exception rather than passing it on, which is what
+    // `using`'s disposal does and for the mechanical reason it does: a landing
+    // pad is entered by the unwinder and never by a branch, so a cleanup that
+    // jumped into the enclosing pad would be IR the verifier refuses. What
+    // leaves here is a throw of what was caught, which reaches the same
+    // handler by the ordinary route.
+    b.body.blocks[pad as usize].catches = true;
+    b.unwind.push(pad);
+    // The connection is what bun's callback takes, and here it is the same
+    // one: there is no pool yet, so a transaction is this connection's.
+    let args = if f.params.is_empty() { Vec::new() } else { vec![conn.clone()] };
+    let call = b.indirect_call(Callee::Closure(cb), args, f.ret.clone(), Repr::F64);
+    b.emit(StmtKind::Eval(call));
+    b.unwind.pop();
+    simple(b, &conn, "COMMIT");
+    b.terminate(Term::Goto(join));
+
+    b.start(pad);
+    simple(b, &conn, "ROLLBACK");
+    let exc = b.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+    let exc = b.into_temp(exc, Ty::Unknown, Repr::F64);
+    let unwind = b.catch_target();
+    b.terminate(Term::Throw { value: exc, unwind });
+    b.stop();
+
+    b.start(join);
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
+/// One word of transaction control, through the simple query protocol.
+fn simple(b: &mut Builder<'_>, conn: &Operand, sql: &str) {
+    let text = Operand::Const(Const::Str(b.intern(sql)));
+    let call = b.rt_call("ts_pg_simple", vec![conn.clone(), text], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
 }
 
 /// One bind, from the type the compiler already has.
