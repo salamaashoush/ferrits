@@ -156,6 +156,12 @@ struct TsTask {
   // the `await` its body starts with has already been paid for and takes the
   // value rather than yielding again. Cleared the first time it is used.
   TsPromise *reaction_src;
+  // Whether this task is a microtask. A promise reaction is; the callback half
+  // of `node:fs` and its neighbours is not, node running one of those in the
+  // poll phase, and what the difference decides is whether the tick queue is
+  // drained before the next microtask. Both ride the ready queue and only this
+  // tells them apart.
+  int32_t macro;
 };
 
 typedef struct TsGroup TsGroup;
@@ -1078,11 +1084,13 @@ void tsi_promise_continue(TsPromise *p, void (*resume)(void *), void *ctx,
 // written after the `then` would be registered first and resume first. Node
 // attaches the reaction immediately and defers only the callback, so this
 // parks the task on the source here, in the order the `then`s are written.
-TsPromise *ts_spawn_reaction(void (*entry)(void *), void *frame,
-                             void (*drop_frame)(void *),
-                             const TsElemOps *value_ops, TsPromise *src) {
+static TsPromise *spawn_reaction(void (*entry)(void *), void *frame,
+                                 void (*drop_frame)(void *),
+                                 const TsElemOps *value_ops, TsPromise *src,
+                                 int32_t macro) {
   TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
   memset(t, 0, sizeof(TsTask));
+  t->macro = macro;
   // Taken where the task is made rather than where it runs, which is node's
   // rule for what a callback sees.
   t->als_ctx = tsi_als_capture();
@@ -1107,6 +1115,26 @@ TsPromise *ts_spawn_reaction(void (*entry)(void *), void *frame,
     t->parked = 1;
   }
   return p;
+}
+
+// `then`, `catch` and `finally`, whose reactions are microtasks.
+TsPromise *ts_spawn_reaction(void (*entry)(void *), void *frame,
+                             void (*drop_frame)(void *),
+                             const TsElemOps *value_ops, TsPromise *src) {
+  return spawn_reaction(entry, frame, drop_frame, value_ops, src, 0);
+}
+
+// The callback half of `node:fs` and its neighbours, which is the promise half
+// plus a continuation here and a poll-phase callback in node.
+//
+// The difference a program can see is one thing: a `process.nextTick` queued
+// inside one runs *before* a `then` queued beside it there, and a microtask
+// says the drain is part-way through, so the tick queue is not looked at again
+// until it is exhausted. Everything else about the two is the same.
+TsPromise *ts_spawn_callback(void (*entry)(void *), void *frame,
+                             void (*drop_frame)(void *),
+                             const TsElemOps *value_ops, TsPromise *src) {
+  return spawn_reaction(entry, frame, drop_frame, value_ops, src, 1);
 }
 
 void ts_task_resolve(uint64_t v) {
@@ -1653,7 +1681,10 @@ static void pump_once(int block) {
       TsTask *t = lp->ready_head;
       lp->ready_head = t->next;
       if (!lp->ready_head) lp->ready_tail = NULL;
-      lp->in_micro = 1;
+      // A microtask says the drain is part-way through, so the tick queue is
+      // not looked at again until it is exhausted. A callback node runs in the
+      // poll phase says nothing of the kind, and its ticks go first.
+      if (!t->macro) lp->in_micro = 1;
       enter_as(t, 1);
       return;
     }

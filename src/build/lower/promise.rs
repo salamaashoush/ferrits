@@ -185,7 +185,15 @@ impl<'a> Builder<'a> {
             Place::Field { base: fr_l, index: 1, owner: FieldOwner::Frame(frame_idx) },
             RValue::Use(callback),
         ));
-        self.used_rt.insert("ts_spawn_reaction");
+        // A promise reaction is a microtask and a node callback is not: node
+        // runs `fs.readFile`'s in the poll phase, after which the tick queue
+        // drains before the next microtask. One helper each, so the runtime is
+        // told which rather than guessing from the shape.
+        let spawn = match kind {
+            Reaction::Callback => "ts_spawn_callback",
+            _ => "ts_spawn_reaction",
+        };
+        self.used_rt.insert(spawn);
         let src = self.into_temp(
             RValue::Load(Place::Field {
                 base: fr_l,
@@ -196,7 +204,7 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
         let call = self.rt_call(
-            "ts_spawn_reaction",
+            spawn,
             vec![
                 Operand::Const(Const::FnRef(format!("{name}.body"))),
                 fr,

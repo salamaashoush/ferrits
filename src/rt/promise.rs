@@ -20,6 +20,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A `then` reaction never runs in the turn that registered it, so the
     // task it becomes is queued rather than entered.
     rt("ts_spawn_reaction", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The same, for the callback half of `node:fs` and its neighbours, which
+    // node runs in the poll phase rather than as a microtask: what the
+    // difference decides is whether the tick queue is drained before the next
+    // microtask, and both ride the same ready queue.
+    rt("ts_spawn_callback", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_any_wait", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_await_settled", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_take_value", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

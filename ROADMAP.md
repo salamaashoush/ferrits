@@ -718,6 +718,23 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       is no argument a caller could settle it with: it is the disagreement
       `controller.abort()` already refuses over, one message further out of
       reach. `examples/types/abort_timeout.ts` counts it
+- [x] BR. A callback `node:fs` hands a program is not a microtask. It was one,
+      the callback half of `readFile` and its neighbours being the promise half
+      plus a continuation and a continuation riding the queue this loop treats
+      as the microtask queue. What that decides is whether the tick queue is
+      drained before the next microtask: a microtask says the drain is
+      part-way through, so the ticks are not looked at again until it is
+      exhausted, and node's is a poll-phase callback whose ticks go first. So
+      `process.nextTick` inside an `fs` callback ran after a `then` queued
+      beside it and runs before it now, which is node's answer and bun's.
+
+      One flag on the task and one helper each, `ts_spawn_reaction` for a
+      promise reaction and `ts_spawn_callback` for node's callback form, so the
+      runtime is told which rather than guessing from the shape. Nothing else
+      moves: both still ride the ready queue in the same place, and the
+      callback still runs before a timer armed beside it, which was the half
+      that was already right. `examples/conformance/fs_callback_order.ts` holds
+      all four against node and bun
 - [x] BL. A module-level binding written once is borrowed rather than counted.
       `draw.rect(RECTS[i], colour)` reads the singleton out of a global and
       the rectangle out of another, and each was dup'd to be passed and
@@ -2474,16 +2491,6 @@ that nobody wrote down is the failure mode, not the approximation.
   `examples/conformance/next_tick.ts` pins that half. Closing it means running
   every module body as a queued job, which moves when a program's first
   statement runs.
-- **Inside a callback `node:fs` hands a program, a `process.nextTick` runs
-  after the microtasks queued beside it, and node runs it before.** The
-  callback half of `readFile` and its neighbours is the promise half plus a
-  continuation, and a continuation lands on the queue this loop treats as the
-  microtask queue, so the turn it runs in is one where the tick drain has
-  already been skipped. Node's is a poll-phase callback and its ticks go
-  first. Only that pair differs: the callback still runs before a timer armed
-  beside it, which was measured rather than assumed. Closing it means an fs
-  callback being dispatched as something other than a promise continuation,
-  which is a second path through every member that takes one.
 - **An assertion message stops at the depth `console.log` stops at.** The
   layout and the diff are node's: `ts_ins_expand` is `compact: false` and
   `sorted: true`, `runtime/assert.c` carries node's own Myers diff with its
