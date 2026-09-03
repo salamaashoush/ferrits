@@ -3674,6 +3674,50 @@ impl<'a> Infer<'a> {
                     return self.type_ref(r, &name, at);
                 }
             }
+            // A file that only re-exports declares no type of its own, and a
+            // namespace pointed at one still has to answer.
+            // `lib/temporal/index.ts` is nine `export { X } from "./y.ts"`
+            // lines and nothing else, so `let d: Temporal.PlainDate` lands
+            // here: the value half resolved and the type half did not.
+            // Registering the name in the file that re-exports it is what
+            // makes the answer the declaring file's own, type arguments and
+            // all, and it is what an `index.ts` barrel means anywhere else
+            // too.
+            if let Some(e) = self.exports[home as usize].get(&n).cloned() {
+                let file = home as usize;
+                let mut found = false;
+                if let Some(k) = &e.class {
+                    self.a.class_scope[file].insert(n.clone(), k.clone());
+                    found = true;
+                }
+                if let Some(i) = e.shape {
+                    self.shape_by_name[file].insert(n.clone(), i);
+                    found = true;
+                }
+                if let Some(t) = e.alias {
+                    self.aliases[file].insert(n.clone(), t);
+                    found = true;
+                }
+                if let Some(g) = e.generic_alias {
+                    self.generic_aliases[file].insert(n.clone(), g);
+                    found = true;
+                }
+                if let Some(d) = e.generic_shape {
+                    self.generic_shapes[file].insert(n.clone(), d);
+                    found = true;
+                }
+                if let Some(g) = e.generic_class {
+                    self.generic_classes[file].insert(n.clone(), g);
+                    found = true;
+                }
+                if let Some(k) = &e.enumeration {
+                    self.a.enum_scope[file].insert(n.clone(), k.clone());
+                    found = true;
+                }
+                if found {
+                    return self.type_ref(r, &n, home);
+                }
+            }
             self.err(r.span, format!("unknown type `{n}`"));
             Ty::Error
     }
