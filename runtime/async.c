@@ -382,6 +382,13 @@ typedef struct TsLoop {
   // a frame loop look busy for the time it spent asleep.
   double idle_ms;
   double loop_start_ms;
+  // Whether the microtask queue is part-way through a drain. Node's shape is
+  // `do { drain the tick queue; runMicrotasks(); } while (ticks)`, so ticks go
+  // first at a turn boundary and not between two microtasks: one queued from
+  // inside a microtask joins the next pass. Without this a tick queued beside
+  // a `then` ran ahead of it, which is the order after an `await` and not the
+  // order at the top of a turn.
+  int32_t in_micro;
 } TsLoop;
 
 static TsLoop the_loop;
@@ -1196,10 +1203,15 @@ uint64_t ts_await_value(TsPromise *p) {
 // timer is not one of the things that can.
 static int64_t timers_live(TsLoop *lp);
 
+// Nothing ready, no tick queued, no timer and nothing watched means no input
+// can ever settle. The tick queue was left out of that list at every one of the
+// five places it is asked, so `await new Promise(done =>
+// process.nextTick(done))` decided the program had deadlocked and exited 13
+// without a word: a queued tick is work, and it is the work that settles it.
 static void await_settled(TsPromise *p) {
   TsLoop *lp = cur_loop();
   while (!p->state) {
-    if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
+    if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
         && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
@@ -1531,12 +1543,7 @@ static void pump_once(int block) {
   // The tick queue first, and the whole of it: node drains `process.nextTick`
   // to exhaustion before anything else runs, and a tick queued from inside a
   // tick joins the same drain rather than waiting for the next turn.
-  while (lp->tick_head) {
-    TsTask *t = lp->tick_head;
-    lp->tick_head = t->next;
-    if (!lp->tick_head) lp->tick_tail = NULL;
-    enter_as(t, 1);
-  }
+  //
   // The microtask queue next, and ahead of anything the loop delivers. Node
   // drains it after every callback and before the next phase, so a promise
   // that a pool thread will settle cannot overtake a `queueMicrotask` queued
@@ -1550,12 +1557,36 @@ static void pump_once(int block) {
   //
   // One task rather than the whole queue, which is what puts the drain between
   // two timer callbacks the way node does.
-  if (lp->ready_head) {
-    TsTask *t = lp->ready_head;
-    lp->ready_head = t->next;
-    if (!lp->ready_head) lp->ready_tail = NULL;
-    enter_as(t, 1);
-    return;
+  //
+  // `in_micro` is what keeps the two queues in node's order rather than in
+  // priority order. Node's is `do { ticks; runMicrotasks(); } while (ticks)`:
+  // the tick queue goes first at a turn boundary and is not looked at again
+  // until the microtasks are exhausted. Draining it before every microtask ran
+  // a tick queued *inside* one ahead of a `then` queued beside it, which is
+  // node's order at the top of a turn and not after an `await`.
+  for (;;) {
+    if (!lp->in_micro) {
+      while (lp->tick_head) {
+        TsTask *t = lp->tick_head;
+        lp->tick_head = t->next;
+        if (!lp->tick_head) lp->tick_tail = NULL;
+        enter_as(t, 1);
+      }
+    }
+    if (lp->ready_head) {
+      TsTask *t = lp->ready_head;
+      lp->ready_head = t->next;
+      if (!lp->ready_head) lp->ready_tail = NULL;
+      lp->in_micro = 1;
+      enter_as(t, 1);
+      return;
+    }
+    // The drain is over, so whatever those microtasks queued gets its pass.
+    if (lp->in_micro) {
+      lp->in_micro = 0;
+      continue;
+    }
+    break;
   }
   // Completions, on this thread. A `done` settles a promise, which puts its
   // waiters on the ready queue; like an event, it never resumes a task from
@@ -1845,7 +1876,7 @@ int64_t ts_promise_any_wait(TsArray *ps) {
       w.pending++;
     }
     while (!w.good && w.pending > 0) {
-      if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
+      if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
           && !tsi_pool_outstanding(&lp->pool))
         exit(13);
       pump_once(1);
@@ -1868,7 +1899,7 @@ int64_t ts_promise_any_wait(TsArray *ps) {
     if (!pending) return -1;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
+    if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
         && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
@@ -1930,7 +1961,7 @@ TsPromise *ts_promise_all(TsArray *ps) {
       w.pending++;
     }
     while (!w.failed && w.pending > 0) {
-      if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
+      if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
           && !tsi_pool_outstanding(&lp->pool))
         exit(13);
       pump_once(1);
@@ -1958,7 +1989,7 @@ TsPromise *ts_promise_all(TsArray *ps) {
     if (!pending) break;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
+    if (!lp->tick_head && !lp->ready_head && !timers_live(lp) && !lp->poll.watched
         && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);

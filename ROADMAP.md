@@ -2231,6 +2231,14 @@ Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
 
+- **A module with a top-level `await` drains its microtasks before its ticks,
+  and node's drains them the other way round.** Node evaluates such a module as
+  a promise job, so a `then` queued before the first suspension runs ahead of a
+  `process.nextTick` queued beside it; here the body runs directly and the tick
+  goes first. Inside an `async function`, and at the top of any later turn, the
+  two agree, and `examples/conformance/next_tick.ts` pins that half. Closing it
+  means running the whole module body as a queued job wherever it has a
+  top-level `await`, which moves when every program's first statement runs.
 - **An assertion message stops at the depth `console.log` stops at.** The
   layout and the diff are node's: `ts_ins_expand` is `compact: false` and
   `sorted: true`, `runtime/assert.c` carries node's own Myers diff with its
