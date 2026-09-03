@@ -13,10 +13,10 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **527** built
-- **130** declared and refused by name
+- **529** built
+- **131** declared and refused by name
 - **20** refused, and not in the API table at all
-- **162** on a type that does not exist here
+- **159** on a type that does not exist here
 - **51** known to the checker, no probe could call them
 - 890 members in all
 
@@ -576,16 +576,14 @@ is not there yet, with the sentence the compiler answers with.
 - `formatToParts` no-type — unknown class `Intl.DurationFormat`
 - `resolvedOptions` no-type — unknown class `Intl.DurationFormat`
 
-### Intl.ListFormat — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### Intl.ListFormat — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `supportedLocalesOf` declared — `Intl.ListFormat.supportedLocalesOf` is declared and not built yet
 
-### Intl.ListFormat.prototype — 0 built, 0 declared, 0 undeclared, 4 no type, 0 unclear
+### Intl.ListFormat.prototype — 1 built, 2 declared, 0 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Intl.ListFormat` is declared but not implemented yet
-- `format` no-type — `Intl.ListFormat` is declared but not implemented yet
-- `formatToParts` no-type — `Intl.ListFormat` is declared but not implemented yet
-- `resolvedOptions` no-type — `Intl.ListFormat` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `formatToParts` declared — `Intl.ListFormat.prototype.formatToParts` is declared and not built yet
+- `resolvedOptions` declared — `Intl.ListFormat.prototype.resolvedOptions` is declared and not built yet
 
 ### Intl.Locale.prototype — 0 built, 0 declared, 0 undeclared, 23 no type, 0 unclear
 

@@ -194,6 +194,35 @@ function numbersOf(tag) {
   };
 }
 
+/// A marker no locale's list pattern contains, so splitting a formatted list
+/// on it leaves exactly the literal text CLDR wraps the items in.
+const MARK = "\u0001";
+
+/// The two patterns CLDR holds per list: the pair, and the one a longer list
+/// uses, whose pieces are what goes before the first item, between the first
+/// and the second, between the middle ones, before the last, and after it.
+///
+/// Read off a formatted list of markers rather than declared, which is the
+/// same trick `formatToParts` is for numbers: what comes back is node's
+/// pattern and not a second reading of CLDR's.
+function listPatterns(tag, type, style) {
+  const f = new Intl.ListFormat(tag, { type, style });
+  const two = f.format([MARK, MARK]).split(MARK);
+  const many = f.format([MARK, MARK, MARK, MARK]).split(MARK);
+  return [two[0], two[1], two[2], many[0], many[1], many[2], many[3], many[4]];
+}
+
+/// One locale's lists: three types and three lengths of each.
+function listsOf(tag) {
+  const out = [];
+  for (const type of ["conjunction", "disjunction", "unit"]) {
+    for (const style of ["long", "short", "narrow"]) {
+      out.push(listPatterns(tag, type, style));
+    }
+  }
+  return out;
+}
+
 /// The subtags whose canonical form is another subtag, which is what
 /// `Intl.getCanonicalLocales` applies and what a lookup has to apply first:
 /// `de-DD` is `de-DE` and finds German, and `de-DD` alone finds the root.
@@ -259,6 +288,40 @@ function main() {
     index.push(byKey.get(key));
   }
   const alias = aliases();
+  // `ListFormat` resolves a tag its own way, so each of the tags above is
+  // asked what *it* answers and the record is that locale's. A tag with no
+  // list data of its own therefore lands on whatever node lands on.
+  // Deduplicated twice: once per pattern, because a locale that borrows
+  // English's conjunction may write its own disjunction, and once per set of
+  // nine, because most locales borrow all of them. 869 locales come out as 162
+  // sets over about 300 patterns rather than 11,664 pointers.
+  const patternUnique = [];
+  const patternByKey = new Map();
+  const patternAt = (one) => {
+    const key = JSON.stringify(one);
+    if (!patternByKey.has(key)) {
+      patternByKey.set(key, patternUnique.length);
+      patternUnique.push(one);
+    }
+    return patternByKey.get(key);
+  };
+  const listUnique = [];
+  const listByKey = new Map();
+  const listIndex = [];
+  // Whether a tag has list data *of its own*, which is a different question
+  // from what formatting it answers: `agq` has none and falls back, and
+  // `supportedLocalesOf` says so. 198 of the 869 differ from the number half.
+  const listHas = [];
+  for (const tag of tags) {
+    const set = listsOf(tag).map(patternAt);
+    const key = set.join(",");
+    if (!listByKey.has(key)) {
+      listByKey.set(key, listUnique.length);
+      listUnique.push(set);
+    }
+    listIndex.push(listByKey.get(key));
+    listHas.push(Intl.ListFormat.supportedLocalesOf([tag]).length ? 1 : 0);
+  }
 
   const out = [];
   const w = (line = "") => out.push(line);
@@ -352,6 +415,41 @@ function main() {
   for (const [from, to] of alias.region) w(`  {${cstr(from)}, ${cstr(to)}},`);
   w("};");
   w();
+  w("/// One list pattern: the pair's three pieces, then the five a longer list");
+  w("/// is made of, which are what goes in front, after the first item, between");
+  w("/// the middle ones, before the last, and after it.");
+  w("typedef struct {");
+  w("  const char *piece[8];");
+  w("} TsiListPattern;");
+  w();
+  w(`#define TSI_LIST_PATTERN_COUNT ${patternUnique.length}`);
+  w(`#define TSI_LIST_COUNT ${listUnique.length}`);
+  w();
+  w("static const TsiListPattern TSI_LIST_PATTERN[TSI_LIST_PATTERN_COUNT] = {");
+  for (const one of patternUnique) w(`  {{${one.map(cstr).join(", ")}}},`);
+  w("};");
+  w();
+  w("/// One locale's lists, as which pattern each of the nine is. Three types,");
+  w("/// conjunction then disjunction then unit, and three lengths of each.");
+  w("static const uint16_t TSI_LISTS[TSI_LIST_COUNT][9] = {");
+  for (const set of listUnique) w(`  {${set.join(", ")}},`);
+  w("};");
+  w();
+  w("static const uint8_t TSI_LOCALE_LIST[TSI_LOCALE_COUNT] = {");
+  for (let i = 0; i < listIndex.length; i += 24) {
+    w("  " + listIndex.slice(i, i + 24).join(", ") + ",");
+  }
+  w("};");
+  w();
+  w("/// Whether a tag has list data of its own, which is what");
+  w("/// `Intl.ListFormat.supportedLocalesOf` answers and is not the same");
+  w("/// question as what formatting it produces.");
+  w("static const uint8_t TSI_LOCALE_HAS_LIST[TSI_LOCALE_COUNT] = {");
+  for (let i = 0; i < listHas.length; i += 32) {
+    w("  " + listHas.slice(i, i + 32).join(", ") + ",");
+  }
+  w("};");
+  w();
   w("#endif");
   w();
 
@@ -359,7 +457,8 @@ function main() {
   const bytes = fs.statSync(OUT).size;
   console.log(
     `wrote ${path.relative(process.cwd(), OUT)}: ${tags.length} locales, `
-      + `${unique.length} records, ${alias.language.length + alias.region.length} aliases, `
+      + `${unique.length} number records, ${listUnique.length} list records, `
+      + `${alias.language.length + alias.region.length} aliases, `
       + `${bytes} bytes`,
   );
 }

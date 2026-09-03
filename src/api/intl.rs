@@ -85,11 +85,18 @@ members! {
     }
 
     "Intl.ListFormat" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        // Its own answer rather than the number half's: 198 of the 869 tags
+        // have numbers of their own and borrow their lists.
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::list_supported_locales);
     }
 
     "Intl.ListFormat.prototype" {
-        fn format([Str]) -> Str = Lower::Todo;
+        fn format([Str]) -> Str = Lower::Rt("ts_intl_list_format", &[Recv, At(0)]);
+        // The same, split into the items and the literals between them, which
+        // needs a record type the table has no way to spell yet.
+        fn formatToParts([Str]) -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.RelativeTimeFormat" {

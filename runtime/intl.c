@@ -289,30 +289,52 @@ TsArray *ts_intl_canonical_many(TsArray *tags) {
 
 /// `supportedLocalesOf`: the tags there is data under, in the order they were
 /// asked for and in their canonical spelling.
-static int tsi_has_data(TsString *tag) {
+///
+/// Per surface, because the components do not carry the same set: 198 of the
+/// 869 tags have numbers of their own and borrow their lists, and node reports
+/// each surface's own answer.
+static int tsi_has_data(TsString *tag, const uint8_t *per_surface) {
   int64_t len = ts_str_bytes(tag);
-  return tsi_resolve(tsi_cstr(tag), (size_t)len) >= 0;
+  int at = tsi_resolve(tsi_cstr(tag), (size_t)len);
+  if (at < 0) return 0;
+  return per_surface ? per_surface[at] : 1;
 }
 
-TsArray *ts_intl_supported_one(TsString *tag) {
+static TsArray *tsi_supported_one(TsString *tag, const uint8_t *per_surface) {
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);
-  if (tsi_has_data(tag)) {
+  if (tsi_has_data(tag, per_surface)) {
     TsString *one = tsi_canonical_str(tag);
     memcpy(ts_array_push_slot(out), &one, 8);
   }
   return out;
 }
 
-TsArray *ts_intl_supported_many(TsArray *tags) {
+static TsArray *tsi_supported_many(TsArray *tags, const uint8_t *per_surface) {
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);
   for (int64_t i = 0; tags && i < tags->len; i++) {
     TsString *tag = ((TsString **)(void *)tags->data)[i];
-    if (tsi_has_data(tag)) {
-    TsString *one = tsi_canonical_str(tag);
-    memcpy(ts_array_push_slot(out), &one, 8);
-  }
+    if (tsi_has_data(tag, per_surface)) {
+      TsString *one = tsi_canonical_str(tag);
+      memcpy(ts_array_push_slot(out), &one, 8);
+    }
   }
   return out;
+}
+
+TsArray *ts_intl_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, NULL);
+}
+
+TsArray *ts_intl_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, NULL);
+}
+
+TsArray *ts_intl_list_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, TSI_LOCALE_HAS_LIST);
+}
+
+TsArray *ts_intl_list_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, TSI_LOCALE_HAS_LIST);
 }
 
 // -------------------------------------------------------------- the formatter
@@ -933,4 +955,127 @@ TsString *ts_intl_number_once(
   tsi_number_init(&f, tag, style, notation, sign, grouping, mode, trailing, min_integer,
                   min_fraction, max_fraction, min_significant, max_significant, increment);
   return ts_intl_number_format(&f, value);
+}
+
+// -------------------------------------------------------------- list formats
+
+enum {
+  TSI_LIST_CONJUNCTION = 0,
+  TSI_LIST_DISJUNCTION = 1,
+  TSI_LIST_UNIT = 2,
+};
+
+enum {
+  TSI_LIST_LONG = 0,
+  TSI_LIST_SHORT = 1,
+  TSI_LIST_NARROW = 2,
+};
+
+/// Which of the eight pieces of a pattern is which.
+enum {
+  TSI_PAIR_BEFORE = 0,
+  TSI_PAIR_BETWEEN = 1,
+  TSI_PAIR_AFTER = 2,
+  TSI_MANY_BEFORE = 3,
+  TSI_MANY_AFTER_FIRST = 4,
+  TSI_MANY_BETWEEN = 5,
+  TSI_MANY_BEFORE_LAST = 6,
+  TSI_MANY_AFTER = 7,
+};
+
+struct TsListFormat {
+  int32_t rc;
+  int32_t kind;
+  int32_t locale;
+  int32_t which;
+};
+
+void ts_intl_list_dup(void *v) {
+  TsListFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("dup of a ListFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_LIST_FORMAT)
+    rc_fail("dup of a ListFormat with a corrupt kind, probably already freed", f);
+#endif
+  f->rc++;
+}
+
+void ts_intl_list_drop(void *v) {
+  TsListFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("drop of a ListFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_LIST_FORMAT)
+    rc_fail("drop of a ListFormat with a corrupt kind, probably already freed", f);
+#endif
+  if (--f->rc > 0) return;
+  ts_free(f, (int64_t)sizeof(TsListFormat));
+}
+
+TS_ELEM_OPS(ts_elem_list_format, void, ts_intl_list_dup, ts_intl_list_drop);
+
+/// `new Intl.ListFormat(locales, { type, style })`. Both options are constants
+/// the caller folded, as everywhere else here.
+TsListFormat *ts_intl_list_new(TsString *tag, double type, double style) {
+  int at = -1;
+  if (tag && ts_str_bytes(tag) > 0) {
+    int64_t len = ts_str_bytes(tag);
+    at = tsi_resolve(tsi_cstr(tag), (size_t)len);
+  }
+  if (at < 0) at = tsi_host_locale();
+  TsListFormat *f = ts_alloc((int64_t)sizeof(TsListFormat));
+  memset(f, 0, sizeof *f);
+  f->rc = 1;
+  f->kind = TS_OBJ_LIST_FORMAT;
+  f->locale = at;
+  f->which = (int32_t)type * 3 + (int32_t)style;
+  return f;
+}
+
+TsString *ts_intl_list_locale(TsListFormat *f) {
+  return ts_str_new_lit(TSI_LOCALE_TAG[f->locale]);
+}
+
+/// `format(["a", "b", "c"])`: the pieces of the pattern with the items between
+/// them.
+///
+/// A list of two has a pattern of its own, which is why English writes
+/// `a and b` but `a, b, and c`. An empty list is the empty string and a list of
+/// one is that one item, both of which the standard says out loud.
+TsString *ts_intl_list_format(TsListFormat *f, TsArray *items) {
+  const uint16_t *set = TSI_LISTS[TSI_LOCALE_LIST[f->locale]];
+  const TsiListPattern *p = &TSI_LIST_PATTERN[set[f->which]];
+  int64_t n = items ? items->len : 0;
+  TsString **at = items ? (TsString **)(void *)items->data : NULL;
+  if (n == 0) return ts_str_new_lit("");
+  if (n == 1) {
+    ts_str_dup(at[0]);
+    return at[0];
+  }
+  size_t room = 0;
+  for (int64_t i = 0; i < n; i++) room += (size_t)at[i]->len;
+  for (int i = 0; i < 8; i++) room += strlen(p->piece[i]) * (size_t)n;
+  char *bytes;
+  TsString *out = tsi_str_grow((int64_t)room + 1, &bytes);
+  TsiOut o = { bytes, 0, room + 1 };
+  if (n == 2) {
+    tsi_put_str(&o, p->piece[TSI_PAIR_BEFORE]);
+    tsi_put(&o, at[0]->data, (size_t)at[0]->len);
+    tsi_put_str(&o, p->piece[TSI_PAIR_BETWEEN]);
+    tsi_put(&o, at[1]->data, (size_t)at[1]->len);
+    tsi_put_str(&o, p->piece[TSI_PAIR_AFTER]);
+  } else {
+    tsi_put_str(&o, p->piece[TSI_MANY_BEFORE]);
+    for (int64_t i = 0; i < n; i++) {
+      if (i == 1) tsi_put_str(&o, p->piece[TSI_MANY_AFTER_FIRST]);
+      else if (i == n - 1) tsi_put_str(&o, p->piece[TSI_MANY_BEFORE_LAST]);
+      else if (i > 0) tsi_put_str(&o, p->piece[TSI_MANY_BETWEEN]);
+      tsi_put(&o, at[i]->data, (size_t)at[i]->len);
+    }
+    tsi_put_str(&o, p->piece[TSI_MANY_AFTER]);
+  }
+  out->len = (int64_t)o.at;
+  out->u16len = u16_len_of(bytes, (int64_t)o.at);
+  return out;
 }

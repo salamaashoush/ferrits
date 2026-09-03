@@ -5,9 +5,13 @@
 #include "rt.h"
 
 typedef struct TsNumberFormat TsNumberFormat;
+typedef struct TsListFormat TsListFormat;
 
 void ts_intl_number_dup(void *f);
 void ts_intl_number_drop(void *f);
 extern const TsElemOps ts_elem_number_format;
+void ts_intl_list_dup(void *f);
+void ts_intl_list_drop(void *f);
+extern const TsElemOps ts_elem_list_format;
 
 #endif

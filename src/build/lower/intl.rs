@@ -23,6 +23,8 @@ const ROUNDING: &[&str] = &[
     "halfEven",
 ];
 const TRAILING: &[&str] = &["auto", "stripIfInteger"];
+const LIST_TYPE: &[&str] = &["conjunction", "disjunction", "unit"];
+const LIST_STYLE: &[&str] = &["long", "short", "narrow"];
 
 /// `Intl.getCanonicalLocales(x)`, where `x` is a tag or a list of them.
 pub fn canonical_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
@@ -33,6 +35,12 @@ pub fn canonical_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, 
 /// keeps only the tags there is data under.
 pub fn supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     locale_list(b, cx, "ts_intl_supported_one", "ts_intl_supported_many")
+}
+
+/// The same for lists, which carry a different set: a locale may have numbers
+/// of its own and borrow its lists.
+pub fn list_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    locale_list(b, cx, "ts_intl_list_supported_one", "ts_intl_list_supported_many")
 }
 
 /// A tag or a list of them, as the list every one of these answers.
@@ -129,6 +137,28 @@ fn format_args<'a>(
     }
     args.push(count(number(b, opts, "roundingIncrement", span)?.unwrap_or(1.0)));
     Ok(args)
+}
+
+/// `new Intl.ListFormat(locales, { type, style })`, as the three the runtime
+/// takes.
+pub fn list_format_args<'a>(
+    b: &mut Builder<'a>,
+    n: &'a NewExpression<'a>,
+) -> R<Vec<Operand>> {
+    let tag = match n.arguments.first().and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, ty, repr) = b.expr(e)?;
+            let (rv, _, _) = b.convert(rv, ty, repr, &Ty::Str, Repr::F64);
+            b.materialise(rv, Ty::Str, Repr::F64)
+        }
+        None => Operand::Const(Const::Undef),
+    };
+    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    Ok(vec![
+        tag,
+        named(b, opts, "type", LIST_TYPE, 0, n.span)?,
+        named(b, opts, "style", LIST_STYLE, 0, n.span)?,
+    ])
 }
 
 fn count(v: f64) -> Operand {
