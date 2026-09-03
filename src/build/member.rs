@@ -391,6 +391,14 @@ impl<'a> Builder<'a> {
         // a value that is a string.
         let base = ot.inner().widen_lits();
 
+        // An object the addon made, whose member is a call across the
+        // boundary: napi-rs declares an accessor for every field of a class,
+        // so this cannot be a load at an offset. `lower::napi::member` opens a
+        // scope, asks, converts by the declared type and closes it.
+        if let Ty::Addon(c) = &base {
+            let c = c.clone();
+            return crate::build::lower::napi::member(self, o, &c, prop, span);
+        }
         // A property the table declares, which is how a `Stats` answers its
         // fourteen numbers and a `FileHandle` its descriptor. The same table
         // the methods come from, so the two halves of a type cannot disagree

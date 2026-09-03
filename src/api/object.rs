@@ -23,7 +23,9 @@ members! {
         fn toString() -> Str = Lower::Todo;
         fn valueOf() -> _ = Lower::Todo;
         opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
-            "it formats for a locale, and there is no locale data here"
+            "on a plain object it is `toString` under another name, which answers \
+             `[object Object]` and tells a reader nothing; the members that mean something \
+             are `Number.prototype.toLocaleString` and the `Intl` surfaces"
         );
 
         // Annex B, and all five are about a prototype chain this compiler does

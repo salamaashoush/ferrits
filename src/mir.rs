@@ -515,6 +515,27 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
         // body: the thunks are the emitter's own and reach the closure
         // through a slot rather than through a symbol this pass can see.
         RValue::FfiPool(_) => {}
+        RValue::NapiFrom(x) => {
+            operand_names(&x.0, out);
+            operand_names(&x.3, out);
+        }
+        RValue::NapiInto(x) => operand_names(&x.0, out),
+        RValue::NapiExports(_) => {}
+        RValue::NapiNew(x) => {
+            operand_names(&x.0, out);
+            for a in &x.1 {
+                operand_names(a, out);
+            }
+            operand_names(&x.2, out);
+        }
+        RValue::NapiCall(x) => {
+            operand_names(&x.0, out);
+            operand_names(&x.1, out);
+            for a in &x.2 {
+                operand_names(a, out);
+            }
+            operand_names(&x.3, out);
+        }
         RValue::Binary(_, a, b) => {
             operand_names(a, out);
             operand_names(b, out);
@@ -591,6 +612,44 @@ pub fn pad_blocks(body: &Body) -> std::collections::BTreeSet<BlockId> {
                 out.insert(*u);
             }
             _ => {}
+        }
+    }
+    out
+}
+
+/// The pads a `throw` reaches by branching rather than by unwinding.
+///
+/// A throw whose handler is in this same frame has no use for the unwinder:
+/// what the handler reads is `tsi_exc` and `tsi_exc_ops`, which the raise sets
+/// before it starts looking, and the pad the `invoke` would have unwound into
+/// is a block in this function that the throw can simply jump to. What that
+/// skips is `_Unwind_RaiseException` and the `_Unwind_Find_FDE` search under
+/// it, which is where 40% of a throw goes.
+///
+/// Only a pad that stops the exception. A `finally` with nothing catching
+/// under it ends in a `resume`, and a `resume` needs the `_Unwind_Exception`
+/// the raise allocated: the branch never made one, so the answer there has to
+/// stay the raise. `pad_catches` is exactly that question and follows the same
+/// chain of release blocks the unwinder would run.
+pub fn fast_throw_pads(body: &Body) -> std::collections::BTreeSet<BlockId> {
+    let mut out = std::collections::BTreeSet::new();
+    for b in &body.blocks {
+        let u = match &b.term {
+            Term::Throw { unwind: Some(u), .. } => *u,
+            // A helper whose only failure is a raise it performs as its last
+            // act is the same question one rung down: `rt::CHECKED` is where a
+            // helper says so, and `await` of a rejected promise is the one
+            // that says it. The caller reads a flag and branches rather than
+            // paying for a search through a frame that is not its own.
+            Term::Call { func: Callee::Runtime(name), unwind: Some(u), .. }
+                if crate::rt::checked_twin(name).is_some() =>
+            {
+                *u
+            }
+            _ => continue,
+        };
+        if pad_catches(body, u) {
+            out.insert(u);
         }
     }
     out
@@ -965,6 +1024,25 @@ pub enum RValue {
     /// free one. libffi builds one at run time instead and needs memory that
     /// is both writable and executable to do it.
     FfiPool(Box<crate::ty::ForeignSig>),
+    /// A handle from a Node-API addon, as the type the declaration gave it.
+    ///
+    /// The conversion is a walk over that type and is written by `emit`, the
+    /// same walk a wrapper's answer takes: the handle, the type, how it is
+    /// held, and the scope to close if it throws.
+    NapiFrom(Box<(Operand, crate::ty::Ty, crate::ty::Repr, Operand)>),
+    /// The other direction: a value of this compiler's, as a handle in the
+    /// open scope. The conversion is the same walk a wrapper's arguments take.
+    NapiInto(Box<(Operand, crate::ty::Ty, crate::ty::Repr)>),
+    /// A call through a handle, with a receiver and the arguments already
+    /// converted. `emit` writes the argument vector, which is an `alloca` and
+    /// so cannot be a runtime helper's variadic list.
+    NapiCall(Box<(Operand, Operand, Vec<Operand>, Operand)>),
+    /// `new C(...)` through a class value, which is the same argument vector
+    /// with the constructor protocol around it.
+    NapiNew(Box<(Operand, Vec<Operand>, Operand)>),
+    /// The exports object of one addon, which is a global the emitter wrote
+    /// and nothing else in the MIR can name.
+    NapiExports(u32),
     /// A value as raw bits. Map slots are one machine word whatever they hold,
     /// so a value goes in as its bit pattern and comes back out by the type the
     /// map was declared with.
@@ -1219,6 +1297,9 @@ impl Term {
 /// is left is everything the allocator hands out.
 pub fn rc_managed(ty: &Ty) -> bool {
     match ty {
+        // An addon's object is a `TsNapiObj`, which carries a count like
+        // anything else the allocator hands out.
+        Ty::Addon(_) => true,
         // No value ever has it: the declaration it came from was refused and
         // the build stopped there. Answering false is what a type with no
         // values means, and the counting pass never sees one.
@@ -1323,6 +1404,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::EventSource
         | Ty::Blob
         | Ty::Timeout
+        | Ty::Immediate
         | Ty::Channel(_)
         | Ty::TracingChannel(_)
         | Ty::ReadableStream(_)
@@ -1340,6 +1422,9 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Url
         | Ty::RawJson
         | Ty::SearchParams
+        | Ty::NumberFormat
+        | Ty::ListFormat
+        | Ty::PluralRules
         | Ty::Group(_)
         | Ty::Tuple(_) => true,
         // `number | undefined` is a pointer to a boxed double, so it is
@@ -1460,6 +1545,11 @@ impl std::fmt::Display for RValue {
         match self {
             RValue::Use(o) => write!(f, "{o}"),
             RValue::FfiPool(sig) => write!(f, "ffi.pool({})", sig.symbol),
+            RValue::NapiFrom(x) => write!(f, "napi.from({} as {})", x.0, x.1),
+            RValue::NapiInto(x) => write!(f, "napi.into({} as {})", x.0, x.1),
+            RValue::NapiCall(x) => write!(f, "napi.call({}, {} args)", x.0, x.2.len()),
+            RValue::NapiNew(x) => write!(f, "napi.new({}, {} args)", x.0, x.1.len()),
+            RValue::NapiExports(a) => write!(f, "napi.exports({a})"),
             RValue::Binary(op, a, b) => write!(f, "{a} {op:?} {b}"),
             RValue::Unary(op, a) => write!(f, "{op:?} {a}"),
             RValue::Cast { op, val } => write!(f, "{op:?}({val})"),

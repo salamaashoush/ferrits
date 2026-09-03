@@ -39,6 +39,19 @@ pub enum Ty {
     /// byte, and a type that admitted the subscript would have to answer it.
     DataView,
     Class(String),
+    /// An object an addon made, of a class its declarations named.
+    ///
+    /// Not a `Class`, which is a layout with fields at offsets: what an addon
+    /// answers is a property list on the other side of the Node-API boundary,
+    /// and reading a member off one is a call rather than a load wherever the
+    /// addon declared an accessor, which napi-rs does for every field.
+    ///
+    /// So it is opaque here and its members are resolved from the declaration:
+    /// the key is into `Analysis::classes`, and `src/build/lower/napi.rs`
+    /// emits the read. Converting the whole object at the boundary instead
+    /// would call every getter a program did not ask for, and `oxc-parser`'s
+    /// `ParseResult` has one that serialises an entire syntax tree.
+    Addon(String),
     /// A structural object type: an `interface`, a type alias for an object
     /// type, or the type of an object literal. The index is into
     /// `Analysis::shapes`, and shapes with identical field lists are shared.
@@ -505,6 +518,13 @@ pub enum Ty {
     /// takes. Node's is an object rather than a number, and so is this one:
     /// a number would have to be looked up in a table the loop does not keep.
     Timeout,
+    /// What `setImmediate` answers and what `clearImmediate` takes. Not a
+    /// `Timeout`, and that is measured rather than pedantic: node's
+    /// `clearTimeout` leaves an immediate alone and its `clearImmediate`
+    /// leaves a timer alone, so one type here would accept a call that does
+    /// nothing there. `tsc` refuses the pair too, `Immediate` being its own
+    /// interface in `@types/node`.
+    Immediate,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -630,6 +650,22 @@ pub enum Ty {
     /// `Socket` and `Listener` are.
     Url,
     SearchParams,
+    /// `Intl.NumberFormat`, which is a locale and a set of digit options
+    /// settled once and read on every `format`.
+    ///
+    /// The options are read where they are written, so what this holds at run
+    /// time is thirteen small integers a caller folded: node negotiates the
+    /// locale and resolves the options on every construction, 3.3 microseconds
+    /// of it against 0.21 to format with the result, and that ratio is what
+    /// this type exists to change.
+    NumberFormat,
+    /// `Intl.ListFormat`, which is a locale and two constants: which of the
+    /// three kinds of list it writes and at which of the three lengths.
+    ListFormat,
+    /// `Intl.PluralRules`, which is CLDR's rule for the locale and the digit
+    /// options that decide what `v` and `f` are: `(1).toLocaleString` with a
+    /// minimum fraction digit is `other` in English where a bare 1 is `one`.
+    PluralRules,
     /// What `JSON.rawJSON` answers: text `stringify` writes out verbatim,
     /// which is how a program round-trips a number too large for a double
     /// without losing digits.
@@ -1040,6 +1076,7 @@ impl Ty {
                 | Ty::Array(_)
                 | Ty::TypedArray(_)
                 | Ty::Class(_)
+                | Ty::Addon(_)
                 | Ty::Shape(_)
                 | Ty::Fn(_)
                 | Ty::Map(..)
@@ -1226,6 +1263,8 @@ impl Ty {
     pub fn refused(&self) -> bool {
         match self {
             Ty::Error => true,
+            // The class it names was declared, so nothing about it was refused.
+            Ty::Addon(_) => false,
             Ty::Array(t)
             | Ty::Opt(t, _)
             | Ty::Dict(t)
@@ -1329,6 +1368,7 @@ impl Ty {
             | Ty::StringDecoder
             | Ty::AsyncResource
             | Ty::Timeout
+            | Ty::Immediate
             | Ty::Blob
             | Ty::WebSocket
             | Ty::ServerSentEvents
@@ -1345,6 +1385,9 @@ impl Ty {
             | Ty::TextEncoderStream
             | Ty::Url
             | Ty::SearchParams
+            | Ty::NumberFormat
+            | Ty::ListFormat
+            | Ty::PluralRules
             | Ty::Controller
             | Ty::Http2Session
             | Ty::Http2Server
@@ -1412,6 +1455,10 @@ impl std::fmt::Display for Ty {
         match self {
             Ty::Num => f.write_str("number"),
             Ty::Bool => f.write_str("boolean"),
+            // Under the class's own name, because that is what the program
+            // wrote and the fact that an addon made it is not something a
+            // message should have to explain.
+            Ty::Addon(c) => f.write_str(c),
             // Never a type a program wrote. It is one member of an `unknown`,
             // so an `unknown` is what a reader of a message would call it.
             Ty::Described => f.write_str("unknown"),
@@ -1486,6 +1533,9 @@ impl std::fmt::Display for Ty {
             Ty::TextDecoderStream => f.write_str("TextDecoderStream"),
             Ty::TextEncoderStream => f.write_str("TextEncoderStream"),
             Ty::Url => f.write_str("URL"),
+            Ty::NumberFormat => f.write_str("Intl.NumberFormat"),
+            Ty::ListFormat => f.write_str("Intl.ListFormat"),
+            Ty::PluralRules => f.write_str("Intl.PluralRules"),
             Ty::RawJson => f.write_str("RawJSON"),
             Ty::SearchParams => f.write_str("URLSearchParams"),
             Ty::Headers => f.write_str("Headers"),
@@ -1505,6 +1555,7 @@ impl std::fmt::Display for Ty {
             Ty::EventSource => f.write_str("EventSource"),
             Ty::Blob => f.write_str("Blob"),
             Ty::Timeout => f.write_str("Timeout"),
+            Ty::Immediate => f.write_str("Immediate"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
@@ -1619,8 +1670,9 @@ impl std::fmt::Display for Ty {
 /// disagree.
 pub struct Builtin {
     pub ty: Ty,
-    /// The API table's name for its members. `AbortController` and
-    /// `AbortSignal` have none: their methods are still arms in `method_on`.
+    /// The API table's name for its members. `AbortController` has none, and
+    /// `AbortSignal` has one holding only its listener: the rest of both is
+    /// still arms in `method_on`.
     pub surface: Option<&'static str>,
     /// The counting pair. Rows share one where several types are one runtime
     /// object: a `Request` and a `Response`, a `Socket` and a `Listener`.
@@ -1823,6 +1875,12 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::EventTarget, Some("EventTarget.prototype"), ("ts_target_dup", "ts_target_drop"), "@ts_elem_target"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     b(Ty::Timeout, Some("Timeout.prototype"), ("ts_timeout_dup", "ts_timeout_drop"), "@ts_elem_timeout"),
+    b(
+        Ty::Immediate,
+        Some("Immediate.prototype"),
+        ("ts_immediate_dup", "ts_immediate_drop"),
+        "@ts_elem_immediate",
+    ),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
@@ -1833,8 +1891,20 @@ pub static BUILTINS: &[Builtin] = &[
     // member a program calls.
     b(Ty::RawJson, None, ("ts_str_dup", "ts_str_drop"), "@ts_elem_str"),
     b(Ty::SearchParams, Some("URLSearchParams.prototype"), ("ts_params_dup", "ts_params_drop"), "@ts_elem_params"),
+    b(Ty::NumberFormat, Some("Intl.NumberFormat.prototype"), ("ts_intl_number_dup", "ts_intl_number_drop"), "@ts_elem_number_format"),
+    b(Ty::ListFormat, Some("Intl.ListFormat.prototype"), ("ts_intl_list_dup", "ts_intl_list_drop"), "@ts_elem_list_format"),
+    b(Ty::PluralRules, Some("Intl.PluralRules.prototype"), ("ts_intl_plural_dup", "ts_intl_plural_drop"), "@ts_elem_plural_rules"),
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
-    b(Ty::Signal, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
+    // The signal's surface is `src/api/signal.rs` and holds its listener and
+    // nothing else: an event's listener signature is looked up by surface, so
+    // `addEventListener("abort", ...)` needs one. The controller has none,
+    // having no events, and both types' other members are still arms.
+    b(
+        Ty::Signal,
+        Some("AbortSignal.prototype"),
+        ("ts_signal_dup", "ts_signal_drop"),
+        "@ts_elem_signal",
+    ),
     b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),
     b(Ty::BigInt, Some("BigInt.prototype"), ("ts_bigint_dup", "ts_bigint_drop"), "@ts_elem_bigint"),
     b(Ty::ArrayBuffer, Some("ArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),

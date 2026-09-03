@@ -588,6 +588,47 @@ impl<'a> Infer<'a> {
             );
             return None;
         }
+        // What the declaration says the argument may be, against what it turned
+        // out to be. A constraint was a bound on the fallback above and nothing
+        // else, so `f<T extends string>(x: T)` took a number and `tsc` refuses
+        // one: accepting a program `tsc` rejects is the direction that compiles
+        // a layout the annotation does not license.
+        //
+        // `satisfies_bound` and not `compatible`, because the body is
+        // monomorphised on the type that arrives: the bound asks for a shape
+        // and never for a slot the pointer can be reused in, which is why
+        // `string` satisfies `{ length: number }` and cannot be stored in one.
+        //
+        // Resolved the way `literal_constraint` resolves one: in the declaring
+        // file, with what is already settled in scope so that `<K extends
+        // keyof T>` can see `T`, and quietly, a constraint this cannot resolve
+        // being a question with no answer rather than an error the caller
+        // wrote.
+        for p in g_params {
+            let Some(cst) = p.constraint else { continue };
+            let Some(got) = out.get(&p.name).cloned() else { continue };
+            let save = self.file;
+            self.file = g_file;
+            self.type_params.push(out.clone());
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let want = self.resolve(cst);
+            self.quiet = quiet;
+            self.type_params.pop();
+            self.file = save;
+            // A constraint that did not resolve says nothing, and neither does
+            // one the parameter took as its own answer above.
+            if want == got || matches!(want.inner(), Ty::Error | Ty::Void) {
+                continue;
+            }
+            if !self.satisfies_bound(&got, &want, 0) {
+                let (g, w) = (self.a.show(&got), self.a.show(&want));
+                self.err(
+                    span,
+                    format!("`{}` is `{g}` here, and `{g_name}` declares it extends `{w}`", p.name),
+                );
+                return None;
+            }
+        }
         Some(out)
     }
 

@@ -1,0 +1,23 @@
+/* What `addon.c` exports, in the shape napi-rs generates for a real package.
+   This file is the only description of an addon's surface there is, and it is
+   what tsllvm compiles the call sites against. */
+export declare function add(a: number, b: number): number
+export declare function shout(s: string): string
+export declare function isEven(n: number): boolean
+export declare function note(s: string): void
+export declare function boom(): number
+
+export interface Box { width: number; height: number; label: string }
+export interface Described { area: number; summary: string; square: boolean }
+export declare function describe(b: Box): Described
+
+export declare class Rect {
+  constructor(w: number, h: number)
+  get area(): number
+  get label(): string
+  scaled(k: number): number
+  nameOf(prefix: string): string
+}
+
+export declare function words(s: string): Array<string>
+export declare function total(ns: Array<number>): number

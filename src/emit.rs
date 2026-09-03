@@ -175,6 +175,17 @@ pub struct Emitter<'a> {
     /// Whether anything in the module named a personality, which is what the
     /// `declare` for it waits on.
     personality_used: bool,
+    /// The pads a `throw` in this body branches to rather than unwinds into.
+    ///
+    /// A `landingpad` may be entered only from an unwind edge, so a pad
+    /// something branches to is written in two halves: the pad itself, which
+    /// the unwinder enters and which takes the exception object apart, and a
+    /// `.body` label after it that both ways in reach. `fast_throws` is what
+    /// says which pads need the second half.
+    fast_pads: std::collections::BTreeSet<BlockId>,
+    /// Whether anything in the module threw that way, which is what the two
+    /// `external global` lines wait on.
+    direct_throw_used: bool,
     /// The bodies an exception can leave, which are the ones that must not
     /// claim `nounwind`.
     unwinding: HashSet<String>,
@@ -186,6 +197,18 @@ pub struct Emitter<'a> {
     wasm_ir: String,
     wasm_inits: Vec<String>,
     wasm_unwinding: Vec<String>,
+    /// One registration per addon, called from the entry before anything the
+    /// program wrote runs, in the order the loader reached them.
+    napi_inits: Vec<String>,
+    /// The wrappers, which are bodies the MIR has never seen and every one of
+    /// which can throw.
+    napi_unwinding: Vec<String>,
+    /// A constant per field name a conversion reads or writes, so a layout
+    /// crossing twice names each of them once.
+    napi_keys: HashMap<String, String>,
+    /// The scope a conversion closes on the way out of a throw. `%mark` inside
+    /// a wrapper, and whatever local a member read opened its own scope into.
+    napi_mark: String,
 }
 
 /// LLVM name for a local's slot.
@@ -212,12 +235,18 @@ impl<'a> Emitter<'a> {
             tmp: 0,
             invoke: None,
             has_pads: false,
+            fast_pads: std::collections::BTreeSet::new(),
+            direct_throw_used: false,
             personality_used: false,
             unwinding: HashSet::default(),
             unwind_attr_used: false,
             wasm_ir: String::new(),
             wasm_inits: Vec::new(),
             wasm_unwinding: Vec::new(),
+            napi_inits: Vec::new(),
+            napi_unwinding: Vec::new(),
+            napi_keys: HashMap::default(),
+            napi_mark: "%mark".to_string(),
             used_rt: BTreeSet::new(),
             drains_loop: true,
             sets_exit_code: false,
@@ -464,6 +493,12 @@ impl<'a> Emitter<'a> {
         // goes to. Written before the bodies because a body may call one.
         m.push_str(&self.wasm_ir);
 
+        // Every Node-API addon it imports: the registration that runs before
+        // the program's first statement, and one wrapper per export. Written
+        // here for the same reason.
+        let napi = self.napi_module();
+        m.push_str(&napi);
+
         // `s[i]`, inline. The whole of it for a string that is already flat
         // and all ASCII is a load and an index into the shared characters, and
         // the call it replaces cost more than the work: a scan was three times
@@ -530,10 +565,13 @@ impl<'a> Emitter<'a> {
         let mut seeds: HashSet<String> = self
             .wasm_unwinding
             .iter()
+            .chain(self.napi_unwinding.iter())
             .map(|w| w.trim_start_matches('@').to_string())
             .collect();
         // An instantiation runs before the program's first statement, and a
-        // start function can trap there, so the entry body inherits it.
+        // start function can trap there, so the entry body inherits it. An
+        // addon's registration is the same: it runs there and it throws when
+        // the file has no Node-API entry point.
         if !seeds.is_empty() {
             if let Some(entry) = bodies.iter().find(|b| b.is_entry) {
                 seeds.insert(entry.name.trim_start_matches('@').to_string());
@@ -711,6 +749,13 @@ impl<'a> Emitter<'a> {
         if self.personality_used {
             m.push_str("\ndeclare i32 @tsi_personality(...)\n");
         }
+        // What a `throw` whose handler is in the same frame writes instead of
+        // raising. `runtime/except.c` owns both and `ts_throw` sets the same
+        // two, so a handler cannot tell which way it was reached.
+        if self.direct_throw_used {
+            m.push_str("\n@tsi_exc = external global ptr\n");
+            m.push_str("@tsi_exc_ops = external global ptr\n");
+        }
         if !self.cyclic.is_empty() {
             m.push_str("\ndeclare void @tsi_cycle_candidate(ptr)\n");
             m.push_str("declare void @tsi_cycle_finish()\n");
@@ -855,6 +900,11 @@ impl<'a> Emitter<'a> {
             for init in self.wasm_inits.clone() {
                 let _ = writeln!(entry, "  call void @{init}()");
             }
+            // And every addon's registration, which is the one thing that has
+            // to have happened before a wrapper can resolve its export.
+            for init in self.napi_inits.clone() {
+                let _ = writeln!(entry, "  call void @{init}()");
+            }
             // Where an `Error` keeps its message, how big one is, and how to
             // count it. Only the compiler knows: subclassing `Error` makes it
             // polymorphic, which puts a vtable pointer in front of the message.
@@ -931,6 +981,7 @@ impl<'a> Emitter<'a> {
             }
         }
         let pads = crate::mir::pad_blocks(b);
+        self.fast_pads = crate::mir::fast_throw_pads(b);
         self.has_pads = !pads.is_empty();
         if self.has_pads {
             let _ = writeln!(entry, "  {EH_SLOT} = alloca {{ ptr, i32 }}");
@@ -950,6 +1001,13 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(self.body, "{}:", label(id));
             if pads.contains(&id) {
                 self.landing_pad(b, id);
+                // The half a direct throw jumps to. Everything above it is
+                // about the unwinder's exception object and has no meaning for
+                // a throw that never made one.
+                if self.fast_pads.contains(&id) {
+                    self.line(format!("br label %{}.body", label(id)));
+                    let _ = writeln!(self.body, "{}.body:", label(id));
+                }
             }
             for s in &blk.stmts {
                 self.stmt(b, &s.kind);
@@ -986,6 +1044,59 @@ impl<'a> Emitter<'a> {
             b.name,
             params.join(", ")
         )
+    }
+
+    /// A runtime helper that reports its failure instead of raising it.
+    ///
+    /// The shape is the `invoke`'s exactly, one branch further out: the
+    /// destination is written on the way through and not on the way to the
+    /// handler, because that is what an unwind edge does and what the release
+    /// pass measured. The flag's slot is an `alloca` in the entry block, so a
+    /// loop pays no allocation for it.
+    fn checked_call(
+        &mut self,
+        b: &Body,
+        twin: &'static str,
+        args: &[Operand],
+        dest: &Option<Place>,
+        ret: BlockId,
+        pad: BlockId,
+        want: Option<(Ty, Repr)>,
+    ) {
+        self.direct_throw_used = true;
+        self.rt_used(twin);
+        // The twin's own signature, so a second row in `rt::CHECKED` needs no
+        // second copy of these widths: the flag is its last parameter and the
+        // rest line up with what the raising half took.
+        let sig = crate::rt::find(twin).expect("a checked twin the runtime declares");
+        let flag = self.t();
+        self.frame_allocas.push(format!("{flag} = alloca i32"));
+        let mut vals: Vec<String> = Vec::new();
+        for (a, ll) in args.iter().zip(sig.params) {
+            let (v, _) = self.operand(b, a);
+            vals.push(format!("{ll} {v}"));
+        }
+        vals.push(format!("ptr {flag}"));
+        let v = self.t();
+        self.line(format!("{v} = call {} @{twin}({})", sig.ret, vals.join(", ")));
+        let bad = self.t();
+        self.line(format!("{bad} = load i32, ptr {flag}"));
+        let cond = self.t();
+        self.line(format!("{cond} = icmp ne i32 {bad}, 0"));
+        let ok = self.cont_label();
+        self.line(format!(
+            "br i1 {cond}, label %{}.body, label %{ok}",
+            label(pad)
+        ));
+        let _ = writeln!(self.body, "{ok}:");
+        if let Some(d) = dest {
+            if let Some((ty, repr)) = want {
+                let w = ty.ll_repr(repr).to_string();
+                let coerced = self.coerce(&v, sig.ret, &w);
+                self.store(b, d, &coerced, &w);
+            }
+        }
+        self.line(format!("br label %{}", label(ret)));
     }
 
     /// The instruction that opens a block the unwinder enters.
@@ -1750,6 +1861,572 @@ impl<'a> Emitter<'a> {
     ///
     /// One set per distinct signature, so two `registerCallback`s of the same
     /// shape share sixteen thunks rather than having sixteen each.
+    /// Every Node-API addon the program names: the registration that runs
+    /// before its first statement, and one wrapper per export.
+    ///
+    /// A `.node` file is linked rather than opened, so the image is already
+    /// mapped when this runs and registration is a call. What each wrapper is
+    /// is the conversions the declaration's signature decided, around one call
+    /// through the handle it resolved: no discovery, no dispatch, and nothing
+    /// at run time asking what a value is.
+    fn napi_module(&mut self) -> String {
+        use std::fmt::Write as _;
+        if self.a.napi_addons.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let addons = self.a.napi_addons.clone();
+        for a in &addons {
+            let id = a.id;
+            let path = a.path.to_string_lossy().to_string();
+            let _ = write!(out, "{}", Self::napi_cstr(&format!("ts.napi.{id}.path"), &path));
+            let _ = write!(out, "{}", Self::napi_cstr(&format!("ts.napi.{id}.name"), &a.display));
+            let _ = writeln!(out, "@ts.napi.{id}.exports = internal global ptr null");
+            let _ = writeln!(out, "\ndefine internal void @ts.napi.init.{id}() {{");
+            let _ = writeln!(out, "entry:");
+            let _ = writeln!(
+                out,
+                "  %e = call ptr @ts_napi_register(ptr @ts.napi.{id}.path, ptr @ts.napi.{id}.name)"
+            );
+            let _ = writeln!(out, "  store ptr %e, ptr @ts.napi.{id}.exports");
+            let _ = writeln!(out, "  ret void\n}}\n");
+            self.rt_used("ts_napi_register");
+            self.napi_inits.push(format!("ts.napi.init.{id}"));
+        }
+        // In the order the table hands them out, sorted so two builds of the
+        // same program emit the same module.
+        let mut exports: Vec<(String, u32, String)> = self
+            .a
+            .napi_fns
+            .iter()
+            .map(|(k, (a, n))| (k.clone(), *a, n.clone()))
+            .collect();
+        exports.sort();
+        for (key, addon, name) in exports {
+            let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
+            out.push_str(&self.napi_wrapper(addon, &name, &sig));
+        }
+        out
+    }
+
+    /// The argument vector a call across this boundary reads.
+    ///
+    /// An `alloca` in the frame, because what the addon walks through
+    /// `napi_get_cb_info` is this array: a runtime helper taking a variadic
+    /// list would have to copy it, and the arity is known here.
+    fn napi_argv(&mut self, args: &[String]) -> String {
+        use std::fmt::Write as _;
+        let n = args.len();
+        if n == 0 {
+            return "ptr null".to_string();
+        }
+        let v = self.t();
+        self.frame_allocas.push(format!("{v} = alloca [{n} x ptr]"));
+        for (i, a) in args.iter().enumerate() {
+            let p = self.t();
+            let mut line = String::new();
+            let _ = write!(
+                line,
+                "{p} = getelementptr inbounds [{n} x ptr], ptr {v}, i64 0, i64 {i}"
+            );
+            self.line(line);
+            self.line(format!("store ptr {a}, ptr {p}"));
+        }
+        format!("ptr {v}")
+    }
+
+    /// A NUL-terminated constant, which is what the runtime reads a path and a
+    /// name out of.
+    fn napi_cstr(sym: &str, text: &str) -> String {
+        let bytes = text.as_bytes();
+        format!(
+            "@{sym} = private unnamed_addr constant [{} x i8] c\"{}\\00\"\n",
+            bytes.len() + 1,
+            escape(bytes)
+        )
+    }
+
+    /// A value this compiler holds, as a handle in the open scope.
+    ///
+    /// Recursive, because a layout is: an options bag whose fields are numbers
+    /// and strings crosses as an object with those fields on it, built here
+    /// rather than discovered there. The order is the layout's, which is the
+    /// one thing the compiler knows and the addon does not care about.
+    fn napi_into(
+        &mut self,
+        o: &mut String,
+        t: &mut usize,
+        v: &str,
+        ty: &Ty,
+        r: Repr,
+    ) -> String {
+        use std::fmt::Write as _;
+        // An absent value is a handle for `undefined`, which is what node gives
+        // an omitted argument. `undefined` is the null pointer here and `null`
+        // is a singleton this module emits, so the test is against whichever
+        // of the two the type admits.
+        if let Ty::Opt(inner, n) = ty {
+            self.rt_used("ts_napi_undefined");
+            // Three shapes, because an optional has three encodings. A pointer
+            // is tested against the null pointer and the `null` singleton; a
+            // `number` is a spare NaN, there being no bit pattern in a double
+            // to spare otherwise; and everything else is a box whose absence
+            // is the null pointer and whose value is eight bytes inside it.
+            let boxed = crate::ty::opt_boxed(inner);
+            let absent = if inner.is_ptr() || boxed {
+                napi_absent_test(o, t, v, *n)
+            } else {
+                let bits = crate::ty::opt_num_absent(*n);
+                let raw = napi_tmp(o, t, format!("bitcast double {v} to i64"));
+                napi_tmp(o, t, format!("icmp eq i64 {raw}, {bits}"))
+            };
+            *t += 1;
+            let k = *t;
+            let _ = writeln!(o, "  br i1 {absent}, label %opt{k}a, label %opt{k}v");
+            let _ = writeln!(o, "opt{k}a:");
+            let u = napi_tmp(o, t, "call ptr @ts_napi_undefined()".into());
+            let _ = writeln!(o, "  br label %opt{k}j");
+            let _ = writeln!(o, "opt{k}v:");
+            // The value out of its box, where there is one: a `boolean` is a
+            // bit in a register and eight bytes in the box.
+            let held = if boxed {
+                let w = napi_tmp(o, t, format!("load i64, ptr {v}"));
+                if inner.is_bool() {
+                    napi_tmp(o, t, format!("trunc i64 {w} to i1"))
+                } else {
+                    napi_tmp(o, t, format!("bitcast i64 {w} to double"))
+                }
+            } else {
+                v.to_string()
+            };
+            let h = self.napi_into(o, t, &held, inner, r);
+            // A block of its own to arrive in, because the conversion above may
+            // have branched: a phi names the block control came from, and for
+            // anything with a loop or an optional inside it that is not the
+            // block the arm started in.
+            let _ = writeln!(o, "  br label %opt{k}x\nopt{k}x:\n  br label %opt{k}j");
+            let _ = writeln!(o, "opt{k}j:");
+            *t += 1;
+            let joined = format!("%t{t}");
+            let _ = writeln!(
+                o,
+                "  {joined} = phi ptr [ {u}, %opt{k}a ], [ {h}, %opt{k}x ]"
+            );
+            return joined;
+        }
+        match ty.inner() {
+            Ty::Num | Ty::NumSet(_) => {
+                let d = if r == Repr::Int {
+                    napi_tmp(o, t, format!("sitofp i64 {v} to double"))
+                } else {
+                    v.to_string()
+                };
+                self.rt_used("ts_napi_from_number");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_number(double {d})"))
+            }
+            Ty::Bool | Ty::BoolLit(_) => {
+                let z = napi_tmp(o, t, format!("zext i1 {v} to i32"));
+                self.rt_used("ts_napi_from_bool");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_bool(i32 {z})"))
+            }
+            // An object the addon made and the program kept, going back in.
+            // A handle onto it and no count: the scope did not make it and has
+            // no reference to give back.
+            Ty::Addon(_) => {
+                self.rt_used("ts_napi_handle");
+                napi_tmp(o, t, format!("call ptr @ts_napi_handle(ptr {v})"))
+            }
+            Ty::TypedArray(p) => {
+                let kind = napi_bytes_kind(*p);
+                self.rt_used("ts_napi_from_bytes");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_bytes(ptr {v}, i32 {kind})"))
+            }
+            Ty::ArrayBuffer => {
+                self.rt_used("ts_napi_from_bytes");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_bytes(ptr {v}, i32 65)"))
+            }
+            Ty::Array(elem) => {
+                let elem = (**elem).clone();
+                let er = self.a.elem_repr(&elem);
+                let ll = elem.ll_repr(er);
+                self.rt_used("ts_napi_array");
+                self.rt_used("ts_napi_set_index");
+                let lenp = napi_field(o, t, v, 2);
+                let n = napi_tmp(o, t, format!("load i64, ptr {lenp}"));
+                let d = napi_tmp(o, t, format!("sitofp i64 {n} to double"));
+                let arr = napi_tmp(o, t, format!("call ptr @ts_napi_array(double {d})"));
+                let datap = napi_field(o, t, v, 5);
+                let base = napi_tmp(o, t, format!("load ptr, ptr {datap}"));
+                *t += 1;
+                let k = *t;
+                // A block of its own in front of the header, so the phi has a
+                // predecessor to name: a wrapper is written as a walk and does
+                // not otherwise know what block it is in.
+                let _ = writeln!(o, "  br label %arr{k}p\narr{k}p:\n  br label %arr{k}h");
+                let _ = writeln!(o, "arr{k}h:");
+                let _ = writeln!(
+                    o,
+                    "  %arr{k}i = phi i64 [ 0, %arr{k}p ], [ %arr{k}n, %arr{k}t ]"
+                );
+                let _ = writeln!(o, "  %arr{k}c = icmp slt i64 %arr{k}i, {n}");
+                let _ = writeln!(o, "  br i1 %arr{k}c, label %arr{k}b, label %arr{k}e");
+                let _ = writeln!(o, "arr{k}b:");
+                let slot = napi_tmp(
+                    o,
+                    t,
+                    format!("getelementptr inbounds {ll}, ptr {base}, i64 %arr{k}i"),
+                );
+                let got = napi_tmp(o, t, format!("load {ll}, ptr {slot}"));
+                let h = self.napi_into(o, t, &got, &elem, er);
+                let _ = writeln!(
+                    o,
+                    "  call void @ts_napi_set_index(ptr {arr}, i64 %arr{k}i, ptr {h})"
+                );
+                // The latch is a block of its own too, because the conversion
+                // above may have branched and the phi names the block control
+                // actually came from.
+                let _ = writeln!(o, "  br label %arr{k}t\narr{k}t:");
+                let _ = writeln!(o, "  %arr{k}n = add i64 %arr{k}i, 1");
+                let _ = writeln!(o, "  br label %arr{k}h");
+                let _ = writeln!(o, "arr{k}e:");
+                arr
+            }
+            Ty::Shape(shape) => {
+                let shape = *shape;
+                self.rt_used("ts_napi_object");
+                self.rt_used("ts_napi_set");
+                let obj = napi_tmp(o, t, "call ptr @ts_napi_object()".into());
+                let fields = self.a.shapes[shape as usize].fields.clone();
+                for (i, f) in fields.iter().enumerate() {
+                    let ll = self.field_ll(&FieldOwner::Shape(shape), i as u32);
+                    *t += 1;
+                    let p = format!("%t{t}");
+                    let _ = writeln!(
+                        o,
+                        "  {p} = getelementptr inbounds %S.{shape}, ptr {v}, i32 0, i32 {i}"
+                    );
+                    *t += 1;
+                    let loaded = format!("%t{t}");
+                    let _ = writeln!(o, "  {loaded} = load {ll}, ptr {p}");
+                    let h = self.napi_into(o, t, &loaded, &f.ty, f.repr);
+                    let key = self.napi_key(&f.name);
+                    let _ = writeln!(o, "  call void @ts_napi_set(ptr {obj}, ptr {key}, ptr {h})");
+                }
+                obj
+            }
+            _ => {
+                self.rt_used("ts_napi_from_string");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_string(ptr {v})"))
+            }
+        }
+    }
+
+    /// The other direction: a handle as the value the signature says it is.
+    ///
+    /// A layout comes back field by field, which is where an accessor's cost
+    /// lands: napi-rs declares a getter for every field of a class, so each of
+    /// these is a call into the addon rather than a load. What the compiler
+    /// buys by knowing the layout is that the walk is emitted here, once, with
+    /// no dispatch and nothing asking a value what it is.
+    fn napi_from(
+        &mut self,
+        o: &mut String,
+        t: &mut usize,
+        v: &str,
+        ty: &Ty,
+        r: Repr,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mark = self.napi_mark.clone();
+        // The other direction: `undefined` and `null` from the addon become
+        // whichever of the two the type admits, and anything else is the
+        // inner conversion.
+        if let Ty::Opt(inner, n) = ty {
+            self.rt_used("ts_napi_typeof");
+            let boxed = crate::ty::opt_boxed(inner);
+            let tag = napi_tmp(o, t, format!("call i32 @ts_napi_typeof(ptr {v})"));
+            let lo = napi_tmp(o, t, format!("icmp ule i32 {tag}, 1"));
+            *t += 1;
+            let k = *t;
+            let _ = writeln!(o, "  br i1 {lo}, label %opt{k}a, label %opt{k}v");
+            let _ = writeln!(o, "opt{k}a:");
+            let _ = writeln!(o, "  br label %opt{k}j");
+            let _ = writeln!(o, "opt{k}v:");
+            let got = self.napi_from(o, t, v, inner, r);
+            // Back into whichever encoding the optional has.
+            let h = if boxed {
+                self.rt_used("ts_alloc");
+                let w = if inner.is_bool() {
+                    napi_tmp(o, t, format!("zext i1 {got} to i64"))
+                } else {
+                    napi_tmp(o, t, format!("bitcast double {got} to i64"))
+                };
+                let p = napi_tmp(o, t, "call ptr @ts_alloc(i64 8)".into());
+                let _ = writeln!(o, "  store i64 {w}, ptr {p}");
+                p
+            } else {
+                got
+            };
+            let _ = writeln!(o, "  br label %opt{k}x\nopt{k}x:\n  br label %opt{k}j");
+            let _ = writeln!(o, "opt{k}j:");
+            *t += 1;
+            let joined = format!("%t{t}");
+            let oll = ty.ll_repr(r);
+            let absent = if boxed || inner.is_ptr() {
+                if n.undef { "null".to_string() } else { NULL_VALUE.to_string() }
+            } else {
+                format!("0x{:X}", crate::ty::opt_num_absent(*n))
+            };
+            let _ = writeln!(
+                o,
+                "  {joined} = phi {oll} [ {absent}, %opt{k}a ], [ {h}, %opt{k}x ]"
+            );
+            return joined;
+        }
+        match ty.inner() {
+            Ty::Num | Ty::NumSet(_) => {
+                self.rt_used("ts_napi_to_number");
+                let d =
+                    napi_tmp(o, t, format!("call double @ts_napi_to_number(ptr {v}, i64 {mark})"));
+                if r == Repr::Int {
+                    napi_tmp(o, t, format!("fptosi double {d} to i64"))
+                } else {
+                    d
+                }
+            }
+            Ty::Bool | Ty::BoolLit(_) => {
+                self.rt_used("ts_napi_to_bool");
+                let b = napi_tmp(o, t, format!("call i32 @ts_napi_to_bool(ptr {v}, i64 {mark})"));
+                napi_tmp(o, t, format!("trunc i32 {b} to i1"))
+            }
+            // Out, where the handle dies with the scope and the object does
+            // not: what the program holds is the counted object under it.
+            Ty::Addon(_) => {
+                self.rt_used("ts_napi_take");
+                napi_tmp(o, t, format!("call ptr @ts_napi_take(ptr {v}, i64 {mark})"))
+            }
+            Ty::TypedArray(p) => {
+                let kind = napi_bytes_kind(*p);
+                self.rt_used("ts_napi_to_bytes");
+                napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_to_bytes(ptr {v}, i32 {kind}, i64 {mark})"),
+                )
+            }
+            Ty::ArrayBuffer => {
+                self.rt_used("ts_napi_to_bytes");
+                napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_to_bytes(ptr {v}, i32 65, i64 {mark})"),
+                )
+            }
+            Ty::Array(elem) => {
+                let elem = (**elem).clone();
+                let er = self.a.elem_repr(&elem);
+                let ll = elem.ll_repr(er);
+                let (size, _) = elem.layout(er);
+                self.rt_used("ts_napi_array_len");
+                self.rt_used("ts_napi_index");
+                self.rt_used("ts_array_new");
+                let d = napi_tmp(
+                    o,
+                    t,
+                    format!("call double @ts_napi_array_len(ptr {v}, i64 {mark})"),
+                );
+                let n = napi_tmp(o, t, format!("fptosi double {d} to i64"));
+                let ops = self.elem_ops_symbol(&elem);
+                let arr = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_array_new(i64 {size}, i64 {n}, ptr {ops})"),
+                );
+                let datap = napi_field(o, t, &arr, 5);
+                let base = napi_tmp(o, t, format!("load ptr, ptr {datap}"));
+                *t += 1;
+                let k = *t;
+                let _ = writeln!(o, "  br label %aro{k}p\naro{k}p:\n  br label %aro{k}h");
+                let _ = writeln!(o, "aro{k}h:");
+                let _ = writeln!(
+                    o,
+                    "  %aro{k}i = phi i64 [ 0, %aro{k}p ], [ %aro{k}n, %aro{k}t ]"
+                );
+                let _ = writeln!(o, "  %aro{k}c = icmp slt i64 %aro{k}i, {n}");
+                let _ = writeln!(o, "  br i1 %aro{k}c, label %aro{k}b, label %aro{k}e");
+                let _ = writeln!(o, "aro{k}b:");
+                let h = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_index(ptr {v}, i64 %aro{k}i, i64 {mark})"),
+                );
+                let value = self.napi_from(o, t, &h, &elem, er);
+                let slot = napi_tmp(
+                    o,
+                    t,
+                    format!("getelementptr inbounds {ll}, ptr {base}, i64 %aro{k}i"),
+                );
+                let _ = writeln!(o, "  store {ll} {value}, ptr {slot}");
+                let _ = writeln!(o, "  br label %aro{k}t\naro{k}t:");
+                let _ = writeln!(o, "  %aro{k}n = add i64 %aro{k}i, 1");
+                let _ = writeln!(o, "  br label %aro{k}h");
+                let _ = writeln!(o, "aro{k}e:");
+                arr
+            }
+            Ty::Shape(shape) => {
+                let shape = *shape;
+                self.rt_used("ts_alloc");
+                self.rt_used("ts_napi_get");
+                let size = self.a.shapes[shape as usize].size;
+                let obj = napi_tmp(o, t, format!("call ptr @ts_alloc(i64 {size})"));
+                if let Some(k) = self.kind_word(&FieldOwner::Shape(shape)) {
+                    *t += 1;
+                    let kp = format!("%t{t}");
+                    let _ = writeln!(o, "  {kp} = getelementptr inbounds i8, ptr {obj}, i64 -4");
+                    let _ = writeln!(o, "  store i32 {k}, ptr {kp}");
+                }
+                let fields = self.a.shapes[shape as usize].fields.clone();
+                for (i, f) in fields.iter().enumerate() {
+                    let key = self.napi_key(&f.name);
+                    let h = napi_tmp(o, t, format!("call ptr @ts_napi_get(ptr {v}, ptr {key}, i64 {mark})"));
+                    let value = self.napi_from(o, t, &h, &f.ty, f.repr);
+                    let ll = self.field_ll(&FieldOwner::Shape(shape), i as u32);
+                    *t += 1;
+                    let p = format!("%t{t}");
+                    let _ = writeln!(
+                        o,
+                        "  {p} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {i}"
+                    );
+                    let _ = writeln!(o, "  store {ll} {value}, ptr {p}");
+                }
+                // Every field was read, so every one is present. A layout that
+                // tracks presence at all only does so for an optional field,
+                // and this boundary carries none yet.
+                if let Some(slot) = self.presence_slot(&FieldOwner::Shape(shape)) {
+                    let bits = (1u32 << fields.len()).wrapping_sub(1);
+                    *t += 1;
+                    let pp = format!("%t{t}");
+                    let _ = writeln!(
+                        o,
+                        "  {pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"
+                    );
+                    let _ = writeln!(o, "  store i32 {bits}, ptr {pp}");
+                }
+                obj
+            }
+            _ => {
+                self.rt_used("ts_napi_to_string");
+                napi_tmp(o, t, format!("call ptr @ts_napi_to_string(ptr {v}, i64 {mark})"))
+            }
+        }
+    }
+
+    /// A field name as the constant the runtime reads it from, once per name.
+    fn napi_key(&mut self, name: &str) -> String {
+        let n = self.napi_keys.len();
+        let sym = match self.napi_keys.get(name) {
+            Some(s) => return s.clone(),
+            None => format!("@ts.napi.k{n}"),
+        };
+        self.pending_globals.push(Self::napi_cstr(sym.trim_start_matches('@'), name));
+        self.napi_keys.insert(name.to_string(), sym.clone());
+        sym
+    }
+
+    /// One export, as the function this compiler's own call site goes to.
+    ///
+    /// The handle is resolved on the first call and kept, rather than at
+    /// registration: an addon exports more than a program names, and resolving
+    /// one nothing calls would stop the program over a name it never wrote.
+    fn napi_wrapper(&mut self, addon: u32, name: &str, sig: &crate::infer::FnSig) -> String {
+        use std::fmt::Write as _;
+        let sym = format!("ts.napi.{addon}.{name}");
+        let n = sig.params.len();
+        let mut o = String::new();
+        let _ = write!(o, "{}", Self::napi_cstr(&format!("{sym}.name"), name));
+        let _ = writeln!(o, "@{sym}.handle = internal global ptr null");
+        let params: Vec<String> = sig
+            .params
+            .iter()
+            .zip(&sig.param_repr)
+            .enumerate()
+            .map(|(i, (t, r))| format!("{} %arg{i}", t.ll_repr(*r)))
+            .collect();
+        let void_ret = matches!(sig.ret.inner(), Ty::Void | Ty::Undef);
+        let ret_ll = if void_ret { "void" } else { sig.ret.ll_repr(sig.ret_repr) };
+        // `#1` rather than `#0`: a call into an addon can throw, so claiming
+        // `nounwind` here is what would let LLVM delete the unwind edge of the
+        // `try` around it along with the releases on it. The seed below is the
+        // other half, for the callers.
+        let _ = writeln!(o, "\ndefine internal {ret_ll} @{sym}({}) #1 {{", params.join(", "));
+        let _ = writeln!(o, "entry:");
+        // The argument vector, in the entry block so it dominates every use.
+        if n > 0 {
+            let _ = writeln!(o, "  %argv = alloca [{n} x ptr]");
+        }
+        self.napi_mark = "%mark".to_string();
+        let _ = writeln!(o, "  %mark = call i64 @ts_napi_scope_open()");
+        let _ = writeln!(o, "  %h0 = load ptr, ptr @{sym}.handle");
+        let _ = writeln!(o, "  %miss = icmp eq ptr %h0, null");
+        let _ = writeln!(o, "  br i1 %miss, label %resolve, label %go");
+        let _ = writeln!(o, "resolve:");
+        let _ = writeln!(o, "  %ex = load ptr, ptr @ts.napi.{addon}.exports");
+        let _ = writeln!(
+            o,
+            "  %h1 = call ptr @ts_napi_export(ptr %ex, ptr @{sym}.name, i64 %mark)"
+        );
+        let _ = writeln!(o, "  store ptr %h1, ptr @{sym}.handle");
+        let _ = writeln!(o, "  br label %go");
+        let _ = writeln!(o, "go:");
+        let _ = writeln!(o, "  %fn = phi ptr [ %h0, %entry ], [ %h1, %resolve ]");
+        self.rt_used("ts_napi_scope_open");
+        self.rt_used("ts_napi_scope_close");
+        self.rt_used("ts_napi_export");
+        self.rt_used("ts_napi_call");
+        let mut t = 0usize;
+        for (i, (ty, r)) in sig.params.iter().zip(&sig.param_repr).enumerate() {
+            let h = self.napi_into(&mut o, &mut t, &format!("%arg{i}"), ty, *r);
+            t += 1;
+            let slot = format!("%t{t}");
+            let _ = writeln!(
+                o,
+                "  {slot} = getelementptr inbounds [{n} x ptr], ptr %argv, i64 0, i64 {i}"
+            );
+            let _ = writeln!(o, "  store ptr {h}, ptr {slot}");
+        }
+        let argv = if n > 0 { "ptr %argv" } else { "ptr null" };
+        t += 1;
+        let r = format!("%t{t}");
+        let _ = writeln!(
+            o,
+            "  {r} = call ptr @ts_napi_call(ptr %fn, i64 {n}, {argv}, i64 %mark)"
+        );
+        // The answer, converted before the scope closes: the handle it is in
+        // is one of the cells that close releases.
+        let answer = if void_ret {
+            None
+        } else {
+            Some(self.napi_from(&mut o, &mut t, &r, &sig.ret, sig.ret_repr))
+        };
+        let _ = writeln!(o, "  call void @ts_napi_scope_close(i64 %mark)");
+        match answer {
+            Some(v) => {
+                let _ = writeln!(o, "  ret {ret_ll} {v}");
+            }
+            None => {
+                let _ = writeln!(o, "  ret void");
+            }
+        }
+        let _ = writeln!(o, "}}\n");
+        // A call into an addon can throw, and a wasm body is not the only
+        // thing outside the MIR: without the seed the caller keeps `nounwind`
+        // and LLVM deletes the landing pad of the `try` around it along with
+        // the releases on it.
+        self.napi_unwinding.push(sym);
+        self.unwind_attr_used = true;
+        o
+    }
+
     fn ffi_pool(&mut self, sig: &crate::ty::ForeignSig) -> String {
         let key = format!("{:?}{:?}", sig.params, sig.ret);
         if let Some(n) = self.ffi_pools.get(&key) {
@@ -3413,6 +4090,75 @@ impl<'a> Emitter<'a> {
             // descriptor. Written once per signature and shared by every
             // registration of it.
             RValue::FfiPool(sig) => (self.ffi_pool(sig), "ptr".into()),
+            // The same walk a wrapper's answer takes, emitted where a member
+            // read is written. `%mark` there is a name the wrapper had and
+            // this does not, so the scope's mark is an operand.
+            RValue::NapiInto(x) => {
+                let (v, _) = self.operand(b, &x.0);
+                let mut out = String::new();
+                let mut t = self.tmp as usize;
+                let r = self.napi_into(&mut out, &mut t, &v, &x.1, x.2);
+                self.tmp = t as u32;
+                self.body.push_str(&out);
+                (r, "ptr".to_string())
+            }
+            // The argument vector is an `alloca`, which no runtime helper can
+            // take a variadic list for: what the addon reads back through
+            // `napi_get_cb_info` is this array and nothing is copied into it.
+            RValue::NapiCall(x) => {
+                let (f, _) = self.operand(b, &x.0);
+                let (recv, _) = self.operand(b, &x.1);
+                let (mark, _) = self.operand(b, &x.3);
+                let args: Vec<String> =
+                    x.2.iter().map(|a| self.operand(b, a).0).collect();
+                let n = args.len();
+                let argv = self.napi_argv(&args);
+                self.rt_used("ts_napi_call_on");
+                let out = self.t();
+                self.call_line(
+                    &format!("{out} = "),
+                    &format!(
+                        "ptr @ts_napi_call_on(ptr {f}, ptr {recv}, i64 {n}, {argv}, i64 {mark})"
+                    ),
+                );
+                (out, "ptr".to_string())
+            }
+            RValue::NapiExports(a) => {
+                let v = self.t();
+                self.line(format!("{v} = load ptr, ptr @ts.napi.{a}.exports"));
+                (v, "ptr".to_string())
+            }
+            RValue::NapiNew(x) => {
+                let (cls, _) = self.operand(b, &x.0);
+                let (mark, _) = self.operand(b, &x.2);
+                let args: Vec<String> = x.1.iter().map(|a| self.operand(b, a).0).collect();
+                let argv = self.napi_argv(&args);
+                self.rt_used("ts_napi_construct");
+                let out = self.t();
+                self.call_line(
+                    &format!("{out} = "),
+                    &format!(
+                        "ptr @ts_napi_construct(ptr {cls}, i64 {}, {argv}, i64 {mark})",
+                        args.len()
+                    ),
+                );
+                (out, "ptr".to_string())
+            }
+            RValue::NapiFrom(x) => {
+                let (handle, _) = self.operand(b, &x.0);
+                let (mark, _) = self.operand(b, &x.3);
+                let mut out = String::new();
+                // The wrapper's temporaries are numbered from zero and a body's
+                // from its own counter, so this borrows the body's and hands it
+                // back: two conversions in one function must not collide.
+                let mut t = self.tmp as usize;
+                let outer = std::mem::replace(&mut self.napi_mark, mark);
+                let v = self.napi_from(&mut out, &mut t, &handle, &x.1, x.2);
+                self.napi_mark = outer;
+                self.tmp = t as u32;
+                self.body.push_str(&out);
+                (v, x.1.ll_repr(x.2).to_string())
+            }
             RValue::Load(p) => self.load_place(b, p),
             // Which member a union holds is the high half of the `kind` word
             // in the eight bytes before the payload, and the answer is the
@@ -4869,6 +5615,19 @@ impl<'a> Emitter<'a> {
                         None => "null".into(),
                     },
                 };
+                // A handler in this same frame needs no unwinder at all. The
+                // two globals are what `ts_throw` sets before it raises and
+                // what the handler reads back, and the pad this would have
+                // unwound into is the block the branch goes to, so the same
+                // releases run on the way. 290 ns of `_Unwind_RaiseException`
+                // and `_Unwind_Find_FDE` becomes two stores and a jump.
+                if let Some(u) = unwind.filter(|u| self.fast_pads.contains(u)) {
+                    self.direct_throw_used = true;
+                    self.line(format!("store ptr {v}, ptr @tsi_exc"));
+                    self.line(format!("store ptr {ops}, ptr @tsi_exc_ops"));
+                    self.line(format!("br label %{}.body", label(u)));
+                    return;
+                }
                 self.rt_used("ts_throw");
                 if let Some(u) = unwind {
                     let cont = self.cont_label();
@@ -4892,6 +5651,18 @@ impl<'a> Emitter<'a> {
             }
             Term::Call { func, args, dest, ret, unwind } => {
                 let want = dest.as_ref().and_then(|d| place_ty(b, d));
+                // A helper whose failure is a flag rather than a raise, where
+                // the handler is in this same frame. `rt::CHECKED` is the
+                // pairing and `mir::fast_throw_pads` is what agreed the pad
+                // would be written in two halves for it.
+                if let (Callee::Runtime(name), Some(u)) = (func, unwind) {
+                    if self.fast_pads.contains(u) {
+                        if let Some(twin) = crate::rt::checked_twin(name) {
+                            self.checked_call(b, twin, args, dest, *ret, *u, want);
+                            return;
+                        }
+                    }
+                }
                 if let Some(u) = unwind {
                     let cont = self.cont_label();
                     self.invoke = Some((cont, label(*u)));
@@ -5239,6 +6010,57 @@ pub fn str_hash(bytes: &[u8]) -> u32 {
     let h = mumfold(h ^ S0, n as u64);
     let out = (h ^ (h >> 32)) as u32;
     if out == 0 { 1 } else { out }
+}
+
+/// Whether a pointer-shaped optional is absent, by whichever of the two
+/// absences its type admits.
+fn napi_absent_test(o: &mut String, t: &mut usize, v: &str, n: crate::ty::Nullish) -> String {
+    let mut acc: Option<String> = None;
+    for what in [n.undef.then_some("null"), n.null.then_some(NULL_VALUE)].into_iter().flatten() {
+        let one = napi_tmp(o, t, format!("icmp eq ptr {v}, {what}"));
+        acc = Some(match acc {
+            None => one,
+            Some(prev) => napi_tmp(o, t, format!("or i1 {prev}, {one}")),
+        });
+    }
+    acc.expect("an optional admits at least one absence")
+}
+
+/// Which of `napi_typedarray_type` a view is, or the `Buffer` tag: node's own
+/// `Buffer` is a `Uint8Array` with a name, and Node-API keeps them apart.
+/// The numbers are `runtime/napi.h`'s and nothing may reorder them.
+fn napi_bytes_kind(p: crate::ty::Prim) -> i32 {
+    use crate::ty::Prim;
+    match p {
+        Prim::U8B => 64,
+        Prim::I8 => 0,
+        Prim::U8 => 1,
+        Prim::U8C => 2,
+        Prim::I16 => 3,
+        Prim::U16 => 4,
+        Prim::I32 => 5,
+        Prim::U32 => 6,
+        Prim::F32 => 7,
+        Prim::F64 => 8,
+        Prim::I64 => 9,
+        Prim::U64 => 10,
+        Prim::F16 => 11,
+    }
+}
+
+/// A `TsArray` field by index, as a pointer.
+fn napi_field(o: &mut String, t: &mut usize, v: &str, at: u32) -> String {
+    napi_tmp(o, t, format!("getelementptr inbounds %TsArray, ptr {v}, i32 0, i32 {at}"))
+}
+
+/// One numbered temporary in a wrapper, which is written out of a walk rather
+/// than out of the MIR and so has no register allocator of its own.
+fn napi_tmp(o: &mut String, t: &mut usize, line: String) -> String {
+    use std::fmt::Write as _;
+    *t += 1;
+    let name = format!("%t{t}");
+    let _ = writeln!(o, "  {name} = {line}");
+    name
 }
 
 fn escape(bytes: &[u8]) -> String {

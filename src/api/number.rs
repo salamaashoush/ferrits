@@ -41,12 +41,13 @@ members! {
             Lower::Rt("ts_num_to_precision", &[Recv, AtOr(0, F(0.0)), Have(0)]);
 
         // Not `String`: node's groups by thousands, rounds to three fraction
-        // digits and writes a negative zero with its sign, so `(1234567)`
-        // is "1,234,567" and `(1/3)` is "0.333". That is `Intl.NumberFormat`
-        // over the host's locale, which this has none of, and answering
-        // something close would be a divergence in ordinary digits rather
-        // than in an edge case. Declared so a program asking is told.
-        fn toLocaleString() -> Str = Lower::Todo;
+        // digits and writes a negative zero with its sign, so `(1234567)` is
+        // "1,234,567" and `(1/3)` is "0.333". That is `Intl.NumberFormat` over
+        // the host's locale, and it is the same options bag read the same way,
+        // at the call. One formatter on the stack rather than an object node
+        // builds and throws away.
+        opt0 toLocaleString(_, Opts) -> Str =
+            Lower::Custom(crate::build::lower::intl::number_to_locale);
 
         // A number is already itself.
         fn valueOf() -> Num = Lower::Custom(crate::build::lower::number::value_of);

@@ -43,6 +43,17 @@ void ts_signal_drop(TsSignal *s);
 void tsi_timer_cancel(TsPromise *p);
 TsPromise *ts_timer(double ms);
 
+// `setImmediate` and the handle it answers, which is node's `Immediate` and
+// not its `Timeout`: each clear takes only its own kind there, so the two
+// cannot be one type here either.
+void *ts_set_immediate(void *closure);
+void ts_clear_immediate(void *p);
+void ts_immediate_dup(void *p);
+void ts_immediate_drop(void *p);
+void ts_immediate_ref(void *p);
+void ts_immediate_unref(void *p);
+int32_t ts_immediate_has_ref(void *p);
+
 // A pending promise that will hold a string, and the two ways to settle one
 // from outside the loop's own file. Both take the reference the caller holds
 // rather than lending it, which is what a completion has to hand over.
@@ -93,6 +104,11 @@ int32_t tsi_promise_ended(TsPromise *p);
 // turn, which is what a descriptor no poller will take needs: the read has to
 // happen on the loop rather than inside the call that asked for a line.
 void tsi_defer(void (*run)(void *), void *ctx, void (*drop)(void *));
+
+// The outcome of an `await`, reported rather than raised, for a caller whose
+// handler is in its own frame. `tsi_exc` and `tsi_exc_ops` carry the failure,
+// which is where the raise would have left them.
+uint64_t ts_await_value_or(TsPromise *p, int32_t *failed);
 
 // A repeating action of this runtime's own, on the loop's own timer list.
 // `fs.watchFile` is what asks: node polls a stat every interval, so there is no

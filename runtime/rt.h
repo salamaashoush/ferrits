@@ -128,8 +128,13 @@ enum {
   TS_OBJ_SQLITE_STMT = 0x82,
   TS_OBJ_LIBRARY = 0x83,
   TS_OBJ_SQLITE_SESSION = 0x84,
-  TS_OBJ_PG = 0x85,
-  TS_OBJ_PG_STMT = 0x86,
+  TS_OBJ_NUMBER_FORMAT = 0x85,
+  TS_OBJ_LIST_FORMAT = 0x86,
+  TS_OBJ_PLURAL_RULES = 0x87,
+  TS_OBJ_NAPI = 0x88,
+  TS_OBJ_IMMEDIATE = 0x89,
+  TS_OBJ_PG = 0x8A,
+  TS_OBJ_PG_STMT = 0x8B,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

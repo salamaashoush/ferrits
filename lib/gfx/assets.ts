@@ -60,15 +60,28 @@ export class Texture {
   /// The whole of it as a source rectangle, to cut an atlas from.
   get bounds(): Rectangle { return new Rectangle(0, 0, this.raw.width, this.raw.height); }
 
-  draw(at: Vector2, opts: DrawTextureOptions = {}): void {
+  draw(at: Vector2, opts?: DrawTextureOptions): void {
+    // The plain call, which is nearly every sprite in a frame.
+    //
+    // What the general path costs is `this.bounds`, which allocates a source
+    // rectangle a plain draw never looks at: `??` takes its right side
+    // whenever the left is absent, so every sprite paid for one. That and four
+    // optional reads on a layout holding none of them were 72.5 ns a sprite
+    // against C's 44.3 for the same `DrawTextureV`.
+    if (opts === undefined) {
+      tex.drawTextureV(this.raw, at, WHITE);
+      return;
+    }
     const tint = opts.tint ?? WHITE;
-    const source = opts.source ?? this.bounds;
     const plain = opts.rotation === undefined && opts.scale === undefined
       && opts.origin === undefined;
     if (plain && opts.source === undefined) {
       tex.drawTextureV(this.raw, at, tint);
       return;
     }
+    // Below the plain answer, so a draw that does not cut an atlas never
+    // builds the rectangle that would say where to cut.
+    const source = opts.source ?? this.bounds;
     const scale = opts.scale ?? 1;
     const dest = new Rectangle(
       at.x, at.y, Math.abs(source.width) * scale, Math.abs(source.height) * scale);

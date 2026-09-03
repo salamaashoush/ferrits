@@ -621,6 +621,131 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       afterwards only where there is anything to shorten is what the promise
       half already did, and the same loop in C is 11 ms either way it is
       written
+- [x] BK. A `throw` whose handler is in the same frame does not unwind. The
+      raise was 290 ns and `perf` put 40% of it in `_Unwind_RaiseException`
+      and `_Unwind_Find_FDE`, which is a search for a handler this compiler
+      had already found: `Term::Throw` carries the pad it would unwind into,
+      so the MIR knows. What the handler reads is `tsi_exc` and `tsi_exc_ops`,
+      which the raise sets before it starts looking, so the fast path is those
+      two stores and a jump. The pad is written in two halves for it, because
+      a `landingpad` may be entered only from an unwind edge: the pad itself,
+      which takes the unwinder's exception object apart, and a `.body` label
+      after it that both ways in reach, so the releases between the throw and
+      the handler are the same block either way rather than a copy that could
+      drift. Only a pad that stops the exception, which `pad_catches` already
+      answers: a `finally` with nothing catching under it ends in a `resume`,
+      and a `resume` needs the `_Unwind_Exception` a branch never allocated.
+      A hundred thousand throws caught went from 28 ms to under one, and two
+      million caught and read in the handler are 6 ms: 3 ns a throw against
+      bun's 171 and node's 1,677, on the row where bun led.
+
+      `await` of a rejected promise is the same question one rung down, and it
+      raised because `ts_await_value` is a C frame the exception had to cross.
+      The answer is a twin that reports rather than raises: it leaves the
+      failure in the same two globals and writes a flag through its last
+      argument, the caller tests that and branches, and one body under both
+      halves is what stops the two coming to disagree about what an `await` of
+      a rejection settles with. `rt::CHECKED` is the row that pairs them, so a
+      second helper of that shape is a row rather than a case in the emitter,
+      and `mir::fast_throw_pads` asks the same question of a call that it asks
+      of a throw. A hundred thousand rejections caught went from 35 ms to
+      under one, and three hundred thousand caught and read in the handler are
+      3 ms against bun's 67 and node's 447, which was the last row bun led.
+      `benchmarks/micro/throws.ts` and `awaitthrow.ts` are the two
+- [x] BO. A generic's constraint is checked against what the call inferred.
+      `f<T extends string>(x: T)` took a number and `<T extends { n: number }>`
+      took a string, both of which `tsc` refuses: `src/infer/generic.rs` read a
+      constraint as the answer for a parameter nothing pinned and never as a
+      bound on one that was. Accepting a program `tsc` rejects is the direction
+      that compiles a layout the annotation does not license, which is what
+      `types.sh` says its `tsc-rejects` line is for, and
+      `examples/types/g_constraint_refused.ts` is now one.
+
+      `satisfies_bound` is the predicate and is deliberately not `compatible`.
+      A body is monomorphised on the type that arrives, so a bound asks for a
+      shape and never for a slot the pointer can be reused in: `string`
+      satisfies `{ length: number }` and no `string` may sit in one,
+      `("a" | "b")[]` satisfies `string[]` and assigning one would let a plain
+      `string` be written into it, and `unknown` asks for nothing at all.
+      Three rules and no more, each of them a probe that was already in
+      `examples/types/` and each of them failing the hour the check was written
+      against the wrong predicate. What a receiver's members are comes from
+      `tc_member_of` rather than from a second copy of the rule that makes
+      `length` a member of a `string` at all, which is the difference between
+      one answer and two that drift
+- [x] BP. `node:stream/consumers`, which is a stream drained into the value it
+      holds. Six names over one drain, and TypeScript rather than a table for
+      the reason `lib/test/` is: a drain is a `for await` and a concatenation,
+      which is a data structure and not a syscall, and as a table it would have
+      been a call boundary around a loop the compiler can see through, with the
+      drain written in C for a `ReadableStream` whose `pull` calls back into
+      compiled code. That is a coroutine the runtime cannot spell.
+
+      The parameter is a *bound* and not an annotation, and that is the whole
+      of why it compiles at all: a `Readable` and a `ReadableStream` are both
+      `AsyncIterable` to `tsc` and neither is assignable to one here, a slot
+      declared that way being released through an async generator's
+      destructor. A bound has no slot, so `satisfies_bound` says yes where
+      assignment says no, and both stream kinds go through the same six.
+
+      The chunk is bytes. Node's six take a stream of strings too, and one body
+      cannot serve both here: the arm for the chunk type an instantiation is
+      not is type-checked all the same, and `typeof c === "string"` does not
+      narrow the other one to the empty type. So a stream of strings is a
+      compile error naming the bound rather than a `Uint8Array` built out of
+      something that was never bytes, and
+      `examples/types/stream_consumers_strings.ts` counts that refusal
+- [x] BL. A module-level binding written once is borrowed rather than counted.
+      `draw.rect(RECTS[i], colour)` reads the singleton out of a global and
+      the rectangle out of another, and each was dup'd to be passed and
+      dropped afterwards for a value that cannot go: the binding holds its
+      reference for the whole run. `stable_globals` is the program-wide half,
+      because a body on its own cannot see the assignment in another one, and
+      it asks three things: one write in the program, that write in the module
+      initialiser, and its block not on a cycle. The third is the one that is
+      easy to miss: one assignment *written* is not one assignment *run*, and
+      `for (…) g = new T()` replaces the value every turn. The other half is
+      that nothing in the group may keep the value, which is
+      `mark_borrowed_params`'s own walk with one difference: a copy into
+      another local of the group keeps nothing, because that local is being
+      borrowed too. Without that the group would be the temporary the builder
+      routes every global read through, and that temporary is always copied.
+      A frame making four such calls went from 48 counting operations to 20,
+      which is 1.11 billion instructions retired against 545 million and 27 ms
+      against 14. `benchmarks/micro/singleton.ts` is the row and `just rc` is
+      the gate, the failure mode here being a free rather than a leak
+- [x] BM. `setImmediate`, on a check phase of the loop's own. It was declared
+      and refused, the reason being that a one-millisecond timer standing in
+      for one is ordered against every other timer in the program and that
+      ordering is the whole of what the name is for. So it is a queue rather
+      than a timer, drained after the poll and before the next batch of
+      timers, and what it took beside that queue is `Immediate` as a type of
+      its own: node's `clearTimeout` leaves an immediate running and its
+      `clearImmediate` leaves a timer running, which one type here would have
+      accepted and quietly got wrong, and `tsc` separates them too. Three
+      rules were read off node rather than out of the documentation, and each
+      one is a line of `runtime/async.c`: the ticks and the microtasks are
+      drained after every immediate rather than after the batch, which is what
+      running one per pump gives; an immediate queued from inside one waits for
+      the next turn, which is what the two halves of the queue are for; and a
+      queued one holds the loop up until it is cleared or `unref`'d, which is
+      the count every one of the ten places that ask whether there is work left
+      now reads. `examples/conformance/immediates.ts` holds all of it against
+      node and bun, and nothing in it races a timer: node's answer for that one
+      depends on how long the module body took and is not the same twice
+- [x] BN. `node:stream/promises`, whose `pipeline` answers the outcome. The
+      callback form answers the destination, so that a program may go on
+      listening to it, and this one answers a promise that resolves where the
+      source ran out and the sink took everything and rejects with the source's
+      own error where it did not: a different member and not a wrapper, which
+      is what the two answers being different types means. One pipe underneath
+      either way, and the destination is taken down on a failure either way,
+      which is what makes both of them a `pipeline` rather than a `pipe`.
+      `finished` is the module's other member and is declared and not built: a
+      stream's terminal states are `end`, an error, a failed open and
+      `destroy`, each of which would have to settle a promise the stream holds,
+      and node distinguishes them, one destroyed before it ended rejecting with
+      `ERR_STREAM_PREMATURE_CLOSE` rather than resolving
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and
@@ -674,7 +799,12 @@ These are compile errors with a specific message, never silent divergence:
   member that made it one
 - `JSON.parse`'s reviver, which is a call per name and per value with `this`
   bound to the holder. The parse itself is built
-- import cycles, which have no evaluation order that runs each module once
+- an import cycle whose files read each other *as they run*. One that closes
+  through a name reached only inside a function has an order after all and is
+  built: `PlainDate.toZonedDateTime` and `ZonedDateTime.toPlainDate` name each
+  other for a value, neither module body reads the other, and node and `tsc`
+  both accept it. A `const` in one initialised from the other is the refusal it
+  always was
 - importing a value declared only in a `.d.ts`, there being no code behind it
 - `delete` of a property the layout must have, there being no slot a fixed
   layout could remove. One that admits `undefined` is built: the layout keeps
@@ -740,15 +870,15 @@ generator rather than copied:
 <!-- ledger:counts -->
 
 ```
- 482  built
- 121  declared and refused by name
-  13  refused, and not in the API table at all
- 154  on a type that does not exist here
-  38  known to the checker, no probe could call them
- 808  members in all
+ 531  built
+ 132  declared and refused by name
+  20  refused, and not in the API table at all
+ 156  on a type that does not exist here
+  51  known to the checker, no probe could call them
+ 890  members in all
 
 ES2026    16 of 16 built
-ES2027   166 of 258 built
+ES2027   207 of 258 built
 ```
 
 Every one of those is a compile error naming the member, so nothing measured is
@@ -916,6 +1046,18 @@ through *types* rather than through code: a `.d.ts` has no statements to run,
 and the edge from a `.js` to the declaration that types it is not an import at
 all. `ajv/dist/types` and `ajv/dist/compile` each name the other, which is what
 stopped Fastify before the real cycle did.
+
+A third rule joined them for `Temporal`, and it is the same correction one step
+further. An import is an ordering constraint only where the file *reads* it as
+it runs: a class named inside a method is reached when that method is called,
+which is after every module body in the program. `body_deps` is that question
+and `runs_before` asks it, so `plain.ts` and `zoned.ts` may name each other and
+`ajv-compiler`'s two halves, which `require` each other at the top of a body,
+may not. Two things had to come with it. The edge a cycle is broken at is the
+one nothing waits for rather than the one the walk happened to close on, or the
+two files come out in whichever order they were reached in; and the declaration
+passes run once quietly first, because a cycle has no order that puts every
+file after the ones it takes a function's signature from.
 
 `node:querystring` is the first of those four and is built: `parse`,
 `stringify`, `escape`, `unescape` and node's older `decode` and `encode` names
@@ -2277,6 +2419,42 @@ Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
 
+- **An `abort` listener that throws leaves `abort()` here, and is reported
+  after it returns there.** The engines run the listeners inside
+  `dispatchEvent`, which swallows what one raises and reports it as an uncaught
+  exception: node queues it on a tick, bun prints it at once, and under both
+  `controller.abort(reason)` returns, the statement after it runs, and the
+  process exits 1. Here the listeners are called from `runtime/emitter.c`
+  through a function pointer, and C cannot catch what one of them raises, so
+  the throw unwinds out of `abort()` and a `try` around the call takes it.
+  `examples/divergent/abort_listener_throws.ts` pins it. Closing it means a
+  landing pad in a frame the emitter does not have, in every emitter here, and
+  a queue for what it caught; a callback the loop calls rather than the program
+  already agrees, which is why `setTimeout(() => { throw ... })` does not
+  appear here.
+- **A module body node evaluates as a promise job drains its microtasks before
+  its ticks, and this one runs the body directly and drains the ticks first.**
+  A `then` queued at the top level runs ahead of a `process.nextTick` queued
+  beside it there and behind it here. The scope is every ES module, which is
+  every file carrying an `import` or an `export`: node loads one of those as
+  ESM and evaluates it inside a job, and loads a file with neither as CommonJS,
+  where the two agree with this compiler. A top-level `await` is the most
+  visible case and not the boundary, which was measured with `export {};` alone
+  and nothing else in the file. Inside an `async function`, in a timer callback
+  and at the top of any later turn the two agree, and
+  `examples/conformance/next_tick.ts` pins that half. Closing it means running
+  every module body as a queued job, which moves when a program's first
+  statement runs.
+- **Inside a callback `node:fs` hands a program, a `process.nextTick` runs
+  after the microtasks queued beside it, and node runs it before.** The
+  callback half of `readFile` and its neighbours is the promise half plus a
+  continuation, and a continuation lands on the queue this loop treats as the
+  microtask queue, so the turn it runs in is one where the tick drain has
+  already been skipped. Node's is a poll-phase callback and its ticks go
+  first. Only that pair differs: the callback still runs before a timer armed
+  beside it, which was measured rather than assumed. Closing it means an fs
+  callback being dispatched as something other than a promise continuation,
+  which is a second path through every member that takes one.
 - **An assertion message stops at the depth `console.log` stops at.** The
   layout and the diff are node's: `ts_ins_expand` is `compact: false` and
   `sorted: true`, `runtime/assert.c` carries node's own Myers diff with its
@@ -2322,6 +2500,35 @@ that nobody wrote down is the failure mode, not the approximation.
   refused `getPackedSettings(getDefaultSettings())`, which writes both with the
   same value and is node's own first example.
 
+- **An `Intl` options bag has to be written at the call.** `new
+  Intl.NumberFormat(tag, { style: "percent" })` is built and
+  `new Intl.NumberFormat(tag, opts)` is a compile error naming the option it
+  could not read, where node takes either. That is the same rule `fs`,
+  `TextDecoder` and every other options bag here follows, and it is what the
+  type is for: node negotiates the locale, resolves the options against what
+  the data has and builds the state on every construction, 3.3 microseconds of
+  it against 0.21 to format with the result, and reading the options where they
+  are written makes all three compile-time work. The locale itself is an
+  ordinary expression, a tag being something a program reads out of a header.
+- **`Intl.NumberFormat` writes an astral-digit exponent that node cannot.**
+  Chakma and Adlam number in code points outside the Basic Multilingual Plane,
+  and node writes the exponent's digits as interleaved surrogate halves: two
+  lone surrogates and a digit in the wrong place. This writes the digits. It is
+  the one divergence here that is node being wrong rather than this compiler
+  choosing differently, and matching it would mean emitting invalid UTF-16 on
+  purpose. `examples/divergent/intl_astral_exponent.ts` holds the code points
+  of both.
+- **The IANA time zone database is the platform's, where node bundles its own.**
+  `lib/temporal/tzif.ts` reads `/usr/share/zoneinfo`, which is RFC 8536 TZif on
+  every Unix, and node reads the copy ICU carries inside its binary. The two
+  agree while the machine is up to date and are 2026c here, which
+  `process.versions.tz` and `/usr/share/zoneinfo/tzdata.zi` each say; they part
+  wherever a zone's rules changed between the release node was built against
+  and the one the machine has. This is the opposite answer to the trust store
+  above and for the reason given there: a zone's rules are *output*, so the
+  version has to be pinned, and what pins it is the machine rather than the
+  build. A program that needs an exact set has no argument to pass, which is
+  what makes this a divergence rather than a choice.
 - **TLS trust anchors are the platform's, where node bundles Mozilla's.**
   Node ships the root list inside its binary, which is 69,632 bytes in every
   program and a list that goes stale between releases; `runtime/tls.c` reads

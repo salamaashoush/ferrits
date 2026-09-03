@@ -170,10 +170,12 @@ mod gfx;
 mod http;
 mod http2;
 mod httpc;
+mod intl;
 mod iter;
 mod json;
 mod regex;
 mod math;
+mod napi;
 mod net;
 mod nodestream;
 mod os;
@@ -223,10 +225,12 @@ static TABLES: &[&[Rt]] = &[
     http::MEMBERS,
     http2::MEMBERS,
     httpc::MEMBERS,
+    intl::MEMBERS,
     iter::MEMBERS,
     json::MEMBERS,
     regex::MEMBERS,
     math::MEMBERS,
+    napi::MEMBERS,
     net::MEMBERS,
     nodestream::MEMBERS,
     os::MEMBERS,
@@ -451,6 +455,26 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// The helpers whose only failure is a raise they perform as their last act,
+/// and the twin that reports it instead.
+///
+/// A raise crossing a C frame has to go through the unwinder, which for
+/// `await` of a rejected promise is `_Unwind_RaiseException` and the
+/// `_Unwind_Find_FDE` search under it: 40% of the call, searching for a
+/// handler the compiler already found. The twin sets `tsi_exc` and
+/// `tsi_exc_ops`, which is where the raise would have left them, and writes a
+/// flag through its last argument for the caller to branch on.
+///
+/// A row here is a promise about the helper: it has to leave the frame in the
+/// same state either way, and the raising half has to be written in terms of
+/// the checked one so the two cannot come to disagree.
+pub static CHECKED: &[(&str, &str)] = &[("ts_await_value", "ts_await_value_or")];
+
+/// The twin, where a helper has one.
+pub fn checked_twin(name: &str) -> Option<&'static str> {
+    CHECKED.iter().find(|(raising, _)| *raising == name).map(|(_, checked)| *checked)
 }
 
 pub fn find(name: &str) -> Option<&'static Rt> {

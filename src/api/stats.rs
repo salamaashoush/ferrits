@@ -86,9 +86,10 @@ members! {
             Lower::CustomProp(crate::build::lower::stats::ctime);
         prop birthtime() -> Date =
             Lower::CustomProp(crate::build::lower::stats::birthtime);
-        // Node 26 answers these as a `Temporal.Instant`, which is a surface
-        // this compiler does not have: `src/api/temporal.rs` is the whole of
-        // it and every member there is declared and not built.
+        // Node 26 answers these as a `Temporal.Instant`. That class is built,
+        // in `lib/temporal/`, and a library class is an ordinary program class
+        // with no `t!` arm: a row here has no way to spell one yet, which is
+        // the same gap `Date.prototype.toTemporalInstant` is waiting on.
         prop atimeInstant() -> Num = Lower::Todo;
         prop mtimeInstant() -> Num = Lower::Todo;
         prop ctimeInstant() -> Num = Lower::Todo;

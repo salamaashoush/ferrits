@@ -69,6 +69,19 @@ types:
 ledger: build
     ./es/ledger.py
 
+# `Intl`'s locale data, read out of node through `formatToParts` and written as
+# C. Node is the source rather than CLDR on purpose: the contract says the
+# observable result is node's, so taking the data from node makes it node's by
+# construction instead of by a second reading of ICU's own resolution.
+# `NEXT-ICU.md` measures what that second reading costs.
+#
+# By hand, like `ledger`, and what it writes is committed: a build reads
+# `runtime/intl/data.h` and never node. Run it after a node upgrade, and read
+# the diff -- a changed line is a locale whose output moved.
+[doc("Regenerate Intl's locale table from node; writes runtime/intl/data.h")]
+intl:
+    node runtime/intl/gen.mjs
+
 # `conformance.sh` compares byte for byte, which a test runner cannot be held
 # to: every line it writes carries a duration and no two runs agree about
 # those. So `node:test` and `tsllvm test` are compared here instead, with the
@@ -127,6 +140,18 @@ verify:
 [doc("Value-style code allocates nothing")]
 values:
     ./benchmarks/values/run.sh
+
+# A Node-API addon linked into a compiled program, against the same addon under
+# node. Not under `examples/`, because the program needs a `.node` file that has
+# to be built first and every gate that walks that directory compiles what it
+# finds; this builds the addon with plain clang and then compiles the program
+# that imports it.
+#
+# Three builds, because the gates with an opinion about this boundary are not
+# `cargo build`: a handle owns a count and a scope releases a run of them.
+[doc("Node-API: an addon linked while compiling, byte-identical to node")]
+napi: build
+    ./benchmarks/napi/verify.sh
 
 # node has no `tsllvm:tui`, so `conformance.sh` cannot see this surface at all
 # and the gate has to be built. What it holds is the bytes: a renderer that
@@ -256,7 +281,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance types testrunner reproducible rc runtime _linux verify values sanitize tui _gfx
+ready: clippy abi test conformance types testrunner reproducible rc runtime _linux verify values napi sanitize tui _gfx
     @echo "ready"
 
 [doc("Delete build output")]

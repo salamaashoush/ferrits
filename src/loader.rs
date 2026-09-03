@@ -26,6 +26,7 @@ use oxc_parser::Parser;
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::node::NodeId;
+use oxc_syntax::scope::ScopeFlags;
 use oxc_syntax::symbol::SymbolId;
 
 use crate::infer::Error;
@@ -44,6 +45,33 @@ pub enum Dep {
     /// section says what every export is and the functions become code rather
     /// than something an engine reads later. See `src/wasm/`.
     Wasm(u32),
+    /// A `.node` file: the addon's index in `Graph::addons`, and the
+    /// declaration file its surface is read from.
+    ///
+    /// A Node-API addon is linked into the program rather than opened at run
+    /// time: its registration runs once before the program's first statement.
+    /// What the compiler knows about its surface is the `.d.ts`, which napi-rs
+    /// generates from the same attributes that generated the addon, so the two
+    /// cannot disagree about arity. See `NEXT-NAPI.md`.
+    ///
+    /// The file is in the variant rather than only on the addon because it is
+    /// an ordering edge: its declarations have to be collected before the
+    /// import that names them is bound, and `deps_of` is what says so.
+    Napi(u32, FileId),
+}
+
+/// One Node-API addon the program named.
+#[derive(Clone)]
+pub struct Addon {
+    pub id: u32,
+    /// The `.node` file, which is what the linker is handed.
+    pub path: PathBuf,
+    /// What an error message calls it.
+    pub display: String,
+    /// The declarations its surface is read from. A normal unit: its types
+    /// resolve the way any other declaration file's do, and nothing about it
+    /// is special except that the code behind it exists and is this addon's.
+    pub dts: FileId,
 }
 
 /// Where a load spent its time, and on how much.
@@ -112,11 +140,26 @@ pub struct Unit<'a> {
     /// Which of those this file reaches for a *value*.
     ///
     /// `import type { T } from "./t"` reaches for a type: nothing runs on the
-    /// way and there is no body that has to have finished first. So it is not
-    /// an ordering constraint, and a cycle every edge of which is one of these
-    /// has no order to violate. Hono's `context.ts`, `request.ts` and
-    /// `types.ts` each name the next and it is what stopped them.
+    /// way, so the declaration is the whole of what the specifier wanted and
+    /// the code behind it need not be read at all. That is what this decides;
+    /// what runs before what is `body_deps` below.
     pub value_deps: HashSet<String>,
+    /// Which of those this file reads *while its own body runs*.
+    ///
+    /// An import is an ordering constraint only where it is one. A name read
+    /// with no function between it and the module body is read as that body
+    /// runs, so the file it came from has to have run first. A name read
+    /// inside a method is read when the method is called, which is after every
+    /// module body in the program, and a cycle closing through one of those
+    /// has an order after all.
+    ///
+    /// Both halves of this are load-bearing. Hono's `context.ts`,
+    /// `request.ts` and `types.ts` each name the next through `import type`
+    /// and evaluate nothing on the way; `PlainDate.toZonedDateTime` and
+    /// `ZonedDateTime.toPlainDate` name each other for a value and read it
+    /// only when called. node and `tsc` accept both and this refused the
+    /// second.
+    pub body_deps: HashSet<String>,
 }
 
 impl Unit<'_> {
@@ -155,9 +198,19 @@ pub struct Graph<'a> {
     pub units: Vec<Unit<'a>>,
     /// Dependency-first, which is the order module bodies run in.
     pub order: Vec<FileId>,
+    /// Whether an edge had to be cut to get that order, which is to say the
+    /// graph has a cycle in it.
+    ///
+    /// A cycle has no order that puts every file after the ones it reads
+    /// declarations from, so the file at the head of one is walked before the
+    /// file it imports a function from has been. `infer` collects everything
+    /// once quietly first when this is set, and nothing at all when it is not.
+    pub cycle: bool,
     /// Every `.wasm` file the program names, in the order they were reached,
     /// which is the order their instantiation runs in.
     pub wasm: Vec<crate::wasm::Instance>,
+    /// Every `.node` addon it names, in the order their registration runs in.
+    pub addons: Vec<Addon>,
     pub timing: Timing,
 }
 
@@ -287,6 +340,9 @@ const SOURCE_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "c
 /// the comment on `as_file` about `./data.json` is.
 const WASM_EXT: &str = "wasm";
 
+/// A compiled Node-API addon, which is a shared object under another name.
+const NODE_EXT: &str = "node";
+
 /// The other one, which is data rather than a module. `src/api/` is the node
 /// surface and this is not part of it: a `.json` import is read here, at
 /// compile time, and never reaches a parser at run time.
@@ -379,6 +435,139 @@ fn tsconfig_types(entry: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// The marker napi-rs writes at the top of everything it generates.
+///
+/// It is the one reliable statement of provenance these packages carry, and
+/// two decisions rest on it: that a `.js` is a loader to be read rather than
+/// code to be compiled, and that a `.d.ts` describes the addon rather than a
+/// library over it. `@swc/core` is why the second matters. Its `index.d.ts` is
+/// the library's surface and its `binding.d.ts` is the addon's, and pairing the
+/// addon with the first would give a program a signature its implementation
+/// does not have.
+const NAPI_GENERATED: &str = "auto-generated by NAPI-RS";
+
+/// Whether a file is one napi-rs wrote. The marker is in the first few lines
+/// of every one, so only those are read.
+fn napi_generated(path: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    use std::io::Read as _;
+    let mut head = [0u8; 512];
+    let n = f.take(512).read(&mut head).unwrap_or(0);
+    String::from_utf8_lossy(&head[..n]).contains(NAPI_GENERATED)
+}
+
+/// The directory of the package a file belongs to, which is the nearest
+/// ancestor holding a `package.json`.
+fn package_root(file: &Path) -> Option<PathBuf> {
+    let mut at = file.parent()?;
+    loop {
+        if at.join("package.json").is_file() {
+            return Some(at.to_path_buf());
+        }
+        at = at.parent()?;
+    }
+}
+
+/// `napi.packageName` (or the package's own name) and `napi.binaryName`.
+///
+/// The family is what the platform packages are named after: `@swc/core`
+/// installs `@swc/core-linux-x64-gnu`, and `oxc-parser` installs
+/// `@oxc-parser/binding-linux-x64-gnu` because its block says so.
+fn napi_block(pkg: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(pkg.join("package.json")).ok()?;
+    let alloc = Allocator::default();
+    let wrapped = format!("{JSON_PREFIX}{text}\n;\n");
+    let parsed = Parser::new(&alloc, &wrapped, SourceType::ts()).parse();
+    let obj = json_object(&parsed.program)?;
+    let Some(Expression::ObjectExpression(napi)) = json_field(obj, "napi") else {
+        return None;
+    };
+    let binary = json_field(napi, "binaryName").and_then(json_as_str)?.to_string();
+    let family = json_field(napi, "packageName")
+        .and_then(json_as_str)
+        .or_else(|| json_field(obj, "name").and_then(json_as_str))?
+        .to_string();
+    Some((family, binary))
+}
+
+/// What napi-rs calls this target, which is the suffix on every platform
+/// package and on the `.node` file inside it.
+///
+/// node's own `platform` and `arch`, plus the C library on Linux, which is the
+/// one place two builds of the same architecture are not interchangeable. It is
+/// the host's rather than a `--target`'s: an addon is a compiled object and
+/// cross-compiling a program that links one would need that platform's copy,
+/// which is a question `NEXT-NAPI.md` leaves open.
+fn napi_suffix() -> String {
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "windows") {
+        "win32"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "arm") {
+        "arm"
+    } else {
+        "x64"
+    };
+    if cfg!(target_os = "linux") {
+        // The addon this program links has to be built against the C library
+        // this program links, and nothing about the file names says which.
+        // `ldd --version` is what napi-rs's own loader asks, one way or
+        // another, and a musl host answers "musl libc".
+        let musl = std::process::Command::new("ldd")
+            .arg("--version")
+            .output()
+            .map(|o| {
+                let all = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                all.contains("musl")
+            })
+            .unwrap_or(false);
+        let abi = if musl { "musl" } else { "gnu" };
+        if arch == "arm" {
+            return format!("{os}-{arch}-{abi}eabihf");
+        }
+        return format!("{os}-{arch}-{abi}");
+    }
+    if os == "win32" {
+        return format!("{os}-{arch}-msvc");
+    }
+    format!("{os}-{arch}")
+}
+
+/// The generated declarations for a napi-rs loader.
+///
+/// In the order a package is likely to have written them, and every candidate
+/// has to carry the marker: `@rspack/binding` ships a hand-written
+/// `binding.d.ts` that re-exports the generated `napi-binding.d.ts`, and it is
+/// the generated one this wants.
+fn napi_declarations(loader: &Path) -> Option<PathBuf> {
+    let dir = loader.parent()?;
+    let stem = loader.file_stem()?.to_string_lossy().to_string();
+    let mut tried = vec![dir.join(format!("{stem}.d.ts")), dir.join("index.d.ts")];
+    // Anything else beside it, so a package that named the generated file
+    // something of its own is still found. Sorted, so two runs agree.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut rest: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(".d.ts") && !tried.contains(p))
+            .collect();
+        rest.sort();
+        tried.extend(rest);
+    }
+    tried.into_iter().find(|p| p.is_file() && napi_generated(p))
 }
 
 /// A type package's declaration entry: what its manifest says, or `index.d.ts`.
@@ -580,6 +769,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         by_path: HashMap::default(),
         wasm: Vec::new(),
         by_wasm: HashMap::default(),
+        addons: Vec::new(),
+        by_napi: HashMap::default(),
         errors: Vec::new(),
         // Node id 0 belongs to no file. A node the semantic builder never
         // reached keeps it, and a lookup with it finds nothing, which is what
@@ -601,7 +792,14 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     }
     if l.add(&entry, None).is_none() {
         return (
-            Graph { units: l.units, order: Vec::new(), wasm: l.wasm, timing: l.timing },
+            Graph {
+                units: l.units,
+                order: Vec::new(),
+                cycle: false,
+                wasm: l.wasm,
+                addons: l.addons,
+                timing: l.timing,
+            },
             l.errors,
         );
     }
@@ -611,7 +809,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         let id = next as FileId;
         next += 1;
         let t = Instant::now();
-        let (mut specs, values) = {
+        let (mut specs, values, body) = {
             let u = &l.units[id as usize];
             specifiers(u.program, &u.semantic, id, &mut l.errors)
         };
@@ -620,6 +818,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
             specs.extend(references(u.program, u.source));
         }
         l.units[id as usize].value_deps = values;
+        l.units[id as usize].body_deps = body;
         // The `lib/` modules this file reaches by naming a global rather than
         // by importing one. Each is added here rather than as a specifier
         // because it is not one: no program can write the key these are filed
@@ -637,7 +836,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
             let path = crate::runtime_dir().join(rel);
             if let Some(f) = l.add(&path, None) {
                 l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
-                l.units[id as usize].value_deps.insert(key);
+                l.units[id as usize].value_deps.insert(key.clone());
+                l.units[id as usize].body_deps.insert(key);
             }
         }
         l.timing.scan += t.elapsed();
@@ -667,7 +867,14 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
 
     if !l.errors.is_empty() {
         return (
-            Graph { units: l.units, order: Vec::new(), wasm: l.wasm, timing: l.timing },
+            Graph {
+                units: l.units,
+                order: Vec::new(),
+                cycle: false,
+                wasm: l.wasm,
+                addons: l.addons,
+                timing: l.timing,
+            },
             l.errors,
         );
     }
@@ -675,11 +882,26 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     let sorted = order(&l.units);
     l.timing.order = t.elapsed();
     match sorted {
-        Ok(order) => {
-            (Graph { units: l.units, order, wasm: l.wasm, timing: l.timing }, Vec::new())
-        }
+        Ok((order, cycle)) => (
+            Graph {
+                units: l.units,
+                order,
+                cycle,
+                wasm: l.wasm,
+                addons: l.addons,
+                timing: l.timing,
+            },
+            Vec::new(),
+        ),
         Err(e) => (
-            Graph { units: l.units, order: Vec::new(), wasm: l.wasm, timing: l.timing },
+            Graph {
+                units: l.units,
+                order: Vec::new(),
+                cycle: false,
+                wasm: l.wasm,
+                addons: l.addons,
+                timing: l.timing,
+            },
             vec![e],
         ),
     }
@@ -691,6 +913,8 @@ struct Loader<'a> {
     by_path: HashMap<PathBuf, FileId>,
     wasm: Vec<crate::wasm::Instance>,
     by_wasm: HashMap<PathBuf, u32>,
+    addons: Vec<Addon>,
+    by_napi: HashMap<PathBuf, u32>,
     errors: Vec<Error>,
     node_base: usize,
     sym_base: usize,
@@ -793,6 +1017,36 @@ impl<'a> Loader<'a> {
         };
         if path.extension().is_some_and(|e| e == WASM_EXT) {
             return self.add_wasm(&path, from, span).map(Dep::Wasm);
+        }
+        if path.extension().is_some_and(|e| e == NODE_EXT) {
+            return self.add_napi(&path, from, span, None).map(|(a, d)| Dep::Napi(a, d));
+        }
+        // A napi-rs loader, which is JavaScript that asks which platform this
+        // is and opens one of a dozen packages. Every one of those questions is
+        // answered before the program runs, so the file is read for what it
+        // names rather than compiled, and the addon it would have opened is
+        // resolved in its place.
+        if napi_generated(&path) && path.extension().is_some_and(|e| e != "ts") {
+            let dts = napi_declarations(&path);
+            if let Some(addon) = self.napi_loader(&path, from, span) {
+                let Some(dts) = dts else {
+                    self.err(
+                        from,
+                        span,
+                        format!(
+                            "`{spec}` is a napi-rs loader and the declarations napi-rs \
+                             generates beside it are not there. An addon says nothing \
+                             about its own surface, so that file is the only description \
+                             of it there is",
+                        ),
+                    );
+                    return None;
+                };
+                return self
+                    .add_napi(&addon, from, span, Some(dts))
+                    .map(|(a, d)| Dep::Napi(a, d));
+            }
+            return None;
         }
         if path.extension().is_some_and(|e| e == JSON_EXT) {
             return self.add_json(&path, from, span).map(Dep::File);
@@ -999,6 +1253,134 @@ impl<'a> Loader<'a> {
         }
     }
 
+    /// A `.node` file: a Node-API addon, plus the declarations its surface is
+    /// read from.
+    ///
+    /// The addon itself says nothing about what it exports. Everything a
+    /// program will name is built by running its registration function, so
+    /// there is no type section to read the way there is for a `.wasm`, and
+    /// the only honest source is the declaration file its build generated. A
+    /// `.node` with none beside it is refused naming both paths that were
+    /// tried, because the alternative is discovering the surface at run time.
+    /// A napi-rs loader, as the addon it would have opened.
+    ///
+    /// A published napi-rs package is a loader and a dozen platform packages,
+    /// and the loader picks one by asking `process.platform` and catching what
+    /// fails. Every one of those questions is answered before the program runs:
+    /// which platform, which architecture, which C library. So the loader is
+    /// not compiled, it is read for what it names, and the platform package for
+    /// this target is resolved in its place.
+    ///
+    /// Every platform package's `main` *is* its `.node` file, so resolving the
+    /// name is the whole of finding the addon. What the manifest supplies is
+    /// the family: `napi.packageName`, or the package's own name where it has
+    /// none, plus `napi.binaryName` for the local build a developer has beside
+    /// the loader rather than installed.
+    fn napi_loader(&mut self, loader: &Path, from: FileId, span: Span) -> Option<PathBuf> {
+        let pkg = package_root(loader)?;
+        let (family, binary) = napi_block(&pkg)?;
+        let suffix = napi_suffix();
+        // What `napi build` leaves beside the loader, which is what a checkout
+        // of the addon's own repository has and no published package does.
+        let local = pkg.join(format!("{binary}.{suffix}.node"));
+        if local.is_file() {
+            return Some(local);
+        }
+        let name = format!("{family}-{suffix}");
+        match self.resolver.resolve_file(loader, &name) {
+            Ok(r) => {
+                let at = r.into_path_buf();
+                if at.extension().is_some_and(|e| e == NODE_EXT) {
+                    return Some(at);
+                }
+                self.err(
+                    from,
+                    span,
+                    format!(
+                        "`{name}` is the platform package for this target and its entry \
+                         is {}, which is not a `.node` file",
+                        shortest(&at)
+                    ),
+                );
+                None
+            }
+            Err(e) => {
+                self.err(
+                    from,
+                    span,
+                    format!(
+                        "`{}` is a napi-rs loader and the addon for this target is not \
+                         installed: `{name}` did not resolve ({e}). It is an optional \
+                         dependency, so a package manager that skipped it leaves the \
+                         loader with nothing to load",
+                        shortest(loader)
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    fn add_napi(
+        &mut self,
+        path: &Path,
+        from: FileId,
+        span: Span,
+        declared: Option<PathBuf>,
+    ) -> Option<(u32, FileId)> {
+        let path = absolute(path);
+        if let Some(id) = self.by_napi.get(&path) {
+            return Some((*id, self.addons[*id as usize].dts));
+        }
+        if !path.exists() {
+            self.err(from, span, format!("{}: no such file", shortest(&path)));
+            return None;
+        }
+        // A loader already found the generated ones, which are in the package
+        // that owns the loader rather than in the platform package the `.node`
+        // came out of: every one of those holds the binary and nothing else.
+        if let Some(dts_path) = declared {
+            let display = shortest(&path);
+            let dts = self.add(&dts_path, Some((from, span)))?;
+            let id = self.addons.len() as u32;
+            self.by_napi.insert(path.clone(), id);
+            self.addons.push(Addon { id, path, display, dts });
+            return Some((id, dts));
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let dir = path.parent().unwrap_or(Path::new("."));
+        // `x.node` beside `x.d.ts` is what a hand-written addon looks like, and
+        // `index.d.ts` in the same directory is what a generated one does.
+        let beside = dir.join(format!("{stem}.d.ts"));
+        let index = dir.join("index.d.ts");
+        let dts_path = if beside.exists() {
+            beside
+        } else if index.exists() {
+            index
+        } else {
+            self.err(
+                from,
+                span,
+                format!(
+                    "{} is a Node-API addon and its declarations are not beside it: \
+                     neither {} nor {} exists. An addon says nothing about its own \
+                     surface, so the declaration file its build generated is the only \
+                     description of it there is",
+                    shortest(&path),
+                    shortest(&beside),
+                    shortest(&index)
+                ),
+            );
+            return None;
+        };
+        let display = shortest(&path);
+        let dts = self.add(&dts_path, Some((from, span)))?;
+        let id = self.addons.len() as u32;
+        self.by_napi.insert(path.clone(), id);
+        self.addons.push(Addon { id, path, display, dts });
+        Some((id, dts))
+    }
+
     /// A `.json` becomes the one constant it is, at compile time.
     ///
     /// The file's text is already an expression: JSON is a subset of what a
@@ -1078,6 +1460,7 @@ impl<'a> Loader<'a> {
             sym_base,
             deps: Vec::new(),
             value_deps: HashSet::default(),
+            body_deps: HashSet::default(),
         });
         Some(id)
     }
@@ -1181,6 +1564,7 @@ impl<'a> Loader<'a> {
             sym_base,
             deps: Vec::new(),
             value_deps: HashSet::default(),
+            body_deps: HashSet::default(),
         });
         Some(id)
     }
@@ -1402,10 +1786,28 @@ fn specifiers<'a>(
     sem: &'a Semantic<'a>,
     file: FileId,
     errors: &mut Vec<Error>,
-) -> (Vec<(String, Span)>, HashSet<String>) {
-    let mut v = Specs { out: Vec::new(), values: HashSet::default(), sem, file, errors };
+) -> (Vec<(String, Span)>, HashSet<String>, HashSet<String>) {
+    let mut v = Specs {
+        out: Vec::new(),
+        values: HashSet::default(),
+        eager: HashSet::default(),
+        bound: Vec::new(),
+        read: HashSet::default(),
+        depth: 0,
+        types: 0,
+        sem,
+        file,
+        errors,
+    };
     v.visit_program(program);
-    (v.out, v.values)
+    let mut body = v.eager;
+    for (spec, locals) in &v.bound {
+        if locals.iter().any(|n| v.read.contains(n)) {
+            body.insert(spec.clone());
+        }
+    }
+    body.retain(|s| v.values.contains(s));
+    (v.out, v.values, body)
 }
 
 struct Specs<'a, 'e> {
@@ -1415,6 +1817,23 @@ struct Specs<'a, 'e> {
     /// nothing runs on the way, so an edge that is only ever that one is not
     /// an ordering constraint and a cycle made of them is not one either.
     values: HashSet<String>,
+    /// The specifiers whose value is reached with no function between, which
+    /// is the narrower question `runs_before` asks. A bare `import "./x"` is
+    /// one because the side effect is the whole point, and a re-export is one
+    /// because the binding it forwards is read wherever it lands.
+    eager: HashSet<String>,
+    /// What each import declaration binds, so that a name read at body depth
+    /// can be traced back to the specifier that introduced it.
+    bound: Vec<(String, Vec<String>)>,
+    /// Every name read with no function between it and the module body.
+    read: HashSet<String>,
+    /// Functions between here and the top level. A name read inside one is
+    /// read when that function is called, which is after every module body
+    /// has run.
+    depth: usize,
+    /// Type annotations between here and the top level. A name in one is not
+    /// read at all.
+    types: usize,
     sem: &'a Semantic<'a>,
     file: FileId,
     errors: &'e mut Vec<Error>,
@@ -1479,8 +1898,56 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         let spec = it.source.value.to_string();
         if !import_is_type_only(it) {
             self.values.insert(spec.clone());
+            match &it.specifiers {
+                // `import "./x"` binds nothing and is written for the side
+                // effect, so there is no name to trace and the edge stands.
+                None => {
+                    self.eager.insert(spec.clone());
+                }
+                Some(specs) => {
+                    let locals = specs
+                        .iter()
+                        .filter(|s| match s {
+                            ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                !s.import_kind.is_type()
+                            }
+                            _ => true,
+                        })
+                        .map(|s| s.local().name.to_string())
+                        .collect();
+                    self.bound.push((spec.clone(), locals));
+                }
+            }
         }
         self.out.push((spec, it.source.span));
+    }
+
+    /// A name read with no function between it and the module body is read
+    /// while that body runs. Everything else waits for a call, which is after
+    /// every module body in the program has run.
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        if self.depth == 0 && self.types == 0 {
+            self.read.insert(it.name.to_string());
+        }
+        walk::walk_identifier_reference(self, it);
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        self.depth += 1;
+        walk::walk_function(self, it, flags);
+        self.depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.depth += 1;
+        walk::walk_arrow_function_expression(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_ts_type(&mut self, it: &TSType<'a>) {
+        self.types += 1;
+        walk::walk_ts_type(self, it);
+        self.types -= 1;
     }
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
@@ -1490,6 +1957,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
                 && it.specifiers.iter().all(|s| s.export_kind.is_type()));
         if !type_only {
             self.values.insert(spec.clone());
+            self.eager.insert(spec.clone());
         }
         self.out.push((spec, it.source.span));
     }
@@ -1498,14 +1966,27 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         let spec = it.source.value.to_string();
         if !it.export_kind.is_type() {
             self.values.insert(spec.clone());
+            self.eager.insert(spec.clone());
         }
         self.out.push((spec, it.source.span));
+    }
+
+    /// `import("pkg").Name` in a type position, which is how a generated
+    /// declaration file names a type it did not import at the top.
+    ///
+    /// A type-only edge: nothing runs on the way and nothing is evaluated, so
+    /// it is not in `values` and imposes no order on the bodies. It is still a
+    /// dependency, because the name on the right is resolved in that file.
+    fn visit_ts_import_type(&mut self, it: &TSImportType<'a>) {
+        self.out.push((it.source.value.to_string(), it.source.span));
+        walk::walk_ts_import_type(self, it);
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
         match &it.source {
             Expression::StringLiteral(s) => {
                 self.values.insert(s.value.to_string());
+                self.eager.insert(s.value.to_string());
                 self.out.push((s.value.to_string(), s.span));
             }
             other => self.errors.push(Error {
@@ -1530,6 +2011,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
                 match it.arguments.first() {
                     Some(Argument::StringLiteral(s)) => {
                         self.values.insert(s.value.to_string());
+                        self.eager.insert(s.value.to_string());
                         self.out.push((s.value.to_string(), s.span));
                     }
                     Some(other) => self.errors.push(Error {
@@ -1764,13 +2246,43 @@ fn shortest(p: &Path) -> String {
 /// Dependency-first order, which is the order module bodies run in. A cycle
 /// has no such order, and a partial one would run a module's statements before
 /// the module it reads from, so it is an error naming the files in it.
-fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
+///
+/// Not every edge is one of those, though, and `runs_before` is what decides.
+/// A cycle carrying one edge nothing waits for is broken by cutting *that*
+/// edge and walked again, which is what makes the order the right way round:
+/// cutting the edge the walk happened to close on would order the two files by
+/// which was reached first.
+fn order(units: &[Unit<'_>]) -> Result<(Vec<FileId>, bool), Error> {
+    let mut cut: HashSet<(FileId, FileId)> = HashSet::default();
+    loop {
+        match walk_order(units, &cut)? {
+            Walked::Order(out) => return Ok((out, !cut.is_empty())),
+            Walked::Cut(from, to) => {
+                cut.insert((from, to));
+            }
+        }
+    }
+}
+
+/// What one pass of the walk found.
+enum Walked {
+    /// The order, every file after the ones whose bodies it reads.
+    Order(Vec<FileId>),
+    /// A cycle, and the edge to cut before going round again.
+    Cut(FileId, FileId),
+}
+
+/// One pass of the walk.
+fn walk_order(units: &[Unit<'_>], cut: &HashSet<(FileId, FileId)>) -> Result<Walked, Error> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
         None,
         Open,
         Done,
     }
+    let kids_of = |id: FileId| -> Vec<FileId> {
+        deps_of(units, id).into_iter().filter(|k| !cut.contains(&(id, *k))).collect()
+    };
     let mut mark = vec![Mark::None; units.len()];
     let mut out = Vec::new();
     let mut stack: Vec<(FileId, Vec<FileId>, usize)> = Vec::new();
@@ -1780,7 +2292,7 @@ fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
         if mark[root as usize] != Mark::None {
             continue;
         }
-        stack.push((root, deps_of(units, root), 0));
+        stack.push((root, kids_of(root), 0));
         mark[root as usize] = Mark::Open;
         path.push(root);
         while let Some((id, kids, i)) = stack.last_mut() {
@@ -1791,26 +2303,27 @@ fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
                     Mark::Done => {}
                     Mark::Open => {
                         let start = path.iter().position(|f| *f == k).unwrap_or(0);
-                        // A cycle closes through types rather than through
-                        // code when any edge on it is one a module body does
-                        // not wait for: a declaration file, a type-only
-                        // import, or the pairing that gives a `.js` its
-                        // signatures. None of those runs anything, so there is
-                        // no order for the loop to violate.
+                        // A cycle closes through something nothing runs for
+                        // when any edge on it is one a module body does not
+                        // wait for: a declaration file, a type-only import,
+                        // the pairing that gives a `.js` its signatures, or an
+                        // import whose names are read only inside a function.
+                        // None of those is read while the body runs, so there
+                        // is no order for the loop to violate and cutting the
+                        // edge leaves one.
                         //
                         // Published packages have them and TypeScript allows
                         // them. `ajv/dist/types` and `ajv/dist/compile` each
                         // name the other, which is what stopped Fastify, and
                         // Hono's `context.ts`, `request.ts` and `types.ts`
                         // close the same way through `import type`. A cycle
-                        // among files that actually run has no such edge on it
-                        // and is still the error it was.
+                        // among files that read each other as they run has no
+                        // such edge on it and is still the error it was.
                         let mut ring: Vec<FileId> = path[start..].to_vec();
                         ring.push(k);
-                        let through_types =
-                            ring.windows(2).any(|e| !runs_before(units, e[0], e[1]));
-                        if through_types {
-                            continue;
+                        let loose = ring.windows(2).find(|e| !runs_before(units, e[0], e[1]));
+                        if let Some(e) = loose {
+                            return Ok(Walked::Cut(e[0], e[1]));
                         }
                         let names: Vec<String> = path[start..]
                             .iter()
@@ -1827,7 +2340,7 @@ fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
                     Mark::None => {
                         mark[k as usize] = Mark::Open;
                         path.push(k);
-                        stack.push((k, deps_of(units, k), 0));
+                        stack.push((k, kids_of(k), 0));
                     }
                 }
             } else {
@@ -1839,7 +2352,7 @@ fn order(units: &[Unit<'_>]) -> Result<Vec<FileId>, Error> {
             }
         }
     }
-    Ok(out)
+    Ok(Walked::Order(out))
 }
 
 /// What one file needs collected before it, which is its dependencies and the
@@ -1866,13 +2379,17 @@ fn deps_of(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {
         push(&mut v, d);
     }
     for (_, d) in &u.deps {
-        if let Dep::File(f) = d {
-            if let Some(t) = units[*f as usize].types {
-                push(&mut v, t);
-            }
-            if !v.contains(f) {
-                v.push(*f);
-            }
+        // An addon's declarations are an edge like any other: the signatures
+        // have to be collected before the import that names them is bound.
+        let f = match d {
+            Dep::File(f) | Dep::Napi(_, f) => f,
+            _ => continue,
+        };
+        if let Some(t) = units[*f as usize].types {
+            push(&mut v, t);
+        }
+        if !v.contains(f) {
+            v.push(*f);
         }
     }
     v
@@ -1880,11 +2397,13 @@ fn deps_of(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {
 
 /// Whether an edge is something a module body has to wait for.
 ///
-/// Three kinds are not. A declaration file has no statements, so nothing runs
-/// in it and nothing can run before it. A type-only import reaches for a type
-/// and evaluates nothing on the way. And the edge from a `.js` to the
+/// Four kinds are not. A declaration file has no statements, so nothing runs
+/// in it and nothing can run before it. The edge from a `.js` to the
 /// declaration that types it is not an import at all: `deps_of` adds it so a
-/// signature resolves in the declaration's scope.
+/// signature resolves in the declaration's scope. And an import is one only
+/// where the file reads it as it runs, which `body_deps` decides: a type-only
+/// import evaluates nothing on the way, and a class named inside a method is
+/// reached when that method is called.
 ///
 /// It matters only for cycles. The order these edges impose is still the order
 /// types are collected in, which is why `deps_of` keeps them; what they are
@@ -1901,7 +2420,7 @@ fn runs_before(units: &[Unit<'_>], from: FileId, to: FileId) -> bool {
         .deps
         .iter()
         .filter(|(_, d)| matches!(d, Dep::File(x) if *x == to))
-        .any(|(spec, _)| f.value_deps.contains(spec));
+        .any(|(spec, _)| f.body_deps.contains(spec));
     // An edge with no specifier of its own is the pairing of a *dependency's*
     // declaration, which `deps_of` adds beside the dependency itself. It is
     // the same kind of thing and is not an ordering constraint either.

@@ -1,3 +1,18 @@
+cldr/ is `plurals.json` and `ordinals.json` from CLDR 48, Unicode's own
+supplemental data, under the Unicode Licence V3; the licence is beside them.
+Ninety-three kilobytes of two files, and they are here because they are the one
+part of `Intl` node does not hand over.
+
+Everything else `runtime/intl/data.h` carries is read out of node itself, by
+`runtime/intl/gen.mjs` through `formatToParts`, which is what makes it node's
+answer by construction rather than a second reading of CLDR. A plural rule
+cannot be read that way: `Intl.PluralRules.prototype.select` answers the
+*category* and never the rule, and a rule reconstructed from its answers is a
+guess about a function of six operands with moduli up to a million. So the
+rules come from the source both engines read, and `gen.mjs` compiles them; that
+they agree with node is then a measurement rather than an assumption, and
+`examples/conformance/intl.ts` is where it is taken.
+
 picohttpparser/ is copied verbatim from h2o/picohttpparser at f4d94b4 (6 April
 2026), MIT licensed; the notice is beside the sources. It is the parser h2o
 ships and the one several other servers have taken for the same reason: it

@@ -10,6 +10,8 @@
 #include "except.h"
 #include "dgram.h"
 #include "dns.h"
+#include "emitter.h"
+#include "event.h"
 #include "http.h"
 #include "net.h"
 #include "nodestream.h"
@@ -76,7 +78,30 @@ typedef struct TsPromise {
   // is node's unhandled rejection, which prints and exits non-zero rather than
   // being swallowed.
   int32_t handled;
+  // The count a `Promise.all` is waiting on, where this is one of its inputs.
+  // Borrowed and cleared where it settles, or by the group on its way out.
+  //
+  // It exists because that wait used to be a scan: every input looked at after
+  // every turn of the loop, and one input settles per turn, so a hundred
+  // thousand timers each resolving one of them was quadratic. Seven seconds
+  // against node's fifty milliseconds, and the whole of it was the rescan.
+  struct TsGroupWait *group;
 } TsPromise;
+
+/// What a `Promise.all` is still waiting for: how many of its inputs have not
+/// settled, and whether one of them rejected. Both are written by the settle
+/// rather than read by a scan.
+typedef struct TsGroupWait {
+  int64_t pending;
+  int32_t failed;
+  // The input that rejected, which is the first *in time* and not the lowest
+  // index: node answers the one that rejected first, and a pump can settle
+  // more than one, so a scan afterwards would answer whichever came earlier in
+  // the array. Borrowed; the array being waited on holds the reference.
+  TsPromise *bad;
+  // The same the other way round, which `Promise.any` waits for.
+  TsPromise *good;
+} TsGroupWait;
 
 struct TsTask {
   void (*resume)(void *);   // the body, re-entered at its dispatch switch
@@ -135,7 +160,10 @@ struct TsTask {
 
 typedef struct TsGroup TsGroup;
 
-[[noreturn]] static void throw_cancelled(TsTask *t);
+// What a task cancelled at a suspension point leaves for its handler.
+// `ts_await_value` is the only caller and raises it; the checked half beside
+// it branches on the flag instead.
+static void set_cancelled(TsTask *t);
 static void task_unbind(TsTask *t);
 static TsTask *group_owner(TsGroup *g);
 typedef struct TsSignal TsSignal;
@@ -181,6 +209,30 @@ typedef struct TsTimeout {
   // owns the timer and this only names it.
   struct Timer *timer;
 } TsTimeout;
+
+// `setImmediate`, which is node's check phase: a callback that runs after the
+// poll and before the next batch of timers.
+//
+// A list of its own rather than a timer with a zero delay, because a timer is
+// ordered against every other timer in the program and this is not: the
+// ordering is the whole of what the name is for. The handle and the queue
+// entry are one object, which is what node's `Immediate` is, so there is no
+// back pointer to keep in step the way `TsTimeout` and `Timer` have one.
+typedef struct TsImmediate {
+  int32_t rc;
+  int32_t kind;
+  // The closure, held. Released as soon as it has run or been cleared, so a
+  // program holding the handle afterwards holds nothing the callback captured.
+  void *cb;
+  // The async context it was queued in, which is what the callback sees. Node's
+  // rule is where it was scheduled and not where it runs, exactly as for a
+  // timer.
+  TsAlsFrame *ctx;
+  // Whether the loop counts it as work. Node's is referenced until `unref`.
+  int32_t refed;
+  int32_t cancelled;
+  struct TsImmediate *next;
+} TsImmediate;
 
 typedef struct Timer {
   double due_ms;
@@ -306,6 +358,18 @@ typedef struct TsLoop {
   // `ready_head` is the microtask queue, so `queueMicrotask` goes there
   // instead and keeps its place in line among the promise reactions.
   TsTask *tick_head, *tick_tail;
+  // The check queue, in two halves. `imm_head` is the batch this turn's check
+  // phase runs and `imm_next_head` is what has been queued since it opened: an
+  // immediate queued from inside an immediate callback waits for the next turn
+  // of the loop rather than joining the batch it came from, which is node's
+  // rule and was read off it rather than out of the documentation.
+  TsImmediate *imm_head, *imm_tail;
+  TsImmediate *imm_next_head, *imm_next_tail;
+  // How many across both halves keep the loop up, which is every one that has
+  // neither been cleared nor been `unref`'d. Counted rather than walked,
+  // because it is asked at every one of the places that decide whether there
+  // is any work left.
+  int64_t imm_refed;
   int64_t live_tasks;
   // The pending timers, as a four-ary min-heap on (due_ms, seq).
   //
@@ -359,6 +423,13 @@ typedef struct TsLoop {
   // a frame loop look busy for the time it spent asleep.
   double idle_ms;
   double loop_start_ms;
+  // Whether the microtask queue is part-way through a drain. Node's shape is
+  // `do { drain the tick queue; runMicrotasks(); } while (ticks)`, so ticks go
+  // first at a turn boundary and not between two microtasks: one queued from
+  // inside a microtask joins the next pass. Without this a tick queued beside
+  // a `then` ran ahead of it, which is the order after an `await` and not the
+  // order at the top of a turn.
+  int32_t in_micro;
 } TsLoop;
 
 static TsLoop the_loop;
@@ -539,6 +610,15 @@ static void settle(TsPromise *p, int32_t state, uint64_t v, void *err,
   p->value = v;
   p->error = err;
   p->error_ops = err_ops;
+  if (p->group) {
+    p->group->pending--;
+    if (state == 2 && !p->group->failed) {
+      p->group->failed = 1;
+      p->group->bad = p;
+    }
+    if (state == 1 && !p->group->good) p->group->good = p;
+    p->group = NULL;
+  }
   for (int32_t i = 0; i < p->nwaiters; i++) {
     p->waiters[i]->waiting_on = NULL;
     ready_push(p->waiters[i]);
@@ -1126,20 +1206,38 @@ int32_t ts_await_ready(TsPromise *p) {
 // very call and frees the value before the caller has read it out. Taking the
 // reference here, rather than leaving the caller to, is what makes the order
 // stop mattering. `produces_owned` says the same thing on the other side.
-uint64_t ts_await_value(TsPromise *p) {
+// The outcome of an `await`, reported rather than raised.
+//
+// A rejection crossing this frame is `_Unwind_RaiseException` and the
+// `_Unwind_Find_FDE` search under it, which `perf` puts at 40% of an `await`
+// that rejects, and the search is for a handler the compiler has already
+// found: `Term::Await` carries the pad it would unwind into. So a caller whose
+// handler is in its own frame asks for the outcome and branches, and what it
+// reads is `tsi_exc` and `tsi_exc_ops`, which is what the raise would have set
+// before it started looking.
+//
+// `*failed` is written on both paths, so a caller need not clear it first.
+uint64_t ts_await_value_or(TsPromise *p, int32_t *failed) {
   TsLoop *lp = cur_loop();
+  *failed = 0;
   // Every suspension point is a cancellation point, whether the promise had
   // settled or the task parked on it and was resumed.
   if (lp->cancel_armed && lp->cur_task
       && atomic_load_explicit(&lp->cur_task->cancelled, memory_order_relaxed)) {
-    throw_cancelled(lp->cur_task);
+    set_cancelled(lp->cur_task);
+    *failed = 1;
+    return 0;
   }
   p->handled = 1;
   if (p->state == 2) {
     // The promise keeps its own reference, so awaiting the same rejection
-    // twice throws a live value both times rather than a freed one the second.
+    // twice hands over a live value both times rather than a freed one the
+    // second.
     if (p->error_ops && p->error) p->error_ops->dup(p->error);
-    ts_throw(p->error, p->error_ops);
+    tsi_exc = p->error;
+    tsi_exc_ops = p->error_ops;
+    *failed = 1;
+    return 0;
   }
   if (p->value_ops && p->value) {
     void *raw;
@@ -1147,6 +1245,16 @@ uint64_t ts_await_value(TsPromise *p) {
     p->value_ops->dup(raw);
   }
   return p->value;
+}
+
+// The same, raising, which is what a frame with no handler of its own needs.
+// One body under both, so the two cannot come to disagree about what an
+// `await` of a rejection settles with.
+uint64_t ts_await_value(TsPromise *p) {
+  int32_t failed;
+  uint64_t v = ts_await_value_or(p, &failed);
+  if (failed) ts_throw(tsi_exc, tsi_exc_ops);
+  return v;
 }
 
 // `await` with no task to park, which is a module's top level, and the
@@ -1164,11 +1272,23 @@ uint64_t ts_await_value(TsPromise *p) {
 // timer is not one of the things that can.
 static int64_t timers_live(TsLoop *lp);
 
+// The check queue, whose three answers the loop needs before the file gets to
+// them: whether it is holding the loop up, one callback out of it, and the
+// point at which a turn takes the whole of it.
+static int immediates_live(TsLoop *lp);
+static int run_one_immediate(TsLoop *lp);
+static void open_check_phase(TsLoop *lp);
+
+// Nothing ready, no tick queued, no timer and nothing watched means no input
+// can ever settle. The tick queue was left out of that list at every one of the
+// five places it is asked, so `await new Promise(done =>
+// process.nextTick(done))` decided the program had deadlocked and exited 13
+// without a word: a queued tick is work, and it is the work that settles it.
 static void await_settled(TsPromise *p) {
   TsLoop *lp = cur_loop();
   while (!p->state) {
-    if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
-        && !tsi_pool_outstanding(&lp->pool))
+    if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+        && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
   }
@@ -1499,12 +1619,7 @@ static void pump_once(int block) {
   // The tick queue first, and the whole of it: node drains `process.nextTick`
   // to exhaustion before anything else runs, and a tick queued from inside a
   // tick joins the same drain rather than waiting for the next turn.
-  while (lp->tick_head) {
-    TsTask *t = lp->tick_head;
-    lp->tick_head = t->next;
-    if (!lp->tick_head) lp->tick_tail = NULL;
-    enter_as(t, 1);
-  }
+  //
   // The microtask queue next, and ahead of anything the loop delivers. Node
   // drains it after every callback and before the next phase, so a promise
   // that a pool thread will settle cannot overtake a `queueMicrotask` queued
@@ -1518,12 +1633,36 @@ static void pump_once(int block) {
   //
   // One task rather than the whole queue, which is what puts the drain between
   // two timer callbacks the way node does.
-  if (lp->ready_head) {
-    TsTask *t = lp->ready_head;
-    lp->ready_head = t->next;
-    if (!lp->ready_head) lp->ready_tail = NULL;
-    enter_as(t, 1);
-    return;
+  //
+  // `in_micro` is what keeps the two queues in node's order rather than in
+  // priority order. Node's is `do { ticks; runMicrotasks(); } while (ticks)`:
+  // the tick queue goes first at a turn boundary and is not looked at again
+  // until the microtasks are exhausted. Draining it before every microtask ran
+  // a tick queued *inside* one ahead of a `then` queued beside it, which is
+  // node's order at the top of a turn and not after an `await`.
+  for (;;) {
+    if (!lp->in_micro) {
+      while (lp->tick_head) {
+        TsTask *t = lp->tick_head;
+        lp->tick_head = t->next;
+        if (!lp->tick_head) lp->tick_tail = NULL;
+        enter_as(t, 1);
+      }
+    }
+    if (lp->ready_head) {
+      TsTask *t = lp->ready_head;
+      lp->ready_head = t->next;
+      if (!lp->ready_head) lp->ready_tail = NULL;
+      lp->in_micro = 1;
+      enter_as(t, 1);
+      return;
+    }
+    // The drain is over, so whatever those microtasks queued gets its pass.
+    if (lp->in_micro) {
+      lp->in_micro = 0;
+      continue;
+    }
+    break;
   }
   // Completions, on this thread. A `done` settles a promise, which puts its
   // waiters on the ready queue; like an event, it never resumes a task from
@@ -1545,7 +1684,11 @@ static void pump_once(int block) {
   // `done` and returned before it could reach the wait, and it could not
   // happen at all while the only thing a completion did was settle.
   if (ran) return;
-  if (!lp->tick_head && !timers_live(lp) && !lp->poll.watched
+  // The check phase, one at a time so that the ticks and the microtasks each
+  // callback queues are drained before the next one runs, which is node's
+  // order and is what returning to the top of the pump gives.
+  if (lp->imm_head && run_one_immediate(lp)) return;
+  if (!lp->tick_head && !immediates_live(lp) && !timers_live(lp) && !lp->poll.watched
       && !tsi_pool_outstanding(&lp->pool))
     return;
   // The root of the heap is the earliest. With no timer at all the wait is
@@ -1561,6 +1704,18 @@ static void pump_once(int block) {
   // wrote its requests in one go and read the answers back without a timer in
   // between.
   double wait = timers_live(lp) ? lp->timers[0]->due_ms - now_ms_f() : -1;
+  // Never asleep with one queued. Node's poll phase takes a zero timeout when
+  // the check queue has anything in it, so what a descriptor that is already
+  // readable costs is a pass rather than a wait.
+  int checks = lp->imm_next_head != NULL;
+  if (checks) {
+    if (lp->poll.watched) {
+      TsPollEvent evs[32];
+      int n = tsi_poll_wait(&lp->poll, 0, evs, 32);
+      deliver(evs, n);
+    }
+    wait = 0;
+  }
   if (wait != 0 && (wait > 0 || !lp->ntimers)) {
     if (!block) return;
     // With no timer pending and no descriptor registered, a pool completion is
@@ -1599,6 +1754,9 @@ static void pump_once(int block) {
     lp->idle_ms += now_ms_f() - waited;
     deliver(evs, n);
   }
+  // After the poll, which is where node's check phase is, and before the
+  // timers of the next turn.
+  open_check_phase(lp);
   fire_one_timer();
 }
 
@@ -1639,7 +1797,8 @@ void ts_loop_pump(double ms) {
   TsLoop *lp = cur_loop();
   const double deadline_ms = now_ms_f() + (ms > 0 ? ms : 0);
   for (;;) {
-    for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head); i++) {
+    for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head || immediates_live(lp));
+         i++) {
       pump_once(0);
     }
     for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
@@ -1648,7 +1807,7 @@ void ts_loop_pump(double ms) {
     while (timers_live(lp) && lp->timers[0]->due_ms <= now_ms_f()) {
       fire_one_timer();
     }
-    if (lp->tick_head || lp->ready_head) continue;
+    if (lp->tick_head || lp->ready_head || immediates_live(lp)) continue;
     check_unhandled();
 
     double left = deadline_ms - now_ms_f();
@@ -1669,12 +1828,36 @@ void ts_loop_pump(double ms) {
       deliver(evs, n);
       continue;
     }
-    struct timespec ts;
-    ts.tv_sec = (time_t)(left / 1000.0);
-    ts.tv_nsec = (long)((left - (double)ts.tv_sec * 1000.0) * 1e6);
-    double slept = now_ms_f();
-    nanosleep(&ts, NULL);
-    lp->idle_ms += now_ms_f() - slept;
+    // The last stretch is slept all but a slice and then spun out.
+    //
+    // `nanosleep` wakes when the scheduler next gets round to it, which at
+    // 144 Hz showed as a worst frame of 7.49 ms against raylib's 6.99 and a
+    // best of 6.41: half a millisecond of jitter either way on a 6.94 ms
+    // budget. raylib reserves five per cent of every wait for the same reason,
+    // in `WaitTime`'s `SUPPORT_PARTIALBUSY_WAIT_LOOP`.
+    //
+    // The reserve is a fifth of a millisecond rather than a percentage,
+    // because what has to be covered is the scheduler's granularity and that
+    // does not scale with the frame. At 144 Hz it is three per cent of a
+    // frame, which is what steady pacing costs; the spin drains the queues
+    // rather than only burning, so a microtask due in that window still runs.
+    const double reserve = 0.2;
+    if (left > reserve) {
+      double nap = left - reserve;
+      struct timespec ts;
+      ts.tv_sec = (time_t)(nap / 1000.0);
+      ts.tv_nsec = (long)((nap - (double)ts.tv_sec * 1000.0) * 1e6);
+      double slept = now_ms_f();
+      nanosleep(&ts, NULL);
+      lp->idle_ms += now_ms_f() - slept;
+      continue;
+    }
+    double spun = now_ms_f();
+    while (now_ms_f() < deadline_ms) {
+      if (lp->tick_head || lp->ready_head || immediates_live(lp)) pump_once(0);
+    }
+    lp->idle_ms += now_ms_f() - spun;
+    return;
   }
 }
 
@@ -1682,8 +1865,8 @@ void ts_run_loop(void) {
   TsLoop *lp = cur_loop();
   // The top-level body has just finished, which ends the first turn.
   check_unhandled();
-  while (lp->tick_head || lp->ready_head || timers_live(lp) || lp->poll.watched
-         || tsi_pool_outstanding(&lp->pool)) {
+  while (lp->tick_head || lp->ready_head || immediates_live(lp) || timers_live(lp)
+         || lp->poll.watched || tsi_pool_outstanding(&lp->pool)) {
     pump_once(1);
     check_unhandled();
   }
@@ -1792,6 +1975,40 @@ int64_t ts_promise_any_wait(TsArray *ps) {
   TsLoop *lp = cur_loop();
   for (int64_t i = 0; i < ps->len; i++)
     ((TsPromise *)ts_load_ptr(ps->data + i * 8))->handled = 1;
+  // Counted rather than scanned, for the reason `ts_promise_all` is: waiting
+  // for the first to fulfil while the rest reject looked at every input after
+  // every turn, and fifty thousand of them took two and a quarter seconds
+  // against node's ninety-nine milliseconds.
+  TsGroupWait w = {0, 0, NULL, NULL};
+  int mine = 1;
+  for (int64_t i = 0; i < ps->len && mine; i++) {
+    TsPromise *p = ts_load_ptr(ps->data + i * 8);
+    if (!p->state && p->group) mine = 0;
+  }
+  if (mine) {
+    for (int64_t i = 0; i < ps->len; i++) {
+      TsPromise *p = ts_load_ptr(ps->data + i * 8);
+      // One that had already fulfilled, where the lowest index is the answer:
+      // none of them fulfilled first in time.
+      if (p->state == 1 && !w.good) w.good = p;
+      if (p->state) continue;
+      p->group = &w;
+      w.pending++;
+    }
+    while (!w.good && w.pending > 0) {
+      if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+          && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
+        exit(13);
+      pump_once(1);
+    }
+    int64_t at = -1;
+    for (int64_t i = 0; i < ps->len; i++) {
+      TsPromise *p = ts_load_ptr(ps->data + i * 8);
+      if (p->group == &w) p->group = NULL;
+      if (p == w.good) at = i;
+    }
+    return at;
+  }
   for (;;) {
     int64_t pending = 0;
     for (int64_t i = 0; i < ps->len; i++) {
@@ -1802,8 +2019,8 @@ int64_t ts_promise_any_wait(TsArray *ps) {
     if (!pending) return -1;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
-        && !tsi_pool_outstanding(&lp->pool))
+    if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+        && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
   }
@@ -1834,7 +2051,51 @@ TsPromise *ts_promise_all(TsArray *ps) {
   // meantime did finish: the answer was the same and the side effects were
   // not. Nothing is allocated until the wait is over, so the raising path has
   // no output array to strand.
-  for (;;) {
+  //
+  // What each input is asked to report rather than looked at. The scan this
+  // replaces ran once per turn of the loop over every input, and one input
+  // settles per turn, so a hundred thousand timers each resolving one was
+  // quadratic: seven seconds against node's fifty milliseconds.
+  //
+  // An input another `Promise.all` is already waiting on keeps that one's
+  // count, and this falls back to the scan for the whole call rather than
+  // carrying two mechanisms at once. Two groups over one promise is legal and
+  // rare, and getting it wrong would be a wait that never ends.
+  TsGroupWait w = {0, 0, NULL, NULL};
+  int mine = 1;
+  for (int64_t i = 0; i < ps->len && mine; i++) {
+    TsPromise *p = ts_load_ptr(ps->data + i * 8);
+    if (!p->state && p->group) mine = 0;
+  }
+  if (mine) {
+    for (int64_t i = 0; i < ps->len; i++) {
+      TsPromise *p = ts_load_ptr(ps->data + i * 8);
+      // One that had already rejected before the call, where the lowest index
+      // is the answer: none of them rejected first in time.
+      if (p->state == 2 && !w.failed) {
+        w.failed = 1;
+        w.bad = p;
+      }
+      if (p->state) continue;
+      p->group = &w;
+      w.pending++;
+    }
+    while (!w.failed && w.pending > 0) {
+      if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+          && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
+        exit(13);
+      pump_once(1);
+    }
+    // Every claim given back before anything below can raise: `w` is this
+    // frame's, and an input still holding a pointer to it would write through
+    // a frame that has gone.
+    for (int64_t i = 0; i < ps->len; i++) {
+      TsPromise *p = ts_load_ptr(ps->data + i * 8);
+      if (p->group == &w) p->group = NULL;
+    }
+    if (w.bad) ts_await_value(w.bad);  // raises
+  }
+  while (!mine) {
     int64_t pending = 0, bad = -1;
     for (int64_t i = 0; i < ps->len; i++) {
       TsPromise *p = ts_load_ptr(ps->data + i * 8);
@@ -1848,8 +2109,8 @@ TsPromise *ts_promise_all(TsArray *ps) {
     if (!pending) break;
     // Nothing ready, no timer and nothing watched means no input can ever
     // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->ready_head && !timers_live(lp) && !lp->poll.watched
-        && !tsi_pool_outstanding(&lp->pool))
+    if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
+        && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
   }
@@ -1955,6 +2216,135 @@ void *ts_set_interval(void *closure, double ms) {
   t->repeat_ms = (!(ms >= 1.0) || ms > 2147483647.0) ? 1.0 : ms;
   return timeout_handle(t);
 }
+
+// ------------------------------------------------------------ the check queue
+
+void ts_immediate_dup(void *p) {
+  TsImmediate *i = p;
+  if (!i || i->rc == TS_RC_PERSISTENT) return;
+  i->rc++;
+}
+
+void ts_immediate_drop(void *p) {
+  TsImmediate *i = p;
+  if (!i || i->rc == TS_RC_PERSISTENT) return;
+  if (--i->rc > 0) return;
+  if (i->cb) ts_closure_drop(i->cb);
+  tsi_als_release(i->ctx);
+  ts_free(i, (int64_t)sizeof(TsImmediate));
+}
+
+TS_ELEM_OPS(ts_elem_immediate, void, ts_immediate_dup, ts_immediate_drop);
+
+// Off the loop's count, once and only once. A cleared immediate, an `unref`'d
+// one and one that has run are all the same to the loop.
+static void immediate_unwork(TsLoop *lp, TsImmediate *i) {
+  if (!i->refed) return;
+  i->refed = 0;
+  lp->imm_refed--;
+}
+
+// `setImmediate(fn)`. Two references: the queue's and the caller's, which is
+// the handle `clearImmediate` takes.
+void *ts_set_immediate(void *closure) {
+  TsLoop *lp = cur_loop();
+  TsImmediate *i = ts_alloc((int64_t)sizeof(TsImmediate));
+  i->rc = 2;
+  i->kind = TS_OBJ_IMMEDIATE;
+  ts_obj_dup(closure);
+  i->cb = closure;
+  i->ctx = tsi_als_capture();
+  i->refed = 1;
+  i->cancelled = 0;
+  i->next = NULL;
+  if (lp->imm_next_tail) lp->imm_next_tail->next = i;
+  else lp->imm_next_head = i;
+  lp->imm_next_tail = i;
+  lp->imm_refed++;
+  return i;
+}
+
+// `clearImmediate`. Not `clearTimeout`, which node leaves an immediate alone:
+// the two are separate types there and each clear takes only its own, so
+// `clearTimeout(setImmediate(f))` runs `f` under node and has to here.
+void ts_clear_immediate(void *p) {
+  TsImmediate *i = p;
+  if (!i || i->cancelled) return;
+  i->cancelled = 1;
+  immediate_unwork(cur_loop(), i);
+  // The closure goes now rather than when the queue reaches this entry: a
+  // cleared immediate will not run, and holding its environment until then
+  // keeps whatever it captured alive for nothing.
+  if (i->cb) {
+    ts_closure_drop(i->cb);
+    i->cb = NULL;
+  }
+}
+
+void ts_immediate_ref(void *p) {
+  TsImmediate *i = p;
+  if (!i || i->refed || i->cancelled || !i->cb) return;
+  i->refed = 1;
+  cur_loop()->imm_refed++;
+}
+
+void ts_immediate_unref(void *p) {
+  TsImmediate *i = p;
+  if (i) immediate_unwork(cur_loop(), i);
+}
+
+int32_t ts_immediate_has_ref(void *p) {
+  TsImmediate *i = p;
+  return i && i->refed;
+}
+
+// The check phase opens with the queue as it stood. Everything queued while it
+// runs lands on the other half and waits for the next turn, which is what node
+// does: an immediate that queues an immediate does not spin the check phase.
+static void open_check_phase(TsLoop *lp) {
+  if (lp->imm_head || !lp->imm_next_head) return;
+  lp->imm_head = lp->imm_next_head;
+  lp->imm_tail = lp->imm_next_tail;
+  lp->imm_next_head = NULL;
+  lp->imm_next_tail = NULL;
+}
+
+// One immediate, not the batch. Node drains the ticks and the microtasks after
+// each of these before running the next, and returning to the top of the pump
+// is what does that here, exactly as it does between two timer callbacks.
+//
+// Answers whether a callback ran. A cleared entry is skipped without spending
+// the turn on it.
+static int run_one_immediate(TsLoop *lp) {
+  while (lp->imm_head) {
+    TsImmediate *i = lp->imm_head;
+    lp->imm_head = i->next;
+    if (!lp->imm_head) lp->imm_tail = NULL;
+    i->next = NULL;
+    immediate_unwork(lp, i);
+    void *cb = i->cb;
+    i->cb = NULL;
+    if (!i->cancelled && cb) {
+      TsAlsFrame *was = lp->als_cur;
+      lp->als_cur = i->ctx;
+      TsClosureRef *c = cb;
+      void (*f)(void *) = (void (*)(void *))c->code;
+      f(c->env);
+      lp->als_cur = was;
+      ts_closure_drop(cb);
+      // The queue's own reference, which the program may or may not still
+      // hold beside.
+      ts_immediate_drop(i);
+      return 1;
+    }
+    if (cb) ts_closure_drop(cb);
+    ts_immediate_drop(i);
+  }
+  return 0;
+}
+
+// Whether the check queue is holding the loop up.
+static int immediates_live(TsLoop *lp) { return lp->imm_refed > 0; }
 
 // `clearTimeout` and `clearInterval`, which are one operation: node's are the
 // same function and either name clears either kind. Clearing one that has
@@ -2303,21 +2693,28 @@ static void task_cancel(TsTask *t, void *reason, const TsElemOps *ops) {
   for (TsTask *c = t->child_head; c; c = c->sibling_next) task_cancel(c, reason, ops);
 }
 
-// Raise what this task was cancelled with, at a suspension point.
-[[noreturn]] static void throw_cancelled(TsTask *t) {
+// What this task was cancelled with, left where a handler reads it.
+//
+// `tsi_exc` and `tsi_exc_ops` are what `ts_throw` sets before it raises, so a
+// caller that branches to its own handler instead sees the same two values.
+static void set_cancelled(TsTask *t) {
   void *v = t->cancel_reason;
   const TsElemOps *ops = t->cancel_reason_ops;
   if (v && ops) {
     // The task keeps its own reference: a task can reach more than one
     // suspension point inside a `finally`, and each throw needs a live value.
     ops->dup(v);
-    ts_throw(v, ops);
+    tsi_exc = v;
+    tsi_exc_ops = ops;
+    return;
   }
   const TsElemOps *o;
   void *e = cancellation_error(&o);
   if (!e) trap("a task was cancelled but the program declares no CancellationError");
-  ts_throw(e, o);
+  tsi_exc = e;
+  tsi_exc_ops = o;
 }
+
 
 // `new AbortController()`. The controller and its signal are one object: the
 // two are separate types to the compiler and the same eight bytes at run time,
@@ -2341,6 +2738,11 @@ struct TsSignal {
     void *ctx;
   } *watchers;
   int32_t nwatch, wcap;
+  // What the *program* is waiting on it for, which the watchers above cannot
+  // be: those are C function pointers, and this is the same listener list
+  // every other emitter here has, so `addEventListener("abort", f)` and
+  // `signal.onabort = f` share one and run in the order they were registered.
+  TsListener *on_abort;
   struct TsSignal *sig_next;
 };
 
@@ -2393,6 +2795,7 @@ void ts_signal_drop(TsSignal *s) {
   }
   if (s->reason_ops && s->reason) s->reason_ops->drop(s->reason);
   s->reason = NULL;
+  tsi_listeners_free(&s->on_abort);
   free(s->bound);
   s->bound = NULL;
   free(s->watchers);
@@ -2411,6 +2814,14 @@ int32_t ts_signal_aborted(TsSignal *s) {
 void *ts_signal_reason(TsSignal *s) {
   if (s->reason && s->reason_ops) s->reason_ops->dup(s->reason);
   return s->reason;
+}
+
+// What a listener registered the standard's way is handed. One `Event` whose
+// `type` is `abort`, built inside the walk so that a signal nothing listens to
+// the standard's way allocates none.
+static void *signal_abort_event(void *ctx) {
+  (void)ctx;
+  return tsi_event_new("abort");
 }
 
 // `abort(reason)`. The reason is required, because node's default is a
@@ -2435,6 +2846,23 @@ void ts_signal_abort(TsSignal *s, void *reason, const TsElemOps *ops) {
   s->nwatch = s->wcap = 0;
   for (int32_t i = 0; i < n; i++) w[i].on_abort(w[i].ctx);
   free(w);
+  // The program's own listeners last, which is the order the standard gives:
+  // the abort algorithms run and then the event is fired. The event object is
+  // built inside the walk and only if something wants one.
+  tsi_emit0_at(&s->on_abort, signal_abort_event, ts_event_drop, tsi_event_phase,
+               NULL);
+}
+
+// `signal.addEventListener("abort", f)`, `removeEventListener` and the
+// `onabort` attribute, which is the mode the caller passes.
+//
+// A signal that has already aborted registers nothing new: the event fired
+// once and does not fire again, so a listener added afterwards never runs.
+// That is the standard's rule and node's behaviour, and it falls out of
+// `ts_signal_abort` emptying nothing: the list is simply never walked again.
+void ts_signal_add_abort(void *s, void *cb, double mode, const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen_as(&((TsSignal *)s)->on_abort, cb, (int32_t)mode, TS_SHAPE_EVENT);
 }
 
 // What the runtime waits on a signal for, where the waiter is not a task.

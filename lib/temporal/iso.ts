@@ -118,6 +118,26 @@ export function rangeError(message: string): TemporalRangeError {
   return new TemporalRangeError(message);
 }
 
+/// A `TypeError` by name, which is the other one this surface throws.
+///
+/// `valueOf` is the whole of it. A `Temporal` value has no numeric form and
+/// comparing two with `<` would silently answer about their addresses, so
+/// every class here refuses rather than answering, and node refuses with a
+/// `TypeError` rather than a `RangeError`.
+export class TemporalTypeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TypeError";
+  }
+}
+
+export function noValueOf(what: string): TemporalTypeError {
+  return new TemporalTypeError(
+    "Do not use Temporal." + what + ".prototype.valueOf; use Temporal." + what
+      + ".prototype.compare for comparison.",
+  );
+}
+
 export function pad(value: number, width: number): string {
   return String(value).padStart(width, "0");
 }

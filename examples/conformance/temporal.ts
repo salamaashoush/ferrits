@@ -13,8 +13,9 @@
 // The calendar is ISO 8601 and nothing else, which every other calendar being
 // a data table decides. `withCalendar` takes the literal `"iso8601"` and no
 // other string, so asking for one is a compile error naming the calendar
-// rather than a `RangeError` at run time. `ZonedDateTime` is the other half of
-// the same missing data and is declared in `src/api/temporal.rs`.
+// rather than a `RangeError` at run time. `ZonedDateTime` is the ninth class
+// and has an example of its own, `zoned_date_time.ts`, the time zone database
+// being a second question.
 
 const date = Temporal.PlainDate.from("2026-09-03");
 console.log(date.toString(), date.year, date.month, date.day, date.monthCode, date.calendarId);

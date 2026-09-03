@@ -436,7 +436,7 @@ fn main() {
                     coro::split(body, &mut frames);
                     coro::seal(body);
                 }
-                let slots = rc::Slots::new(&analysis, &b.envs, &frames, &b.global_types());
+                let slots = rc::Slots::new(&analysis, &b.envs, &frames, &b.global_types(), &all);
                 for body in &mut all {
                     rc::insert(body, &slots);
                     rc::finish_unwind_edges(body);
@@ -573,6 +573,14 @@ fn main() {
     cc.args(&asm_flags);
     let status = cc
         .args(&objects)
+        // Every Node-API addon the program imports, linked rather than opened.
+        //
+        // Before the runtime archive rather than after it. A static archive is
+        // scanned once, in order, and a member is taken only for a symbol
+        // already undefined: with the addon after it, nothing had yet asked
+        // for `napi_*` and the whole surface was left out, so `swc` failed to
+        // link against a runtime that defines every symbol it imports.
+        .args(napi_link(&graph))
         .args(&runtime)
         .arg("-lm")
         // The display and the driver, for a program that reached `tsllvm:gfx`.
@@ -1680,7 +1688,7 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 69] = [
+const RUNTIME_UNITS: [&str; 72] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
@@ -1690,6 +1698,10 @@ const RUNTIME_UNITS: [&str; 69] = [
     // this project already has. `NEXT-POSTGRES.md` measures why it is not
     // libpq, and it is not that libpq is slow.
     "pg.c",
+    // `Intl`'s locale data and nothing else: the formatting is `lib/intl/`.
+    // Its own unit because it is 41 KB of constants generated from node, and
+    // a program that never writes `Intl` should link none of them.
+    "intl.c",
     // `node:sqlite`, over the amalgamation in `vendor/sqlite/`. What is here is
     // opening a connection, stepping a statement and reading one cell; a result
     // row never crosses this boundary as a row, because the column list is
@@ -1698,6 +1710,16 @@ const RUNTIME_UNITS: [&str; 69] = [
     // `node:ffi`. Three calls and no marshalling: what a foreign call costs is
     // the instruction the emitter wrote through the address this resolved.
     "ffi.c",
+    // Node-API. Its own unit because it is two things nothing else here wants:
+    // an object model on the addon's side of the boundary, and the `napi_*`
+    // symbols a published addon resolves against this program. A program that
+    // imports no `.node` file reaches none of it.
+    //
+    // `napi_todo.c` is the rest of that surface, generated from the headers by
+    // `benchmarks/napi/gen-todo.py` and refusing by name. It is not padding: an
+    // addon that imports a symbol rather than resolving it with `dlsym` does
+    // not link without one, and `swc` imports 45 while calling 6.
+    "napi.c", "napi_todo.c",
     // `node:stream`'s own shape over the web streams, and the file that feeds
     // one. Its own unit because neither half belongs to the other two:
     // `stream.c` is the Streams Standard and knows nothing of listeners, and
@@ -2430,6 +2452,50 @@ fn locate_boringssl_asm() -> Vec<PathBuf> {
 /// is the driver and `libX11` is the display server's client library; both are
 /// the machine's, and a program that carried its own copy would be talking to
 /// the wrong one.
+/// The linker flags a program that imports a Node-API addon needs.
+///
+/// Three things, and leaving out any one of them produces a program that
+/// builds and then does not work.
+///
+/// The addon goes on the command line as a shared object, which is what it is,
+/// so the dynamic loader maps it before `main` and binds its `napi_*` calls to
+/// this program. `--no-as-needed` around it because nothing in the program has
+/// an undefined symbol the addon satisfies: the entry is read through a handle
+/// rather than by reference, and `--as-needed` would drop the whole dependency.
+///
+/// The runpath, because the `.node` file is wherever the package put it and
+/// `NEEDED` records the name rather than the path when the addon has a
+/// `SONAME`, which `bufferutil` and `classic-level` both do.
+///
+/// And the export list. napi-rs's `dyn-symbols` builds, which is half the
+/// addons published today, resolve the whole table with `dlsym` against the
+/// running image, so the host has to publish it. Naming the two prefixes costs
+/// 8 KB of `.dynsym` where `-rdynamic` costs 12 and publishes everything else
+/// in the program besides.
+fn napi_link(graph: &loader::Graph<'_>) -> Vec<String> {
+    if graph.addons.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec!["-Wl,--no-as-needed".to_string()];
+    let mut dirs: Vec<String> = Vec::new();
+    for a in &graph.addons {
+        out.push(a.path.to_string_lossy().to_string());
+        if let Some(d) = a.path.parent() {
+            let d = d.to_string_lossy().to_string();
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    out.push("-Wl,--as-needed".to_string());
+    for d in dirs {
+        out.push(format!("-Wl,-rpath,{d}"));
+    }
+    out.push("-Wl,--export-dynamic-symbol=napi_*".to_string());
+    out.push("-Wl,--export-dynamic-symbol=node_api_*".to_string());
+    out
+}
+
 fn gl_libraries(ir: &str) -> Vec<String> {
     if !ir.contains("@ts_gfx_") {
         return Vec::new();
@@ -2604,7 +2670,7 @@ fn build_via_mir(
         eprintln!("  coro: {} ms", tc.elapsed().as_millis());
     }
     let tr = std::time::Instant::now();
-    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types());
+    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies);
     for body in &mut bodies {
         if let Err(problems) = verify::verify(body) {
             for p in &problems {

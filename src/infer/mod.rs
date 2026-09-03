@@ -28,7 +28,7 @@ use crate::loader::{Dep, FileId, Graph};
 use crate::ty::{Nullish, Repr, Ty};
 
 mod util;
-mod decl;
+pub mod decl;
 mod generic;
 mod regex;
 pub mod check;
@@ -859,6 +859,28 @@ pub struct Analysis {
     /// the demotion the fixpoint applies to a body it can rewrite would leave
     /// the call site passing a double to a function expecting an integer.
     pub wasm_fns: HashSet<String>,
+    /// The declaration file of each Node-API addon, by the addon it describes.
+    ///
+    /// Two questions read this. Whether a value may leave a declaration file,
+    /// which it may exactly when an addon is what carries the code; and which
+    /// addon a wrapper belongs to, which is what the emitter writes the
+    /// registration and the export resolve from.
+    pub napi_dts: HashMap<crate::loader::FileId, u32>,
+    /// Every function key that is a Node-API export, and which addon and name
+    /// it is. The signature in `fns` is the declaration's; what these add is
+    /// where the body comes from, which is a wrapper the emitter writes.
+    pub napi_fns: HashMap<String, (u32, String)>,
+    /// An export whose signature says something this boundary cannot carry,
+    /// and the sentence the program gets. Reported where the import is written
+    /// rather than here, which is the line a reader can act on.
+    pub napi_refused: HashMap<String, String>,
+    /// The addons themselves, so the emitter can write the registration and
+    /// `main.rs` can hand each `.node` file to the linker.
+    pub napi_addons: Vec<crate::loader::Addon>,
+    /// Every class key an addon's declarations export, and which addon. A
+    /// member read on one is a call across the boundary rather than a load at
+    /// an offset, and `new` resolves the class value off that addon's exports.
+    pub addon_classes: HashMap<String, u32>,
     /// Every pattern the program writes, and which one each literal and each
     /// `const` bound to one is.
     ///
@@ -1396,6 +1418,10 @@ pub struct Infer<'a> {
     /// merely contains compiles the callee again against that layout, and
     /// this is how that pass finds the syntax to compile.
     plain_fns: HashMap<String, (&'a Function<'a>, FileId)>,
+    /// Which declaration of a declaration file is being resolved, and the
+    /// errors held against each. See `Infer::deferring`.
+    deferring_at: Option<(FileId, String)>,
+    deferred_errs: HashMap<(FileId, String), Vec<Error>>,
     /// The pairs the assignability rule is already deciding.
     ///
     /// A layout that holds itself, which `CommandDef.subCommands` is, walks
@@ -1811,6 +1837,8 @@ fn analyze_once<'a>(
         container: HashMap::default(),
         empties: false,
         plain_fns: HashMap::default(),
+        deferring_at: None,
+        deferred_errs: HashMap::default(),
         assuming: std::cell::RefCell::new(HashSet::default()),
         const_ctx: false,
         exhaustive: HashSet::default(),
@@ -1828,7 +1856,11 @@ fn analyze_once<'a>(
     // they go in before any file is read: an import of one then resolves the
     // way an import of a source file's function does, and the call is direct.
     inf.a.wasm = graph.wasm.clone();
+    inf.a.napi_addons = graph.addons.clone();
     inf.declare_wasm();
+    // Which declaration file describes which addon, before any import is
+    // bound: the guard that keeps a value from leaving a `.d.ts` reads it.
+    inf.declare_napi_files();
     // What a declaration introduces is local to the file that writes it, so
     // every name in the graph is registered before any import is bound. A
     // cycle closing through `import type` is allowed and has no order that
@@ -1861,6 +1893,41 @@ fn analyze_once<'a>(
         inf.collect_imports(&graph.unit(f).program.body);
     }
     inf.errors.truncate(quiet);
+    // The same again for what a signature needs, and only where there is a
+    // cycle to need it.
+    //
+    // Dependency-first order puts a file after the ones it reads declarations
+    // from, and a cycle has no such order: one of its files is walked before
+    // the file it imports a function from has had `collect_fns` run, and the
+    // import reads as `is not exported by`. `lib/temporal/` is three files
+    // that name each other, `PlainDate.toZonedDateTime` against
+    // `ZonedDateTime.toPlainDate`, and this is what that cost. One pass
+    // collects everything and the pass below binds against it; the errors it
+    // can raise are the ones that pass raises again, so they are dropped.
+    if graph.cycle {
+        let quiet = inf.errors.len();
+        let taken = inf.taken.clone();
+        for f in graph.order.clone() {
+            inf.file = f;
+            let body = &graph.unit(f).program.body;
+            inf.collect_imports(body);
+            inf.declare_consts(body);
+            inf.define_types(body);
+            inf.define_classes(body);
+            inf.collect_fns(body);
+            inf.collect_exports(body);
+        }
+        inf.errors.truncate(quiet);
+        // Everything the pass below writes to a key it writes again. Two
+        // things here do not, and both make the second pass disagree with the
+        // first about a name rather than repeat it: a global name is handed
+        // out by `unique`, which would answer `dateFrom$2` the second time and
+        // define the function under a symbol its callers never reach, and an
+        // overload signature is pushed onto a list, which would hold each of
+        // them twice.
+        inf.taken = taken;
+        inf.a.overloads.clear();
+    }
     // Dependency-first, so that by the time a file's imports are bound the
     // file they name has had its declarations collected.
     for f in graph.order.clone() {
@@ -1877,6 +1944,12 @@ fn analyze_once<'a>(
         inf.define_classes(body);
         inf.collect_fns(body);
         inf.collect_exports(body);
+        // An addon's exports, whose signatures were collected with every other
+        // declaration: what this adds is that the body is a wrapper rather
+        // than a function nothing defines, and that a signature this boundary
+        // cannot carry is a sentence at the import rather than a symbol the
+        // assembler cannot find.
+        inf.declare_napi(f);
         inf.empties |= inf.has_empty();
     }
     // A `.d.ts` has no bodies to check and nothing to run. Its types are

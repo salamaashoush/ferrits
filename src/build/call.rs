@@ -912,7 +912,7 @@ impl<'a> Builder<'a> {
                 }
             }
             if let Some((module, member)) = sym.and_then(|s| self.a.imports.get(&s)).cloned() {
-                if let Some(m) = crate::api::normalise(&module) {
+                if let Some(m) = crate::api::resolved(&module) {
                     return self.module_call(Dep::Builtin(m), &member, c, ty, repr);
                 }
             }
@@ -1663,6 +1663,13 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
             Dep::Builtin(m) => m,
+            // An addon's surface is the declaration file beside it, so the
+            // question is asked of that file. What differs is only where the
+            // body comes from, and `declare_napi` has already said so by
+            // writing the wrapper's name into the signature.
+            Dep::Napi(_, dts) => {
+                return self.module_call(Dep::File(dts), member, c, ty, repr);
+            }
             // A namespace import of a source file is resolved at compile time,
             // so `m.parse(s)` is the same direct call `parse(s)` would be.
             // A wasm export is a signature the binary already carries, so this
@@ -2323,6 +2330,9 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
             Dep::Builtin(m) => m,
+            Dep::Napi(_, dts) => {
+                return self.module_property(Dep::File(dts), name, span);
+            }
             // A memory or a global answers through a function of its own,
             // because both change: `memory.grow` replaces the buffer and the
             // module's own code writes a mutable global.
@@ -2410,6 +2420,16 @@ impl<'a> Builder<'a> {
 
     /// The module an expression names, whether through a namespace import or
     /// the bare global.
+    /// The other half of `infer::decl::dep_types`: an addon's surface is the
+    /// declaration file beside it, so every question about what it exports
+    /// goes there and only the emitter cares that an addon is behind it.
+    pub(in crate::build) fn dep_types(&self, d: Dep) -> Dep {
+        match d {
+            Dep::Napi(_, dts) => Dep::File(dts),
+            other => other,
+        }
+    }
+
     pub(in crate::build) fn module_of(&self, e: &'a Expression<'a>) -> Option<Dep> {
         // The other half of `infer::decl::module_of`: a module named where it
         // stands rather than through a binding.
@@ -2468,6 +2488,15 @@ impl<'a> Builder<'a> {
                     return None;
                 }
                 return crate::api::surface_name(&format!("{}.{}", ns.name, m.property.name));
+            }
+            // `Intl.NumberFormat`, a surface in its own right and a namespace
+            // holding others. `prototype` is left out for the reason the
+            // checker's copy gives.
+            if m.property.name != "prototype" {
+                let dotted = format!("{}.{}", ns.name, m.property.name);
+                if let Some(found) = crate::api::surface_name(&dotted) {
+                    return Some(found);
+                }
             }
         }
         let base = self.namespace_of(&m.object)?;
@@ -2609,6 +2638,12 @@ impl<'a> Builder<'a> {
         let base = ot.inner().widen_lits();
         let m_span = span;
 
+        // A method on an object the addon made, which is the same call its
+        // free exports are with the receiver handed over as `this`.
+        if let Ty::Addon(cname) = &base {
+            let cname = cname.clone();
+            return crate::build::lower::napi::method(self, recv, &cname, &prop, c, m_span);
+        }
         // A pattern's members and the string members that take one, which are
         // not in the table because what they lower to is the matcher emitted
         // for that pattern.
@@ -2752,7 +2787,12 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            Ty::Controller | Ty::Signal => {
+            // The two names the arms answer, and nothing else: a signal's
+            // listener is a member of `src/api/signal.rs` and is lowered
+            // through `lower::event::on` like every other one.
+            Ty::Controller | Ty::Signal
+                if matches!(prop.as_str(), "abort" | "throwIfAborted") =>
+            {
                 match prop.as_str() {
                     "abort" => {
                         let want = Ty::Class("Error".into());

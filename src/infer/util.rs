@@ -23,9 +23,61 @@ impl<'a> Infer<'a> {
         if self.quiet {
             return;
         }
+        // A declaration file is read whole and reached in part. What one of its
+        // declarations could not resolve is held against that declaration's
+        // name and reported where a program asks for it, so a package whose
+        // types this compiler cannot follow still gives up the exports it can.
+        //
+        // TypeScript's own answer to the same problem is `skipLibCheck`, which
+        // every large project turns on and which drops these outright. This
+        // keeps them and moves them, so a program that does reach the broken
+        // declaration is told what is wrong with it and where it asked.
+        if let Some(key) = self.deferring_at.clone() {
+            let file = self.file;
+            self.deferred_errs.entry(key).or_default().push(Error {
+                file,
+                span,
+                msg: msg.into(),
+            });
+            return;
+        }
         if self.errors.len() < max_errors() {
             let file = self.file;
             self.errors.push(Error { file, span, msg: msg.into() });
+        }
+    }
+
+    /// Hold errors against this declaration from here until `defer_done`.
+    ///
+    /// Set per iteration rather than around a closure, because the walks these
+    /// wrap are long and use `continue`: each iteration replaces it and the
+    /// walk clears it when it is finished.
+    pub(super) fn defer_to(&mut self, name: &str) {
+        self.deferring_at =
+            self.graph.unit(self.file).declaration.then(|| (self.file, name.to_string()));
+    }
+
+    pub(super) fn defer_done(&mut self) {
+        self.deferring_at = None;
+    }
+
+    /// A program has reached this declaration, so whatever it could not resolve
+    /// is that program's problem now.
+    ///
+    /// Reported at `span`, which is where the program asked rather than where
+    /// the package wrote it: the second is in somebody else's `node_modules`
+    /// and the first is a line the reader can act on. The package's own
+    /// position is in the message.
+    pub(super) fn reached(&mut self, home: crate::loader::FileId, name: &str, span: Span) {
+        let Some(held) = self.deferred_errs.remove(&(home, name.to_string())) else { return };
+        for e in held {
+            let unit = self.graph.unit(e.file);
+            let line = unit.source[..e.span.start.min(unit.source.len() as u32) as usize]
+                .lines()
+                .count()
+                .max(1);
+            let at = unit.display();
+            self.err(span, format!("`{name}` is declared in {at}:{line}, where {}", e.msg));
         }
     }
 

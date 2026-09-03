@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# The compiler's own half: a Node-API addon linked into a program tsllvm built,
+# against the same addon under node.
+#
+#   ./benchmarks/napi/verify.sh
+#
+# `run.sh` beside this is the research harness and hosts a published addon in
+# C. This is the thing itself: `addon.ts` imports `./addon.node`, the loader
+# reads `addon.d.ts` for its surface, and the two outputs have to agree byte
+# for byte. Nothing here is timed; `bench.sh` is.
+set -u
+cd "$(dirname "$0")/../.."
+INC=${NAPI_INCLUDE:-$(dirname "$(command -v node)")/../include/node}
+[ -d "$INC" ] || { echo "no node headers at $INC; set NAPI_INCLUDE" >&2; exit 1; }
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+
+cargo build --release --quiet || exit 1
+cp benchmarks/napi/addon.d.ts "$work/"
+clang -O2 -shared -fPIC -I "$INC" -o "$work/addon.node" benchmarks/napi/addon.c || exit 1
+cp benchmarks/napi/addon.ts "$work/"
+
+node benchmarks/napi/addon.mjs "$work/addon.node" > "$work/theirs" 2>&1
+
+# Three builds, because the two gates that have an opinion about this boundary
+# are not `cargo build`: a handle owns a count and a scope releases a run of
+# them, so a leak or a double free shows under `--rc-check` and `--sanitize`
+# and nowhere else. The message an addon throws was read past its end until
+# the first of these said so.
+for mode in "--release" "--rc-check" "--sanitize"; do
+  ./target/release/tsllvm $mode "$work/addon.ts" -o "$work/exe" || exit 1
+  "$work/exe" > "$work/mine" 2>&1
+  if diff -q "$work/mine" "$work/theirs" >/dev/null; then
+    echo "ok    addon.ts $mode is byte-identical to node"
+  else
+    echo "FAIL  addon.ts $mode"
+    diff "$work/mine" "$work/theirs" | head -20
+    exit 1
+  fi
+done
+
+# The refusals, which are the other half of the contract: an addon with no
+# declarations beside it, and a signature this boundary cannot carry.
+mkdir -p "$work/lone" && cp "$work/addon.node" "$work/lone/"
+printf 'import { add } from "./lone/addon.node";\nconsole.log(add(1, 2));\n' > "$work/lone.ts"
+if ./target/release/tsllvm check "$work/lone.ts" 2>&1 | grep -q "declarations are not beside it"; then
+  echo "ok    an addon with no declarations is refused by name"
+else
+  echo "FAIL  an addon with no declarations was not refused"
+  exit 1
+fi
+
+printf 'export declare function later(x: number): Promise<number>\n' > "$work/async.d.ts"
+cp "$work/addon.node" "$work/async.node"
+printf 'import { later } from "./async.node";\nconsole.log(later(1));\n' > "$work/async.ts"
+if ./target/release/tsllvm check "$work/async.ts" 2>&1 | grep -q "what crosses this boundary"; then
+  echo "ok    a signature this boundary cannot carry is refused at the import"
+else
+  echo "FAIL  an uncarryable signature was not refused"
+  exit 1
+fi
+
+# And two published addons, unmodified, where this machine has them. Skipped
+# rather than failed when it does not: they come from a package manager's cache
+# and nothing here installs one.
+#
+# The addon is copied into the directory its declaration file lives in, because
+# that is where the loader looks for one and neither package puts them
+# together: napi-rs generates the `.d.ts` into the wrapper package while the
+# binary lives in a platform package of its own. Finding it across that
+# boundary is the resolution question `NEXT-NAPI.md` leaves open.
+published() {
+  local name=$1 addon=$2 dts=$3 export=$4 want=$5
+  [ -f "$addon" ] && [ -f "$dts" ] || { echo "skip  $name (not on this machine)"; return 0; }
+  local d="$work/$name"
+  mkdir -p "$d"
+  # The whole directory, because a generated declaration file imports its
+  # siblings and its package's own types.
+  cp -r "$(dirname "$dts")/." "$d/"
+  cp "$addon" "$d/binding.node"
+  cp "$dts" "$d/binding.d.ts"
+  printf 'import { %s } from "./binding.node";\nconsole.log(%s());\n' "$export" "$export" \
+    > "$d/p.ts"
+  if ! ./target/release/tsllvm --release "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
+    echo "FAIL  $name did not compile"; sed -n 1,3p "$d/err"; return 1
+  fi
+  local got
+  got=$("$d/exe" 2>&1)
+  if [ "$got" = "$want" ]; then
+    echo "ok    $name $export() answers $want, as node does"
+  else
+    echo "FAIL  $name $export() answered '$got', node answers '$want'"
+    return 1
+  fi
+}
+
+cache=${BUN_INSTALL_CACHE:-$HOME/.cache/.bun/install/cache}
+# `oxc-parser`'s declarations import `@oxc-project/types` for the AST, which is
+# a package of its own.
+types=$(ls -d "$cache"/@oxc-project/types@*/ 2>/dev/null | head -1)
+if [ -n "$types" ]; then
+  mkdir -p "$work/oxc-parser/node_modules/@oxc-project/types"
+  cp -r "$types". "$work/oxc-parser/node_modules/@oxc-project/types/"
+fi
+published oxc-parser \
+  "$(ls "$cache"/@oxc-parser/binding-linux-x64-gnu*/parser.linux-x64-gnu.node 2>/dev/null | head -1)" \
+  "$(ls "$cache"/oxc-parser@*/src-js/index.d.ts 2>/dev/null | head -1)" \
+  rawTransferSupported true || exit 1
+published swc \
+  "$(ls "$cache"/@swc/core-linux-x64-gnu*/swc.linux-x64-gnu.node 2>/dev/null | head -1)" \
+  "$(ls "$cache"/@swc/core@*/binding.d.ts 2>/dev/null | head -1)" \
+  getTargetTriple "$(uname -m)-unknown-linux-gnu" || exit 1
+
+# The three that do real work, each through the package name rather than a path
+# into anybody's cache: the loader is read for the platform package it would
+# have opened, which is what `napi_loader` in the resolver is for.
+#
+# `program <name> <ts> <mjs> <pkg…>` compiles the first and runs the second
+# under node, and the two have to agree byte for byte.
+program() {
+  local name=$1 ts=$2 mjs=$3
+  shift 3
+  local d=$work/$name
+  mkdir -p "$d/node_modules"
+  local p src
+  for p in "$@"; do
+    src=$(ls -d "$cache/$p"@*/ 2>/dev/null | head -1)
+    [ -n "$src" ] || { echo "skip  $name (no $p on this machine)"; return 0; }
+    mkdir -p "$d/node_modules/$(dirname "$p")"
+    cp -r "$src." "$d/node_modules/$p"
+  done
+  cp "$ts" "$d/p.ts"
+  cp "$mjs" "$d/p.mjs"
+  if ! ./target/release/tsllvm --release "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
+    echo "FAIL  $name did not compile"; sed -n 1,3p "$d/err"; return 1
+  fi
+  "$d/exe" > "$d/mine" 2>&1
+  (cd "$d" && node p.mjs) > "$d/theirs" 2>&1
+  if diff -q "$d/mine" "$d/theirs" >/dev/null; then
+    echo "ok    $name is byte-identical to node"
+  else
+    echo "FAIL  $name"; diff "$d/mine" "$d/theirs" | head -10; return 1
+  fi
+}
+
+program swc benchmarks/napi/swc.ts benchmarks/napi/swc.mjs \
+  "@swc/core" "@swc/core-linux-x64-gnu" || exit 1
+program oxc benchmarks/napi/oxc.ts benchmarks/napi/oxc.mjs \
+  "oxc-parser" "@oxc-parser/binding-linux-x64-gnu" "@oxc-project/types" || exit 1
+
+# The old shape, which reaches an export by name and compares one answer.
+program rspack benchmarks/napi/rspack.ts benchmarks/napi/rspack.mjs \
+  "@rspack/binding" "@rspack/binding-linux-x64-gnu" || exit 1

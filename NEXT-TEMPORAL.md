@@ -1,9 +1,9 @@
 # Prompt: Temporal, and the time zone database under the last class of it
 
-`Temporal` is `lib/temporal/`, reached as the global node has it. Eight of the
-nine classes are built and byte-identical to node; `ZonedDateTime` is the ninth
-and waits on the IANA rules. This file is what that cost, what it decided, and
-what is left.
+`Temporal` is `lib/temporal/`, reached as the global node has it. All nine
+classes are built and byte-identical to node. This file is what that cost and
+what it decided; what is left of the surface is `toLocaleString` on each class,
+which is `Intl` and is `NEXT-ICU.md`.
 
 ## What a global backed by a library is
 
@@ -65,6 +65,11 @@ refuses one, and the five plain types name each other, so they share a file.
   field of this surface a double could not hold: a nanosecond count passes 2^53
   within four months of 1970.
 - `now.ts` is the clock, and the only part that reads the host.
+- `tzif.ts` is the IANA database as RFC 8536 says it: a header, a sorted
+  transition array, the offsets they switch between, and a POSIX rule string
+  for the years past the last one. A lookup is a binary search.
+- `zoned.ts` is `ZonedDateTime`, which is the only class here where a wall
+  clock and a point on the timeline are different things.
 
 ## The four rules that were measured rather than guessed
 
@@ -88,23 +93,39 @@ The one exception is the leap second, which is written `:60` and read as `:59`.
 Counting it in both halves moved the date twice, which is the bug that made
 `add({ days: 1, hours: 2 })` land two days out.
 
-## What is not built, and why each
+## The four rules the time zone half was measured into
 
-**`ZonedDateTime`**, which is 54 members and the whole of what is left. An
-instant, a calendar and a time zone, and a time zone is the IANA database: the
-offset for a moment, the transitions either side, and the two readings a
-repeated hour has. `src/api/temporal.rs` declares its two statics and refuses
-them by name. `Temporal.Now.zonedDateTimeISO` is the sixth member of `Now` and
-the only one of that class not built, so it answers `has no static` rather than
-the table's refusal: `Now` is a class the library exports, so the fall-through
-above does not reach it.
+**A reading that names no single instant is the whole problem, and there are
+two shapes of it.** An hour a zone skips names none, and an hour it repeats
+names two. `possibleFor` answers nought, one or two, `disambiguation` chooses,
+and the two cases are not the same: `earlier` on a skipped 02:30 answers 01:30
+and on a repeated 01:30 answers the first of the pair. The gap is measured as
+the offset a day either side, which is the specification's own algorithm.
+
+**A transition is a change of *offset*.** A TZif file writes entries that leave
+the offset alone, changing only the abbreviation or the daylight flag;
+`Africa/Algiers` in 1977 and `Africa/Tripoli` in 1997 are two. Neither node nor
+this reports one, so they are dropped as the file is read rather than filtered
+at each of the three places that would need to.
+
+**`toString` writes the offset to the minute and `offset` does not.**
+`Africa/Monrovia` was 44 minutes and 30 seconds behind UTC until 1972, so its
+ISO text says `-00:45`. Reading that back has to find the instant it came from,
+which is `match-minutes`: an offset written with no sub-minute part matches a
+zone that is seconds away from it. A property bag matches exactly, and that
+asymmetry is node's.
+
+**A day is what the zone says it is.** `hoursInDay` is 23, 25 or, in
+`Australia/Lord_Howe`, 24.5, and `round({ smallestUnit: "day" })` rounds
+against that length rather than against 24 hours. `startOfDay` is not midnight
+on a day whose midnight was skipped, which `America/Havana` does.
+
+## What is not built, and why each
 
 **`toLocaleString`**, on every class. That is `Intl`, and there is no locale
 data here. It is left undefined rather than aliased to `toString`, so calling
 one is a compile error naming the method rather than an answer in a locale
 nobody asked for.
-
-**`toZonedDateTime`, `toZonedDateTimeISO`**, which wait on the same database.
 
 **Every calendar but ISO 8601.** `withCalendar` takes the literal type
 `"iso8601"` and no other string, so asking for another is a compile error
@@ -112,7 +133,7 @@ naming the calendar rather than a `RangeError` at run time. That is the whole
 of how the ISO-only half is said: the type refuses what the library has not
 got, which is the API table's contract kept by a signature.
 
-## What the time zone database would take
+## What the time zone database took
 
 Read the primary source before designing against it: `/usr/share/zoneinfo` is
 TZif version 2 or 3, RFC 8536, and every Unix has it. node bundles its own
@@ -120,19 +141,31 @@ copy through ICU rather than reading the system's, so the two can disagree and
 the version has to be pinned to node's for the output to be node's. This
 machine has tzdata 2026c and node 26.8.1 reports `process.versions.tz` as
 2026c, which is a coincidence of an up-to-date box rather than a rule.
+`ROADMAP.md` carries that as a named divergence.
 
 **Read TZif, not ICU4X.** That was measured rather than assumed and
 `NEXT-ICU.md` carries the numbers: ICU4X holds zone timestamps to a quarter
 hour because its table exists for name resolution, and 963 of the IANA
 database's 221,085 transitions do not land on one, 185 of them since 1970.
 `America/Goose_Bay` changed at a minute past the hour through the 1980s. So
-this half needs no ICU4X and no locale data, and Temporal can be finished
-before any of that is decided.
+this half needed no ICU4X and no locale data, and Temporal was finished before
+any of that was decided.
 
-What a `ZonedDateTime` needs from it is narrow: the offset in effect at an
-instant, the transition list around a wall-clock time, and the disambiguation
-a repeated or skipped hour needs (`compatible`, `earlier`, `later`, `reject`).
-That is a TZif reader and a binary search, not a formatting library.
+It came to 460 lines of TypeScript, `tzif.ts`, and it was checked against node
+before the class over it was written: every zone in the database, every
+transition between 1900 and 2450, the offsets either side of each, the instants
+a wall clock 30 minutes each side could name, and the walk back. 350,728 lines,
+byte for byte.
+
+**An identifier is not a file name.** A name matches case-insensitively and
+comes back in the database's own spelling, which is what node does, so
+`america/new_york` is `America/New_York` and `Asia/Calcutta` stays itself, a
+link being an identifier of its own. A fixed offset is an identifier too,
+normalised to `±HH:MM` and refused past minute precision. `posix/` and `right/`
+are second copies of the whole database rather than zones, and `Factory` and
+`posixrules` are TZif files that are still not zones; node has none of the four
+because CLDR's list has none of them, so they are named and everything else is
+decided by whether the file parses.
 
 ## How it verifies
 
@@ -159,13 +192,17 @@ under it needs `cargo build`.** Running the compiler against the old binary
 compiles the *unpacked* copy in `~/.cache/tsllvm/runtime/<hash>/`, which is the
 previous version, and the error messages name that path rather than the source.
 
-**An import cycle between library files is refused.** The five plain types name
-each other, so they are one file. Splitting them means breaking a conversion.
-
 **A member missing from a library class is `has no method`, not a `Todo`.** The
 fall-through to the API table is at the *namespace* level, `Temporal.X`, and
 does not reach an instance member. So a class the library exports has to carry
 its whole surface or accept that the ledger counts the rest as undeclared.
+
+**A cycle between library files is allowed now, and it was not.** The five
+plain types name `ZonedDateTime` and it names them back, which is what node's
+own surface looks like and what `tsc` accepts. `src/loader.rs` used to refuse
+any cycle; it now asks whether the importing file *reads* the import as its
+body runs, which a class named inside a method is not. `ROADMAP.md` has the
+rule and the two things that had to come with it.
 
 **The regexp engine has no backtracking stack**, so `(?:(\d+)Y)?` is refused by
 name. The ISO duration parser is a scan, which is also where the ordering rule

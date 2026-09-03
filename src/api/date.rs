@@ -12,10 +12,16 @@
 use super::*;
 
 /// Why the three `toLocale*` members are not built.
-const NEEDS_INTL: &str = "it takes a locale and a set of options, which is `Intl` rather than \
-                          `Date`; there is no locale data here, and answering in one locale \
-                          while claiming to honour the argument would be a divergence a \
-                          program could not see";
+///
+/// The locale data is here now, and `Intl.NumberFormat` is built on it. What
+/// these three need is `Intl.DateTimeFormat`, which is a different table:
+/// `NEXT-ICU.md` measures that ICU4X's date patterns and node's part company
+/// for 38 locales of 119, so it has to come from CLDR's own length patterns
+/// rather than from anything derived.
+const NEEDS_INTL: &str = "it takes a locale and a set of options, which is \
+                          `Intl.DateTimeFormat` rather than `Date`, and that surface is not \
+                          built yet; answering in one locale while claiming to honour the \
+                          argument would be a divergence a program could not see";
 
 /// Why the three Annex B members are not built.
 const ANNEX_B_DATE: &str = "it is an Annex B member kept so the web does not break: `getYear` \
@@ -137,9 +143,9 @@ members! {
         fn toUTCString() -> Str = Lower::Todo;
 
         // Every one of these takes a locale and a set of options, which is
-        // `Intl` rather than `Date`. There is no locale data here at all, and
-        // answering in one locale while claiming to honour the argument would
-        // be a divergence a program could not see.
+        // `Intl.DateTimeFormat` rather than `Date`. The locale data is here
+        // and the number half formats from it; the date half is the one
+        // `NEXT-ICU.md` says needs CLDR's own length patterns.
         opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(NEEDS_INTL);
         opt0 toLocaleDateString(Str, Opts) -> Str = Lower::Refused(NEEDS_INTL);
         opt0 toLocaleTimeString(Str, Opts) -> Str = Lower::Refused(NEEDS_INTL);
@@ -152,8 +158,11 @@ members! {
         fn setYear(Num) -> Num = Lower::Refused(ANNEX_B_DATE);
         fn toGMTString() -> Str = Lower::Refused(ANNEX_B_DATE);
 
-        // Waits on `Temporal`, which is nine types before it is a surface.
-        // `src/api/temporal.rs` says what that costs.
+        // `Temporal` is built, and this is the one member of it a *table*
+        // would have to name: `lib/temporal/` is a library, so `Instant` is an
+        // ordinary program class with no `ty::BUILTINS` row and no `t!` arm to
+        // spell it with. What is missing is a way for a row here to answer a
+        // library's type, not the type.
         fn toTemporalInstant() -> _ = Lower::Todo;
 }
 }

@@ -31,6 +31,13 @@ const TEMPORAL = [
   'PlainYearMonth', 'PlainMonthDay', 'ZonedDateTime',
 ];
 
+// `Intl` is the same shape as `Temporal`, a namespace holding constructors,
+// and each of them is a surface of its own in the API table too.
+const INTL = [
+  'NumberFormat', 'DateTimeFormat', 'Collator', 'PluralRules', 'ListFormat',
+  'RelativeTimeFormat', 'DisplayNames', 'Segmenter', 'Locale', 'DurationFormat',
+];
+
 const GLOBALS = [
   'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURI',
   'encodeURIComponent', 'decodeURI', 'decodeURIComponent', 'structuredClone',
@@ -78,6 +85,16 @@ if (typeof globalThis.Temporal === 'object' && globalThis.Temporal !== null) {
     if (C === undefined) continue;
     walk(`Temporal.${n}`, C);
     if (C.prototype) walk(`Temporal.${n}.prototype`, C.prototype);
+  }
+}
+
+if (typeof globalThis.Intl === 'object' && globalThis.Intl !== null) {
+  walk('Intl', globalThis.Intl);
+  for (const n of INTL) {
+    const C = globalThis.Intl[n];
+    if (C === undefined) continue;
+    walk(`Intl.${n}`, C);
+    if (C.prototype) walk(`Intl.${n}.prototype`, C.prototype);
   }
 }
 

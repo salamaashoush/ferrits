@@ -16,11 +16,14 @@
 // gives one.
 //
 // **The calendar is ISO 8601 and nothing else.** Every other calendar is a
-// data table, `calendarId` answers `"iso8601"`, and `withCalendar` is not
-// here: that is the ISO-only half said out loud rather than a calendar that
-// quietly is not the one asked for. `ZonedDateTime` is the other half of the
-// same missing data and is declared in `src/api/temporal.rs`, so a program
-// reaching for one is told by name.
+// data table, `calendarId` answers `"iso8601"`, and `withCalendar` takes that
+// name and no other: that is the ISO-only half said out loud rather than a
+// calendar that quietly is not the one asked for.
+//
+// The time zone half is here, and it is `tzif.ts` reading
+// `/usr/share/zoneinfo` rather than a library. `ZonedDateTime` names the plain
+// types and they name it back, which is a cycle the loader now allows: no
+// module body here reads another as it runs, so there is an order after all.
 
 export { Duration } from "./duration.ts";
 export type {
@@ -34,3 +37,8 @@ export type {
   PlainTimeLike, RoundOptions, ShowCalendar,
 } from "./plain.ts";
 export { Now } from "./now.ts";
+export { ZonedDateTime } from "./zoned.ts";
+export type {
+  Disambiguation, OffsetOption, ShowOffset, ShowTimeZone, StartOfDayZone, TransitionOptions,
+  ZonedAssignOptions, ZonedDateTimeLike, ZonedShowOptions,
+} from "./zoned.ts";

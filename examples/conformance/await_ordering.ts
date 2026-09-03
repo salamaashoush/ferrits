@@ -127,6 +127,45 @@ await steps;
 await beside;
 console.log(sixth.join(" | "));
 
+// ------------------------------------------ a sync source inside `for await`
+
+// `for await` over something that is not async is `CreateAsyncFromSyncIterator`
+// in the specification: `next()` answers a promise carrying the element and the
+// continuation resolves that promise with it, so two turns go to each element
+// and not one. An array of numbers, an array of promises, a string and a plain
+// generator all cost the same two, which is what this holds. Awaiting the
+// element alone read every one of them a turn early.
+const seventh: string[] = [];
+function* plainly(): Generator<number> {
+  yield 1;
+  yield 2;
+}
+async function ticking(marks: string[], n: number): Promise<void> {
+  for (let i = 0; i < n; i++) {
+    marks.push("t" + i);
+    await Promise.resolve(0);
+  }
+}
+async function overArray(): Promise<void> {
+  for await (const v of [1, 2]) seventh.push("a" + v);
+}
+async function overPromises(): Promise<void> {
+  for await (const v of [Promise.resolve(1), Promise.resolve(2)]) seventh.push("p" + v);
+}
+async function overString(): Promise<void> {
+  for await (const c of "xy") seventh.push("s" + c);
+}
+async function overGenerator(): Promise<void> {
+  for await (const v of plainly()) seventh.push("g" + v);
+}
+for (const walk of [overArray, overPromises, overString, overGenerator]) {
+  const ticks = ticking(seventh, 6);
+  await walk();
+  await ticks;
+  seventh.push("|");
+}
+console.log(seventh.join(" "));
+
 // Top-level `await` needs the file to be a module, and this one imports
 // nothing, so tsc asks for the marker rather than the import.
 export {};

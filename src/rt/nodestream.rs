@@ -40,6 +40,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The same, with the outcome reported to a callback as well, which is the
     // whole of what `pipeline` adds over `pipe`.
     rt("ts_stream_pipeline", "void", &["ptr", "ptr", "ptr"], Flag::LOOP),
+    // The promise form, which is `node:stream/promises`'s and answers the
+    // outcome rather than the destination.
+    rt("ts_stream_pipeline_promise", "ptr", &["ptr", "ptr"], Flag::LOOP),
     // A file, read a chunk at a time, behind that shape. The open is
     // synchronous because node's own is, and a missing file is reported
     // through the stream rather than thrown.
