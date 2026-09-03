@@ -688,13 +688,30 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       destructor. A bound has no slot, so `satisfies_bound` says yes where
       assignment says no, and both stream kinds go through the same six.
 
-      The chunk is bytes. Node's six take a stream of strings too, and one body
-      cannot serve both here: the arm for the chunk type an instantiation is
-      not is type-checked all the same, and `typeof c === "string"` does not
-      narrow the other one to the empty type. So a stream of strings is a
-      compile error naming the bound rather than a `Uint8Array` built out of
-      something that was never bytes, and
-      `examples/types/stream_consumers_strings.ts` counts that refusal
+      The chunk is a string or bytes, which is node's own signature and was a
+      refusal here for a while. One body could not serve both: the arm for the
+      chunk type an instantiation is not gets type-checked all the same, and
+      `typeof c === "string"` over the concrete type is a redundant test this
+      compiler will not narrow the other arm of to the empty type. So the chunk
+      is widened into a `string | Uint8Array` local before it is asked about,
+      which is a real union and narrows to both, and which costs a tag in the
+      pointer's low bits and no allocation. What lets a stream of either arrive
+      is `satisfies_bound` being covariant in an async iterable's element, for
+      the reason above: a bound has no slot. `text` concatenates a string chunk
+      rather than encoding and decoding it, which is node's own order and is
+      what keeps a lone surrogate one where `Buffer.from` answers U+FFFD;
+      `examples/types/stream_consumers_strings.ts` is the probe
+- [x] BT. A `yield` goes to what the generator declares it hands over, which it
+      did not. A `return` converts to `body.ret` and a `yield` converted to
+      nothing but a representation, so `yield "a"` in a `Generator<string |
+      Uint8Array>` handed the pointer over untagged and the low three bits a
+      sum keeps its member in read back as tag zero: every string arrived as
+      bytes. `body.yields` carries the declared element and both halves convert
+      to it, the `yield` itself and the `hand_over` the three `yield*`
+      delegation loops share. Found by the line above rather than by a test,
+      which is the argument for a library written in the language:
+      `examples/conformance/generators.ts` yields both members now and
+      delegates to an array of one
 - [x] BQ. `AbortSignal.abort` and `AbortSignal.any`, the two statics that
       answer a signal nothing owns a controller for. `any` is a list of sources
       each holding the other end: the derived signal holds a reference to every
