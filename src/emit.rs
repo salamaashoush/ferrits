@@ -2101,6 +2101,81 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(o, "arr{k}e:");
                 arr
             }
+            // A `Date`, which crosses as the milliseconds it holds: that is
+            // what node's own `napi_create_date` takes and what a `TsDate` has
+            // inside it.
+            Ty::Date => {
+                self.rt_used("ts_napi_from_date");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_date(ptr {v})"))
+            }
+            // A `bigint`, which crosses by its count: the same value on both
+            // sides and nothing copied.
+            Ty::BigInt => {
+                self.rt_used("ts_napi_from_bigint");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_bigint(ptr {v})"))
+            }
+            // A record, which is a `Map<string, T>` here and an object with
+            // those keys there. The walk is by slot because the table keeps
+            // tombstones, and a dead one answers no key.
+            Ty::Dict(val) => {
+                let val = (**val).clone();
+                let vr = self.a.elem_repr(&val);
+                let held = crate::rc::runtime_counts(&val);
+                self.rt_used("ts_napi_object");
+                self.rt_used("ts_napi_set_of");
+                self.rt_used("ts_napi_dict_len");
+                self.rt_used("ts_napi_dict_key");
+                self.rt_used("ts_napi_dict_val");
+                let obj = napi_tmp(o, t, "call ptr @ts_napi_object()".into());
+                let n = napi_tmp(o, t, format!("call i64 @ts_napi_dict_len(ptr {v})"));
+                *t += 1;
+                let k = *t;
+                let _ = writeln!(o, "  br label %rec{k}p\nrec{k}p:\n  br label %rec{k}h");
+                let _ = writeln!(o, "rec{k}h:");
+                let _ = writeln!(
+                    o,
+                    "  %rec{k}i = phi i64 [ 0, %rec{k}p ], [ %rec{k}n, %rec{k}t ]"
+                );
+                let _ = writeln!(o, "  %rec{k}c = icmp slt i64 %rec{k}i, {n}");
+                let _ = writeln!(o, "  br i1 %rec{k}c, label %rec{k}b, label %rec{k}e");
+                let _ = writeln!(o, "rec{k}b:");
+                let key = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_dict_key(ptr {v}, i64 %rec{k}i)"),
+                );
+                let live = napi_tmp(o, t, format!("icmp ne ptr {key}, null"));
+                let _ = writeln!(o, "  br i1 {live}, label %rec{k}l, label %rec{k}t");
+                let _ = writeln!(o, "rec{k}l:");
+                let word = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_dict_val(ptr {v}, i64 %rec{k}i)"),
+                );
+                // What a slot holds: the pointer itself where the value type
+                // is counted, and the bits of a double where it is not, which
+                // is what `map_store` writes.
+                let got = if held {
+                    word
+                } else {
+                    let bits = napi_tmp(o, t, format!("ptrtoint ptr {word} to i64"));
+                    match val.ll_repr(Repr::F64) {
+                        "double" => napi_tmp(o, t, format!("bitcast i64 {bits} to double")),
+                        "i1" => napi_tmp(o, t, format!("icmp ne i64 {bits}, 0")),
+                        _ => bits,
+                    }
+                };
+                let h = self.napi_into(o, t, &got, &val, vr);
+                let _ = writeln!(
+                    o,
+                    "  call void @ts_napi_set_of(ptr {obj}, ptr {key}, ptr {h})"
+                );
+                let _ = writeln!(o, "  br label %rec{k}t\nrec{k}t:");
+                let _ = writeln!(o, "  %rec{k}n = add i64 %rec{k}i, 1");
+                let _ = writeln!(o, "  br label %rec{k}h");
+                let _ = writeln!(o, "rec{k}e:");
+                obj
+            }
             // A function of the program's, which is what a plugin host is
             // handed. Node-API's own function carries a `void *`, so what
             // crosses is the closure and a callback the emitter wrote for this
@@ -2338,6 +2413,88 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(o, "  store i32 {bits}, ptr {pp}");
                 }
                 obj
+            }
+            // A `Date` and a `bigint` coming back, each the mirror of the
+            // conversion in.
+            Ty::Date => {
+                self.rt_used("ts_napi_to_date");
+                napi_tmp(o, t, format!("call ptr @ts_napi_to_date(ptr {v}, i64 {mark})"))
+            }
+            Ty::BigInt => {
+                self.rt_used("ts_napi_to_bigint");
+                napi_tmp(o, t, format!("call ptr @ts_napi_to_bigint(ptr {v}, i64 {mark})"))
+            }
+            // A record, built key by key out of the addon's own object.
+            Ty::Dict(val) => {
+                let val = (**val).clone();
+                let held = crate::rc::runtime_counts(&val);
+                let vops = self.elem_ops_symbol(&val);
+                self.rt_used("ts_map_new");
+                self.rt_used("ts_map_insert");
+                self.rt_used("ts_napi_props");
+                self.rt_used("ts_napi_prop_key");
+                self.rt_used("ts_napi_prop_at");
+                self.rt_used("ts_str_drop");
+                let map = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_map_new(i32 1, ptr null, ptr {vops})"),
+                );
+                let d = napi_tmp(
+                    o,
+                    t,
+                    format!("call double @ts_napi_props(ptr {v}, i64 {mark})"),
+                );
+                let n = napi_tmp(o, t, format!("fptosi double {d} to i64"));
+                *t += 1;
+                let k = *t;
+                let _ = writeln!(o, "  br label %reo{k}p\nreo{k}p:\n  br label %reo{k}h");
+                let _ = writeln!(o, "reo{k}h:");
+                let _ = writeln!(
+                    o,
+                    "  %reo{k}i = phi i64 [ 0, %reo{k}p ], [ %reo{k}n, %reo{k}t ]"
+                );
+                let _ = writeln!(o, "  %reo{k}c = icmp slt i64 %reo{k}i, {n}");
+                let _ = writeln!(o, "  br i1 %reo{k}c, label %reo{k}b, label %reo{k}e");
+                let _ = writeln!(o, "reo{k}b:");
+                let key = napi_tmp(
+                    o,
+                    t,
+                    format!(
+                        "call ptr @ts_napi_prop_key(ptr {v}, i64 %reo{k}i, i64 {mark})"
+                    ),
+                );
+                let vh = napi_tmp(
+                    o,
+                    t,
+                    format!(
+                        "call ptr @ts_napi_prop_at(ptr {v}, i64 %reo{k}i, i64 {mark})"
+                    ),
+                );
+                let got = self.napi_from(o, t, &vh, &val, Repr::F64);
+                let slot = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_map_insert(ptr {map}, double 0.0, ptr {key})"),
+                );
+                if held {
+                    let _ = writeln!(o, "  store ptr {got}, ptr {slot}");
+                } else {
+                    let bits = match val.ll_repr(Repr::F64) {
+                        "double" => napi_tmp(o, t, format!("bitcast double {got} to i64")),
+                        "i1" => napi_tmp(o, t, format!("zext i1 {got} to i64")),
+                        _ => got,
+                    };
+                    let _ = writeln!(o, "  store i64 {bits}, ptr {slot}");
+                }
+                // The table takes a reference of its own on the key, and this
+                // one was made for the insert and nothing else.
+                let _ = writeln!(o, "  call void @ts_str_drop(ptr {key})");
+                let _ = writeln!(o, "  br label %reo{k}t\nreo{k}t:");
+                let _ = writeln!(o, "  %reo{k}n = add i64 %reo{k}i, 1");
+                let _ = writeln!(o, "  br label %reo{k}h");
+                let _ = writeln!(o, "reo{k}e:");
+                map
             }
             // The asynchronous half. What comes back is the addon's promise and
             // what the program holds is one of this loop's, because the

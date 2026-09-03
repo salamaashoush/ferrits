@@ -241,6 +241,92 @@ static napi_value nope(napi_env env, napi_callback_info info) {
   return p;
 }
 
+// A `Date` and a `bigint`, each of which has a type on this side already: a
+// date crosses as the milliseconds inside it and a bigint by its words.
+static napi_value nextDay(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double ms = 0;
+  napi_get_date_value(env, argv[0], &ms);
+  napi_value out;
+  napi_create_date(env, ms + 86400000.0, &out);
+  return out;
+}
+
+static napi_value bump(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  int64_t v = 0; bool lossless = false;
+  napi_get_value_bigint_int64(env, argv[0], &v, &lossless);
+  uint64_t word = (uint64_t)(v + 1);
+  napi_value out;
+  napi_create_bigint_words(env, 0, 1, &word, &out);
+  return out;
+}
+
+// The count-only half of the words protocol, which is what an addon asks
+// before it allocates.
+static napi_value digits(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  size_t words = 0;
+  napi_get_value_bigint_words(env, argv[0], NULL, &words, NULL);
+  napi_value out;
+  napi_create_double(env, (double)words, &out);
+  return out;
+}
+
+// A record both ways, which is what `rspack` answers for its assets.
+static napi_value sizes(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  napi_value keys, out;
+  napi_get_property_names(env, argv[0], &keys);
+  uint32_t n = 0;
+  napi_get_array_length(env, keys, &n);
+  napi_create_object(env, &out);
+  for (uint32_t i = 0; i < n; i++) {
+    napi_value k, v;
+    napi_get_element(env, keys, i, &k);
+    napi_get_property(env, argv[0], k, &v);
+    char buf[128]; size_t len = 0;
+    napi_get_value_string_utf8(env, v, buf, sizeof buf, &len);
+    napi_value num;
+    napi_create_double(env, (double)len, &num);
+    napi_set_property(env, out, k, num);
+  }
+  return out;
+}
+
+// A pointer the addon owns with a finalizer, which is `ExternalObject<T>` in
+// the declarations napi-rs generates.
+static void slot_free(napi_env env, void *d, void *hint) {
+  (void)env;
+  (void)hint;
+  free(d);
+}
+
+static napi_value holdOn(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double *cell = malloc(sizeof *cell);
+  *cell = 0;
+  napi_get_value_double(env, argv[0], cell);
+  napi_value out;
+  napi_create_external(env, cell, slot_free, NULL, &out);
+  return out;
+}
+
+static napi_value readBack(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double *cell = NULL;
+  napi_get_value_external(env, argv[0], (void **)&cell);
+  napi_value out;
+  napi_create_double(env, cell ? *cell * 10 : -1, &out);
+  return out;
+}
+
 // A function of the program's, called back. Every plugin host does this, and
 // what it is here is a `napi_value` whose callback the compiler wrote and
 // whose `data` is the closure.
@@ -353,6 +439,18 @@ NAPI_MODULE_INIT() {
   napi_set_named_property(env, exports, "twice", f);
   napi_create_function(env, "tag", NAPI_AUTO_LENGTH, tag, NULL, &f);
   napi_set_named_property(env, exports, "tag", f);
+  napi_create_function(env, "nextDay", NAPI_AUTO_LENGTH, nextDay, NULL, &f);
+  napi_set_named_property(env, exports, "nextDay", f);
+  napi_create_function(env, "bump", NAPI_AUTO_LENGTH, bump, NULL, &f);
+  napi_set_named_property(env, exports, "bump", f);
+  napi_create_function(env, "digits", NAPI_AUTO_LENGTH, digits, NULL, &f);
+  napi_set_named_property(env, exports, "digits", f);
+  napi_create_function(env, "sizes", NAPI_AUTO_LENGTH, sizes, NULL, &f);
+  napi_set_named_property(env, exports, "sizes", f);
+  napi_create_function(env, "holdOn", NAPI_AUTO_LENGTH, holdOn, NULL, &f);
+  napi_set_named_property(env, exports, "holdOn", f);
+  napi_create_function(env, "readBack", NAPI_AUTO_LENGTH, readBack, NULL, &f);
+  napi_set_named_property(env, exports, "readBack", f);
 
   napi_property_descriptor members[] = {
     { "area", NULL, NULL, rect_area, NULL, NULL, napi_default, NULL },

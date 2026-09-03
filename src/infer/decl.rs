@@ -7115,7 +7115,7 @@ impl Infer<'_> {
                 let e = (**e).clone();
                 self.napi_demote_ty(&e, seen);
             }
-            Ty::Array(e) => {
+            Ty::Array(e) | Ty::Dict(e) => {
                 if e.is_num() {
                     self.a.num_elem = Repr::F64;
                 }
@@ -7242,6 +7242,13 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
             // An array crosses element by element, in a loop the compiler
             // emits, so it carries exactly when its element does.
             Ty::Array(e) => carries(e, shapes, fn_ok),
+            // A record, which is a `Map<string, T>` here and an object with
+            // those keys there. `rspack` answers one for its assets.
+            Ty::Dict(e) => carries(e, shapes, fn_ok),
+            // A `Date` and a `bigint`, each of which has a type here already:
+            // the first crosses as the milliseconds it holds and the second by
+            // its count.
+            Ty::Date | Ty::BigInt => true,
             // A function of the program's, which the addon calls back. Every
             // plugin host wants one, and Node-API's own function carries a
             // `void *`, so what crosses is the closure and a callback the

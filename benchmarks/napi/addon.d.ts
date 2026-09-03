@@ -29,3 +29,10 @@ export declare function nope(): Promise<string>
 export declare function slowly(n: number): Promise<number>
 export declare function twice(n: number, f: (x: number) => number): number
 export declare function tag(s: string, f: (x: string) => string): string
+export declare function nextDay(d: Date): Date
+export declare function bump(n: bigint): bigint
+export declare function digits(n: bigint): number
+export declare function sizes(names: Record<string, string>): Record<string, number>
+export declare class Slot {}
+export declare function holdOn(v: number): Slot
+export declare function readBack(s: Slot): number

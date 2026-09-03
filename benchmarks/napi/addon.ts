@@ -1,14 +1,20 @@
 import {
   add,
+  bump,
+  digits,
   boom,
   describe,
   isEven,
   note,
   greet,
+  holdOn,
+  nextDay,
   nope,
+  readBack,
   Rect,
   shout,
   sized,
+  sizes,
   slowly,
   soon,
   tag,
@@ -53,3 +59,10 @@ console.log(await slowly(1.5));
 console.log(twice(5, (x) => x + 1));
 const suffix = "!";
 console.log(tag("box", (x) => x.toUpperCase() + suffix));
+const day = nextDay(new Date(Date.UTC(2020, 0, 1)));
+console.log(day.toISOString());
+console.log(bump(9007199254740993n), digits(9007199254740993n));
+const lens = sizes({ one: "a", two: "bb", three: "ccc" });
+console.log(lens.one, lens.two, lens.three);
+const slot = holdOn(4.5);
+console.log(readBack(slot));

@@ -169,13 +169,6 @@ napi_status napi_get_prototype(napi_env env, napi_value object, napi_value* resu
   unbuilt("napi_get_prototype");
 }
 
-napi_status napi_get_property_names(napi_env env, napi_value object, napi_value* result) {
-  (void)env;
-  (void)object;
-  (void)result;
-  unbuilt("napi_get_property_names");
-}
-
 napi_status napi_delete_property(napi_env env, napi_value object, napi_value key, bool* result) {
   (void)env;
   (void)object;
@@ -198,22 +191,6 @@ napi_status napi_instanceof(napi_env env, napi_value object, napi_value construc
   (void)constructor;
   (void)result;
   unbuilt("napi_instanceof");
-}
-
-napi_status napi_create_external(napi_env env, void* data, node_api_basic_finalize finalize_cb, void* finalize_hint, napi_value* result) {
-  (void)env;
-  (void)data;
-  (void)finalize_cb;
-  (void)finalize_hint;
-  (void)result;
-  unbuilt("napi_create_external");
-}
-
-napi_status napi_get_value_external(napi_env env, napi_value value, void** result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_get_value_external");
 }
 
 napi_status node_api_throw_syntax_error(napi_env env, const char* code, const char* msg) {
@@ -288,81 +265,12 @@ napi_status napi_adjust_external_memory(node_api_basic_env env, int64_t change_i
   unbuilt("napi_adjust_external_memory");
 }
 
-napi_status napi_create_date(napi_env env, double time, napi_value* result) {
-  (void)env;
-  (void)time;
-  (void)result;
-  unbuilt("napi_create_date");
-}
-
-napi_status napi_is_date(napi_env env, napi_value value, bool* is_date) {
-  (void)env;
-  (void)value;
-  (void)is_date;
-  unbuilt("napi_is_date");
-}
-
-napi_status napi_get_date_value(napi_env env, napi_value value, double* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_get_date_value");
-}
-
 napi_status node_api_post_finalizer(node_api_basic_env env, napi_finalize finalize_cb, void* finalize_data, void* finalize_hint) {
   (void)env;
   (void)finalize_cb;
   (void)finalize_data;
   (void)finalize_hint;
   unbuilt("node_api_post_finalizer");
-}
-
-napi_status napi_create_bigint_int64(napi_env env, int64_t value, napi_value* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_create_bigint_int64");
-}
-
-napi_status napi_create_bigint_uint64(napi_env env, uint64_t value, napi_value* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_create_bigint_uint64");
-}
-
-napi_status napi_create_bigint_words(napi_env env, int sign_bit, size_t word_count, const uint64_t* words, napi_value* result) {
-  (void)env;
-  (void)sign_bit;
-  (void)word_count;
-  (void)words;
-  (void)result;
-  unbuilt("napi_create_bigint_words");
-}
-
-napi_status napi_get_value_bigint_int64(napi_env env, napi_value value, int64_t* result, bool* lossless) {
-  (void)env;
-  (void)value;
-  (void)result;
-  (void)lossless;
-  unbuilt("napi_get_value_bigint_int64");
-}
-
-napi_status napi_get_value_bigint_uint64(napi_env env, napi_value value, uint64_t* result, bool* lossless) {
-  (void)env;
-  (void)value;
-  (void)result;
-  (void)lossless;
-  unbuilt("napi_get_value_bigint_uint64");
-}
-
-napi_status napi_get_value_bigint_words(napi_env env, napi_value value, int* sign_bit, size_t* word_count, uint64_t* words) {
-  (void)env;
-  (void)value;
-  (void)sign_bit;
-  (void)word_count;
-  (void)words;
-  unbuilt("napi_get_value_bigint_words");
 }
 
 napi_status napi_get_all_property_names(napi_env env, napi_value object, napi_key_collection_mode key_mode, napi_key_filter key_filter, napi_key_conversion key_conversion, napi_value* result) {

@@ -217,6 +217,13 @@ enum {
   // so bytes cross this boundary without being copied in either direction.
   // Which of the three, and at what width, is `aux`.
   TS_NV_BYTES,
+  // A `Date`, which is the milliseconds in `num` and nothing counted: what a
+  // program holds is a `TsDate` and what crosses is the one number inside it.
+  TS_NV_DATE,
+  // A `bigint`, whose payload is a counted `TsBigInt`. Node-API states a
+  // magnitude as 64-bit words and this holds 32-bit limbs, so the conversion
+  // is in `bigint.c` where the limbs are.
+  TS_NV_BIGINT,
 };
 
 typedef struct TsNapiProp TsNapiProp;
@@ -266,6 +273,13 @@ struct Ref {
 typedef struct TsNapiObj {
   int32_t rc;
   int32_t kind;
+  // Which `TS_NV_*` a handle onto this object should carry.
+  //
+  // On the object rather than only on the handle, because a program holds the
+  // object across scopes and hands it back: `ts_napi_handle` used to write
+  // `TS_NV_OBJECT` whatever it was, so an addon's array came back with no
+  // elements and an external with no pointer.
+  int32_t tag;
   TsNapiProp *props;
   // An array's slots, which are a vector rather than more properties. An
   // addon reads an array back a slot at a time and so does the conversion the
@@ -401,6 +415,28 @@ void *ts_napi_from_fn(void *thunk, void *closure, const void *ops);
 // and one argument, which is `undefined` past the end the way node's is.
 void *ts_napi_cb_data(void *info);
 void *ts_napi_cb_arg(void *info, int64_t at);
+// A `Date` and a `bigint`, each of which has a type on this side already. A
+// date crosses as the milliseconds it holds, which is what node's own
+// `napi_create_date` takes; a bigint crosses by its count, the value being the
+// same object on both sides.
+void *ts_napi_from_date(void *d);
+void *ts_napi_to_date(void *h, int64_t mark);
+void *ts_napi_from_bigint(void *b);
+void *ts_napi_to_bigint(void *h, int64_t mark);
+
+// A record, `{ [k: string]: T }`, which is a `Map<string, T>` here and an
+// object with those keys there. The conversion is a loop the compiler emits,
+// exactly as an array's is, and these are the two ends it walks.
+void ts_napi_set_of(void *obj, void *key, void *value);
+double ts_napi_props(void *h, int64_t mark);
+void *ts_napi_prop_key(void *h, int64_t at, int64_t mark);
+void *ts_napi_prop_at(void *h, int64_t at, int64_t mark);
+// The map's own end of the same walk. By index because the table keeps
+// tombstones, so a dead slot answers no key and the emitted loop skips it.
+int64_t ts_napi_dict_len(void *map);
+void *ts_napi_dict_key(void *map, int64_t at);
+void *ts_napi_dict_val(void *map, int64_t at);
+
 // A class the addon defined, constructed: `new C(...)`.
 void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark);
 // What a handle is, as this compiler's `typeof` would answer it.

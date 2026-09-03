@@ -63,6 +63,22 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_napi_obj_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_napi_from_bytes", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_napi_to_bytes", "ptr", &["ptr", "i32", "i64"], Flag::NONE),
+    // A `Date` and a `bigint`, each of which has a type here already: a date
+    // crosses as the milliseconds it holds and a bigint by its count.
+    rt("ts_napi_from_date", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_to_date", "ptr", &["ptr", "i64"], Flag::NONE),
+    rt("ts_napi_from_bigint", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_to_bigint", "ptr", &["ptr", "i64"], Flag::NONE),
+    // A record, which is a `Map<string, T>` here and an object with those keys
+    // there. Both ends are a walk the compiler emits, exactly as an array's
+    // is, so these are the slots rather than the conversion.
+    rt("ts_napi_set_of", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_napi_props", "double", &["ptr", "i64"], Flag::NONE),
+    rt("ts_napi_prop_key", "ptr", &["ptr", "i64", "i64"], Flag::NONE),
+    rt("ts_napi_prop_at", "ptr", &["ptr", "i64", "i64"], Flag::NONE),
+    rt("ts_napi_dict_len", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_dict_key", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_napi_dict_val", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
     // A function of the program's, as one the addon can call. The thunk is
     // written by the emitter and the closure travels in Node-API's own `data`
     // pointer, so there is one of these rather than a pool.

@@ -286,6 +286,38 @@ TsBigInt *ts_bigint_from_u64(int64_t v) {
   return from_mag(b, 1);
 }
 
+// A value from a run of 64-bit words, which is the width Node-API states and
+// not the width a magnitude is held at here: one word is two limbs, and the
+// sign arrives beside them rather than in them.
+TsBigInt *tsi_bigint_from_words(int32_t negative, int64_t nwords,
+                                const uint64_t *words) {
+  if (nwords <= 0) return ts_bigint_from_i64(0);
+  TsBigInt *b = make((int32_t)(nwords * 2));
+  for (int64_t i = 0; i < nwords; i++) {
+    b->limbs[i * 2] = (uint32_t)words[i];
+    b->limbs[i * 2 + 1] = (uint32_t)(words[i] >> 32);
+  }
+  trim(b);
+  return from_mag(b, negative ? -1 : 1);
+}
+
+// The same the other way. Node-API's protocol is to ask for the count first
+// and the words after, so `out` may be null and the count is answered either
+// way.
+void tsi_bigint_words(const TsBigInt *b, int32_t *negative, int64_t *nwords,
+                      uint64_t *out) {
+  int64_t n = (b->nlimbs + 1) / 2;
+  if (negative) *negative = b->sign < 0;
+  if (out) {
+    for (int64_t i = 0; i < n; i++) {
+      uint64_t lo = b->limbs[i * 2];
+      uint64_t hi = i * 2 + 1 < b->nlimbs ? b->limbs[i * 2 + 1] : 0;
+      out[i] = lo | (hi << 32);
+    }
+  }
+  if (nwords) *nwords = n;
+}
+
 // A single limb, which the exponent and the shift count both want.
 static TsBigInt *from_u32(uint32_t v) {
   TsBigInt *b = make(1);
