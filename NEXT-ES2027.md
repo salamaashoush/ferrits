@@ -158,7 +158,23 @@ writing. `examples/types/u_using_declaration.ts` and
 `u_symbol_dispose_method.ts` pin both refusals, so both fail this gate the day
 either stops firing.
 
-`just rc` and `just sanitize` are the gates for this rather than `cargo build`.
+What the scope exit has to do, measured against node 26.8.1 rather than read
+off the proposal:
+
+```
+declaration order a then b        disposes b then a
+body throws                       still disposes b then a, then rethrows
+dispose throws, body did not      that error propagates
+dispose throws, body threw        SuppressedError { error: the dispose's,
+                                                    suppressed: the body's }
+both disposals throw              SuppressedError { error: the later-run one,
+                                                    suppressed: the earlier }
+using x = null, using x = undefined   disposes nothing, no error
+```
+
+The scope is a block and not a function, so `{ using a = ... }` disposes at the
+closing brace. `just rc` and `just sanitize` are the gates for this rather than
+`cargo build`.
 
 **2. `Array.fromAsync`.** A promise of an array drained from an async iterable.
 `for await` is built and reuses the lowering an async generator's loop uses, so
