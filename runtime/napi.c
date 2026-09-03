@@ -123,6 +123,7 @@ static TsNapiObj *obj_new(void) {
   o->wrap_hint = NULL;
   o->async = NULL;
   o->async_drop = NULL;
+  o->weak = NULL;
   return o;
 }
 
@@ -136,6 +137,16 @@ static void obj_drop(TsNapiObj *o) {
   // The finalizer the addon is owed, run before what it was attached to goes.
   // A `napi_wrap` without one leaks by the addon's own choice, which is what
   // node does too.
+  // The weak reference goes blank before the finalizer runs, because the
+  // finalizer is where node tells an addon to delete it and it may read it on
+  // the way. node answers a collected weak reference with nothing; this
+  // answers `undefined`, which is the nearest thing a handle can be.
+  if (o->weak) {
+    o->weak->v.tag = TS_NV_UNDEFINED;
+    o->weak->v.p = NULL;
+    o->weak->v.owns = 0;
+    o->weak = NULL;
+  }
   if (o->wrap_finalize) o->wrap_finalize(NULL, o->wrapped, o->wrap_hint);
   // The promise behind `napi_create_promise`, through the pointer that unit
   // wrote rather than by naming it: see `TsNapiObj`.
@@ -1185,7 +1196,19 @@ napi_status napi_wrap(napi_env e, napi_value o, void *native, napi_finalize fin,
   obj->wrapped = native;
   obj->wrap_finalize = fin;
   obj->wrap_hint = hint;
-  if (r) *r = (napi_ref)obj;
+  if (r) {
+    // A `Ref` and not the object. It was the object, and
+    // `napi_delete_reference` then freed 104 bytes as 40: `--rc-check` printed
+    // both sizes, an `oxc-parser` run under it aborted on the mismatch, and a
+    // release build would have corrupted the allocator's accounting instead.
+    Ref *ref = ts_alloc((int64_t)sizeof *ref);
+    memset(ref, 0, sizeof *ref);
+    ref->v = *V(o);
+    ref->v.owns = 0;
+    ref->weak = 1;
+    obj->weak = ref;
+    *r = (napi_ref)ref;
+  }
   return napi_ok;
 }
 
@@ -1243,10 +1266,11 @@ napi_status napi_call_function(napi_env e, napi_value self, napi_value fn,
 // A reference is a count on what it names. There is no collector here, so what
 // it buys an addon is that the value outlives the scope it was made in, which
 // is the count and nothing else.
-typedef struct Ref {
-  TsNapiVal v;
-  uint32_t count;
-} Ref;
+//
+// Except the one `napi_wrap` answers, which is node's weak reference and has to
+// stay weak: the addon is told to delete it from the finalizer, and a count
+// holding the object up is a finalizer that never runs. `struct Ref` is in the
+// header beside `TsNapiObj`, which points at one.
 
 napi_status napi_create_reference(napi_env e, napi_value v, uint32_t init,
                                   napi_ref *r) {
@@ -1268,7 +1292,16 @@ napi_status napi_get_reference_value(napi_env e, napi_ref r, napi_value *out) {
 napi_status napi_delete_reference(napi_env e, napi_ref r) {
   (void)e;
   Ref *ref = (Ref *)r;
-  val_release(&ref->v);
+  if (ref->weak) {
+    // The object's pointer back, where the object is still here. Deleting the
+    // reference first is the order an addon that never lets its object die
+    // takes, and leaving it set would make the next `obj_drop` write into
+    // freed memory.
+    if (is_obj(ref->v.tag) && ref->v.p && ((TsNapiObj *)ref->v.p)->weak == ref)
+      ((TsNapiObj *)ref->v.p)->weak = NULL;
+  } else {
+    val_release(&ref->v);
+  }
   ts_free(ref, (int64_t)sizeof *ref);
   return napi_ok;
 }
@@ -1330,84 +1363,6 @@ napi_status napi_remove_env_cleanup_hook(node_api_basic_env e,
   for (int i = 0; i < hook_count; i++)
     if (hooks[i].fn == fn && hooks[i].arg == arg) hooks[i].fn = NULL;
   return napi_ok;
-}
-
-// ------------------------------------------------ threadsafe functions
-
-// A threadsafe function is a queue onto an event loop, and this compiler's
-// loop is not node's. What is here is the half a registration needs and no
-// more: napi-rs creates one for any module with an async export whether or not
-// a program ever uses it, so refusing at the create would refuse every addon
-// that has one. A call through it is where this stops, by name.
-typedef struct Tsfn {
-  napi_value fn;
-  void *context;
-  napi_finalize finalize;
-  void *finalize_data;
-  uint32_t refs;
-} Tsfn;
-
-napi_status napi_create_threadsafe_function(
-    napi_env e, napi_value fn, napi_value resource, napi_value name,
-    size_t queue, size_t threads, void *finalize_data, napi_finalize finalize,
-    void *context, void *call_js, napi_threadsafe_function *r) {
-  (void)e; (void)resource; (void)name; (void)queue; (void)threads; (void)call_js;
-  Tsfn *t = ts_alloc((int64_t)sizeof *t);
-  t->fn = fn;
-  t->context = context;
-  t->finalize = finalize;
-  t->finalize_data = finalize_data;
-  t->refs = 1;
-  *r = (napi_threadsafe_function)t;
-  return napi_ok;
-}
-
-napi_status napi_get_threadsafe_function_context(napi_threadsafe_function f,
-                                                 void **r) {
-  *r = ((Tsfn *)f)->context;
-  return napi_ok;
-}
-
-napi_status napi_ref_threadsafe_function(node_api_basic_env e,
-                                         napi_threadsafe_function f) {
-  (void)e;
-  ((Tsfn *)f)->refs++;
-  return napi_ok;
-}
-
-napi_status napi_unref_threadsafe_function(node_api_basic_env e,
-                                           napi_threadsafe_function f) {
-  (void)e;
-  Tsfn *t = (Tsfn *)f;
-  if (t->refs) t->refs--;
-  return napi_ok;
-}
-
-napi_status napi_acquire_threadsafe_function(napi_threadsafe_function f) {
-  ((Tsfn *)f)->refs++;
-  return napi_ok;
-}
-
-napi_status napi_release_threadsafe_function(napi_threadsafe_function f,
-                                             int mode) {
-  (void)mode;
-  Tsfn *t = (Tsfn *)f;
-  if (t->refs && --t->refs == 0 && t->finalize)
-    t->finalize(NULL, t->finalize_data, t->context);
-  return napi_ok;
-}
-
-// The one that cannot be answered. A call through a threadsafe function is a
-// job posted to somebody else's event loop from another thread, and what this
-// program has instead is its own; the two are `NEXT-CONCURRENCY.md`'s question
-// and not this file's. It refuses by name rather than dropping the work.
-napi_status napi_call_threadsafe_function(napi_threadsafe_function f, void *data,
-                                          int mode) {
-  (void)f; (void)data; (void)mode;
-  tsi_throw_message(
-      "this addon called a threadsafe function, which posts a job to an event "
-      "loop from another thread. That half of Node-API is not built here: see "
-      "`NEXT-NAPI.md`");
 }
 
 // ------------------------------------------------------------- throwing

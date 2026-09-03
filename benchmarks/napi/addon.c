@@ -241,6 +241,50 @@ static napi_value nope(napi_env env, napi_callback_info info) {
   return p;
 }
 
+// The other shape a promise comes back on: work handed to a pool thread and a
+// completion on the loop's, which is what every napi-rs `async fn` with
+// something to wait for compiles to.
+typedef struct Slow {
+  napi_async_work work;
+  napi_deferred deferred;
+  double in, out;
+} Slow;
+
+static void slow_run(napi_env env, void *data) {
+  (void)env;
+  Slow *s = data;
+  // Where an addon does the blocking part. No napi value is reachable here,
+  // which is Node-API's own rule for this callback.
+  double acc = 0;
+  for (int i = 0; i < 1000; i++) acc += s->in;
+  s->out = acc;
+}
+
+static void slow_done(napi_env env, napi_status status, void *data) {
+  (void)status;
+  Slow *s = data;
+  napi_value v;
+  napi_create_double(env, s->out, &v);
+  napi_resolve_deferred(env, s->deferred, v);
+  napi_delete_async_work(env, s->work);
+  free(s);
+}
+
+static napi_value slowly(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  Slow *s = malloc(sizeof *s);
+  s->in = 0;
+  s->out = 0;
+  napi_get_value_double(env, argv[0], &s->in);
+  napi_value p, name;
+  napi_create_promise(env, &s->deferred, &p);
+  napi_create_string_utf8(env, "slowly", NAPI_AUTO_LENGTH, &name);
+  napi_create_async_work(env, NULL, name, slow_run, slow_done, s, &s->work);
+  napi_queue_async_work(env, s->work);
+  return p;
+}
+
 NAPI_MODULE_INIT() {
   napi_value f;
   napi_create_function(env, "add", NAPI_AUTO_LENGTH, add, NULL, &f);
@@ -267,6 +311,8 @@ NAPI_MODULE_INIT() {
   napi_set_named_property(env, exports, "sized", f);
   napi_create_function(env, "nope", NAPI_AUTO_LENGTH, nope, NULL, &f);
   napi_set_named_property(env, exports, "nope", f);
+  napi_create_function(env, "slowly", NAPI_AUTO_LENGTH, slowly, NULL, &f);
+  napi_set_named_property(env, exports, "slowly", f);
 
   napi_property_descriptor members[] = {
     { "area", NULL, NULL, rect_area, NULL, NULL, napi_default, NULL },

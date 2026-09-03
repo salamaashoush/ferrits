@@ -2500,6 +2500,16 @@ fn napi_link(graph: &loader::Graph<'_>) -> Vec<String> {
     }
     out.push("-Wl,--export-dynamic-symbol=napi_*".to_string());
     out.push("-Wl,--export-dynamic-symbol=node_api_*".to_string());
+    // And `napi_async.c`, whether or not the program awaits anything. An
+    // archive member is taken only for a symbol already undefined, and a
+    // `dyn-symbols` addon has no undefined `napi_*` at all: it resolves the
+    // table with `dlsym` against the running image, so a unit nothing pulled
+    // in is a name that answers "has not been loaded" the first time the addon
+    // asks. Registration reaches `napi_create_threadsafe_function` in 12 of the
+    // 22 addons here, so this is not a corner. It costs 8 KB and no loop: what
+    // starts the loop is `ts_run_loop`, and whether that is called is
+    // `drains_loop`'s question rather than the linker's.
+    out.push("-Wl,--undefined=napi_create_threadsafe_function".to_string());
     out
 }
 

@@ -79,6 +79,16 @@ typedef enum {
   napi_cannot_run_js,
 } napi_status;
 
+typedef enum {
+  napi_tsfn_release,
+  napi_tsfn_abort,
+} napi_threadsafe_function_release_mode;
+
+typedef enum {
+  napi_tsfn_nonblocking,
+  napi_tsfn_blocking,
+} napi_threadsafe_function_call_mode;
+
 typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
 typedef void (*napi_finalize)(napi_env, void *data, void *hint);
 typedef napi_value (*napi_addon_register_func)(napi_env, napi_value);
@@ -88,6 +98,12 @@ typedef void (*node_api_noenv_finalize)(void *data, void *hint);
 typedef void (*napi_async_execute_callback)(napi_env, void *data);
 typedef void (*napi_async_complete_callback)(napi_env, napi_status, void *data);
 typedef void (*napi_async_cleanup_hook)(napi_async_cleanup_hook_handle, void *);
+// What the loop runs for one call through a threadsafe function, on the loop's
+// own thread. `js_callback` is the function the addon registered and `data` is
+// what the calling thread handed over.
+typedef void (*napi_threadsafe_function_call_js)(napi_env env,
+                                                 napi_value js_callback,
+                                                 void *context, void *data);
 
 typedef struct {
   const char *utf8name;
@@ -205,6 +221,8 @@ enum {
 
 typedef struct TsNapiProp TsNapiProp;
 
+typedef struct Ref Ref;
+
 typedef struct TsNapiVal {
   int32_t tag;
   // Whether the payload is this scope's to release. A singleton and a value
@@ -221,6 +239,21 @@ typedef struct TsNapiVal {
     void *p;
   };
 } TsNapiVal;
+
+// What an addon holds a value by across scopes, which is a count and nothing
+// else: there is no collector here, so what a reference buys is that the value
+// outlives the scope it was made in.
+//
+// Except the one `napi_wrap` answers, which is node's weak reference. It stays
+// weak because the addon is told to delete it from the finalizer, and a count
+// holding the object up is a finalizer that never runs; it names its object
+// without one and the object names it back, so whichever goes first blanks the
+// other.
+struct Ref {
+  TsNapiVal v;
+  uint32_t count;
+  int32_t weak;
+};
 
 // An object on the addon's side of the boundary, which is a property list and
 // not one of this compiler's layouts.
@@ -258,6 +291,12 @@ typedef struct TsNapiObj {
   // both fields and this file only calls through them.
   void *async;
   void (*async_drop)(void *);
+  // The one weak reference an object can have, which is what `napi_wrap`
+  // optionally answers. Weak because the addon is told to delete it from the
+  // finalizer, and a reference holding the object up is a finalizer that never
+  // runs. Cleared from both ends: the object clears it on its way out, and
+  // deleting it clears the object's pointer back.
+  struct Ref *weak;
 } TsNapiObj;
 
 struct TsNapiProp {

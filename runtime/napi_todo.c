@@ -437,20 +437,6 @@ NAPI_NO_RETURN void napi_fatal_error(const char* location, size_t location_len, 
   unbuilt("napi_fatal_error");
 }
 
-napi_status napi_async_init(napi_env env, napi_value async_resource, napi_value async_resource_name, napi_async_context* result) {
-  (void)env;
-  (void)async_resource;
-  (void)async_resource_name;
-  (void)result;
-  unbuilt("napi_async_init");
-}
-
-napi_status napi_async_destroy(napi_env env, napi_async_context async_context) {
-  (void)env;
-  (void)async_context;
-  unbuilt("napi_async_destroy");
-}
-
 napi_status napi_make_callback(napi_env env, napi_async_context async_context, napi_value recv, napi_value func, size_t argc, const napi_value* argv, napi_value* result) {
   (void)env;
   (void)async_context;
@@ -469,35 +455,6 @@ napi_status node_api_create_buffer_from_arraybuffer(napi_env env, napi_value arr
   (void)byte_length;
   (void)result;
   unbuilt("node_api_create_buffer_from_arraybuffer");
-}
-
-napi_status napi_create_async_work(napi_env env, napi_value async_resource, napi_value async_resource_name, napi_async_execute_callback execute, napi_async_complete_callback complete, void* data, napi_async_work* result) {
-  (void)env;
-  (void)async_resource;
-  (void)async_resource_name;
-  (void)execute;
-  (void)complete;
-  (void)data;
-  (void)result;
-  unbuilt("napi_create_async_work");
-}
-
-napi_status napi_delete_async_work(napi_env env, napi_async_work work) {
-  (void)env;
-  (void)work;
-  unbuilt("napi_delete_async_work");
-}
-
-napi_status napi_queue_async_work(node_api_basic_env env, napi_async_work work) {
-  (void)env;
-  (void)work;
-  unbuilt("napi_queue_async_work");
-}
-
-napi_status napi_cancel_async_work(node_api_basic_env env, napi_async_work work) {
-  (void)env;
-  (void)work;
-  unbuilt("napi_cancel_async_work");
 }
 
 napi_status napi_get_node_version(node_api_basic_env env, const napi_node_version** version) {

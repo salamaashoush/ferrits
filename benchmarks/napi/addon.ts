@@ -9,6 +9,7 @@ import {
   Rect,
   shout,
   sized,
+  slowly,
   soon,
   total,
   words,
@@ -46,3 +47,4 @@ try {
 } catch (e) {
   console.log("rejected:", (e as Error).message);
 }
+console.log(await slowly(1.5));

@@ -2,7 +2,7 @@
 import { createRequire } from "node:module";
 const {
   add, shout, isEven, note, boom, describe, words, total, Rect,
-  soon, greet, sized, nope,
+  soon, greet, sized, nope, slowly,
 } =
   createRequire(import.meta.url)(
   process.argv[2],
@@ -40,3 +40,4 @@ try {
 } catch (e) {
   console.log("rejected:", e.message);
 }
+console.log(await slowly(1.5));

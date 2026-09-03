@@ -145,16 +145,22 @@ program() {
   done
   cp "$ts" "$d/p.ts"
   cp "$mjs" "$d/p.mjs"
-  if ! ./target/release/tsllvm --release "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
-    echo "FAIL  $name did not compile"; sed -n 1,3p "$d/err"; return 1
-  fi
-  "$d/exe" > "$d/mine" 2>&1
   (cd "$d" && node p.mjs) > "$d/theirs" 2>&1
-  if diff -q "$d/mine" "$d/theirs" >/dev/null; then
-    echo "ok    $name is byte-identical to node"
-  else
-    echo "FAIL  $name"; diff "$d/mine" "$d/theirs" | head -10; return 1
-  fi
+  # The same three builds `addon.ts` gets, because a promise settled from a
+  # thread this program does not own is where a handle can be released twice
+  # and neither `cargo build` nor a release run has an opinion about that.
+  local mode
+  for mode in "--release" "--rc-check" "--sanitize"; do
+    if ! ./target/release/tsllvm $mode "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
+      echo "FAIL  $name did not compile $mode"; sed -n 1,3p "$d/err"; return 1
+    fi
+    "$d/exe" > "$d/mine" 2>&1
+    if diff -q "$d/mine" "$d/theirs" >/dev/null; then
+      echo "ok    $name $mode is byte-identical to node"
+    else
+      echo "FAIL  $name $mode"; diff "$d/mine" "$d/theirs" | head -10; return 1
+    fi
+  done
 }
 
 program swc benchmarks/napi/swc.ts benchmarks/napi/swc.mjs \

@@ -1553,6 +1553,17 @@ int tsi_loop_submit(TsWork *w) {
   return tsi_pool_submit(&lp->pool, w);
 }
 
+TsQueue *tsi_loop_queue(void) {
+  TsLoop *lp = cur_loop();
+  // The same two lines a submit does. A threadsafe function is posted to from
+  // a thread this loop does not own, so the poller it will be woken through
+  // has to exist before that thread is told about the queue.
+  if (!tsi_poll_ensure(&lp->poll)) return NULL;
+  if (!tsi_pool_arm(&lp->pool)) return NULL;
+  lp->pool.wake = &lp->poll;
+  return &lp->pool;
+}
+
 int tsi_loop_watch(int fd, int was, int mask, void *tag) {
   return tsi_poll_set(&cur_loop()->poll, fd, was, mask, tag);
 }

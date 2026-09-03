@@ -10,6 +10,12 @@
 // work could not be started, in which case the caller still owns it.
 int tsi_loop_submit(TsWork *w);
 
+// The completion queue of the loop this thread is running, which is what work
+// submitted through the call above is keyed on. `napi_async.c` needs it to
+// take a piece back out again: an addon cancelling its own async work is the
+// one caller that has to name the queue rather than the loop.
+TsQueue *tsi_loop_queue(void);
+
 // Sets what this loop watches `fd` for, given what it watches it for today.
 // The socket layer is the only caller and holds `was` itself, which is what
 // keeps the loop free of a table keyed on descriptors.

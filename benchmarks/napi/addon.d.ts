@@ -26,3 +26,4 @@ export declare function soon(n: number): Promise<number>
 export declare function greet(who: string): Promise<string>
 export declare function sized(n: number): Promise<Described>
 export declare function nope(): Promise<string>
+export declare function slowly(n: number): Promise<number>
