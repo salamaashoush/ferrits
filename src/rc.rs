@@ -254,16 +254,20 @@ fn produces_owned(rv: &RValue) -> bool {
         // bits are an integer and nothing in the graph can see that the
         // container is what was keeping the value alive.
         RValue::FromBits(..) => true,
+        // What a conversion out of a handle builds is fresh: a string it
+        // allocated, an array it filled, bytes it took a count on, or the
+        // addon's object with one taken on that. Every one is owned by whoever
+        // asked, and this used to say so in a comment while sitting in the
+        // borrowing arm: `r.errors` leaked its array, once per read, and only
+        // a member read went through here. What a wrapper answers is a `Call`
+        // and was never affected.
+        RValue::NapiFrom(_) => true,
         // The discriminant is a string literal in read-only memory, whose
         // count is zero and stays zero, so nothing was taken to produce it.
         RValue::UnionTag { .. }
         // A pool of thunks the emitter wrote into the module, which is a
         // static address: nothing was allocated and nothing is counted.
         | RValue::FfiPool(_)
-        // What a conversion out of a handle builds is fresh: a string it
-        // allocated, an array it filled, or the addon's object with a count
-        // taken on it. Every one of them is owned by whoever asked.
-        | RValue::NapiFrom(_)
         // A handle in the open scope, which the scope releases: nothing here
         // owns it and nothing here gives it back.
         | RValue::NapiInto(_)
