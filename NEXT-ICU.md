@@ -1,12 +1,52 @@
 # Prompt: `Intl`, and the locale data a compiler can choose
 
-`src/api/intl.rs` is four `Todo`s and a one-line note saying ICU4X is the
-answer. This file is that note measured: which versions have to match, why the
-platform's copy is the wrong source however convenient it is, and the thing
-this compiler can do that node cannot.
+Which versions have to match, why the platform's copy is the wrong source
+however convenient it is, and the thing this compiler can do that node cannot.
 
-Nothing here is built yet. What is here is what was read before designing
-against it, so the next session does not re-derive it.
+**`Intl.NumberFormat` is built**, and so is
+`Number.prototype.toLocaleString` over it. What that took is the section below;
+the rest of this file is what was read before designing against it, and the
+seven surfaces still to build.
+
+## What the number half turned out to be
+
+Not ICU4X, and not a slice. The data is read **out of node**, by
+`runtime/intl/gen.mjs` through `formatToParts`, and written as C:
+`runtime/intl/data.h`. Three things fell out of measuring it.
+
+**The whole world is 44 KB.** 869 locales share 84 distinct records, because a
+locale's numbers are ten small values: two separators, four sign affixes, three
+group sizes and the ten digits. `icu4x_DecimalFormatter_create_with_manual_data`
+takes exactly those, which is ICU4X agreeing. So there is nothing to slice,
+no `--icu` flag for this half, and **the divergence this file predicted for the
+system locale does not happen**: the host's locale is read at run time because
+every locale is carried. It comes back for `datetime`, `collator` and
+`segmenter`, which are 57M of the 61M.
+
+**Node is a better source than CLDR.** The contract says the observable result
+is node's. Reading CLDR would put a second implementation of ICU's own
+resolution between the data and the answer, which is where every engine that
+has tried it drifts; reading node makes the answer node's by construction. The
+generator runs by hand, like `just ledger`, and what it writes is committed, so
+a build reads the header and never node. A diff in that header after a node
+upgrade is a locale whose output moved, which is the only warning there is.
+
+**The rounding reads the shortest decimal, not the exact one.** A double's
+exact expansion and the shortest decimal that reads back as it are different
+numbers: 0.1 is really 0.1000000000000000055511151231257827, and `ceil` at two
+places answers 0.11 for one and 0.1 for the other. ICU rounds the shortest, so
+this does. `tsi_shortest_digits` is Dragonbox and was already there.
+
+Measured at 163,780 formatted values over every locale and every option:
+163,764 are node's. The sixteen are node writing lone surrogates for an
+exponent in Chakma and Adlam digits, which is a bug in node and is in
+`examples/divergent/intl_astral_exponent.ts`.
+
+**The price is that an options bag has to be written at the call.** That is the
+same rule `fs` and `TextDecoder` follow and it is what makes the resolution
+compile-time work, which is the whole reason this is a builtin type: node
+negotiates the locale, resolves the options and builds the state on every
+construction. `ROADMAP.md` carries it as a named divergence.
 
 ## The versions that have to match
 
@@ -327,17 +367,25 @@ writes `"de-DE"` should carry `de-DE` and nothing else, and the ones the
 **1. The time zone half is done and it took none of this.** `ZonedDateTime` is
 built, `Temporal` is 204 of 243 in `es/LEDGER.md`, and the data is
 `lib/temporal/tzif.ts` reading `/usr/share/zoneinfo` as RFC 8536 rather than
-anything ICU4X carries. The quarter-hour finding below is why. So the decision
-below is now the *only* thing `Intl` waits on, and nothing else waits on it.
+anything ICU4X carries. The quarter-hour finding below is why.
 
-**2. `Intl` itself**, in the order programs reach for it: `NumberFormat`,
-`DateTimeFormat`, `Collator`, `PluralRules`, then `ListFormat`,
-`RelativeTimeFormat`, `DisplayNames`, `Segmenter`.
+**2. `NumberFormat` is done**, with `Number.prototype.toLocaleString` over it,
+and it took none of this either: the data came out of node. What that settles
+for the rest is the *method* rather than the answer, because the components
+differ. `plurals` and `list` are the same shape as `decimal` and should go the
+same way; `datetime` is the one this file measured a 20% disagreement on and
+needs CLDR's own length patterns; `collator` and `segmenter` are Unicode's
+tables rather than CLDR's and are the two where a library is worth its weight.
 
-**3. The `toLocaleString` members that wait on it**, which are on `Date`,
-`Number`, `BigInt`, `String`, `Array` and all eight built Temporal classes.
-`es/LEDGER.md` counts each of them today and the count is how this is
-measured, not a grep.
+**3. The rest, in the order programs reach for them**: `PluralRules` and
+`ListFormat`, which need no slicing and no dependency, then `DateTimeFormat`,
+then `RelativeTimeFormat` and `DisplayNames`, then `Collator` and `Segmenter`.
+
+**4. The `toLocaleString` members that wait on each.** `Number`'s is built.
+`Date`'s three wait on `DateTimeFormat`, `BigInt`'s waits on a formatter that
+takes something wider than a double, `Array`'s calls whichever member the
+element type has, and the eight Temporal classes wait on `DateTimeFormat` too.
+`es/LEDGER.md` counts each and the count is how this is measured, not a grep.
 
 ## The traps, before they are paid for
 

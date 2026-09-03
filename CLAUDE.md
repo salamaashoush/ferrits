@@ -13,9 +13,12 @@ where the binding is **generated** from the C headers rather than written and
 the generator is the file to change. `NEXT-TEMPORAL.md` is the newest area and
 the one that introduced a global backed by a library: what it decided about the
 ISO calendar, and what the IANA database under `ZonedDateTime` cost, which was
-a TZif reader rather than a dependency. `NEXT-ICU.md` is the locale half and is
-the one area with nothing built yet: it is what was measured before designing
-against it, and the tz half above is why it is no longer on anything's path.
+a TZif reader rather than a dependency. `NEXT-ICU.md` is the locale half:
+`Intl.NumberFormat` is built and the data for it is read **out of node** rather
+than out of CLDR or ICU4X, which is what makes the answer node's by
+construction. The whole world's numbers are 44 KB, so nothing is sliced and the
+`--icu` flag that file designed is not needed for this half; it comes back for
+the date, collation and segmentation halves, which are 57M of the 61M.
 
 `NEXT-EXTEND.md` is half a built area and half a research brief. Built: what a
 program may add to a surface this compiler laid out, which is TypeScript's four
@@ -161,6 +164,13 @@ where a suite is a tree of closures and a run is a walk over it.
 project's, and it carries the prefix because node's does: `require("test")` is
 `MODULE_NOT_FOUND`, so the bare name stays a program's own. `PREFIX_ONLY` is
 where that asymmetry is written down, and `module.isBuiltin` reads it.
+
+**A namespace of surfaces is a dotted name in the table.** `Intl.NumberFormat`
+is a surface, `Intl.NumberFormat.prototype` is another, and `Intl` itself is a
+third holding the two statics. `namespace_of` resolves the dotted middle and
+`new_target` resolves the constructor, both in the checker and in the builder;
+`Temporal` has surfaces under it and nothing at it, `Math` has members and
+nothing under it, and `Intl` is the first with both.
 
 **A surface that is a global rather than a module** is the same file plus a row
 in `GLOBAL_LIBRARIES`, which maps the global's name to it. `Temporal` is the

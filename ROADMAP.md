@@ -2301,6 +2301,24 @@ that nobody wrote down is the failure mode, not the approximation.
   refused `getPackedSettings(getDefaultSettings())`, which writes both with the
   same value and is node's own first example.
 
+- **An `Intl` options bag has to be written at the call.** `new
+  Intl.NumberFormat(tag, { style: "percent" })` is built and
+  `new Intl.NumberFormat(tag, opts)` is a compile error naming the option it
+  could not read, where node takes either. That is the same rule `fs`,
+  `TextDecoder` and every other options bag here follows, and it is what the
+  type is for: node negotiates the locale, resolves the options against what
+  the data has and builds the state on every construction, 3.3 microseconds of
+  it against 0.21 to format with the result, and reading the options where they
+  are written makes all three compile-time work. The locale itself is an
+  ordinary expression, a tag being something a program reads out of a header.
+- **`Intl.NumberFormat` writes an astral-digit exponent that node cannot.**
+  Chakma and Adlam number in code points outside the Basic Multilingual Plane,
+  and node writes the exponent's digits as interleaved surrogate halves: two
+  lone surrogates and a digit in the wrong place. This writes the digits. It is
+  the one divergence here that is node being wrong rather than this compiler
+  choosing differently, and matching it would mean emitting invalid UTF-16 on
+  purpose. `examples/divergent/intl_astral_exponent.ts` holds the code points
+  of both.
 - **The IANA time zone database is the platform's, where node bundles its own.**
   `lib/temporal/tzif.ts` reads `/usr/share/zoneinfo`, which is RFC 8536 TZif on
   every Unix, and node reads the copy ICU carries inside its binary. The two
