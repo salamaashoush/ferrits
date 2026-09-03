@@ -30,6 +30,7 @@ async function main(): Promise<void> {
   for (let i = 0; i < TURNS; i++) {
     seen += await walked();
     seen += await listened();
+    seen += await concise();
     // Never read at all. The elements go back when the stream does.
     const dropped = Readable.from([Buffer.alloc(64), Buffer.alloc(64)]);
     seen += dropped === null ? 1 : 0;
@@ -42,6 +43,31 @@ async function main(): Promise<void> {
     seen += half === null ? 1 : 0;
   }
   console.log("seen:", seen > 0);
+}
+
+// An arrow whose body is an expression, written where a `void` is wanted.
+//
+// TypeScript lets a value be returned from a function whose declared result is
+// `void`, which is what makes `(done) => rs.on("data", done)` ordinary rather
+// than a mistake, and the value it produces belongs to nobody: it is not
+// returned anywhere a caller reads. It used to be returned anyway, which left
+// a counted value with no owner at all and leaked the stream once a call.
+function apply(run: () => void): void {
+  run();
+}
+
+function concise(): Promise<number> {
+  return new Promise<number>((resolve) => {
+    let n = 0;
+    const r = Readable.from(["one", "two"]);
+    r.on("end", () => resolve(n));
+    // No braces, so `on` answering the stream is what this arrow answers.
+    apply(() =>
+      r.on("data", (s) => {
+        n += s.length;
+      }),
+    );
+  });
 }
 
 async function walked(): Promise<number> {

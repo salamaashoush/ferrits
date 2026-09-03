@@ -435,9 +435,28 @@ impl<'a> Builder<'a> {
                 }
                 body => {
                     let e = body.as_expression().expect("an arrow body is a body or an expression");
-                    let (rv, t, r) = self.expr_as(e, &lam.ret.clone(), lam.ret_repr)?;
-                    let o = self.materialise(rv, t, r);
-                    self.terminate(Term::Return(Some(o)));
+                    // A concise body whose declared return is `void` is an
+                    // expression written for its effect rather than its value:
+                    // `(done) => rs.on("close", done)` is one, and so is
+                    // `() => xs.push(1)`. Returning it from a function nobody
+                    // reads a result from leaves the value with no owner at
+                    // all, which is the leak `ExpressionStatement` in
+                    // `src/build/stmt.rs` records for the same shape and which
+                    // the block-bodied arm above avoids by returning nothing.
+                    if lam.ret == Ty::Void {
+                        let (rv, ty, repr) = self.expr(e)?;
+                        if crate::mir::rc_managed(&ty) {
+                            let o = self.into_temp(rv, ty, repr);
+                            self.emit(StmtKind::Eval(RValue::Use(o)));
+                        } else {
+                            self.emit(StmtKind::Eval(rv));
+                        }
+                        self.terminate(Term::Return(None));
+                    } else {
+                        let (rv, t, r) = self.expr_as(e, &lam.ret.clone(), lam.ret_repr)?;
+                        let o = self.materialise(rv, t, r);
+                        self.terminate(Term::Return(Some(o)));
+                    }
                 }
             },
         }
