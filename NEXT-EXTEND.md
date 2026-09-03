@@ -522,6 +522,28 @@ before either is typed. `examples/modules/polyfill/` keeps working unchanged,
 and `"push" in Array.prototype` answers `true` now, which it did not before:
 that arm reached `Array` as a value and refused.
 
+### What an audit of the parts nobody had tested found
+
+Twelve programs across the surfaces, parameter forms and control shapes the
+first pass never reached. Ten were right first time. Two were not, and both
+were the same failure the traps already name, in a place the traps did not
+reach:
+
+**A numeric receiver arrived as an `i64` read as a `double`.** `(21).twice()`
+printed `2.08e-322`, which is 42's bits. `this` is not a parameter of the
+declaration, so there is nowhere in the signature for a receiver's
+representation to be recorded and nothing for the fixpoint to settle. A number
+crosses this boundary as a double both ways now, which is the trade the closure
+ABI already makes, and the call site converts.
+
+**A default in the body did not narrow an optional in the declaration.**
+`tag(prefix?: string)` declared and `function (prefix = "#")` written is
+`string` inside the body, which is what an overload signature and its
+implementation already do; the two lists being in different files is the only
+new thing, and the join is one loop.
+
+Both are pinned: `merge_global_number.ts` and `merge_global_default.ts`.
+
 ### What a program cannot add
 
 A **property** on a builtin surface, because that would be a field in a layout
@@ -536,6 +558,21 @@ bind it.
 
 An augmentation that **adds an export**, and a namespace carrying a value.
 Both are refused because node and bun refuse them too.
+
+An **`async` or generator body**, which is the one refusal here that is a gap
+rather than a compatibility answer. A coroutine's arguments travel in a frame
+that a spawner packs, and the two spawners that exist are written for a free
+function and for a class method; an extension's receiver is neither, so this
+is a third spawner rather than a flag. A body answering a promise it built
+itself works and is what `merge_global_promise.ts` writes.
+
+A **getter or setter**, for the reason a property is refused: a getter is a
+property read.
+
+One laxness rather than a refusal, and it goes the other way: `tsc` types
+`this` on `Number` as the wrapper object and this compiler has no wrapper type,
+so `this * 2` compiles here and is TS2362 there. `merge_global_number.ts`
+writes `this.valueOf() * 2`, which both accept.
 
 ### Class and interface, and module augmentation
 

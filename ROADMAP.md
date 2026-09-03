@@ -1613,6 +1613,25 @@ nothing either way. `"m" in X.prototype` and `"x" in globalThis` are answered
 from the resolved surface rather than the table alone, so a member the program
 declared two lines up reads as present.
 
+**A number crosses this boundary as a double, both ways.** Everywhere else the
+representation fixpoint settles a signature, and here it has no place to put
+the receiver: `this` is not a parameter of the declaration. `(21).twice()`
+printed `2.08e-322`, which is 42's bits. The closure ABI makes the same trade
+for the same reason and it costs a conversion either side of a numeric
+extension.
+
+**A default in the body narrows an optional in the declaration.**
+`tag(prefix?: string)` with `function (prefix = "#")` is a `string` inside the
+body, which is what an overload signature and its implementation already do;
+the two lists living in different files is the only new part.
+
+**An `async` or generator body is declared and not built**, and it is the one
+refusal in this area that is a gap rather than a compatibility answer. A
+coroutine's arguments travel in a frame a spawner packs, and the two spawners
+that exist are written for a free function and for a class method; an
+extension's receiver is neither. A body answering a promise it built itself
+works.
+
 **A property is not something an extension may add.** It would be a field in a
 layout already laid out. Swift's own extensions say the same in the same words:
 a computed property and never a stored one, and no override of what exists.

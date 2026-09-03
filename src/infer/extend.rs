@@ -377,6 +377,17 @@ impl<'a> Infer<'a> {
                     continue;
                 };
                 let Some(name) = super::field_name(&m.key) else { continue };
+                if m.kind != TSMethodSignatureKind::Method {
+                    self.err(
+                        m.span,
+                        format!(
+                            "`{iface}.{name}` is an accessor, and what a program may add to a \
+                             builtin surface is a method: a getter would be a property read, \
+                             which is a field in a layout that is already laid out"
+                        ),
+                    );
+                    continue;
+                }
                 if m.type_parameters.is_some() {
                     self.err(
                         m.span,
@@ -434,6 +445,29 @@ impl<'a> Infer<'a> {
             let Some(surface) = crate::api::extended_surface(&iface) else { continue };
             let key = (surface.to_string(), w.name.clone());
             let Some(decl) = self.ext_decls.get_mut(&key) else { continue };
+            // An `async` or generator body is a coroutine, and a coroutine's
+            // arguments travel in a frame that a spawner packs. The spawners
+            // that exist are written for a free function and for a class
+            // method, and an extension's receiver is neither: it is an
+            // arbitrary type in slot zero, so this would be a third spawner
+            // rather than a flag. Declared and not built, and named here
+            // rather than left to surface as a type error about the `Promise`
+            // the declaration wrapped.
+            if w.func.r#async || w.func.generator {
+                let what = if w.func.generator { "a generator" } else { "an `async` function" };
+                self.err(
+                    w.span,
+                    format!(
+                        "`{surface}.{}` is {what}, and an extension body is not built as a \
+                         coroutine yet: its receiver travels in slot zero of a frame and the \
+                         spawners that pack one are written for a free function and for a \
+                         class method. An ordinary body answering a promise it builds itself \
+                         is what works today",
+                        w.name
+                    ),
+                );
+                continue;
+            }
             if let Some(prev) = decl.body {
                 let there = self.graph.unit(prev.file).path.display().to_string();
                 self.err(
@@ -649,7 +683,23 @@ impl<'a> Infer<'a> {
         let save = self.file;
         self.file = decl_file;
         self.type_params.push(binds);
-        let ptypes = self.param_types(params);
+        let mut ptypes = self.param_types(params);
+        // `tag(prefix?: string)` declared, `function (prefix = "#")` written:
+        // the declaration says the caller may leave it out and the default
+        // says the body always has one, so inside the body it is a `string`.
+        // That is what an overload signature and its implementation already
+        // do, the implementation's own parameter list being what `collect_fns`
+        // reads there; here the two lists are in different files and this is
+        // the join. What the caller may pass is unchanged, and `min_args`
+        // still comes from the declaration.
+        for (i, p) in body.func.params.items.iter().enumerate() {
+            if p.initializer.is_some() {
+                if let Some(t) = ptypes.get_mut(i) {
+                    *t = t.inner().clone();
+                }
+            }
+        }
+        let ptypes = ptypes;
         let rty = match ret {
             Some(a) => self.resolve(&a.type_annotation),
             None => Ty::Void,
@@ -669,8 +719,24 @@ impl<'a> Infer<'a> {
                 ll_name: format!("@ts.{fkey}"),
                 params: ptypes,
                 ret: rty,
-                param_repr: vec![Repr::Int; count],
-                ret_repr: Repr::Int,
+                // A number crosses this boundary as a double, both ways.
+                //
+                // Everywhere else the representation fixpoint settles a
+                // signature, because it can see the body and every call at
+                // once. It can see both of these too, and the receiver is what
+                // it has no place to put: `this` is not a parameter of the
+                // declaration, so there is nothing in the signature for a
+                // receiver's representation to be recorded on, and a `number`
+                // receiver passed as an `i64` into a body holding it as a
+                // `double` is 21 read as 1.04e-322.
+                //
+                // The closure ABI already makes the same trade for the same
+                // reason, and this is the one boundary in the compiler with
+                // two halves in two files that no single pass owns. What it
+                // costs is a conversion either side of a numeric extension,
+                // which is what a callback costs today.
+                param_repr: vec![Repr::F64; count],
+                ret_repr: Repr::F64,
                 predicate: None,
             },
         );

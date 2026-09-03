@@ -2585,7 +2585,7 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        let (recv, ot, _) = receiver;
+        let (recv, ot, recv_repr) = receiver;
         let prop = prop.to_string();
         // A literal type is its primitive at run time, so the surface it calls
         // is the primitive's. `member_on` reads it the same way, and without
@@ -2627,6 +2627,18 @@ impl<'a> Builder<'a> {
         // class already is: there is no prototype object here to look one up
         // on, and the assignment that gave it a body emitted nothing.
         if let Some(sig) = self.a.extension(&base, &prop).cloned() {
+            // The receiver crosses as a double where it is a number, which is
+            // what the signature says and what the body was built for. It is
+            // the one operand `args_for` cannot coerce, `this` being no
+            // parameter of the declaration.
+            let recv = match recv_repr {
+                Repr::F64 => recv,
+                r => {
+                    let (rv, t, rr) =
+                        self.convert(RValue::Use(recv), base.clone(), r, &base, Repr::F64);
+                    self.materialise(rv, t, rr)
+                }
+            };
             let mut args = vec![recv];
             args.extend(self.args_for(c, &sig)?);
             self.pad_and_count(&mut args, &sig, c.arguments.len());
