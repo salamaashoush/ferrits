@@ -219,7 +219,10 @@ def read_source(target):
 
 _ARITY = re.compile(r"takes (\d+)(?:\.\.(\d+))? argument")
 _EXPECTED = re.compile(r"expected `([^`]+)`, found")
-_NEEDS_CB = re.compile(r"needs a callback|takes a callback")
+# Every way the compiler says it wanted a function where it got something
+# else. `Promise.try` says "takes a function", the iterator helpers say "needs
+# a callback", and a member that says neither is one this cannot rewrite.
+_NEEDS_CB = re.compile(r"needs a callback|takes a callback|takes a function|needs a function")
 
 
 def next_round(surface, error, tried):
@@ -252,10 +255,13 @@ def next_round(surface, error, tried):
                 out.append([w])
 
     if _NEEDS_CB.search(error):
-        cb = "(x: number) => x"
-        for base in tried:
-            out.append(list(base) + [cb])
-        out.append([cb])
+        # A nullary callback as well as a unary one: `Promise.try(f)` calls `f`
+        # with nothing, and a callback declared to take an argument it is never
+        # given is a different error from the one being answered here.
+        for cb in ("() => 1", "(x: number) => x"):
+            for base in tried:
+                out.append(list(base) + [cb])
+            out.append([cb])
 
     seen, uniq = set(), []
     for c in out:

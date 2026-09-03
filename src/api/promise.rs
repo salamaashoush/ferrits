@@ -22,7 +22,10 @@ members! {
         fn withResolvers() -> _ from with_resolvers_ty = Lower::Custom(crate::build::lower::promise::statik);
         // ES2025, and the one addition that is a wrapper rather than a new
         // shape: it runs its callback now and catches a synchronous throw.
-        fn try(Str) -> Str = Lower::Todo;
+        //
+        // `rest` because the arguments after the callback are handed to it,
+        // and a parameter list cannot say "whatever that function takes".
+        rest try(_) -> _ from try_ty = Lower::Custom(crate::build::lower::promise::statik);
     }
 
     "Promise.prototype" {
@@ -30,6 +33,27 @@ members! {
         fn catch(Str) -> Str = Lower::Custom(crate::build::lower::promise::reaction);
         fn finally(Str) -> Str = Lower::Custom(crate::build::lower::promise::reaction);
     }
+}
+
+/// What `Promise.try(f)` answers, which is what `f` answers wrapped once.
+///
+/// Once and not twice: a callback that already answers a promise has its own
+/// returned, which is what makes `Promise.try(async () => 5)` a
+/// `Promise<number>` rather than a promise of a promise. That is also the
+/// behaviour, not just the type: an `async` callback that throws rejects its
+/// own promise rather than throwing synchronously, and that promise is the
+/// answer.
+fn try_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(first) = r.args().first() else {
+        return Err("`Promise.try` needs a function".into());
+    };
+    let Ty::Fn(f) = first.inner() else {
+        return Err(format!("`Promise.try` takes a function, not a `{first}`"));
+    };
+    Ok(match f.ret.inner() {
+        Ty::Promise(_) => f.ret.clone(),
+        other => Ty::Promise(Box::new(other.clone())),
+    })
 }
 
 /// The value an array of promises holds, or the message saying the argument

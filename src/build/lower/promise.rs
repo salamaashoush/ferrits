@@ -920,6 +920,88 @@ impl<'a> Builder<'a> {
                         ),
                     }
                 }
+                // `Promise.try(f, ...args)`: run `f` now, answer a promise
+                // of what it returned, and answer a rejected one where it
+                // threw. The synchronous throw is the whole point of the
+                // member, so the call sits in a region whose unwind edge goes
+                // to the arm below rather than out of this function.
+                "try" => {
+                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
+                    else {
+                        return err(self.file, span, "`Promise.try` takes a function");
+                    };
+                    let (frv, ft, fr) = self.expr(e)?;
+                    let Ty::Fn(sig) = ft.inner().clone() else {
+                        return err(
+                            self.file,
+                            span,
+                            format!("`Promise.try` takes a function, not a `{ft}`"),
+                        );
+                    };
+                    let cb = self.materialise(frv, ft, fr);
+                    // Everything after the callback is the callback's, checked
+                    // against what it declared rather than against a parameter
+                    // list here, which could not say "whatever that takes".
+                    let mut args = Vec::new();
+                    for (i, a) in c.arguments.iter().enumerate().skip(1) {
+                        let Some(e) = a.as_expression() else {
+                            return err(self.file, span, "`Promise.try` takes no spread");
+                        };
+                        let want = sig.params.get(i - 1).cloned().unwrap_or(Ty::Unknown);
+                        let (rv, t, r) = self.expr_as(e, &want, Repr::F64)?;
+                        args.push(self.materialise(rv, t, r));
+                    }
+                    let ret = sig.ret.clone();
+                    let body_b = self.fresh();
+                    let catch_b = self.fresh();
+                    let join = self.fresh();
+                    // The pad stops the exception rather than passing it on,
+                    // which is what a `catch` means and what keeps the
+                    // unwinder from walking past this frame to an outer one.
+                    self.body.blocks[catch_b as usize].catches = true;
+                    let out = self.temp(ty.clone(), repr);
+                    self.terminate(Term::Goto(body_b));
+
+                    self.start(body_b);
+                    self.unwind.push(catch_b);
+                    let rv = self.indirect_call(
+                        Callee::Closure(cb),
+                        args,
+                        ret.clone(),
+                        Repr::F64,
+                    );
+                    let v = self.into_temp(rv, ret.clone(), Repr::F64);
+                    self.unwind.pop();
+                    // A callback that already answers a promise has its own
+                    // returned rather than a second one wrapped round it. That
+                    // is the behaviour as well as the type: an `async`
+                    // callback that throws rejects its own promise rather than
+                    // throwing here, and that promise is the answer.
+                    let made = if matches!(ret.inner(), Ty::Promise(_)) {
+                        RValue::Use(v)
+                    } else {
+                        self.resolved_promise(v, ret, Repr::F64, ty.clone(), repr)
+                    };
+                    self.emit(StmtKind::Assign(Place::Local(out), made));
+                    self.terminate(Term::Goto(join));
+
+                    // What was thrown is in flight with its counting
+                    // operations beside it, and this catch cannot name its
+                    // type: a `throw` site knows what it threw and this does
+                    // not, which is why the runtime takes the pair.
+                    self.start(catch_b);
+                    let rej = self.rt_call(
+                        "ts_promise_reject_current",
+                        vec![],
+                        ty.clone(),
+                        repr,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(out), rej));
+                    self.terminate(Term::Goto(join));
+
+                    self.start(join);
+                    RValue::Use(Operand::Copy(Place::Local(out)))
+                }
                 "reject" => {
                     let Some(e) =
                         c.arguments.first().and_then(|a| a.as_expression())

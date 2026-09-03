@@ -13,11 +13,11 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **291** built
-- **124** declared and refused by name
+- **296** built
+- **123** declared and refused by name
 - **157** refused, and not in the API table at all
 - **199** on a type that does not exist here
-- **37** known to the checker, no probe could call them
+- **33** known to the checker, no probe could call them
 - 808 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -185,12 +185,10 @@ is not there yet, with the sentence the compiler answers with.
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
 - `fromAsync` declared — `Array.fromAsync` is declared and not built yet
 
-### Array.prototype — 34 built, 0 declared, 2 undeclared, 2 no type, 2 unclear
+### Array.prototype — 36 built, 0 declared, 2 undeclared, 2 no type, 0 unclear
 
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.unscopables)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `flatMap` unclear — `flatMap` needs a callback
-- `map` unclear — `map` needs a callback
 - `toLocaleString` undeclared — `number[]` has no method `toLocaleString`
 - `toString` undeclared — `number[]` has no method `toString`
 
@@ -386,16 +384,14 @@ is not there yet, with the sentence the compiler answers with.
 - `zip` declared — `Iterator.zip` is declared and not built yet
 - `zipKeyed` declared — `Iterator.zipKeyed` is declared and not built yet
 
-### Iterator.prototype — 9 built, 0 declared, 4 undeclared, 3 no type, 2 unclear
+### Iterator.prototype — 11 built, 0 declared, 4 undeclared, 3 no type, 0 unclear
 
 - `Symbol(Symbol.dispose)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `chunks` undeclared — `IterableIterator<number>` has no method `chunks`
-- `flatMap` unclear — `flatMap` needs a callback
 - `includes` undeclared — `IterableIterator<number>` has no method `includes`
 - `join` undeclared — `IterableIterator<number>` has no method `join`
-- `map` unclear — `map` needs a callback
 - `windows` undeclared — `IterableIterator<number>` has no method `windows`
 
 ### JSON — 2 built, 2 declared, 0 undeclared, 0 no type, 1 unclear
@@ -459,10 +455,9 @@ is not there yet, with the sentence the compiler answers with.
 - `toString` undeclared — `{ a: number }` has no method `toString`
 - `valueOf` undeclared — `{ a: number }` has no method `valueOf`
 
-### Promise — 6 built, 1 declared, 0 undeclared, 0 no type, 2 unclear
+### Promise — 7 built, 0 declared, 0 undeclared, 0 no type, 2 unclear
 
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
-- `try` declared — `Promise.try` is declared and not built yet
 - `withResolvers` unclear — `Promise.withResolvers` needs its value type written out, as in `Promise.withResolvers<number>()`: there is no argument to infer it from
 
 ### Promise.prototype — 2 built, 0 declared, 0 undeclared, 1 no type, 1 unclear

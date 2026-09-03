@@ -25,6 +25,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_promise_take_value", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_take_error", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_rejected", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The same, for a catch that cannot name what it caught. `Promise.try` is
+    // the only caller and takes the reference the throw handed over.
+    rt("ts_promise_reject_current", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_race", "ptr", &["ptr", "ptr"], Flag::LOOP),
     // The body runs synchronously up to its first `await`, so spawning enters
     // it and anything it throws comes back out here.

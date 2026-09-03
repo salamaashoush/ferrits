@@ -1664,6 +1664,26 @@ TsPromise *ts_promise_rejected(void *err, const TsElemOps *err_ops) {
   return p;
 }
 
+// The same, for a rejection nobody named.
+//
+// `Promise.try` runs its callback now and catches a synchronous throw, and at
+// that point what was thrown is in `tsi_exc` with its counting operations
+// beside it. The compiler cannot name its type: a `throw` site knows what it
+// threw and this catch does not, which is the same reason `ts_discard_exc`
+// exists. So the pair travels the way it does through every other throw.
+//
+// The reference is let go here because `ts_promise_rejected` takes its own and
+// the throw handed this one over, exactly as a bare `catch` hands one over.
+TsPromise *ts_promise_reject_current(void) {
+  void *v = tsi_exc;
+  const TsElemOps *ops = tsi_exc_ops;
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  TsPromise *p = ts_promise_rejected(v, ops);
+  if (v && ops && ops->drop) ops->drop(v);
+  return p;
+}
+
 // `Promise.race`: the first to settle, however it settles. Driving the loop
 // here is the same re-entrant pump `Promise.all` uses: whatever is running is
 // not on the ready queue, so nothing can re-enter it.
