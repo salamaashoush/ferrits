@@ -170,11 +170,19 @@ program() {
   cp "$ts" "$d/p.ts"
   cp "$mjs" "$d/p.mjs"
   (cd "$d" && node p.mjs) > "$d/theirs" 2>&1
-  # The same three builds `addon.ts` gets, because a promise settled from a
+  # `--rc-check` as well as `--release`, because a promise settled from a
   # thread this program does not own is where a handle can be released twice
   # and neither `cargo build` nor a release run has an opinion about that.
+  #
+  # Not `--sanitize`. LeakSanitizer over a published addon reports the addon's
+  # own allocations, which this project neither made nor can free:
+  # `oxc-parser` leaks between two and seventeen of its own objects depending
+  # on the run, entirely inside `parser.linux-x64-gnu.node`. `addon.ts` is
+  # where `--sanitize` earns its place, over an addon this repository builds,
+  # and `Rect.edges` is there so that the one path it used to miss, a member
+  # read answering an array, is covered.
   local mode
-  for mode in "--release" "--rc-check" "--sanitize"; do
+  for mode in "--release" "--rc-check"; do
     if ! ./target/release/tsllvm $mode "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
       echo "FAIL  $name did not compile $mode"; sed -n 1,3p "$d/err"; return 1
     fi

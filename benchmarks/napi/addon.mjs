@@ -57,3 +57,4 @@ const one = either(true);
 console.log(typeof one === "string" ? one.length : one);
 const two = either(false);
 console.log(typeof two === "string" ? two.length : two);
+console.log(box.edges.length, box.edges.join("x"));

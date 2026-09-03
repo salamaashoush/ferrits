@@ -697,10 +697,13 @@ established what fraction of a real package's declarations a program reaches.
 
 ## How to know it worked
 
-- `./benchmarks/napi/verify.sh` is the gate: eighteen lines, all of which have
+- `./benchmarks/napi/verify.sh` is the gate: fifteen lines, all of which have
   to say `ok`. `addon.ts` against node's own answer under `--release`,
-  `--rc-check` and `--sanitize`; `swc`, `oxc` and `rspack` as whole programs the
-  same three ways; three refusals and the family lookup. It builds the addon
+  `--rc-check` and `--sanitize`; `swc`, `oxc` and `rspack` as whole programs
+  under the first two; three refusals and the family lookup. Not the third for
+  those: LeakSanitizer over a published addon reports the addon's own
+  allocations, and `oxc-parser` leaks between two and seventeen objects of its
+  own depending on the run. It builds the addon
   with plain clang and needs node's headers. A `skip` means the package is not
   in the bun cache on this machine and is not a failure.
 - `./benchmarks/napi/run.sh` prints 5, which is the C harness rather than the
@@ -712,7 +715,7 @@ established what fraction of a real package's declarations a program reaches.
 `just abi` holds the helper table against the two runtime units; the 49
 refusals and the `napi_*` surface are outside it by name, and the addon is what
 holds those instead. `just rc` and `just sanitize` are the ones that matter
-here, and running the published programs under them rather than under
+here, and running the published programs under `--rc-check` rather than under
 `--release` alone is what found the two counting bugs above: a handle owns a
 count, a scope releases a run of them, and neither is a question `cargo build`
 has an opinion about.

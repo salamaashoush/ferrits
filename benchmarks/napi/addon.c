@@ -162,6 +162,23 @@ static napi_value rect_scaled(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// An accessor answering an array, which is the shape `oxc-parser`'s
+// `ParseResult.errors` has: what a member read builds goes through the MIR
+// rather than through a wrapper, and it is the one path there.
+static napi_value rect_edges(napi_env env, napi_callback_info info) {
+  Rect *r = rect_of(env, info, NULL, NULL);
+  napi_value out;
+  napi_create_array(env, &out);
+  for (uint32_t i = 0; i < 2; i++) {
+    char buf[32];
+    snprintf(buf, sizeof buf, "%g", i == 0 ? r->w : r->h);
+    napi_value s;
+    napi_create_string_utf8(env, buf, NAPI_AUTO_LENGTH, &s);
+    napi_set_element(env, out, i, s);
+  }
+  return out;
+}
+
 static napi_value rect_named(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
@@ -493,11 +510,12 @@ NAPI_MODULE_INIT() {
   napi_property_descriptor members[] = {
     { "area", NULL, NULL, rect_area, NULL, NULL, napi_default, NULL },
     { "label", NULL, NULL, rect_label, NULL, NULL, napi_default, NULL },
+    { "edges", NULL, NULL, rect_edges, NULL, NULL, napi_default, NULL },
     { "scaled", NULL, rect_scaled, NULL, NULL, NULL, napi_default, NULL },
     { "nameOf", NULL, rect_named, NULL, NULL, NULL, napi_default, NULL },
   };
   napi_value cls;
-  napi_define_class(env, "Rect", NAPI_AUTO_LENGTH, rect_ctor, NULL, 4, members, &cls);
+  napi_define_class(env, "Rect", NAPI_AUTO_LENGTH, rect_ctor, NULL, 5, members, &cls);
   napi_set_named_property(env, exports, "Rect", cls);
   return exports;
 }

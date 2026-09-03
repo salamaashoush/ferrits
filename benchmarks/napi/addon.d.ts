@@ -15,6 +15,7 @@ export declare class Rect {
   constructor(w: number, h: number)
   get area(): number
   get label(): string
+  get edges(): Array<string>
   scaled(k: number): number
   nameOf(prefix: string): string
 }
