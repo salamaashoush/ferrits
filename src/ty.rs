@@ -263,6 +263,24 @@ pub enum Ty {
     /// asked of a deflater and an inflater is the same list, and which one it
     /// is, is settled by the call that made it.
     Zlib,
+    /// An open shared library. `dlclose` is what letting go of the last
+    /// reference does, so a symbol resolved out of one cannot outlive the
+    /// image it points into.
+    Library,
+    /// A C function reached through `dlopen`, carrying its C signature.
+    ///
+    /// The signature and not a `Ty::Fn`, because `int32` and `float64` are
+    /// both `number` in TypeScript and the two are not the same instruction.
+    /// It is what makes `node:ffi` here cost nothing at run time: node builds
+    /// every call through libffi's generic path and measures 15.19 ns against
+    /// a C `dlsym` loop's 1.28, and everything that pays for is a signature
+    /// this compiler already read.
+    ///
+    /// A signature the compiler cannot read, one built at run time or fetched
+    /// through a computed key, is a compile error naming it. That refusal is
+    /// what makes the rest of this safe; the alternative would be a cif built
+    /// at run time, which is what was measured and rejected.
+    Foreign(Box<ForeignSig>),
     /// `DatabaseSync`: one sqlite connection, opened by a constructor and
     /// belonging to the thread that opened it.
     Database,
@@ -1238,6 +1256,8 @@ impl Ty {
             | Ty::Union(_)
             | Ty::Sum(_)
             | Ty::Database
+            | Ty::Library
+            | Ty::Foreign(_)
             | Ty::Unknown
             | Ty::Described
             | Ty::Regex
@@ -1493,6 +1513,11 @@ impl std::fmt::Display for Ty {
             Ty::KeyObject => f.write_str("KeyObject"),
             Ty::Zlib => f.write_str("Zlib"),
             Ty::Database => f.write_str("DatabaseSync"),
+            Ty::Library => f.write_str("DynamicLibrary"),
+            Ty::Foreign(sig) => {
+                let ps: Vec<&str> = sig.params.iter().map(|p| p.name()).collect();
+                write!(f, "({}) => {}", ps.join(", "), sig.ret.name())
+            }
             Ty::Statement(_) => f.write_str("StatementSync"),
             Ty::ClientRequest => f.write_str("http.ClientRequest"),
             Ty::Http2Session => f.write_str("ClientHttp2Session"),
@@ -1585,6 +1610,126 @@ const fn b(
     Builtin { ty, surface, counts, elem_ops }
 }
 
+/// A C function's signature, as `node:ffi` spells it.
+///
+/// The names are node's own type strings, and which of them a value is decides
+/// the instruction rather than the type: `int32` and `float64` are both
+/// `number` to the checker.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct ForeignSig {
+    pub params: Vec<CType>,
+    pub ret: CType,
+    /// The symbol, for the error that names it and for the IR comment.
+    pub symbol: String,
+}
+
+/// The C types `node:ffi` names. Node's spellings and its aliases both map
+/// here, `i32` and `int32` being one type under two names.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum CType {
+    Void,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
+    /// `bool`, which node marshals as a `uint8` and which rejects `true` and
+    /// `false`: what crosses is the number.
+    Bool,
+    /// An address. A program has nothing to do with one but a signature may
+    /// name it, and what crosses is a `bigint`.
+    Pointer,
+}
+
+impl CType {
+    /// The name node gives it, for an error and for the IR.
+    pub fn name(self) -> &'static str {
+        match self {
+            CType::Void => "void",
+            CType::I8 => "int8",
+            CType::U8 => "uint8",
+            CType::I16 => "int16",
+            CType::U16 => "uint16",
+            CType::I32 => "int32",
+            CType::U32 => "uint32",
+            CType::I64 => "int64",
+            CType::U64 => "uint64",
+            CType::F32 => "float32",
+            CType::F64 => "float64",
+            CType::Bool => "bool",
+            CType::Pointer => "pointer",
+        }
+    }
+
+    /// Every spelling node accepts, which is the full name and its alias.
+    pub fn parse(name: &str) -> Option<CType> {
+        Some(match name {
+            "void" => CType::Void,
+            "int8" | "i8" | "char" => CType::I8,
+            "uint8" | "u8" => CType::U8,
+            "int16" | "i16" => CType::I16,
+            "uint16" | "u16" => CType::U16,
+            "int32" | "i32" => CType::I32,
+            "uint32" | "u32" => CType::U32,
+            "int64" | "i64" => CType::I64,
+            "uint64" | "u64" => CType::U64,
+            "float32" | "f32" | "float" => CType::F32,
+            "float64" | "f64" | "double" => CType::F64,
+            "bool" => CType::Bool,
+            "pointer" | "ptr" => CType::Pointer,
+            _ => return None,
+        })
+    }
+
+    /// The LLVM type it crosses as.
+    pub fn llvm(self) -> &'static str {
+        match self {
+            CType::Void => "void",
+            CType::I8 | CType::U8 | CType::Bool => "i8",
+            CType::I16 | CType::U16 => "i16",
+            CType::I32 | CType::U32 => "i32",
+            CType::I64 | CType::U64 | CType::Pointer => "i64",
+            CType::F32 => "float",
+            CType::F64 => "double",
+        }
+    }
+
+    /// Which machine form a value of it is held in here.
+    ///
+    /// It matters more than it looks. An accumulator over an `int32` return
+    /// held as a double cannot live in a register across the call, x86-64
+    /// having no callee-saved xmm register, so the loop spills and reloads it
+    /// every iteration and pays a `cvtsi2sd` besides: 3.72 ns a call against
+    /// the C loop's 1.27, for a call that is otherwise the same instruction.
+    /// Answering `Int` for the integer widths is what closes that.
+    pub fn repr(self) -> Repr {
+        match self {
+            CType::F32 | CType::F64 => Repr::F64,
+            _ => Repr::Int,
+        }
+    }
+
+    /// What TypeScript calls a value of it.
+    ///
+    /// The two 64-bit integer widths are `bigint` and every other integer is a
+    /// `number`, which is node's own rule and not a choice here: a `long`
+    /// answers `42n` there.
+    pub fn ts(self) -> Ty {
+        match self {
+            CType::Void => Ty::Void,
+            CType::I64 | CType::U64 | CType::Pointer => Ty::BigInt,
+            CType::Bool => Ty::Bool,
+            _ => Ty::Num,
+        }
+    }
+}
+
+
 pub static BUILTINS: &[Builtin] = &[
     b(Ty::Console, Some("Console.prototype"), ("ts_console_dup", "ts_console_drop"), "@ts_elem_console"),
     b(Ty::Stdio, Some("WriteStream.prototype"), ("ts_stdio_dup", "ts_stdio_drop"), "@ts_elem_stdio"),
@@ -1667,6 +1812,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
     b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
     b(Ty::Database, Some("DatabaseSync.prototype"), ("ts_sqlite_db_dup", "ts_sqlite_db_drop"), "@ts_elem_sqlite_db"),
+    b(Ty::Library, Some("DynamicLibrary.prototype"), ("ts_ffi_dup", "ts_ffi_drop"), "@ts_elem_library"),
     b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),
     b(Ty::Http2Session, Some("ClientHttp2Session.prototype"), ("ts_http2_dup", "ts_http2_drop"), "@ts_elem_http2"),
     b(Ty::Http2Server, Some("Http2SecureServer.prototype"), ("ts_http2_server_dup", "ts_http2_server_drop"), "@ts_elem_http2srv"),

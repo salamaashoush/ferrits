@@ -955,6 +955,15 @@ impl<'a> Builder<'a> {
             let rv = self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
             return Ok((rv, f.ret.clone(), Repr::F64));
         }
+        // A C function, reached the same way and lowered to one `call` with the
+        // C types its signature named. The address is a field read like any
+        // other; what is not like any other is that the types on the call are
+        // the signature's rather than the arguments'.
+        if let Ty::Foreign(sig) = self.node_ty(c.callee.node_id()).inner().clone() {
+            let (rv, t, r) = self.expr(&c.callee)?;
+            let ptr = self.materialise(rv, t, r);
+            return crate::build::lower::ffi::call(self, c, ptr, &sig, c.span);
+        }
         err(self.file, c.span, "this call form is not supported yet in the MIR builder")
     }
 
@@ -2784,6 +2793,26 @@ impl<'a> Builder<'a> {
         }
         if let Some(rv) = self.call_field(&recv, base.clone(), &prop, c, &ty, repr)? {
             return Ok((rv, ty, repr));
+        }
+        // A field holding a C function, which is what `dlopen` puts in the
+        // record it answers. It is not a method and not a closure: the
+        // signature is the field's own type, so the load is an ordinary field
+        // read and the call is one instruction with the C types on it.
+        if let Ty::Shape(i) = base.inner() {
+            let sig = self
+                .a
+                .shapes
+                .get(*i as usize)
+                .and_then(|sh| sh.field(&prop))
+                .and_then(|(_, f)| match f.ty.inner() {
+                    Ty::Foreign(sig) => Some(sig.clone()),
+                    _ => None,
+                });
+            if let Some(sig) = sig {
+                let (rv, t, r) = self.expr(&c.callee)?;
+                let ptr = self.materialise(rv, t, r);
+                return crate::build::lower::ffi::call(self, c, ptr, &sig, m_span);
+            }
         }
         err(self.file, m_span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
     }

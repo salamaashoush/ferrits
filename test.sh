@@ -69,7 +69,12 @@ probe_node() {
 
 if [ -z "${ENGINE:-}" ]; then
   probe_node || exit 1
-  ENGINE="$NODE --no-warnings $NODE_TS"
+  # `--experimental-ffi` unconditionally, and not only for the programs that
+  # use it. It is what `node:ffi` needs there, `--no-warnings` is what takes
+  # off the ExperimentalWarning it prints, and passing it always is what keeps
+  # `isBuiltin("node:ffi")` one answer across every program rather than one
+  # that depends on which flags this file happened to pass.
+  ENGINE="$NODE --no-warnings --experimental-ffi $NODE_TS"
 fi
 OPT=$(command -v opt || echo /opt/homebrew/opt/llvm/bin/opt)
 

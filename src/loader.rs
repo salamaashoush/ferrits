@@ -1154,8 +1154,12 @@ impl<'a> Loader<'a> {
 }
 
 /// `node:fs` and `fs` name the same module; anything else is not one we have.
+///
+/// The specifier form, so a prefix-only name is answered only when the program
+/// wrote the prefix: this is the one place that question is about what was
+/// written rather than about a module the compiler already resolved.
 fn builtin(spec: &str) -> Option<&'static str> {
-    crate::api::normalise(spec)
+    crate::api::normalise_specifier(spec)
 }
 
 // --------------------------------------------------------------- top level

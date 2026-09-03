@@ -179,6 +179,10 @@ if [ -n "$NODE" ]; then
 fi
 [ ${#engines[@]} -eq 0 ] && { echo "no JS engine available" >&2; exit 1; }
 
+# A program that imports `node:ffi`. bun has none at all and answers
+# `ERR_UNKNOWN_BUILTIN_MODULE`, so there is nothing there to compare against.
+uses_ffi() { grep -q '"node:ffi"' "$1"; }
+
 # Under the same wall-clock limit the compiled program runs under. An engine
 # was outside it, so a program that hangs there hung this suite rather than
 # failing it: no output, no message, and a `just ready` that never returns.
@@ -186,7 +190,11 @@ fi
 run_engine() { # <engine> <file> <stdin>
   case $1 in
     bun) with_timeout bun "$2" 2>&1 < "$3" ;;
-    node) with_timeout "$NODE" --no-warnings $NODE_TS "$2" 2>&1 < "$3" ;;
+    # `--experimental-ffi` unconditionally, for the reason `test.sh` gives:
+    # `--no-warnings` takes off the ExperimentalWarning it would print, and one
+    # set of flags is one answer to `isBuiltin("node:ffi")` across every
+    # program rather than an answer that depends on which file is running.
+    node) with_timeout "$NODE" --no-warnings --experimental-ffi $NODE_TS "$2" 2>&1 < "$3" ;;
   esac
 }
 
@@ -280,6 +288,13 @@ one() {
     lacks=$(sed -n "s|^// engine-lacks: *$e  *||p" "$f" | head -1)
     if [ -n "$lacks" ]; then
       note="$note, $e has no $lacks"
+      continue
+    fi
+    # bun has no `node:ffi` at all, so there is no answer of its own to compare
+    # against. Skipped by name rather than declared as a divergence, which
+    # would go on being declared after bun grew one.
+    if [ "$e" = bun ] && uses_ffi "$ef"; then
+      note="$note, bun has no \`node:ffi\`"
       continue
     fi
     compared+=("$e")

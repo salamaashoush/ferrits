@@ -93,6 +93,7 @@ pub mod crypto;
 pub mod date;
 pub mod error;
 pub mod event;
+pub mod ffi;
 pub mod fs;
 pub mod globals;
 pub mod group;

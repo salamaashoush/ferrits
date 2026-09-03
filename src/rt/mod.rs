@@ -157,6 +157,7 @@ mod dgram;
 mod diagnostics;
 mod dns;
 mod event;
+mod ffi;
 mod fs;
 mod gfx;
 mod http;
@@ -209,6 +210,7 @@ static TABLES: &[&[Rt]] = &[
     diagnostics::MEMBERS,
     dns::MEMBERS,
     event::MEMBERS,
+    ffi::MEMBERS,
     fs::MEMBERS,
     http::MEMBERS,
     http2::MEMBERS,

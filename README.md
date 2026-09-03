@@ -462,6 +462,22 @@ the pieces a first example needed:
   A statement this compiler cannot read the columns of is a compile error
   naming what to write instead, rather than the same members over a hash
   table.
+- **`node:ffi`**, where the same argument is one instruction. A signature
+  written out at `dlopen` is known before the program runs, so a foreign call
+  is an LLVM `call` with the C types on it; node reads the same signature
+  through libffi at every call. A hundred million calls of
+  `int addi(int, int)`, ns per call:
+
+  ```
+      C, through a dlsym pointer     0.89
+      tsllvm                         1.25
+      bun:ffi                        2.14
+      node:ffi                      17.61
+  ```
+
+  The loop is the eight instructions the C loop is, and `perf` counts the same
+  billion of them. A signature this compiler cannot read is a compile error
+  naming it, which is what makes that safe: there is no cif to fall back to.
 
 ## The terminal
 

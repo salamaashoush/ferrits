@@ -126,6 +126,7 @@ enum {
   TS_OBJ_STATWATCHER = 0x80,
   TS_OBJ_SQLITE_DB = 0x81,
   TS_OBJ_SQLITE_STMT = 0x82,
+  TS_OBJ_LIBRARY = 0x83,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

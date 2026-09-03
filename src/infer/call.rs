@@ -141,6 +141,132 @@ impl<'a> Infer<'a> {
     /// replacer is a function or a list of names, and neither is built: what
     /// goes there is `null`, which is what a program writes anyway to reach
     /// the third argument.
+    /// A call to a C function, checked against the C signature rather than
+    /// against a `Ty::Fn`.
+    ///
+    /// It has to be the signature: `int32` and `float64` are both `number`
+    /// here, and which of the two a parameter is decides the instruction. What
+    /// the checker holds is the TypeScript type each C type crosses as, which
+    /// is `bigint` for the two 64-bit widths and for a pointer, and `number`
+    /// for everything else. That is node's own rule and not a choice here.
+    fn tc_foreign_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        sig: &crate::ty::ForeignSig,
+        span: Span,
+    ) -> Ty {
+        if c.arguments.len() != sig.params.len() {
+            self.err(
+                span,
+                format!(
+                    "`{}` takes {} argument(s) and was given {}",
+                    sig.symbol,
+                    sig.params.len(),
+                    c.arguments.len()
+                ),
+            );
+        }
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else {
+                self.err(span, format!("`{}` takes values, not a spread", sig.symbol));
+                continue;
+            };
+            let Some(ct) = sig.params.get(i) else {
+                self.tc_expr(e, None);
+                continue;
+            };
+            let want = ct.ts();
+            let got = self.tc_expr(e, Some(&want));
+            if !got.assignable_to(&want) {
+                self.err(
+                    e.span(),
+                    format!(
+                        "`{}` takes a `{}` at position {i}, which crosses as a {}, and \
+                         this is a {}",
+                        sig.symbol,
+                        ct.name(),
+                        self.a.show(&want),
+                        self.a.show(&got)
+                    ),
+                );
+            }
+        }
+        sig.ret.ts()
+    }
+
+    /// `dlopen(path, definitions)`, whose result is the definitions.
+    ///
+    /// `{ lib, functions }`, where `functions` is a record with one field per
+    /// symbol the call named and each field's type is that symbol's C
+    /// signature. Neither the field names nor the field types are anything a
+    /// `'static` table could spell, which is why this is an arm rather than a
+    /// line, and it is the same shape `new DatabaseSync` takes one file over.
+    ///
+    /// Reading the literal here is the whole of what `node:ffi` costs. A
+    /// signature this cannot read is a compile error naming it: node builds
+    /// one through libffi at every call instead and measures 15.19 ns against
+    /// a C `dlsym` loop's 1.28, and there is nothing here to fall back to.
+    fn tc_ffi_dlopen(&mut self, c: &'a CallExpression<'a>, span: Span) -> Ty {
+        match c.arguments.first().and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                // `null` and not `undefined`. Node's own signature is
+                // `string | null`, and a path read off `process.argv` without
+                // being narrowed first is the shape that would otherwise
+                // reach `dlopen` as a null pointer and open the running image
+                // by accident.
+                let ok = matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Null)
+                    && !got.nullish().is_some_and(|n| n.undef);
+                if !ok {
+                    self.err(
+                        e.span(),
+                        format!(
+                            "`dlopen` takes a path or `null` for this image; this is a {}",
+                            self.a.show(&got)
+                        ),
+                    );
+                }
+            }
+            None => self.err(span, "`dlopen` needs a path, or `null` for this image"),
+        }
+        let Some(defs) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+            self.err(
+                span,
+                "`dlopen` here needs its definitions at the call: the signatures are \
+                 what make a foreign call one instruction, and a handle with none \
+                 has nothing to resolve",
+            );
+            return Ty::Error;
+        };
+        if c.arguments.len() > 2 {
+            self.err(span, "`dlopen` takes a path and its definitions");
+        }
+        let sigs = match crate::api::ffi::definitions(defs) {
+            Ok(s) => s,
+            Err(why) => {
+                self.err(defs.span(), why);
+                return Ty::Error;
+            }
+        };
+        if sigs.is_empty() {
+            self.err(defs.span(), "`dlopen` here needs at least one symbol to resolve");
+            return Ty::Error;
+        }
+        let fields = sigs
+            .into_iter()
+            .map(|s| Field {
+                name: s.symbol.clone(),
+                ty: Ty::Foreign(Box::new(s)),
+                repr: Repr::F64,
+            })
+            .collect();
+        let functions = Ty::Shape(self.intern_shape(fields));
+        Ty::Shape(self.intern_shape(vec![
+            Field { name: "lib".into(), ty: Ty::Library, repr: Repr::F64 },
+            Field { name: "functions".into(), ty: functions, repr: Repr::F64 },
+        ]))
+    }
+
     fn json_stringify(&mut self, c: &'a CallExpression<'a>, span: Span) -> Ty {
         let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
             self.err(span, "`JSON.stringify` needs a value");
@@ -3052,6 +3178,10 @@ impl<'a> Infer<'a> {
                     // table: this checks the argument is a type the walk can
                     // write, and `build.rs` emits the walk.
                     "JSON" if prop == "stringify" => return self.json_stringify(c, m.span),
+                    // The same reading `import { dlopen }` reaches, under the
+                    // other spelling. What it answers is a record of the
+                    // symbols the call wrote, which no signature can describe.
+                    "ffi" if prop == "dlopen" => return self.tc_ffi_dlopen(c, m.span),
                     // The members whose whole job is a counter or a label
                     // table come off the table like any other; only the ones
                     // that print their arguments are checked here, because
@@ -3986,6 +4116,13 @@ impl<'a> Infer<'a> {
                 return if make_opt { sg.ret.opt() } else { sg.ret };
             }
 
+            // A field holding a C function, which `dlopen` is what puts there.
+            // It is not a method and not a closure: the signature travels on
+            // the field's own type, so this is the one call form whose
+            // parameter types are C's rather than TypeScript's.
+            if let Some(sig) = self.foreign_field(&recv, &prop) {
+                return self.tc_foreign_call(c, &sig, c.span);
+            }
             // A field holding a function is callable through the property that
             // names it. It is not a method: there is no receiver, and the call
             // goes through the closure the field holds.
@@ -4070,6 +4207,9 @@ impl<'a> Infer<'a> {
                     if module == "net" && (member == "connect" || member == "createConnection") {
                         self.tc_port_host_callback(c, c.span, &member);
                         return Ty::NetSocket;
+                    }
+                    if module == "ffi" && member == "dlopen" {
+                        return self.tc_ffi_dlopen(c, c.span);
                     }
                     // A member the table declares and does not build. This
                     // path read the signature alone, so a refusal reached
@@ -4256,6 +4396,13 @@ impl<'a> Infer<'a> {
             // `Symbol` was not a value and then that a `never` cannot be
             // thrown, and only the first was the program's.
             return callee.inner().clone();
+        }
+        // A C function, whose signature travels on the value: what it takes
+        // and what it answers are the C types the `dlopen` named, and `int32`
+        // and `float64` are both `number` here, so the check is against those
+        // rather than against a `Ty::Fn` that could not tell them apart.
+        if let Ty::Foreign(sig) = callee.inner().clone() {
+            return self.tc_foreign_call(c, &sig, c.span);
         }
         let Ty::Fn(ft) = callee.inner().clone() else {
             if *callee.inner() != Ty::Error {

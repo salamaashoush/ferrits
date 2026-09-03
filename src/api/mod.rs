@@ -532,6 +532,7 @@ macro_rules! t {
     ($r:expr, KeyObject) => { Ty::KeyObject };
     ($r:expr, Zlib) => { Ty::Zlib };
     ($r:expr, Database) => { Ty::Database };
+    ($r:expr, Library) => { Ty::Library };
     // What the receiver answers a row of. A statement carries its row type, so
     // one line of table serves both the laid-out row and node's own record.
     ($r:expr, Row) => { crate::api::sqlite::row_ty($r) };
@@ -764,6 +765,7 @@ mod diagnostics_channel;
 mod dns;
 mod error;
 pub mod event;
+pub mod ffi;
 mod webevent;
 mod events;
 mod filehandle;
@@ -845,6 +847,7 @@ static TABLES: &[&[Member]] = &[
     diagnostics_channel::MEMBERS,
     dns::MEMBERS,
     error::MEMBERS,
+    ffi::MEMBERS,
     events::MEMBERS,
     filehandle::MEMBERS,
     fs::MEMBERS,
@@ -947,8 +950,10 @@ pub static MODULES: &[&str] = &[
     "readline",
     "readline/promises",
     // Prefix-only, which `PREFIX_ONLY` is what says: node answers
-    // `MODULE_NOT_FOUND` for the bare name, so `normalise` takes this one only
-    // as `node:sqlite` and `node_modules` leaves it out of the bare list.
+    // `MODULE_NOT_FOUND` for the bare name, so `normalise` takes these only as
+    // `node:sqlite` and `node:ffi`, and `node_modules` leaves both out of the
+    // bare list.
+    "ffi",
     "sqlite",
     "stream",
     "string_decoder",
@@ -1033,6 +1038,7 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("http", &["CloseEvent", "MessageEvent", "Server", "WebSocket"]),
     ("https", &["Server"]),
     ("net", &["Server", "Socket"]),
+    ("ffi", &["DynamicLibrary"]),
     ("readline", &["Interface"]),
     // `Session` is node's third and this declares its surface without building
     // it, so the name binds and every member of it refuses by name.
@@ -1556,13 +1562,23 @@ pub fn normalise(spec: &str) -> Option<&'static str> {
             .copied();
     }
     let bare = spec.trim_start_matches("node:");
-    // A module node only answers to prefixed is only answered to prefixed
-    // here. `require("sqlite")` is `MODULE_NOT_FOUND` there, so the bare name
-    // stays a program's own and a `./sqlite.ts` beside the file still wins.
-    if PREFIX_ONLY.contains(&bare) && !spec.starts_with("node:") {
+    MODULES.iter().find(|m| **m == bare && !m.starts_with(TSLLVM_NS)).copied()
+}
+
+/// The same, for a specifier a **program wrote** rather than a name this
+/// compiler already resolved.
+///
+/// The difference is the prefix-only half. `require("sqlite")` is
+/// `MODULE_NOT_FOUND` in node, so the bare name has to fall through to the
+/// resolver and a `./sqlite.ts` beside the file still wins; but `MODULES`
+/// holds the bare spelling, and every reader downstream of the loader asks
+/// about that. Asking one question of both is what made a `dlopen` imported
+/// from `node:ffi` resolve for the checker and not for the builder.
+pub fn normalise_specifier(spec: &str) -> Option<&'static str> {
+    if !spec.starts_with("node:") && PREFIX_ONLY.contains(&spec) {
         return None;
     }
-    MODULES.iter().find(|m| **m == bare && !m.starts_with(TSLLVM_NS)).copied()
+    normalise(spec)
 }
 
 /// The prefix a surface of this project's own carries, in the one place it is
@@ -1576,7 +1592,7 @@ pub const TSLLVM_NS: &str = "tsllvm:";
 /// is the test runner, so `module.builtinModules` leaves it out while
 /// `module.isBuiltin` answers true for the prefixed spelling. That asymmetry
 /// is node's own and was read off `node -e` rather than out of a list.
-pub static PREFIX_ONLY: &[&str] = &["sqlite", "test"];
+pub static PREFIX_ONLY: &[&str] = &["ffi", "sqlite", "test"];
 
 /// The surfaces that are TypeScript rather than a table, and where each one's
 /// source is in the tree the compiler unpacks.

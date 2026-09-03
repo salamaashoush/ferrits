@@ -4274,6 +4274,31 @@ impl<'a> Emitter<'a> {
                 self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
+            // A C function through the address `dlsym` answered.
+            //
+            // This is `node:ffi`'s whole argument in fifteen lines: the
+            // signature was read while compiling, so what is written here is
+            // one `call` with the C types on it and the caller's values
+            // converted into them by the same `coerce` every other call uses.
+            // There is no cif, no trampoline and no per-argument shim, and the
+            // instruction is the one the C would have written.
+            Callee::Foreign { ptr, sig } => {
+                let (f, _) = self.operand(b, ptr);
+                let mut parts = Vec::new();
+                for (a, ct) in args.iter().zip(&sig.params) {
+                    let (v, ll) = self.operand(b, a);
+                    let v = self.coerce(&v, &ll, ct.llvm());
+                    parts.push(format!("{} {v}", ct.llvm()));
+                }
+                let ret_ll = sig.ret.llvm();
+                if ret_ll == "void" {
+                    self.call_line("", &format!("void {f}({})", parts.join(", ")));
+                    return (String::new(), "void".into());
+                }
+                let t = self.t();
+                self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({})", parts.join(", ")));
+                (t, ret_ll.into())
+            }
             Callee::Intrinsic(name, ret) => {
                 // One instruction, and it cannot throw, so the builder never
                 // gives it an edge. An edge left set here would be picked up
@@ -4424,12 +4449,33 @@ impl<'a> Emitter<'a> {
             ("i32", "double") => self.line(format!("{t} = sitofp i32 {v} to double")),
             ("double", "i32") => self.line(format!("{t} = fptosi double {v} to i32")),
             ("i1", "double") => self.line(format!("{t} = uitofp i1 {v} to double")),
+            // The narrow C widths and the single-precision float, which only a
+            // foreign call reaches: nothing this compiler holds is an `i8`, an
+            // `i16` or a `float`, so these exist to put a `number` into one and
+            // take it back out. The signed forms, because `uint8` and the rest
+            // are the same bits and what a program does with them is its own.
+            ("i1", "i8") => self.line(format!("{t} = zext i1 {v} to i8")),
+            ("i8", "i1") => self.line(format!("{t} = icmp ne i8 {v}, 0")),
+            ("i64", "i8") => self.line(format!("{t} = trunc i64 {v} to i8")),
+            ("i64", "i16") => self.line(format!("{t} = trunc i64 {v} to i16")),
+            ("i8", "i64") => self.line(format!("{t} = sext i8 {v} to i64")),
+            ("i16", "i64") => self.line(format!("{t} = sext i16 {v} to i64")),
+            ("double", "i8") => self.line(format!("{t} = fptosi double {v} to i8")),
+            ("double", "i16") => self.line(format!("{t} = fptosi double {v} to i16")),
+            ("i8", "double") => self.line(format!("{t} = sitofp i8 {v} to double")),
+            ("i16", "double") => self.line(format!("{t} = sitofp i16 {v} to double")),
+            ("double", "float") => self.line(format!("{t} = fptrunc double {v} to float")),
+            ("float", "double") => self.line(format!("{t} = fpext float {v} to double")),
+            ("i64", "float") => self.line(format!("{t} = sitofp i64 {v} to float")),
+            ("float", "i64") => self.line(format!("{t} = fptosi float {v} to i64")),
+            ("i1", "float") => self.line(format!("{t} = uitofp i1 {v} to float")),
             // Anything else is either a pointer, which needs no conversion
             // under opaque pointers, or void, which is not a value. A scalar
             // pair with no rule is a hole: returning the value unchanged there
             // stores the wrong width and reads back as garbage.
             _ => {
-                let scalar = |x: &str| matches!(x, "i1" | "i8" | "i32" | "i64" | "double");
+                let scalar =
+                    |x: &str| matches!(x, "i1" | "i8" | "i16" | "i32" | "i64" | "double" | "float");
                 assert!(
                     !(scalar(from) && scalar(to)),
                     "no conversion from {from} to {to}"

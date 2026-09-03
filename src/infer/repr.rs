@@ -1395,6 +1395,22 @@ impl<'a> Infer<'a> {
     }
 
     fn rp_call(&mut self, c: &'a CallExpression<'a>) -> Repr {
+        // A C function held in a local, which is what `const addi =
+        // functions.addi` makes and what a loop calling one wants: the address
+        // is then a register rather than a field the call has to be reloaded
+        // from. Its result is held the way the signature says, the same as for
+        // the field form below; without this arm the local form was the slower
+        // of the two, which is backwards.
+        if let Some(Ty::Foreign(sig)) =
+            self.ty_at_opt(c.callee.node_id()).map(|t| t.inner().clone())
+        {
+            for arg in &c.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.rp_expr(e);
+                }
+            }
+            return sig.ret.repr();
+        }
         // `this.#m(...)`, which the checker resolves to a method under a name
         // carrying its `#`. Without this the call answered `F64` for a body
         // the fixpoint had settled on an `i64` and the caller read the bits as
@@ -1440,6 +1456,30 @@ impl<'a> Infer<'a> {
         }
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let prop = m.property.name.as_str().to_string();
+            // A C function through a field, whose result is held the way its
+            // signature says rather than as a double. An `int32` accumulated
+            // into a double cannot stay in a register across the call, so the
+            // loop spilled and reloaded it every iteration; see `CType::repr`.
+            if let Some(Ty::Shape(i)) = self.ty_at_opt(m.object.node_id()).map(|t| t.inner().clone())
+            {
+                let sig = self
+                    .a
+                    .shapes
+                    .get(i as usize)
+                    .and_then(|sh| sh.field(&prop))
+                    .and_then(|(_, f)| match f.ty.inner() {
+                        Ty::Foreign(sig) => Some(sig.clone()),
+                        _ => None,
+                    });
+                if let Some(sig) = sig {
+                    for arg in &c.arguments {
+                        if let Some(e) = arg.as_expression() {
+                            self.rp_expr(e);
+                        }
+                    }
+                    return sig.ret.repr();
+                }
+            }
             // `c.m.call(recv, ...)` and `c.m.apply(recv, [...])` reach the
             // method itself, so what they answer is held the way the method
             // holds it. Without this the call answered the default and the

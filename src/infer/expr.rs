@@ -3855,6 +3855,24 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The same question for a C function, which is a field like any other and
+    /// is not a `Ty::Fn`: `int32` and `float64` are both `number` here, so the
+    /// signature has to travel rather than be recovered from the parameters.
+    pub(super) fn foreign_field(
+        &self,
+        recv: &Ty,
+        prop: &str,
+    ) -> Option<Box<crate::ty::ForeignSig>> {
+        let ty = match recv {
+            Ty::Shape(i) => self.a.shapes.get(*i as usize)?.field(prop).map(|(_, f)| &f.ty),
+            _ => None,
+        }?;
+        match ty.inner() {
+            Ty::Foreign(sig) => Some(sig.clone()),
+            _ => None,
+        }
+    }
+
     /// The declared type of an access path, ignoring any narrowing.
     fn path_ty(&mut self, e: &Expression<'_>) -> Ty {
         match e {

@@ -1709,7 +1709,7 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 67] = [
+const RUNTIME_UNITS: [&str; 68] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
@@ -1720,6 +1720,9 @@ const RUNTIME_UNITS: [&str; 67] = [
     // row never crosses this boundary as a row, because the column list is
     // known before the program runs and the reads are emitted.
     "sqlite.c",
+    // `node:ffi`. Three calls and no marshalling: what a foreign call costs is
+    // the instruction the emitter wrote through the address this resolved.
+    "ffi.c",
     // `node:stream`'s own shape over the web streams, and the file that feeds
     // one. Its own unit because neither half belongs to the other two:
     // `stream.c` is the Streams Standard and knows nothing of listeners, and

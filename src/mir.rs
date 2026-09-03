@@ -255,6 +255,10 @@ pub fn unwinding_bodies(
                     // A method reached through a witness is whatever the value
                     // that crossed into it declares, which is not known here.
                     Callee::Bound { .. } => seed = true,
+                    // A C function, which does not unwind: it has no
+                    // personality routine and nothing on the other side of it
+                    // throws anything this program could catch.
+                    Callee::Foreign { .. } => {}
                     Callee::Virtual { class, slot, .. } => {
                         let names = impls(class, *slot);
                         // An empty answer is a slot this cannot resolve, which
@@ -493,6 +497,9 @@ fn callee_names(c: &Callee, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut 
         }
         Callee::Bound { witness, .. } => operand_names(witness, out),
         Callee::Closure(o) => operand_names(o, out),
+        // The address is a value like any other and the symbol behind it is
+        // not this program's, so there is no body to name.
+        Callee::Foreign { ptr, .. } => operand_names(ptr, out),
         Callee::Runtime(_) | Callee::Intrinsic(..) => {}
     }
 }
@@ -1104,6 +1111,15 @@ pub enum Callee {
     /// An LLVM intrinsic, with the type it returns. These fold for constant
     /// arguments and become one instruction otherwise.
     Intrinsic(String, &'static str),
+    /// A C function through the address `dlsym` answered, with the signature
+    /// the program wrote at `dlopen`.
+    ///
+    /// The signature travels on the callee rather than being read off the
+    /// argument types, because `int32` and `float64` are both `number` here
+    /// and the two are not the same instruction. That is the whole of what
+    /// `node:ffi` costs: node builds this through libffi at every call and
+    /// measures 15.19 ns against a C `dlsym` loop's 1.28.
+    Foreign { ptr: Operand, sig: Box<crate::ty::ForeignSig> },
 }
 
 #[derive(Debug)]
@@ -1261,6 +1277,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::KeyObject
         | Ty::Zlib
         | Ty::Database
+        | Ty::Library
         | Ty::Statement(_)
         | Ty::ClientRequest
         | Ty::Http2Session
@@ -1315,6 +1332,10 @@ pub fn rc_managed(ty: &Ty) -> bool {
         // A pattern has no runtime object: it is the matcher emitted for it,
         // and a matcher is code rather than a value.
         Ty::Regex
+        // An address `dlsym` handed over, which nothing here allocated and
+        // nothing here frees: the library owns it and `dlclose` is what gives
+        // it back.
+        | Ty::Foreign(_)
         | Ty::Num
         // A set of numeric literal types is a `number` and is not counted
         // either: the values are the same eight bytes and the set is what the
