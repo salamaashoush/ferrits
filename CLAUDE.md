@@ -14,11 +14,13 @@ the generator is the file to change. `NEXT-TEMPORAL.md` is the newest area and
 the one that introduced a global backed by a library: what it decided about the
 ISO calendar, and what the IANA database under `ZonedDateTime` cost, which was
 a TZif reader rather than a dependency. `NEXT-ICU.md` is the locale half:
-`Intl.NumberFormat` is built and the data for it is read **out of node** rather
-than out of CLDR or ICU4X, which is what makes the answer node's by
-construction. The whole world's numbers are 44 KB, so nothing is sliced and the
-`--icu` flag that file designed is not needed for this half; it comes back for
-the date, collation and segmentation halves, which are 57M of the 61M.
+`Intl` is **ICU4C bound directly**, which is the library node, bun and deno all
+bundle, so the answer is node's by construction rather than by a measurement
+retaken every release. An option bag becomes an ICU *skeleton* while compiling
+and the formatter lives in a slot built once for the program, which is what a
+JIT cannot do and is worth 30x on construction. What is left there is
+vendoring ICU rather than linking the machine's, and `--icu`, which slices its
+data per program at the granularity `icupkg` already has.
 
 `NEXT-EXTEND.md` is two built areas that were one brief. What a program may add
 to a surface this compiler laid out, which is TypeScript's four
