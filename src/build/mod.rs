@@ -86,7 +86,7 @@ enum Cleanup<'x> {
 /// loop needs. What a stream adds is the lock the specification requires and
 /// the cancel a `break` owes it, and a generator has neither.
 #[derive(Clone, Copy)]
-struct StepPair {
+pub(in crate::build) struct StepPair {
     next: &'static str,
     done: &'static str,
     lock: Option<&'static str>,

@@ -1070,6 +1070,24 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The pair of helpers that steps this source, and what a step holds.
+    ///
+    /// From a loop's side an async generator, a stream, a readline interface,
+    /// a `Readable` and a directory are one thing: a promise per step and a
+    /// question about whether it was the last. `Array.fromAsync` drains all
+    /// five through this too, which is what keeps the five surfaces one
+    /// mechanism rather than a list per consumer.
+    pub(in crate::build) fn async_steps(ty: &Ty) -> Option<(StepPair, Ty)> {
+        match ty.inner() {
+            Ty::AsyncGen(e) => Some((StepPair::AGEN, (**e).clone())),
+            Ty::ReadableStream(e) => Some((StepPair::STREAM, (**e).clone())),
+            Ty::Readline => Some((StepPair::READLINE, Ty::Str)),
+            Ty::Readable(e) => Some((StepPair::READABLE, (**e).clone())),
+            Ty::Dir => Some((StepPair::DIR, Ty::Dirent)),
+            _ => None,
+        }
+    }
+
     /// `for await (const v of asyncGen())`, one step per turn.
     ///
     /// A step is a promise rather than a value, because the body may `await`
@@ -1338,24 +1356,8 @@ impl<'a> Builder<'a> {
         if let Ty::Gen(e) = subject_ty.inner().clone() {
             return self.for_of_generator(s, d, subject, *e);
         }
-        if let Ty::AsyncGen(e) = subject_ty.inner().clone() {
-            return self.for_of_async_generator(s, d, subject, *e, StepPair::AGEN);
-        }
-        // The same loop, against a different pair of helpers. From the loop's
-        // side an async generator and a stream are the same thing: a promise
-        // per step and a question about whether it was the last.
-        if let Ty::ReadableStream(e) = subject_ty.inner().clone() {
-            return self.for_of_async_generator(s, d, subject, *e, StepPair::STREAM);
-        }
-        // And a readline interface, which is a third surface answering the
-        // same pair: `for await (const line of rl)` is the loop node's own
-        // documentation opens with.
-        if subject_ty.inner() == &Ty::Readline {
-            return self.for_of_async_generator(s, d, subject, Ty::Str, StepPair::READLINE);
-        }
-        // Node's own `Readable`, which steps the stream underneath it.
-        if let Ty::Readable(e) = subject_ty.inner().clone() {
-            return self.for_of_async_generator(s, d, subject, *e, StepPair::READABLE);
+        if let Some((step, elem)) = Self::async_steps(&subject_ty) {
+            return self.for_of_async_generator(s, d, subject, elem, step);
         }
         // A statement being walked, which `iterate` answers. The row is built
         // here rather than by the runtime, exactly as `get` and `all` build
@@ -1364,11 +1366,6 @@ impl<'a> Builder<'a> {
         // rest of the result unread.
         if let Ty::RowIter(row) = subject_ty.inner().clone() {
             return self.for_of_rows(s, d, subject, *row);
-        }
-        // And a directory, which is the fourth: `for await (const entry of
-        // dir)` is what `opendir` exists to be read with.
-        if subject_ty.inner() == &Ty::Dir {
-            return self.for_of_async_generator(s, d, subject, Ty::Dirent, StepPair::DIR);
         }
         // A class of the program's own, iterable because it declared an
         // iteration member. Calling that member answers the same state machine
