@@ -107,6 +107,29 @@ which runtime helpers to declare through `used_rt`.
 `icu4x-datagen --markers all --locales de en-AU --format blob` is that call,
 and `--markers-for-bin` is ICU4X's own version of the same idea.
 
+## The bar, measured
+
+node 26.8.1 on this machine, 200,000 iterations each:
+
+```
+NumberFormat.format          42ms      Collator.compare              9ms
+currency format              43ms      PluralRules.select           25ms
+DateTimeFormat.format       147ms      Date.toLocaleString("de-DE") 126ms
+constructing a NumberFormat 652ms
+```
+
+**Constructing one costs sixteen times what formatting with it does**, and
+that is the number this compiler should be looking at. Node pays 3.3
+microseconds per constructor because it negotiates the locale, resolves the
+options against what the data has, and builds the state, every time, at run
+time. Where the locale and the options are written at the call, all three are
+compile-time work here: the resolved state is a constant and the constructor
+is whatever it takes to point at it.
+
+The formatting itself is ICU4X against ICU4C, so parity rather than a win is
+the thing to expect there, and any large gap in either direction is worth
+finding out about rather than assuming.
+
 ## The rule for a locale the compiler cannot read
 
 Three tiers, and the third is where the flags are.
