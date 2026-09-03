@@ -2754,6 +2754,35 @@ impl<'a> Infer<'a> {
             // whose keys happen to include `get` would otherwise answer the
             // method rather than the value.
             (Ty::Dict(v), _) => (**v).clone().opt(),
+            // An object the addon made, whose members are its declaration's.
+            // The answer is rewritten the way the signature was: a class the
+            // same addon declared is another object across the boundary.
+            (Ty::Addon(c), _) => {
+                let own = self.a.addon_classes.clone();
+                let ci = self.a.classes.get(c).cloned();
+                if let Some(g) = ci.as_ref().and_then(|ci| ci.getters.get(prop)) {
+                    return crate::infer::decl::addon_ty(&g.ret, &own);
+                }
+                match ci.as_ref().and_then(|ci| ci.field(prop)) {
+                    Some((_, f)) => crate::infer::decl::addon_ty(&f.ty, &own),
+                    None => {
+                        let has = ci.is_some_and(|ci| ci.methods.contains_key(prop));
+                        if has {
+                            self.err(
+                                m_span,
+                                format!(
+                                    "`{prop}` is a method of `{c}`, which an addon made: \
+                                     calling one is not built yet, and reading it as a \
+                                     value would lose its receiver"
+                                ),
+                            );
+                        } else {
+                            self.err(m_span, format!("`{c}` has no property `{prop}`"));
+                        }
+                        Ty::Error
+                    }
+                }
+            }
             (Ty::Class(c), _) => {
                 if let Some(g) = self.a.classes.get(c).and_then(|ci| ci.getters.get(prop)) {
                     return g.ret.clone();

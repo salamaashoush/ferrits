@@ -195,6 +195,9 @@ pub struct Emitter<'a> {
     /// A constant per field name a conversion reads or writes, so a layout
     /// crossing twice names each of them once.
     napi_keys: HashMap<String, String>,
+    /// The scope a conversion closes on the way out of a throw. `%mark` inside
+    /// a wrapper, and whatever local a member read opened its own scope into.
+    napi_mark: String,
 }
 
 /// LLVM name for a local's slot.
@@ -230,6 +233,7 @@ impl<'a> Emitter<'a> {
             napi_inits: Vec::new(),
             napi_unwinding: Vec::new(),
             napi_keys: HashMap::default(),
+            napi_mark: "%mark".to_string(),
             used_rt: BTreeSet::new(),
             drains_loop: true,
             sets_exit_code: false,
@@ -1855,7 +1859,19 @@ impl<'a> Emitter<'a> {
         // of the two the type admits.
         if let Ty::Opt(inner, n) = ty {
             self.rt_used("ts_napi_undefined");
-            let absent = napi_absent_test(o, t, v, *n);
+            // Three shapes, because an optional has three encodings. A pointer
+            // is tested against the null pointer and the `null` singleton; a
+            // `number` is a spare NaN, there being no bit pattern in a double
+            // to spare otherwise; and everything else is a box whose absence
+            // is the null pointer and whose value is eight bytes inside it.
+            let boxed = crate::ty::opt_boxed(inner);
+            let absent = if inner.is_ptr() || boxed {
+                napi_absent_test(o, t, v, *n)
+            } else {
+                let bits = crate::ty::opt_num_absent(*n);
+                let raw = napi_tmp(o, t, format!("bitcast double {v} to i64"));
+                napi_tmp(o, t, format!("icmp eq i64 {raw}, {bits}"))
+            };
             *t += 1;
             let k = *t;
             let _ = writeln!(o, "  br i1 {absent}, label %opt{k}a, label %opt{k}v");
@@ -1863,7 +1879,19 @@ impl<'a> Emitter<'a> {
             let u = napi_tmp(o, t, "call ptr @ts_napi_undefined()".into());
             let _ = writeln!(o, "  br label %opt{k}j");
             let _ = writeln!(o, "opt{k}v:");
-            let h = self.napi_into(o, t, v, inner, r);
+            // The value out of its box, where there is one: a `boolean` is a
+            // bit in a register and eight bytes in the box.
+            let held = if boxed {
+                let w = napi_tmp(o, t, format!("load i64, ptr {v}"));
+                if inner.is_bool() {
+                    napi_tmp(o, t, format!("trunc i64 {w} to i1"))
+                } else {
+                    napi_tmp(o, t, format!("bitcast i64 {w} to double"))
+                }
+            } else {
+                v.to_string()
+            };
+            let h = self.napi_into(o, t, &held, inner, r);
             // A block of its own to arrive in, because the conversion above may
             // have branched: a phi names the block control came from, and for
             // anything with a loop or an optional inside it that is not the
@@ -1892,6 +1920,13 @@ impl<'a> Emitter<'a> {
                 let z = napi_tmp(o, t, format!("zext i1 {v} to i32"));
                 self.rt_used("ts_napi_from_bool");
                 napi_tmp(o, t, format!("call ptr @ts_napi_from_bool(i32 {z})"))
+            }
+            // An object the addon made and the program kept, going back in.
+            // A handle onto it and no count: the scope did not make it and has
+            // no reference to give back.
+            Ty::Addon(_) => {
+                self.rt_used("ts_napi_handle");
+                napi_tmp(o, t, format!("call ptr @ts_napi_handle(ptr {v})"))
             }
             Ty::TypedArray(p) => {
                 let kind = napi_bytes_kind(*p);
@@ -1994,11 +2029,13 @@ impl<'a> Emitter<'a> {
         r: Repr,
     ) -> String {
         use std::fmt::Write as _;
+        let mark = self.napi_mark.clone();
         // The other direction: `undefined` and `null` from the addon become
         // whichever of the two the type admits, and anything else is the
         // inner conversion.
         if let Ty::Opt(inner, n) = ty {
             self.rt_used("ts_napi_typeof");
+            let boxed = crate::ty::opt_boxed(inner);
             let tag = napi_tmp(o, t, format!("call i32 @ts_napi_typeof(ptr {v})"));
             let lo = napi_tmp(o, t, format!("icmp ule i32 {tag}, 1"));
             *t += 1;
@@ -2007,15 +2044,34 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(o, "opt{k}a:");
             let _ = writeln!(o, "  br label %opt{k}j");
             let _ = writeln!(o, "opt{k}v:");
-            let h = self.napi_from(o, t, v, inner, r);
+            let got = self.napi_from(o, t, v, inner, r);
+            // Back into whichever encoding the optional has.
+            let h = if boxed {
+                self.rt_used("ts_alloc");
+                let w = if inner.is_bool() {
+                    napi_tmp(o, t, format!("zext i1 {got} to i64"))
+                } else {
+                    napi_tmp(o, t, format!("bitcast double {got} to i64"))
+                };
+                let p = napi_tmp(o, t, "call ptr @ts_alloc(i64 8)".into());
+                let _ = writeln!(o, "  store i64 {w}, ptr {p}");
+                p
+            } else {
+                got
+            };
             let _ = writeln!(o, "  br label %opt{k}x\nopt{k}x:\n  br label %opt{k}j");
             let _ = writeln!(o, "opt{k}j:");
             *t += 1;
             let joined = format!("%t{t}");
-            let absent = if n.undef { "null" } else { NULL_VALUE };
+            let oll = ty.ll_repr(r);
+            let absent = if boxed || inner.is_ptr() {
+                if n.undef { "null".to_string() } else { NULL_VALUE.to_string() }
+            } else {
+                format!("0x{:X}", crate::ty::opt_num_absent(*n))
+            };
             let _ = writeln!(
                 o,
-                "  {joined} = phi ptr [ {absent}, %opt{k}a ], [ {h}, %opt{k}x ]"
+                "  {joined} = phi {oll} [ {absent}, %opt{k}a ], [ {h}, %opt{k}x ]"
             );
             return joined;
         }
@@ -2023,7 +2079,7 @@ impl<'a> Emitter<'a> {
             Ty::Num | Ty::NumSet(_) => {
                 self.rt_used("ts_napi_to_number");
                 let d =
-                    napi_tmp(o, t, format!("call double @ts_napi_to_number(ptr {v}, i64 %mark)"));
+                    napi_tmp(o, t, format!("call double @ts_napi_to_number(ptr {v}, i64 {mark})"));
                 if r == Repr::Int {
                     napi_tmp(o, t, format!("fptosi double {d} to i64"))
                 } else {
@@ -2032,8 +2088,14 @@ impl<'a> Emitter<'a> {
             }
             Ty::Bool | Ty::BoolLit(_) => {
                 self.rt_used("ts_napi_to_bool");
-                let b = napi_tmp(o, t, format!("call i32 @ts_napi_to_bool(ptr {v}, i64 %mark)"));
+                let b = napi_tmp(o, t, format!("call i32 @ts_napi_to_bool(ptr {v}, i64 {mark})"));
                 napi_tmp(o, t, format!("trunc i32 {b} to i1"))
+            }
+            // Out, where the handle dies with the scope and the object does
+            // not: what the program holds is the counted object under it.
+            Ty::Addon(_) => {
+                self.rt_used("ts_napi_take");
+                napi_tmp(o, t, format!("call ptr @ts_napi_take(ptr {v}, i64 {mark})"))
             }
             Ty::TypedArray(p) => {
                 let kind = napi_bytes_kind(*p);
@@ -2041,7 +2103,7 @@ impl<'a> Emitter<'a> {
                 napi_tmp(
                     o,
                     t,
-                    format!("call ptr @ts_napi_to_bytes(ptr {v}, i32 {kind}, i64 %mark)"),
+                    format!("call ptr @ts_napi_to_bytes(ptr {v}, i32 {kind}, i64 {mark})"),
                 )
             }
             Ty::ArrayBuffer => {
@@ -2049,7 +2111,7 @@ impl<'a> Emitter<'a> {
                 napi_tmp(
                     o,
                     t,
-                    format!("call ptr @ts_napi_to_bytes(ptr {v}, i32 65, i64 %mark)"),
+                    format!("call ptr @ts_napi_to_bytes(ptr {v}, i32 65, i64 {mark})"),
                 )
             }
             Ty::Array(elem) => {
@@ -2063,7 +2125,7 @@ impl<'a> Emitter<'a> {
                 let d = napi_tmp(
                     o,
                     t,
-                    format!("call double @ts_napi_array_len(ptr {v}, i64 %mark)"),
+                    format!("call double @ts_napi_array_len(ptr {v}, i64 {mark})"),
                 );
                 let n = napi_tmp(o, t, format!("fptosi double {d} to i64"));
                 let ops = self.elem_ops_symbol(&elem);
@@ -2088,7 +2150,7 @@ impl<'a> Emitter<'a> {
                 let h = napi_tmp(
                     o,
                     t,
-                    format!("call ptr @ts_napi_index(ptr {v}, i64 %aro{k}i, i64 %mark)"),
+                    format!("call ptr @ts_napi_index(ptr {v}, i64 %aro{k}i, i64 {mark})"),
                 );
                 let value = self.napi_from(o, t, &h, &elem, er);
                 let slot = napi_tmp(
@@ -2118,7 +2180,7 @@ impl<'a> Emitter<'a> {
                 let fields = self.a.shapes[shape as usize].fields.clone();
                 for (i, f) in fields.iter().enumerate() {
                     let key = self.napi_key(&f.name);
-                    let h = napi_tmp(o, t, format!("call ptr @ts_napi_get(ptr {v}, ptr {key}, i64 %mark)"));
+                    let h = napi_tmp(o, t, format!("call ptr @ts_napi_get(ptr {v}, ptr {key}, i64 {mark})"));
                     let value = self.napi_from(o, t, &h, &f.ty, f.repr);
                     let ll = self.field_ll(&FieldOwner::Shape(shape), i as u32);
                     *t += 1;
@@ -2146,7 +2208,7 @@ impl<'a> Emitter<'a> {
             }
             _ => {
                 self.rt_used("ts_napi_to_string");
-                napi_tmp(o, t, format!("call ptr @ts_napi_to_string(ptr {v}, i64 %mark)"))
+                napi_tmp(o, t, format!("call ptr @ts_napi_to_string(ptr {v}, i64 {mark})"))
             }
         }
     }
@@ -2194,6 +2256,7 @@ impl<'a> Emitter<'a> {
         if n > 0 {
             let _ = writeln!(o, "  %argv = alloca [{n} x ptr]");
         }
+        self.napi_mark = "%mark".to_string();
         let _ = writeln!(o, "  %mark = call i64 @ts_napi_scope_open()");
         let _ = writeln!(o, "  %h0 = load ptr, ptr @{sym}.handle");
         let _ = writeln!(o, "  %miss = icmp eq ptr %h0, null");
@@ -3919,6 +3982,24 @@ impl<'a> Emitter<'a> {
             // descriptor. Written once per signature and shared by every
             // registration of it.
             RValue::FfiPool(sig) => (self.ffi_pool(sig), "ptr".into()),
+            // The same walk a wrapper's answer takes, emitted where a member
+            // read is written. `%mark` there is a name the wrapper had and
+            // this does not, so the scope's mark is an operand.
+            RValue::NapiFrom(x) => {
+                let (handle, _) = self.operand(b, &x.0);
+                let (mark, _) = self.operand(b, &x.3);
+                let mut out = String::new();
+                // The wrapper's temporaries are numbered from zero and a body's
+                // from its own counter, so this borrows the body's and hands it
+                // back: two conversions in one function must not collide.
+                let mut t = self.tmp as usize;
+                let outer = std::mem::replace(&mut self.napi_mark, mark);
+                let v = self.napi_from(&mut out, &mut t, &handle, &x.1, x.2);
+                self.napi_mark = outer;
+                self.tmp = t as u32;
+                self.body.push_str(&out);
+                (v, x.1.ll_repr(x.2).to_string())
+            }
             RValue::Load(p) => self.load_place(b, p),
             // Which member a union holds is the high half of the `kind` word
             // in the eight bytes before the payload, and the answer is the

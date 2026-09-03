@@ -67,6 +67,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Dict(_)
             | Ty::Set(_)
             | Ty::Class(_)
+            | Ty::Addon(_)
             | Ty::Shape(_)
             // A union is one of its member layouts, so it is counted the way
             // they are. Which one it is comes from the tag, and the release
@@ -103,6 +104,10 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // A typed array is a `TsArray` whose element operations are null,
         // so the same release walks nothing and frees the payload.
         Ty::Array(_) | Ty::TypedArray(_) => Some(("ts_array_dup", "ts_array_drop")),
+        // An addon's object, whose count is on the `TsNapiObj` itself: what
+        // holds it is a program's local rather than a handle in a scope, and
+        // the scope that made it has long closed.
+        Ty::Addon(_) => Some(("ts_napi_obj_dup", "ts_napi_obj_drop")),
         Ty::Iter(_) => Some(("ts_iter_dup", "ts_iter_drop")),
         Ty::Gen(_) => Some(("ts_gen_dup", "ts_gen_drop")),
         Ty::AsyncGen(_) => Some(("ts_agen_dup", "ts_agen_drop")),
@@ -251,6 +256,10 @@ fn produces_owned(rv: &RValue) -> bool {
         // A pool of thunks the emitter wrote into the module, which is a
         // static address: nothing was allocated and nothing is counted.
         | RValue::FfiPool(_)
+        // What a conversion out of a handle builds is fresh: a string it
+        // allocated, an array it filled, or the addon's object with a count
+        // taken on it. Every one of them is owned by whoever asked.
+        | RValue::NapiFrom(_)
         | RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
         | RValue::IsInstance { .. }
         // The member is still the sum's; reading it takes nothing, exactly as
@@ -392,6 +401,12 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
     match rv {
         // A static address the emitter wrote, which reads no operand.
         RValue::FfiPool(_) => {}
+        // The handle and the scope's mark, both of which are borrowed: the
+        // handle belongs to the scope and the mark is a number.
+        RValue::NapiFrom(x) => {
+            op(&x.0);
+            op(&x.3);
+        }
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)

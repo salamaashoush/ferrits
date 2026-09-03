@@ -515,6 +515,10 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
         // body: the thunks are the emitter's own and reach the closure
         // through a slot rather than through a symbol this pass can see.
         RValue::FfiPool(_) => {}
+        RValue::NapiFrom(x) => {
+            operand_names(&x.0, out);
+            operand_names(&x.3, out);
+        }
         RValue::Binary(_, a, b) => {
             operand_names(a, out);
             operand_names(b, out);
@@ -965,6 +969,12 @@ pub enum RValue {
     /// free one. libffi builds one at run time instead and needs memory that
     /// is both writable and executable to do it.
     FfiPool(Box<crate::ty::ForeignSig>),
+    /// A handle from a Node-API addon, as the type the declaration gave it.
+    ///
+    /// The conversion is a walk over that type and is written by `emit`, the
+    /// same walk a wrapper's answer takes: the handle, the type, how it is
+    /// held, and the scope to close if it throws.
+    NapiFrom(Box<(Operand, crate::ty::Ty, crate::ty::Repr, Operand)>),
     /// A value as raw bits. Map slots are one machine word whatever they hold,
     /// so a value goes in as its bit pattern and comes back out by the type the
     /// map was declared with.
@@ -1219,6 +1229,9 @@ impl Term {
 /// is left is everything the allocator hands out.
 pub fn rc_managed(ty: &Ty) -> bool {
     match ty {
+        // An addon's object is a `TsNapiObj`, which carries a count like
+        // anything else the allocator hands out.
+        Ty::Addon(_) => true,
         // No value ever has it: the declaration it came from was refused and
         // the build stopped there. Answering false is what a type with no
         // values means, and the counting pass never sees one.
@@ -1461,6 +1474,7 @@ impl std::fmt::Display for RValue {
         match self {
             RValue::Use(o) => write!(f, "{o}"),
             RValue::FfiPool(sig) => write!(f, "ffi.pool({})", sig.symbol),
+            RValue::NapiFrom(x) => write!(f, "napi.from({} as {})", x.0, x.1),
             RValue::Binary(op, a, b) => write!(f, "{a} {op:?} {b}"),
             RValue::Unary(op, a) => write!(f, "{op:?} {a}"),
             RValue::Cast { op, val } => write!(f, "{op:?}({val})"),

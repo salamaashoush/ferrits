@@ -87,10 +87,17 @@ static TsNapiVal false_v = { .tag = TS_NV_BOOL, .num = 0 };
 #define V(h) ((TsNapiVal *)(h))
 #define H(v) ((napi_value)(v))
 
+// Which tags hold a counted `TsNapiObj`. A function is one of them, being an
+// object in JavaScript and carrying the properties `napi_define_class` puts on
+// a class value.
+static int is_obj(int32_t tag) {
+  return tag == TS_NV_OBJECT || tag == TS_NV_ARRAY || tag == TS_NV_FUNCTION;
+}
+
 static void val_release(TsNapiVal *v) {
   if (!v->owns) return;
   if (v->tag == TS_NV_STRING) ts_str_drop(v->p);
-  if (v->tag == TS_NV_OBJECT || v->tag == TS_NV_ARRAY) obj_drop(v->p);
+  if (is_obj(v->tag)) obj_drop(v->p);
   if (v->tag == TS_NV_BYTES) ts_array_drop(v->p);
   v->owns = 0;
 }
@@ -109,6 +116,8 @@ static TsNapiObj *obj_new(void) {
   o->rc = 1;
   o->kind = TS_OBJ_NAPI;
   o->props = NULL;
+  o->cb = NULL;
+  o->cb_data = NULL;
   o->elems = NULL;
   o->len = 0;
   o->cap = 0;
@@ -169,7 +178,7 @@ static void val_retain_into(TsNapiVal *dst, const TsNapiVal *src) {
   *dst = *src;
   dst->owns = 1;
   if (src->tag == TS_NV_STRING) ts_str_dup(src->p);
-  else if (src->tag == TS_NV_OBJECT || src->tag == TS_NV_ARRAY) obj_dup(src->p);
+  else if (is_obj(src->tag)) obj_dup(src->p);
   else if (src->tag == TS_NV_BYTES) ts_array_dup(src->p);
   else dst->owns = 0;
 }
@@ -198,6 +207,10 @@ static void set_pending(const TsNapiVal *v) {
   val_retain_into(&pending, v);
   has_pending = 1;
 }
+
+// How long a property name this boundary copies onto the stack. Node-API's own
+// limit is the addon's, and nothing in the corpus names one longer.
+enum { TSI_NAPI_KEY = 256 };
 
 // A `TsString`'s bytes as a C string.
 //
@@ -392,10 +405,11 @@ typedef struct CbInfo {
 
 static void *call_through(TsNapiVal *f, int64_t argc, const napi_value *argv,
                           napi_value self, napi_value new_target, int64_t mark) {
-  if (f->tag != TS_NV_FUNCTION)
+  if (f->tag != TS_NV_FUNCTION || !((TsNapiObj *)f->p)->cb)
     fail(mark, "the addon's export is not a function");
-  CbInfo info = { argc, argv, self, f->fn.data, new_target };
-  napi_value out = f->fn.cb(NULL, (napi_callback_info)&info);
+  TsNapiObj *o = f->p;
+  CbInfo info = { argc, argv, self, o->cb_data, new_target };
+  napi_value out = o->cb(NULL, (napi_callback_info)&info);
   take_pending(mark);
   return out ? out : H(&undefined_v);
 }
@@ -479,6 +493,38 @@ void *ts_napi_index(void *arr, int64_t at, int64_t mark) {
   if (at < 0 || at >= o->len) return H(&undefined_v);
   return borrow(&o->elems[at]);
 }
+
+// ------------------------------------- an addon's object as a value
+
+// A handle lives in a scope and a scope closes at the end of the call, so an
+// object a program keeps is the `TsNapiObj` under the handle, counted. Reading
+// a member off one later opens a scope of its own; `src/build/lower/napi.rs`
+// emits that.
+void *ts_napi_take(void *h, int64_t mark) {
+  TsNapiVal *v = V(h);
+  if (!is_obj(v->tag))
+    fail(mark, "the addon answered something that is not an object");
+  obj_dup(v->p);
+  return v->p;
+}
+
+// The handle takes a reference of its own, which the scope gives back.
+//
+// Not a borrow: the program's last read of the object is the call that makes
+// this handle, so Perceus releases it there and the getter would then run
+// against a finalized object. Reading `r.area` answered zero and `r.label`
+// answered freed memory, which is the whole reason this counts.
+void *ts_napi_handle(void *obj) {
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_OBJECT;
+  h->owns = 1;
+  h->p = obj;
+  obj_dup(obj);
+  return H(h);
+}
+
+void ts_napi_obj_dup(void *obj) { obj_dup(obj); }
+void ts_napi_obj_drop(void *obj) { obj_drop(obj); }
 
 // -------------------------------------------------------------- bytes
 
@@ -730,9 +776,14 @@ napi_status napi_delete_element(napi_env e, napi_value v, uint32_t at, bool *r) 
   return napi_ok;
 }
 
+void *ts_napi_get_of(void *obj, void *name, int64_t mark) {
+  char buf[TSI_NAPI_KEY];
+  return ts_napi_get(obj, c_str(name, buf, sizeof buf), mark);
+}
+
 void *ts_napi_get(void *obj, const char *name, int64_t mark) {
   TsNapiVal *v = V(obj);
-  if (v->tag != TS_NV_OBJECT && v->tag != TS_NV_ARRAY) {
+  if (!is_obj(v->tag)) {
     char msg[256];
     snprintf(msg, sizeof msg, "`%s` was read off something that is not an object",
              name);
@@ -861,8 +912,10 @@ napi_status napi_create_function(napi_env e, const char *name, size_t len,
   (void)len;
   TsNapiVal *h = fresh();
   h->tag = TS_NV_FUNCTION;
-  h->fn.cb = cb;
-  h->fn.data = data;
+  h->owns = 1;
+  h->p = obj_new();
+  ((TsNapiObj *)h->p)->cb = cb;
+  ((TsNapiObj *)h->p)->cb_data = data;
   *r = H(h);
   return napi_ok;
 }
@@ -870,8 +923,7 @@ napi_status napi_create_function(napi_env e, const char *name, size_t len,
 napi_status napi_set_named_property(napi_env e, napi_value o, const char *k,
                                     napi_value v) {
   (void)e;
-  if (V(o)->tag != TS_NV_OBJECT && V(o)->tag != TS_NV_ARRAY)
-    return napi_object_expected;
+  if (!is_obj(V(o)->tag)) return napi_object_expected;
   TsNapiProp *p = prop_set(V(o)->p, k);
   if (p->value.owns) val_release(&p->value);
   val_retain_into(&p->value, V(v));
@@ -881,8 +933,7 @@ napi_status napi_set_named_property(napi_env e, napi_value o, const char *k,
 napi_status napi_get_named_property(napi_env e, napi_value o, const char *k,
                                     napi_value *r) {
   (void)e;
-  if (V(o)->tag != TS_NV_OBJECT && V(o)->tag != TS_NV_ARRAY)
-    return napi_object_expected;
+  if (!is_obj(V(o)->tag)) return napi_object_expected;
   *r = ts_napi_get(o, k, ts_napi_scope_open());
   return napi_ok;
 }
@@ -890,7 +941,7 @@ napi_status napi_get_named_property(napi_env e, napi_value o, const char *k,
 napi_status napi_has_named_property(napi_env e, napi_value o, const char *k,
                                     bool *r) {
   (void)e;
-  *r = V(o)->tag == TS_NV_OBJECT && prop_of(V(o)->p, k) != NULL;
+  *r = is_obj(V(o)->tag) && prop_of(V(o)->p, k) != NULL;
   return napi_ok;
 }
 
@@ -901,8 +952,6 @@ napi_status napi_has_named_property(napi_env e, napi_value o, const char *k,
 //
 // Into the caller's buffer, for the reason `c_str` gives: a property name that
 // arrived as a slice has no terminator of its own.
-enum { TSI_NAPI_KEY = 256 };
-
 static const char *key_of(napi_value k, char *buf) {
   TsNapiVal *v = V(k);
   if (v->tag == TS_NV_STRING || v->tag == TS_NV_SYMBOL)
@@ -1028,7 +1077,7 @@ napi_status napi_strict_equals(napi_env e, napi_value a, napi_value b,
     case TS_NV_NULL: *r = true; break;
     case TS_NV_BOOL:
     case TS_NV_NUMBER: *r = x->num == y->num; break;
-    case TS_NV_FUNCTION: *r = x->fn.cb == y->fn.cb && x->fn.data == y->fn.data; break;
+    case TS_NV_FUNCTION:
     default: *r = x->p == y->p; break;
   }
   return napi_ok;
@@ -1038,7 +1087,7 @@ napi_status napi_strict_equals(napi_env e, napi_value a, napi_value b,
 
 napi_status napi_define_properties(napi_env e, napi_value o, size_t n,
                                    const napi_property_descriptor *d) {
-  if (V(o)->tag != TS_NV_OBJECT) return napi_object_expected;
+  if (!is_obj(V(o)->tag)) return napi_object_expected;
   for (size_t i = 0; i < n; i++) {
     char kb[TSI_NAPI_KEY];
     const char *name = d[i].utf8name ? d[i].utf8name
@@ -1051,9 +1100,9 @@ napi_status napi_define_properties(napi_env e, napi_value o, size_t n,
     p->setter = d[i].setter;
     p->data = d[i].data;
     if (d[i].method) {
-      p->value.tag = TS_NV_FUNCTION;
-      p->value.fn.cb = d[i].method;
-      p->value.fn.data = d[i].data;
+      napi_value m;
+      napi_create_function(e, name, NAPI_AUTO_LENGTH, d[i].method, d[i].data, &m);
+      val_retain_into(&p->value, V(m));
     } else if (d[i].value) {
       val_retain_into(&p->value, V(d[i].value));
     }
@@ -1072,14 +1121,7 @@ napi_status napi_define_class(napi_env e, const char *name, size_t len,
   // A class value carries its members on itself, and an instance copies them.
   // A real prototype chain would share them instead; nothing an addon does
   // reads the difference, and what it costs is one walk per construction.
-  TsNapiVal *proto = fresh();
-  proto->tag = TS_NV_OBJECT;
-  proto->owns = 1;
-  proto->p = obj_new();
-  napi_define_properties(e, H(proto), n, d);
-  // Held on the class handle's payload slot, which a function does not use.
-  V(cls)->p = proto->p;
-  obj_dup(proto->p);
+  napi_define_properties(e, cls, n, d);
   *r = cls;
   return napi_ok;
 }
@@ -1112,7 +1154,7 @@ napi_status napi_new_instance(napi_env e, napi_value cons, size_t argc,
 napi_status napi_wrap(napi_env e, napi_value o, void *native, napi_finalize fin,
                       void *hint, napi_ref *r) {
   (void)e;
-  if (V(o)->tag != TS_NV_OBJECT) return napi_object_expected;
+  if (!is_obj(V(o)->tag)) return napi_object_expected;
   TsNapiObj *obj = V(o)->p;
   obj->wrapped = native;
   obj->wrap_finalize = fin;
@@ -1123,7 +1165,7 @@ napi_status napi_wrap(napi_env e, napi_value o, void *native, napi_finalize fin,
 
 napi_status napi_unwrap(napi_env e, napi_value o, void **r) {
   (void)e;
-  if (V(o)->tag != TS_NV_OBJECT) return napi_object_expected;
+  if (!is_obj(V(o)->tag)) return napi_object_expected;
   *r = ((TsNapiObj *)V(o)->p)->wrapped;
   return napi_ok;
 }

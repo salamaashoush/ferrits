@@ -39,6 +39,19 @@ pub enum Ty {
     /// byte, and a type that admitted the subscript would have to answer it.
     DataView,
     Class(String),
+    /// An object an addon made, of a class its declarations named.
+    ///
+    /// Not a `Class`, which is a layout with fields at offsets: what an addon
+    /// answers is a property list on the other side of the Node-API boundary,
+    /// and reading a member off one is a call rather than a load wherever the
+    /// addon declared an accessor, which napi-rs does for every field.
+    ///
+    /// So it is opaque here and its members are resolved from the declaration:
+    /// the key is into `Analysis::classes`, and `src/build/lower/napi.rs`
+    /// emits the read. Converting the whole object at the boundary instead
+    /// would call every getter a program did not ask for, and `oxc-parser`'s
+    /// `ParseResult` has one that serialises an entire syntax tree.
+    Addon(String),
     /// A structural object type: an `interface`, a type alias for an object
     /// type, or the type of an object literal. The index is into
     /// `Analysis::shapes`, and shapes with identical field lists are shared.
@@ -1047,6 +1060,7 @@ impl Ty {
                 | Ty::Array(_)
                 | Ty::TypedArray(_)
                 | Ty::Class(_)
+                | Ty::Addon(_)
                 | Ty::Shape(_)
                 | Ty::Fn(_)
                 | Ty::Map(..)
@@ -1233,6 +1247,8 @@ impl Ty {
     pub fn refused(&self) -> bool {
         match self {
             Ty::Error => true,
+            // The class it names was declared, so nothing about it was refused.
+            Ty::Addon(_) => false,
             Ty::Array(t)
             | Ty::Opt(t, _)
             | Ty::Dict(t)
@@ -1420,6 +1436,10 @@ impl std::fmt::Display for Ty {
         match self {
             Ty::Num => f.write_str("number"),
             Ty::Bool => f.write_str("boolean"),
+            // Under the class's own name, because that is what the program
+            // wrote and the fact that an addon made it is not something a
+            // message should have to explain.
+            Ty::Addon(c) => f.write_str(c),
             // Never a type a program wrote. It is one member of an `unknown`,
             // so an `unknown` is what a reader of a message would call it.
             Ty::Described => f.write_str("unknown"),

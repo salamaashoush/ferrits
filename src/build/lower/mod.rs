@@ -104,6 +104,7 @@ pub mod intl;
 pub mod iter;
 pub mod json;
 pub mod math;
+pub mod napi;
 pub mod net;
 pub mod module;
 pub mod number;

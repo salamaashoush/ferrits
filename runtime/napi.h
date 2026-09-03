@@ -215,13 +215,10 @@ typedef struct TsNapiVal {
   int32_t aux;
   union {
     double num;
-    // A `TsString` for a string and a `TsNapiObj` for the two container tags,
-    // both counted; a bare pointer for an external.
+    // A `TsString` for a string, a `TsArray` for bytes, and a `TsNapiObj` for
+    // an object, an array and a function alike, all counted; a bare pointer
+    // for an external.
     void *p;
-    struct {
-      napi_callback cb;
-      void *data;
-    } fn;
   };
 } TsNapiVal;
 
@@ -243,6 +240,12 @@ typedef struct TsNapiObj {
   // quadratic. `oxc-parser` answers arrays of thousands of nodes.
   struct TsNapiVal *elems;
   int64_t len, cap;
+  // What a function is. A function is an object in JavaScript and
+  // `napi_define_class` puts the prototype's members on the class value, so
+  // the two cannot share storage: they did, and the prototype overwrote the
+  // constructor.
+  napi_callback cb;
+  void *cb_data;
   // What `napi_wrap` attached, and the finalizer owed for it.
   void *wrapped;
   napi_finalize wrap_finalize;
@@ -293,6 +296,10 @@ void *ts_napi_call(void *fn, int64_t argc, void **argv, int64_t mark);
 // A property off a handle, which is a call wherever the addon declared an
 // accessor and a lookup otherwise.
 void *ts_napi_get(void *obj, const char *name, int64_t mark);
+// The same, named by one of this compiler's strings rather than by a C one.
+// A wrapper names a field with a constant the emitter wrote and a member read
+// names it with the program's own string, which is a `TsString`.
+void *ts_napi_get_of(void *obj, void *name, int64_t mark);
 // An object to build one of the addon's arguments in, and one property on it.
 // The compiler writes one `set` per field of the layout it is converting, in
 // the layout's own order, because that is what it knows and the addon does
@@ -306,6 +313,16 @@ void *ts_napi_array(double len);
 void ts_napi_set_index(void *arr, int64_t at, void *value);
 double ts_napi_array_len(void *arr, int64_t mark);
 void *ts_napi_index(void *arr, int64_t at, int64_t mark);
+
+// An addon's object as a value a program holds, which is the `TsNapiObj`
+// itself: a handle is a cell in a scope and the scope closes at the end of the
+// call, so what crosses out is the counted object under it.
+void *ts_napi_take(void *h, int64_t mark);
+// The other way, for a value going back in: a handle onto an object the
+// program is holding, which takes a reference the scope gives back.
+void *ts_napi_handle(void *obj);
+void ts_napi_obj_dup(void *obj);
+void ts_napi_obj_drop(void *obj);
 
 // Bytes, which cross without a copy: what an addon is handed is this
 // program's own `TsArray`, held by a count for as long as the handle lives,

@@ -6976,8 +6976,25 @@ impl Infer<'_> {
                 .iter()
                 .filter_map(|(n, e)| e.func.clone().map(|k| (n.clone(), k)))
                 .collect();
+            // Every class this addon's own declarations export, which is what
+            // tells one apart from a class the program wrote under the same
+            // name: the first is an object across the boundary and the second
+            // is a layout here.
+            let own: HashSet<String> = self.exports[a.dts as usize]
+                .values()
+                .filter_map(|e| e.class.clone())
+                .collect();
+            self.a.addon_classes.extend(own.iter().cloned());
             for (name, key) in named {
-                let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
+                let Some(mut sig) = self.a.fns.get(&key).cloned() else { continue };
+                // A class the addon's own declarations named is an object on
+                // the other side of the boundary rather than a layout here, so
+                // the signature says so before anything reads it.
+                for p in sig.params.iter_mut() {
+                    *p = addon_ty(p, &own);
+                }
+                sig.ret = addon_ty(&sig.ret, &own);
+                self.a.fns.insert(key.clone(), sig.clone());
                 // What the boundary can carry, which the signature decides
                 // while compiling. A type it cannot is not an approximation
                 // here: the export keeps the body it does not have, and the
@@ -7102,6 +7119,21 @@ fn narrower(a: &Ty, b: &Ty) -> bool {
     empty_list(a) && matches!(b.inner(), Ty::Array(_))
 }
 
+/// A type with every class the addon declared rewritten as an addon object.
+///
+/// Recursive through the shapes and the containers a signature can name, so a
+/// `{ result: ParseResult }` and an `Array<Comment>` both carry one. Only a
+/// class declared in *this* addon's own file: a program's own class of the same
+/// name is its own layout and nothing to do with the boundary.
+pub fn addon_ty(t: &Ty, own: &HashSet<String>) -> Ty {
+    match t {
+        Ty::Opt(inner, n) => Ty::Opt(Box::new(addon_ty(inner, own)), *n),
+        Ty::Array(e) => Ty::Array(Box::new(addon_ty(e, own))),
+        Ty::Class(k) if own.contains(k) => Ty::Addon(k.clone()),
+        _ => t.clone(),
+    }
+}
+
 /// Whether an addon export's signature says something this boundary cannot
 /// carry yet, and what to tell the program if so.
 ///
@@ -7117,8 +7149,10 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
         // there is a value to test for; an optional `number` is a spare NaN
         // instead, which is a second encoding this boundary does not have a
         // conversion pair for.
+        // Every encoding an optional has: a pointer, a boxed value, and the
+        // spare NaN a `number` uses. The conversion knows all three.
         if let Ty::Opt(inner, _) = t {
-            return inner.is_ptr() && carries(inner, shapes);
+            return carries(inner, shapes);
         }
         match t.inner() {
             Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Str | Ty::StrLit(_)
@@ -7136,6 +7170,9 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
             // Bytes cross without a copy at all: a `Buffer`, a typed array and
             // an `ArrayBuffer` are one `TsArray` on both sides.
             Ty::TypedArray(_) | Ty::ArrayBuffer => true,
+            // An object the addon made stays one. Nothing is read off it
+            // here; a member is a call at the point the program writes one.
+            Ty::Addon(_) => true,
             _ => false,
         }
     }

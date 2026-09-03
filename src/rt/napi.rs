@@ -37,6 +37,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_napi_call", "ptr", &["ptr", "i64", "ptr", "i64"], Flag::NONE),
     rt("ts_napi_construct", "ptr", &["ptr", "i64", "ptr", "i64"], Flag::NONE),
     rt("ts_napi_get", "ptr", &["ptr", "ptr", "i64"], Flag::NONE),
+    rt("ts_napi_get_of", "ptr", &["ptr", "ptr", "i64"], Flag::NONE),
     // The other direction for an object: one the compiler fills a field at a
     // time, from the layout it is converting.
     rt("ts_napi_object", "ptr", &[], Flag::NOUNWIND),
@@ -52,6 +53,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `ArrayBuffer` are one `TsArray` on both sides of this boundary, so what
     // an addon reads is the program's own payload and what it writes it wrote
     // into an allocation this runtime made.
+    // An addon's object as a value a program holds, which is the counted
+    // object under the handle: a handle dies with its scope and a local does
+    // not.
+    rt("ts_napi_take", "ptr", &["ptr", "i64"], Flag::NONE),
+    rt("ts_napi_handle", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_obj_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_obj_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_napi_from_bytes", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_napi_to_bytes", "ptr", &["ptr", "i32", "i64"], Flag::NONE),
 ];
