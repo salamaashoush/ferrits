@@ -1,0 +1,424 @@
+//! `tsllvm:sql`, whose two interesting members are the binds and the row.
+//!
+//! Both are the same argument `runtime/sqlite.c`'s are, one protocol over. The
+//! types of what a program binds are known where it binds them, so
+//! `stmt.run(i, name, v)` is three `ts_pg_bind_*` calls and nothing between
+//! them. And postgres declares the type of every result column in its
+//! `RowDescription`, which `prepare` reads before a row is fetched, so a field
+//! read is one `ts_pg_col_*` chosen while compiling with no tag on the value
+//! and no box under it.
+//!
+//! That last part is where postgres is easier than sqlite rather than harder.
+//! sqlite is dynamically typed, so a column's declared type is a promise only
+//! on a `STRICT` table and the cell is a five-member union everywhere else;
+//! postgres types every column and always has.
+
+use super::super::*;
+use super::Cx;
+
+/// The statement a member was called on, and the row it answers.
+fn stmt_of<'a>(b: &Builder<'a>, cx: &Cx<'a>) -> R<(Operand, Ty)> {
+    let recv = cx.receiver(b)?;
+    let Ty::PgStatement(row) = cx.recv_ty.inner() else {
+        return err(
+            b.file,
+            cx.span,
+            format!("`{}` is a statement's, and this is a {}", cx.name(), cx.recv_ty),
+        );
+    };
+    Ok((recv, (**row).clone()))
+}
+
+/// `db.prepare(sql)`.
+///
+/// `Parse` and `Describe` in one round trip, and then, where the column list
+/// was readable, the prediction held against what postgres named. That second
+/// one is what makes every field read after it positional: it is paid once per
+/// statement rather than once per row, and a prediction that was wrong stops
+/// the program here rather than answering one column's value under another
+/// column's name.
+pub fn prepare<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`prepare` needs a statement to prepare");
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+    let sql = b.materialise(rv, t, r);
+    let ty = cx.ty.clone();
+    let rv = b.rt_call("ts_pg_prepare", vec![recv, sql], ty.clone(), Repr::F64);
+
+    let Ty::PgStatement(row) = ty.inner() else { return Ok((rv, ty, Repr::F64)) };
+    let Ty::Shape(shape) = row.inner() else { return Ok((rv, ty, Repr::F64)) };
+    let names = b.a.shapes.get(*shape as usize).map(|s| s.keys.clone()).unwrap_or_default();
+    if names.is_empty() {
+        return Ok((rv, ty, Repr::F64));
+    }
+    let stmt = b.into_temp(rv, ty.clone(), Repr::F64);
+    let items: Vec<Operand> =
+        names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
+    let list = b.into_temp(
+        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+        Ty::Array(Box::new(Ty::Str)),
+        Repr::F64,
+    );
+    let pin = b.rt_call("ts_pg_pin_columns", vec![stmt.clone(), list], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(pin));
+    Ok((RValue::Use(stmt), ty, Repr::F64))
+}
+
+/// `db.exec(sql)`: prepared, run for its effect and closed.
+///
+/// The extended query rather than the simple one, so this is one statement and
+/// not several. What a program wants several of is several calls, and the
+/// simple-query path would have to answer a different shape for each.
+pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`exec` needs a statement to run");
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+    let sql = b.materialise(rv, t, r);
+    let stmt_ty = Ty::PgStatement(Box::new(Ty::Void));
+    let rv = b.rt_call("ts_pg_prepare", vec![recv, sql], stmt_ty.clone(), Repr::F64);
+    let stmt = b.into_temp(rv, stmt_ty, Repr::F64);
+    let reset = b.rt_call("ts_pg_bind_reset", vec![stmt.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(reset));
+    let run = b.rt_call("ts_pg_execute", vec![stmt.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(run));
+    let step = b.rt_call("ts_pg_step", vec![stmt.clone()], Ty::Bool, Repr::Int);
+    b.emit(StmtKind::Eval(step));
+    let close = b.rt_call("ts_pg_stmt_close", vec![stmt], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(close));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
+/// One bind, from the type the compiler already has.
+///
+/// Every parameter goes over as text and that is deliberate: postgres casts a
+/// text parameter from the type it declared for that position, which
+/// `Describe` already told the runtime, where a binary parameter has to match
+/// that type's wire form exactly. The saving would be a few bytes on the way
+/// out and the cost would be a table of every type postgres has.
+fn bind<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand, e: &'a Expression<'a>) -> R<()> {
+    let (rv, ty, repr) = b.expr(e)?;
+    let inner = ty.inner().clone();
+    if matches!(inner, Ty::Null | Ty::Undef) {
+        let rv = b.rt_call("ts_pg_bind_null", vec![stmt.clone()], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(rv));
+        return Ok(());
+    }
+    let o = b.materialise(rv, ty, repr);
+    let (helper, value) = match &inner {
+        Ty::Num | Ty::NumSet(_) => {
+            let helper = if repr == Repr::Int { "ts_pg_bind_int" } else { "ts_pg_bind_double" };
+            (helper, b.coerce(o, inner.clone(), repr, Repr::F64))
+        }
+        Ty::Bool | Ty::BoolLit(_) => ("ts_pg_bind_bool", o),
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => ("ts_pg_bind_text", o),
+        Ty::TypedArray(_) => ("ts_pg_bind_bytes", o),
+        other => {
+            return err(
+                b.file,
+                cx.span,
+                format!(
+                    "`{}` binds a null, a number, a boolean, a string or bytes, and this \
+                     argument is a {other}",
+                    cx.name()
+                ),
+            )
+        }
+    };
+    let rv = b.rt_call(helper, vec![stmt.clone(), value], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(rv));
+    Ok(())
+}
+
+/// The parameters written at the call, in order, and then the Bind.
+fn bind_all<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand) -> R<()> {
+    let reset = b.rt_call("ts_pg_bind_reset", vec![stmt.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(reset));
+    for a in &cx.call.arguments {
+        let Some(e) = a.as_expression() else {
+            return err(b.file, cx.span, "a parameter has to be written out at the call");
+        };
+        bind(b, cx, stmt, e)?;
+    }
+    let run = b.rt_call("ts_pg_execute", vec![stmt.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(run));
+    Ok(())
+}
+
+/// One field of the current row.
+///
+/// A `null` test and then the cell, which is the five-member union every
+/// column has until the schema is read while compiling. Postgres has already
+/// declared the type of every result column, so which of the four readers this
+/// is, is a fact rather than a guess about the bytes: `ts_pg_col_kind` answers
+/// it from the `RowDescription` and not from the value.
+///
+/// What is not here yet is the narrowed field, where the type comes from the
+/// schema and the reader is settled while compiling with no test at all. That
+/// is `src/infer/sql.rs` with a postgres backend, and `NEXT-POSTGRES.md` says
+/// what it takes; the shape it lands in is `read_cell` with the branch folded
+/// away, exactly as `lower::sqlite::read_narrow` is.
+fn read_field<'a>(b: &mut Builder<'a>, stmt: &Operand, at: Operand, want: &Ty) -> R<Operand> {
+    let out = b.temp(want.clone(), Repr::F64);
+    let join = b.fresh();
+    let null =
+        b.rt_call("ts_pg_col_is_null", vec![stmt.clone(), at.clone()], Ty::Bool, Repr::Int);
+    let null = b.into_temp(null, Ty::Bool, Repr::Int);
+    let absent = b.fresh();
+    let present = b.fresh();
+    b.terminate(Term::If { cond: null, then: absent, else_: present });
+    b.start(absent);
+    let (rv, _, _) =
+        b.convert(RValue::Use(Operand::Const(Const::Null)), Ty::Null, Repr::F64, want, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out), rv));
+    b.terminate(Term::Goto(join));
+    b.start(present);
+    read_cell(b, stmt, at, want, out, join)
+}
+
+/// The union a column of an unreadable statement holds, by the kind postgres
+/// declared. Four arms and a `null` that the caller has already tested for.
+fn read_cell<'a>(
+    b: &mut Builder<'a>,
+    stmt: &Operand,
+    at: Operand,
+    cell: &Ty,
+    out: crate::mir::LocalId,
+    join: crate::mir::BlockId,
+) -> R<Operand> {
+    let kind = b.rt_call("ts_pg_col_kind", vec![stmt.clone(), at.clone()], Ty::Num, Repr::Int);
+    let kind = b.into_temp(kind, Ty::Num, Repr::Int);
+    let arms: [(i64, &str, Ty); 3] = [
+        (1, "ts_pg_col_num", Ty::Num),
+        (2, "ts_pg_col_bool", Ty::Bool),
+        (3, "ts_pg_col_bytes", Ty::TypedArray(crate::ty::Prim::U8)),
+    ];
+    for (tag, helper, ty) in arms {
+        let hit = b.fresh();
+        let miss = b.fresh();
+        let cond = b.into_temp(
+            RValue::Binary(BinOp::Eq, kind.clone(), Operand::Const(Const::Int(tag))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        b.terminate(Term::If { cond, then: hit, else_: miss });
+        b.start(hit);
+        let repr = if ty == Ty::Bool { Repr::Int } else { Repr::F64 };
+        let rv = b.rt_call(helper, vec![stmt.clone(), at.clone()], ty.clone(), repr);
+        let (rv, _, _) = b.convert(rv, ty, repr, cell, Repr::F64);
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join));
+        b.start(miss);
+    }
+    let rv = b.rt_call("ts_pg_col_text", vec![stmt.clone(), at], Ty::Str, Repr::F64);
+    let (rv, _, _) = b.convert(rv, Ty::Str, Repr::F64, cell, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out), rv));
+    b.terminate(Term::Goto(join));
+    b.start(join);
+    Ok(Operand::Copy(Place::Local(out)))
+}
+
+/// The whole row, once stepped.
+fn read_row<'a>(
+    b: &mut Builder<'a>,
+    what: &str,
+    span: Span,
+    stmt: &Operand,
+    row: &Ty,
+) -> R<Operand> {
+    let row_ty = row.clone();
+    match row.inner() {
+        Ty::Shape(shape) => {
+            let Some(sh) = b.a.shapes.get(*shape as usize).cloned() else {
+                return err(b.file, span, "a row has no layout");
+            };
+            let (names, fields) = (sh.keys, sh.fields);
+            // The layout is alphabetical and the statement answers in the
+            // order the columns were written, so the field read at position
+            // `i` is stored in the slot the sorted name list gives it.
+            let mut slots: Vec<Option<Operand>> = vec![None; fields.len()];
+            for (col, name) in names.iter().enumerate() {
+                let at = Operand::Const(Const::F64((col as f64).to_bits()));
+                let Some(slot) = fields.iter().position(|f| &f.name == name) else {
+                    return err(b.file, span, "a result column has no field in its row");
+                };
+                let want = fields[slot].ty.clone();
+                slots[slot] = Some(read_field(b, stmt, at, &want)?);
+            }
+            let mut items = Vec::with_capacity(slots.len());
+            for s in slots {
+                match s {
+                    Some(o) => items.push(o),
+                    None => return err(b.file, span, "a row field has no result column"),
+                }
+            }
+            let present = if fields.len() >= 32 { u32::MAX } else { (1u32 << fields.len()) - 1 };
+            Ok(b.into_temp(
+                RValue::Object { shape: *shape, fields: items, present, spread: Vec::new() },
+                row.clone(),
+                Repr::F64,
+            ))
+        }
+        // The hash table, for a statement whose column list this could not
+        // read. Written second and on purpose: the laid-out row is the claim
+        // and this is the fallback, and it is what every other client does for
+        // every statement there is.
+        Ty::Dict(cell) => {
+            let cell = (**cell).clone();
+            let row = b.rt_call(
+                "ts_sqlite_row_new",
+                vec![elem_ops_operand(&cell)],
+                row.clone(),
+                Repr::F64,
+            );
+            let row = b.into_temp(row, row_ty, Repr::F64);
+            let n = b.rt_call("ts_pg_column_count", vec![stmt.clone()], Ty::Num, Repr::F64);
+            let n = b.into_temp(n, Ty::Num, Repr::F64);
+            let i = b.temp(Ty::Num, Repr::F64);
+            b.emit(StmtKind::Assign(
+                Place::Local(i),
+                RValue::Use(Operand::Const(Const::F64(0f64.to_bits()))),
+            ));
+            let head = b.fresh();
+            let body = b.fresh();
+            let done = b.fresh();
+            b.terminate(Term::Goto(head));
+
+            b.start(head);
+            let more = b.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), n),
+                Ty::Bool,
+                Repr::Int,
+            );
+            b.terminate(Term::If { cond: more, then: body, else_: done });
+
+            b.start(body);
+            let at = Operand::Copy(Place::Local(i));
+            let name =
+                b.rt_call("ts_pg_column_name", vec![stmt.clone(), at.clone()], Ty::Str, Repr::F64);
+            let name = b.into_temp(name, Ty::Str, Repr::F64);
+            let value = read_field(b, stmt, at, &cell)?;
+            b.dict_set(row.clone(), name, value, &cell);
+            let next = b.into_temp(
+                RValue::Binary(
+                    BinOp::Add,
+                    Operand::Copy(Place::Local(i)),
+                    Operand::Const(Const::F64(1f64.to_bits())),
+                ),
+                Ty::Num,
+                Repr::F64,
+            );
+            b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(next)));
+            b.terminate(Term::Goto(head));
+
+            b.start(done);
+            Ok(row)
+        }
+        other => err(
+            b.file,
+            span,
+            format!("`{what}` answers a row, and this statement answers a {other}"),
+        ),
+    }
+}
+
+pub fn run<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (stmt, _) = stmt_of(b, &cx)?;
+    bind_all(b, &cx, &stmt)?;
+    // The walk to its end, which is what leaves the connection ready for the
+    // statement after this one. A command that answers no rows still has a
+    // `CommandComplete` and a `ReadyForQuery` to read.
+    let head = b.fresh();
+    let again = b.fresh();
+    let done = b.fresh();
+    b.terminate(Term::Goto(head));
+    b.start(head);
+    let cond = b.rt_call("ts_pg_step", vec![stmt.clone()], Ty::Bool, Repr::Int);
+    let cond = b.into_temp(cond, Ty::Bool, Repr::Int);
+    b.terminate(Term::If { cond, then: again, else_: done });
+    b.start(again);
+    b.terminate(Term::Goto(head));
+    b.start(done);
+
+    let changes = b.rt_call("ts_pg_affected", vec![stmt], Ty::Num, Repr::F64);
+    let changes = b.into_temp(changes, Ty::Num, Repr::F64);
+    let ty = cx.ty.clone();
+    let Ty::Shape(shape) = ty.inner() else {
+        return err(b.file, cx.span, "`run` answers a record");
+    };
+    Ok((
+        RValue::Object { shape: *shape, fields: vec![changes], present: 0b1, spread: Vec::new() },
+        ty,
+        Repr::F64,
+    ))
+}
+
+pub fn get<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (stmt, row) = stmt_of(b, &cx)?;
+    let ty = cx.ty.clone();
+    let out = b.temp(ty.clone(), Repr::F64);
+    bind_all(b, &cx, &stmt)?;
+    let cond = b.rt_call("ts_pg_step", vec![stmt.clone()], Ty::Bool, Repr::Int);
+    let cond = b.into_temp(cond, Ty::Bool, Repr::Int);
+    let have = b.fresh();
+    let none = b.fresh();
+    let join = b.fresh();
+    b.terminate(Term::If { cond, then: have, else_: none });
+
+    b.start(have);
+    let value = read_row(b, cx.name(), cx.span, &stmt, &row)?;
+    let (rv, _, _) = b.convert(RValue::Use(value), row.clone(), Repr::F64, &ty, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out), rv));
+    // The rest of the walk, so the connection is ready for the next statement.
+    let drain = b.fresh();
+    let drained = b.fresh();
+    b.terminate(Term::Goto(drain));
+    b.start(drain);
+    let more = b.rt_call("ts_pg_step", vec![stmt.clone()], Ty::Bool, Repr::Int);
+    let more = b.into_temp(more, Ty::Bool, Repr::Int);
+    b.terminate(Term::If { cond: more, then: drain, else_: drained });
+    b.start(drained);
+    b.terminate(Term::Goto(join));
+
+    b.start(none);
+    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+    b.terminate(Term::Goto(join));
+
+    b.start(join);
+    Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
+}
+
+pub fn all<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (stmt, row) = stmt_of(b, &cx)?;
+    let ty = cx.ty.clone();
+    let rows = b.into_temp(
+        RValue::Array { elem: row.clone(), elem_repr: Repr::F64, items: Vec::new() },
+        ty.clone(),
+        Repr::F64,
+    );
+    bind_all(b, &cx, &stmt)?;
+
+    let head = b.fresh();
+    let body = b.fresh();
+    let done = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let cond = b.rt_call("ts_pg_step", vec![stmt.clone()], Ty::Bool, Repr::Int);
+    let cond = b.into_temp(cond, Ty::Bool, Repr::Int);
+    b.terminate(Term::If { cond, then: body, else_: done });
+
+    b.start(body);
+    let value = read_row(b, cx.name(), cx.span, &stmt, &row)?;
+    let slot = b.slot_temp(row.clone(), Repr::F64, &rows);
+    let call = b.rt_call("ts_array_push_slot", vec![rows.clone()], row.clone(), Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(slot), call));
+    b.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
+    b.terminate(Term::Goto(head));
+
+    b.start(done);
+    Ok((RValue::Use(rows), ty, Repr::F64))
+}

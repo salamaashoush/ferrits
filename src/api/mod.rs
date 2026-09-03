@@ -542,6 +542,7 @@ macro_rules! t {
     ($r:expr, KeyObject) => { Ty::KeyObject };
     ($r:expr, Zlib) => { Ty::Zlib };
     ($r:expr, Database) => { Ty::Database };
+    ($r:expr, Sql) => { Ty::Sql };
     ($r:expr, Library) => { Ty::Library };
     ($r:expr, Session) => { Ty::Session };
     // The five statement counters node exposes, which are the ones
@@ -824,6 +825,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod set;
+pub mod pg;
 pub mod sqlite;
 mod dir;
 mod statwatcher;
@@ -905,6 +907,7 @@ static TABLES: &[&[Member]] = &[
     reflect::MEMBERS,
     regexp::MEMBERS,
     set::MEMBERS,
+    pg::MEMBERS,
     sqlite::MEMBERS,
     stats::MEMBERS,
     dir::MEMBERS,
@@ -1034,6 +1037,10 @@ pub static MODULES: &[&str] = &[
     // surface for at all: a terminal pane in a TUI needs one, and
     // `child_process` cannot give a child a controlling terminal.
     "tsllvm:pty",
+    // postgres, over the protocol rather than over libpq. Not `node:` because
+    // node has no such module and `sql` is nobody's name to take: a program
+    // with a `./sql.ts` beside it keeps it.
+    "tsllvm:sql",
 ];
 
 /// Which classes each builtin module exports by name.
@@ -1074,6 +1081,7 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     // `Session` is node's third and this declares its surface without building
     // it, so the name binds and every member of it refuses by name.
     ("sqlite", &["DatabaseSync", "Session", "StatementSync"]),
+    ("tsllvm:sql", &["SQL", "SQLStatement"]),
     ("readline/promises", &["Interface"]),
     ("string_decoder", &["StringDecoder"]),
     ("tls", &["SecureContext", "Server", "TLSSocket"]),
@@ -1325,6 +1333,7 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         // A statement, whose row type is what the parameter carries and what
         // `Row` in the table projects back out.
         Ty::Statement(_) => Some("StatementSync.prototype"),
+        Ty::PgStatement(_) => Some("SQLStatement.prototype"),
         Ty::ReadableStream(_) => Some("ReadableStream.prototype"),
         Ty::Readable(_) => Some("stream.Readable.prototype"),
         Ty::Writable(_) => Some("stream.Writable.prototype"),

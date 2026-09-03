@@ -1,0 +1,1019 @@
+// `tsllvm:sql`'s postgres half: protocol version 3, on the socket.
+//
+// There is no libpq here and the reason is not speed. Measured on this
+// machine, libpq's own buffered binary read with no field access is 91.1
+// nanoseconds a row against a raw floor of 87 to 94, so it costs nothing to
+// read through; `NEXT-POSTGRES.md` carries every number. What it costs is
+// elsewhere. It has no amalgamation and this build has nowhere to run a
+// `configure`. Its send queue is its own, and pipelining, which is the whole
+// of the win at 13.10 microseconds a row against 1.91, needs the client to
+// decide when to flush. And its rows arrive as a `char *` a field, where a
+// column whose type is known while compiling wants to be decoded straight out
+// of the socket buffer into a slot.
+//
+// So what is here is the part that has to be C: the framing, the handshake,
+// and turning one field of one row into a value this runtime owns. What is
+// deliberately not here is any loop over a result row, for the reason
+// `runtime/sqlite.c` says: a `SELECT` whose column list is written in the
+// source has its arity before the program runs, so `src/build/lower/pg.rs`
+// emits the field reads in a straight line and this file never sees a row as
+// a row.
+#include "rt.h"
+#include "async.h"
+#include "collections.h"
+#include "except.h"
+#include "text.h"
+
+#include <openssl/base64.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/sha.h>
+
+#include <errno.h>
+#include <stdarg.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+// The object identifiers this decodes binary. Everything else is asked for as
+// text, which is a per-column choice the Bind message makes: postgres takes a
+// format code for each result column, so a statement can have both.
+enum {
+  OID_BOOL = 16,
+  OID_BYTEA = 17,
+  OID_INT8 = 20,
+  OID_INT2 = 21,
+  OID_INT4 = 23,
+  OID_TEXT = 25,
+  OID_OID = 26,
+  OID_FLOAT4 = 700,
+  OID_FLOAT8 = 701,
+  OID_VARCHAR = 1043,
+};
+
+#define PG_MAX_PARAMS 64
+
+typedef struct TsPgConn {
+  int32_t rc;
+  int32_t kind;
+  int fd;
+  int32_t open;
+  // Whole messages, read in chunks. A field of the current row is a pointer
+  // into this, which is what makes a read a load rather than a copy; it stays
+  // valid until the next message is asked for, which is exactly one row.
+  unsigned char *rbuf;
+  size_t rcap, rhave, rat;
+  unsigned char *wbuf;
+  size_t wcap, wlen;
+  int32_t named;
+  TsString *user;
+  TsString *password;
+  TsString *database;
+} TsPgConn;
+
+typedef struct TsPgStatement {
+  int32_t rc;
+  int32_t kind;
+  TsPgConn *c;
+  char name[24];
+  int32_t ncols;
+  int32_t *ctype;
+  int16_t *cformat;
+  char **cname;
+  int32_t nparams;
+  int32_t *ptype;
+  // The row that is current, as offsets into the connection's read buffer.
+  const unsigned char *cell[PG_MAX_PARAMS];
+  int32_t celllen[PG_MAX_PARAMS];
+  int32_t have_row;
+  // Whether a walk is still open, so the next execute drains what is left.
+  int32_t running;
+  double affected;
+  // What the next execute will bind.
+  unsigned char *pbuf;
+  size_t pcap, plen;
+  int32_t pcount;
+  int32_t poff[PG_MAX_PARAMS];
+  int32_t psize[PG_MAX_PARAMS];
+} TsPgStatement;
+
+[[noreturn]] static void fail(const char *msg) { tsi_throw_message(msg); }
+
+// The counting pair for each of the two, which `rc::counting_ops` names and
+// `ty::BUILTINS` names again for the connection. The statement holds the
+// connection that prepared it, so letting go of the last statement is what
+// lets go of the socket.
+void ts_pg_dup(void *p);
+void ts_pg_drop(void *p);
+void ts_pg_stmt_dup(void *p);
+void ts_pg_stmt_drop(void *p);
+
+[[noreturn, gnu::format(printf, 1, 2)]] static void failf(const char *fmt, ...) {
+  char msg[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof msg, fmt, ap);
+  va_end(ap);
+  tsi_throw_message(msg);
+}
+
+// ---------------------------------------------------------------- big endian
+
+static void put32(unsigned char *p, uint32_t v) {
+  p[0] = (unsigned char)(v >> 24);
+  p[1] = (unsigned char)(v >> 16);
+  p[2] = (unsigned char)(v >> 8);
+  p[3] = (unsigned char)v;
+}
+
+static uint32_t get32(const unsigned char *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint16_t get16(const unsigned char *p) { return (uint16_t)(((uint32_t)p[0] << 8) | p[1]); }
+
+// ------------------------------------------------------------- write buffer
+
+static void wgrow(TsPgConn *c, size_t n) {
+  if (c->wlen + n <= c->wcap) return;
+  size_t want = c->wcap ? c->wcap : 4096;
+  while (want < c->wlen + n) want *= 2;
+  unsigned char *p = realloc(c->wbuf, want);
+  if (!p) fail("out of memory writing to postgres");
+  c->wbuf = p;
+  c->wcap = want;
+}
+
+static void wbytes(TsPgConn *c, const void *p, size_t n) {
+  wgrow(c, n);
+  memcpy(c->wbuf + c->wlen, p, n);
+  c->wlen += n;
+}
+
+static void wbyte(TsPgConn *c, unsigned char b) { wbytes(c, &b, 1); }
+static void wstr(TsPgConn *c, const char *s) { wbytes(c, s, strlen(s) + 1); }
+static void w32(TsPgConn *c, uint32_t v) {
+  unsigned char b[4];
+  put32(b, v);
+  wbytes(c, b, 4);
+}
+static void w16(TsPgConn *c, uint16_t v) {
+  unsigned char b[2] = { (unsigned char)(v >> 8), (unsigned char)v };
+  wbytes(c, b, 2);
+}
+
+// A message whose length is written once its body is. The tag is already in
+// the buffer and the four bytes after it are a hole.
+static size_t begin(TsPgConn *c, char tag) {
+  wbyte(c, (unsigned char)tag);
+  size_t at = c->wlen;
+  w32(c, 0);
+  return at;
+}
+
+static void end(TsPgConn *c, size_t at) { put32(c->wbuf + at, (uint32_t)(c->wlen - at)); }
+
+static void flush(TsPgConn *c) {
+  size_t at = 0;
+  while (at < c->wlen) {
+    ssize_t n = write(c->fd, c->wbuf + at, c->wlen - at);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fail("the connection to postgres could not be written to");
+    }
+    at += (size_t)n;
+  }
+  c->wlen = 0;
+}
+
+// -------------------------------------------------------------- read buffer
+
+// One more chunk, keeping whatever of the buffer has not been read yet. A
+// field of the row before this one points into what is dropped here, which is
+// why nothing may hold one across a step.
+static int fill(TsPgConn *c) {
+  if (c->rat > 0) {
+    memmove(c->rbuf, c->rbuf + c->rat, c->rhave - c->rat);
+    c->rhave -= c->rat;
+    c->rat = 0;
+  }
+  if (c->rhave == c->rcap) {
+    size_t want = c->rcap * 2;
+    unsigned char *p = realloc(c->rbuf, want);
+    if (!p) fail("out of memory reading from postgres");
+    c->rbuf = p;
+    c->rcap = want;
+  }
+  ssize_t n = read(c->fd, c->rbuf + c->rhave, c->rcap - c->rhave);
+  if (n < 0) {
+    if (errno == EINTR) return fill(c);
+    return 0;
+  }
+  if (n == 0) return 0;
+  c->rhave += (size_t)n;
+  return 1;
+}
+
+// The next message: its tag, its body and the body's length. The body stays in
+// the buffer and is good until the message after it is asked for.
+static int next(TsPgConn *c, unsigned char *tag, const unsigned char **body, uint32_t *len) {
+  for (;;) {
+    if (c->rhave - c->rat >= 5) {
+      uint32_t l = get32(c->rbuf + c->rat + 1);
+      if (l < 4) return 0;
+      if (c->rhave - c->rat >= (size_t)l + 1) {
+        *tag = c->rbuf[c->rat];
+        *body = c->rbuf + c->rat + 5;
+        *len = l - 4;
+        c->rat += (size_t)l + 1;
+        return 1;
+      }
+      // A message longer than the buffer: grow before asking for more, or the
+      // read below never has room to complete it.
+      while (c->rcap < (size_t)l + 1) {
+        unsigned char *p = realloc(c->rbuf, c->rcap * 2);
+        if (!p) fail("out of memory reading from postgres");
+        c->rbuf = p;
+        c->rcap *= 2;
+      }
+    }
+    if (!fill(c)) return 0;
+  }
+}
+
+// postgres's own words. `M` is the message every error has, `C` the SQLSTATE
+// and `P` a one-based character position in the statement.
+[[noreturn]] static void fail_error(const unsigned char *body, uint32_t len) {
+  char msg[512] = "postgres reported an error with no message";
+  char code[16] = "";
+  char pos[16] = "";
+  uint32_t at = 0;
+  while (at < len && body[at]) {
+    char field = (char)body[at++];
+    const char *v = (const char *)body + at;
+    size_t n = strnlen(v, len - at);
+    if (field == 'M') snprintf(msg, sizeof msg, "%.*s", (int)n, v);
+    if (field == 'C') snprintf(code, sizeof code, "%.*s", (int)n, v);
+    if (field == 'P') snprintf(pos, sizeof pos, "%.*s", (int)n, v);
+    at += (uint32_t)n + 1;
+  }
+  char out[640];
+  if (pos[0]) snprintf(out, sizeof out, "%s (%s, at character %s)", msg, code, pos);
+  else if (code[0]) snprintf(out, sizeof out, "%s (%s)", msg, code);
+  else snprintf(out, sizeof out, "%s", msg);
+  tsi_throw_message(out);
+}
+
+// The next message that is not one of the three the server may send at any
+// time. `S` and `N` carry settings and notices and `A` a `LISTEN` payload;
+// none of them answers anything asked for here.
+static int next_useful(TsPgConn *c, unsigned char *tag, const unsigned char **body, uint32_t *len) {
+  for (;;) {
+    if (!next(c, tag, body, len)) return 0;
+    if (*tag == 'S' || *tag == 'N' || *tag == 'A' || *tag == 'K') continue;
+    if (*tag == 'E') fail_error(*body, *len);
+    return 1;
+  }
+}
+
+// ------------------------------------------------------------------- SCRAM
+
+static size_t b64_encode(const unsigned char *in, size_t n, char *out) {
+  size_t w = EVP_EncodeBlock((uint8_t *)out, in, n);
+  out[w] = 0;
+  return w;
+}
+
+static size_t b64_decode(const char *in, size_t n, unsigned char *out, size_t cap) {
+  size_t w = 0;
+  if (!EVP_DecodeBase64((uint8_t *)out, &w, cap, (const uint8_t *)in, n)) return 0;
+  return w;
+}
+
+// One attribute out of a SCRAM message: `r=`, `s=` or `i=`, up to the comma.
+static const char *scram_attr(const char *s, size_t n, char key, size_t *len) {
+  size_t at = 0;
+  while (at < n) {
+    size_t end_at = at;
+    while (end_at < n && s[end_at] != ',') end_at++;
+    if (end_at - at >= 2 && s[at] == key && s[at + 1] == '=') {
+      *len = end_at - at - 2;
+      return s + at + 2;
+    }
+    at = end_at + 1;
+  }
+  return NULL;
+}
+
+static void hmac256(const unsigned char *key, size_t klen, const char *msg, size_t mlen,
+                    unsigned char out[32]) {
+  unsigned int n = 32;
+  HMAC(EVP_sha256(), key, klen, (const unsigned char *)msg, mlen, out, &n);
+}
+
+// RFC 5802 with SHA-256, which is what postgres 14 and after ask for.
+static void scram(TsPgConn *c, const char *password) {
+  unsigned char raw[18];
+  tsi_random_bytes(raw, sizeof raw);
+  char nonce[64];
+  b64_encode(raw, sizeof raw, nonce);
+
+  char bare[128];
+  int barelen = snprintf(bare, sizeof bare, "n=,r=%s", nonce);
+
+  size_t at = begin(c, 'p');
+  wstr(c, "SCRAM-SHA-256");
+  w32(c, (uint32_t)(barelen + 3));
+  wbytes(c, "n,,", 3);
+  wbytes(c, bare, (size_t)barelen);
+  end(c, at);
+  flush(c);
+
+  unsigned char tag;
+  const unsigned char *body;
+  uint32_t len;
+  if (!next_useful(c, &tag, &body, &len) || tag != 'R' || len < 4 || get32(body) != 11)
+    fail("postgres did not continue the SCRAM exchange");
+  const char *first = (const char *)body + 4;
+  size_t firstlen = len - 4;
+  char server_first[512];
+  if (firstlen >= sizeof server_first) fail("the SCRAM challenge is longer than this reads");
+  memcpy(server_first, first, firstlen);
+  server_first[firstlen] = 0;
+
+  size_t rlen = 0, slen = 0, ilen = 0;
+  const char *rnonce = scram_attr(server_first, firstlen, 'r', &rlen);
+  const char *salt64 = scram_attr(server_first, firstlen, 's', &slen);
+  const char *iters = scram_attr(server_first, firstlen, 'i', &ilen);
+  if (!rnonce || !salt64 || !iters) fail("the SCRAM challenge is missing a field");
+  unsigned char salt[128];
+  size_t saltlen = b64_decode(salt64, slen, salt, sizeof salt);
+  if (!saltlen) fail("the SCRAM salt could not be decoded");
+  char itersz[16];
+  snprintf(itersz, sizeof itersz, "%.*s", (int)ilen, iters);
+  int rounds = atoi(itersz);
+  if (rounds <= 0) fail("the SCRAM iteration count is not a number");
+
+  unsigned char salted[32], client_key[32], stored[32], sig[32], proof[32];
+  if (!PKCS5_PBKDF2_HMAC(password, strlen(password), salt, saltlen, (uint32_t)rounds,
+                         EVP_sha256(), 32, salted))
+    fail("the SCRAM key could not be derived");
+  hmac256(salted, 32, "Client Key", 10, client_key);
+  SHA256(client_key, 32, stored);
+
+  char without[256];
+  int wlen = snprintf(without, sizeof without, "c=biws,r=%.*s", (int)rlen, rnonce);
+  char auth[1024];
+  int alen = snprintf(auth, sizeof auth, "%.*s,%s,%.*s", barelen, bare, server_first, wlen, without);
+  hmac256(stored, 32, auth, (size_t)alen, sig);
+  for (int i = 0; i < 32; i++) proof[i] = (unsigned char)(client_key[i] ^ sig[i]);
+  char proof64[64];
+  size_t plen = b64_encode(proof, 32, proof64);
+
+  at = begin(c, 'p');
+  wbytes(c, without, (size_t)wlen);
+  wbytes(c, ",p=", 3);
+  wbytes(c, proof64, plen);
+  end(c, at);
+  flush(c);
+
+  if (!next_useful(c, &tag, &body, &len) || tag != 'R' || len < 4 || get32(body) != 12)
+    fail("postgres did not finish the SCRAM exchange");
+}
+
+// ------------------------------------------------------------------ connect
+
+// `postgres://user:password@host:port/database`, and the two spellings of the
+// scheme node and everyone else accept.
+typedef struct {
+  char host[256];
+  char user[128];
+  char password[256];
+  char database[128];
+  int port;
+} PgUrl;
+
+static void decode_into(char *out, size_t cap, const char *s, size_t n) {
+  size_t w = 0;
+  for (size_t i = 0; i < n && w + 1 < cap; i++) {
+    if (s[i] == '%' && i + 2 < n) {
+      char hex[3] = { s[i + 1], s[i + 2], 0 };
+      out[w++] = (char)strtol(hex, NULL, 16);
+      i += 2;
+    } else {
+      out[w++] = s[i];
+    }
+  }
+  out[w] = 0;
+}
+
+static void parse_url(const char *url, PgUrl *u) {
+  snprintf(u->host, sizeof u->host, "%s", "127.0.0.1");
+  snprintf(u->user, sizeof u->user, "%s", "postgres");
+  u->password[0] = 0;
+  u->database[0] = 0;
+  u->port = 5432;
+
+  const char *at = strstr(url, "://");
+  if (!at) failf("`%s` is not a postgres connection string", url);
+  at += 3;
+  const char *slash = strchr(at, '/');
+  const char *query = strchr(at, '?');
+  const char *authority_end = slash ? slash : (query ? query : at + strlen(at));
+  // The last `@` rather than the first: a password may carry one encoded, and
+  // a host may not carry one at all, so the last is the separator.
+  const char *sep = NULL;
+  for (const char *q = at; q < authority_end; q++)
+    if (*q == '@') sep = q;
+  const char *hostpart = at;
+  if (sep) {
+    const char *colon = memchr(at, ':', (size_t)(sep - at));
+    decode_into(u->user, sizeof u->user, at, (size_t)((colon ? colon : sep) - at));
+    if (colon) decode_into(u->password, sizeof u->password, colon + 1, (size_t)(sep - colon - 1));
+    hostpart = sep + 1;
+  }
+  const char *colon = memchr(hostpart, ':', (size_t)(authority_end - hostpart));
+  decode_into(u->host, sizeof u->host, hostpart, (size_t)((colon ? colon : authority_end) - hostpart));
+  if (colon) {
+    char p[16];
+    decode_into(p, sizeof p, colon + 1, (size_t)(authority_end - colon - 1));
+    u->port = atoi(p);
+  }
+  if (slash) {
+    const char *end_db = query ? query : slash + 1 + strlen(slash + 1);
+    decode_into(u->database, sizeof u->database, slash + 1, (size_t)(end_db - slash - 1));
+  }
+  if (!u->database[0]) snprintf(u->database, sizeof u->database, "%s", u->user);
+}
+
+static int dial(const PgUrl *u) {
+  char port[16];
+  snprintf(port, sizeof port, "%d", u->port);
+  struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
+  struct addrinfo *list = NULL;
+  if (getaddrinfo(u->host, port, &hints, &list) != 0 || !list)
+    failf("postgres at `%s` could not be resolved", u->host);
+  int fd = -1;
+  for (struct addrinfo *a = list; a; a = a->ai_next) {
+    fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+    if (fd < 0) continue;
+    if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
+    close(fd);
+    fd = -1;
+  }
+  freeaddrinfo(list);
+  if (fd < 0) failf("postgres at `%s` refused the connection", u->host);
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  return fd;
+}
+
+TsPgConn *ts_pg_connect(TsString *url) {
+  PgUrl u;
+  parse_url(ts_str_flatten(url), &u);
+  TsPgConn *c = ts_alloc((int64_t)sizeof *c);
+  c->kind = TS_OBJ_PG;
+  c->rc = 1;
+  c->fd = dial(&u);
+  c->rcap = 1 << 16;
+  c->rbuf = malloc(c->rcap);
+  if (!c->rbuf) fail("out of memory opening a postgres connection");
+  c->open = 1;
+  c->user = ts_str_new_lit(u.user);
+  c->database = ts_str_new_lit(u.database);
+  c->password = ts_str_new_lit(u.password);
+
+  // StartupMessage has no tag: a length and the protocol version, then the
+  // parameters and a terminator.
+  size_t at = c->wlen;
+  w32(c, 0);
+  w32(c, 196608);
+  wstr(c, "user");
+  wstr(c, u.user);
+  wstr(c, "database");
+  wstr(c, u.database);
+  wstr(c, "client_encoding");
+  wstr(c, "UTF8");
+  wbyte(c, 0);
+  put32(c->wbuf + at, (uint32_t)(c->wlen - at));
+  flush(c);
+
+  unsigned char tag;
+  const unsigned char *body;
+  uint32_t len;
+  for (;;) {
+    if (!next_useful(c, &tag, &body, &len)) fail("postgres closed the connection during startup");
+    if (tag == 'Z') break;
+    if (tag != 'R') continue;
+    uint32_t kind = len >= 4 ? get32(body) : 0;
+    if (kind == 0) continue;                        // AuthenticationOk
+    if (kind == 3) {                                // cleartext
+      size_t p = begin(c, 'p');
+      wstr(c, u.password);
+      end(c, p);
+      flush(c);
+      continue;
+    }
+    if (kind == 10) {                               // SASL
+      scram(c, u.password);
+      continue;
+    }
+    if (kind == 5) fail("postgres asked for MD5, which this refuses: it is broken and `scram-sha-256` is the default from postgres 14");
+    failf("postgres asked for an authentication method this does not have: %u", kind);
+  }
+  return c;
+}
+
+void ts_pg_close(void *p) {
+  TsPgConn *c = p;
+  if (!c->open) return;
+  size_t at = begin(c, 'X');
+  end(c, at);
+  flush(c);
+  close(c->fd);
+  c->open = 0;
+}
+
+// ---------------------------------------------------------------- statements
+
+// Everything up to the `ReadyForQuery` that ends the extended-query exchange.
+static void drain(TsPgConn *c) {
+  unsigned char tag;
+  const unsigned char *body;
+  uint32_t len;
+  while (next_useful(c, &tag, &body, &len))
+    if (tag == 'Z') return;
+}
+
+void *ts_pg_prepare(void *p, TsString *sql) {
+  TsPgConn *c = p;
+  if (!c->open) fail("the postgres connection is closed");
+  TsPgStatement *s = ts_alloc((int64_t)sizeof *s);
+  s->kind = TS_OBJ_PG_STMT;
+  s->rc = 1;
+  s->c = c;
+  ts_pg_dup(c);
+  snprintf(s->name, sizeof s->name, "s%d", ++c->named);
+
+  size_t at = begin(c, 'P');
+  wstr(c, s->name);
+  wstr(c, ts_str_flatten(sql));
+  w16(c, 0);
+  end(c, at);
+  at = begin(c, 'D');
+  wbyte(c, 'S');
+  wstr(c, s->name);
+  end(c, at);
+  at = begin(c, 'S');
+  end(c, at);
+  flush(c);
+
+  unsigned char tag;
+  const unsigned char *body;
+  uint32_t len;
+  while (next_useful(c, &tag, &body, &len)) {
+    if (tag == 'Z') break;
+    if (tag == 't') {                               // ParameterDescription
+      s->nparams = get16(body);
+      if (s->nparams > PG_MAX_PARAMS) fail("more parameters than this binds");
+      s->ptype = ts_alloc((int64_t)sizeof(int32_t) * (s->nparams ? s->nparams : 1));
+      for (int i = 0; i < s->nparams; i++) s->ptype[i] = (int32_t)get32(body + 2 + 4 * i);
+    } else if (tag == 'T') {                        // RowDescription
+      s->ncols = get16(body);
+      s->ctype = ts_alloc((int64_t)sizeof(int32_t) * (s->ncols ? s->ncols : 1));
+      s->cformat = ts_alloc((int64_t)sizeof(int16_t) * (s->ncols ? s->ncols : 1));
+      s->cname = ts_alloc((int64_t)sizeof(char *) * (s->ncols ? s->ncols : 1));
+      const unsigned char *at2 = body + 2;
+      for (int i = 0; i < s->ncols; i++) {
+        size_t n = strlen((const char *)at2);
+        char *name = ts_alloc((int64_t)n + 1);
+        memcpy(name, at2, n + 1);
+        s->cname[i] = name;
+        at2 += n + 1;
+        int32_t oid = (int32_t)get32(at2 + 6);
+        s->ctype[i] = oid;
+        // Binary for the fixed-width types this decodes and text for the rest,
+        // which is a choice the Bind message makes per column: a `numeric` and
+        // a `timestamptz` arrive as the digits postgres would have printed and
+        // an `int4` as four bytes.
+        s->cformat[i] = (int16_t)(oid == OID_BOOL || oid == OID_INT2 || oid == OID_INT4
+                                          || oid == OID_INT8 || oid == OID_FLOAT4
+                                          || oid == OID_FLOAT8 || oid == OID_OID
+                                      ? 1
+                                      : 0);
+        at2 += 18;
+      }
+    }
+  }
+  return s;
+}
+
+void ts_pg_stmt_close(void *p) {
+  TsPgStatement *s = p;
+  TsPgConn *c = s->c;
+  if (!c->open) return;
+  if (s->running) {
+    drain(c);
+    s->running = 0;
+  }
+  size_t at = begin(c, 'C');
+  wbyte(c, 'S');
+  wstr(c, s->name);
+  end(c, at);
+  at = begin(c, 'S');
+  end(c, at);
+  flush(c);
+  drain(c);
+}
+
+// ------------------------------------------------------------------- binding
+
+static void pgrow(TsPgStatement *s, size_t n) {
+  if (s->plen + n <= s->pcap) return;
+  size_t want = s->pcap ? s->pcap : 256;
+  while (want < s->plen + n) want *= 2;
+  unsigned char *p = realloc(s->pbuf, want);
+  if (!p) fail("out of memory binding a postgres parameter");
+  s->pbuf = p;
+  s->pcap = want;
+}
+
+static void slot(TsPgStatement *s, const void *bytes, int32_t n) {
+  if (s->pcount >= PG_MAX_PARAMS) fail("more parameters than this binds");
+  s->poff[s->pcount] = (int32_t)s->plen;
+  s->psize[s->pcount] = n;
+  s->pcount++;
+  if (n <= 0) return;
+  pgrow(s, (size_t)n);
+  memcpy(s->pbuf + s->plen, bytes, (size_t)n);
+  s->plen += (size_t)n;
+}
+
+void ts_pg_bind_reset(void *p) {
+  TsPgStatement *s = p;
+  s->pcount = 0;
+  s->plen = 0;
+}
+
+void ts_pg_bind_null(void *p) { slot(p, NULL, -1); }
+
+void ts_pg_bind_int(void *p, double v) {
+  char digits[32];
+  int64_t n = tsi_int_to_buf((int64_t)v, digits);
+  slot(p, digits, (int32_t)n);
+}
+
+void ts_pg_bind_double(void *p, double v) {
+  char digits[40];
+  int64_t n = tsi_num_to_buf(v, digits);
+  slot(p, digits, (int32_t)n);
+}
+
+void ts_pg_bind_text(void *p, TsString *v) {
+  slot(p, ts_str_flatten(v), (int32_t)ts_str_bytes(v));
+}
+
+void ts_pg_bind_bool(void *p, int32_t v) { slot(p, v ? "t" : "f", 1); }
+
+void ts_pg_bind_bytes(void *p, TsArray *v) {
+  // `bytea`'s hex input, which is what postgres reads for a text-format
+  // parameter of that type and is two characters a byte.
+  static const char hex[] = "0123456789abcdef";
+  TsPgStatement *s = p;
+  if (s->pcount >= PG_MAX_PARAMS) fail("more parameters than this binds");
+  int64_t n = v->len;
+  pgrow(s, (size_t)(n * 2 + 2));
+  char *out = (char *)s->pbuf + s->plen;
+  out[0] = '\\';
+  out[1] = 'x';
+  const unsigned char *in = (const unsigned char *)v->data;
+  for (int64_t i = 0; i < n; i++) {
+    out[2 + i * 2] = hex[in[i] >> 4];
+    out[3 + i * 2] = hex[in[i] & 15];
+  }
+  s->poff[s->pcount] = (int32_t)s->plen;
+  s->psize[s->pcount] = (int32_t)(n * 2 + 2);
+  s->pcount++;
+  s->plen += (size_t)(n * 2 + 2);
+}
+
+// ------------------------------------------------------------------ executing
+
+// Bind, Execute and Sync, and then read up to the first thing that answers.
+//
+// Every parameter goes over as text, which is what postgres reads for any type
+// without the client having to know the type: the server casts from the
+// parameter's own declared type, which `Describe` already told us and which a
+// binary parameter would have to match exactly.
+void ts_pg_execute(void *p) {
+  TsPgStatement *s = p;
+  TsPgConn *c = s->c;
+  if (!c->open) fail("the postgres connection is closed");
+  if (s->running) {
+    drain(c);
+    s->running = 0;
+  }
+  if (s->pcount != s->nparams) {
+    failf("the statement takes %d parameters and %d were bound", s->nparams, s->pcount);
+  }
+  size_t at = begin(c, 'B');
+  wbyte(c, 0);
+  wstr(c, s->name);
+  w16(c, 0);                                        // every parameter is text
+  w16(c, (uint16_t)s->pcount);
+  for (int i = 0; i < s->pcount; i++) {
+    w32(c, (uint32_t)s->psize[i]);
+    if (s->psize[i] > 0) wbytes(c, s->pbuf + s->poff[i], (size_t)s->psize[i]);
+  }
+  w16(c, (uint16_t)s->ncols);
+  for (int i = 0; i < s->ncols; i++) w16(c, (uint16_t)s->cformat[i]);
+  end(c, at);
+  at = begin(c, 'E');
+  wbyte(c, 0);
+  w32(c, 0);
+  end(c, at);
+  at = begin(c, 'S');
+  end(c, at);
+  flush(c);
+  s->running = 1;
+  s->have_row = 0;
+  s->affected = 0;
+}
+
+// One row into the cell table, or nothing where the walk is over.
+int32_t ts_pg_step(void *p) {
+  TsPgStatement *s = p;
+  TsPgConn *c = s->c;
+  if (!s->running) return 0;
+  unsigned char tag;
+  const unsigned char *body;
+  uint32_t len;
+  for (;;) {
+    if (!next_useful(c, &tag, &body, &len)) fail("postgres closed the connection mid-result");
+    if (tag == 'D') {
+      int n = get16(body);
+      if (n > PG_MAX_PARAMS) fail("more result columns than this reads");
+      const unsigned char *at = body + 2;
+      for (int i = 0; i < n; i++) {
+        int32_t l = (int32_t)get32(at);
+        at += 4;
+        s->celllen[i] = l;
+        s->cell[i] = l < 0 ? NULL : at;
+        if (l > 0) at += l;
+      }
+      s->have_row = 1;
+      return 1;
+    }
+    if (tag == 'C') {                               // CommandComplete
+      // `INSERT 0 3`, `UPDATE 3`, `DELETE 3`, `SELECT 3`: the count is the
+      // last word and is what `changes` answers.
+      const char *t = (const char *)body;
+      const char *sp = strrchr(t, ' ');
+      s->affected = sp ? atof(sp + 1) : 0;
+      continue;
+    }
+    if (tag == 'Z') {
+      s->running = 0;
+      s->have_row = 0;
+      return 0;
+    }
+  }
+}
+
+double ts_pg_affected(void *p) {
+  TsPgStatement *s = p;
+  return s->affected;
+}
+
+double ts_pg_column_count(void *p) {
+  TsPgStatement *s = p;
+  return s->ncols;
+}
+
+TsString *ts_pg_column_name(void *p, double i) {
+  TsPgStatement *s = p;
+  int at = (int)i;
+  if (at < 0 || at >= s->ncols) return ts_str_new_lit("");
+  return ts_str_new_lit(s->cname[at]);
+}
+
+// The prediction held against the server's own, once per statement rather than
+// once per row. Every read after it is positional, so a column list this
+// compiler read wrongly would answer one column's value under another's name.
+void ts_pg_pin_columns(void *p, TsArray *names) {
+  TsPgStatement *s = p;
+  if ((int64_t)s->ncols != names->len)
+    fail("the statement answers a different number of columns than its text said");
+  TsString **want = (TsString **)(void *)names->data;
+  for (int i = 0; i < s->ncols; i++) {
+    if (strcmp(s->cname[i], ts_str_flatten(want[i])) != 0)
+      fail("the statement names a column its text did not");
+  }
+}
+
+// ------------------------------------------------------------------ decoding
+
+static const unsigned char *field(TsPgStatement *s, int i, int32_t *len) {
+  if (!s->have_row || i < 0 || i >= s->ncols) fail("there is no row to read a column from");
+  *len = s->celllen[i];
+  return s->cell[i];
+}
+
+int32_t ts_pg_col_is_null(void *p, double i) {
+  int32_t len;
+  return field(p, (int)i, &len) == NULL;
+}
+
+// The four fixed-width shapes, straight out of the socket buffer. A column
+// whose type is not one of them arrived as text and is parsed from the digits,
+// which is what postgres would have printed.
+double ts_pg_col_num(void *p, double i) {
+  TsPgStatement *s = p;
+  int at = (int)i;
+  int32_t len;
+  const unsigned char *f = field(s, at, &len);
+  if (!f) return 0;
+  switch (s->ctype[at]) {
+    case OID_INT2:
+      return (double)(int16_t)get16(f);
+    case OID_INT4:
+    case OID_OID:
+      return (double)(int32_t)get32(f);
+    case OID_INT8: {
+      int64_t v = ((int64_t)get32(f) << 32) | get32(f + 4);
+      if (v > 9007199254740992LL || v < -9007199254740992LL) {
+        char msg[128];
+        char digits[24];
+        int64_t n = tsi_int_to_buf(v, digits);
+        digits[n] = 0;
+        snprintf(msg, sizeof msg,
+                 "Value is too large to be represented as a JavaScript number: %s", digits);
+        tsi_throw_named("RangeError", msg);
+      }
+
+      return (double)v;
+    }
+    case OID_FLOAT4: {
+      uint32_t bits = get32(f);
+      float x;
+      memcpy(&x, &bits, 4);
+      return (double)x;
+    }
+    case OID_FLOAT8: {
+      uint64_t bits = ((uint64_t)get32(f) << 32) | get32(f + 4);
+      double x;
+      memcpy(&x, &bits, 8);
+      return x;
+    }
+    default: {
+      char buf[64];
+      int n = len < (int32_t)sizeof buf - 1 ? len : (int32_t)sizeof buf - 1;
+      memcpy(buf, f, (size_t)n);
+      buf[n] = 0;
+      return atof(buf);
+    }
+  }
+}
+
+int32_t ts_pg_col_bool(void *p, double i) {
+  TsPgStatement *s = p;
+  int at = (int)i;
+  int32_t len;
+  const unsigned char *f = field(s, at, &len);
+  if (!f || len < 1) return 0;
+  return f[0] == 1 || f[0] == 't';
+}
+
+TsString *ts_pg_col_text(void *p, double i) {
+  TsPgStatement *s = p;
+  int at = (int)i;
+  int32_t len;
+  const unsigned char *f = field(s, at, &len);
+  if (!f || len <= 0) return ts_str_new_lit("");
+  char *bytes = NULL;
+  TsString *out = tsi_str_grow(len, &bytes);
+  memcpy(bytes, f, (size_t)len);
+  out->len = len;
+  out->u16len = u16_len_of(bytes, len);
+  return out;
+}
+
+TsArray *ts_pg_col_bytes(void *p, double i) {
+  TsPgStatement *s = p;
+  int at = (int)i;
+  int32_t len;
+  const unsigned char *f = field(s, at, &len);
+  // `bytea` arrives as text in postgres's hex form, `\x` and two characters a
+  // byte, because a binary `bytea` is the only type whose wire form this would
+  // have to know and the digits cost one pass.
+  if (!f || len < 2) return ts_array_new(1, 0, NULL);
+  int64_t n = (len - 2) / 2;
+  TsArray *out = ts_array_new(1, n, NULL);
+  unsigned char *o = (unsigned char *)out->data;
+  for (int64_t k = 0; k < n; k++) {
+    char hex[3] = { (char)f[2 + k * 2], (char)f[3 + k * 2], 0 };
+    o[k] = (unsigned char)strtol(hex, NULL, 16);
+  }
+  return out;
+}
+
+// What a column is, for the row a statement whose text this could not read
+// answers: the same five shapes `node:sqlite` names, decided by the type
+// postgres declared rather than by the value.
+int32_t ts_pg_col_kind(void *p, double i) {
+  TsPgStatement *s = p;
+  int at = (int)i;
+  int32_t len;
+  if (!field(s, at, &len)) return 0;                // null
+  switch (s->ctype[at]) {
+    case OID_INT2:
+    case OID_INT4:
+    case OID_INT8:
+    case OID_OID:
+    case OID_FLOAT4:
+    case OID_FLOAT8:
+      return 1;                                     // number
+    case OID_BOOL:
+      return 2;                                     // boolean
+    case OID_BYTEA:
+      return 3;                                     // bytes
+    default:
+      return 4;                                     // string
+  }
+}
+
+// ------------------------------------------------------------------ counting
+
+void ts_pg_dup(void *p) {
+  TsPgConn *c = p;
+  if (!c || c->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (c->rc < 0) rc_fail("dup of a postgres connection whose count is already negative", c);
+  if (c->kind != TS_OBJ_PG)
+    rc_fail("dup of a postgres connection with a corrupt kind, probably already freed", c);
+#endif
+  c->rc++;
+}
+
+void ts_pg_drop(void *p) {
+  TsPgConn *c = p;
+  if (!c || c->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (c->rc < 0) rc_fail("drop of a postgres connection whose count is already negative", c);
+  if (c->kind != TS_OBJ_PG)
+    rc_fail("drop of a postgres connection with a corrupt kind, probably already freed", c);
+#endif
+  if (--c->rc > 0) return;
+  if (c->open) {
+    close(c->fd);
+    c->open = 0;
+  }
+  free(c->rbuf);
+  free(c->wbuf);
+  ts_str_drop(c->user);
+  ts_str_drop(c->database);
+  ts_str_drop(c->password);
+  ts_free(c, (int64_t)sizeof *c);
+}
+
+TS_ELEM_OPS(ts_elem_pg, void, ts_pg_dup, ts_pg_drop);
+
+void ts_pg_stmt_dup(void *p) {
+  TsPgStatement *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a postgres statement whose count is already negative", s);
+  if (s->kind != TS_OBJ_PG_STMT)
+    rc_fail("dup of a postgres statement with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
+}
+
+void ts_pg_stmt_drop(void *p) {
+  TsPgStatement *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("drop of a postgres statement whose count is already negative", s);
+  if (s->kind != TS_OBJ_PG_STMT)
+    rc_fail("drop of a postgres statement with a corrupt kind, probably already freed", s);
+#endif
+  if (--s->rc > 0) return;
+  // The names and the two type tables are the statement's own, and the
+  // parameter buffer is `malloc`'s rather than the allocator's.
+  for (int i = 0; i < s->ncols; i++) ts_free(s->cname[i], (int64_t)strlen(s->cname[i]) + 1);
+  if (s->cname) ts_free(s->cname, (int64_t)sizeof(char *) * (s->ncols ? s->ncols : 1));
+  if (s->ctype) ts_free(s->ctype, (int64_t)sizeof(int32_t) * (s->ncols ? s->ncols : 1));
+  if (s->cformat) ts_free(s->cformat, (int64_t)sizeof(int16_t) * (s->ncols ? s->ncols : 1));
+  if (s->ptype) ts_free(s->ptype, (int64_t)sizeof(int32_t) * (s->nparams ? s->nparams : 1));
+  free(s->pbuf);
+  ts_pg_drop(s->c);
+  ts_free(s, (int64_t)sizeof *s);
+}
+
+TS_ELEM_OPS(ts_elem_pg_stmt, void, ts_pg_stmt_dup, ts_pg_stmt_drop);

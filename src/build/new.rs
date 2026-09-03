@@ -856,6 +856,19 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_ffi_open", vec![path], Ty::Library, Repr::F64);
             return Ok((rv, Ty::Library, Repr::F64));
         }
+        if cname == "SQL" {
+            let url = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, t, r) = self.expr_as(e, &Ty::Str, Repr::F64)?;
+                    self.materialise(rv, t, r)
+                }
+                None => {
+                    return err(self.file, n.span, "`new SQL` needs a connection string to open")
+                }
+            };
+            let rv = self.rt_call("ts_pg_connect", vec![url], Ty::Sql, Repr::F64);
+            return Ok((rv, Ty::Sql, Repr::F64));
+        }
         if cname == "DatabaseSync" {
             let path = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {

@@ -1293,9 +1293,11 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::KeyObject
         | Ty::Zlib
         | Ty::Database
+        | Ty::Sql
         | Ty::Library
         | Ty::Session
         | Ty::Statement(_)
+        | Ty::PgStatement(_)
         | Ty::RowIter(_)
         | Ty::ClientRequest
         | Ty::Http2Session

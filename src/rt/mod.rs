@@ -185,6 +185,7 @@ mod querystring;
 mod readline;
 mod stream;
 mod string;
+mod pg;
 mod sqlite;
 mod subtle;
 mod text;
@@ -237,6 +238,7 @@ static TABLES: &[&[Rt]] = &[
     readline::MEMBERS,
     stream::MEMBERS,
     string::MEMBERS,
+    pg::MEMBERS,
     sqlite::MEMBERS,
     subtle::MEMBERS,
     text::MEMBERS,

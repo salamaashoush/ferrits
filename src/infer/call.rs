@@ -2526,6 +2526,33 @@ impl<'a> Infer<'a> {
             }
             return Ty::Database;
         }
+        if cname == "SQL" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    if got.inner() != &Ty::Str {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new SQL` takes a `postgres://` connection string; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new SQL` needs a connection string to open"),
+            }
+            if n.arguments.len() > 1 {
+                self.err(
+                    n.span,
+                    format!(
+                        "`new SQL` takes a connection string and was given {}",
+                        n.arguments.len()
+                    ),
+                );
+            }
+            return Ty::Sql;
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let most = if cname == "URL" { 2 } else { 1 };
             for i in 0..most {

@@ -295,6 +295,15 @@ pub enum Ty {
     /// built until they are asked for, so a `for...of` over one steps sqlite
     /// and a `break` leaves the rest unread.
     RowIter(Box<Ty>),
+    /// `SQL`: one postgres connection, over the protocol rather than over
+    /// libpq. What decides that is in `NEXT-POSTGRES.md` and it is not speed:
+    /// libpq reads a row for nothing, and it has no amalgamation, no send
+    /// queue of ours to pipeline with, and a `char *` a field where a column
+    /// whose type is known while compiling wants a slot.
+    Sql,
+    /// A postgres statement, carrying the type of the row it answers, which is
+    /// what `Statement` is for sqlite and for the same reason.
+    PgStatement(Box<Ty>),
     /// `StatementSync`, carrying the type of the row it answers.
     ///
     /// That parameter is the whole reason this is not one row in `BUILTINS`.
@@ -1241,6 +1250,7 @@ impl Ty {
             // one here: `Statement` is in this arm rather than the leaf one
             // below for the reason the comment above gives.
             | Ty::Statement(t)
+            | Ty::PgStatement(t)
             | Ty::RowIter(t)
             | Ty::Group(t) => t.refused(),
             Ty::Map(k, v) | Ty::TransformStream(k, v) => k.refused() || v.refused(),
@@ -1268,6 +1278,7 @@ impl Ty {
             | Ty::Union(_)
             | Ty::Sum(_)
             | Ty::Database
+            | Ty::Sql
             | Ty::Library
             | Ty::Session
             | Ty::Foreign(_)
@@ -1533,6 +1544,8 @@ impl std::fmt::Display for Ty {
                 write!(f, "({}) => {}", ps.join(", "), sig.ret.name())
             }
             Ty::Statement(_) => f.write_str("StatementSync"),
+            Ty::Sql => f.write_str("SQL"),
+            Ty::PgStatement(_) => f.write_str("SQLStatement"),
             Ty::RowIter(e) => write!(f, "Iterator<{e}>"),
             Ty::ClientRequest => f.write_str("http.ClientRequest"),
             Ty::Http2Session => f.write_str("ClientHttp2Session"),
@@ -1852,6 +1865,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
     b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
     b(Ty::Database, Some("DatabaseSync.prototype"), ("ts_sqlite_db_dup", "ts_sqlite_db_drop"), "@ts_elem_sqlite_db"),
+    b(Ty::Sql, Some("SQL.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),
     b(Ty::Library, Some("DynamicLibrary.prototype"), ("ts_ffi_dup", "ts_ffi_drop"), "@ts_elem_library"),
     b(Ty::Session, Some("Session.prototype"), ("ts_sqlite_session_dup", "ts_sqlite_session_drop"), "@ts_elem_sqlite_session"),
     b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),

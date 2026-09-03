@@ -58,6 +58,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::TransformStream(..)
             | Ty::TransformController(_)
             | Ty::Statement(_)
+            | Ty::PgStatement(_)
             | Ty::RowIter(_)
             | Ty::Group(_)
             | Ty::Map(..)
@@ -126,6 +127,9 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         Ty::Statement(_) | Ty::RowIter(_) => {
             Some(("ts_sqlite_stmt_dup", "ts_sqlite_stmt_drop"))
         }
+        // The same shape for postgres, and the same reason: the statement
+        // holds the connection that prepared it.
+        Ty::PgStatement(_) => Some(("ts_pg_stmt_dup", "ts_pg_stmt_drop")),
         Ty::ReadableStream(_) => Some(("ts_stream_dup", "ts_stream_drop")),
         // Node's own shape over that stream, which is a second object: it
         // holds the stream and the listeners, and letting go of it is letting
