@@ -55,6 +55,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the releases on it from every frame between here and the handler.
     rt("ts_signal_abort", "void", &["ptr", "ptr", "ptr"], Flag::LOOP),
     // Registering one is a store into a list and calls nothing back.
+    // The two statics that answer a signal nothing owns a controller for.
+    // Neither claims `NOUNWIND`: both end in `ts_signal_abort`, which runs the
+    // program's own listeners.
+    rt("ts_signal_aborted_with", "ptr", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_signal_any", "ptr", &["ptr"], Flag::LOOP),
     rt(
         "ts_signal_add_abort",
         "void",

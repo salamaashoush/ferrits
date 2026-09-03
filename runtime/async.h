@@ -54,6 +54,11 @@ void ts_immediate_ref(void *p);
 void ts_immediate_unref(void *p);
 int32_t ts_immediate_has_ref(void *p);
 
+// `AbortSignal.abort(reason)` and `AbortSignal.any(signals)`, the two statics
+// that answer a signal nothing owns a controller for.
+void *ts_signal_aborted_with(void *reason, const TsElemOps *ops);
+void *ts_signal_any(TsArray *signals);
+
 // A pending promise that will hold a string, and the two ways to settle one
 // from outside the loop's own file. Both take the reference the caller holds
 // rather than lending it, which is what a completion has to hand over.

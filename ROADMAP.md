@@ -695,6 +695,29 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       compile error naming the bound rather than a `Uint8Array` built out of
       something that was never bytes, and
       `examples/types/stream_consumers_strings.ts` counts that refusal
+- [x] BQ. `AbortSignal.abort` and `AbortSignal.any`, the two statics that
+      answer a signal nothing owns a controller for. `any` is a list of sources
+      each holding the other end: the derived signal holds a reference to every
+      source and each source names it back without one, so a source cannot be
+      freed while something derived from it is alive and the back pointer is
+      always to something still there. No cycle, a source knowing nothing of
+      what derives from it until one says so.
+
+      A list of its own rather than the `SigWatch` the HTTP client uses, and
+      that is the standard's order rather than a convenience: an abort
+      algorithm runs *before* a signal's own `abort` event and a dependent
+      signal is aborted *after* it, so the two cannot share a pass. Measured
+      rather than read, and the first shape got it backwards:
+      `a.signal.addEventListener` beside
+      `AbortSignal.any([a.signal]).addEventListener` runs the source's first
+      under node and under bun, and ran the derived one's first here.
+
+      `AbortSignal.timeout` is the third and is refused by name. Its reason is
+      a `TimeoutError` reading "The operation was aborted due to timeout" under
+      node and "The operation timed out." under bun, and unlike `abort` there
+      is no argument a caller could settle it with: it is the disagreement
+      `controller.abort()` already refuses over, one message further out of
+      reach. `examples/types/abort_timeout.ts` counts it
 - [x] BL. A module-level binding written once is borrowed rather than counted.
       `draw.rect(RECTS[i], colour)` reads the singleton out of a global and
       the rectangle out of another, and each was dup'd to be passed and

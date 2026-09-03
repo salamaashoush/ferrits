@@ -2743,8 +2743,27 @@ struct TsSignal {
   // every other emitter here has, so `addEventListener("abort", f)` and
   // `signal.onabort = f` share one and run in the order they were registered.
   TsListener *on_abort;
+  // `AbortSignal.any`, from both ends. `sources` is what this one derives
+  // from and holds a reference to each; `dependents` is what derives from this
+  // one and holds none, each of those taking itself off as it goes. One
+  // direction owning and the other not is what makes the pair safe without a
+  // cycle: a source cannot be freed while something derived from it is alive,
+  // so a bare back pointer names something that is still there.
+  //
+  // A list of its own rather than a `SigWatch`, and that is the standard's
+  // order rather than a convenience: an abort algorithm runs *before* the
+  // signal's own `abort` event and a dependent signal is aborted *after* it,
+  // so the two cannot share a pass.
+  struct TsSignal **sources;
+  int32_t nsources;
+  struct TsSignal **dependents;
+  int32_t ndeps, depcap;
   struct TsSignal *sig_next;
 };
+
+// One signal derives from another, and stops. Declared here because
+// `ts_signal_drop` takes the second and sits above both.
+static void signal_undepend(TsSignal *src, TsSignal *dep);
 
 static void task_unbind(TsTask *t) {
   for (TsSignal *s = cur_loop()->all_signals; s; s = s->sig_next) {
@@ -2796,6 +2815,18 @@ void ts_signal_drop(TsSignal *s) {
   if (s->reason_ops && s->reason) s->reason_ops->drop(s->reason);
   s->reason = NULL;
   tsi_listeners_free(&s->on_abort);
+  // The back pointer comes off before the source does, so nothing names this
+  // one after it has gone.
+  for (int32_t i = 0; i < s->nsources; i++) {
+    signal_undepend(s->sources[i], s);
+    ts_signal_drop(s->sources[i]);
+  }
+  free(s->sources);
+  s->sources = NULL;
+  s->nsources = 0;
+  free(s->dependents);
+  s->dependents = NULL;
+  s->ndeps = s->depcap = 0;
   free(s->bound);
   s->bound = NULL;
   free(s->watchers);
@@ -2846,11 +2877,54 @@ void ts_signal_abort(TsSignal *s, void *reason, const TsElemOps *ops) {
   s->nwatch = s->wcap = 0;
   for (int32_t i = 0; i < n; i++) w[i].on_abort(w[i].ctx);
   free(w);
-  // The program's own listeners last, which is the order the standard gives:
-  // the abort algorithms run and then the event is fired. The event object is
-  // built inside the walk and only if something wants one.
+  // The program's own listeners after the abort algorithms above, which is the
+  // order the standard gives. The event object is built inside the walk and
+  // only if something wants one.
   tsi_emit0_at(&s->on_abort, signal_abort_event, ts_event_drop, tsi_event_phase,
                NULL);
+  // And the signals derived from this one last of all, so that a dependent's
+  // `abort` event fires after this one's rather than inside its propagation.
+  // That order was measured: `a.signal.addEventListener` beside
+  // `AbortSignal.any([a.signal]).addEventListener` runs the source's first
+  // under node and under bun.
+  //
+  // A reference on each for the length of the pass, because a listener above
+  // may have been the last thing holding one, and the list is taken first so
+  // that a dependent removing itself cannot walk it while it is being walked.
+  int32_t nd = s->ndeps;
+  TsSignal **deps = s->dependents;
+  s->dependents = NULL;
+  s->ndeps = s->depcap = 0;
+  for (int32_t i = 0; i < nd; i++) ts_signal_dup(deps[i]);
+  for (int32_t i = 0; i < nd; i++) {
+    // The reason is handed on rather than rebuilt, and `ts_signal_abort` takes
+    // a reference of its own.
+    ts_signal_abort(deps[i], s->reason, s->reason_ops);
+  }
+  for (int32_t i = 0; i < nd; i++) ts_signal_drop(deps[i]);
+  free(deps);
+}
+
+// One signal derives from another, which is what `AbortSignal.any` records.
+// The dependent holds the source and the source names the dependent, so the
+// back pointer is always to something still there.
+static void signal_depend(TsSignal *src, TsSignal *dep) {
+  if (src->ndeps == src->depcap) {
+    src->depcap = src->depcap ? src->depcap * 2 : 2;
+    src->dependents =
+        realloc(src->dependents, sizeof(*src->dependents) * (size_t)src->depcap);
+    if (!src->dependents) trap("out of memory deriving a signal");
+  }
+  src->dependents[src->ndeps++] = dep;
+}
+
+static void signal_undepend(TsSignal *src, TsSignal *dep) {
+  for (int32_t i = 0; i < src->ndeps; i++) {
+    if (src->dependents[i] != dep) continue;
+    src->dependents[i] = src->dependents[src->ndeps - 1];
+    src->ndeps--;
+    return;
+  }
 }
 
 // `signal.addEventListener("abort", f)`, `removeEventListener` and the
@@ -2920,6 +2994,46 @@ void ts_signal_check(TsSignal *s) {
     if (!s->bound) trap("out of memory");
   }
   s->bound[s->nbound++] = lp->cur_task;
+}
+
+// `AbortSignal.abort(reason)`: one that has already aborted.
+//
+// The reason is required for the same measured reason `controller.abort` needs
+// one: node's default reads "This operation was aborted" and bun's reads "The
+// operation was aborted.", so there is no default this could pick that agrees
+// with both.
+void *ts_signal_aborted_with(void *reason, const TsElemOps *ops) {
+  TsSignal *s = ts_signal_new();
+  ts_signal_abort(s, reason, ops);
+  return s;
+}
+
+// `AbortSignal.any(signals)`: one that ends as soon as any of them does,
+// carrying that one's reason.
+void *ts_signal_any(TsArray *signals) {
+  TsSignal *out = ts_signal_new();
+  int64_t n = signals ? signals->len : 0;
+  if (n > 0) {
+    out->sources = calloc((size_t)n, sizeof *out->sources);
+    if (!out->sources) trap("out of memory deriving a signal");
+    for (int64_t i = 0; i < n; i++) {
+      TsSignal *src = ((TsSignal **)(void *)signals->data)[i];
+      if (!src) continue;
+      ts_signal_dup(src);
+      out->sources[out->nsources++] = src;
+      signal_depend(src, out);
+    }
+  }
+  // One that had already ended decides this one at once, and the first of them
+  // wins: that is what both engines answer for a list of two already-aborted
+  // signals, measured rather than read.
+  for (int32_t i = 0; i < out->nsources; i++) {
+    TsSignal *src = out->sources[i];
+    if (!atomic_load_explicit(&src->aborted, memory_order_relaxed)) continue;
+    ts_signal_abort(out, src->reason, src->reason_ops);
+    break;
+  }
+  return out;
 }
 
 // ---------------------------------------------------- structured concurrency

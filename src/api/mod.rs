@@ -524,6 +524,7 @@ macro_rules! t {
     ($r:expr, EventSource) => { Ty::EventSource };
     ($r:expr, Blob) => { Ty::Blob };
     ($r:expr, Timeout) => { Ty::Timeout };
+    ($r:expr, Signal) => { Ty::Signal };
     ($r:expr, Immediate) => { Ty::Immediate };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
