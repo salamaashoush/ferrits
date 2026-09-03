@@ -1692,6 +1692,10 @@ fn analyze_once<'a>(
         inf.file = f;
         let body = &graph.unit(f).program.body;
         inf.collect_enums(body);
+        // Before the imports are bound, which is the pass below: it returns on
+        // its first error, so an augmentation refused after it is one the
+        // program is never told about.
+        inf.refuse_augmentations(body);
         inf.declare_types(body);
         inf.declare_classes(body);
         inf.declare_exports(body);

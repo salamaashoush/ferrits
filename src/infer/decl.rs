@@ -906,6 +906,91 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Whether an augmentation's body declares a value rather than only types.
+    ///
+    /// The two halves of `declare module` behave differently everywhere else,
+    /// so they cannot share one refusal. A body of `interface` and `type` is a
+    /// merge into what the module already exports, adds nothing at run time,
+    /// and is the program node runs; a body with a `function` or a `const` in
+    /// it asks for an export the module does not have, and node refuses the
+    /// import.
+    fn augments_a_value(body: &'a [Statement<'a>]) -> bool {
+        body.iter().any(|s| match s {
+            Statement::TSInterfaceDeclaration(_) | Statement::TSTypeAliasDeclaration(_) => false,
+            Statement::ExportDeclaration(d) => !matches!(
+                &d.declaration,
+                Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_)
+            ),
+            Statement::EmptyStatement(_) | Statement::ImportDeclaration(_) => false,
+            _ => true,
+        })
+    }
+
+    /// `declare module "x" { ... }`, which is refused, and refused here rather
+    /// than where statements are checked.
+    ///
+    /// It used to reach the `outside the supported subset` arm in `tc_stmt`,
+    /// which names nothing, and a program that also imported the augmented
+    /// name never saw even that: imports are bound in the pass above this one
+    /// and it returns on its first error, so all the program was told was that
+    /// the member it had just declared is not exported.
+    ///
+    /// Two refusals, because the two shapes are two different facts.
+    ///
+    /// A body declaring a **value** is refused the way an unsupported
+    /// construct is, because node and bun refuse it too.
+    /// `declare module "node:path" { export function twice(p: string): string }`
+    /// is clean under `tsc --strict` and then
+    /// `SyntaxError: The requested module 'node:path' does not provide an
+    /// export named 'twice'` under node and `Export named 'twice' not found in
+    /// module 'node:path'` under bun. There is no behaviour to match.
+    ///
+    /// A body declaring only **types** is refused as a gap, because node and
+    /// bun both run it: `declare module "./lib.ts" { interface Request { user?:
+    /// string } }` merges into an interface the module already exports, emits
+    /// nothing, and prints. It is the shape every middleware package in node
+    /// is typed with. Until the mechanism in `NEXT-EXTEND.md`'s item 2 exists
+    /// the merge is not performed, and saying so here is better than dropping
+    /// it and reporting a missing property somewhere else.
+    ///
+    /// A declaration file is left alone in both cases. `declare module "x"`
+    /// there is how a package with no types of its own is described, nothing
+    /// in this compiler reads one yet, and refusing it would stop every
+    /// `.d.ts` that has one.
+    pub(super) fn refuse_augmentations(&mut self, body: &'a [Statement<'a>]) {
+        if self.graph.unit(self.file).declaration {
+            return;
+        }
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            let Statement::TSExternalModuleDeclaration(m) = stmt else { continue };
+            let spec = m.id.value.as_str();
+            let inner = m.body.as_ref().map(|b| b.body.as_slice()).unwrap_or_default();
+            let msg = if Self::augments_a_value(inner) {
+                let fix = match crate::api::normalise_specifier(spec) {
+                    Some(module) => format!(
+                        "`{module}` is one this compiler declares, and the line that would add \
+                         a member to it goes in its file under src/api/"
+                    ),
+                    None => "a module's exports here are the ones its own source exports"
+                        .to_string(),
+                };
+                format!(
+                    "a program cannot add an export to `{spec}`; what a module exports is fixed \
+                     when the program is compiled, and node and bun both refuse the import this \
+                     would describe: {fix}"
+                )
+            } else {
+                format!(
+                    "the types this adds to `{spec}` are not merged into it yet, so a program \
+                     reading one would be told the property is not there. node and bun both run \
+                     this, so it is a gap and not a divergence: NEXT-EXTEND.md's item 2 is where \
+                     the mechanism is decided"
+                )
+            };
+            self.err(m.span, msg);
+        }
+    }
+
     /// Registers every `interface` and `type` name before any body is
     /// resolved, so a type may refer to itself or to one declared later.
     pub(super) fn declare_types(&mut self, body: &'a [Statement<'a>]) {
