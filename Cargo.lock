@@ -4375,6 +4375,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlcheck"
+version = "0.1.0"
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4990,6 +4994,7 @@ dependencies = [
  "oxc_syntax",
  "rustc-hash",
  "serde_json",
+ "sqlcheck",
  "tokio",
 ]
 

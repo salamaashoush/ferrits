@@ -27,13 +27,11 @@ cargo build --release --quiet || exit 1
 # same library the compiled programs link rather than whatever the machine has
 # installed. `runtime/vendor/NOTICE` measures the difference and it is large.
 sq=runtime/vendor/sqlite
-defines="-DSQLITE_ENABLE_COLUMN_METADATA=1 -DSQLITE_ENABLE_DBSTAT_VTAB=1
-  -DSQLITE_ENABLE_FTS3=1 -DSQLITE_ENABLE_FTS3_PARENTHESIS=1 -DSQLITE_ENABLE_FTS5=1
-  -DSQLITE_ENABLE_GEOPOLY=1 -DSQLITE_ENABLE_MATH_FUNCTIONS=1
-  -DSQLITE_ENABLE_PERCENTILE=1 -DSQLITE_ENABLE_PREUPDATE_HOOK=1
-  -DSQLITE_ENABLE_RBU=1 -DSQLITE_ENABLE_RTREE=1 -DSQLITE_ENABLE_SESSION=1
-  -DSQLITE_ENABLE_UPDATE_DELETE_LIMIT=1 -DSQLITE_DEFAULT_MEMSTATUS=0
-  -DSQLITE_THREADSAFE=2"
+# Read out of `sqlite_defines.rs` rather than written again here: this used to
+# be a fourth copy of the list, and a define that reaches one copy and not
+# another is a different library under the same name.
+defines=$(grep -oE '"-DSQLITE_[A-Z0-9_]*=[0-9]*"' sqlite_defines.rs | tr -d '"' | tr '\n' ' ')
+[ -n "$defines" ] || { echo "cannot read the sqlite defines from sqlite_defines.rs" >&2; exit 1; }
 echo "building the C floor, which is one 269,668-line translation unit" >&2
 # shellcheck disable=SC2086
 clang -O2 -w -I"$sq" $defines -c "$sq/sqlite3.c" -o "$work/sqlite3.o" || exit 1

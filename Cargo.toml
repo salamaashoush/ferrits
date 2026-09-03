@@ -3,6 +3,13 @@ name = "tsllvm"
 version = "0.1.0"
 edition = "2021"
 
+# One member, and it exists so that `unsafe_code = "forbid"` below can stay
+# exactly what it says. Preparing a program's SQL while compiling means calling
+# sqlite, and a `forbid` cannot be lifted by an `allow`; `sqlcheck` holds those
+# calls and links the same amalgamation a program links.
+[workspace]
+members = ["sqlcheck"]
+
 [dependencies]
 oxc_allocator = "=0.147.0"
 oxc_ast = "=0.147.0"
@@ -50,6 +57,13 @@ serde_json = "=1.0.151"
 # The registry client and the install are async and this compiler is not, so a
 # runtime exists to block on one call at a time.
 tokio = { version = "=1.53.1", features = ["rt-multi-thread"] }
+
+# The same sqlite a program links, so a statement can be prepared while
+# compiling. `sqlcheck/build.rs` compiles `runtime/vendor/sqlite/sqlite3.c`
+# with the defines in `sqlite_defines.rs`, which is the list `src/main.rs`
+# compiles the program's copy with: an answer from a different build is not an
+# answer about the program that will run.
+sqlcheck = { path = "sqlcheck" }
 
 # The compiler carries `runtime/` inside it, which is 18 MB of C, C++ and
 # assembly across 764 files, and 3.3 MB of it deflated. Pure Rust and no build

@@ -78,15 +78,15 @@ RAYDEF=(-DPLATFORM_DESKTOP_GLFW -DGRAPHICS_API_OPENGL_33 -D_GLFW_X11
 RAYINC=(-Iruntime/vendor/raylib -Iruntime/vendor/raylib/external/glfw/include
         -Iruntime/vendor/raygui)
 # sqlite takes fifteen defines of its own, and they are read out of
-# `src/main.rs` rather than repeated here for the reason the unit lists are.
-# Half of them decide which functions the library has at all: without
+# `sqlite_defines.rs` rather than repeated here for the reason the unit lists
+# are. Half of them decide which functions the library has at all: without
 # `SQLITE_ENABLE_COLUMN_METADATA` there is no `sqlite3_column_origin_name`, so
 # `runtime/sqlite.c` links against nothing, the linker falls through to the
 # bitcode archive looking for it and reports `file format not recognized` about
 # a file that is perfectly well formed. That is a day's worth of wrong trail
 # and it is why this list is read rather than written.
-mapfile -t SQLDEF < <(sed -n '/^const SQLITE_DEFINES/,/^];/p' src/main.rs                       | grep -oE '"-DSQLITE_[A-Z0-9_]*=[0-9]*"' | tr -d '"')
-[ ${#SQLDEF[@]} -gt 0 ] || { echo "cannot read the sqlite defines from src/main.rs" >&2; exit 1; }
+mapfile -t SQLDEF < <(grep -oE '"-DSQLITE_[A-Z0-9_]*=[0-9]*"' sqlite_defines.rs | tr -d '"')
+[ ${#SQLDEF[@]} -gt 0 ] || { echo "cannot read the sqlite defines from sqlite_defines.rs" >&2; exit 1; }
 # `crypto.c` calls into BoringSSL, so these have to link it. Rather than
 # compile 405 more translation units here, ask the compiler for the archive it
 # already built: every `ts_` symbol is defined by the objects above, so the
