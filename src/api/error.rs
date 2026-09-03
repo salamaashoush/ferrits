@@ -11,6 +11,12 @@ const V8_STACK: &str = "it is V8's own rather than any edition of ECMAScript, an
                         compiled away";
 
 members! {
+    // `name: message`, which `console.log` and an uncaught error already write
+    // and which nothing yet lets a program ask for.
+    "Error.prototype" {
+        fn toString() -> Str = Lower::Todo;
+    }
+
     "Error" {
         // Every type there is, which is why the parameter is `_`: a program
         // asks this of a value it has not narrowed, and `Str` would have made

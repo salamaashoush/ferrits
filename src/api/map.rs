@@ -9,6 +9,14 @@
 use super::*;
 
 members! {
+    // The static half, which is one member. `Object.groupBy` is the same walk
+    // answering an object and is refused there because an object here has no
+    // prototype to give a null one; this answers a `Map`, which has no such
+    // problem, so it is a gap rather than a decision.
+    "Map" {
+        fn groupBy(_, _) -> _ = Lower::Todo;
+    }
+
     "Map.prototype" {
         fn get(Key) -> (Opt<Val>) = Lower::Custom(crate::build::lower::collection::method);
         // ES2026's upsert pair, which `WeakMap` reaches through this same
@@ -33,5 +41,6 @@ members! {
         // has just written `for (const [k, v] of m)`.
         fn forEach((Fn(Val, Key) -> Void)) -> Void =
             Lower::Custom(crate::build::lower::collection::method);
-    }
+    
+}
 }

@@ -58,11 +58,11 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 298  built
- 144  declared and refused by name
-  25  refused, and not in the API table at all
+ 309  built
+ 150  declared and refused by name
+  10  refused, and not in the API table at all
  309  on a type that does not exist here
-  32  known to the checker, no probe could call them
+  30  known to the checker, no probe could call them
  808  members in all
 
 ES2026    13 of 16 built
@@ -202,18 +202,20 @@ them is the shape of the work rather than the member count. Do not let it
 swallow a session. It probably wants an area file of its own, and this file
 saying so is not the same as starting one.
 
-**6. The ES2025 stragglers the ledger names.** `Promise.try` is a `Todo` in
-`src/api/promise.rs` and one lowering away. `Iterator.from` is worth doing early
-because the iterator helpers exist and it is their entry point; it is one of
-four undeclared members on the `Iterator` surface. `Float16Array` does not exist
-here, which takes `DataView.prototype.getFloat16` and `setFloat16` with it, and
-`CLAUDE.md` is explicit that a new builtin type costs five arms rather than one
-row: `ty::BUILTINS`, the `src/ty.rs` variant, the `t!` arm, `Display` and
-`mir::rc_managed`, two of which are exhaustive matches on purpose.
+**6. `Float16Array`, which is the last ES2025 straggler.** `Promise.try` and
+`Iterator.from` are built. This one does not exist as a type here, which takes
+`DataView.prototype.getFloat16` and `setFloat16` with it, and `CLAUDE.md` is
+explicit that a new builtin type costs five arms rather than one row:
+`ty::BUILTINS`, the `src/ty.rs` variant, the `t!` arm, `Display` and
+`mir::rc_managed`, two of which are exhaustive matches on purpose. It is the
+cheapest of the types left and so the one to do first if the nine Temporal
+classes look daunting.
 
 **7. Then whatever the ledger counts.** Order that from `es/LEDGER.md` rather
-than from this file. `Date.prototype` has 26 undeclared members, `String.prototype`
-18, `RegExp.prototype` 12 and `Object.prototype` 11, and those numbers move.
+than from this file, and read the buckets rather than the total. What is left
+undeclared is a short tail now, and most of what is not built is `no-type`:
+309 members waiting on a type rather than on themselves, of which Temporal is
+most. That is the shape of the remaining work and it says types before members.
 
 ## How it verifies
 

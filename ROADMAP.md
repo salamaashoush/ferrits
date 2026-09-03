@@ -734,11 +734,11 @@ generator rather than copied:
 <!-- ledger:counts -->
 
 ```
- 298  built
- 144  declared and refused by name
-  25  refused, and not in the API table at all
+ 309  built
+ 150  declared and refused by name
+  10  refused, and not in the API table at all
  309  on a type that does not exist here
-  32  known to the checker, no probe could call them
+  30  known to the checker, no probe could call them
  808  members in all
 
 ES2026    13 of 16 built

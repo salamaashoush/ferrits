@@ -100,21 +100,11 @@ members! {
         set lastIndex(Num) -> Void =
             Lower::Rt("ts_regexp_set_last_index", &[Arg::Recv, Arg::At(0)]);
     
-        // What the pattern was, read back off it. A literal is compiled to a
-        // matcher this compiler emits rather than kept as a pattern object, so
-        // each of these is a constant the builder holds and not something the
-        // runtime has: they are `Todo` because the constant has to be carried
-        // to the read, not because anything has to be parsed.
-        prop source() -> Str = Lower::Todo;
-        prop flags() -> Str = Lower::Todo;
-        prop global() -> Bool = Lower::Todo;
-        prop ignoreCase() -> Bool = Lower::Todo;
-        prop multiline() -> Bool = Lower::Todo;
-        prop dotAll() -> Bool = Lower::Todo;
-        prop sticky() -> Bool = Lower::Todo;
-        prop unicode() -> Bool = Lower::Todo;
+        // The `v` flag's own accessor, which the nine above do not cover.
         prop unicodeSets() -> Bool = Lower::Todo;
-        prop hasIndices() -> Bool = Lower::Todo;
+        // `/ab+c/gi` written back out, which is `source` and `flags` with the
+        // slashes between them and so is the one member here that needs
+        // nothing new.
         fn toString() -> Str = Lower::Todo;
 
         // Annex B, and the one member here that could not work whatever was

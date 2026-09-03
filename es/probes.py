@@ -25,7 +25,13 @@ RECEIVERS = {
     "BigInt.prototype": "(1n)",
     "Date.prototype": "new Date(0)",
     "String.prototype": '"abc"',
-    "RegExp.prototype": "/a/",
+    # Annotated, and that is the point rather than a detail. A regexp literal
+    # with no annotation is `Ty::Regex`, a pattern the builder compiles where it
+    # is written; `Ty::RegExp` is one held in a variable and is the only one of
+    # the two with a surface. Both print as `RegExp`, so the unannotated probe
+    # reported nine built accessors as members nobody had declared and this
+    # ledger's first answer for them was wrong.
+    "RegExp.prototype": "(/ab+c/gi as RegExp)",
     "Array.prototype": "[1, 2, 3]",
     "Map.prototype": "new Map<string, number>()",
     "Set.prototype": "new Set<number>()",

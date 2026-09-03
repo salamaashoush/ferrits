@@ -165,5 +165,12 @@ members! {
         // not one.
         rest fromCharCode(Num) -> Str = Lower::Rt("ts_str_from_char_code", &[RestFrom(0)]);
         rest fromCodePoint(Num) -> Str = Lower::Rt("ts_str_from_code_point", &[RestFrom(0)]);
-    }
+    
+        // A tagged template's cooked strings joined with the substitutions
+        // between them, and the one member of this surface that is about
+        // templates rather than about strings. A tagged template already
+        // passes a frozen strings array that is a compile-time constant here,
+        // so what this needs is the `raw` half of that array beside it.
+        rest raw(_, _) -> Str = Lower::Todo;
+}
 }

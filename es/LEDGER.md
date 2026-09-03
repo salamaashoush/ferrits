@@ -13,11 +13,11 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **298** built
-- **144** declared and refused by name
-- **25** refused, and not in the API table at all
+- **309** built
+- **150** declared and refused by name
+- **10** refused, and not in the API table at all
 - **309** on a type that does not exist here
-- **32** known to the checker, no probe could call them
+- **30** known to the checker, no probe could call them
 - 808 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -223,11 +223,11 @@ is not there yet, with the sentence the compiler answers with.
 
 - `BYTES_PER_ELEMENT` undeclared — `DataView.BYTES_PER_ELEMENT` is not supported
 
-### DataView.prototype — 23 built, 0 declared, 2 undeclared, 1 no type, 0 unclear
+### DataView.prototype — 23 built, 2 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `getFloat16` undeclared — `DataView` has no method `getFloat16`
-- `setFloat16` undeclared — `DataView` has no method `setFloat16`
+- `getFloat16` declared — `DataView.prototype.getFloat16` is declared and not built yet
+- `setFloat16` declared — `DataView.prototype.setFloat16` is declared and not built yet
 
 ### Date — 2 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -362,10 +362,10 @@ is not there yet, with the sentence the compiler answers with.
 - `isRawJSON` declared — `JSON.isRawJSON` is declared and not built yet
 - `rawJSON` declared — `JSON.rawJSON` is declared and not built yet
 
-### Map — 0 built, 0 declared, 1 undeclared, 0 no type, 1 unclear
+### Map — 0 built, 1 declared, 0 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
-- `groupBy` undeclared — `Map.groupBy` is not supported
+- `groupBy` declared — `Map.groupBy` is declared and not built yet
 
 ### Map.prototype — 12 built, 0 declared, 0 undeclared, 2 no type, 0 unclear
 
@@ -477,26 +477,15 @@ is not there yet, with the sentence the compiler answers with.
 - `multiline` no-type — `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 - `rightContext` no-type — `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 
-### RegExp.prototype — 0 built, 1 declared, 11 undeclared, 5 no type, 2 unclear
+### RegExp.prototype — 11 built, 3 declared, 0 undeclared, 5 no type, 0 unclear
 
 - `Symbol(Symbol.match)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.matchAll)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.replace)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.search)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.split)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `compile` undeclared — `RegExp` has no method `compile` here
-- `dotAll` undeclared — `RegExp` has no property `dotAll`
-- `exec` unclear — this pattern is not one written down
-- `flags` undeclared — `RegExp` has no property `flags`
-- `global` undeclared — `RegExp` has no property `global`
-- `hasIndices` undeclared — `RegExp` has no property `hasIndices`
-- `ignoreCase` undeclared — `RegExp` has no property `ignoreCase`
-- `multiline` undeclared — `RegExp` has no property `multiline`
-- `source` undeclared — `RegExp` has no property `source`
-- `sticky` undeclared — `RegExp` has no property `sticky`
-- `test` unclear — this pattern is not one written down
-- `toString` undeclared — `RegExp` has no method `toString` here
-- `unicode` undeclared — `RegExp` has no property `unicode`
+- `compile` declared — `RegExp.prototype.compile` is declared and not built: it replaces a regexp's pattern in place, and a pattern here is a matcher this compiler emitted at the call site rather than something the value carries; write a second literal where a second pattern is meant
+- `toString` declared — `RegExp.prototype.toString` is declared and not built yet
 - `unicodeSets` declared — `RegExp.prototype.unicodeSets` is declared and not built yet
 
 ### Set — 0 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
@@ -528,9 +517,9 @@ is not there yet, with the sentence the compiler answers with.
 - `maxByteLength` no-type — unknown class `SharedArrayBuffer`
 - `slice` no-type — unknown class `SharedArrayBuffer`
 
-### String — 2 built, 0 declared, 1 undeclared, 0 no type, 0 unclear
+### String — 2 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `raw` undeclared — `String.raw` is not supported
+- `raw` declared — `String.raw` is declared and not built yet
 
 ### String.prototype — 33 built, 17 declared, 0 undeclared, 1 no type, 0 unclear
 
