@@ -1654,6 +1654,39 @@ pub static LIBRARIES: &[(&str, &str)] = &[
     ("tsllvm:gfx/gui", "lib/gfx/gui.ts"),
 ];
 
+/// The globals whose surface is a `lib/` module rather than a table, and where
+/// each one's source is.
+///
+/// `LIBRARIES` above is reached from an `import` specifier and nothing else.
+/// `Temporal` is a *global*, and it is ECMAScript's rather than this
+/// project's, so it gets no specifier at all: there is no `tsllvm:temporal` to
+/// import, because inventing one would claim a name of the standard's as a
+/// surface of ours and would be a second spelling for the thing node has one
+/// of. A file naming `Temporal` gets this module as a dependency it did not
+/// write, and the name resolves to that module's namespace: `Temporal.PlainDate`
+/// is the exported class, found by the same walk `import * as T` goes through.
+///
+/// It is not `ns_imports`, which maps a symbol to a surface *name*: there is
+/// no symbol here, the whole point being that the program bound nothing, and
+/// the answer is a file rather than a row in the table. A program that does
+/// bind the name shadows the global and gets its own binding, which is the
+/// rule every other global here follows.
+pub static GLOBAL_LIBRARIES: &[(&str, &str)] = &[("Temporal", "lib/temporal/index.ts")];
+
+/// The key a global-backed library is filed under in a unit's dependencies.
+///
+/// Not a specifier: no program can write one of these, which is the point.
+/// The dependency is real -- the module's body runs and its order matters --
+/// but the only way to reach it is by naming the global.
+pub fn global_library_key(name: &str) -> String {
+    format!("global:{name}")
+}
+
+/// Where a global-backed library's source is, where the name is one.
+pub fn global_library(name: &str) -> Option<&'static str> {
+    GLOBAL_LIBRARIES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+}
+
 /// Every name in this namespace, for the error that follows one that is not.
 pub fn tsllvm_modules() -> Vec<&'static str> {
     MODULES

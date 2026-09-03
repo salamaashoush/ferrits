@@ -743,7 +743,11 @@ impl<'a> Infer<'a> {
                 // well as inside `node:perf_hooks`. Two clocks and no state,
                 // so there is nothing here that an import would set up.
                 "performance" => Some(Dep::Builtin("performance")),
-                _ => None,
+                // A global whose surface is a `lib/` module. The loader made
+                // it a dependency of this file because the name is written
+                // here, so the specifier is one this unit already resolved.
+                name => crate::api::global_library(name)
+                    .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(name))),
             },
         }
     }
@@ -781,13 +785,31 @@ impl<'a> Infer<'a> {
             // variable, which is the rule `class_value` and `builtin_value`
             // follow for the same reason.
             let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
-            if !shadowed {
+            // A global whose surface is a `lib/` module is that module and not
+            // a namespace in the table, however much of it the table still
+            // names: the file is the answer and the rows under the name are
+            // what the library has not reached yet.
+            if !shadowed && self.namespace_file(id).is_none() {
                 if let Some(ns) = crate::api::namespace_root(id.name.as_str()) {
                     return Some(ns);
                 }
             }
         }
         let Expression::StaticMemberExpression(m) = e else { return None };
+        // A global whose surface is a `lib/` module answers from the module for
+        // what it exports and from the table for what it does not. That is the
+        // `Todo` contract with a library in place of a lowering: the library is
+        // the surface, and a row still in the table is a member somebody
+        // decided on and nobody has written yet, which is the answer a program
+        // reaching for one should get.
+        if let Expression::Identifier(ns) = &m.object {
+            if let Some(f) = self.namespace_file(ns) {
+                if self.exports[f as usize].contains_key(m.property.name.as_str()) {
+                    return None;
+                }
+                return crate::api::surface_name(&format!("{}.{}", ns.name, m.property.name));
+            }
+        }
         let base = self.namespace_of(&m.object)?;
         crate::api::surface_name(&format!("{base}.{}", m.property.name))
     }
@@ -3706,14 +3728,7 @@ impl<'a> Infer<'a> {
                     if let Some(t) = self.qualified_builtin(ns, &q.right.name) {
                         return t;
                     }
-                    let named = self
-                        .sym_of(ns)
-                        .and_then(|s| self.a.namespaces.get(&s).copied())
-                        .and_then(|d| match d {
-                            crate::loader::Dep::File(f) => Some(f),
-                            _ => None,
-                        });
-                    let Some(f) = named else {
+                    let Some(f) = self.namespace_file(ns) else {
                         self.err(
                             r.span,
                             format!(

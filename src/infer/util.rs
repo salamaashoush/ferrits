@@ -114,6 +114,25 @@ impl<'a> Infer<'a> {
         SymbolId::from_usize(s.index() + self.graph.unit(self.file).sym_base)
     }
 
+    /// The file a namespace name reaches, whether the program imported it or
+    /// named a global whose surface is a `lib/` module.
+    ///
+    /// `import * as T from "./m"` binds a symbol and `Temporal` binds nothing,
+    /// which is the whole difference: the loader made the module a dependency
+    /// of this file because the name is written here, so the second half is
+    /// the same lookup against a specifier the program never wrote.
+    pub(super) fn namespace_file(&self, ns: &IdentifierReference<'a>) -> Option<crate::loader::FileId> {
+        let dep = match self.sym_of(ns) {
+            Some(s) => self.a.namespaces.get(&s).copied(),
+            None => crate::api::global_library(ns.name.as_str())
+                .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&ns.name))),
+        }?;
+        match dep {
+            crate::loader::Dep::File(f) => Some(f),
+            _ => None,
+        }
+    }
+
     pub(super) fn sym_of(&self, id: &IdentifierReference<'a>) -> Option<SymbolId> {
         let rid = id.reference_id.get()?;
         let s = self.sem().scoping().get_reference(rid).symbol_id()?;

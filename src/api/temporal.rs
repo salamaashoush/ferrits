@@ -1,78 +1,28 @@
-//! `Temporal`, which is ES2027 and is nine types before it is a surface.
+//! `Temporal.ZonedDateTime`, which is the one class of that surface this
+//! compiler does not build.
 //!
-//! 243 members across `Now`, `Instant`, `Duration`, `PlainDate`, `PlainTime`,
-//! `PlainDateTime`, `PlainYearMonth`, `PlainMonthDay` and `ZonedDateTime`,
-//! with a calendar and a time zone database under them. It is the right answer
-//! for everything `date.rs` lists as missing and it is an area of its own
-//! rather than a member list.
+//! The rest of `Temporal` is `lib/temporal/`, reached as the global node has
+//! rather than through an import: `GLOBAL_LIBRARIES` in `src/api/mod.rs` is
+//! the mechanism and `NEXT-TEMPORAL.md` is why. Nine classes of arithmetic
+//! over an epoch is a data structure rather than a syscall, which is what
+//! `lib/` is for, and a library class is an ordinary program class with no
+//! `ty::BUILTINS` row and no `t!`, `Display` or `mir::rc_managed` arm.
 //!
-//! **What is declared here is the statics, and that is deliberate.** Eight of
-//! the nine classes are constructed by a static rather than by `new`, so a
-//! static is the only member of one a program can reach before the type
-//! exists: `Temporal.PlainDate.from("2026-01-01")` is a call this compiler can
-//! be asked about and `date.day` is not, there being no `date`. Writing the
-//! two hundred instance members out as `Todo` would add rows nothing can reach
-//! and bury the ones that can.
+//! What is left here is the half that needs data the build does not carry. A
+//! `ZonedDateTime` is an instant, a calendar and a **time zone**, and a time
+//! zone is the IANA database: the offset for a moment, the transitions either
+//! side of it, and the two readings a repeated hour has. `Temporal.Now`
+//! answers the *name* of the system zone, which is a link on disk, and that is
+//! as far as a name goes without the rules behind it.
 //!
-//! A type here costs five arms rather than one row, which `CLAUDE.md` sets out:
-//! the `ty::BUILTINS` entry, the `src/ty.rs` variant, the `t!` arm, `Display`
-//! and `mir::rc_managed`. Nine of those is what this waits on, and
-//! `es/LEDGER.md` counts the instance surfaces as absent types rather than as
-//! missing members for the same reason.
+//! The statics are what a program can reach before the type exists, so they
+//! are what is declared. Fifty-two instance members wait on the same data and
+//! `es/LEDGER.md` counts them as an absent type rather than as missing
+//! members, which is the same accounting every other unbuilt type gets.
 
 use super::*;
 
 members! {
-    // The clock. Every one of these reads the host and answers a value of the
-    // type named after it, so all nine wait on the same thing.
-    "Temporal.Now" {
-        fn instant() -> _ = Lower::Todo;
-        fn plainDateISO() -> _ = Lower::Todo;
-        fn plainDateTimeISO() -> _ = Lower::Todo;
-        fn plainTimeISO() -> _ = Lower::Todo;
-        fn zonedDateTimeISO() -> _ = Lower::Todo;
-        prop timeZoneId() -> Str = Lower::Todo;
-    }
-
-    "Temporal.Instant" {
-        fn compare(_, _) -> Num = Lower::Todo;
-        fn from(_) -> _ = Lower::Todo;
-        fn fromEpochMilliseconds(Num) -> _ = Lower::Todo;
-        fn fromEpochNanoseconds(_) -> _ = Lower::Todo;
-    }
-
-    "Temporal.Duration" {
-        fn compare(_, _) -> Num = Lower::Todo;
-        fn from(_) -> _ = Lower::Todo;
-    }
-
-    "Temporal.PlainDate" {
-        fn compare(_, _) -> Num = Lower::Todo;
-        fn from(_) -> _ = Lower::Todo;
-    }
-
-    "Temporal.PlainTime" {
-        fn compare(_, _) -> Num = Lower::Todo;
-        fn from(_) -> _ = Lower::Todo;
-    }
-
-    "Temporal.PlainDateTime" {
-        fn compare(_, _) -> Num = Lower::Todo;
-        fn from(_) -> _ = Lower::Todo;
-    }
-
-    "Temporal.PlainYearMonth" {
-        fn compare(_, _) -> Num = Lower::Todo;
-        fn from(_) -> _ = Lower::Todo;
-    }
-
-    // The one with no `compare`: a month and a day have no order without a
-    // year to put them in, which is the specification's reason and not this
-    // compiler's.
-    "Temporal.PlainMonthDay" {
-        fn from(_) -> _ = Lower::Todo;
-    }
-
     "Temporal.ZonedDateTime" {
         fn compare(_, _) -> Num = Lower::Todo;
         fn from(_) -> _ = Lower::Todo;

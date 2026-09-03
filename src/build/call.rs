@@ -2388,7 +2388,9 @@ impl<'a> Builder<'a> {
         let Expression::Identifier(id) = crate::loader::see_parens(e) else { return None };
         match self.sym_of_ref(id) {
             Some(sym) => self.a.namespaces.get(&sym).copied(),
-            None => crate::api::normalise(id.name.as_str()).map(Dep::Builtin),
+            None => crate::api::global_library(id.name.as_str())
+                .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&id.name)))
+                .or_else(|| crate::api::normalise(id.name.as_str()).map(Dep::Builtin)),
         }
     }
 
@@ -2418,13 +2420,25 @@ impl<'a> Builder<'a> {
         // supported, which is the disagreement the pairing exists to prevent.
         if let Expression::Identifier(id) = e {
             let shadowed = self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
-            if !shadowed {
+            // And the same exception: a global whose surface is a `lib/`
+            // module is that module, whatever the table still names under it.
+            if !shadowed && self.namespace_file(id).is_none() {
                 if let Some(ns) = crate::api::namespace_root(id.name.as_str()) {
                     return Some(ns);
                 }
             }
         }
         let Expression::StaticMemberExpression(m) = e else { return None };
+        // The same split the checker makes: the library for what it exports,
+        // the table for what it has not reached.
+        if let Expression::Identifier(ns) = &m.object {
+            if let Some(f) = self.namespace_file(ns) {
+                if self.a.exports[f as usize].contains_key(m.property.name.as_str()) {
+                    return None;
+                }
+                return crate::api::surface_name(&format!("{}.{}", ns.name, m.property.name));
+            }
+        }
         let base = self.namespace_of(&m.object)?;
         crate::api::surface_name(&format!("{base}.{}", m.property.name))
     }

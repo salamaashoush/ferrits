@@ -214,6 +214,20 @@ impl<'a> Builder<'a> {
 
     /// The binding a reference names, with an imported one resolved to the
     /// binding it was exported from.
+    /// The file a namespace name reaches, as the checker resolved it: an
+    /// imported binding, or a global whose surface is a `lib/` module.
+    pub(in crate::build) fn namespace_file(&self, ns: &IdentifierReference) -> Option<crate::loader::FileId> {
+        let dep = match self.sym_of_ref(ns) {
+            Some(s) => self.a.namespaces.get(&s).copied(),
+            None => crate::api::global_library(ns.name.as_str())
+                .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&ns.name))),
+        }?;
+        match dep {
+            crate::loader::Dep::File(f) => Some(f),
+            _ => None,
+        }
+    }
+
     pub(in crate::build) fn sym_of_ref(&self, id: &IdentifierReference) -> Option<SymbolId> {
         let s = self.sem().scoping().get_reference(id.reference_id()).symbol_id()?;
         let g = self.global_sym(s);
@@ -274,13 +288,7 @@ impl<'a> Builder<'a> {
         // by name would have bound, and every static lookup is keyed on that.
         if let Expression::StaticMemberExpression(m) = e {
             let Expression::Identifier(ns) = &m.object else { return None };
-            let f = self
-                .sym_of_ref(ns)
-                .and_then(|s| self.a.namespaces.get(&s).copied())
-                .and_then(|d| match d {
-                    crate::loader::Dep::File(f) => Some(f),
-                    _ => None,
-                })?;
+            let f = self.namespace_file(ns)?;
             return self.a.exports[f as usize]
                 .get(m.property.name.as_str())
                 .and_then(|x| x.class.clone());

@@ -604,6 +604,26 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
             specs.extend(references(u.program, u.source));
         }
         l.units[id as usize].value_deps = values;
+        // The `lib/` modules this file reaches by naming a global rather than
+        // by importing one. Each is added here rather than as a specifier
+        // because it is not one: no program can write the key these are filed
+        // under, and the only way to the module is the global's name.
+        //
+        // The body runs, so it is an ordering constraint like any import, and
+        // it is added before the written specifiers are walked so that the
+        // module is in place by the time anything asks for it.
+        for name in globals_used(&l.units[id as usize].semantic) {
+            let key = crate::api::global_library_key(&name);
+            if l.units[id as usize].dep(&key).is_some() {
+                continue;
+            }
+            let Some(rel) = crate::api::global_library(&name) else { continue };
+            let path = crate::runtime_dir().join(rel);
+            if let Some(f) = l.add(&path, None) {
+                l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
+                l.units[id as usize].value_deps.insert(key);
+            }
+        }
         l.timing.scan += t.elapsed();
         l.timing.specifiers += specs.len();
         let file = l.units[id as usize].path.clone();
@@ -1344,6 +1364,20 @@ fn references(program: &Program<'_>, source: &str) -> Vec<(String, Span)> {
         out.push((spec, c.span));
     }
     out
+}
+
+/// The `lib/` modules a file reaches by naming a global rather than by
+/// importing one.
+///
+/// A name the file binds itself is not one of these: it resolves, so it is not
+/// in the unresolved set, and the program's own binding is what it means.
+fn globals_used(sem: &Semantic<'_>) -> Vec<&'static str> {
+    let free = sem.scoping().root_unresolved_references();
+    crate::api::GLOBAL_LIBRARIES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| free.contains_key(*name))
+        .collect()
 }
 
 fn specifiers<'a>(
