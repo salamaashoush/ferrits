@@ -275,6 +275,7 @@ impl<'a> Infer<'a> {
             self.collect_ext_bodies(body);
         }
         self.refuse_lonely_halves();
+        self.a.ext_members = self.ext_decls.keys().cloned().collect();
         self.collect_ext_globals();
     }
 

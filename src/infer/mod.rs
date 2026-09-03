@@ -680,6 +680,15 @@ pub struct Analysis {
     /// The same instantiations in the order they were made, which is what the
     /// builder walks to emit one body each.
     pub ext_bodies: Vec<ExtInstance>,
+    /// Every surface and member a program declared an extension for, whether
+    /// or not anything calls it.
+    ///
+    /// Not the same question as `ext_instances`, which holds the ones a call
+    /// asked for. The write that gives a member its body emits nothing even
+    /// where nothing calls it, so the builder has to know the member exists
+    /// rather than that somebody used it: a shim file compiled on its own
+    /// otherwise tried to store into a prototype object that is not there.
+    pub ext_members: HashSet<(String, String)>,
     /// A global a `declare global { var x: T }` declared and an assignment
     /// gave a value, by the name a program reads it under.
     pub ext_globals: HashMap<String, ExtGlobal>,

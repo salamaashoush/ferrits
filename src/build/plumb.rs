@@ -252,7 +252,10 @@ impl<'a> Builder<'a> {
         };
         let iface = if proto { base } else { format!("{base}Constructor") };
         let Some(surface) = crate::api::extended_surface(&iface) else { return false };
-        self.a.ext_bodies.iter().any(|i| i.surface == surface && i.name == name)
+        // Asked of the declarations rather than of the instantiations: a
+        // write emits nothing whether or not anything calls the member, and a
+        // shim compiled on its own has no call at all.
+        self.a.ext_members.contains(&(surface.to_string(), name.to_string()))
     }
 
     /// The slot `globalThis.x` names, where `x` is a global the program

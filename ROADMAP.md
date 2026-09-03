@@ -1579,6 +1579,14 @@ what merging an interface means and what a shipped polyfill's own `.d.ts` does.
 to node, so this agrees with both. Kotlin and C# scope one to the file that
 imported it, which is the better rule in the abstract and is not TypeScript's.
 
+**A `lib/` module may contribute to the surface.** A `declare global` and its
+write inside `lib/temporal/index.ts` reach every program that names `Temporal`,
+because naming it is what puts that file in the graph; a program that does not
+name it has no such member. A program augmenting a `lib/` module's exported
+interface works the same way round. That is the property the whole item is for:
+without it the mechanism types one file and no package written against node
+works.
+
 **A guarded write is still a definition.** Every polyfill bundle that ships
 guards its own, so the walk finds one inside a `||`, an `if`, a `?:` or a
 sequence. What the guard decides is whether the assignment runs, and it emits

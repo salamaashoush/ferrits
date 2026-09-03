@@ -433,6 +433,16 @@ is the better rule: it stops one file's `last` from changing what every other
 file means. It is not the rule `declare global` has, and the collision rule
 covers the case the import rule was protecting against.
 
+**A `lib/` module may contribute to the surface, and that is the useful case.**
+`lib/temporal/index.ts` was given a `declare global { interface Array<T> {
+firstOrNull(): T | undefined } }` and the write beside it; a program that names
+`Temporal` and nothing else then has the member, because naming `Temporal` is
+what puts that file in the graph. A program that does not name it is told
+`number[]` has no method `firstOrNull`. The experiment was reverted, the point
+being the mechanism rather than the member. The other direction works too: a
+program augmenting `tsllvm:gfx/gui`'s `TextResult` with a field of its own
+compiles and prints.
+
 A file reached only by `import type` is where the two sources could disagree,
 `tsc` counting its `declare global` and node never running its assignment. The
 pair rule settles it with no special case: a declaration with no assignment is
@@ -579,6 +589,10 @@ delete rather than a silent pass.
   also failed. That is what made `declare module` look as though it were read
   and ignored for as long as it did. A refusal about a declaration belongs in
   the declaration pass, which is where `refuse_augmentations` is.
+- **A write emits nothing whether or not anything calls the member.** The
+  builder asks `ext_members`, which is the declarations, and not
+  `ext_instances`, which is the calls. Asking the second compiled a shim on its
+  own into a store through a prototype object that is not there.
 - **An extension body is reached by no ordinary walk.** It is an assignment
   rather than a `function` declaration, so `repr_pass`, `build_functions` and
   the checker's own file walk all miss it: each has a companion that walks
