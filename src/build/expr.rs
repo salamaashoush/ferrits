@@ -1034,6 +1034,48 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Two tagged values compared by what their slots hold.
+    ///
+    /// Each side is passed the table `ty::sum_kinds` wrote for its own type,
+    /// so the runtime reads a tag it was not given the meaning of only where
+    /// the two types disagree, and there the kinds still agree.
+    ///
+    /// `same` asks for `SameValueZero`, which is what a scan for a value uses
+    /// and what tells `includes` from `indexOf`: only `NaN` separates the two.
+    pub(in crate::build) fn sum_eq_call(
+        &mut self,
+        l: Operand,
+        lt: &Ty,
+        r: Operand,
+        rt: &Ty,
+        same: bool,
+    ) -> RValue {
+        let table = |b: &Self, t: &Ty| {
+            Operand::Const(Const::Int(
+                b.a.tagged_slots(t.inner()).map_or(0, |s| crate::ty::sum_kinds(&s)),
+            ))
+        };
+        let (ls, rs) = (table(self, lt), table(self, rt));
+        let nan = Operand::Const(Const::Bool(same));
+        self.rt_call("ts_sum_eq", vec![l, r, ls, rs, nan], Ty::Bool, Repr::Int)
+    }
+
+    fn sum_eq(
+        &mut self,
+        left: (Operand, Ty),
+        right: (Operand, Ty),
+        eq: bool,
+    ) -> (RValue, Ty, Repr) {
+        let (l, lt) = left;
+        let (r, rt) = right;
+        let c = self.sum_eq_call(l, &lt, r, &rt, false);
+        if eq {
+            return (c, Ty::Bool, Repr::Int);
+        }
+        let o = self.into_temp(c, Ty::Bool, Repr::Int);
+        (RValue::Unary(UnOp::Not, o), Ty::Bool, Repr::Int)
+    }
+
     /// How an element of `T[]` is held. Only `number` has a choice, and it is
     /// a whole-program one: see `Analysis::num_elem`.
     pub(in crate::build) fn elem_r(&self, elem: &Ty) -> Repr {
@@ -1832,6 +1874,20 @@ impl<'a> Builder<'a> {
                         (ty, repr),
                     ));
                 }
+            }
+            // Two tagged values. Comparing the words asks where each widening
+            // put its value rather than what it put there, and two of the five
+            // slots allocate: `const a: unknown = 5; const b: unknown = 5`
+            // made two cells and `a === b` answered false where node answers
+            // true. Each side carries the table its own type wrote, so two
+            // differently-typed sums, whose tags disagree about which member
+            // is which, still compare by the member.
+            if tagged(&lt) && tagged(&rt) {
+                return Ok(self.sum_eq(
+                    (l, lt),
+                    (r, rt),
+                    op == BinOp::Eq,
+                ));
             }
         }
 

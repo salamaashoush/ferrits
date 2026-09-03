@@ -1959,6 +1959,51 @@ pub fn sum_slots(members: &[Ty]) -> Option<Vec<(Ty, SumSlot, u8)>> {
     Some(out)
 }
 
+/// What comparing two members held under each tag is, packed one nibble per
+/// tag.
+///
+/// A sum is a pointer with the tag in its low three bits, so two values of one
+/// are the same word only when they are the same allocation. Two of the five
+/// slots allocate per widening, which made `const a: unknown = 5` and
+/// `const b: unknown = 5` two cells and `a === b` false where node answers
+/// true. What has to be compared is what the slot holds, and which comparison
+/// that is depends only on the tag, so the whole of it fits in a constant the
+/// runtime is handed beside the two words.
+///
+/// The kinds are deliberately coarser than the slots. Every member whose value
+/// *is* its word compares as one, whether it is `null`, a boolean singleton or
+/// an object, because two of those are equal exactly when their untagged words
+/// are. That also makes the table meaningful across two different sums: their
+/// tags disagree, their kinds do not.
+///
+/// Bit 32 is set on every table, so a sum all of whose members compare by
+/// their word is still told apart from a type that is not a sum at all. The
+/// map reads that bit to decide whether a key needs any of this.
+pub const SUM_IS_TAGGED: i64 = 1 << 32;
+pub const SUM_KIND_WORD: i64 = 0;
+pub const SUM_KIND_STR: i64 = 1;
+pub const SUM_KIND_NUM: i64 = 2;
+pub const SUM_KIND_DESC: i64 = 3;
+pub const SUM_KIND_BIGINT: i64 = 4;
+
+pub fn sum_kinds(slots: &[(Ty, SumSlot, u8)]) -> i64 {
+    let mut table = SUM_IS_TAGGED;
+    for (m, slot, tag) in slots {
+        let kind = match slot {
+            SumSlot::Box => SUM_KIND_NUM,
+            SumSlot::Desc => SUM_KIND_DESC,
+            SumSlot::Ptr => match m {
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => SUM_KIND_STR,
+                Ty::BigInt => SUM_KIND_BIGINT,
+                _ => SUM_KIND_WORD,
+            },
+            SumSlot::Null | SumSlot::Bool => SUM_KIND_WORD,
+        };
+        table |= kind << (4 * i64::from(*tag));
+    }
+    table
+}
+
 /// The lowest tag whose member has to be counted, and the lowest whose count
 /// sits behind the pointer rather than at its first field.
 ///

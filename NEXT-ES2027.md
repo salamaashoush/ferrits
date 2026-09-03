@@ -301,13 +301,15 @@ it and matches node. Eleven built members looked missing because the ledger's
 probe wrote the first form. The probe is annotated now; a reader of an error
 message has no such fix, and making the two print differently would be a kindness.
 
-**`===` on an `unknown` or an `object` is box identity.** A number and an
-object with no member to name it each go into a freshly allocated slot per
-widening, so `const a: unknown = 5; const b: unknown = 5; a === b` is false
-here. `ROADMAP.md` carries it under the named divergences. It is felt in
-`WeakMap<object, V>` rather than in a comparison, a key widened at `set` and
-again at `get` being two boxes, which is why the upsert example keys its
-`WeakMap` with a record: a class or a record is a `Ptr` slot and unaffected.
+**A sum is compared by what its slot holds, in three places and not one.**
+Two of the five slots allocate per widening, so `const a: unknown = 5` and
+`const b: unknown = 5` were two cells and every comparison of the words asked
+where each value had been put. `ts_sum_eq` reads the slot instead, taking each
+side's own `ty::sum_kinds` table so two differently-typed sums still compare by
+the member; `TsElemOps.sum` carries the same table to a map, whose keys are
+hashed by the slot too. The three places are `===`, a collection's key, and a
+scan by `includes` or `indexOf`. A fourth would be silently wrong, because
+nothing else in the compiler knows a sum's word is not its value.
 
 **`Todo` is a feature, not a failure.** Declare the whole surface first,
 including what will not be built this session. A member that refuses by name is

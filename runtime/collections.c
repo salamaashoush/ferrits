@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 #include "arraybuffer.h"
+#include "bigint.h"
 #include "collections.h"
 #include "text.h"
 
@@ -680,36 +681,39 @@ uint32_t tsi_hash_bytes(const char *p, int64_t n) {
   return out ? out : 1;
 }
 
-static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
-  if (m->key_kind == TS_MAP_KEY_STR) {
-    // Once per string rather than once per lookup. A literal arrives with the
-    // answer already in it and is never written to, which matters: it is in
-    // read-only memory.
-    if (ks->hash) {
+// A string's hash, cached in the string itself.
+static uint32_t str_hash(TsString *ks) {
+  // Once per string rather than once per lookup. A literal arrives with the
+  // answer already in it and is never written to, which matters: it is in
+  // read-only memory.
+  if (ks->hash) {
 #ifdef TS_RC_CHECK
-      // A cached hash that is not the hash of these bytes puts the key in the
-      // wrong bucket and the table simply loses it: a wrong answer, not a
-      // crash. Every way a string is built has to clear this field, and the
-      // one that appends in place has to clear it again; this is what says so
-      // rather than leaving it to be discovered.
-      if ((uint32_t)ks->hash != tsi_hash_bytes(ts_str_flatten(ks), ks->len)) {
-        rc_fail("a string's cached hash is not the hash of its bytes", ks);
-      }
-#endif
-      return (uint32_t)ks->hash;
+    // A cached hash that is not the hash of these bytes puts the key in the
+    // wrong bucket and the table simply loses it: a wrong answer, not a
+    // crash. Every way a string is built has to clear this field, and the
+    // one that appends in place has to clear it again; this is what says so
+    // rather than leaving it to be discovered.
+    if ((uint32_t)ks->hash != tsi_hash_bytes(ts_str_flatten(ks), ks->len)) {
+      rc_fail("a string's cached hash is not the hash of its bytes", ks);
     }
-    uint32_t h = tsi_hash_bytes(ts_str_flatten(ks), ks->len);
-    ks->hash = (int32_t)h;
-    return h;
+#endif
+    return (uint32_t)ks->hash;
   }
-  // An object is its address: two of them are the same key when they are the
-  // same object, which is what the specification says and what makes a
-  // memoisation table keyed by one work at all.
-  if (m->key_kind == TS_MAP_KEY_OBJ) {
-    uint64_t bits = (uint64_t)(uintptr_t)ks;
-    uint32_t h = (uint32_t)((bits >> 4) ^ (bits >> 32));
-    return h ? h : 1;
-  }
+  uint32_t h = tsi_hash_bytes(ts_str_flatten(ks), ks->len);
+  ks->hash = (int32_t)h;
+  return h;
+}
+
+// An object is its address: two of them are the same key when they are the
+// same object, which is what the specification says and what makes a
+// memoisation table keyed by one work at all.
+static uint32_t addr_hash(const void *p) {
+  uint64_t bits = (uint64_t)(uintptr_t)p;
+  uint32_t h = (uint32_t)((bits >> 4) ^ (bits >> 32));
+  return h ? h : 1;
+}
+
+static uint32_t num_hash(double kn) {
   double d = kn == 0 ? 0 : kn;  // -0 and 0 are the same key
   uint64_t bits;
   memcpy(&bits, &d, 8);
@@ -717,9 +721,61 @@ static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
   return h ? h : 1;
 }
 
+// A tagged key, hashed by what its slot holds rather than by where the
+// widening put it.
+//
+// The two slots that allocate make a fresh cell every time a value crosses
+// into a sum, so `m.set(5, v)` and `m.get(5)` are two addresses and the table
+// loses the entry. `ts_sum_eq` is the other half of this and the two have to
+// agree: two keys it calls equal have to land in the same bucket.
+uint32_t tsi_sum_hash(void *p, int64_t slots) {
+  uintptr_t w = (uintptr_t)p;
+  if (!p) return 1;  // `undefined`, which is the null pointer
+  void *x = (void *)(w & ~(uintptr_t)7);
+  switch (TSI_SUM_KIND(slots, w & 7)) {
+    case TSI_SUM_STR: return str_hash((TsString *)x);
+    case TSI_SUM_NUM: {
+      double d;
+      memcpy(&d, x, sizeof d);
+      return num_hash(d);
+    }
+    case TSI_SUM_BIGINT: return tsi_bigint_hash((const TsBigInt *)x);
+    case TSI_SUM_DESC: {
+      int64_t id;
+      void *held;
+      memcpy(&id, x, sizeof id);
+      memcpy(&held, (const char *)x + 8, sizeof held);
+      if (id == tsi_bigint_desc) return tsi_bigint_hash((const TsBigInt *)held);
+      return addr_hash(held);
+    }
+    default: return addr_hash(x);
+  }
+}
+
+// The table a sum-typed key is read with, or zero where the key is not one.
+static int64_t map_sum(const TsMap *m) {
+  return m->key_kind == TS_MAP_KEY_OBJ && m->kops ? m->kops->sum : 0;
+}
+
+static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
+  if (m->key_kind == TS_MAP_KEY_STR) return str_hash(ks);
+  if (m->key_kind == TS_MAP_KEY_OBJ) {
+    int64_t slots = map_sum(m);
+    return slots ? tsi_sum_hash(ks, slots) : addr_hash(ks);
+  }
+  return num_hash(kn);
+}
+
 static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
   if (m->key_kind == TS_MAP_KEY_STR) return ts_str_eq(e->ks, ks);
-  if (m->key_kind == TS_MAP_KEY_OBJ) return e->ks == ks;
+  if (m->key_kind == TS_MAP_KEY_OBJ) {
+    int64_t slots = map_sum(m);
+    if (!slots) return e->ks == ks;
+    // A key is looked up by `SameValueZero`, which differs from `===` in one
+    // place: `NaN` is the same key as itself, where `NaN === NaN` is false.
+    if (e->ks == ks) return 1;
+    return ts_sum_eq(e->ks, ks, slots, slots, 1);
+  }
   return e->kn == kn || (isnan(e->kn) && isnan(kn));
 }
 
@@ -918,9 +974,9 @@ TS_ELEM_OPS_ANY(ts_elem_rec, TsMap, ts_map_dup, ts_map_drop, TSI_ANY_REC);
 // of them had to be able to say what its slots mean. `dup` and `drop` are
 // still absent, so nothing walks the payload; what the table carries is the
 // one word that makes a read through an `unknown` possible.
-const TsElemOps ts_elem_f64 = { NULL, NULL, TSI_ANY_F64, TS_CHILD_NONE };
-const TsElemOps ts_elem_int = { NULL, NULL, TSI_ANY_INT, TS_CHILD_NONE };
-const TsElemOps ts_elem_bool = { NULL, NULL, TSI_ANY_BOOL, TS_CHILD_NONE };
+const TsElemOps ts_elem_f64 = { NULL, NULL, TSI_ANY_F64, TS_CHILD_NONE, 0 };
+const TsElemOps ts_elem_int = { NULL, NULL, TSI_ANY_INT, TS_CHILD_NONE, 0 };
+const TsElemOps ts_elem_bool = { NULL, NULL, TSI_ANY_BOOL, TS_CHILD_NONE, 0 };
 
 /// Dense snapshot of the live entries, so iteration is a plain array walk.
 ///

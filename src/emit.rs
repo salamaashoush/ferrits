@@ -592,10 +592,18 @@ impl<'a> Emitter<'a> {
             // array of a layout the walk can follow is itself something the
             // walk can follow, and this is what says so.
             let child = self.cyclic.traced_child(&ty).unwrap_or(0);
+            // How two of these are compared, for a map keyed by them. A sum
+            // allocates a cell per widening in two of its five slots, so a
+            // table that hashed the word would lose every key that went
+            // through one.
+            let sum = self
+                .a
+                .tagged_slots(&ty)
+                .map_or(0, |slots| crate::ty::sum_kinds(&slots));
             let _ = writeln!(
                 m,
                 "@{sym} = internal unnamed_addr constant %TsElemOps \
-                 {{ ptr @{dup}, ptr @{drop}, i32 {any}, i32 {child} }}"
+                 {{ ptr @{dup}, ptr @{drop}, i32 {any}, i32 {child}, i64 {sum} }}"
             );
         }
 
@@ -877,6 +885,16 @@ impl<'a> Emitter<'a> {
                     entry,
                     "  call void @ts_set_unknown_layout(ptr {TRUE_VALUE}, ptr {FALSE_VALUE}, ptr {tags}, ptr {ops})"
                 );
+            }
+            // Which described-box id holds a `bigint`. Every other type in a
+            // box is equal to another exactly when it is the same allocation,
+            // so the box's word answers for all of them; `10n` and `5n + 5n`
+            // are two objects and one value, and only the emitter knows which
+            // id said so.
+            let big = self.desc_id(&Ty::BigInt);
+            if big >= 0 {
+                self.rt_used("ts_set_bigint_desc");
+                let _ = writeln!(entry, "  call void @ts_set_bigint_desc(i64 {big})");
             }
             if let Some((c_off, c_size, c_vt, c_ops)) = self.cancel_layout() {
                 self.rt_used("ts_set_cancel_layout");
@@ -4905,7 +4923,7 @@ pub const PRELUDE: &str = r#"
 ; Each one is declared where it is used rather than listed here, because a
 ; list here drifted from the uses and produced IR naming a symbol the module
 ; had never heard of.
-%TsElemOps = type { ptr, ptr, i32, i32 }
+%TsElemOps = type { ptr, ptr, i32, i32, i64 }
 %TsIface = type { ptr, ptr }
 
 ; The bytes an `ArrayBuffer` owns, and the wasm memory that is one under a

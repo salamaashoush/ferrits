@@ -609,7 +609,11 @@ impl<'a> Builder<'a> {
                     elem.clone(),
                     elem_repr,
                 );
-                // Strings compare by content, everything else by value.
+                // Strings compare by content and a tagged value by what its
+                // slot holds, everything else by value. A sum allocates a cell
+                // per widening in two of its five slots, so `unknown[]` scanned
+                // by the word compared where each element was put rather than
+                // what was put there.
                 let same = if *elem == Ty::Str {
                     self.rt_call(
                         "ts_str_eq",
@@ -617,6 +621,10 @@ impl<'a> Builder<'a> {
                         Ty::Bool,
                         Repr::Int,
                     )
+                } else if matches!(elem, Ty::Sum(_) | Ty::Unknown) {
+                    // `includes` scans by `SameValueZero` and the other two by
+                    // `===`, which differ over `NaN` alone.
+                    self.sum_eq_call(item, elem, needle, elem, !want_index)
                 } else {
                     RValue::Binary(BinOp::Eq, item, needle)
                 };

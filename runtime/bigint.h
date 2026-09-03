@@ -87,6 +87,10 @@ TsBigInt *ts_bigint_neg(TsBigInt *a);
 // -1, 0 or 1, which every comparison operator is a test of.
 int32_t ts_bigint_cmp(TsBigInt *a, TsBigInt *b);
 
+// The hash of a value, which two equal bigints share whatever they cost to
+// allocate.
+uint32_t tsi_bigint_hash(const TsBigInt *b);
+
 // The bitwise operations, which read both sides as two's complement of
 // unbounded width: `-1n` is all ones, so `-1n & 5n` is `5n`.
 TsBigInt *ts_bigint_and(TsBigInt *a, TsBigInt *b);

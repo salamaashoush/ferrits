@@ -1,6 +1,7 @@
 // `bigint`. `bigint.h` has the representation and why it is that one.
 #include "bigint.h"
 
+#include "collections.h"
 #include "except.h"
 #include "rt.h"
 #include "text.h"
@@ -387,6 +388,18 @@ int32_t ts_bigint_cmp(TsBigInt *a, TsBigInt *b) {
   if (a->sign != b->sign) return a->sign < b->sign ? -1 : 1;
   int c = mag_cmp(a->limbs, a->nlimbs, b->limbs, b->nlimbs);
   return (int32_t)(a->sign < 0 ? -c : c);
+}
+
+// A value's hash, for a map keyed by a sum that can hold one.
+//
+// The digits and nothing else, because two bigints of one value are two
+// allocations: `10n` and `5n + 5n` hash the same here for the same reason
+// `ts_bigint_cmp` calls them equal. A magnitude is trimmed of its leading
+// zeros when it is built, so the limbs a value has are the whole of what it is.
+uint32_t tsi_bigint_hash(const TsBigInt *b) {
+  uint32_t h = tsi_hash_bytes((const char *)b->limbs, (int64_t)b->nlimbs * 4);
+  h ^= (uint32_t)(b->sign + 1) * 0x9e3779b9u;
+  return h ? h : 1;
 }
 
 // The one place addition and subtraction meet: `a + b` with unlike signs is a

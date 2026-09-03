@@ -1843,22 +1843,6 @@ Every one of these is a place where the observable result is not node's. They
 are here rather than in a comment because the contract says an approximation
 that nobody wrote down is the failure mode, not the approximation.
 
-- **`===` between two `unknown`s or two `object`s is box identity, not value
-  identity.** A value widened into a sum goes into one of four slots, and two
-  of them allocate: a number into `SumSlot::Box` and an object with no member
-  to name it into `SumSlot::Desc` each get a fresh cell per widening. So
-  `const a: unknown = 5; const b: unknown = 5; a === b` is `false` here and
-  `true` in node, and the same for `const a: object = o; const b: object = o`
-  from one `o`. The slots that do not allocate are right: a string is a
-  `Ptr` and a discriminated union keeps its tag in the header the object
-  already has, so both compare equal as they should. `WeakMap<object, V>` is
-  where this is felt rather than in a comparison, a key widened at `set` and
-  again at `get` being two boxes, which is why `weak.rs` claiming a strong
-  table answers every question a weak one does is true of a class or a record
-  key and not of an `object` one. Found while building the ES2026 upsert pair;
-  the fix is to compare a boxed slot by what it holds rather than by where it
-  is, in every place a sum is compared and hashed, which is more than the
-  `===` path.
 - **An assertion message stops at the depth `console.log` stops at.** The
   layout and the diff are node's: `ts_ins_expand` is `compact: false` and
   `sorted: true`, `runtime/assert.c` carries node's own Myers diff with its

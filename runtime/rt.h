@@ -445,7 +445,26 @@ typedef struct TsElemOps {
   // bytes before the pointer, and `TS_CHILD_HEAD` where the element is one the
   // runtime laid out and its count is the first field.
   int32_t child;
+  // Zero where the element is not a sum, and `ty::sum_kinds`'s table where it
+  // is: one nibble per tag saying how two values under it are compared, and
+  // `TSI_SUM_TAGGED` above them so a sum whose every member compares by its
+  // word is still told from a type that is not one. A map keyed by a sum reads
+  // it, because two widenings of one number are two cells and comparing their
+  // addresses loses the key.
+  int64_t sum;
 } TsElemOps;
+
+// How two values held under one tag are compared. `ty::sum_kinds` writes the
+// table and this reads it; the two halves are the same list in the same order.
+enum {
+  TSI_SUM_WORD = 0,   // the value is its own word: `null`, a boolean, an object
+  TSI_SUM_STR = 1,    // a string, by its bytes
+  TSI_SUM_NUM = 2,    // a cell holding a double
+  TSI_SUM_DESC = 3,   // a described box, by the value it holds
+  TSI_SUM_BIGINT = 4  // a bigint, by its digits
+};
+#define TSI_SUM_TAGGED ((int64_t)1 << 32)
+#define TSI_SUM_KIND(slots, tag) ((int)(((slots) >> (4 * (tag))) & 15))
 
 #define TS_CHILD_NONE 0
 #define TS_CHILD_OBJECT 1
@@ -658,6 +677,17 @@ extern const TsElemOps *tsi_unknown_ops;
 void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
                            const TsElemOps *ops);
 
+// Two tagged values compared by what their slots hold, each with the table
+// `ty::sum_kinds` wrote for its own type. `nan_eq` picks `SameValueZero`,
+// where `NaN` finds itself, over `===`, where it does not.
+int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t nan_eq);
+// The hash that agrees with it: two values it calls equal land in one bucket.
+uint32_t tsi_sum_hash(void *p, int64_t slots);
+// Which described-box id holds a `bigint`, or -1 where no box does. It is the
+// one type in a box whose equality is not the address it sits at.
+extern int64_t tsi_bigint_desc;
+void ts_set_bigint_desc(int64_t id);
+
 // Whether the emitter handed the encoding over.
 //
 // It does that for a program that reaches a helper carrying `Flag::UNKNOWN`,
@@ -717,7 +747,7 @@ void ts_box_drop(void *p);
   static void table##_dup(void *p) { dup((type *)p); }        \
   static void table##_drop(void *p) { drop((type *)p); }      \
   extern const TsElemOps table;                               \
-  const TsElemOps table = { table##_dup, table##_drop, any, child }
+  const TsElemOps table = { table##_dup, table##_drop, any, child, 0 }
 
 #define TS_ELEM_OPS_ANY(table, type, dup, drop, any) \
   TS_ELEM_OPS_CHILD(table, type, dup, drop, any, TS_CHILD_NONE)

@@ -1,6 +1,7 @@
 // Reference counting, the bump allocator the counts hand blocks back to, and
 // the allocation statistics `--stats` reads.
 #include "rt.h"
+#include "bigint.h"
 #include "collections.h"
 #include "except.h"
 #include "text.h"
@@ -474,6 +475,90 @@ int32_t ts_sum_eq_num(void *u, double d, int32_t tag) {
   double x;
   memcpy(&x, (void *)((uintptr_t)u & ~(uintptr_t)7), sizeof x);
   return x == d;
+}
+
+// The described box's id for `bigint`, or -1 in a program that never puts one
+// in a box.
+//
+// Every other type a box can hold is equal to another exactly when it is the
+// same allocation, so the word the box carries answers for all of them. A
+// bigint is not: `10n` and `5n + 5n` are two objects and one value, which
+// `===` and a map key both have to see. Only the emitter knows which id it
+// handed that type, so it says at startup the way it says where an `Error`
+// keeps its message.
+int64_t tsi_bigint_desc = -1;
+void ts_set_bigint_desc(int64_t id) { tsi_bigint_desc = id; }
+
+// The value a described box holds, and which type said so.
+static void desc_parts(const void *bare, int64_t *id, void **held) {
+  memcpy(id, bare, sizeof *id);
+  memcpy(held, (const char *)bare + 8, sizeof *held);
+}
+
+// Two tagged values compared as `===` compares them.
+//
+// The word alone cannot answer: two of the five slots allocate per widening,
+// so `const a: unknown = 5` and `const b: unknown = 5` are two cells holding
+// one number and their addresses never match. What decides the comparison is
+// what the slot holds, which the tag says and `ty::sum_kinds` packs into the
+// constant each side is passed beside its word.
+//
+// The two tables differ where the two sides are differently-typed sums, whose
+// tags disagree about which member is which. The kinds do not, which is what
+// makes this one function rather than a family: `unknown` and `string | number`
+// hand the string different tags and the same kind.
+//
+// `nan_eq` picks between the two comparisons the language has. `===` says
+// `NaN` is not itself; `SameValueZero`, which is what a collection looks a key
+// up by and what `Array.prototype.includes` scans with, says it is.
+int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t nan_eq) {
+  uintptr_t aw = (uintptr_t)a;
+  uintptr_t bw = (uintptr_t)b;
+  // `undefined` is the null pointer, and it is equal to nothing else.
+  if (!a || !b) return a == b;
+  int ka = TSI_SUM_KIND(sa, aw & 7);
+  int kb = TSI_SUM_KIND(sb, bw & 7);
+  void *x = (void *)(aw & ~(uintptr_t)7);
+  void *y = (void *)(bw & ~(uintptr_t)7);
+  // A described box against a member the other sum names outright. `Date` has
+  // a tag of its own in `Date | string` and no word to name it in an
+  // `unknown`, so one side is a box and the other is the object itself. Only
+  // the two kinds a box can hold are unwrapped into: a string and a number are
+  // members in their own right and never reach one.
+  if (ka == TSI_SUM_DESC && (kb == TSI_SUM_WORD || kb == TSI_SUM_BIGINT)) {
+    int64_t id;
+    desc_parts(x, &id, &x);
+    ka = kb;
+  } else if (kb == TSI_SUM_DESC && (ka == TSI_SUM_WORD || ka == TSI_SUM_BIGINT)) {
+    int64_t id;
+    desc_parts(y, &id, &y);
+    kb = ka;
+  }
+  if (ka != kb) return 0;
+  switch (ka) {
+    case TSI_SUM_STR: return ts_str_eq(x, y);
+    case TSI_SUM_NUM: {
+      double p, q;
+      memcpy(&p, x, sizeof p);
+      memcpy(&q, y, sizeof q);
+      // `NaN === NaN` is false and `0 === -0` is true, both of which this is
+      // already. Comparing the cells instead would answer the first one true
+      // for a value copied from a variable. A collection asks the other
+      // question, `SameValueZero`, where a key of `NaN` does find itself.
+      return p == q || (nan_eq && p != p && q != q);
+    }
+    case TSI_SUM_BIGINT: return ts_bigint_cmp(x, y) == 0;
+    case TSI_SUM_DESC: {
+      int64_t ia, ib;
+      void *va, *vb;
+      desc_parts(x, &ia, &va);
+      desc_parts(y, &ib, &vb);
+      if (va == vb) return 1;
+      if (ia != ib || ia != tsi_bigint_desc) return 0;
+      return ts_bigint_cmp(va, vb) == 0;
+    }
+    default: return x == y;
+  }
 }
 
 // The array or the record a tagged `unknown` holds, checked to be one whose
