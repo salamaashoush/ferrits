@@ -23,6 +23,32 @@ let t = Date.now();
 for (let r = 0; r < R; r++) rows = all.all();
 console.log("pg_all:" + (Date.now() - t));
 
+// A hundred thousand inserts, one round trip at a time and then pipelined.
+// This is the only large number left in a postgres client: at 18.3
+// microseconds a round trip, the serial loop is the round trip and nothing
+// else, and `runMany` puts every `Bind` and `Execute` on the wire before it
+// reads an answer. Both inside one transaction, so what is measured is the
+// client rather than the write-ahead log.
+db.exec("DROP TABLE IF EXISTS w");
+db.exec("CREATE TABLE w (id integer NOT NULL, name text NOT NULL, v double precision NOT NULL)");
+const ins = db.prepare("INSERT INTO w (id, name, v) VALUES ($1, $2, $3)");
+const batch: [number, string, number][] = [];
+for (let i = 0; i < N; i++) batch.push([i, "row-" + i, i * 1.5]);
+
+db.exec("BEGIN");
+t = Date.now();
+for (let i = 0; i < N; i++) ins.run(i, "row-" + i, i * 1.5);
+console.log("pg_insert:" + (Date.now() - t));
+db.exec("COMMIT");
+
+db.exec("TRUNCATE w");
+db.exec("BEGIN");
+t = Date.now();
+const put = ins.runMany(batch);
+console.log("pg_pipe:" + (Date.now() - t));
+db.exec("COMMIT");
+db.exec("DROP TABLE w");
+
 // A point read, which is a round trip and an index lookup and almost nothing
 // else: what it measures is how much a client puts in front of the socket.
 const get = db.prepare("SELECT name, v FROM t WHERE id = $1");
@@ -34,5 +60,5 @@ for (let i = 0; i < N; i++) {
   if (r !== undefined && typeof r.v === "number") acc = acc + r.v;
 }
 console.log("pg_get:" + (Date.now() - t));
-console.log("check:" + acc + " " + rows.length);
+console.log("check:" + acc + " " + rows.length + " " + put.changes);
 db.close();

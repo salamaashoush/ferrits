@@ -136,7 +136,8 @@ int main(int argc, char **argv) {
     }
   }
   clock_gettime(CLOCK_MONOTONIC, &b);
-  printf("pg_all:%.0f\npg_get:-\ncheck:%.0f %ld\n", ms(a, b), acc / R, rows / R);
+  printf("pg_all:%.0f\npg_get:-\npg_insert:-\npg_pipe:-\ncheck:%.0f %ld -\n",
+         ms(a, b), acc / R, rows / R);
   (void)bytes; (void)cells;
   return 0;
 }

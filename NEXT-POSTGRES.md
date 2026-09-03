@@ -170,22 +170,25 @@ helpers and `src/build/lower/pg.rs` the binds and the field reads.
 `examples/sql/hello.ts` runs and `benchmarks/postgres/run.sh` starts its own
 postgres in docker, loads a hundred thousand rows and prints this:
 
-    engine       select all    point get   check
-                     ns/row       us/row
-    floor                90            -   check:7499925000 100000
-    libpq                95         17.0   check:7499925000 100000
-    tsllvm               92         16.3   check:7499925000 100000
-    bun                 122         22.1   check:7499925000 100000
+    engine       select all    point get       insert    pipelined
+                     ns/row       us/row       us/row       us/row
+    floor                92            -            -            -
+    libpq                96         17.6         13.3          2.1
+    tsllvm               98         16.2         12.8          1.9
+    bun                 122         22.3         18.9          6.3
 
-**Two nanoseconds a row above a client that builds nothing**, while building a
-record per row with its fields at offsets the compiler chose. That is 1.33
-times bun on the read and 1.36 on the point get, and the read number is not
-going to improve because 90 of the 92 belongs to postgres and the socket. The
-prediction this file made before any of it was written was "between 91 and
-127", which is what it did.
+**Six nanoseconds a row above a client that builds nothing**, while building a
+record per row with its fields at offsets the compiler chose. The read number
+is not going to improve, because 92 of the 98 belongs to postgres and the
+socket; the prediction this file made before any of it was written was "between
+91 and 127".
 
-Every column computes the same check value, which is what says they did the
-same work.
+**And the last column is the one this area was for.** `runMany` is 1.9
+microseconds a row against 12.8 for the same inserts one round trip at a time,
+which is 6.7 times, and against 6.3 for bun's fastest ergonomic form, which is
+3.3. It is also under libpq's own pipeline mode. Every column inserts the same
+hundred thousand rows inside one transaction and computes the same check
+value, which is what says they did the same work.
 
 ### What is in it
 
@@ -219,11 +222,41 @@ makes a read a load rather than a copy, and it is why nothing may hold one
 across a step: the compaction in `fill` moves what has not been read yet, and
 the row before this one is not that.
 
-### What the slice does not have, in the order it is worth having
+### Pipelining is `runMany`, and the API question answered itself
 
-**Pipelining**, which is the whole of the win this file measured: 13.10
-microseconds a row against 1.91. Every call here is one round trip, so `run` in
-a loop is the 13.10. It is an API question as much as a protocol one.
+**`stmt.runMany(rows)` takes an array of tuples and nothing else.** Every
+`Bind` and `Execute` goes out before any answer is read, and what comes back is
+the rows the whole batch changed.
+
+The tuple is the decision. A `(string | number)[][]` does not say which
+parameter is which type, so binding one would be a tag test per parameter per
+row, which is the dispatch this whole boundary exists to remove; a tuple says
+it, so the binds are the same straight line `run` emits. An array of anything
+else is a compile error naming what was written and what it wanted.
+
+Two shapes were rejected before that one. **A pipeline scope**,
+`db.pipeline(() => { for (...) ins.run(...) })`, has to answer something from a
+`run` whose answer has not arrived. Lying about a return value is not something
+this compiler does, and refusing a `run` whose result is *used* is checkable
+syntactically but not through a function the scope calls, which is the same
+escape `src/infer/sql.rs` drops a database for. **Auto-pipelining**, deferring
+the `Sync` whenever a `run`'s result is discarded, is the fastest of the three
+and surfaces the error from statement *n* at statement *n+k*. Neither is worth
+what it costs when one member says the same thing exactly.
+
+**The batch is a thousand statements for one that answers no rows and 256 for
+one that does**, because neither side may block on the other: with nothing
+read, the server's socket send buffer fills, then ours, and both stop. A
+`BindComplete` and a `CommandComplete` are about 25 bytes, so a thousand is 25
+KB; a `RETURNING` row of a hundred bytes is four times that a statement.
+
+That bound is worth more than the arithmetic says. At 256 it measured 2.63
+microseconds a row and at 1024 it measured 1.93, where a `Sync` every 256
+against every 1024 is 390 round trips against 98 and predicts a tenth of that
+difference. Whatever the rest is, it is not the round trips, and the number is
+the number.
+
+### What the slice does not have, in the order it is worth having
 
 **Async.** Every member is synchronous and runs on its caller, which is what
 `node:sqlite` is too. `tsi_loop_watch` and `tsi_promise_settle_*` are what an
@@ -274,6 +307,16 @@ out back to back, and how does that read.
   is what let a raw-protocol probe skip SCRAM while measuring the read loop.
 - **A measurement taken while a gate is running measures the gate.** Recorded
   in `NEXT-EXTEND.md` and true again here.
+- **A value that may be absent has to be tested before it is bound.**
+  `ts_str_flatten` of the singleton a `string | null` holds when it is absent
+  reads a header that is not there, and what the program gets is a
+  segmentation fault rather than an error. `examples/sql/hello.ts` found it
+  within a minute of `runMany` existing, because a `note` column is nullable
+  and every real table has one.
+- **A `\` at the end of a line in a Rust string does not survive a heredoc.**
+  The refusal `runMany` prints was one long line with forty spaces in the
+  middle of it, because python ate the continuation before rustc saw it. Read
+  the output rather than the source.
 
 ## The rules
 

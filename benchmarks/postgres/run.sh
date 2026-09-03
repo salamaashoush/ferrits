@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # A postgres client against the wire underneath it, on a hundred thousand rows.
 #
-# The floor column is what makes this readable. `floor.c` speaks the same
-# protocol, walks the same message framing and builds nothing, so it is the
-# transport and the server together and no client can go below it. Postgres's
-# own `EXPLAIN ANALYZE` puts 51 nanoseconds a row of it in the server, and the
-# rest is the output encoding, the socket and the read loop.
+# The floor column is what makes the read half readable. `floor.c` speaks the
+# same protocol, walks the same message framing and builds nothing, so it is
+# the transport and the server together and no client can go below it.
+# Postgres's own `EXPLAIN ANALYZE` puts 51 nanoseconds a row of it in the
+# server, and the rest is the output encoding, the socket and the read loop.
 #
 # What that says, and it is the whole reason `NEXT-POSTGRES.md` exists: the
 # read half of a postgres client is a much smaller prize than it looks. There
 # is no order of magnitude in it for anybody.
+#
+# The last two columns are where the order of magnitude is. Both insert the
+# same hundred thousand rows inside one transaction, so what they measure is
+# the client rather than the write-ahead log; the first waits for each answer
+# and the second does not. At 18.3 microseconds a round trip the first column
+# is the round trip and almost nothing else.
 #
 #   ./benchmarks/postgres/run.sh
 #   RUNS=9 ./benchmarks/postgres/run.sh
@@ -70,24 +76,25 @@ us() { [ "$1" = "-" ] && { echo -; return; }; python3 -c "print(round($1*1000/$N
 
 column() {
   local label=$1; shift
-  local sums=("" "") checks=()
+  local sums=("" "" "" "") checks=()
   for _ in $(seq "$RUNS"); do
     local out; out=$("$@" 2>/dev/null) || return 1
     local i=0
-    for name in pg_all pg_get; do
+    for name in pg_all pg_get pg_insert pg_pipe; do
       sums[$i]="${sums[$i]} $(printf '%s\n' "$out" | grep -oE "^$name:[0-9]+" | cut -d: -f2)"
       i=$((i + 1))
     done
     checks+=("$(printf '%s\n' "$out" | grep -oE '^check:.*')")
   done
-  local a g
+  local a g i p
   # shellcheck disable=SC2086
-  a=$(med ${sums[0]}); g=$(med ${sums[1]})
-  printf "%-10s %12s %12s   %s\n" "$label" "$(nsr "$a")" "$(us "$g")" "${checks[0]}"
+  a=$(med ${sums[0]}); g=$(med ${sums[1]}); i=$(med ${sums[2]}); p=$(med ${sums[3]})
+  printf "%-10s %12s %12s %12s %12s   %s\n" "$label" "$(nsr "$a")" "$(us "$g")" \
+    "$(us "$i")" "$(us "$p")" "${checks[0]}"
 }
 
-printf "%-10s %12s %12s   %s\n" engine "select all" "point get" check
-printf "%-10s %12s %12s\n" "" "ns/row" "us/row"
+printf "%-10s %12s %12s %12s %12s   %s\n" engine "select all" "point get" "insert" "pipelined" check
+printf "%-10s %12s %12s %12s %12s\n" "" "ns/row" "us/row" "us/row" "us/row"
 column floor "$work/floor"
 [ "$HAVE_PQ" = 1 ] && column libpq "$work/pq"
 column tsllvm "$work/a"

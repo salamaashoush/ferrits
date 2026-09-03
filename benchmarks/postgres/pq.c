@@ -18,6 +18,24 @@ static double ms(struct timespec a, struct timespec b) {
   return (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
 }
 
+// Everything the pipeline has sent, up to and including the sync point, and
+// how many rows it changed. A pipeline whose errors are swallowed runs nothing
+// and measures nothing: the first figure taken this way was 0.09 microseconds
+// a row with an empty table behind it.
+static long drain(PGconn *c) {
+  long n = 0;
+  if (PQpipelineSync(c) != 1) { fprintf(stderr, "sync: %s", PQerrorMessage(c)); exit(1); }
+  for (;;) {
+    PGresult *r = PQgetResult(c);
+    if (!r) continue;
+    ExecStatusType st = PQresultStatus(r);
+    if (st == PGRES_FATAL_ERROR) fprintf(stderr, "pipeline: %s", PQresultErrorMessage(r));
+    if (st == PGRES_COMMAND_OK) n += atol(PQcmdTuples(r));
+    PQclear(r);
+    if (st == PGRES_PIPELINE_SYNC) return n;
+  }
+}
+
 static double be_double(const char *p) {
   uint64_t v = 0;
   for (int i = 0; i < 8; i++) v = (v << 8) | (unsigned char)p[i];
@@ -52,6 +70,47 @@ int main(void) {
   clock_gettime(CLOCK_MONOTONIC, &b);
   printf("pg_all:%.0f\n", ms(a, b));
 
+  // The same inserts, one round trip at a time and then through libpq's own
+  // pipeline mode, both inside one transaction.
+  PQclear(PQexec(c, "DROP TABLE IF EXISTS w"));
+  PQclear(PQexec(c, "CREATE TABLE w (id integer NOT NULL, name text NOT NULL, v double precision NOT NULL)"));
+  PQclear(PQprepare(c, "ins", "INSERT INTO w (id, name, v) VALUES ($1, $2, $3)", 3, NULL));
+  char (*ids)[16] = malloc((size_t)N * 16);
+  char (*names)[32] = malloc((size_t)N * 32);
+  char (*vs)[32] = malloc((size_t)N * 32);
+  for (int i = 0; i < N; i++) {
+    snprintf(ids[i], 16, "%d", i);
+    snprintf(names[i], 32, "row-%d", i);
+    snprintf(vs[i], 32, "%.1f", i * 1.5);
+  }
+  PQclear(PQexec(c, "BEGIN"));
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  for (int i = 0; i < N; i++) {
+    const char *vals[3] = { ids[i], names[i], vs[i] };
+    PQclear(PQexecPrepared(c, "ins", 3, vals, NULL, NULL, 0));
+  }
+  clock_gettime(CLOCK_MONOTONIC, &b);
+  PQclear(PQexec(c, "COMMIT"));
+  printf("pg_insert:%.0f\n", ms(a, b));
+
+  PQclear(PQexec(c, "TRUNCATE w"));
+  PQclear(PQexec(c, "BEGIN"));
+  long put = 0;
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  PQenterPipelineMode(c);
+  for (int i = 0; i < N; i++) {
+    const char *vals[3] = { ids[i], names[i], vs[i] };
+    PQsendQueryPrepared(c, "ins", 3, vals, NULL, NULL, 0);
+    if (i % 1024 == 1023) put += drain(c);
+  }
+  put += drain(c);
+  PQexitPipelineMode(c);
+  clock_gettime(CLOCK_MONOTONIC, &b);
+  PQclear(PQexec(c, "COMMIT"));
+  printf("pg_pipe:%.0f\n", ms(a, b));
+  PQclear(PQexec(c, "DROP TABLE w"));
+  free(ids); free(names); free(vs);
+
   PQclear(PQprepare(c, "get", "SELECT name, v FROM t WHERE id = $1", 1, NULL));
   double acc = 0;
   for (int w = 0; w < 20000; w++) {
@@ -70,7 +129,7 @@ int main(void) {
     PQclear(res);
   }
   clock_gettime(CLOCK_MONOTONIC, &b);
-  printf("pg_get:%.0f\ncheck:%.0f %d\n", ms(a, b), acc, rows);
+  printf("pg_get:%.0f\ncheck:%.0f %d %ld\n", ms(a, b), acc, rows, put);
   (void)sum;
   PQfinish(c);
   return 0;

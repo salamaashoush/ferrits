@@ -13,8 +13,9 @@
 // out, so the row is a record this compiler laid out and each field is a load
 // at an offset it chose; `SELECT *` answers a hash table instead, which is what
 // every other client answers for every statement there is. Measured on a
-// hundred thousand rows, that is 92 nanoseconds a row against a floor of 90 for
-// a client that builds nothing at all, and 122 for bun's.
+// hundred thousand rows, that is 98 nanoseconds a row against a floor of 92 for
+// a client that builds nothing at all, and 122 for bun's. The bigger number is
+// `runMany` at the bottom.
 import { SQL } from "tsllvm:sql";
 
 const db = new SQL(process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe");
@@ -56,6 +57,23 @@ console.log(one.get(99));
 console.log(db.prepare("SELECT * FROM people WHERE id = 1").get());
 
 console.log(db.prepare("UPDATE people SET score = score + 1 WHERE id > $1").run(1));
+
+// The same statement over many rows, with every `Bind` and `Execute` on the
+// wire before any answer is read. This is where a postgres client has an order
+// of magnitude in it and a `SELECT` does not: measured on a hundred thousand
+// rows in one transaction, 12.8 microseconds a row for the loop above and 1.9
+// for this, against 6.3 for bun's fastest form.
+//
+// The rows are tuples rather than arrays because a tuple says which parameter
+// is which type, so the binds are the same straight line `run` emits. An
+// `Array<(string | number)[]>` is a compile error naming what it wants.
+const more: [number, string, number, string | null][] = [
+  [4, "edsger", 96, "queued"],
+  [5, "barbara", 95, null],
+  [6, "katherine", 94, null],
+];
+console.log(add.runMany(more));
+console.log(db.prepare("SELECT count(*) AS n FROM people").get());
 
 db.exec("DROP TABLE people");
 db.close();
