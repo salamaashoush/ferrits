@@ -716,6 +716,10 @@ void tsi_promise_settle_num(TsPromise *p, double v) {
 
 TsPromise *tsi_promise_for(const TsElemOps *ops) { return ts_promise_new_of(ops); }
 
+void tsi_promise_handled(TsPromise *p) {
+  if (p) p->handled = 1;
+}
+
 // Handed over rather than lent, exactly as the string and array cases are.
 void tsi_promise_settle_ptr(TsPromise *p, void *v) {
   uint64_t bits = 0;

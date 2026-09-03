@@ -135,6 +135,7 @@ enum {
   TS_OBJ_IMMEDIATE = 0x89,
   TS_OBJ_PG = 0x8A,
   TS_OBJ_PG_STMT = 0x8B,
+  TS_OBJ_NAPI_HELD = 0x8C,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

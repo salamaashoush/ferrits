@@ -7109,6 +7109,12 @@ impl Infer<'_> {
 
     fn napi_demote_ty(&mut self, t: &Ty, seen: &mut Vec<u32>) {
         match t.inner() {
+            // What a promise settles with crosses the same way anything else
+            // does, one turn of the loop later.
+            Ty::Promise(e) => {
+                let e = (**e).clone();
+                self.napi_demote_ty(&e, seen);
+            }
             Ty::Array(e) => {
                 if e.is_num() {
                     self.a.num_elem = Repr::F64;
@@ -7242,12 +7248,16 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
             _ => false,
         }
     }
-    if sig.is_async || sig.is_generator {
+    if sig.is_async {
         return Some(
-            "is asynchronous, which is the half of Node-API this compiler has not built: \
-             a promise from an addon is settled on a loop that is node's and not this one"
+            "is declared `async`, and what an addon answers is a promise it made rather \
+             than a body this compiler ran: the return type is what says so, and \
+             `Promise<T>` is carried"
                 .into(),
         );
+    }
+    if sig.is_generator {
+        return Some("is a generator, which Node-API has no protocol for".into());
     }
     if sig.rest {
         return Some("takes a rest parameter, which Node-API has no arity for".into());
@@ -7260,6 +7270,18 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
                 i + 1
             ));
         }
+    }
+    // A promise the addon settles, which is the asynchronous half. Only as the
+    // answer: Node-API gives an addon no way to be handed one, so a parameter
+    // saying `Promise<T>` falls through to the sentence above.
+    if let Ty::Promise(held) = sig.ret.inner() {
+        if !matches!(held.inner(), Ty::Void | Ty::Undef) && !carries(held, shapes) {
+            return Some(format!(
+                "it answers `Promise<{held}>`, and what crosses this boundary is a \
+                 `number`, a `boolean`, a `string`, bytes, or an object or array of those"
+            ));
+        }
+        return None;
     }
     if !matches!(sig.ret.inner(), Ty::Void | Ty::Undef) && !carries(&sig.ret, shapes) {
         return Some(format!(

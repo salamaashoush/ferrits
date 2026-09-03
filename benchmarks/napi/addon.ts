@@ -4,8 +4,12 @@ import {
   describe,
   isEven,
   note,
+  greet,
+  nope,
   Rect,
   shout,
+  sized,
+  soon,
   total,
   words,
 } from "./addon.node";
@@ -31,3 +35,14 @@ console.log(total([1, 2, 3, 4.5]));
 const box = new Rect(3, 4);
 console.log(box.area, box.label);
 console.log(box.scaled(2.5), box.nameOf("box"));
+
+const twice = await soon(21);
+console.log(twice);
+console.log(await greet("addon"));
+const sq = await sized(3);
+console.log(sq.area, sq.summary, sq.square);
+try {
+  await nope();
+} catch (e) {
+  console.log("rejected:", (e as Error).message);
+}

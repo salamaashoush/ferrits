@@ -206,6 +206,10 @@ pub struct Emitter<'a> {
     /// A constant per field name a conversion reads or writes, so a layout
     /// crossing twice names each of them once.
     napi_keys: HashMap<String, String>,
+    /// One conversion function per type a promise across this boundary
+    /// carries, because a settle happens in a turn of the loop and the
+    /// wrapper that made the promise has returned by then.
+    napi_settles: HashMap<String, usize>,
     /// The scope a conversion closes on the way out of a throw. `%mark` inside
     /// a wrapper, and whatever local a member read opened its own scope into.
     napi_mark: String,
@@ -246,6 +250,7 @@ impl<'a> Emitter<'a> {
             napi_inits: Vec::new(),
             napi_unwinding: Vec::new(),
             napi_keys: HashMap::default(),
+            napi_settles: HashMap::default(),
             napi_mark: "%mark".to_string(),
             used_rt: BTreeSet::new(),
             drains_loop: true,
@@ -2314,11 +2319,75 @@ impl<'a> Emitter<'a> {
                 }
                 obj
             }
+            // The asynchronous half. What comes back is the addon's promise and
+            // what the program holds is one of this loop's, because the
+            // conversion between them cannot run until the addon has settled:
+            // `ts_napi_promise` joins the two and the walk goes in a function
+            // of its own.
+            Ty::Promise(inner) => {
+                let inner = (**inner).clone();
+                let conv = self.napi_settle(&inner);
+                let ops = self.elem_ops_symbol(&inner);
+                self.rt_used("ts_napi_promise");
+                napi_tmp(
+                    o,
+                    t,
+                    format!(
+                        "call ptr @ts_napi_promise(ptr {v}, ptr {conv}, ptr {ops}, i64 {mark})"
+                    ),
+                )
+            }
             _ => {
                 self.rt_used("ts_napi_to_string");
                 napi_tmp(o, t, format!("call ptr @ts_napi_to_string(ptr {v}, i64 {mark})"))
             }
         }
+    }
+
+    /// What a promise's value is converted by, as a function of its own.
+    ///
+    /// Everywhere else on this boundary the walk is written where the crossing
+    /// is, which is what makes it monomorphic. A promise is the one place that
+    /// cannot be done: the addon settles it in a turn of the loop and the
+    /// wrapper that made it returned turns ago, so there is no crossing left
+    /// to write the walk at. This is the walk, once per type, entered by
+    /// `ts_napi_promise` with a scope already open.
+    ///
+    /// It answers the value's bits, which is how a promise carries one either
+    /// way: `lower::promise` unpacks them with `FromBits` at every await.
+    fn napi_settle(&mut self, inner: &Ty) -> String {
+        use std::fmt::Write as _;
+        // Nothing to convert, and nothing for the promise to hold.
+        if matches!(inner.inner(), Ty::Void | Ty::Undef) {
+            return "null".to_string();
+        }
+        let key = format!("{inner:?}");
+        if let Some(n) = self.napi_settles.get(&key) {
+            return format!("@ts.napi.settle.{n}");
+        }
+        let n = self.napi_settles.len();
+        self.napi_settles.insert(key, n);
+        let sym = format!("ts.napi.settle.{n}");
+        let mut o = String::new();
+        // `#1` for the same reason a wrapper is: a conversion refuses by
+        // throwing, and claiming `nounwind` here would let LLVM delete the
+        // edge that carries it.
+        let _ = writeln!(o, "\ndefine internal i64 @{sym}(ptr %h, i64 %mark) #1 {{");
+        let _ = writeln!(o, "entry:");
+        let mut t = 0usize;
+        let outer = std::mem::replace(&mut self.napi_mark, "%mark".to_string());
+        let v = self.napi_from(&mut o, &mut t, "%h", inner, Repr::F64);
+        self.napi_mark = outer;
+        let bits = match inner.ll_repr(Repr::F64) {
+            "double" => napi_tmp(&mut o, &mut t, format!("bitcast double {v} to i64")),
+            "ptr" => napi_tmp(&mut o, &mut t, format!("ptrtoint ptr {v} to i64")),
+            "i1" => napi_tmp(&mut o, &mut t, format!("zext i1 {v} to i64")),
+            _ => v,
+        };
+        let _ = writeln!(o, "  ret i64 {bits}\n}}\n");
+        self.unwind_attr_used = true;
+        self.pending_globals.push(o);
+        format!("@{sym}")
     }
 
     /// A field name as the constant the runtime reads it from, once per name.

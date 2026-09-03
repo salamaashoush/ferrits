@@ -1,6 +1,9 @@
 // The same program for node, which is what the output is compared against.
 import { createRequire } from "node:module";
-const { add, shout, isEven, note, boom, describe, words, total, Rect } =
+const {
+  add, shout, isEven, note, boom, describe, words, total, Rect,
+  soon, greet, sized, nope,
+} =
   createRequire(import.meta.url)(
   process.argv[2],
 );
@@ -26,3 +29,14 @@ console.log(total([1, 2, 3, 4.5]));
 const box = new Rect(3, 4);
 console.log(box.area, box.label);
 console.log(box.scaled(2.5), box.nameOf("box"));
+
+const twice = await soon(21);
+console.log(twice);
+console.log(await greet("addon"));
+const sq = await sized(3);
+console.log(sq.area, sq.summary, sq.square);
+try {
+  await nope();
+} catch (e) {
+  console.log("rejected:", e.message);
+}

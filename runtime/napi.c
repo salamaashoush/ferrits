@@ -84,9 +84,6 @@ static TsNapiVal null_v = { .tag = TS_NV_NULL };
 static TsNapiVal true_v = { .tag = TS_NV_BOOL, .num = 1 };
 static TsNapiVal false_v = { .tag = TS_NV_BOOL, .num = 0 };
 
-#define V(h) ((TsNapiVal *)(h))
-#define H(v) ((napi_value)(v))
-
 // Which tags hold a counted `TsNapiObj`. A function is one of them, being an
 // object in JavaScript and carrying the properties `napi_define_class` puts on
 // a class value.
@@ -124,6 +121,8 @@ static TsNapiObj *obj_new(void) {
   o->wrapped = NULL;
   o->wrap_finalize = NULL;
   o->wrap_hint = NULL;
+  o->async = NULL;
+  o->async_drop = NULL;
   return o;
 }
 
@@ -138,6 +137,9 @@ static void obj_drop(TsNapiObj *o) {
   // A `napi_wrap` without one leaks by the addon's own choice, which is what
   // node does too.
   if (o->wrap_finalize) o->wrap_finalize(NULL, o->wrapped, o->wrap_hint);
+  // The promise behind `napi_create_promise`, through the pointer that unit
+  // wrote rather than by naming it: see `TsNapiObj`.
+  if (o->async_drop) o->async_drop(o->async);
   TsNapiProp *p = o->props;
   while (p) {
     TsNapiProp *next = p->next;
@@ -228,19 +230,19 @@ static const char *c_str(void *str, char *buf, size_t room) {
   return buf;
 }
 
-// The message an addon's error carries, for the throw that replaces it. An
-// `Error` the addon built is an object with a `message`; anything else is
-// reported as what it was.
-static void pending_message(char *out, size_t room) {
-  if (pending.tag == TS_NV_OBJECT) {
-    TsNapiProp *p = prop_of(pending.p, "message");
+// The message an addon's error carries, for the throw or the rejection that
+// replaces it. An `Error` the addon built is an object with a `message`;
+// anything else is reported as what it was.
+void tsi_napi_message(const TsNapiVal *v, char *out, size_t room) {
+  if (v->tag == TS_NV_OBJECT) {
+    TsNapiProp *p = prop_of(v->p, "message");
     if (p && p->value.tag == TS_NV_STRING) {
       c_str(p->value.p, out, room);
       return;
     }
   }
-  if (pending.tag == TS_NV_STRING) {
-    c_str(pending.p, out, room);
+  if (v->tag == TS_NV_STRING) {
+    c_str(v->p, out, room);
     return;
   }
   snprintf(out, room, "the addon threw a value that is not an error");
@@ -252,7 +254,7 @@ static void pending_message(char *out, size_t room) {
 static void take_pending(int64_t mark) {
   if (!has_pending) return;
   char msg[512];
-  pending_message(msg, sizeof msg);
+  tsi_napi_message(&pending, msg, sizeof msg);
   has_pending = 0;
   val_release(&pending);
   memset(&pending, 0, sizeof pending);
@@ -1546,4 +1548,48 @@ napi_status napi_get_version(napi_env e, uint32_t *r) {
   (void)e;
   *r = 9;
   return napi_ok;
+}
+
+// ------------------------------------------ what the other unit reads
+
+// `runtime/napi_async.c` is the asynchronous half and a unit of its own,
+// because it needs the loop and this file must not: a program that links an
+// addon for its synchronous exports would otherwise link the scheduler with
+// it. These are the pieces of the value model it reaches across for, and
+// nothing else here is shared.
+
+TsNapiVal *tsi_napi_fresh(void) { return fresh(); }
+TsNapiObj *tsi_napi_obj_new(void) { return obj_new(); }
+void tsi_napi_retain_into(TsNapiVal *dst, const TsNapiVal *src) {
+  val_retain_into(dst, src);
+}
+void tsi_napi_release(TsNapiVal *v) { val_release(v); }
+
+[[noreturn]] void tsi_napi_fail(int64_t mark, const char *msg) {
+  fail(mark, msg);
+}
+
+// A handle's value on the heap, counted.
+//
+// A handle is a cell in a scope and a scope closes at the end of the call that
+// opened it, while an addon settles a promise whenever it likes. So what the
+// promise carries between the two is this: the value, with its payload's own
+// count taken, released when the promise is.
+TsNapiHeld *tsi_napi_hold(const TsNapiVal *src) {
+  TsNapiHeld *h = ts_alloc((int64_t)sizeof *h);
+  h->rc = 1;
+  h->kind = TS_OBJ_NAPI_HELD;
+  val_retain_into(&h->v, src);
+  return h;
+}
+
+void tsi_napi_held_dup(TsNapiHeld *h) {
+  if (h && h->rc != TS_RC_PERSISTENT) h->rc++;
+}
+
+void tsi_napi_held_drop(TsNapiHeld *h) {
+  if (!h || h->rc == TS_RC_PERSISTENT) return;
+  if (--h->rc > 0) return;
+  val_release(&h->v);
+  ts_free(h, (int64_t)sizeof *h);
 }

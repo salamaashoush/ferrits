@@ -49,13 +49,28 @@ else
   exit 1
 fi
 
-printf 'export declare function later(x: number): Promise<number>\n' > "$work/async.d.ts"
-cp "$work/addon.node" "$work/async.node"
-printf 'import { later } from "./async.node";\nconsole.log(later(1));\n' > "$work/async.ts"
-if ./target/release/tsllvm check "$work/async.ts" 2>&1 | grep -q "what crosses this boundary"; then
+# `unknown` rather than something on the way to being built: it is the one
+# type this boundary refuses by design rather than by arrears, because
+# `Ty::Unknown` is six shapes and a `napi_value` is every value there is.
+printf 'export declare function odd(x: unknown): number\n' > "$work/odd.d.ts"
+cp "$work/addon.node" "$work/odd.node"
+printf 'import { odd } from "./odd.node";\nconsole.log(odd(1));\n' > "$work/odd.ts"
+if ./target/release/tsllvm check "$work/odd.ts" 2>&1 | grep -q "what crosses this boundary"; then
   echo "ok    a signature this boundary cannot carry is refused at the import"
 else
   echo "FAIL  an uncarryable signature was not refused"
+  exit 1
+fi
+
+# The same one turn of the loop later: a promise carries exactly what a value
+# does, so what it settles with is checked at the import too.
+printf 'export declare function later(x: number): Promise<unknown>\n' > "$work/async.d.ts"
+cp "$work/addon.node" "$work/async.node"
+printf 'import { later } from "./async.node";\nconsole.log(await later(1));\n' > "$work/async.ts"
+if ./target/release/tsllvm check "$work/async.ts" 2>&1 | grep -q "answers \`Promise<unknown>\`"; then
+  echo "ok    a promise of something this boundary cannot carry is refused too"
+else
+  echo "FAIL  an uncarryable promise was not refused"
   exit 1
 fi
 

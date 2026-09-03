@@ -63,4 +63,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_napi_obj_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_napi_from_bytes", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_napi_to_bytes", "ptr", &["ptr", "i32", "i64"], Flag::NONE),
+    // The asynchronous half, which is `runtime/napi_async.c` and marked LOOP
+    // because that file owns the loop: a promise an addon settles is settled
+    // in a turn like any other. The conversion is a function the emitter
+    // wrote, passed here, because what the promise carries is decided by the
+    // declaration and cannot be decided by this side.
+    rt("ts_napi_promise", "ptr", &["ptr", "ptr", "ptr", "i64"], Flag::LOOP),
 ];

@@ -250,6 +250,14 @@ typedef struct TsNapiObj {
   void *wrapped;
   napi_finalize wrap_finalize;
   void *wrap_hint;
+  // What the asynchronous half attached: the promise behind
+  // `napi_create_promise`, and how to let go of it.
+  //
+  // A pair of pointers rather than a tag of its own, so that releasing one
+  // names no symbol of the scheduler's from this unit. `napi_async.c` writes
+  // both fields and this file only calls through them.
+  void *async;
+  void (*async_drop)(void *);
 } TsNapiObj;
 
 struct TsNapiProp {
@@ -259,6 +267,11 @@ struct TsNapiProp {
   void *data;
   TsNapiProp *next;
 };
+
+// A handle and the cell it names, which are the same pointer. Both units on
+// this side of the boundary spell the cast this way.
+#define V(h) ((TsNapiVal *)(h))
+#define H(v) ((napi_value)(v))
 
 // The scope a wrapper opens around one call, which is a mark into the handle
 // arena. Closing it releases every handle taken since, in one walk.
@@ -335,5 +348,50 @@ void *ts_napi_to_bytes(void *h, int32_t kind, int64_t mark);
 void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark);
 // What a handle is, as this compiler's `typeof` would answer it.
 int32_t ts_napi_typeof(void *h);
+
+// ------------------------------------------------- the asynchronous half
+
+// `runtime/napi_async.c` is a unit of its own because `LOOP` is a property of
+// a unit and not of a helper: every `ts_` name a loop-owning unit defines is
+// marked, and a program calling any of them drains the loop at the end of
+// `main`, which roots the poller, the pool and every surface over them. A
+// program that links an addon and awaits nothing is 105 KB and one that awaits
+// its promise is 409, so the split is what lets the first not pay. The value
+// model stays here, the promise goes there, and these are the pieces of the
+// first the second reaches across for.
+TsNapiVal *tsi_napi_fresh(void);
+TsNapiObj *tsi_napi_obj_new(void);
+void tsi_napi_retain_into(TsNapiVal *dst, const TsNapiVal *src);
+void tsi_napi_release(TsNapiVal *v);
+// The message an addon's error carries, which is what a rejection out of this
+// boundary is built from and what a throw out of it already was.
+void tsi_napi_message(const TsNapiVal *v, char *out, size_t room);
+// A refusal of this side's own: closes the scope first, because the throw is
+// `_Unwind_RaiseException` and the wrapper's own close is on the path it no
+// longer takes.
+[[noreturn]] void tsi_napi_fail(int64_t mark, const char *msg);
+// A `TsNapiVal` on the heap, counted, which is what a promise carries between
+// the addon settling it and the conversion reading it. The handle it was made
+// from lives in a scope and the settle can be a turn of the loop later.
+typedef struct TsNapiHeld {
+  int32_t rc;
+  int32_t kind;
+  TsNapiVal v;
+} TsNapiHeld;
+TsNapiHeld *tsi_napi_hold(const TsNapiVal *src);
+void tsi_napi_held_dup(TsNapiHeld *h);
+void tsi_napi_held_drop(TsNapiHeld *h);
+
+// The addon's promise, as the one the program holds.
+//
+// Two promises rather than one. What the addon settles with is a handle and
+// what the program awaits is whatever its declaration said, so the conversion
+// between them is the walk the compiler emitted and it can only run once the
+// addon has settled: the inner promise carries the handle, this answers the
+// outer, and the continuation between them is where the conversion goes.
+//
+// `conv` is that walk, entered in a scope of its own, and `ops` count what it
+// answers.
+void *ts_napi_promise(void *h, void *conv, const void *ops, int64_t mark);
 
 #endif

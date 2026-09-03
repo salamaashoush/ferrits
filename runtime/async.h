@@ -71,6 +71,12 @@ void tsi_promise_reject_owned(TsPromise *p, void *err);
 // Which way a promise settled: 0 pending, 1 fulfilled, 2 rejected.
 // `ts_promise_settled` answers whether rather than which.
 int32_t tsi_promise_state(const TsPromise *p);
+// The outcome of this one is somebody's, though no task is waiting on it.
+// `napi_async.c` is why: an addon's promise is read by the boundary and its
+// outcome settles a promise of this compiler's, so a rejection the program
+// does catch, on the promise it was actually handed, would otherwise also be
+// reported as one nobody handled.
+void tsi_promise_handled(TsPromise *p);
 
 // The same pair for the other two things a completion settles with. A
 // `Promise<void>` carries no value and so needs no counting operations; an
@@ -143,6 +149,11 @@ void tsi_promise_continue(TsPromise *p, void (*resume)(void *), void *ctx,
 // one that settles only when it is closed, which is what a program awaits to
 // stay up.
 TsPromise *ts_promise_new_of(const TsElemOps *value_ops);
+// One already settled, with a value whose reference the caller hands over
+// rather than lends. Declared here as well as in the helper table because
+// `napi_async.c` builds one for an addon that settled before its call
+// returned, and nothing else in C had needed it.
+TsPromise *ts_promise_resolved_owned(uint64_t v, const TsElemOps *value_ops);
 int32_t ts_promise_settled(TsPromise *p);
 uint64_t ts_promise_take_value(TsPromise *p);
 void *ts_promise_take_error(TsPromise *p);

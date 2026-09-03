@@ -2,10 +2,11 @@
 #include <stdlib.h>
 // A Node-API addon covering what the boundary carries today: a number in and
 // out, a string both ways, a boolean, a call that answers nothing, and a
-// throw. Built by plain clang against node's headers, with nothing this
-// project wrote inside it.
+// throw, plus the promises the asynchronous half settles. Built by plain
+// clang against node's headers, with nothing this project wrote inside it.
 #include <string.h>
 #include <stdio.h>
+#include <stdbool.h>
 static napi_value add(napi_env env, napi_callback_info info) {
   size_t argc = 2; napi_value argv[2];
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
@@ -175,6 +176,71 @@ static napi_value rect_named(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// A promise the addon settles before it answers, which is what an addon
+// wrapping a synchronous result in one does and what every napi-rs `async fn`
+// with nothing to wait for compiles to.
+static napi_value soon(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double a = 0;
+  napi_get_value_double(env, argv[0], &a);
+  napi_deferred d; napi_value p;
+  napi_create_promise(env, &d, &p);
+  napi_value v; napi_create_double(env, a * 2, &v);
+  napi_resolve_deferred(env, d, v);
+  return p;
+}
+
+// The same for a string, and for an object, so the conversion behind a settle
+// is the recursive one rather than a special case for numbers.
+static napi_value greet(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  char buf[128]; size_t n = 0;
+  napi_get_value_string_utf8(env, argv[0], buf, sizeof buf, &n);
+  char msg[192];
+  snprintf(msg, sizeof msg, "hello, %s", buf);
+  napi_deferred d; napi_value p;
+  napi_create_promise(env, &d, &p);
+  napi_value v; napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &v);
+  napi_resolve_deferred(env, d, v);
+  return p;
+}
+
+static napi_value sized(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double a = 0;
+  napi_get_value_double(env, argv[0], &a);
+  napi_value out, area, summary, square;
+  napi_create_object(env, &out);
+  napi_create_double(env, a * a, &area);
+  napi_set_named_property(env, out, "area", area);
+  char msg[64];
+  snprintf(msg, sizeof msg, "square of %g", a);
+  napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &summary);
+  napi_set_named_property(env, out, "summary", summary);
+  napi_get_boolean(env, true, &square);
+  napi_set_named_property(env, out, "square", square);
+  napi_deferred d; napi_value p;
+  napi_create_promise(env, &d, &p);
+  napi_resolve_deferred(env, d, out);
+  return p;
+}
+
+// A rejection, which has to reach the program's own `catch` the way a throw
+// across this boundary already does.
+static napi_value nope(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_deferred d; napi_value p;
+  napi_create_promise(env, &d, &p);
+  napi_value msg, err;
+  napi_create_string_utf8(env, "the addon would not", NAPI_AUTO_LENGTH, &msg);
+  napi_create_error(env, NULL, msg, &err);
+  napi_reject_deferred(env, d, err);
+  return p;
+}
+
 NAPI_MODULE_INIT() {
   napi_value f;
   napi_create_function(env, "add", NAPI_AUTO_LENGTH, add, NULL, &f);
@@ -193,6 +259,14 @@ NAPI_MODULE_INIT() {
   napi_set_named_property(env, exports, "words", f);
   napi_create_function(env, "total", NAPI_AUTO_LENGTH, total, NULL, &f);
   napi_set_named_property(env, exports, "total", f);
+  napi_create_function(env, "soon", NAPI_AUTO_LENGTH, soon, NULL, &f);
+  napi_set_named_property(env, exports, "soon", f);
+  napi_create_function(env, "greet", NAPI_AUTO_LENGTH, greet, NULL, &f);
+  napi_set_named_property(env, exports, "greet", f);
+  napi_create_function(env, "sized", NAPI_AUTO_LENGTH, sized, NULL, &f);
+  napi_set_named_property(env, exports, "sized", f);
+  napi_create_function(env, "nope", NAPI_AUTO_LENGTH, nope, NULL, &f);
+  napi_set_named_property(env, exports, "nope", f);
 
   napi_property_descriptor members[] = {
     { "area", NULL, NULL, rect_area, NULL, NULL, napi_default, NULL },

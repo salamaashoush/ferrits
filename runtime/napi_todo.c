@@ -1,5 +1,3 @@
-
-// 71 declared and not built.
 // The Node-API surface this compiler declares and has not built, each function
 // refusing by its own name.
 //
@@ -274,34 +272,6 @@ napi_status node_api_create_sharedarraybuffer(napi_env env, size_t byte_length, 
   (void)data;
   (void)result;
   unbuilt("node_api_create_sharedarraybuffer");
-}
-
-napi_status napi_create_promise(napi_env env, napi_deferred* deferred, napi_value* promise) {
-  (void)env;
-  (void)deferred;
-  (void)promise;
-  unbuilt("napi_create_promise");
-}
-
-napi_status napi_resolve_deferred(napi_env env, napi_deferred deferred, napi_value resolution) {
-  (void)env;
-  (void)deferred;
-  (void)resolution;
-  unbuilt("napi_resolve_deferred");
-}
-
-napi_status napi_reject_deferred(napi_env env, napi_deferred deferred, napi_value rejection) {
-  (void)env;
-  (void)deferred;
-  (void)rejection;
-  unbuilt("napi_reject_deferred");
-}
-
-napi_status napi_is_promise(napi_env env, napi_value value, bool* is_promise) {
-  (void)env;
-  (void)value;
-  (void)is_promise;
-  unbuilt("napi_is_promise");
 }
 
 napi_status napi_run_script(napi_env env, napi_value script, napi_value* result) {
