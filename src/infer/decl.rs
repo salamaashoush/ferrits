@@ -322,6 +322,10 @@ impl<'a> Infer<'a> {
             );
             return;
         }
+        // Whatever this declaration could not resolve, if it is one a
+        // declaration file held. Reported here, which is the line the program
+        // wrote rather than a line in somebody else's `node_modules`.
+        self.reached(from, name, span);
         // An addon export whose signature the boundary cannot carry. Reported
         // here rather than where `declare_napi` found it, because this is the
         // line the program wrote and the one a reader can act on.
@@ -627,6 +631,7 @@ impl<'a> Infer<'a> {
                 self.module_member_ty(Dep::File(dts), prop, span)
             }
             Dep::File(f) => {
+                self.reached(f, prop, span);
                 let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
                 if let Some(v) = e.var {
                     return self.a.var_ty.get(&v).cloned().unwrap_or(Ty::Num);
@@ -703,6 +708,7 @@ impl<'a> Infer<'a> {
                 (sig.params, sig.ret, sig.min_args, false)
             }
             Dep::File(f) => {
+                self.reached(f, prop, span);
                 let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
                 let Some(k) = &e.func else {
                     self.err(span, format!("`{prop}` is not a function"));
@@ -1151,6 +1157,7 @@ impl<'a> Infer<'a> {
             }
         }
         for (name, stmt) in decls {
+            self.defer_to(&name);
             match stmt {
                 // A generic declaration has no layout and no type of its own:
                 // `I<string>` and `I<number>` are two answers, and neither
@@ -1203,6 +1210,7 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
+        self.defer_done();
     }
 
     /// Which of this file's object-literal aliases name themselves, directly or
@@ -1264,8 +1272,12 @@ impl<'a> Infer<'a> {
         // and resolved afterwards: a base may be declared below the interface
         // that extends it, so nothing here can assume an order.
         let mut bases: Vec<(u32, Vec<&'a TSInterfaceHeritage<'a>>, Span)> = Vec::new();
+        // The name each of those was declared under, so an `extends` that
+        // cannot resolve is held against the interface that wrote it.
+        let mut named: Vec<String> = Vec::new();
         for (name, stmt) in Self::type_decls(body) {
             let name = name.as_str();
+            self.defer_to(name);
             // The reservation `declare_types` made for an alias that names
             // itself. It has no `extends` and no merging to do, both of which
             // belong to the interface below.
@@ -1330,12 +1342,15 @@ impl<'a> Infer<'a> {
                 continue;
             }
             bases.push((idx, d.extends.iter().collect::<Vec<_>>(), d.span));
+            named.push(name.to_string());
         }
-        for (idx, clauses, span) in &bases {
+        for ((idx, clauses, span), name) in bases.iter().zip(&named) {
             let mut seen = vec![*idx];
             let clauses = clauses.clone();
+            self.defer_to(name);
             self.inherit(*idx, &clauses, *span, file, &bases, &mut seen);
         }
+        self.defer_done();
     }
 
     /// The fields the bases contribute, merged in front of the ones the
@@ -3275,6 +3290,7 @@ impl<'a> Infer<'a> {
         name: &str,
         home: FileId,
     ) -> Ty {
+        self.reached(home, name, span);
         let n = name.to_string();
             let arg = |me: &mut Self, i: usize| -> Ty {
                 match &targs {
@@ -5041,12 +5057,15 @@ impl<'a> Infer<'a> {
         // before the class it extends.
         for (class, local) in &classes {
             let Some(name) = self.class_key(local).cloned() else { continue };
+            self.defer_to(local);
             self.record_base(class, &name);
         }
         for (class, local) in &classes {
             let Some(name) = self.class_key(local).cloned() else { continue };
+            self.defer_to(local);
             self.define_class(class, local, &name);
         }
+        self.defer_done();
     }
 
     /// What a class extends, and the two marks that say a vtable is needed.
@@ -6112,6 +6131,7 @@ impl<'a> Infer<'a> {
                 self.err(f.span, "function needs a name");
                 continue;
             };
+            self.defer_to(id.name.as_str());
             // A `this` parameter says what the receiver will be, and a
             // function here has no receiver to say it about: one held in a
             // field is a closure, and a closure carries its captures and not
@@ -6293,6 +6313,7 @@ impl<'a> Infer<'a> {
                 },
             );
         }
+        self.defer_done();
     }
 }
 

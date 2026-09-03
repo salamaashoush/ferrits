@@ -1389,6 +1389,10 @@ pub struct Infer<'a> {
     /// merely contains compiles the callee again against that layout, and
     /// this is how that pass finds the syntax to compile.
     plain_fns: HashMap<String, (&'a Function<'a>, FileId)>,
+    /// Which declaration of a declaration file is being resolved, and the
+    /// errors held against each. See `Infer::deferring`.
+    deferring_at: Option<(FileId, String)>,
+    deferred_errs: HashMap<(FileId, String), Vec<Error>>,
     /// The pairs the assignability rule is already deciding.
     ///
     /// A layout that holds itself, which `CommandDef.subCommands` is, walks
@@ -1804,6 +1808,8 @@ fn analyze_once<'a>(
         container: HashMap::default(),
         empties: false,
         plain_fns: HashMap::default(),
+        deferring_at: None,
+        deferred_errs: HashMap::default(),
         assuming: std::cell::RefCell::new(HashSet::default()),
         const_ctx: false,
         exhaustive: HashSet::default(),
