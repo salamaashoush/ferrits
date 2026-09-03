@@ -48,4 +48,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_napi_set_index", "void", &["ptr", "i64", "ptr"], Flag::NOUNWIND),
     rt("ts_napi_array_len", "double", &["ptr", "i64"], Flag::NONE),
     rt("ts_napi_index", "ptr", &["ptr", "i64", "i64"], Flag::NONE),
+    // Bytes, which cross without a copy: a `Buffer`, a typed array and an
+    // `ArrayBuffer` are one `TsArray` on both sides of this boundary, so what
+    // an addon reads is the program's own payload and what it writes it wrote
+    // into an allocation this runtime made.
+    rt("ts_napi_from_bytes", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_napi_to_bytes", "ptr", &["ptr", "i32", "i64"], Flag::NONE),
 ];

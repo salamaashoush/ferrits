@@ -24,6 +24,7 @@
 #include "rt.h"
 #include "except.h"
 #include "text.h"
+#include "collections.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -90,6 +91,7 @@ static void val_release(TsNapiVal *v) {
   if (!v->owns) return;
   if (v->tag == TS_NV_STRING) ts_str_drop(v->p);
   if (v->tag == TS_NV_OBJECT || v->tag == TS_NV_ARRAY) obj_drop(v->p);
+  if (v->tag == TS_NV_BYTES) ts_array_drop(v->p);
   v->owns = 0;
 }
 
@@ -130,21 +132,12 @@ static void obj_drop(TsNapiObj *o) {
   TsNapiProp *p = o->props;
   while (p) {
     TsNapiProp *next = p->next;
-    if (p->value.owns) {
-      if (p->value.tag == TS_NV_STRING) ts_str_drop(p->value.p);
-      if (p->value.tag == TS_NV_OBJECT || p->value.tag == TS_NV_ARRAY)
-        obj_drop(p->value.p);
-    }
+    if (p->value.owns) val_release(&p->value);
     ts_free(p->key, (int64_t)strlen(p->key) + 1);
     ts_free(p, (int64_t)sizeof *p);
     p = next;
   }
-  for (int64_t i = 0; i < o->len; i++) {
-    TsNapiVal *e = &o->elems[i];
-    if (!e->owns) continue;
-    if (e->tag == TS_NV_STRING) ts_str_drop(e->p);
-    if (e->tag == TS_NV_OBJECT || e->tag == TS_NV_ARRAY) obj_drop(e->p);
-  }
+  for (int64_t i = 0; i < o->len; i++) val_release(&o->elems[i]);
   if (o->elems) ts_free(o->elems, o->cap * (int64_t)sizeof(TsNapiVal));
   ts_free(o, (int64_t)sizeof *o);
 }
@@ -177,6 +170,7 @@ static void val_retain_into(TsNapiVal *dst, const TsNapiVal *src) {
   dst->owns = 1;
   if (src->tag == TS_NV_STRING) ts_str_dup(src->p);
   else if (src->tag == TS_NV_OBJECT || src->tag == TS_NV_ARRAY) obj_dup(src->p);
+  else if (src->tag == TS_NV_BYTES) ts_array_dup(src->p);
   else dst->owns = 0;
 }
 
@@ -468,12 +462,8 @@ void ts_napi_set_index(void *arr, int64_t at, void *value) {
   TsNapiObj *o = V(arr)->p;
   elems_room(o, at + 1);
   if (at >= o->len) o->len = at + 1;
-  TsNapiVal *slot = &o->elems[at];
-  if (slot->owns) {
-    if (slot->tag == TS_NV_STRING) ts_str_drop(slot->p);
-    if (slot->tag == TS_NV_OBJECT || slot->tag == TS_NV_ARRAY) obj_drop(slot->p);
-  }
-  val_retain_into(slot, V(value));
+  val_release(&o->elems[at]);
+  val_retain_into(&o->elems[at], V(value));
 }
 
 double ts_napi_array_len(void *arr, int64_t mark) {
@@ -488,6 +478,192 @@ void *ts_napi_index(void *arr, int64_t at, int64_t mark) {
   TsNapiObj *o = v->p;
   if (at < 0 || at >= o->len) return H(&undefined_v);
   return borrow(&o->elems[at]);
+}
+
+// -------------------------------------------------------------- bytes
+
+// A `Buffer`, a typed array and an `ArrayBuffer` are one `TsArray` here, so
+// nothing is copied crossing either way: what an addon reads is the program's
+// own payload, held by a count for as long as the handle lives, and what it
+// writes it wrote into an allocation this runtime made.
+//
+// That is the whole reason `napi_create_buffer` hands the addon a pointer
+// rather than taking one: the allocation is the host's by the ABI's own
+// design, so the host can make it the shape the program already has.
+static void *bytes_handle(TsArray *a, int32_t kind, int owned) {
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_BYTES;
+  h->aux = kind;
+  h->owns = owned;
+  h->p = a;
+  if (owned) ts_array_dup(a);
+  return H(h);
+}
+
+void *ts_napi_from_bytes(void *arr, int32_t kind) {
+  return bytes_handle(arr, kind, 1);
+}
+
+void *ts_napi_to_bytes(void *h, int32_t kind, int64_t mark) {
+  TsNapiVal *v = V(h);
+  (void)kind;
+  if (v->tag != TS_NV_BYTES)
+    fail(mark, "the addon answered something that is not a buffer or typed array");
+  TsArray *a = v->p;
+  ts_array_dup(a);
+  return a;
+}
+
+// How wide one element of a typed array is, which is what `ts_array_new` needs
+// and what `napi_get_typedarray_info` answers a length in.
+static int64_t bytes_width(int32_t kind) {
+  switch (kind) {
+    case napi_int16_array:
+    case napi_uint16_array:
+    case napi_float16_array: return 2;
+    case napi_int32_array:
+    case napi_uint32_array:
+    case napi_float32_array: return 4;
+    case napi_float64_array:
+    case napi_bigint64_array:
+    case napi_biguint64_array: return 8;
+    default: return 1;
+  }
+}
+
+static napi_status make_bytes(napi_env e, size_t len, void **data, int32_t kind,
+                              napi_value *r) {
+  (void)e;
+  int64_t w = bytes_width(kind);
+  TsArray *a = ts_array_new(w, (int64_t)((int64_t)len / w), NULL);
+  if (data) *data = a->data;
+  *r = bytes_handle(a, kind, 1);
+  return napi_ok;
+}
+
+napi_status napi_create_buffer(napi_env e, size_t len, void **data,
+                               napi_value *r) {
+  return make_bytes(e, len, data, TS_BYTES_BUFFER, r);
+}
+
+napi_status napi_create_buffer_copy(napi_env e, size_t len, const void *from,
+                                    void **data, napi_value *r) {
+  void *to = NULL;
+  napi_status s = make_bytes(e, len, &to, TS_BYTES_BUFFER, r);
+  if (s == napi_ok && to && from) memcpy(to, from, len);
+  if (data) *data = to;
+  return s;
+}
+
+// An addon's own memory, with a finalizer it is owed. Copied, because the
+// payload of a `TsArray` is this allocator's and cannot be somebody else's:
+// every count, every resize and every `--stats` figure is written against
+// memory this runtime owns, which is the same rule `node:ffi` keeps.
+napi_status napi_create_external_buffer(napi_env e, size_t len, void *from,
+                                        napi_finalize fin, void *hint,
+                                        napi_value *r) {
+  void *to = NULL;
+  napi_status s = make_bytes(e, len, &to, TS_BYTES_BUFFER, r);
+  if (s == napi_ok && to && from) memcpy(to, from, len);
+  if (fin) fin(NULL, from, hint);
+  return s;
+}
+
+napi_status napi_create_arraybuffer(napi_env e, size_t len, void **data,
+                                    napi_value *r) {
+  return make_bytes(e, len, data, TS_BYTES_ARRAYBUFFER, r);
+}
+
+napi_status napi_create_external_arraybuffer(napi_env e, void *from, size_t len,
+                                             napi_finalize fin, void *hint,
+                                             napi_value *r) {
+  void *to = NULL;
+  napi_status s = make_bytes(e, len, &to, TS_BYTES_ARRAYBUFFER, r);
+  if (s == napi_ok && to && from) memcpy(to, from, len);
+  if (fin) fin(NULL, from, hint);
+  return s;
+}
+
+napi_status napi_is_buffer(napi_env e, napi_value v, bool *r) {
+  (void)e;
+  *r = V(v)->tag == TS_NV_BYTES && V(v)->aux == TS_BYTES_BUFFER;
+  return napi_ok;
+}
+
+napi_status napi_is_arraybuffer(napi_env e, napi_value v, bool *r) {
+  (void)e;
+  *r = V(v)->tag == TS_NV_BYTES && V(v)->aux == TS_BYTES_ARRAYBUFFER;
+  return napi_ok;
+}
+
+napi_status napi_is_typedarray(napi_env e, napi_value v, bool *r) {
+  (void)e;
+  *r = V(v)->tag == TS_NV_BYTES && V(v)->aux < TS_BYTES_BUFFER;
+  return napi_ok;
+}
+
+static napi_status bytes_info(napi_value v, void **data, size_t *len) {
+  if (V(v)->tag != TS_NV_BYTES) return napi_invalid_arg;
+  TsArray *a = V(v)->p;
+  if (data) *data = a->data;
+  if (len) *len = (size_t)(a->len * a->elem_size);
+  return napi_ok;
+}
+
+napi_status napi_get_buffer_info(napi_env e, napi_value v, void **data,
+                                 size_t *len) {
+  (void)e;
+  return bytes_info(v, data, len);
+}
+
+napi_status napi_get_arraybuffer_info(napi_env e, napi_value v, void **data,
+                                      size_t *len) {
+  (void)e;
+  return bytes_info(v, data, len);
+}
+
+napi_status napi_create_typedarray(napi_env e, napi_typedarray_type kind,
+                                   size_t len, napi_value buf, size_t off,
+                                   napi_value *r) {
+  (void)e;
+  if (V(buf)->tag != TS_NV_BYTES) return napi_arraybuffer_expected;
+  TsArray *a = V(buf)->p;
+  int64_t w = bytes_width((int32_t)kind);
+  // A view at an offset is a copy here rather than a second array over one
+  // payload: a `TsArray` owns its bytes, and two owners of one allocation is
+  // not a shape the counting has. Nothing in the corpus makes one.
+  if (off == 0 && (int64_t)len * w == a->len * a->elem_size) {
+    TsNapiVal *h = fresh();
+    h->tag = TS_NV_BYTES;
+    h->aux = (int32_t)kind;
+    h->owns = 1;
+    h->p = a;
+    ts_array_dup(a);
+    a->elem_size = w;
+    a->len = (int64_t)len;
+    *r = H(h);
+    return napi_ok;
+  }
+  void *to = NULL;
+  napi_status s = make_bytes(e, len * (size_t)w, &to, (int32_t)kind, r);
+  if (s == napi_ok && to) memcpy(to, (char *)a->data + off, len * (size_t)w);
+  return s;
+}
+
+napi_status napi_get_typedarray_info(napi_env e, napi_value v,
+                                     napi_typedarray_type *kind, size_t *len,
+                                     void **data, napi_value *buf,
+                                     size_t *off) {
+  (void)e;
+  if (V(v)->tag != TS_NV_BYTES) return napi_invalid_arg;
+  TsArray *a = V(v)->p;
+  if (kind) *kind = (napi_typedarray_type)(V(v)->aux < TS_BYTES_BUFFER ? V(v)->aux
+                                                                      : napi_uint8_array);
+  if (len) *len = (size_t)a->len;
+  if (data) *data = a->data;
+  if (buf) *buf = bytes_handle(a, TS_BYTES_ARRAYBUFFER, 1);
+  if (off) *off = 0;
+  return napi_ok;
 }
 
 // ------------------------------------------------- the addon's own array
@@ -546,12 +722,8 @@ napi_status napi_delete_element(napi_env e, napi_value v, uint32_t at, bool *r) 
   if (V(v)->tag == TS_NV_ARRAY) {
     TsNapiObj *o = V(v)->p;
     if ((int64_t)at < o->len) {
-      TsNapiVal *slot = &o->elems[at];
-      if (slot->owns) {
-        if (slot->tag == TS_NV_STRING) ts_str_drop(slot->p);
-        if (slot->tag == TS_NV_OBJECT || slot->tag == TS_NV_ARRAY) obj_drop(slot->p);
-      }
-      memset(slot, 0, sizeof *slot);
+      val_release(&o->elems[at]);
+      memset(&o->elems[at], 0, sizeof o->elems[at]);
     }
   }
   if (r) *r = true;
@@ -773,6 +945,7 @@ napi_status napi_typeof(napi_env e, napi_value x, napi_valuetype *r) {
     case TS_NV_SYMBOL: *r = napi_symbol; break;
     case TS_NV_FUNCTION: *r = napi_function; break;
     case TS_NV_EXTERNAL: *r = napi_external; break;
+    case TS_NV_BYTES: *r = napi_object; break;
     default: *r = napi_object; break;
   }
   return napi_ok;

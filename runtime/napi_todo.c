@@ -1,3 +1,5 @@
+
+// 71 declared and not built.
 // The Node-API surface this compiler declares and has not built, each function
 // refusing by its own name.
 //
@@ -223,31 +225,6 @@ napi_status node_api_throw_syntax_error(napi_env env, const char* code, const ch
   unbuilt("node_api_throw_syntax_error");
 }
 
-napi_status napi_is_arraybuffer(napi_env env, napi_value value, bool* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_is_arraybuffer");
-}
-
-napi_status napi_create_arraybuffer(napi_env env, size_t byte_length, void** data, napi_value* result) {
-  (void)env;
-  (void)byte_length;
-  (void)data;
-  (void)result;
-  unbuilt("napi_create_arraybuffer");
-}
-
-napi_status napi_create_external_arraybuffer(napi_env env, void* external_data, size_t byte_length, node_api_basic_finalize finalize_cb, void* finalize_hint, napi_value* result) {
-  (void)env;
-  (void)external_data;
-  (void)byte_length;
-  (void)finalize_cb;
-  (void)finalize_hint;
-  (void)result;
-  unbuilt("napi_create_external_arraybuffer");
-}
-
 napi_status node_api_create_external_sharedarraybuffer(napi_env env, void* external_data, size_t byte_length, node_api_noenv_finalize finalize_cb, void* finalize_hint, napi_value* result) {
   (void)env;
   (void)external_data;
@@ -256,42 +233,6 @@ napi_status node_api_create_external_sharedarraybuffer(napi_env env, void* exter
   (void)finalize_hint;
   (void)result;
   unbuilt("node_api_create_external_sharedarraybuffer");
-}
-
-napi_status napi_get_arraybuffer_info(napi_env env, napi_value arraybuffer, void** data, size_t* byte_length) {
-  (void)env;
-  (void)arraybuffer;
-  (void)data;
-  (void)byte_length;
-  unbuilt("napi_get_arraybuffer_info");
-}
-
-napi_status napi_is_typedarray(napi_env env, napi_value value, bool* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_is_typedarray");
-}
-
-napi_status napi_create_typedarray(napi_env env, napi_typedarray_type type, size_t length, napi_value arraybuffer, size_t byte_offset, napi_value* result) {
-  (void)env;
-  (void)type;
-  (void)length;
-  (void)arraybuffer;
-  (void)byte_offset;
-  (void)result;
-  unbuilt("napi_create_typedarray");
-}
-
-napi_status napi_get_typedarray_info(napi_env env, napi_value typedarray, napi_typedarray_type* type, size_t* length, void** data, napi_value* arraybuffer, size_t* byte_offset) {
-  (void)env;
-  (void)typedarray;
-  (void)type;
-  (void)length;
-  (void)data;
-  (void)arraybuffer;
-  (void)byte_offset;
-  unbuilt("napi_get_typedarray_info");
 }
 
 napi_status napi_create_dataview(napi_env env, size_t length, napi_value arraybuffer, size_t byte_offset, napi_value* result) {
@@ -551,24 +492,6 @@ napi_status napi_make_callback(napi_env env, napi_async_context async_context, n
   unbuilt("napi_make_callback");
 }
 
-napi_status napi_create_buffer(napi_env env, size_t length, void** data, napi_value* result) {
-  (void)env;
-  (void)length;
-  (void)data;
-  (void)result;
-  unbuilt("napi_create_buffer");
-}
-
-napi_status napi_create_external_buffer(napi_env env, size_t length, void* data, node_api_basic_finalize finalize_cb, void* finalize_hint, napi_value* result) {
-  (void)env;
-  (void)length;
-  (void)data;
-  (void)finalize_cb;
-  (void)finalize_hint;
-  (void)result;
-  unbuilt("napi_create_external_buffer");
-}
-
 napi_status node_api_create_buffer_from_arraybuffer(napi_env env, napi_value arraybuffer, size_t byte_offset, size_t byte_length, napi_value* result) {
   (void)env;
   (void)arraybuffer;
@@ -576,30 +499,6 @@ napi_status node_api_create_buffer_from_arraybuffer(napi_env env, napi_value arr
   (void)byte_length;
   (void)result;
   unbuilt("node_api_create_buffer_from_arraybuffer");
-}
-
-napi_status napi_create_buffer_copy(napi_env env, size_t length, const void* data, void** result_data, napi_value* result) {
-  (void)env;
-  (void)length;
-  (void)data;
-  (void)result_data;
-  (void)result;
-  unbuilt("napi_create_buffer_copy");
-}
-
-napi_status napi_is_buffer(napi_env env, napi_value value, bool* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_is_buffer");
-}
-
-napi_status napi_get_buffer_info(napi_env env, napi_value value, void** data, size_t* length) {
-  (void)env;
-  (void)value;
-  (void)data;
-  (void)length;
-  unbuilt("napi_get_buffer_info");
 }
 
 napi_status napi_create_async_work(napi_env env, napi_value async_resource, napi_value async_resource_name, napi_async_execute_callback execute, napi_async_complete_callback complete, void* data, napi_async_work* result) {

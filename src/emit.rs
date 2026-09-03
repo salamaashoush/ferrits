@@ -1893,6 +1893,15 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_napi_from_bool");
                 napi_tmp(o, t, format!("call ptr @ts_napi_from_bool(i32 {z})"))
             }
+            Ty::TypedArray(p) => {
+                let kind = napi_bytes_kind(*p);
+                self.rt_used("ts_napi_from_bytes");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_bytes(ptr {v}, i32 {kind})"))
+            }
+            Ty::ArrayBuffer => {
+                self.rt_used("ts_napi_from_bytes");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_bytes(ptr {v}, i32 65)"))
+            }
             Ty::Array(elem) => {
                 let elem = (**elem).clone();
                 let er = self.a.elem_repr(&elem);
@@ -2025,6 +2034,23 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_napi_to_bool");
                 let b = napi_tmp(o, t, format!("call i32 @ts_napi_to_bool(ptr {v}, i64 %mark)"));
                 napi_tmp(o, t, format!("trunc i32 {b} to i1"))
+            }
+            Ty::TypedArray(p) => {
+                let kind = napi_bytes_kind(*p);
+                self.rt_used("ts_napi_to_bytes");
+                napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_to_bytes(ptr {v}, i32 {kind}, i64 %mark)"),
+                )
+            }
+            Ty::ArrayBuffer => {
+                self.rt_used("ts_napi_to_bytes");
+                napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_to_bytes(ptr {v}, i32 65, i64 %mark)"),
+                )
             }
             Ty::Array(elem) => {
                 let elem = (**elem).clone();
@@ -5733,6 +5759,28 @@ fn napi_absent_test(o: &mut String, t: &mut usize, v: &str, n: crate::ty::Nullis
         });
     }
     acc.expect("an optional admits at least one absence")
+}
+
+/// Which of `napi_typedarray_type` a view is, or the `Buffer` tag: node's own
+/// `Buffer` is a `Uint8Array` with a name, and Node-API keeps them apart.
+/// The numbers are `runtime/napi.h`'s and nothing may reorder them.
+fn napi_bytes_kind(p: crate::ty::Prim) -> i32 {
+    use crate::ty::Prim;
+    match p {
+        Prim::U8B => 64,
+        Prim::I8 => 0,
+        Prim::U8 => 1,
+        Prim::U8C => 2,
+        Prim::I16 => 3,
+        Prim::U16 => 4,
+        Prim::I32 => 5,
+        Prim::U32 => 6,
+        Prim::F32 => 7,
+        Prim::F64 => 8,
+        Prim::I64 => 9,
+        Prim::U64 => 10,
+        Prim::F16 => 11,
+    }
 }
 
 /// A `TsArray` field by index, as a pointer.

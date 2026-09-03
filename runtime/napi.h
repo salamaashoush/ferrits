@@ -163,6 +163,10 @@ typedef struct napi_module {
   void *reserved[4];
 } napi_module;
 
+// The two shapes of bytes that are not a typed array. Past the end of
+// `napi_typedarray_type`, so one field answers for all three.
+enum { TS_BYTES_BUFFER = 64, TS_BYTES_ARRAYBUFFER = 65 };
+
 #define NAPI_AUTO_LENGTH SIZE_MAX
 
 // `napi_fatal_error` never comes back, which is part of its ABI rather than a
@@ -192,6 +196,11 @@ enum {
   TS_NV_FUNCTION,
   TS_NV_EXTERNAL,
   TS_NV_SYMBOL,
+  // A `Buffer`, a typed array or an `ArrayBuffer`, all of which are a
+  // `TsArray` here: the payload is this runtime's from the moment it exists,
+  // so bytes cross this boundary without being copied in either direction.
+  // Which of the three, and at what width, is `aux`.
+  TS_NV_BYTES,
 };
 
 typedef struct TsNapiProp TsNapiProp;
@@ -201,6 +210,9 @@ typedef struct TsNapiVal {
   // Whether the payload is this scope's to release. A singleton and a value
   // read back out of an object are not.
   int32_t owns;
+  // Which shape of bytes, for `TS_NV_BYTES`: one of `napi_typedarray_type`,
+  // or one of the two below. Nothing else reads it.
+  int32_t aux;
   union {
     double num;
     // A `TsString` for a string and a `TsNapiObj` for the two container tags,
@@ -294,6 +306,12 @@ void *ts_napi_array(double len);
 void ts_napi_set_index(void *arr, int64_t at, void *value);
 double ts_napi_array_len(void *arr, int64_t mark);
 void *ts_napi_index(void *arr, int64_t at, int64_t mark);
+
+// Bytes, which cross without a copy: what an addon is handed is this
+// program's own `TsArray`, held by a count for as long as the handle lives,
+// and what it answers was allocated here in the first place.
+void *ts_napi_from_bytes(void *arr, int32_t kind);
+void *ts_napi_to_bytes(void *h, int32_t kind, int64_t mark);
 // A class the addon defined, constructed: `new C(...)`.
 void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark);
 // What a handle is, as this compiler's `typeof` would answer it.

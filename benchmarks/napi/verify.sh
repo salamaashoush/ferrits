@@ -110,28 +110,43 @@ published swc \
   "$(ls "$cache"/@swc/core@*/binding.d.ts 2>/dev/null | head -1)" \
   getTargetTriple "$(uname -m)-unknown-linux-gnu" || exit 1
 
-# And one that does real work, through the package name rather than a path into
-# anybody's cache: the loader is read for the platform package it would have
-# opened, which is what `napi_loader` in the resolver is for.
-rspack=$(ls -d "$cache"/@rspack/binding@*/ 2>/dev/null | head -1)
-rspack_bin=$(ls -d "$cache"/@rspack/binding-linux-x64-gnu@*/ 2>/dev/null | head -1)
-if [ -n "$rspack" ] && [ -n "$rspack_bin" ]; then
-  d=$work/rspack
-  mkdir -p "$d/node_modules/@rspack"
-  cp -r "$rspack." "$d/node_modules/@rspack/binding"
-  cp -r "$rspack_bin." "$d/node_modules/@rspack/binding-linux-x64-gnu"
-  printf 'import { minifySync } from "@rspack/binding";\nconsole.log(minifySync("const x = 1 + 2;", "{}").code);\n' > "$d/p.ts"
+# The three that do real work, each through the package name rather than a path
+# into anybody's cache: the loader is read for the platform package it would
+# have opened, which is what `napi_loader` in the resolver is for.
+#
+# `program <name> <ts> <mjs> <pkg…>` compiles the first and runs the second
+# under node, and the two have to agree byte for byte.
+program() {
+  local name=$1 ts=$2 mjs=$3
+  shift 3
+  local d=$work/$name
+  mkdir -p "$d/node_modules"
+  local p src
+  for p in "$@"; do
+    src=$(ls -d "$cache/$p"@*/ 2>/dev/null | head -1)
+    [ -n "$src" ] || { echo "skip  $name (no $p on this machine)"; return 0; }
+    mkdir -p "$d/node_modules/$(dirname "$p")"
+    cp -r "$src." "$d/node_modules/$p"
+  done
+  cp "$ts" "$d/p.ts"
+  cp "$mjs" "$d/p.mjs"
   if ! ./target/release/tsllvm --release "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
-    echo "FAIL  rspack did not compile"; sed -n 1,3p "$d/err"; exit 1
+    echo "FAIL  $name did not compile"; sed -n 1,3p "$d/err"; return 1
   fi
-  got=$("$d/exe" 2>&1)
-  want=$(cd "$d" && node -e 'console.log(require("@rspack/binding").minifySync("const x = 1 + 2;","{}").code)' 2>&1)
-  if [ "$got" = "$want" ]; then
-    echo "ok    rspack minifySync() answers $got, as node does"
+  "$d/exe" > "$d/mine" 2>&1
+  (cd "$d" && node p.mjs) > "$d/theirs" 2>&1
+  if diff -q "$d/mine" "$d/theirs" >/dev/null; then
+    echo "ok    $name is byte-identical to node"
   else
-    echo "FAIL  rspack minifySync() answered $got, node answers $want"
-    exit 1
+    echo "FAIL  $name"; diff "$d/mine" "$d/theirs" | head -10; return 1
   fi
-else
-  echo "skip  rspack (not on this machine)"
-fi
+}
+
+program swc benchmarks/napi/swc.ts benchmarks/napi/swc.mjs \
+  "@swc/core" "@swc/core-linux-x64-gnu" || exit 1
+program oxc benchmarks/napi/oxc.ts benchmarks/napi/oxc.mjs \
+  "oxc-parser" "@oxc-parser/binding-linux-x64-gnu" "@oxc-project/types" || exit 1
+
+# The old shape, which reaches an export by name and compares one answer.
+program rspack benchmarks/napi/rspack.ts benchmarks/napi/rspack.mjs \
+  "@rspack/binding" "@rspack/binding-linux-x64-gnu" || exit 1

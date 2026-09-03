@@ -7133,6 +7133,9 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
             // An array crosses element by element, in a loop the compiler
             // emits, so it carries exactly when its element does.
             Ty::Array(e) => carries(e, shapes),
+            // Bytes cross without a copy at all: a `Buffer`, a typed array and
+            // an `ArrayBuffer` are one `TsArray` on both sides.
+            Ty::TypedArray(_) | Ty::ArrayBuffer => true,
             _ => false,
         }
     }
@@ -7150,7 +7153,7 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
         if !carries(p, shapes) {
             return Some(format!(
                 "its parameter {} is `{p}`, and what crosses this boundary is a `number`, \
-                 a `boolean`, a `string`, or an object or array of those",
+                 a `boolean`, a `string`, bytes, or an object or array of those",
                 i + 1
             ));
         }
@@ -7158,7 +7161,7 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
     if !matches!(sig.ret.inner(), Ty::Void | Ty::Undef) && !carries(&sig.ret, shapes) {
         return Some(format!(
             "it answers `{}`, and what crosses this boundary is a `number`, a `boolean`, \
-             a `string`, or an object or array of those",
+             a `string`, bytes, or an object or array of those",
             sig.ret
         ));
     }
