@@ -1579,6 +1579,17 @@ what merging an interface means and what a shipped polyfill's own `.d.ts` does.
 to node, so this agrees with both. Kotlin and C# scope one to the file that
 imported it, which is the better rule in the abstract and is not TypeScript's.
 
+**A declared global is written through `globalThis` and used bare.** The write
+is what registers it and has to name `globalThis`, because a bare write to an
+undeclared name in a module is a `ReferenceError` in node and bun both and
+`declare global` appears nowhere but a module. Every use after that is the bare
+name: a method call on it, a field of it, a call through it, a write to it,
+from a function, an arrow, a class method or another file. It has no symbol in
+any file's scope, so `undefined`, `ident`, `ident_place`, `member_place`,
+`global_name` and the builder's namespace dispatch each answer from
+`ext_globals` by name; the last of those was what made `registry.push` read as
+a member of a surface rather than a method on a value.
+
 **A `lib/` module may contribute to the surface.** A `declare global` and its
 write inside `lib/temporal/index.ts` reach every program that names `Temporal`,
 because naming it is what puts that file in the graph; a program that does not
