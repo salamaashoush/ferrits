@@ -1147,7 +1147,7 @@ impl<'a> Builder<'a> {
     /// Answers with the step promise, still live, and the raw bits the await
     /// produced. The promise is what says whether the step ended the body, so
     /// it is read again after the `await` and stays live across it.
-    fn agen_step(
+    pub(in crate::build) fn agen_step(
         &mut self,
         subject: Operand,
         elem: &Ty,
@@ -1688,30 +1688,11 @@ impl<'a> Builder<'a> {
             // `for await` waits on each element in turn. The suspension is
             // inside the loop, so a body that parks here comes back to the
             // same turn, with the index in the frame like any other local
-            // live across an `await`.
-            //
-            // An element that is not a promise still suspends, and it is the
-            // common case: `for await` over an ordinary array. So it is
-            // wrapped in a resolved one first, exactly as an `await` of a
-            // plain value is, which is what keeps the body coming back on the
-            // next turn instead of running straight through. Handing the value
-            // to `ts_await_ready` unwrapped read a double as a promise, so a
-            // `number[]` did not verify and a `string[]` walked off a header
-            // that was never there.
-            let (p, ty, repr) = match got.inner() {
-                Ty::Promise(t) => {
-                    let inner = (**t).clone();
-                    let ir = self.elem_r(&inner);
-                    (self.materialise(load, got, er), inner, ir)
-                }
-                _ => {
-                    let v = self.materialise(load, got.clone(), er);
-                    let held = Ty::Promise(Box::new(got.clone()));
-                    let rv = self.resolved_promise(v, got.clone(), er, held.clone(), Repr::F64);
-                    (self.materialise(rv, held, Repr::F64), got, er)
-                }
-            };
-            self.await_value(p, ty, repr)?
+            // live across an `await`. Handing the element to `ts_await_ready`
+            // unwrapped read a double as a promise, so a `number[]` did not
+            // verify and a `string[]` walked off a header that was never there.
+            let v = self.materialise(load, got.clone(), er);
+            self.await_settled(v, got, er)?
         } else {
             (load, got, er)
         };

@@ -97,6 +97,36 @@ await done;
 fifth.push("after await");
 console.log(fifth.join(" | "));
 
+// ---------------------------------------------- an async generator's own turn
+
+// `yield` in an async generator waits on its value before handing it over,
+// which is what `AsyncGeneratorYield` does and where the second of the two
+// turns a consumer spends per step comes from. So anything awaiting alongside
+// the loop interleaves between the steps rather than running behind them.
+// Without that wait every value arrived a turn early and the two ran the other
+// way round.
+const sixth: string[] = [];
+async function* stepping(): AsyncGenerator<number> {
+  yield 1;
+  yield 2;
+}
+async function alongside(): Promise<void> {
+  for (let i = 1; i <= 4; i++) {
+    await Promise.resolve(0);
+    sixth.push("other " + i);
+  }
+}
+async function consuming(): Promise<void> {
+  for await (const v of stepping()) {
+    sixth.push("step " + v);
+  }
+}
+const steps = consuming();
+const beside = alongside();
+await steps;
+await beside;
+console.log(sixth.join(" | "));
+
 // Top-level `await` needs the file to be a module, and this one imports
 // nothing, so tsc asks for the marker rather than the import.
 export {};
