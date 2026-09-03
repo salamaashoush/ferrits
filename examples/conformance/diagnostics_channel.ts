@@ -82,4 +82,45 @@ trace.error.subscribe((message, name) => {
 console.log(trace.hasSubscribers, trace.start.hasSubscribers);
 trace.start.publish({ id: 6, what: "no listener" });
 trace.error.publish({ id: 7, what: "listener" });
+
+// Unsubscribing answers whether it removed one, which is what node reports and
+// what a program checking its own bookkeeping reads. `@types/node` types the
+// channel's own as `void` and the module's as `boolean`, for one operation
+// node returns a boolean from either way; node is the reference the contract
+// names, so a program that *tests* the result is a declared `TS1345` and
+// `examples/leaks/diagnostics_channel.ts` is where one does.
+const alone = (message: Msg, name: string): void => {
+  console.log("alone", name, message.id);
+};
+const solo = dc.channel<Msg>("example.solo");
+solo.subscribe(alone);
+console.log("removed:", solo.unsubscribe(alone), "| again:", solo.unsubscribe(alone));
+console.log("by name:", dc.unsubscribe("example.other", alone));
+
+// A tracing channel's own registration takes a handler per named sub-channel,
+// and the object is the one a program keeps: node matches a subscriber by
+// function identity, so the same object has to unsubscribe what it subscribed.
+const phases = {
+  start: (message: Msg, name: string): void => {
+    console.log("phase start", name, message.id);
+  },
+  end: (message: Msg, name: string): void => {
+    console.log("phase end", name, message.id);
+  },
+};
+const watched = dc.tracingChannel<Msg>("example.phases");
+console.log("before:", watched.hasSubscribers);
+watched.subscribe(phases);
+console.log("after:", watched.hasSubscribers);
+watched.start.publish({ id: 8, what: "one" });
+watched.end.publish({ id: 9, what: "two" });
+// An unwatched phase reaches nobody.
+watched.error.publish({ id: 10, what: "unheard" });
+
+// The answer is not "did anything happen": one name of two that was never
+// subscribed makes it false, and the other is still removed.
+const half = { start: phases.start, error: phases.end };
+console.log("half:", watched.unsubscribe(half));
+console.log("the rest:", watched.unsubscribe(phases));
+console.log("now:", watched.hasSubscribers);
 export {};

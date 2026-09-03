@@ -83,6 +83,7 @@ pub mod buffer;
 pub mod bytes;
 pub mod child;
 pub mod collection;
+pub mod diagnostics;
 pub mod dict;
 pub mod reflect;
 pub mod regex;

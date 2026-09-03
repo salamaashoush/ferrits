@@ -38,15 +38,19 @@ static void add(TsListener **head, void *cb, int once, int shape, int handler) {
 // The shape has to match as well. `removeEventListener(f)` and `off("x", f)`
 // name different registrations even where `f` is the same function, one of
 // them being called with the event and the other with its arguments.
-static void remove_one(TsListener **head, void *cb, int shape) {
+// Answers whether there was one to remove, which is what node's
+// `channel.unsubscribe` reports: a listener that was never registered is
+// `false` rather than a silent no-op.
+static int remove_one(TsListener **head, void *cb, int shape) {
   for (; *head; head = &(*head)->next) {
     if ((*head)->cb != cb || (*head)->shape != shape) continue;
     TsListener *dead = *head;
     *head = dead->next;
     ts_closure_drop(dead->cb);
     free(dead);
-    return;
+    return 1;
   }
+  return 0;
 }
 
 // `ws.onmessage = f`, which the standard makes one slot rather than another
@@ -65,20 +69,22 @@ static void set_handler(TsListener **head, void *cb, int shape) {
   add(head, cb, 0, shape, 1);
 }
 
-static void listen(TsListener **head, void *cb, int32_t mode, int32_t shape) {
+// Answers whether an `off` removed anything; every other mode answers one,
+// there being nothing for them to fail to find.
+static int32_t listen(TsListener **head, void *cb, int32_t mode, int32_t shape) {
   switch (mode) {
-    case TS_LISTEN_OFF: remove_one(head, cb, shape); break;
-    case TS_LISTEN_SET: set_handler(head, cb, shape); break;
-    default: add(head, cb, mode == TS_LISTEN_ONCE, shape, 0); break;
+    case TS_LISTEN_OFF: return remove_one(head, cb, shape);
+    case TS_LISTEN_SET: set_handler(head, cb, shape); return 1;
+    default: add(head, cb, mode == TS_LISTEN_ONCE, shape, 0); return 1;
   }
 }
 
-void tsi_listen(TsListener **head, void *cb, int32_t mode) {
-  listen(head, cb, mode, TS_SHAPE_ARGS);
+int32_t tsi_listen(TsListener **head, void *cb, int32_t mode) {
+  return listen(head, cb, mode, TS_SHAPE_ARGS);
 }
 
-void tsi_listen_as(TsListener **head, void *cb, int32_t mode, int32_t shape) {
-  listen(head, cb, mode, shape);
+int32_t tsi_listen_as(TsListener **head, void *cb, int32_t mode, int32_t shape) {
+  return listen(head, cb, mode, shape);
 }
 
 int tsi_listening(const TsListener *head) { return head != NULL; }

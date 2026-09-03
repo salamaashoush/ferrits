@@ -47,7 +47,7 @@ members! {
         // own the channel has.
         fn subscribe(Str, (Fn(Unknown, Str) -> Void)) -> Void =
             Lower::Rt("ts_dc_subscribe", &[At(0), At(1), Const(I(0))]);
-        fn unsubscribe(Str, (Fn(Unknown, Str) -> Void)) -> Void =
+        fn unsubscribe(Str, (Fn(Unknown, Str) -> Void)) -> Bool =
             Lower::Rt("ts_dc_subscribe", &[At(0), At(1), Const(I(2))]);
         fn hasSubscribers(Str) -> Bool = Lower::Rt("ts_dc_has_subscribers", &[At(0)]);
     }
@@ -62,7 +62,7 @@ members! {
         // order, which is node's signature.
         fn subscribe((Fn(Val, Str) -> Void)) -> Void =
             Lower::Rt("ts_channel_subscribe", &[Recv, At(0), Const(I(0))]);
-        fn unsubscribe((Fn(Val, Str) -> Void)) -> Void =
+        fn unsubscribe((Fn(Val, Str) -> Void)) -> Bool =
             Lower::Rt("ts_channel_subscribe", &[Recv, At(0), Const(I(2))]);
 
         // Declared and not built. Both bind an `AsyncLocalStorage` around a
@@ -85,6 +85,15 @@ members! {
         // what a caller asks before it builds a store it would throw away.
         prop hasSubscribers() -> Bool = Lower::Rt("ts_tracing_has_subscribers", &[Recv]);
 
+        // A handler per named sub-channel, written out at the call. The
+        // answer is node's and is not "did anything happen": unsubscribing
+        // `{ start, end }` where only `start` was subscribed removes `start`
+        // and answers false, so it is an `and` over the names written.
+        fn subscribe(Opts) -> Void =
+            Lower::Custom(crate::build::lower::diagnostics::subscribe);
+        fn unsubscribe(Opts) -> Bool =
+            Lower::Custom(crate::build::lower::diagnostics::subscribe);
+
         // Declared and not built. Each takes a function, a `this` to call it
         // with and a variadic argument list, and a function here has no
         // receiver to bind one to; `tracePromise` and `traceCallback` also
@@ -93,7 +102,5 @@ members! {
         fn traceSync(_, _, _) -> _ = Lower::Todo;
         fn tracePromise(_, _, _) -> _ = Lower::Todo;
         fn traceCallback(_, _, _) -> _ = Lower::Todo;
-        fn subscribe(Opts) -> Void = Lower::Todo;
-        fn unsubscribe(Opts) -> Bool = Lower::Todo;
     }
 }

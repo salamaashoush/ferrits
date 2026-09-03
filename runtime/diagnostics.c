@@ -100,14 +100,17 @@ void ts_channel_publish(TsChannel *c, void *message) {
   tsi_emit(&c->subs, args, 2);
 }
 
-void ts_channel_subscribe(TsChannel *c, void *cb, int32_t mode) {
-  tsi_listen(&c->subs, cb, mode);
+// Answers whether an unsubscribe removed anything, which is what node's
+// `channel.unsubscribe` reports; a subscribe always answers one and the
+// member that spells it declares no result.
+int32_t ts_channel_subscribe(TsChannel *c, void *cb, int32_t mode) {
+  return tsi_listen(&c->subs, cb, mode);
 }
 
 // The module's own three, which are the same operations reached by name
 // rather than through a channel the program is holding.
-void ts_dc_subscribe(TsString *name, void *cb, int32_t mode) {
-  ts_channel_subscribe(channel_for(name), cb, mode);
+int32_t ts_dc_subscribe(TsString *name, void *cb, int32_t mode) {
+  return ts_channel_subscribe(channel_for(name), cb, mode);
 }
 
 int32_t ts_dc_has_subscribers(TsString *name) {
@@ -134,9 +137,19 @@ TS_ELEM_OPS(ts_elem_tracing, void, ts_tracing_dup, ts_tracing_drop);
 // The name node gives one of the five: `tracing:` in front and the phase
 // behind, both of them read off node rather than assumed.
 static TsChannel *suffixed(TsString *name, const char *suffix) {
-  TsString *pre = ts_str_concat(ts_str_new_lit("tracing:"), name);
-  TsString *full = ts_str_concat(pre, ts_str_new_lit(suffix));
+  // Both literals are held rather than written into the call: a runtime helper
+  // borrows its arguments, so `ts_str_concat(ts_str_new_lit(...), name)` made
+  // a string nobody ever released. Ten of them per `tracingChannel`, which is
+  // what `examples/leaks/diagnostics_channel.ts` found.
+  TsString *head = ts_str_new_lit("tracing:");
+  TsString *tail = ts_str_new_lit(suffix);
+  TsString *pre = ts_str_concat(head, name);
+  TsString *full = ts_str_concat(pre, tail);
+  // `channel_for` takes its own reference on the name it interns, so this one
+  // goes back either way.
   TsChannel *c = channel_for(full);
+  ts_str_drop(head);
+  ts_str_drop(tail);
   ts_str_drop(pre);
   ts_str_drop(full);
   return c;
@@ -163,6 +176,25 @@ void *ts_tracing_end(TsTracing *t) { return t->end; }
 void *ts_tracing_async_start(TsTracing *t) { return t->async_start; }
 void *ts_tracing_async_end(TsTracing *t) { return t->async_end; }
 void *ts_tracing_error(TsTracing *t) { return t->error; }
+
+// `tracingChannel.subscribe(handlers)` and its opposite: one handler per named
+// sub-channel, and a name the object did not write is left alone.
+//
+// The answer is node's, which is not "did anything happen": unsubscribing
+// `{ start, end }` where only `start` was subscribed removes `start` and
+// answers false, so it is an `and` over the names written rather than an `or`.
+// A subscribe has nothing to fail at and answers one.
+int32_t ts_tracing_subscribe(TsTracing *t, void *start, void *end,
+                             void *async_start, void *async_end, void *error,
+                             int32_t mode) {
+  int32_t all = 1;
+  if (start) all &= ts_channel_subscribe(t->start, start, mode);
+  if (end) all &= ts_channel_subscribe(t->end, end, mode);
+  if (async_start) all &= ts_channel_subscribe(t->async_start, async_start, mode);
+  if (async_end) all &= ts_channel_subscribe(t->async_end, async_end, mode);
+  if (error) all &= ts_channel_subscribe(t->error, error, mode);
+  return all;
+}
 
 // Node's answer is whether *any* of the five has a subscriber, which is what a
 // caller asks before it builds a store it would otherwise throw away.

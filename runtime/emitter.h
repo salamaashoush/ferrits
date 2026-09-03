@@ -55,9 +55,14 @@ enum {
 enum { TS_SHAPE_ARGS = 0, TS_SHAPE_EVENT = 1 };
 
 // `on`, `once`, `off` or the setter against one event's list, positionally.
-void tsi_listen(TsListener **head, void *cb, int32_t mode);
+//
+// Answers whether an `off` removed anything, which is what node's
+// `channel.unsubscribe` reports and what every other caller ignores: a
+// listener that was never registered is `false` there rather than a silent
+// no-op.
+int32_t tsi_listen(TsListener **head, void *cb, int32_t mode);
 // The same, for a listener that takes an event object.
-void tsi_listen_as(TsListener **head, void *cb, int32_t mode, int32_t shape);
+int32_t tsi_listen_as(TsListener **head, void *cb, int32_t mode, int32_t shape);
 
 // Every listener on the list, in order.
 //
