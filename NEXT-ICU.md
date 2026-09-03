@@ -234,13 +234,11 @@ writes `"de-DE"` should carry `de-DE` and nothing else, and the ones the
 
 ## The order
 
-**1. The time zone half, which finishes Temporal.** `ZonedDateTime` is 51 of
-the 80 members `es/LEDGER.md` still counts against Temporal, and
-`Temporal.Now.zonedDateTimeISO` is the one member of `Now` that is not built.
-`NEXT-TEMPORAL.md` says what the class needs; this file says where the data
-comes from. It needs only the `time` component's markers, so it is also the
-smallest possible first slice of the dependency: one crate, one datagen call,
-one blob, and a surface whose right answers are already written down.
+**1. The time zone half is done and it took none of this.** `ZonedDateTime` is
+built, `Temporal` is 204 of 243 in `es/LEDGER.md`, and the data is
+`lib/temporal/tzif.ts` reading `/usr/share/zoneinfo` as RFC 8536 rather than
+anything ICU4X carries. The quarter-hour finding below is why. So the decision
+below is now the *only* thing `Intl` waits on, and nothing else waits on it.
 
 **2. `Intl` itself**, in the order programs reach for it: `NumberFormat`,
 `DateTimeFormat`, `Collator`, `PluralRules`, then `ListFormat`,

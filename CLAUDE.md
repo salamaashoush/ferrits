@@ -12,10 +12,10 @@ namespace below, and `NEXT-GFX.md` is raylib, rlgl and raygui bound whole,
 where the binding is **generated** from the C headers rather than written and
 the generator is the file to change. `NEXT-TEMPORAL.md` is the newest area and
 the one that introduced a global backed by a library: what it decided about the
-ISO calendar, and what the time zone database under `ZonedDateTime` would take.
-`NEXT-ICU.md` is where that data comes from and is the one area with nothing
-built yet: it is what was measured before designing against it, including that
-ICU4X carries the time zone half as well as the locale half.
+ISO calendar, and what the IANA database under `ZonedDateTime` cost, which was
+a TZif reader rather than a dependency. `NEXT-ICU.md` is the locale half and is
+the one area with nothing built yet: it is what was measured before designing
+against it, and the tz half above is why it is no longer on anything's path.
 
 `NEXT-EXTEND.md` is half a built area and half a research brief. Built: what a
 program may add to a surface this compiler laid out, which is TypeScript's four
@@ -141,6 +141,13 @@ bare name would shadow whatever a program had at `./tui.ts` or in
 `node_modules()` rather than `MODULES`, because node has never heard of one of
 these and neither may claim it has.
 
+**A cycle between two `lib/` files is allowed where neither body reads the
+other.** `plain.ts` and `zoned.ts` name each other, which is what node's own
+`Temporal` looks like. The loader asks whether the importing file reads the
+import *as its body runs*, so a class named only inside a method is not an
+ordering constraint; a `const` initialised from the other file still is.
+`ROADMAP.md` has the rule.
+
 **A surface that is TypeScript rather than a table** is a file under `lib/` and
 a line in `LIBRARIES` in `src/api/mod.rs`. `build.rs` packs `lib/` into the
 binary beside `runtime/`, the loader resolves the specifier to the unpacked
@@ -171,10 +178,12 @@ every other global here.
 
 The library is the surface and the table is what has been decided and not
 built: `namespace_of` asks the module for a name first and falls through to
-`src/api/` for one it does not export, so `Temporal.ZonedDateTime` still
-answers `is declared and not built yet`. That fall-through is at the namespace
-level and does not reach an instance member, so a class the library exports
-carries its whole surface or the rest reads as undeclared.
+`src/api/` for one it does not export. `Temporal` has nothing left in the
+table, all nine classes being built, so the fall-through is there for the next
+global rather than for this one. It is at the namespace level and does not
+reach an instance member, so a class the library exports carries its whole
+surface or the rest reads as undeclared: `toLocaleString` is the one that does,
+on every class, and it waits on `Intl`.
 
 **A new builtin type** that carries no type of its own, which is most of them,
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its

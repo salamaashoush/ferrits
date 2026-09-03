@@ -674,7 +674,12 @@ These are compile errors with a specific message, never silent divergence:
   member that made it one
 - `JSON.parse`'s reviver, which is a call per name and per value with `this`
   bound to the holder. The parse itself is built
-- import cycles, which have no evaluation order that runs each module once
+- an import cycle whose files read each other *as they run*. One that closes
+  through a name reached only inside a function has an order after all and is
+  built: `PlainDate.toZonedDateTime` and `ZonedDateTime.toPlainDate` name each
+  other for a value, neither module body reads the other, and node and `tsc`
+  both accept it. A `const` in one initialised from the other is the refusal it
+  always was
 - importing a value declared only in a `.d.ts`, there being no code behind it
 - `delete` of a property the layout must have, there being no slot a fixed
   layout could remove. One that admits `undefined` is built: the layout keeps
@@ -740,15 +745,15 @@ generator rather than copied:
 <!-- ledger:counts -->
 
 ```
- 482  built
- 121  declared and refused by name
-  13  refused, and not in the API table at all
- 154  on a type that does not exist here
-  38  known to the checker, no probe could call them
+ 523  built
+ 119  declared and refused by name
+  10  refused, and not in the API table at all
+ 106  on a type that does not exist here
+  50  known to the checker, no probe could call them
  808  members in all
 
 ES2026    16 of 16 built
-ES2027   166 of 258 built
+ES2027   207 of 258 built
 ```
 
 Every one of those is a compile error naming the member, so nothing measured is
@@ -916,6 +921,18 @@ through *types* rather than through code: a `.d.ts` has no statements to run,
 and the edge from a `.js` to the declaration that types it is not an import at
 all. `ajv/dist/types` and `ajv/dist/compile` each name the other, which is what
 stopped Fastify before the real cycle did.
+
+A third rule joined them for `Temporal`, and it is the same correction one step
+further. An import is an ordering constraint only where the file *reads* it as
+it runs: a class named inside a method is reached when that method is called,
+which is after every module body in the program. `body_deps` is that question
+and `runs_before` asks it, so `plain.ts` and `zoned.ts` may name each other and
+`ajv-compiler`'s two halves, which `require` each other at the top of a body,
+may not. Two things had to come with it. The edge a cycle is broken at is the
+one nothing waits for rather than the one the walk happened to close on, or the
+two files come out in whichever order they were reached in; and the declaration
+passes run once quietly first, because a cycle has no order that puts every
+file after the ones it takes a function's signature from.
 
 `node:querystring` is the first of those four and is built: `parse`,
 `stringify`, `escape`, `unescape` and node's older `decode` and `encode` names
@@ -2284,6 +2301,17 @@ that nobody wrote down is the failure mode, not the approximation.
   refused `getPackedSettings(getDefaultSettings())`, which writes both with the
   same value and is node's own first example.
 
+- **The IANA time zone database is the platform's, where node bundles its own.**
+  `lib/temporal/tzif.ts` reads `/usr/share/zoneinfo`, which is RFC 8536 TZif on
+  every Unix, and node reads the copy ICU carries inside its binary. The two
+  agree while the machine is up to date and are 2026c here, which
+  `process.versions.tz` and `/usr/share/zoneinfo/tzdata.zi` each say; they part
+  wherever a zone's rules changed between the release node was built against
+  and the one the machine has. This is the opposite answer to the trust store
+  above and for the reason given there: a zone's rules are *output*, so the
+  version has to be pinned, and what pins it is the machine rather than the
+  build. A program that needs an exact set has no argument to pass, which is
+  what makes this a divergence rather than a choice.
 - **TLS trust anchors are the platform's, where node bundles Mozilla's.**
   Node ships the root list inside its binary, which is 69,632 bytes in every
   program and a list that goes stale between releases; `runtime/tls.c` reads
