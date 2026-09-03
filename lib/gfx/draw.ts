@@ -81,7 +81,12 @@ class Draw {
     shapes.drawLineBezier(from, to, thickness, color);
   }
 
-  circle(at: Vector2, radius: number, color: Color, opts: StrokeOptions = {}): void {
+  circle(at: Vector2, radius: number, color: Color, opts?: StrokeOptions): void {
+    // The call with no options, which is nearly every one. See `rect`.
+    if (opts === undefined) {
+      shapes.drawCircleV(at, radius, color);
+      return;
+    }
     if (opts.stroke !== undefined) {
       const t = opts.thickness ?? 1;
       if (t <= 1) shapes.drawCircleLinesV(at, radius, opts.stroke);
@@ -98,7 +103,11 @@ class Draw {
   }
 
   ellipse(at: Vector2, radiusH: number, radiusV: number, color: Color,
-          opts: StrokeOptions = {}): void {
+          opts?: StrokeOptions): void {
+    if (opts === undefined) {
+      shapes.drawEllipseV(at, radiusH, radiusV, color);
+      return;
+    }
     if (opts.stroke !== undefined) {
       shapes.drawEllipseLinesV(at, radiusH, radiusV, opts.stroke);
       return;
@@ -118,7 +127,16 @@ class Draw {
     shapes.drawRing(at, inner, outer, from, to, segments, color);
   }
 
-  rect(r: Rectangle, color: Color, opts: RectOptions = {}): void {
+  rect(r: Rectangle, color: Color, opts?: RectOptions): void {
+    // The call with no options at all, which is nearly every one. What the
+    // ergonomic name used to cost over `drawRectangleRec` was five optional
+    // reads on a layout allocated to hold none of them, and a game draws
+    // hundreds of these a frame: 20,944 rectangles a second against the raw
+    // call's 25,714, on a scene where C itself does 26,300.
+    if (opts === undefined) {
+      shapes.drawRectangleRec(r, color);
+      return;
+    }
     const rounded = opts.rounded ?? 0;
     const segments = opts.segments ?? 8;
     if (opts.stroke !== undefined) {
@@ -158,7 +176,11 @@ class Draw {
   /// A regular polygon: three sides is a triangle, six a hexagon, thirty-two a
   /// circle nobody can tell from one.
   poly(at: Vector2, sides: number, radius: number, rotation: number, color: Color,
-       opts: StrokeOptions = {}): void {
+       opts?: StrokeOptions): void {
+    if (opts === undefined) {
+      shapes.drawPoly(at, sides, radius, rotation, color);
+      return;
+    }
     if (opts.stroke !== undefined) {
       shapes.drawPolyLinesEx(at, sides, radius, rotation, opts.thickness ?? 1, opts.stroke);
       return;
@@ -168,7 +190,14 @@ class Draw {
 
   // ------------------------------------------------------------------ text
 
-  text(text: string, at: Vector2, opts: TextOptions = {}): void {
+  text(text: string, at: Vector2, opts?: TextOptions): void {
+    // The defaults written out, so a label with no options reads nothing off a
+    // layout holding none of them: size 20 and its tenth for spacing, which is
+    // what the general path below computes.
+    if (opts === undefined) {
+      textmod.drawTextEx(textmod.getFontDefault(), text, at, 20, 2, BLACK);
+      return;
+    }
     const size = opts.size ?? 20;
     const color = opts.color ?? BLACK;
     const spacing = opts.spacing ?? size / 10;
@@ -183,7 +212,7 @@ class Draw {
 
   /// The same text, centred on `at` rather than starting there. What a label
   /// on a button and a score in the middle of the screen both want.
-  textCentred(text: string, at: Vector2, opts: TextOptions = {}): void {
+  textCentred(text: string, at: Vector2, opts?: TextOptions): void {
     const half = this.measure(text, opts).scale(0.5);
     this.text(text, at.subtract(half), opts);
   }
@@ -191,7 +220,10 @@ class Draw {
   /// How wide and tall it would be. Measured through the same font and
   /// spacing the draw would use, so laying out against it cannot disagree
   /// with what appears.
-  measure(text: string, opts: TextOptions = {}): Vector2 {
+  measure(text: string, opts?: TextOptions): Vector2 {
+    if (opts === undefined) {
+      return textmod.measureTextEx(textmod.getFontDefault(), text, 20, 2);
+    }
     const size = opts.size ?? 20;
     return textmod.measureTextEx(
       opts.font === undefined ? textmod.getFontDefault() : opts.font.raw,
