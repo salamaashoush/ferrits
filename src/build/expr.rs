@@ -1301,6 +1301,26 @@ impl<'a> Builder<'a> {
         self.await_value(p, ty, repr)
     }
 
+    /// `for await` over a *sync* source, which is not one `await`.
+    ///
+    /// The specification wraps the iterator in `CreateAsyncFromSyncIterator`,
+    /// whose `next()` answers a promise carrying the element and whose
+    /// continuation resolves that promise with the element. A turn goes to
+    /// each, so node schedules two per element and does it whether the array
+    /// holds numbers or promises. One of them read a `for await (const v of
+    /// [1, 2])` a turn early, which shows wherever something else is awaiting
+    /// alongside the loop.
+    pub(in crate::build) fn await_sync_element(
+        &mut self,
+        v: Operand,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (rv, t, r) = self.await_settled(v, ty, repr)?;
+        let held = self.materialise(rv, t.clone(), r);
+        self.await_settled(held, t, r)
+    }
+
     /// Awaiting a promise, wherever the `await` came from.
     ///
     /// A terminator, because `coro.rs` splits the body here: the half after it

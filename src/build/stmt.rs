@@ -1020,6 +1020,15 @@ impl<'a> Builder<'a> {
         let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
         let v = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &elem, er);
         let v = self.materialise(v.0, elem.clone(), er);
+        // `for await` over a generator that is not async is the same
+        // `CreateAsyncFromSyncIterator` wrapper an array gets, and this used to
+        // walk one with no suspension at all.
+        let (v, elem, er) = if s.r#await {
+            let (rv, t, r) = self.await_sync_element(v, elem, er)?;
+            (self.materialise(rv, t.clone(), r), t, r)
+        } else {
+            (v, elem, er)
+        };
         self.bind_pattern(&d.id, v, &elem, er)?;
 
         self.loops.push(LoopTargets { brk: end, cont: Some(head), finally_depth: self.cleanups.len() });
@@ -1700,7 +1709,7 @@ impl<'a> Builder<'a> {
             // unwrapped read a double as a promise, so a `number[]` did not
             // verify and a `string[]` walked off a header that was never there.
             let v = self.materialise(load, got.clone(), er);
-            self.await_settled(v, got, er)?
+            self.await_sync_element(v, got, er)?
         } else {
             (load, got, er)
         };
