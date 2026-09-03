@@ -33,8 +33,12 @@ members! {
         fn waitAsync(_, Num, Num) -> Str = Lower::Todo;
         fn notify(_, Num, Num) -> Num = Lower::Todo;
         fn xor(_, Num, Num) -> Num = Lower::Todo;
-        // ES2027. A pause with no other thread to yield to is a no-op, so what
-        // this waits on is `SharedArrayBuffer` rather than the hint itself.
-        opt0 pause(Num) -> Void = Lower::Todo;
+        // ES2027, and the one member here that is built. A pause is advisory
+        // on every machine the runtime targets, so having no other thread to
+        // yield to makes it cheap rather than wrong. `Have(0)` is whether an
+        // argument was written at all, which a default cannot stand in for:
+        // `pause(undefined)` is allowed and `pause(NaN)` is a `TypeError`.
+        opt0 pause(Num) -> Void =
+            Lower::Rt("ts_atomics_pause", &[AtOr(0, F(0.0)), Have(0)]);
     }
 }

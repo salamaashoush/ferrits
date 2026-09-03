@@ -58,15 +58,15 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 272  built
- 125  declared and refused by name
+ 291  built
+ 124  declared and refused by name
  157  refused, and not in the API table at all
  199  on a type that does not exist here
-  55  known to the checker, no probe could call them
+  37  known to the checker, no probe could call them
  808  members in all
 
 ES2026    13 of 16 built
-ES2027     0 of 258 built
+ES2027     1 of 258 built
 ```
 
 The ES2026 delta is small and countable. `Math.sumPrecise` is built and four of

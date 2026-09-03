@@ -13,11 +13,11 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **272** built
-- **125** declared and refused by name
+- **291** built
+- **124** declared and refused by name
 - **157** refused, and not in the API table at all
 - **199** on a type that does not exist here
-- **55** known to the checker, no probe could call them
+- **37** known to the checker, no probe could call them
 - 808 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -71,11 +71,11 @@ built for the first time needs an example beside it.
 - `WeakMap.prototype.getOrInsert` built
 - `WeakMap.prototype.getOrInsertComputed` built
 
-## ES2027 — 0 of 258 built
+## ES2027 — 1 of 258 built
 
-### Atomics.pause — 0 of 1
+### Atomics.pause — 1 of 1
 
-- `Atomics.pause` declared
+- `Atomics.pause` built
 
 ### Explicit Resource Management — 0 of 12
 
@@ -171,10 +171,9 @@ built for the first time needs an example beside it.
 Members that build are counted and not listed; what is written out is what
 is not there yet, with the sentence the compiler answers with.
 
-### (globals) — 8 built, 1 declared, 0 undeclared, 1 no type, 1 unclear
+### (globals) — 9 built, 1 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `eval` no-type — `eval` is not defined. Did you mean `equal`?
-- `queueMicrotask` unclear — `queueMicrotask` takes 1..1 argument(s)
 - `structuredClone` declared — `structuredClone` is declared and not built yet
 
 ### AggregateError.prototype — 0 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
@@ -186,12 +185,11 @@ is not there yet, with the sentence the compiler answers with.
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
 - `fromAsync` declared — `Array.fromAsync` is declared and not built yet
 
-### Array.prototype — 33 built, 0 declared, 2 undeclared, 2 no type, 3 unclear
+### Array.prototype — 34 built, 0 declared, 2 undeclared, 2 no type, 2 unclear
 
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.unscopables)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `flatMap` unclear — `flatMap` needs a callback
-- `forEach` unclear — `forEach` takes 1..1 argument(s), got 0
 - `map` unclear — `map` needs a callback
 - `toLocaleString` undeclared — `number[]` has no method `toLocaleString`
 - `toString` undeclared — `number[]` has no method `toString`
@@ -200,10 +198,9 @@ is not there yet, with the sentence the compiler answers with.
 
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
 
-### ArrayBuffer.prototype — 7 built, 0 declared, 0 undeclared, 1 no type, 1 unclear
+### ArrayBuffer.prototype — 8 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `resize` unclear — `resize` takes 1..1 argument(s), got 0
 
 ### AsyncDisposableStack.prototype — 0 built, 8 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -216,7 +213,7 @@ is not there yet, with the sentence the compiler answers with.
 - `move` declared — `AsyncDisposableStack` is declared but not implemented yet
 - `use` declared — `AsyncDisposableStack` is declared but not implemented yet
 
-### Atomics — 0 built, 14 declared, 0 undeclared, 0 no type, 1 unclear
+### Atomics — 1 built, 13 declared, 0 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
 - `add` declared — `Atomics.add` is declared and not built yet
@@ -227,7 +224,6 @@ is not there yet, with the sentence the compiler answers with.
 - `load` declared — `Atomics.load` is declared and not built yet
 - `notify` declared — `Atomics.notify` is declared and not built yet
 - `or` declared — `Atomics.or` is declared and not built yet
-- `pause` declared — `Atomics.pause` is declared and not built yet
 - `store` declared — `Atomics.store` is declared and not built yet
 - `sub` declared — `Atomics.sub` is declared and not built yet
 - `wait` declared — `Atomics.wait` is declared and not built yet
@@ -267,21 +263,11 @@ is not there yet, with the sentence the compiler answers with.
 
 - `BYTES_PER_ELEMENT` undeclared — `DataView.BYTES_PER_ELEMENT` is not supported
 
-### DataView.prototype — 13 built, 0 declared, 2 undeclared, 1 no type, 10 unclear
+### DataView.prototype — 23 built, 0 declared, 2 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `getFloat16` undeclared — `DataView` has no method `getFloat16`
-- `setBigInt64` unclear — `setBigInt64` takes 2..3 argument(s), got 0
-- `setBigUint64` unclear — `setBigUint64` takes 2..3 argument(s), got 0
 - `setFloat16` undeclared — `DataView` has no method `setFloat16`
-- `setFloat32` unclear — `setFloat32` takes 2..3 argument(s), got 0
-- `setFloat64` unclear — `setFloat64` takes 2..3 argument(s), got 0
-- `setInt16` unclear — `setInt16` takes 2..3 argument(s), got 0
-- `setInt32` unclear — `setInt32` takes 2..3 argument(s), got 0
-- `setInt8` unclear — `setInt8` takes 2..2 argument(s), got 0
-- `setUint16` unclear — `setUint16` takes 2..3 argument(s), got 0
-- `setUint32` unclear — `setUint32` takes 2..3 argument(s), got 0
-- `setUint8` unclear — `setUint8` takes 2..2 argument(s), got 0
 
 ### Date — 2 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -400,14 +386,13 @@ is not there yet, with the sentence the compiler answers with.
 - `zip` declared — `Iterator.zip` is declared and not built yet
 - `zipKeyed` declared — `Iterator.zipKeyed` is declared and not built yet
 
-### Iterator.prototype — 8 built, 0 declared, 4 undeclared, 3 no type, 3 unclear
+### Iterator.prototype — 9 built, 0 declared, 4 undeclared, 3 no type, 2 unclear
 
 - `Symbol(Symbol.dispose)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `chunks` undeclared — `IterableIterator<number>` has no method `chunks`
 - `flatMap` unclear — `flatMap` needs a callback
-- `forEach` unclear — `forEach` takes 1..1 argument(s), got 0
 - `includes` undeclared — `IterableIterator<number>` has no method `includes`
 - `join` undeclared — `IterableIterator<number>` has no method `join`
 - `map` unclear — `map` needs a callback
@@ -424,12 +409,10 @@ is not there yet, with the sentence the compiler answers with.
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
 - `groupBy` undeclared — `Map.groupBy` is not supported
 
-### Map.prototype — 10 built, 0 declared, 0 undeclared, 2 no type, 2 unclear
+### Map.prototype — 12 built, 0 declared, 0 undeclared, 2 no type, 0 unclear
 
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `clear` unclear — cannot declare a variable of type void
-- `forEach` unclear — `forEach` takes 1..1 argument(s), got 0
 
 ### Math — 45 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
 
@@ -563,13 +546,11 @@ is not there yet, with the sentence the compiler answers with.
 
 - `Symbol(Symbol.species)` unclear — no probe could be written for this shape
 
-### Set.prototype — 7 built, 0 declared, 0 undeclared, 2 no type, 9 unclear
+### Set.prototype — 9 built, 0 declared, 0 undeclared, 2 no type, 7 unclear
 
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `clear` unclear — cannot declare a variable of type void
 - `difference` unclear — `difference` takes 1..1 argument(s), got 0
-- `forEach` unclear — `forEach` takes 1..1 argument(s), got 0
 - `intersection` unclear — `intersection` takes 1..1 argument(s), got 0
 - `isDisjointFrom` unclear — `isDisjointFrom` takes 1..1 argument(s), got 0
 - `isSubsetOf` unclear — `isSubsetOf` takes 1..1 argument(s), got 0

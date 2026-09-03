@@ -194,8 +194,15 @@ def target_of(surface, name):
 
 
 def call_sources(target, arglists):
+    """A call as a statement, not as an initialiser.
+
+    `const v = Atomics.pause()` cannot be declared, `pause` answering `void`,
+    so a member that returns nothing read as one this script could not call.
+    An expression statement is valid whatever the member answers, so there is
+    one shape here rather than one per return type.
+    """
     for args in arglists:
-        yield f"const v = {target}({', '.join(args)});\nconsole.log(typeof v);\n"
+        yield f"{target}({', '.join(args)});\nconsole.log(\"probed\");\n"
 
 
 def first_round(surface, name, kind):
