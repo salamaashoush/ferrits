@@ -58,3 +58,54 @@ else
   echo "FAIL  an uncarryable signature was not refused"
   exit 1
 fi
+
+# And two published addons, unmodified, where this machine has them. Skipped
+# rather than failed when it does not: they come from a package manager's cache
+# and nothing here installs one.
+#
+# The addon is copied into the directory its declaration file lives in, because
+# that is where the loader looks for one and neither package puts them
+# together: napi-rs generates the `.d.ts` into the wrapper package while the
+# binary lives in a platform package of its own. Finding it across that
+# boundary is the resolution question `NEXT-NAPI.md` leaves open.
+published() {
+  local name=$1 addon=$2 dts=$3 export=$4 want=$5
+  [ -f "$addon" ] && [ -f "$dts" ] || { echo "skip  $name (not on this machine)"; return 0; }
+  local d="$work/$name"
+  mkdir -p "$d"
+  # The whole directory, because a generated declaration file imports its
+  # siblings and its package's own types.
+  cp -r "$(dirname "$dts")/." "$d/"
+  cp "$addon" "$d/binding.node"
+  cp "$dts" "$d/binding.d.ts"
+  printf 'import { %s } from "./binding.node";\nconsole.log(%s());\n' "$export" "$export" \
+    > "$d/p.ts"
+  if ! ./target/release/tsllvm --release "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
+    echo "FAIL  $name did not compile"; sed -n 1,3p "$d/err"; return 1
+  fi
+  local got
+  got=$("$d/exe" 2>&1)
+  if [ "$got" = "$want" ]; then
+    echo "ok    $name $export() answers $want, as node does"
+  else
+    echo "FAIL  $name $export() answered '$got', node answers '$want'"
+    return 1
+  fi
+}
+
+cache=${BUN_INSTALL_CACHE:-$HOME/.cache/.bun/install/cache}
+# `oxc-parser`'s declarations import `@oxc-project/types` for the AST, which is
+# a package of its own.
+types=$(ls -d "$cache"/@oxc-project/types@*/ 2>/dev/null | head -1)
+if [ -n "$types" ]; then
+  mkdir -p "$work/oxc-parser/node_modules/@oxc-project/types"
+  cp -r "$types". "$work/oxc-parser/node_modules/@oxc-project/types/"
+fi
+published oxc-parser \
+  "$(ls "$cache"/@oxc-parser/binding-linux-x64-gnu*/parser.linux-x64-gnu.node 2>/dev/null | head -1)" \
+  "$(ls "$cache"/oxc-parser@*/src-js/index.d.ts 2>/dev/null | head -1)" \
+  rawTransferSupported true || exit 1
+published swc \
+  "$(ls "$cache"/@swc/core-linux-x64-gnu*/swc.linux-x64-gnu.node 2>/dev/null | head -1)" \
+  "$(ls "$cache"/@swc/core@*/binding.d.ts 2>/dev/null | head -1)" \
+  getTargetTriple "$(uname -m)-unknown-linux-gnu" || exit 1

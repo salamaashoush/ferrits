@@ -1,11 +1,16 @@
-# Node-API: what a published addon costs here, measured
+# Node-API: an addon linked while compiling
 
-This was a research brief. It is now the record: what a `.node` file on this
-machine actually asks a host for, what linking one into a compiled program
-costs, and what is left between that and a member of the API table.
+This was a research brief and is now an area with a built half. It carries what
+a `.node` file on this machine asks a host for, what linking one into a
+compiled program costs, what that buys, and what is left.
 
-Nothing is built. `benchmarks/napi/` is the harness the numbers came from, and
-it runs against the real addons, not against a model of them.
+`runtime/napi.c` is this side of the boundary and `runtime/napi_todo.c` the
+part declared and not built. `src/loader.rs` resolves a `.node` and the
+declarations beside it, `Infer::declare_napi` points each export at its
+wrapper, and `Emitter::napi_module` writes them. `benchmarks/napi/verify.sh` is
+the gate and `run.sh` beside it is the research harness the measurements came
+from, which hosts a published addon in C and settles nothing about the
+compiler.
 
 `README.md` has the pipeline and `ROADMAP.md` what is done. Read `NEXT-WASM.md`
 beside this: hosting somebody else's compiled code is the same problem twice,
@@ -13,7 +18,55 @@ and the answers there are not the answers here.
 
 ---
 
-## The answer, before the reasoning
+## What is built
+
+```ts
+import { add, describe } from "./addon.node";
+
+console.log(add(2, 3));
+const d = describe({ width: 3, height: 4, label: "panel" });
+console.log(d.area, d.summary, d.square);
+```
+
+That compiles and runs. The `.node` file is a `NEEDED` entry the linker
+resolved, its registration runs before the program's first statement, and each
+call is a wrapper holding the conversions its signature decided.
+
+**What crosses**, in both directions and recursively: `number`, `boolean`,
+`string`, an object whose fields are those, and an optional of anything
+pointer-shaped. A function may answer `void`. What an addon throws becomes a
+throw here, so a `try` around a call takes it and the message is the addon's.
+
+**What is refused, and where.** An addon with no declarations beside it, at the
+import. A signature carrying something else, at the import, naming the
+parameter and the rule. A Node-API function the runtime declares and has not
+built, at the call, naming the function. An addon with no Node-API entry point
+at all, at startup, saying that a V8-ABI build is the usual reason.
+
+**Against the two of the four that ship declarations for their binding**, both
+unmodified and published:
+
+| whole process: start, load, call | here | node | |
+|-|------|------|-|
+| `oxc-parser`, `rawTransferSupported()` | 1.2 ms | 11.7 ms | 9.7x |
+| `benchmarks/napi/addon.ts`, six calls | 0.30 ms | 11.7 ms | 38x |
+
+Both answer what node answers: `true` for the first, and for the second a
+`diff` against `addon.mjs` under `--release`, `--rc-check` and `--sanitize`.
+`swc`'s `getTargetTriple()` answers `x86_64-unknown-linux-gnu` on both sides
+too.
+
+`rolldown` ships no `.d.ts` for its binding package, and `rspack`'s is 3,454
+lines that reach four things outside this compiler's type system. Neither is a
+Node-API gap; see the last section.
+
+---
+
+## What the research settled
+
+The section above is what the compiler does. This is what was measured before
+it did, in C, against every addon on this machine, which is where the two
+decisions came from.
 
 **Link the addon. Do not open it.** A `.node` file is an ELF shared object, so
 the linker can take it the way it takes any other, and `napi_register_module_v1`
@@ -26,7 +79,7 @@ arity. That is the same shape `node:ffi` already has: `dlopen`'s definitions
 object is written at the call and read while compiling, and here the file is
 written by the addon's build instead of by the program.
 
-Against a host with 43 of the 161 functions:
+Against a C host with 43 of the 161 functions, which is `benchmarks/napi/run.sh`:
 
 - `oxc-parser`'s `parseSync("test.js", "let x = 1")` answers a 353 byte AST
   **byte-identical to node's**, out of the unmodified published
@@ -352,56 +405,68 @@ handle, which removes the worst of the three hard problems before it starts.
 
 ---
 
-## The staged plan
+## The stages, and where they stand
 
 Each stage says which addons it buys, by name, because that is the only useful
 form of the question.
 
-### Stage 1: register, and call an export whose arguments are values
+### Stage 1, built: register, and call an export whose values cross
 
-Roughly 25 functions: the 22 registration reached, plus `napi_get_cb_info`,
-`napi_get_value_double`, `napi_get_value_string_utf8`. Plus the compiler side:
-a `Dep::Node(u32)` in the loader beside `Dep::Wasm(u32)`, a `Ty::Napi` row in
-`ty::BUILTINS`, the `.d.ts` read as the module's type, and a lowering that
-builds a scope, converts by the signature, calls, and converts back.
+70 of the 161 functions are written and the other 91 refuse by name. On the
+compiler's side: `Dep::Napi` in the loader carrying the declaration file,
+`Infer::declare_napi` pointing each export's symbol at a wrapper,
+`Emitter::napi_module` writing them, and `napi_link` in `main.rs` putting the
+`.node` file on the command line.
+
+A handle is a cell in an arena and a scope is a mark into it, which is the
+whole of what an engine's handle scope is for once there is no collector to
+hold a value against. `benchmarks/napi/mini.c` guessed 419 lines for this and
+`runtime/napi.c` is 1,180, the difference being counting: a handle owns a
+reference, a scope releases a run of them, and a throw closes the scope before
+it unwinds.
 
 This buys `bufferutil`, `@mitata/counters`, `zigpty`, `cbor-extract`,
-`msgpackr-extract`, `yuku-parser` and `yuku-codegen` outright, and the
-synchronous half of `oxfmt`, `oxlint` and `lightningcss`.
+`msgpackr-extract`, `yuku-parser` and `yuku-codegen`, and every export of any
+addon whose signature carries. `oxc-parser`'s `rawTransferSupported` and
+`swc`'s `getTargetTriple` are the two published ones proved end to end.
 
-The runtime half is `benchmarks/napi/mini.c` rewritten against this project's
-own values, and that rewrite is most of the stage: a handle is a counted
-pointer here rather than a `Val` in an arena, and every conversion is a `dup`
-or a `drop` that `just rc` will have an opinion about. Call it the size of `runtime/ffi.c` and
-`src/build/lower/ffi.rs` together, which is about 750 lines, plus the loader
-and type-system work.
+**An object crosses field by field**, recursively and in the layout's own
+order, which is what an options bag and a plain result are. An optional
+crosses when what it wraps is pointer-shaped, `undefined` being the null
+pointer here and `null` a singleton. An optional `number` is a spare NaN
+instead, which is a second encoding and is refused.
 
-### Stage 2: classes, references and wrapping
+### Stage 2, not built: classes, references and wrapping
 
-Six more: `napi_define_class`, `napi_new_instance`, `napi_wrap`, `napi_unwrap`,
-`napi_create_reference`, `napi_get_reference_value`. This is what `swc`,
-`oxc-parser`, `rolldown`, `rspack`, `@tailwindcss/oxide`, `rollup`,
-`@napi-rs/tar`, `@napi-rs/lzma` and `@napi-rs/wasm-tools` all need, and it is
-the stage the spike already walked through end to end for `oxc-parser`.
+`napi_define_class`, `napi_new_instance`, `napi_wrap`, `napi_unwrap`,
+`napi_create_reference` and `napi_get_reference_value` all exist in
+`runtime/napi.c` already, because a registration reaches them. What is not
+built is the compiler's half: a `.d.ts` `class` becomes a `Ty::Class` with
+fields at offsets, and an addon's instance is a handle whose members are
+`ts_napi_get`. That wants a type of its own, which is a row in `ty::BUILTINS`
+and an arm in each of the five exhaustive matches `CLAUDE.md` lists.
 
-A `napi_ref` is a count, so it is this project's count. The one that is not is
-`napi_add_finalizer`: a finalizer is a destructor the addon owes and the host
-runs, and running it at the right moment is a reference counting question that
-`just rc` and `just sanitize` are the gates for, not `cargo build`.
+This is what `oxc-parser.parseSync`, `swc.transformSync`, `rolldown` and
+`rspack` all need next. The C harness walked it end to end for `oxc-parser`,
+so the shape is known and the cost is the type rather than the runtime.
 
 An accessor is the performance item here, and it is not avoidable. An addon's
 result carries getters, so `result.program` is a call and cannot be a GEP. What
 the `.d.ts` buys is knowing that while compiling, so the call is direct and
 monomorphic rather than a lookup.
 
-### Stage 3: the asynchronous half
+### Stage 3, not built: the asynchronous half
 
 `napi_create_async_work` and its four siblings, `napi_call_threadsafe_function`
 and the rest of that family, `napi_create_promise` and the deferred pair. This
 is where a `Promise<Buffer>` in a `.d.ts` becomes a promise this scheduler
-drives, and it is the stage whose cost the spike cannot bound: a threadsafe
+drives, and it is the stage whose cost nothing here has bounded: a threadsafe
 function is a queue onto an event loop from another thread, and this project's
 loop is not node's.
+
+Creating one is built, because 12 of the 22 registrations ask for one whether
+or not the program ever uses it: napi-rs makes one for any module with an async
+export. A call through it is where it stops, by name.
 
 It is also the stage nothing on this machine needs in order to be useful. Every
 addon in the table has a synchronous export, and the four in the title,
@@ -411,12 +476,16 @@ by stages 1 and 2.
 ### What each stage refuses
 
 A function the host does not implement is not a silent wrong answer, and this
-is worth stating because it is the contract. For a `dyn-symbols` addon,
-napi-rs's own loader prints the name and answers `napi_invalid_arg`. For a
-linked addon the symbol has to exist or the link fails, so the host defines it
-and it throws by name. Either way a program reaching a gap stops and says which
-one, which is what `Lower::Refused` does in the table and what
+is the contract rather than a nicety. The whole surface exists:
+`runtime/napi_todo.c` is the 91 declared and not built, generated from the
+headers by `benchmarks/napi/gen-todo.py`, each one throwing with its own name
+in the message. That is what `Lower::Refused` does in the API table and what
 `Refusal` does for a wasm proposal.
+
+They are not padding. A linked addon does not load at all unless every symbol
+it imports is defined, and `swc` imports 45 while calling 6. Answering
+`napi_ok` with the caller's result untouched would be the alternative, and it
+faults several calls later with nothing naming the cause.
 
 ---
 
@@ -435,19 +504,26 @@ functions each: `bufferutil`, `classic-level`, `zigpty`, `@mitata/counters`,
 `yuku-parser`, `yuku-codegen` and the Node-API builds of `cbor-extract` and
 `msgpackr-extract`. Two are the V8 builds and are out of scope forever.
 
-**Build stages 1 and 2.** They are about 30 Node-API functions and around 1,500
-lines across the runtime, the lowering, the loader and the type. That is the
-size of `node:ffi`, which is 1,119 lines and already landed, and it buys `swc`,
-`oxc`, `rolldown`, `rspack`, `oxlint`, `oxfmt`, `lightningcss`, `rollup`,
-`@tailwindcss/oxide` and every `@napi-rs/*` package on this machine.
+**Stage 1 is built and stage 2 is what to build next.** Stage 1 came to 1,180
+lines of runtime, 730 generated for the refusals, and about 400 across the
+loader, the checker and the emitter. That is the size of `node:ffi`, which is
+1,119 lines, and it was the right anchor.
+
+Stage 2 is smaller than stage 1 was, because the runtime half of it already
+exists: what is left is a type for an addon's class instance, which is a row in
+`ty::BUILTINS` and an arm in each of the five exhaustive matches. It buys
+`swc.transformSync`, `oxc-parser.parseSync`, `@tailwindcss/oxide`, `rollup` and
+every `@napi-rs/*` package whose surface is a class.
 
 What argues for it is not that Node-API is cheap. It is that this compiler is
-unusually well placed to host it:
+unusually well placed to host it, and stage 1 bore each of these out:
 
-- The link is a build-time question and this is a build-time compiler. A quarter
-  of the run that node spends on `dlopen` is not spent.
+- The link is a build-time question and this is a build-time compiler. A whole
+  process that loads `oxc-parser` and calls one export is 1.2 ms against node's
+  11.7.
 - A handle scope is a bump arena because there is no tracing collector to hold
-  values against. The apparatus bun needs does not exist here.
+  values against. The apparatus bun needs does not exist here, and what
+  replaced it is a mark and a walk.
 - The `.d.ts` is a generated table and this compiler is built around a table
   that cannot disagree with what it describes.
 - `node:ffi` already has the parts that are shared: `ts_ffi_open` and
@@ -504,17 +580,42 @@ on decisions `NEXT-CONCURRENCY.md` owns.
   about the rename.
 - **A napi callback may answer a null handle.** napi-rs does it for every `()`
   method. Treating null as anything but `undefined` faults inside the addon.
-- **A stub that fails stops the measurement.** Answer `napi_ok` and leave the
-  result untouched, or a registration says nothing about anything past its
-  first gap.
-- **A `napi_value` must be able to hold properties whatever it is.** A function
-  is an object in JavaScript and a class value carries its statics on itself.
-- **An exception crossing the boundary is the wasm problem again.** Node-API's
-  protocol is a pending exception checked after each call and this compiler's is
-  `_Unwind_RaiseException`. A wrapper that can throw has to be seeded into
-  `mir::unwinding_bodies` the way `emit.rs` seeds `wasm_unwinding`, or the
-  caller keeps `nounwind` and LLVM deletes the landing pad along with the
-  releases on it. This has not been built and the seeding is not optional.
+- **A stub that fails stops the measurement, and a stub that succeeds is a
+  fault.** The research harness answers `napi_ok` with the result untouched, so
+  a registration runs to the end and names everything it wanted; the runtime
+  throws instead, because a handle the addon reads and nobody wrote faults
+  several calls later with nothing naming the cause. The two want opposite
+  things and both are right.
+- **An exception crossing the boundary is the wasm problem again, and the seed
+  is not the whole of it.** The wrappers are in `mir::unwinding_bodies`'s seeds,
+  and the throw was still uncaught: a wrapper is written by hand and had been
+  emitted with `#0`, which is `nounwind`, so LLVM deleted the unwind edge of the
+  `try` around it. Both halves are needed, the seed for the callers and the
+  attribute for the wrapper itself.
+- **A throw has to close the scope before it unwinds.** A wrapper's own
+  `ts_napi_scope_close` is on the path a throw no longer takes, so every helper
+  that can throw is handed the mark and closes to it first. Without that a
+  caught exception leaked the run of handles the call had taken.
+- **The addon goes before the runtime archive.** An archive is scanned once and
+  a member taken only for a symbol already undefined. With the addon after it
+  nothing had yet asked for `napi_*`, the whole surface was left out, and `swc`
+  failed to link against a runtime that defines every symbol it imports.
+- **`--as-needed` drops the addon.** Nothing in the program has an undefined
+  symbol the addon satisfies: the entry is read through a handle rather than by
+  reference. Without `--no-as-needed` around it the `NEEDED` entry is not
+  written and the registration finds nothing.
+- **Two addons both export `napi_register_module_v1`.** A direct reference binds
+  to whichever the loader saw first, so a program naming two would register one
+  of them twice. `dlopen(path, RTLD_NOLOAD)` answers a handle to an image
+  already mapped, which costs no load and tells them apart.
+- **`ts_str_flatten` gives bytes and a length, not a C string.** A slice ends
+  where the slice does. Reading the addon's thrown message with `%s` walked off
+  the end into freed memory; `--rc-check` printed its poison, and a release
+  build would have printed whatever was next.
+- **A `napi_value` carries properties whatever it is.** A function is an object
+  in JavaScript and `napi_define_class` puts the prototype's members on the
+  class value. Sharing that storage with the callback pointer overwrote the
+  constructor with its own first method, and the fault landed inside the addon.
 - **The two ends of the curve are different questions.** On a 9 byte parse the
   boundary is what separates 764 ns from node's 1040; on a 4000 byte parse the
   same difference is inside the noise around 20 microseconds. A benchmark that
@@ -522,16 +623,57 @@ on decisions `NEXT-CONCURRENCY.md` owns.
 
 ---
 
+## What actually blocks the remaining two, and it is not Node-API
+
+`rspack` ships a 3,454 line generated `.d.ts` and a program that imports one
+export of it gets four errors from the other 3,450: `any`, a computed property
+name, `Record<string, unknown>` on one side of an `&`, and a `String` this
+compiler has never heard of. `@oxc-project/types`, which `oxc-parser`'s
+declarations import for the AST, is 700 lines in the same shape.
+
+Three gaps on that road were closed getting `oxc-parser` and `swc` to load, and
+each is general rather than a Node-API concession:
+
+- **An intersection distributes over a union.** `{ a } & (B | C)` is
+  `({ a } & B) | ({ a } & C)`, which is TypeScript's own rule.
+  `FormalParameter` is `{ decorators? }` joined to a union of four patterns,
+  and the union was refused for not being a layout, which is true of the union
+  and false of every member of it.
+- **A name on both sides of an `&` takes the narrower type.**
+  `decorators?: []` against `decorators?: Array<Decorator>` is the empty tuple.
+- **`import("pkg").T` resolves.** A generated declaration names a type from
+  another package that way rather than importing it at the top, and it was
+  outside the supported subset.
+
+**The one that is left is the shape of the problem, not another arm.** A
+declaration file is checked whole, and a program that imports one name from it
+pays for every declaration in it. Making that lazy is what would let a large
+published `.d.ts` be useful without the whole of its type graph being
+supported, and it is a change to when the checker resolves rather than to what
+it can resolve. It is worth measuring before it is designed: nothing here has
+established what fraction of a real package's declarations a program reaches.
+
+`rolldown` is a different miss and a smaller one: its binding package ships no
+`.d.ts` at all, so there is nothing to read. Its wrapper package has one, and
+finding a declaration file across a package boundary is a resolution question
+this does not answer yet. Today the rule is `<stem>.d.ts` or `index.d.ts`
+beside the addon, and anything else is refused naming both paths it tried.
+
+---
+
 ## How to know it worked
 
-- `./benchmarks/napi/run.sh` prints 5.
+- `./benchmarks/napi/verify.sh` is the gate: `addon.ts` against node's own
+  answer under `--release`, `--rc-check` and `--sanitize`, plus the two
+  refusals. It builds the addon with plain clang and needs node's headers.
+- `./benchmarks/napi/run.sh` prints 5, which is the C harness rather than the
+  compiler.
 - `./benchmarks/napi/run.sh <addon>` registers every addon in the table above
   and dumps an export tree that matches the package's own `.d.ts`.
-- `./benchmarks/napi/run.sh <oxc> parseSync a.js 'let x = 1'` and the same
-  parse under node differ in no byte.
 - `--census` reproduces 230, 169, 84, 85 and 8.
 
-If any of this is built, `just abi`, `just test`, `just rc`, `just sanitize`
-and `just ready` apply as they do to anything else, and the reference counting
-gates are the ones that matter: a `napi_ref` with a finalizer is a lifetime
-question, and `cargo build` has no opinion about it.
+`just abi` holds the helper table against `runtime/napi.c`; the 91 refusals and
+the `napi_*` surface are outside it by name, and the addon is what holds those
+instead. `just rc` and `just sanitize` are the ones that matter here, and both
+have already caught something: a handle owns a count, a scope releases a run of
+them, and neither is a question `cargo build` has an opinion about.
