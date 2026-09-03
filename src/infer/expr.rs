@@ -1505,8 +1505,14 @@ impl<'a> Infer<'a> {
         }
         let l = self.tc_expr(&b.left, None);
         let r = self.tc_expr(&b.right, Some(&l));
-        let printable =
-            |t: &Ty| !matches!(t, Ty::Array(_) | Ty::TypedArray(_) | Ty::Class(_) | Ty::Void);
+        // What has a string form is `to_string_op`'s list in the builder, and
+        // this used to be a second copy of it that disagreed: an array, a view
+        // and a class instance were refused here and are all converted there,
+        // so `"a" + [1, 2]` was a type error where node answers `"a1,2"` and
+        // tsc accepts it. Only `void` is refused now; everything else either
+        // converts or is refused there, by name and with the type in it, which
+        // is what `Date` and `Map` already were.
+        let printable = |t: &Ty| !matches!(t, Ty::Void);
         let str_like = |t: &Ty| matches!(t, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_));
         match b.operator {
             // JS string coercion: `"n=" + 1` is a string. Kept because every

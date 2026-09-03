@@ -124,3 +124,26 @@ console.log(holder2.run?.());
 const arr = [1, 2, 3, 4];
 arr[0] &= 3; arr[1] **= 2; arr[2] <<= 4; arr[3] >>>= 1;
 console.log(arr[0], arr[1], arr[2], arr[3]);
+
+// `+` with a string on one side converts the other, whatever it is. What has a
+// string form is the builder's list and not a second one beside it: an array,
+// a view and a class instance were refused by the checker and converted by the
+// builder, so these were type errors here and answers everywhere else.
+class Labelled {
+  n: number;
+  constructor(n: number) { this.n = n; }
+  toString(): string { return `Labelled(${this.n})`; }
+}
+class Plain {
+  n: number;
+  constructor(n: number) { this.n = n; }
+}
+const nums: number[] = [1, 2];
+const nested: string[][] = [["a", "b"], ["c"]];
+console.log("arr    " + nums, nums + " on the left");
+console.log("nested " + nested);
+console.log("view   " + new Uint8Array([3, 4]));
+console.log("buffer " + Buffer.from("hi"));
+console.log("object " + { x: 1 });
+console.log("class  " + new Labelled(3), "plain  " + new Plain(4));
+console.log("error  " + new Error("boom"));
