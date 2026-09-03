@@ -1673,6 +1673,36 @@ impl<'a> Infer<'a> {
     }
 
     fn tc_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
+        // `using` and `await using` are Explicit Resource Management, which is
+        // ES2027 and not built. They parsed as an ordinary binding and were
+        // compiled as one, so the declaration succeeded and the disposal never
+        // ran: a program that closed a handle at scope exit leaked it and was
+        // told nothing. That is the divergence this project exists to refuse,
+        // so it is refused by name until the disposal is built.
+        //
+        // `src/api/dispose.rs` carries what is in the way. The scope exit
+        // itself is the interesting half: reverse declaration order, on the
+        // throwing path as well as the normal one, which is where the release
+        // this compiler already emits through its landing pads has to be
+        // ordered against a call the program can see.
+        if matches!(
+            decl.kind,
+            VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing
+        ) {
+            let what = if decl.kind == VariableDeclarationKind::AwaitUsing {
+                "`await using`"
+            } else {
+                "`using`"
+            };
+            self.err(
+                decl.span,
+                format!(
+                    "{what} is declared and not built: the binding would compile and the \
+                     disposal at scope exit would not run, which is a leak the program \
+                     could not see"
+                ),
+            );
+        }
         for d in &decl.declarations {
             // A declarator that names a module was bound when imports were
             // collected. There is no value to check.
