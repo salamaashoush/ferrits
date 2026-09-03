@@ -11,4 +11,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_exec_sync_text", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_exec_file_sync", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_exec_file_sync_text", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
+    // The asynchronous two, which hold the callback until the run finishes on
+    // a pool thread. Each reaches the loop, and each can still fail to start.
+    rt("ts_exec_async", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_exec_file_async", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
 ];

@@ -1,6 +1,7 @@
 // bun-diverges: bun writes `Executable not found in $PATH: "x"` where node
-// writes `spawnSync x ENOENT`. Node is the reference the contract names and
-// every other line here agrees.
+// writes `spawnSync x ENOENT` for the synchronous half and `spawn x ENOENT`
+// for the other. Node is the reference the contract names and every other line
+// here agrees.
 //
 // `node:child_process`'s synchronous half, which is what a build script uses.
 //
@@ -13,7 +14,7 @@
 // The child's standard error is forwarded as it arrives *and* kept: the `oops`
 // below appears on this program's own error stream, and the message a failure
 // throws carries what the child wrote there.
-import { execFileSync, execSync } from "node:child_process";
+import { exec, execFile, execFileSync, execSync } from "node:child_process";
 
 const bytes = execSync("echo hello");
 console.log("bytes:", bytes.length, JSON.stringify(bytes.toString()));
@@ -54,3 +55,42 @@ console.log("nonzero:", JSON.stringify(failing(() => execSync("exit 3"))));
 console.log("with stderr:", JSON.stringify(failing(() => execSync("echo bad 1>&2; exit 5"))));
 console.log("not there:", JSON.stringify(failing(() => execFileSync("no-such-binary-xyz", [] as string[]))));
 console.log("file nonzero:", JSON.stringify(failing(() => execFileSync("sh", ["-c", "exit 2"]))));
+
+// The asynchronous two, which are the same run on a pool thread with the
+// outcome handed to a callback rather than raised. Node's shape differs from
+// the synchronous one in three ways, each of them here: the callback takes
+// `(error, stdout, stderr)` and is given all three even where the command
+// failed, both outputs are strings where `execSync` answers a `Buffer`, and
+// the standard error is captured without also being forwarded, so nothing the
+// children below write to it appears above.
+function once(run: (done: () => void) => void): Promise<void> {
+  return new Promise<void>((resolve) => run(() => resolve()));
+}
+
+await once((done) =>
+  exec("echo out; echo err 1>&2", (e, out, bad) => {
+    console.log("exec:", String(e), JSON.stringify(out), JSON.stringify(bad));
+    done();
+  }),
+);
+await once((done) =>
+  exec("echo o; echo e 1>&2; exit 7", (e, out, bad) => {
+    console.log("exec failed:", e ? JSON.stringify(e.message) : "none");
+    console.log("and still both outputs:", JSON.stringify(out), JSON.stringify(bad));
+    done();
+  }),
+);
+await once((done) =>
+  execFile("echo", ["a b", "c"], (e, out) => {
+    console.log("execFile:", String(e), JSON.stringify(out));
+    done();
+  }),
+);
+await once((done) =>
+  execFile("no-such-binary-xyz", [] as string[], (e) => {
+    // `spawn` here where the synchronous half says `spawnSync`, which is
+    // node's wording for each.
+    console.log("execFile not there:", e ? JSON.stringify(e.message) : "none");
+    done();
+  }),
+);

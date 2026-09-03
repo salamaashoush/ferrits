@@ -49,14 +49,37 @@ members! {
         // call and print it: `Object.keys` and `console.log` both show it.
         // That is what `getUnpackedSettings` is refused for one file over.
         rest spawnSync() -> Str = Lower::Todo;
-        // The asynchronous three answer a `ChildProcess`, which is an emitter
-        // whose `stdout` and `stderr` are `Readable`s and whose `stdin` is a
-        // `Writable`. The streams exist now; what does not is a child whose
-        // exit is delivered as an event, and that is the loop watching a pid,
-        // which nothing here does yet.
+        // The buffered asynchronous two: the same run on a pool thread with
+        // the outcome handed to a callback rather than raised.
+        //
+        // Node's shape here differs from the synchronous one in three ways,
+        // each measured: the callback is handed `(error, stdout, stderr)` and
+        // gets all three even where the command failed, both outputs are
+        // strings by default where `execSync` answers a `Buffer`, and the
+        // standard error is captured without also being forwarded.
+        //
+        // The options are not declared, for the reason `fs`'s callback forms
+        // give: node puts the callback last, so `exec(cmd, options, cb)` and
+        // `exec(cmd, cb)` are one name at two arities with the callback in two
+        // positions. `execSync` takes them.
+        //
+        // Node answers a `ChildProcess` from both and this answers nothing, so
+        // `const p = exec(...)` is a compile error naming it rather than a
+        // handle that does not work: the object is an emitter over a child
+        // whose exit is an event, which is `spawn` below.
+        fn exec(Str, (Fn((Null<Error>), Str, Str) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::child::exec);
+        fn execFile(Str, [Str], (Fn((Null<Error>), Str, Str) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::child::exec_file);
+
+        // The streaming one, which answers a `ChildProcess`: an emitter whose
+        // `stdout` and `stderr` are `Readable`s and whose `stdin` is a
+        // `Writable`. The streams exist; what does not is a child whose exit
+        // arrives as an event. `pidfd_open` into the poller is that on Linux
+        // and `EVFILT_PROC` is on Darwin, which the poller abstracts
+        // descriptors rather than processes for, and a pipe-backed source is a
+        // second kind beside the file one in `runtime/nodestream.c`.
         rest spawn() -> Str = Lower::Todo;
-        rest exec() -> Str = Lower::Todo;
-        rest execFile() -> Str = Lower::Todo;
     }
 }
 

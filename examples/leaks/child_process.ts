@@ -9,12 +9,43 @@
 // the two growing buffers the child's output arrives in. The failure paths are
 // the ones worth measuring, because `tsi_throw_message` does not come back and
 // anything still held when it is reached is held for good.
-import { execFileSync, execSync } from "node:child_process";
+import { exec, execFile, execFileSync, execSync } from "node:child_process";
 
 const TURNS = Number(process.argv[2] ?? "40");
 
+function once(run: (done: () => void) => void): Promise<void> {
+  return new Promise<void>((resolve) => run(() => resolve()));
+}
+
 let seen = 0;
 for (let i = 0; i < TURNS; i++) {
+  // The asynchronous two, which hold the callback across a pool thread and
+  // build both outputs whichever way the run went.
+  await once((done) =>
+    exec("echo one", (e, out) => {
+      seen += out.length + (e === null ? 0 : 1);
+      done();
+    }),
+  );
+  await once((done) =>
+    exec("echo bad 1>&2; exit 1", (e, out, bad) => {
+      seen += (e === null ? 0 : e.message.length) + out.length + bad.length;
+      done();
+    }),
+  );
+  await once((done) =>
+    execFile("echo", ["a"], (e, out) => {
+      seen += out.length + (e === null ? 0 : 1);
+      done();
+    }),
+  );
+  await once((done) =>
+    execFile("no-such-binary-xyz", ["a"], (e) => {
+      seen += e === null ? 0 : e.message.length;
+      done();
+    }),
+  );
+
   seen += execSync("echo one").length;
   seen += execSync("echo two", { encoding: "utf8" }).length;
   seen += execSync("cat", { encoding: "utf8", input: "fed" }).length;

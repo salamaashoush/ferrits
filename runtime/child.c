@@ -18,9 +18,11 @@
 // as well as its output, a failed `execSync` carrying that error in its
 // message, and reading one to the end before the other deadlocks the moment
 // the child fills the one nobody is reading.
+#include "async.h"
 #include "collections.h"
 #include "except.h"
 #include "fs.h"
+#include "pool.h"
 #include "rt.h"
 #include "text.h"
 
@@ -79,7 +81,7 @@ static void child_close(int *fd) {
 // is the difference between a command that failed and one that is not there.
 static int child_run(char *const argv[], const char *cwd, const char *input,
                      int64_t input_len, ChildBuf *out, ChildBuf *err,
-                     int *wait_status) {
+                     int *wait_status, int forward) {
   int inpair[2] = {-1, -1};
   int outpipe[2] = {-1, -1};
   int errpipe[2] = {-1, -1};
@@ -155,10 +157,11 @@ static int child_run(char *const argv[], const char *cwd, const char *input,
       int64_t was = err->len;
       if (child_take(err, errpipe[0]) <= 0) {
         child_close(&errpipe[0]);
-      } else {
-        // Forwarded as well as kept, which is what node does: a build script
-        // sees the child's diagnostics as it runs and the message a failure
-        // throws carries them too.
+      } else if (forward) {
+        // Forwarded as well as kept, which is what the synchronous half does:
+        // a build script sees the child's diagnostics as it runs and the
+        // message a failure throws carries them too. The asynchronous half
+        // only keeps them, which is node's answer for that one.
         ssize_t ignored = write(2, err->data + was, (size_t)(err->len - was));
         (void)ignored;
       }
@@ -216,22 +219,27 @@ static ChildRun child_collect(char *const argv[], TsString *cwd,
   const char *fed = input ? tsi_bytes(input) : NULL;
   int64_t fed_len = input ? input->len : 0;
   r.why = child_run(argv, cwd && cwd->len ? tsi_cstr(cwd) : NULL, fed, fed_len,
-                    &r.out, &r.err, &status);
+                    &r.out, &r.err, &status, 1);
   r.failed = !r.why && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
   return r;
 }
 
-// Node's own two shapes: a command that could not be started names `spawnSync`
-// and the code, and one that ran and failed names itself and carries the
-// standard error it wrote. Answers whether there was a failure at all.
+// Node's own two shapes: a command that could not be started names the call
+// that could not start it and the code, and one that ran and failed names
+// itself and carries the standard error it wrote. Answers whether there was a
+// failure at all.
+//
+// `verb` is `spawnSync` for the synchronous half and `spawn` for the other,
+// which is node's wording for each and not a detail: it is what a program
+// matching on the message reads.
 static int child_message(char *msg, size_t room, const ChildRun *r,
-                         const char *shown) {
+                         const char *shown, const char *verb) {
   if (r->why) {
     const char *code;
     const char *text;
     tsi_uv_error(r->why, &code, &text);
     (void)text;
-    snprintf(msg, room, "spawnSync %s %s", shown, code);
+    snprintf(msg, room, "%s %s %s", verb, shown, code);
     return 1;
   }
   if (!r->failed) return 0;
@@ -298,7 +306,7 @@ static int child_args_build(ChildArgs *a, const char *const *parts, int64_t n) {
 // things about to be freed.
 static ChildBuf child_answer(ChildRun r, const char *label, ChildArgs *args) {
   char msg[8192];
-  int bad = child_message(msg, sizeof msg, &r, label);
+  int bad = child_message(msg, sizeof msg, &r, label, "spawnSync");
   child_args_free(args);
   free(r.err.data);
   if (!bad) return r.out;
@@ -401,4 +409,155 @@ TsString *ts_exec_file_sync_text(TsString *file, TsArray *args, TsString *cwd,
                                  TsString *input) {
   ChildBuf b = child_file(file, args, cwd, input);
   return child_text(&b);
+}
+
+// ------------------------------------------------------- the asynchronous two
+//
+// `exec` and `execFile`, which are the same run on a pool thread with the
+// outcome handed to a callback rather than raised.
+//
+// Node's shape here differs from the synchronous one in three ways, each
+// measured rather than assumed: the callback takes `(error, stdout, stderr)`
+// and is given all three even where the command failed, the two outputs are
+// strings by default where `execSync` answers a `Buffer`, and the standard
+// error is captured without also being forwarded.
+//
+// The callback is called directly rather than through a reaction over a
+// promise. A promise settles one way or the other and carries one value; this
+// callback is handed the error *and* both outputs at once, which is not a
+// shape a settled promise has.
+typedef struct {
+  TsWork w;
+  ChildArgs args;
+  // Copied, because the strings they came from belong to the loop thread and
+  // the run happens on another.
+  char *cwd;
+  char *input;
+  int64_t input_len;
+  // The label a failure names, which for `exec` is the command line and for
+  // `execFile` is the file and its arguments joined.
+  char *label;
+  ChildBuf out;
+  ChildBuf err;
+  int why;
+  int failed;
+  void *cb;
+} ChildAsync;
+
+static void child_async_run(TsWork *w) {
+  ChildAsync *a = (ChildAsync *)w;
+  int status = 0;
+  a->why = child_run(a->args.argv, a->cwd, a->input, a->input_len, &a->out,
+                     &a->err, &status, 0);
+  a->failed = !a->why && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
+}
+
+// Three pointers, which is what the callback was compiled as. A shim rather
+// than a cast, for the reason the element tables give: calling through a
+// converted function pointer is undefined and is what a control-flow integrity
+// check looks at.
+static void call3(void *closure, void *a, void *b, void *c) {
+  const TsClosureRef *f = closure;
+  void (*call)(void *, void *, void *, void *) =
+      (void (*)(void *, void *, void *, void *))f->code;
+  call(f->env, a, b, c);
+}
+
+static void child_async_done(TsWork *w) {
+  ChildAsync *a = (ChildAsync *)w;
+  char msg[8192];
+  ChildRun r = {a->out, a->err, a->why, a->failed};
+  void *err = NULL;
+  if (child_message(msg, sizeof msg, &r, a->label, "spawn")) {
+    err = tsi_error_new(msg);
+  }
+  // Both outputs reach the callback whichever way it went, which is node's
+  // answer and is why they are built before the error is looked at.
+  TsString *out = child_text(&a->out);
+  TsString *bad = child_text(&a->err);
+  call3(a->cb, err ? err : tsi_null, out, bad);
+  ts_str_drop(out);
+  ts_str_drop(bad);
+  if (err && tsi_error_ops) tsi_error_ops->drop(err);
+  ts_closure_drop(a->cb);
+  child_args_free(&a->args);
+  free(a->cwd);
+  free(a->input);
+  free(a->label);
+  free(a);
+}
+
+// A copy of a string the pool thread may read, or NULL where there was none.
+static char *child_copy(TsString *s, int64_t *len) {
+  if (len) *len = 0;
+  if (!s || !s->len) return NULL;
+  const char *p = tsi_bytes(s);
+  char *out = malloc((size_t)s->len + 1);
+  if (!out) return NULL;
+  memcpy(out, p, (size_t)s->len);
+  out[s->len] = 0;
+  if (len) *len = s->len;
+  return out;
+}
+
+// The half both spellings share: everything copied off the loop thread, the
+// work submitted, and the callback held until it runs.
+static void child_async(const char *const *parts, int64_t n, const char *label,
+                        TsString *cwd, TsString *input, void *cb) {
+  ChildAsync *a = calloc(1, sizeof *a);
+  if (!a) trap("out of memory running a command");
+  if (!child_args_build(&a->args, parts, n)) {
+    child_args_free(&a->args);
+    free(a);
+    trap("out of memory running a command");
+  }
+  a->label = strdup(label);
+  a->cwd = child_copy(cwd, NULL);
+  a->input = child_copy(input, &a->input_len);
+  a->w.run = child_async_run;
+  a->w.done = child_async_done;
+  ts_obj_dup(cb);
+  a->cb = cb;
+  if (!tsi_loop_submit(&a->w)) {
+    ts_closure_drop(a->cb);
+    child_args_free(&a->args);
+    free(a->cwd);
+    free(a->input);
+    free(a->label);
+    free(a);
+    tsi_throw_message("could not start a command");
+  }
+}
+
+void ts_exec_async(TsString *command, TsString *cwd, TsString *input, void *cb) {
+  const char *parts[] = {"/bin/sh", "-c", tsi_cstr(command)};
+  child_async(parts, 3, parts[2], cwd, input, cb);
+}
+
+void ts_exec_file_async(TsString *file, TsArray *args, TsString *cwd,
+                        TsString *input, void *cb) {
+  int64_t n = args ? args->len : 0;
+  if (n > CHILD_MAX_ARGS - 2) {
+    tsi_throw_message("execFile takes at most 4094 arguments");
+  }
+  const char **parts = calloc((size_t)n + 1, sizeof *parts);
+  if (!parts) trap("out of memory running a command");
+  parts[0] = tsi_cstr(file);
+  for (int64_t i = 0; i < n; i++) {
+    TsString *s = NULL;
+    memcpy(&s, args->data + i * args->elem_size, sizeof s);
+    parts[i + 1] = tsi_cstr(s);
+  }
+  // The label is the same join `execFileSync` names, built by the same code:
+  // `child_args_build` writes it, so this borrows one to read it and then
+  // hands the parts to the asynchronous half.
+  ChildArgs naming = {NULL, NULL, NULL};
+  if (!child_args_build(&naming, parts, n + 1)) {
+    child_args_free(&naming);
+    free(parts);
+    trap("out of memory running a command");
+  }
+  child_async(parts, n + 1, naming.label, cwd, input, cb);
+  child_args_free(&naming);
+  free(parts);
 }

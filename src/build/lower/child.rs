@@ -141,3 +141,59 @@ pub fn exec_file_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
     let rv = b.rt_call(name, vec![file, args, cwd, input], cx.ty.clone(), Repr::F64);
     Ok((rv, cx.ty, Repr::F64))
 }
+
+/// `exec(command, callback)` and `execFile(file, args, callback)`, which hold
+/// the callback until the run finishes rather than answering a promise: node
+/// hands it the error and both outputs at once, which is not a shape a settled
+/// promise has.
+pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let command = arg_as(b, &cx, 0, &Ty::Str, "`exec` needs a command")?;
+    let cb = callback_of(b, &cx, 1)?;
+    let call = b.rt_call(
+        "ts_exec_async",
+        vec![command, Operand::Const(Const::Undef), Operand::Const(Const::Undef), cb],
+        Ty::Void,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+pub fn exec_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let file = arg_as(b, &cx, 0, &Ty::Str, "`execFile` needs a file to run")?;
+    let want = Ty::Array(Box::new(Ty::Str));
+    let args = arg_as(b, &cx, 1, &want, "`execFile` needs its arguments")?;
+    let cb = callback_of(b, &cx, 2)?;
+    let call = b.rt_call(
+        "ts_exec_file_async",
+        vec![file, args, Operand::Const(Const::Undef), Operand::Const(Const::Undef), cb],
+        Ty::Void,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+fn arg_as<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    i: usize,
+    want: &Ty,
+    missing: &str,
+) -> R<Operand> {
+    let Some(e) = cx.call.arguments.get(i).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, missing);
+    };
+    let (rv, t, r) = b.expr_as(e, want, Repr::F64)?;
+    Ok(b.materialise(rv, t, r))
+}
+
+/// The callback, typed against what its member declares it takes so that a
+/// lambda written at the call has parameters at all.
+fn callback_of<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
+    let want = (cx.member.params)(&Ty::Void)
+        .get(i)
+        .cloned()
+        .unwrap_or(Ty::Void);
+    arg_as(b, cx, i, &want, "`exec` needs a callback")
+}
