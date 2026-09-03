@@ -2281,8 +2281,16 @@ impl<'a> Infer<'a> {
         // switches on the tag to apply the right one.
         if let Ty::Sum(u) = obj.inner() {
             let members = self.a.sums[*u as usize].members.clone();
+            // The described box is not one of the members that has to answer.
+            // It stands for every type outside the six an `unknown` names, and
+            // none of those is a record, so what it does at run time is stop
+            // the program by name; leaving it out here is what lets `object`
+            // be indexed at all. Without it a `typeof v === "object"` narrowing
+            // in a program that boxes anything anywhere answered a type nobody
+            // could read a key off.
             let vals: Option<Vec<Ty>> = members
                 .iter()
+                .filter(|mem| **mem != Ty::Described)
                 .map(|mem| match mem {
                     Ty::Dict(v) => Some((**v).clone()),
                     _ => None,

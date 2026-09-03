@@ -781,7 +781,13 @@ impl<'a> Builder<'a> {
         if let Ty::Sum(u) = ot.inner() {
             let of = ot.inner().clone();
             let members = self.a.sums[*u as usize].members.clone();
-            let vals: Option<Vec<Ty>> = members
+            // The described box is not one of the members that answers, which
+            // is the same reading the checker takes: it stands for every type
+            // outside the six an `unknown` names and none of those is a record.
+            // What it gets is an arm that stops the program by name.
+            let records: Vec<&Ty> =
+                members.iter().filter(|m| **m != Ty::Described).collect();
+            let vals: Option<Vec<Ty>> = records
                 .iter()
                 .map(|m| match m {
                     Ty::Dict(v) => Some((**v).clone()),
@@ -796,14 +802,26 @@ impl<'a> Builder<'a> {
                 let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
                 let mut arms: Vec<(Const, BlockId)> = Vec::new();
                 let mut plan: Vec<(BlockId, Ty, Ty)> = Vec::new();
-                for (m, v) in members.iter().zip(vals) {
+                for (m, v) in records.iter().zip(vals) {
                     let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
                     let b = self.fresh();
                     arms.push((Const::Int(i64::from(t)), b));
-                    plan.push((b, m.clone(), v));
+                    plan.push((b, (*m).clone(), v));
+                }
+                let mut opaque = None;
+                if let Some((_, t)) = self.a.slot_of(&of, &Ty::Described) {
+                    let b = self.fresh();
+                    arms.push((Const::Int(i64::from(t)), b));
+                    opaque = Some(b);
                 }
                 let default = self.fresh();
                 self.terminate(Term::Switch { scrutinee: tag, arms, default });
+                if let Some(b) = opaque {
+                    self.start(b);
+                    let rv = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    self.terminate(Term::Goto(join));
+                }
                 for (b, m, vty) in plan {
                     self.start(b);
                     let read = self.sum_get(&of, &m, o.clone());

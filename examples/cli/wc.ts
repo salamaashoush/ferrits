@@ -34,7 +34,7 @@ for (const file of args) {
   try {
     all.push(count(readFileSync(file, "utf8"), basename(file)));
   } catch (e) {
-    console.error("wc: " + e.message);
+    console.error("wc: " + (e instanceof Error ? e.message : String(e)));
   }
 }
 

@@ -1898,6 +1898,16 @@ that nobody wrote down is the failure mode, not the approximation.
   nothing. A program that wants an exact set passes `ca`, and then neither list
   is consulted and the two engines agree by construction, which is what
   `examples/extensions/tls.ts` does.
+- **A value in an `unknown`'s described box is printed only after it has been
+  narrowed.** The box stands for every type outside the six an `unknown` names,
+  and the printer is emitted from the type rather than discovered from the
+  value, so there is no arm for what is inside one: `catch (e) { console.log(e) }`
+  where an `Error` arrived stops with a `TypeError` naming the fix rather than
+  writing it. `e instanceof Error` is what a program writes instead, and then
+  the printer has a type. Node writes the class name, the fields and, for an
+  error, a stack; the stack is a divergence of its own, every JavaScript frame
+  here having been compiled away, so an arm that wrote the rest would still not
+  be node's for the one case that reaches this most.
 - **The slots of an array or a record inside an `unknown` are read only if it
   went in as one of `unknown`s.** The tag says which of the two shapes it is
   and nothing about what the slots hold, which is what lets a `string[]` cross

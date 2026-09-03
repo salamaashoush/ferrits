@@ -835,6 +835,15 @@ impl<'a> Builder<'a> {
         // The cell holds all sixty-four bits whatever representation a
         // `number` has elsewhere in the program.
         let wr = if want.is_num() { Repr::F64 } else { r };
+        // The described member is not a type of its own: the box holds
+        // whatever the assertion named, so the read is at that type the way
+        // `convert` reads one a test has already narrowed. Reading it as the
+        // member and converting afterwards left the value typed as the box,
+        // and `(e as Error).message` had no arm to take the field from.
+        if member == Ty::Described {
+            let read = self.tagged_member_read(&of, want.inner(), v, wr);
+            return Ok((RValue::Use(read), want.clone(), wr));
+        }
         let read = self.tagged_member_read(&of, &member, v, wr);
         let (rv, ty, rr) = self.convert(RValue::Use(read), member, wr, want, wr);
         Ok((rv, ty, rr))

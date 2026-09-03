@@ -48,6 +48,8 @@ void *tsi_error_named(const char *name, const char *message);
 // takes it, and a handler that takes it without binding a reference gives it
 // back here.
 void *ts_current_exc(void);
+// The same value as an `unknown`, which is what an unannotated `catch` binds.
+void *ts_current_exc_unknown(void);
 void ts_discard_exc(void);
 
 // `String(e)` for an error: its name and its message, which is what node

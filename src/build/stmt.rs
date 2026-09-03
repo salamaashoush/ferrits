@@ -703,7 +703,18 @@ impl<'a> Builder<'a> {
                     let repr = self.var_repr(sym);
                     let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
                     self.vars.insert(sym, l);
-                    let exc = self.rt_call("ts_current_exc", vec![], ty, repr);
+                    // An unannotated binding is an `unknown`, and what travels
+                    // with an exception is the value and its counting
+                    // operations rather than a tag. The tag is built here, out
+                    // of those operations; the reference is the same one either
+                    // way, so the release pass drops it once whichever shape it
+                    // took.
+                    let helper = if ty.inner() == &Ty::Unknown {
+                        "ts_current_exc_unknown"
+                    } else {
+                        "ts_current_exc"
+                    };
+                    let exc = self.rt_call(helper, vec![], ty, repr);
                     self.emit(StmtKind::Assign(Place::Local(l), exc));
                 }
             } else {

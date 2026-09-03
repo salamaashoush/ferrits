@@ -1044,6 +1044,21 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// A type an exception can carry, which a `catch` binding sees as an
+    /// `unknown`.
+    ///
+    /// Recorded the way a widening is, because it becomes the same box: the
+    /// difference is only where it is built. `ts_current_exc_unknown` reads the
+    /// id out of the value's counting operations, and a type nobody recorded
+    /// has none, so the box would carry -1 and `typeof` would answer for a
+    /// type this program never named.
+    fn throwable(&mut self, ty: &Ty) {
+        let t = ty.inner();
+        if crate::ty::boxable(t) {
+            self.boxed.borrow_mut().insert(t.clone());
+        }
+    }
+
     pub(super) fn tc_stmt(&mut self, stmt: &'a Statement<'a>) {
         match stmt {
             Statement::VariableDeclaration(decl) => self.tc_var_decl(decl),
@@ -1354,6 +1369,12 @@ impl<'a> Infer<'a> {
                     let shown = self.a.show(&ty).to_string();
                     self.err(t.span, format!("cannot throw a `{shown}`; throw an object"));
                 }
+                // A catch binding is an `unknown`, and this is a value that can
+                // reach one. It is not a widening: what travels is the value
+                // and its counting operations, and the tag is built where it is
+                // caught. What the box needs from here is that the type is in
+                // the program's set of described ones, so it has an id.
+                self.throwable(&ty);
             }
             Statement::TryStatement(t) => {
                 // A `try` may stop anywhere in it, so what it assigned is not
@@ -1369,9 +1390,39 @@ impl<'a> Infer<'a> {
                             self.err(h.span, "destructuring a catch parameter is not supported");
                             return;
                         };
+                        // `unknown`, which is what `tsc --strict` types it as
+                        // and the only thing that is true: what arrives is
+                        // whatever was thrown. It used to be `Error` whatever
+                        // that was, so `throw "a string"` could not be observed
+                        // as a string at all, and `typeof e === "string"` was a
+                        // test the program could write and never pass.
+                        //
+                        // An annotation is still taken, `catch (e: E)` being a
+                        // program saying it knows what reaches here. `tsc`
+                        // allows only `any` and `unknown` there.
                         let ty = match &param.type_annotation {
                             Some(a) => self.resolve(&a.type_annotation),
-                            None => Ty::Class("Error".into()),
+                            None => {
+                                // Every error class the program has, whether or
+                                // not a `throw` in it names one. The runtime
+                                // raises its own `Error`, and `Promise.any`
+                                // rejects with an `AggregateError` the promise
+                                // lowering builds: neither is a `throw` the
+                                // checker walks, and a class with no id boxes
+                                // as -1, which `instanceof` then answers false
+                                // for.
+                                let errs: Vec<String> = self
+                                    .a
+                                    .classes
+                                    .keys()
+                                    .filter(|c| Self::derives_from(&self.a, c, "Error"))
+                                    .cloned()
+                                    .collect();
+                                for c in errs {
+                                    self.throwable(&Ty::Class(c));
+                                }
+                                Ty::Unknown
+                            }
                         };
                         if let Some(sym) = self.binding_sym(id) {
                             self.set_var_ty(sym, ty);

@@ -452,6 +452,11 @@ typedef struct TsElemOps {
   // it, because two widenings of one number are two cells and comparing their
   // addresses loses the key.
   int64_t sum;
+  // The id a described box carries for this type, or -1 for a type that never
+  // goes in one. What reads it is `ts_current_exc_unknown`: an exception
+  // travels as a value and its operations and carries no tag, so the tag is
+  // built where it is caught and the box needs the id only the emitter knows.
+  int64_t desc;
 } TsElemOps;
 
 // How two values held under one tag are compared. `ty::sum_kinds` writes the
@@ -661,6 +666,12 @@ enum {
   TSI_UNK_NULL,
   TSI_UNK_ARR,
   TSI_UNK_REC,
+  // The seventh, which `unknown_members` does not list: a value of a type the
+  // tag alone cannot name, in a box holding that type's id beside it. The
+  // emitter appends it for a program that has one, and passes -1 here for a
+  // program that has none, so a program that never boxes still narrows against
+  // the six it can reach.
+  TSI_UNK_DESC,
   TSI_UNK__N
 };
 extern uintptr_t tsi_unknown_tag[TSI_UNK__N];
@@ -676,6 +687,11 @@ extern void *tsi_unknown_false;
 extern const TsElemOps *tsi_unknown_ops;
 void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
                            const TsElemOps *ops);
+
+// A value in a described box, tagged as an `unknown`. The box takes the
+// reference the caller was holding, which is the same rule the emitted widening
+// keeps.
+void *tsi_unknown_desc(void *v, int64_t id);
 
 // Two tagged values compared by what their slots hold, each with the table
 // `ty::sum_kinds` wrote for its own type. `nan_eq` picks `SameValueZero`,
@@ -747,7 +763,7 @@ void ts_box_drop(void *p);
   static void table##_dup(void *p) { dup((type *)p); }        \
   static void table##_drop(void *p) { drop((type *)p); }      \
   extern const TsElemOps table;                               \
-  const TsElemOps table = { table##_dup, table##_drop, any, child, 0 }
+  const TsElemOps table = { table##_dup, table##_drop, any, child, 0, -1 }
 
 #define TS_ELEM_OPS_ANY(table, type, dup, drop, any) \
   TS_ELEM_OPS_CHILD(table, type, dup, drop, any, TS_CHILD_NONE)

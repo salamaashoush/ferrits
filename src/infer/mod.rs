@@ -306,6 +306,12 @@ impl Analysis {
             Ty::Class(c) => {
                 self.classes.get(c).is_some_and(|ci| ci.field(name).is_some())
             }
+            // A record's keys are not a layout, so whether one is there is a
+            // question about the value rather than about the type and the
+            // answer here is that it may be. Answering `false` took the record
+            // out of every `in` narrowing over a sum holding one and left
+            // `never`, which the second `in` of a chain then reported.
+            Ty::Dict(_) => true,
             _ => false,
         }
     }

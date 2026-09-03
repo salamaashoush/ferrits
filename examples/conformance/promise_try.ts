@@ -30,10 +30,16 @@ async function main(): Promise<void> {
   // What is thrown need not be an `Error`, and the rejection carries whatever
   // it was: the value travels with its own counting operations exactly as it
   // does through any other throw, which is why the runtime takes the pair
-  // rather than a type. There is no case for it here because a catch binding
-  // is an `Error` in this compiler whichever value arrives, so a program
-  // cannot observe the difference; that is a gap in the type system rather
-  // than in this member.
+  // rather than a type. A catch binding is an `unknown` now, so the difference
+  // is observable; `examples/conformance/thrown_values.ts` is where the whole
+  // of that is held against node.
+  try {
+    await Promise.try((): number => {
+      throw "not an error";
+    });
+  } catch (e) {
+    console.log("value   ", typeof e, e);
+  }
 
   // A callback that already answers a promise has its own returned rather than
   // a second one wrapped round it, so this is a promise of a number and not of

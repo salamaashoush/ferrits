@@ -1724,6 +1724,11 @@ pub fn type_of_name(t: &Ty) -> &'static str {
 /// absent needs no cell and `u === undefined` is a pointer compare. `null` is,
 /// because JavaScript tells the two apart and a program that asks gets the
 /// answer it gives.
+/// How many slots the runtime's `tsi_unknown_tag` has, which is the six below
+/// and the described box. The emitter hands over that many whether or not the
+/// program has one, so the two halves cannot disagree about the length.
+pub const UNKNOWN_SLOTS: usize = 7;
+
 pub fn unknown_members() -> Vec<Ty> {
     vec![
         Ty::Str,

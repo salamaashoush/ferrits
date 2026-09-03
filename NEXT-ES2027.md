@@ -316,6 +316,19 @@ hashed by the slot too. The three places are `===`, a collection's key, and a
 scan by `includes` or `indexOf`. A fourth would be silently wrong, because
 nothing else in the compiler knows a sum's word is not its value.
 
+**A `catch` binding is an `unknown`, and the tag is built where it is caught.**
+An exception travels as the value and its counting operations and carries no
+tag, so the binding used to be typed `Error` whatever arrived and
+`throw "a string"` could not be observed as a string.
+`ts_current_exc_unknown` reads `TsElemOps.any` for the six shapes and
+`TsElemOps.desc` for the seventh, so nothing about the throw changed: a throw
+nobody catches pays nothing, and the runtime raising an error of its own needs
+no boxing at every site that does. Three things fell out of it and each was a
+bug already: `(e as Error).message` read the box as the box rather than as what
+it holds, `"a" in v` narrowed a record out of a sum and left `never`, and a
+class the runtime raises rather than a `throw` names had no described id, so
+`e instanceof AggregateError` was false.
+
 **`Todo` is a feature, not a failure.** Declare the whole surface first,
 including what will not be built this session. A member that refuses by name is
 the contract working; a member nobody declared is the contract broken.

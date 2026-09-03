@@ -330,7 +330,7 @@ impl<'a> Emitter<'a> {
         self.drains_loop = drains_loop(bodies);
         self.sets_exit_code = reaches_helper(bodies, |n| n == "ts_set_exit_code");
         self.builds_unknown = builds_unknown(bodies);
-        self.desc_types = described_types(bodies);
+        self.desc_types = described_types(bodies, self.a);
         let mut m = String::new();
         let _ = writeln!(m, "; ModuleID = '{module_name}'");
         m.push_str(PRELUDE);
@@ -600,10 +600,14 @@ impl<'a> Emitter<'a> {
                 .a
                 .tagged_slots(&ty)
                 .map_or(0, |slots| crate::ty::sum_kinds(&slots));
+            // Which id a described box would carry for this type, for the one
+            // place a tag is built from the operations rather than from the
+            // type: a caught exception, which travels without one.
+            let desc = self.desc_id(&ty);
             let _ = writeln!(
                 m,
                 "@{sym} = internal unnamed_addr constant %TsElemOps \
-                 {{ ptr @{dup}, ptr @{drop}, i32 {any}, i32 {child}, i64 {sum} }}"
+                 {{ ptr @{dup}, ptr @{drop}, i32 {any}, i32 {child}, i64 {sum}, i64 {desc} }}"
             );
         }
 
@@ -1716,10 +1720,18 @@ impl<'a> Emitter<'a> {
         self.unknown_tags_written = true;
         // The whole list, described member included, so the runtime is handed
         // the same numbering the emitted code uses.
+        //
+        // Always `TSI_UNK__N` of them, because the runtime reads that many. The
+        // described box is the one member `unknown_members` does not list and a
+        // program that boxes nothing does not have, and -1 is what says so: a
+        // tag of zero there would file it under `null`'s slot.
         let members = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
         let slots = crate::ty::sum_slots(&members).expect("`unknown` fits in a tagged pointer");
-        let tags: Vec<String> =
+        let mut tags: Vec<String> =
             slots.iter().map(|(_, _, tag)| format!("i32 {tag}")).collect();
+        while tags.len() < crate::ty::UNKNOWN_SLOTS {
+            tags.push("i32 -1".to_string());
+        }
         self.pending_globals.push(format!(
             "{sym} = internal unnamed_addr constant [{} x i32] [{}]\n",
             tags.len(),
@@ -4536,9 +4548,18 @@ impl<'a> Emitter<'a> {
                 // The value's counting operations travel with it, because a
                 // rejected promise hands the same value to every `await` of it
                 // and each one takes ownership.
-                let ops = match value.local() {
-                    Some(l) => self.elem_ops_symbol(&b.ty_of(l).clone()),
-                    None => "null".into(),
+                //
+                // A literal has no local to read the type off, and a `catch`
+                // that binds a name reads the type back out of these to build
+                // its tag: without this, `throw "a string"` arrived with no
+                // operations at all and was caught as a box holding a string
+                // rather than as a string.
+                let ops = match value {
+                    Operand::Const(Const::Str(_)) => self.rt_eops("@ts_elem_str"),
+                    _ => match value.local() {
+                        Some(l) => self.elem_ops_symbol(&b.ty_of(l).clone()),
+                        None => "null".into(),
+                    },
                 };
                 self.rt_used("ts_throw");
                 if let Some(u) = unwind {
@@ -4767,8 +4788,14 @@ fn drains_loop(bodies: &[Body]) -> bool {
 /// to be known before the first one is written. That is what makes the
 /// dispatch a switch the optimiser can see through rather than a table the
 /// runtime walks.
-fn described_types(bodies: &[Body]) -> Vec<Ty> {
-    let mut seen: BTreeSet<Ty> = BTreeSet::new();
+fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
+    // The checker's set as well as the emitted widenings. The two differ over
+    // a value that reaches a box without a `SumNew` writing it, which is what
+    // a caught exception is: it travels as the value and its counting
+    // operations and is boxed in the runtime, where the id has to already
+    // exist. A type in one and not the other costs an arm in three switches
+    // and nothing else.
+    let mut seen: BTreeSet<Ty> = a.described.iter().cloned().collect();
     for body in bodies {
         for blk in &body.blocks {
             for st in &blk.stmts {
@@ -4923,7 +4950,7 @@ pub const PRELUDE: &str = r#"
 ; Each one is declared where it is used rather than listed here, because a
 ; list here drifted from the uses and produced IR naming a symbol the module
 ; had never heard of.
-%TsElemOps = type { ptr, ptr, i32, i32, i64 }
+%TsElemOps = type { ptr, ptr, i32, i32, i64, i64 }
 %TsIface = type { ptr, ptr }
 
 ; The bytes an `ArrayBuffer` owns, and the wasm memory that is one under a

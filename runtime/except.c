@@ -54,6 +54,36 @@ static void exc_cleanup(_Unwind_Reason_Code r, struct _Unwind_Exception *e) {
 
 void *ts_current_exc(void) { return tsi_exc; }
 
+// The same value as an `unknown`, which is what an unannotated `catch` binds.
+//
+// An exception travels as the value and its counting operations and carries no
+// tag: an `unknown` is a word the compiler lays out and the runtime only
+// borrows one. The operations know enough to build it. `any` says which of the
+// six shapes the value is, and for everything else `desc` says which id a box
+// would carry, which is the seventh.
+//
+// It is built here rather than at the `throw` for two reasons. A throw nobody
+// catches then pays nothing, and the runtime throws too: an `Error` it raised
+// on its own would otherwise need the same boxing at every site that raises
+// one. The reference `ts_throw` handed over is the reference the tagged word
+// carries, so the release pass drops it exactly once whichever shape it took.
+void *ts_current_exc_unknown(void) {
+  void *v = tsi_exc;
+  if (!v) return NULL;
+  const TsElemOps *ops = tsi_exc_ops;
+  int slot;
+  switch (ops ? ops->any : TSI_ANY_NONE) {
+    // A rethrow: what was caught as an `unknown` is thrown as one.
+    case TSI_ANY_UNKNOWN: return v;
+    case TSI_ANY_STR: slot = TSI_UNK_STR; break;
+    case TSI_ANY_BOOL: slot = TSI_UNK_BOOL; break;
+    case TSI_ANY_ARR: slot = TSI_UNK_ARR; break;
+    case TSI_ANY_REC: slot = TSI_UNK_REC; break;
+    default: return tsi_unknown_desc(v, ops ? ops->desc : -1);
+  }
+  return tsi_unknown(v, slot);
+}
+
 // The same value, for a handler that does not name it.
 //
 // `catch (e)` gives the reference `ts_throw` handed over to a local, and the

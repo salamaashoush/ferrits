@@ -448,10 +448,26 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
   tsi_unknown_true = true_v;
   tsi_unknown_false = false_v;
   for (int i = 0; i < TSI_UNK__N; i++) {
+    // -1 is a member this program's `unknown` does not have, which is the
+    // described box in a program that never puts anything in one. Taking it
+    // as a tag would file it under zero and take `null`'s slot with it.
+    if (tags[i] < 0) continue;
     tsi_unknown_tag[i] = (uintptr_t)tags[i];
     tsi_unknown_slot[tags[i] & 7] = (unsigned char)i;
   }
   tsi_unknown_ops = ops;
+}
+
+// Sixteen bytes holding the type's id and the value, under the described tag.
+// The same shape the emitter writes for a widening, written here because a
+// caught exception is tagged where it is caught rather than where it was
+// thrown: only the throw site knows the type, and only the catch site knows
+// that anybody wants one.
+void *tsi_unknown_desc(void *v, int64_t id) {
+  void *box = ts_alloc_raw(16, TS_OBJ_PLAIN);
+  memcpy(box, &id, sizeof id);
+  memcpy((char *)box + 8, &v, sizeof v);
+  return tsi_unknown(box, TSI_UNK_DESC);
 }
 
 // A tagged value compared with one of its members, where the member's own

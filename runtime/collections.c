@@ -974,9 +974,9 @@ TS_ELEM_OPS_ANY(ts_elem_rec, TsMap, ts_map_dup, ts_map_drop, TSI_ANY_REC);
 // of them had to be able to say what its slots mean. `dup` and `drop` are
 // still absent, so nothing walks the payload; what the table carries is the
 // one word that makes a read through an `unknown` possible.
-const TsElemOps ts_elem_f64 = { NULL, NULL, TSI_ANY_F64, TS_CHILD_NONE, 0 };
-const TsElemOps ts_elem_int = { NULL, NULL, TSI_ANY_INT, TS_CHILD_NONE, 0 };
-const TsElemOps ts_elem_bool = { NULL, NULL, TSI_ANY_BOOL, TS_CHILD_NONE, 0 };
+const TsElemOps ts_elem_f64 = { NULL, NULL, TSI_ANY_F64, TS_CHILD_NONE, 0, -1 };
+const TsElemOps ts_elem_int = { NULL, NULL, TSI_ANY_INT, TS_CHILD_NONE, 0, -1 };
+const TsElemOps ts_elem_bool = { NULL, NULL, TSI_ANY_BOOL, TS_CHILD_NONE, 0, -1 };
 
 /// Dense snapshot of the live entries, so iteration is a plain array walk.
 ///
