@@ -7215,7 +7215,10 @@ pub fn addon_ty(t: &Ty, own: &HashMap<String, u32>) -> Ty {
 /// `src/api/` uses for one: the alternative is a wrapper that reads a handle
 /// as a shape it is not.
 fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -> Option<String> {
-    fn carries(t: &Ty, shapes: &[crate::infer::Shape]) -> bool {
+    /// `fn_ok` is whether a function of the program's is allowed here, which
+    /// is on the way in and not on the way out: what an addon answers is its
+    /// own function, and there is no closure on this side to make of one.
+    fn carries(t: &Ty, shapes: &[crate::infer::Shape], fn_ok: bool) -> bool {
         // An optional carries when what it wraps does and is pointer-shaped.
         // `undefined` is the null pointer here and `null` a singleton, so
         // there is a value to test for; an optional `number` is a spare NaN
@@ -7224,7 +7227,7 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
         // Every encoding an optional has: a pointer, a boxed value, and the
         // spare NaN a `number` uses. The conversion knows all three.
         if let Ty::Opt(inner, _) = t {
-            return carries(inner, shapes);
+            return carries(inner, shapes, fn_ok);
         }
         match t.inner() {
             Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Str | Ty::StrLit(_)
@@ -7235,10 +7238,23 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
             // interned before anything can name it.
             Ty::Shape(i) => shapes
                 .get(*i as usize)
-                .is_some_and(|s| s.fields.iter().all(|f| carries(&f.ty, shapes))),
+                .is_some_and(|s| s.fields.iter().all(|f| carries(&f.ty, shapes, fn_ok))),
             // An array crosses element by element, in a loop the compiler
             // emits, so it carries exactly when its element does.
-            Ty::Array(e) => carries(e, shapes),
+            Ty::Array(e) => carries(e, shapes, fn_ok),
+            // A function of the program's, which the addon calls back. Every
+            // plugin host wants one, and Node-API's own function carries a
+            // `void *`, so what crosses is the closure and a callback the
+            // emitter wrote for the signature. Neither its parameters nor its
+            // answer may be another function: there is one level of this and
+            // nothing here asked for two.
+            Ty::Fn(f) => {
+                fn_ok
+                    && !f.rest
+                    && f.params.iter().all(|p| carries(p, shapes, false))
+                    && (matches!(f.ret.inner(), Ty::Void | Ty::Undef)
+                        || carries(&f.ret, shapes, false))
+            }
             // Bytes cross without a copy at all: a `Buffer`, a typed array and
             // an `ArrayBuffer` are one `TsArray` on both sides.
             Ty::TypedArray(_) | Ty::ArrayBuffer => true,
@@ -7263,7 +7279,7 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
         return Some("takes a rest parameter, which Node-API has no arity for".into());
     }
     for (i, p) in sig.params.iter().enumerate() {
-        if !carries(p, shapes) {
+        if !carries(p, shapes, true) {
             return Some(format!(
                 "its parameter {} is `{p}`, and what crosses this boundary is a `number`, \
                  a `boolean`, a `string`, bytes, or an object or array of those",
@@ -7275,7 +7291,7 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
     // answer: Node-API gives an addon no way to be handed one, so a parameter
     // saying `Promise<T>` falls through to the sentence above.
     if let Ty::Promise(held) = sig.ret.inner() {
-        if !matches!(held.inner(), Ty::Void | Ty::Undef) && !carries(held, shapes) {
+        if !matches!(held.inner(), Ty::Void | Ty::Undef) && !carries(held, shapes, false) {
             return Some(format!(
                 "it answers `Promise<{held}>`, and what crosses this boundary is a \
                  `number`, a `boolean`, a `string`, bytes, or an object or array of those"
@@ -7283,7 +7299,7 @@ fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -
         }
         return None;
     }
-    if !matches!(sig.ret.inner(), Ty::Void | Ty::Undef) && !carries(&sig.ret, shapes) {
+    if !matches!(sig.ret.inner(), Ty::Void | Ty::Undef) && !carries(&sig.ret, shapes, false) {
         return Some(format!(
             "it answers `{}`, and what crosses this boundary is a `number`, a `boolean`, \
              a `string`, bytes, or an object or array of those",

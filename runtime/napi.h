@@ -279,6 +279,10 @@ typedef struct TsNapiObj {
   // constructor.
   napi_callback cb;
   void *cb_data;
+  // How to let go of `cb_data`, where it is a closure the program handed the
+  // addon rather than a pointer the addon owns. Null for an addon's own
+  // function, which is every one it made itself.
+  void (*cb_drop)(void *);
   // What `napi_wrap` attached, and the finalizer owed for it.
   void *wrapped;
   napi_finalize wrap_finalize;
@@ -383,6 +387,20 @@ void ts_napi_obj_drop(void *obj);
 // and what it answers was allocated here in the first place.
 void *ts_napi_from_bytes(void *arr, int32_t kind);
 void *ts_napi_to_bytes(void *h, int32_t kind, int64_t mark);
+// A function of the program's, as one the addon can call.
+//
+// `thunk` is a `napi_callback` the emitter wrote for this signature, which is
+// where the conversions live, and `closure` is what it calls. Node-API's own
+// function carries a `void *` for exactly this, so what `node:ffi` needed a
+// pool of thunks for is one function here and the data beside it.
+//
+// The closure is held by a count for as long as the addon may call it, which
+// is as long as the handle's object lives: `ops` is how it is let go of.
+void *ts_napi_from_fn(void *thunk, void *closure, const void *ops);
+// What such a thunk reads back out of the call: the closure it was made with,
+// and one argument, which is `undefined` past the end the way node's is.
+void *ts_napi_cb_data(void *info);
+void *ts_napi_cb_arg(void *info, int64_t at);
 // A class the addon defined, constructed: `new C(...)`.
 void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark);
 // What a handle is, as this compiler's `typeof` would answer it.

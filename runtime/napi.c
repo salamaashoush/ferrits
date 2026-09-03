@@ -115,6 +115,7 @@ static TsNapiObj *obj_new(void) {
   o->props = NULL;
   o->cb = NULL;
   o->cb_data = NULL;
+  o->cb_drop = NULL;
   o->elems = NULL;
   o->len = 0;
   o->cap = 0;
@@ -147,6 +148,7 @@ static void obj_drop(TsNapiObj *o) {
     o->weak->v.owns = 0;
     o->weak = NULL;
   }
+  if (o->cb_drop) o->cb_drop(o->cb_data);
   if (o->wrap_finalize) o->wrap_finalize(NULL, o->wrapped, o->wrap_hint);
   // The promise behind `napi_create_promise`, through the pointer that unit
   // wrote rather than by naming it: see `TsNapiObj`.
@@ -558,6 +560,36 @@ void *ts_napi_handle(void *obj) {
   h->p = obj;
   obj_dup(obj);
   return H(h);
+}
+
+// A function of the program's, as one the addon can call. The thunk holds the
+// conversions and the closure is what it calls, which is Node-API's own
+// `data` pointer doing the job `node:ffi` needed a pool of thunks for.
+void *ts_napi_from_fn(void *thunk, void *closure, const void *ops) {
+  const TsElemOps *o = ops;
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_FUNCTION;
+  h->owns = 1;
+  TsNapiObj *fn = obj_new();
+  h->p = fn;
+  fn->cb = (napi_callback)thunk;
+  fn->cb_data = closure;
+  if (o) {
+    // Held for as long as the addon may call it, which is as long as this
+    // object lives. A program's last read of the closure is the call that
+    // makes this handle, so without the count Perceus releases it there.
+    o->dup(closure);
+    fn->cb_drop = o->drop;
+  }
+  return H(h);
+}
+
+void *ts_napi_cb_data(void *info) { return ((CbInfo *)info)->data; }
+
+void *ts_napi_cb_arg(void *info, int64_t at) {
+  CbInfo *i = info;
+  if (at < 0 || at >= i->argc || !i->argv[at]) return H(&undefined_v);
+  return i->argv[at];
 }
 
 void ts_napi_obj_dup(void *obj) { obj_dup(obj); }

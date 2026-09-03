@@ -210,6 +210,10 @@ pub struct Emitter<'a> {
     /// carries, because a settle happens in a turn of the loop and the
     /// wrapper that made the promise has returned by then.
     napi_settles: HashMap<String, usize>,
+    /// One `napi_callback` per signature a function of the program's crosses
+    /// under. Per signature and not per closure, because Node-API's function
+    /// carries a `void *` and what varies between two closures is that.
+    napi_callbacks: HashMap<String, usize>,
     /// The scope a conversion closes on the way out of a throw. `%mark` inside
     /// a wrapper, and whatever local a member read opened its own scope into.
     napi_mark: String,
@@ -251,6 +255,7 @@ impl<'a> Emitter<'a> {
             napi_unwinding: Vec::new(),
             napi_keys: HashMap::default(),
             napi_settles: HashMap::default(),
+            napi_callbacks: HashMap::default(),
             napi_mark: "%mark".to_string(),
             used_rt: BTreeSet::new(),
             drains_loop: true,
@@ -2096,6 +2101,21 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(o, "arr{k}e:");
                 arr
             }
+            // A function of the program's, which is what a plugin host is
+            // handed. Node-API's own function carries a `void *`, so what
+            // crosses is the closure and a callback the emitter wrote for this
+            // signature: one function rather than `node:ffi`'s pool of thunks.
+            Ty::Fn(f) => {
+                let f = (**f).clone();
+                let thunk = self.napi_callback_fn(&f);
+                let ops = self.elem_ops_symbol(ty.inner());
+                self.rt_used("ts_napi_from_fn");
+                napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_from_fn(ptr {thunk}, ptr {v}, ptr {ops})"),
+                )
+            }
             Ty::Shape(shape) => {
                 let shape = *shape;
                 self.rt_used("ts_napi_object");
@@ -2388,6 +2408,115 @@ impl<'a> Emitter<'a> {
         self.unwind_attr_used = true;
         self.pending_globals.push(o);
         format!("@{sym}")
+    }
+
+    /// A function of the program's, as the `napi_callback` an addon calls.
+    ///
+    /// One per signature rather than one per closure. `node:ffi` needed a pool
+    /// of thunks because a C function pointer carries nothing beside it;
+    /// Node-API's function carries a `void *`, so what varies between two
+    /// closures of one signature travels in that and what this holds is the
+    /// conversions, which the signature decides.
+    fn napi_callback_fn(&mut self, sig: &crate::ty::FnTy) -> String {
+        use std::fmt::Write as _;
+        let key = format!("{:?}->{:?}", sig.params, sig.ret);
+        if let Some(n) = self.napi_callbacks.get(&key) {
+            return format!("@ts.napi.cb.{n}");
+        }
+        let n = self.napi_callbacks.len();
+        self.napi_callbacks.insert(key, n);
+        let sym = format!("ts.napi.cb.{n}");
+        let mut o = String::new();
+        let _ = writeln!(o, "\ndefine internal ptr @{sym}(ptr %env, ptr %info) #1 {{");
+        let _ = writeln!(o, "entry:");
+        self.rt_used("ts_napi_scope_open");
+        self.rt_used("ts_napi_cb_data");
+        self.rt_used("ts_napi_cb_arg");
+        // The mark is the top of the arena and not a scope of its own. The
+        // handles this makes are the addon's, in the scope it called from, and
+        // closing here would release the answer along with them; what the mark
+        // is for is the other path, where a conversion that refuses closes
+        // back to it before it throws.
+        let _ = writeln!(o, "  %mark = call i64 @ts_napi_scope_open()");
+        let _ = writeln!(o, "  %clo = call ptr @ts_napi_cb_data(ptr %info)");
+        let _ = writeln!(o, "  %code = load ptr, ptr %clo");
+        let _ =
+            writeln!(o, "  %ep = getelementptr inbounds %TsClosure, ptr %clo, i32 0, i32 1");
+        let _ = writeln!(o, "  %cenv = load ptr, ptr %ep");
+        let outer = std::mem::replace(&mut self.napi_mark, "%mark".to_string());
+        let mut t = 0usize;
+        // A closure's ABI holds every number as a double, so the conversions
+        // ask for that and nothing is widened at the call.
+        let mut parts = vec!["ptr %cenv".to_string()];
+        let mut owned: Vec<(String, Ty)> = Vec::new();
+        for (i, p) in sig.params.iter().enumerate() {
+            let h = napi_tmp(
+                &mut o,
+                &mut t,
+                format!("call ptr @ts_napi_cb_arg(ptr %info, i64 {i})"),
+            );
+            let v = self.napi_from(&mut o, &mut t, &h, p, Repr::F64);
+            parts.push(format!("{} {v}", p.ll_repr(Repr::F64)));
+            owned.push((v, p.clone()));
+        }
+        let void = matches!(sig.ret.inner(), Ty::Void | Ty::Undef);
+        let ret_ll = if void {
+            "void"
+        } else if sig.ret.is_num() {
+            "double"
+        } else {
+            sig.ret.ll_ret()
+        };
+        let answer = if void {
+            let _ = writeln!(o, "  call void %code({})", parts.join(", "));
+            None
+        } else {
+            t += 1;
+            let r = format!("%t{t}");
+            let _ = writeln!(o, "  {r} = call {ret_ll} %code({})", parts.join(", "));
+            Some(r)
+        };
+        let out = match &answer {
+            Some(r) => self.napi_into(&mut o, &mut t, r, &sig.ret, Repr::F64),
+            None => {
+                self.rt_used("ts_napi_undefined");
+                napi_tmp(&mut o, &mut t, "call ptr @ts_napi_undefined()".into())
+            }
+        };
+        // What the conversions took, given back. A closure neither owns its
+        // arguments nor keeps its answer once the handle has taken its own
+        // count, which is `ffi_thunk`'s rule and for the same reason: without
+        // it a string argument leaked one reference per call.
+        if let Some(r) = &answer {
+            self.napi_thunk_release(&mut o, &mut t, r, &sig.ret);
+        }
+        for (v, ty) in &owned {
+            self.napi_thunk_release(&mut o, &mut t, v, ty);
+        }
+        self.napi_mark = outer;
+        let _ = writeln!(o, "  ret ptr {out}\n}}\n");
+        self.unwind_attr_used = true;
+        self.pending_globals.push(o);
+        format!("@{sym}")
+    }
+
+    /// One release, written into a buffer that is not the current body.
+    ///
+    /// `emit_release` is the only place that knows how to let go of a value of
+    /// any type, layouts and hierarchies included, and it writes into
+    /// `self.body`. A thunk has no body: it is IR the emitter wrote directly,
+    /// so the buffer and the temporary counter are lent to it and taken back.
+    fn napi_thunk_release(&mut self, o: &mut String, t: &mut usize, v: &str, ty: &Ty) {
+        let body = std::mem::take(&mut self.body);
+        let tmp = self.tmp;
+        let invoke = self.invoke.take();
+        self.tmp = *t as u32;
+        self.emit_release(v, ty);
+        *t = self.tmp as usize;
+        self.tmp = tmp;
+        self.invoke = invoke;
+        let written = std::mem::replace(&mut self.body, body);
+        o.push_str(&written);
     }
 
     /// A field name as the constant the runtime reads it from, once per name.

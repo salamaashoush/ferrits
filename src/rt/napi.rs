@@ -63,6 +63,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_napi_obj_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_napi_from_bytes", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_napi_to_bytes", "ptr", &["ptr", "i32", "i64"], Flag::NONE),
+    // A function of the program's, as one the addon can call. The thunk is
+    // written by the emitter and the closure travels in Node-API's own `data`
+    // pointer, so there is one of these rather than a pool.
+    rt("ts_napi_from_fn", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_napi_cb_data", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_cb_arg", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
     // The asynchronous half, which is `runtime/napi_async.c` and marked LOOP
     // because that file owns the loop: a promise an addon settles is settled
     // in a turn like any other. The conversion is a function the emitter

@@ -2,7 +2,7 @@
 import { createRequire } from "node:module";
 const {
   add, shout, isEven, note, boom, describe, words, total, Rect,
-  soon, greet, sized, nope, slowly,
+  soon, greet, sized, nope, slowly, twice, tag,
 } =
   createRequire(import.meta.url)(
   process.argv[2],
@@ -30,8 +30,8 @@ const box = new Rect(3, 4);
 console.log(box.area, box.label);
 console.log(box.scaled(2.5), box.nameOf("box"));
 
-const twice = await soon(21);
-console.log(twice);
+const doubled = await soon(21);
+console.log(doubled);
 console.log(await greet("addon"));
 const sq = await sized(3);
 console.log(sq.area, sq.summary, sq.square);
@@ -41,3 +41,6 @@ try {
   console.log("rejected:", e.message);
 }
 console.log(await slowly(1.5));
+console.log(twice(5, (x) => x + 1));
+const suffix = "!";
+console.log(tag("box", (x) => x.toUpperCase() + suffix));

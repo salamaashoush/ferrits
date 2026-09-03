@@ -241,6 +241,42 @@ static napi_value nope(napi_env env, napi_callback_info info) {
   return p;
 }
 
+// A function of the program's, called back. Every plugin host does this, and
+// what it is here is a `napi_value` whose callback the compiler wrote and
+// whose `data` is the closure.
+static napi_value twice(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value argv[2];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double n = 0;
+  napi_get_value_double(env, argv[0], &n);
+  napi_value arg, undef, out = NULL;
+  napi_create_double(env, n, &arg);
+  napi_get_undefined(env, &undef);
+  napi_call_function(env, undef, argv[1], 1, &arg, &out);
+  double got = 0;
+  napi_get_value_double(env, out, &got);
+  napi_value r;
+  napi_create_double(env, got * 2, &r);
+  return r;
+}
+
+// The same with strings both ways, so what the callback takes and answers goes
+// through the counted conversions rather than the plain ones.
+static napi_value tag(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value argv[2];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  napi_value undef, out = NULL;
+  napi_get_undefined(env, &undef);
+  napi_call_function(env, undef, argv[1], 1, &argv[0], &out);
+  char buf[192]; size_t n = 0;
+  napi_get_value_string_utf8(env, out, buf, sizeof buf, &n);
+  char msg[224];
+  snprintf(msg, sizeof msg, "<%s>", buf);
+  napi_value r;
+  napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &r);
+  return r;
+}
+
 // The other shape a promise comes back on: work handed to a pool thread and a
 // completion on the loop's, which is what every napi-rs `async fn` with
 // something to wait for compiles to.
@@ -313,6 +349,10 @@ NAPI_MODULE_INIT() {
   napi_set_named_property(env, exports, "nope", f);
   napi_create_function(env, "slowly", NAPI_AUTO_LENGTH, slowly, NULL, &f);
   napi_set_named_property(env, exports, "slowly", f);
+  napi_create_function(env, "twice", NAPI_AUTO_LENGTH, twice, NULL, &f);
+  napi_set_named_property(env, exports, "twice", f);
+  napi_create_function(env, "tag", NAPI_AUTO_LENGTH, tag, NULL, &f);
+  napi_set_named_property(env, exports, "tag", f);
 
   napi_property_descriptor members[] = {
     { "area", NULL, NULL, rect_area, NULL, NULL, napi_default, NULL },
