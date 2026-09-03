@@ -744,7 +744,7 @@ impl<'a> Builder<'a> {
     /// costs and in the order they are given, so `unknown` and the `object`
     /// beside it hand their box different numbers. A test written with one
     /// answers false for every value of the other.
-    fn desc_tag(&self, of: &Ty) -> u8 {
+    pub(in crate::build) fn desc_tag(&self, of: &Ty) -> u8 {
         self.a.slot_of(of, &Ty::Described).map_or(0, |(_, t)| t)
     }
 

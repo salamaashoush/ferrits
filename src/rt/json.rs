@@ -8,6 +8,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // which is why there is no `ts_json_stringify(value)` to be found.
     rt("ts_json_begin", "ptr", &["double", "ptr"], Flag::NOUNWIND),
     rt("ts_json_str", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A raw value's text, written out as it stands: no quoting and no reading
+    // of it as a number, which is the whole of what `JSON.rawJSON` is for.
+    rt("ts_json_raw", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    // The same value on the way in, which is where the text is checked: an
+    // object, an array or anything with whitespace round it is a `SyntaxError`
+    // naming itself, so it can throw.
+    rt("ts_json_raw_new", "ptr", &["ptr"], Flag::NONE),
     rt("ts_json_num", "void", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_json_bool", "void", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_json_null", "void", &["ptr"], Flag::NOUNWIND),

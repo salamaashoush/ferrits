@@ -1298,6 +1298,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::TextDecoderStream
         | Ty::TextEncoderStream
         | Ty::Url
+        | Ty::RawJson
         | Ty::SearchParams
         | Ty::Group(_)
         | Ty::Tuple(_) => true,

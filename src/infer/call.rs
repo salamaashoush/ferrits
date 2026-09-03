@@ -196,7 +196,7 @@ impl<'a> Infer<'a> {
     fn json_unwritable(&self, t: &Ty, seen: &mut Vec<u32>) -> Option<String> {
         match t.inner() {
             Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)
-            | Ty::Null | Ty::TypedArray(_) => None,
+            | Ty::Null | Ty::TypedArray(_) | Ty::RawJson => None,
             Ty::Array(e) => self.json_unwritable(e, seen),
             Ty::Tuple(es) => es.iter().find_map(|e| self.json_unwritable(e, seen)),
             Ty::Shape(i) => {

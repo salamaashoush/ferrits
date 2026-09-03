@@ -69,13 +69,12 @@ ES2026    13 of 16 built
 ES2027     1 of 258 built
 ```
 
-**Five of the seven ES2026 proposals are finished**: `Math.sumPrecise`,
-`Error.isError`, all six base64 and hex members, both upsert pairs, and
-`Iterator.concat`. What is left is `Array.fromAsync` and JSON source text
-access, and both are declared and refused by name rather than absent. Neither
-is a lowering away: `fromAsync` drains an async iterable into a promise, which
-is a state machine of its own, and `rawJSON` is branded, so `stringify` telling
-it from an object with a `rawJSON` property is a builtin type and its five arms.
+**Six of the seven ES2026 proposals are finished**: `Math.sumPrecise`,
+`Error.isError`, all six base64 and hex members, both upsert pairs,
+`Iterator.concat`, and JSON source text access. What is left is
+`Array.fromAsync`, which is declared and refused by name rather than absent and
+is not a lowering away: it drains an async iterable into a promise, which is a
+state machine of its own.
 
 **Three of the ES2027 four are finished**: `Atomics.pause`, which is the only
 member of that surface needing no threads, Explicit Resource Management, which
@@ -185,11 +184,22 @@ tsc 7.0.2 has the member, so `examples/conformance/iterator_zip.ts` compares
 against bun alone and declares `TS2339`, which is the shape `sum_precise.ts`
 already has.
 
-**4. JSON source text access.** The one that touches the JSON path rather than
-adding a member. `rawJSON` answers a branded value that `stringify` writes out
-verbatim, and the brand is a builtin type with the five arms `CLAUDE.md` sets
-out. The reviver's third argument carries `source` and waits on the reviver,
-which `src/api/json.rs` already refuses by name.
+**4. JSON source text access, which is built.** `JSON.rawJSON` answers text
+`stringify` writes out as it stands, which is how a program round-trips a
+number too large for a double without losing digits, and `JSON.isRawJSON`
+tests for one.
+
+The brand turned out to cost nothing at run time. The specification puts a
+hidden slot on an object so that `stringify` can tell one from an ordinary
+object with a `rawJSON` property; here `Ty::RawJson` says it, so the value is
+the string it was given and the distinction is the type's. `isRawJSON` then
+folds for everything the checker can name, and an `unknown` is the one shape
+that cannot be, where the described box carries the id instead. What the member
+does do at run time is check its text: an object, an array, whitespace or a
+number the grammar does not admit is a `SyntaxError` naming itself.
+
+The reviver's third argument, which carries `source`, is the other half of the
+same proposal and waits on the reviver, which `src/api/json.rs` refuses by name.
 
 **5. Temporal.** 243 members, of which the statics are declared. Build in the
 order real programs reach for it: `Temporal.Now`, `Instant`, `PlainDate`,

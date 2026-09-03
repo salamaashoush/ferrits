@@ -3289,6 +3289,11 @@ impl<'a> Infer<'a> {
                 // and what Hono's routers pass around.
                 "RegExp" => return Ty::RegExp,
                 "URL" => return Ty::Url,
+                // `tsc` spells it as an interface with a `rawJSON` property,
+                // which is the specification's brand written down. Here the
+                // type is the brand, so what a program can do with the name is
+                // hold one in an annotation.
+                "RawJSON" => return Ty::RawJson,
                 "URLSearchParams" => return Ty::SearchParams,
                 "Headers" => return Ty::Headers,
                 "Blob" => return Ty::Blob,

@@ -36,18 +36,22 @@ members! {
         // document parsed as if it were not there is a divergence.
         opt1 parse(Str, (Fn(Str, Unknown) -> Unknown)) -> Unknown =
             Lower::Custom(crate::build::lower::json::parse);
-        // ES2026's JSON.parse source text access. `rawJSON` answers a value
+        // ES2026's JSON.parse source text access. `rawJSON` answers text
         // `stringify` writes out verbatim, which is how a program round-trips
-        // a number too large for a double without losing digits, and
-        // `isRawJSON` tests for one.
+        // a number too large for a double without losing digits.
         //
-        // Both wait on a type rather than on a lowering. What `rawJSON`
-        // answers is branded: `stringify` has to tell it from an ordinary
-        // object with a `rawJSON` property, and a brand here is a builtin type
-        // and its five arms. The reviver's third argument, which carries
-        // `source`, is the other half of the same proposal and waits on the
-        // reviver itself, refused by name above.
-        fn rawJSON(Str) -> _ = Lower::Todo;
-        fn isRawJSON(_) -> Bool = Lower::Todo;
+        // The brand is `Ty::RawJson` and nothing at run time: the
+        // specification puts a hidden slot on an object so that `stringify`
+        // can tell one from an ordinary object with a `rawJSON` property, and
+        // here the type says it. What a program can see is the same either
+        // way, which is what `examples/conformance/json_raw.ts` holds.
+        //
+        // The reviver's third argument, which carries `source`, is the other
+        // half of the same proposal and waits on the reviver itself, refused
+        // by name above.
+        fn rawJSON(Str) -> RawJson = Lower::Rt("ts_json_raw_new", &[At(0)]);
+        // Any type at all, so the answer comes from which one rather than from
+        // a signature: `Array.isArray` is here for the same reason.
+        fn isRawJSON(_) -> Bool = Lower::Custom(crate::build::lower::json::is_raw);
     }
 }

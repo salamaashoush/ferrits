@@ -572,6 +572,18 @@ pub enum Ty {
     /// `Socket` and `Listener` are.
     Url,
     SearchParams,
+    /// What `JSON.rawJSON` answers: text `stringify` writes out verbatim,
+    /// which is how a program round-trips a number too large for a double
+    /// without losing digits.
+    ///
+    /// A `TsString` at run time and its own type here, which is the whole of
+    /// what the brand is. The specification's brand is a hidden slot on an
+    /// object so that `stringify` can tell one from an ordinary object with a
+    /// `rawJSON` property; here the type says it, so nothing is stored and the
+    /// distinction costs nothing. What a program can see either way is the
+    /// same: `typeof` answers `object`, `JSON.isRawJSON` answers true, and
+    /// `stringify` writes the text rather than quoting it.
+    RawJson,
     /// `T` or a promise of it, which is what a handler may answer.
     ///
     /// It exists only in `src/api/`, as the return of a callback the table
@@ -1191,6 +1203,7 @@ impl Ty {
             | Ty::TypedArray(_)
             | Ty::ArrayBuffer
             | Ty::DataView
+            | Ty::RawJson
             | Ty::Class(_)
             | Ty::Shape(_)
             | Ty::Iface(_)
@@ -1402,6 +1415,7 @@ impl std::fmt::Display for Ty {
             Ty::TextDecoderStream => f.write_str("TextDecoderStream"),
             Ty::TextEncoderStream => f.write_str("TextEncoderStream"),
             Ty::Url => f.write_str("URL"),
+            Ty::RawJson => f.write_str("RawJSON"),
             Ty::SearchParams => f.write_str("URLSearchParams"),
             Ty::Headers => f.write_str("Headers"),
             Ty::TextDecoder => f.write_str("TextDecoder"),
@@ -1585,6 +1599,11 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::Url, Some("URL.prototype"), ("ts_url_dup", "ts_url_drop"), "@ts_elem_url"),
+    // A string at run time, so a string's counting and a string's element
+    // operations. The surface is `None`: what the specification puts on one is
+    // a hidden slot and a `rawJSON` property nobody may read, and neither is a
+    // member a program calls.
+    b(Ty::RawJson, None, ("ts_str_dup", "ts_str_drop"), "@ts_elem_str"),
     b(Ty::SearchParams, Some("URLSearchParams.prototype"), ("ts_params_dup", "ts_params_drop"), "@ts_elem_params"),
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     b(Ty::Signal, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),

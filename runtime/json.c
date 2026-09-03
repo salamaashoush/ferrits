@@ -268,6 +268,103 @@ static void write_bytes(Json *j, const char *p, size_t n) {
   write_escaped_slow(j, p, n, plain);
 }
 
+// The JSON grammar's digit, which is ASCII and not the locale's.
+static int raw_digit(char c) { return c >= '0' && c <= '9'; }
+
+// Whether these bytes are one primitive JSON value with nothing around them.
+//
+// Not the reader, because the reader answers an `unknown` and building one
+// needs the encoding the emitter hands over, which a program calling this need
+// never have done. What is being checked is smaller anyway: an object and an
+// array are refused by the member's own rule, so what is left is `null`, the
+// two booleans, a number and a string.
+static int raw_primitive(const char *p, int64_t n) {
+  if (n <= 0) return 0;
+  int64_t i = 0;
+  if (n == 4 && memcmp(p, "null", 4) == 0) return 1;
+  if (n == 4 && memcmp(p, "true", 4) == 0) return 1;
+  if (n == 5 && memcmp(p, "false", 5) == 0) return 1;
+  if (p[0] == '"') {
+    i = 1;
+    while (i < n && p[i] != '"') {
+      unsigned char c = (unsigned char)p[i];
+      if (c < 0x20) return 0;
+      if (c == '\\') {
+        if (i + 1 >= n) return 0;
+        char e = p[i + 1];
+        if (e == 'u') {
+          if (i + 5 >= n) return 0;
+          for (int k = 2; k < 6; k++) {
+            char h = p[i + k];
+            int ok = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f')
+                     || (h >= 'A' && h <= 'F');
+            if (!ok) return 0;
+          }
+          i += 6;
+          continue;
+        }
+        if (!strchr("\"\\/bfnrt", e)) return 0;
+        i += 2;
+        continue;
+      }
+      i++;
+    }
+    return i == n - 1 && p[i] == '"';
+  }
+  // A number, in the grammar the standard gives: an optional sign, an integer
+  // part with no leading zero, and an optional fraction and exponent.
+  if (p[i] == '-') i++;
+  if (i >= n || !raw_digit(p[i])) return 0;
+  if (p[i] == '0') {
+    i++;
+  } else {
+    while (i < n && raw_digit(p[i])) i++;
+  }
+  if (i < n && p[i] == '.') {
+    i++;
+    if (i >= n || !raw_digit(p[i])) return 0;
+    while (i < n && raw_digit(p[i])) i++;
+  }
+  if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+    i++;
+    if (i < n && (p[i] == '+' || p[i] == '-')) i++;
+    if (i >= n || !raw_digit(p[i])) return 0;
+    while (i < n && raw_digit(p[i])) i++;
+  }
+  return i == n;
+}
+
+// `JSON.rawJSON(text)`, whose whole job is the check: what comes back is the
+// string itself, the brand being `Ty::RawJson` and nothing at run time.
+//
+// The specification takes only a primitive JSON value here, so an object or an
+// array is a `SyntaxError` and so is anything with leading or trailing
+// whitespace. That is not a narrowing of what the reader accepts, it is the
+// member's own rule, and a program that writes `JSON.rawJSON("{}")` is told
+// rather than handed a document that round-trips wrongly.
+TsString *ts_json_raw_new(TsString *s) {
+  int64_t n = s ? s->len : 0;
+  const char *p = s ? tsi_bytes(s) : "";
+  if (!raw_primitive(p, n)) {
+    tsi_throw_named("SyntaxError", "Invalid value in JSON.rawJSON");
+  }
+  ts_str_dup(s);
+  return s;
+}
+
+// The text as it stands, which is what makes a raw value raw: no quoting, no
+// escaping and no reading of it as a number.
+void ts_json_raw(void *w, TsString *s) {
+  Json *j = w;
+  if (!s) return;
+  size_t n = (size_t)s->len;
+  char *o = reserve(j, sep_room(j) + n);
+  o = sep_at(j, o);
+  memcpy(o, tsi_bytes(s), n);
+  j->b.len = (size_t)(o - j->b.data) + n;
+  j->ascii &= s->u16len == s->len;
+}
+
 void ts_json_str(void *w, TsString *s) {
   Json *j = w;
   if (!s) {

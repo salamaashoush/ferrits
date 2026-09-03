@@ -110,6 +110,12 @@ impl<'a> Builder<'a> {
             Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
                 self.rt_call("ts_json_str", vec![w.clone(), v], Ty::Void, Repr::Int)
             }
+            // The text as it stands, which is the whole of what `rawJSON` is
+            // for: a number too large for a double keeps its digits because
+            // nothing here reads it as one.
+            Ty::RawJson => {
+                self.rt_call("ts_json_raw", vec![w.clone(), v], Ty::Void, Repr::Int)
+            }
             Ty::Null => self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int),
             // An array of scalars goes over whole: the runtime writes the
             // open, every element and the close with one reservation, which is
@@ -614,6 +620,27 @@ pub fn stringify<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// is a walk back over the tree with a dynamic call in it; answering it wrongly
 /// would be a divergence, so a program that writes one is told which argument
 /// is missing rather than having it ignored.
+/// `JSON.isRawJSON(x)`.
+///
+/// The brand is the type, so for everything the checker can name this folds:
+/// a `RawJSON` is one and nothing else is. An `unknown` is the one shape that
+/// cannot be answered here, the value having crossed a boundary, and there the
+/// described box carries the id that says which type went in.
+pub fn is_raw<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+    };
+    let (rv, at, r) = b.expr(e)?;
+    let v = b.materialise(rv, at.clone(), r);
+    if at.inner() == &Ty::Unknown {
+        let tag = b.desc_tag(&Ty::Unknown);
+        let ask = crate::mir::DescAsk::Builtin(Ty::RawJson);
+        return Ok((RValue::DescIs { value: v, ask, tag }, Ty::Bool, Repr::Int));
+    }
+    let answer = at.inner() == &Ty::RawJson;
+    Ok((RValue::Use(Operand::Const(Const::Bool(answer))), Ty::Bool, Repr::Int))
+}
+
 pub fn parse<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     if let Some(second) = cx.call.arguments.get(1) {
         return err(

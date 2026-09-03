@@ -59,6 +59,10 @@ void ts_json_arr_open(void *w);
 void ts_json_arr_close(void *w);
 
 TsString *ts_json_end(void *w);
+// `JSON.rawJSON`, which checks its text and hands it back, and the write that
+// puts one out as it stands.
+TsString *ts_json_raw_new(TsString *s);
+void ts_json_raw(void *w, TsString *s);
 
 // `JSON.parse`, which is the half no layout can be known for: what comes back
 // is an `unknown`, the six shapes `ty::unknown_members` names under the tags
