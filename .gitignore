@@ -47,3 +47,9 @@ benchmarks/**
 # Scratch programs a session writes to ask the compiler a question. `git add -A`
 # swept three of them into a commit, which is what this line is for.
 /.p/
+
+# The same for a spike: `scratchpad/spike-icu` is a Rust crate built to weigh
+# an archive and `scratchpad/cmp-icu` one built to diff ICU4X against node.
+# What they measured belongs in `NEXT-ICU.md`; the crates themselves are a
+# question that has been answered.
+/scratchpad/
