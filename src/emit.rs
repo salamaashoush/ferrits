@@ -1849,6 +1849,31 @@ impl<'a> Emitter<'a> {
         r: Repr,
     ) -> String {
         use std::fmt::Write as _;
+        // An absent value is a handle for `undefined`, which is what node gives
+        // an omitted argument. `undefined` is the null pointer here and `null`
+        // is a singleton this module emits, so the test is against whichever
+        // of the two the type admits.
+        if let Ty::Opt(inner, n) = ty {
+            self.rt_used("ts_napi_undefined");
+            let absent = napi_absent_test(o, t, v, *n);
+            *t += 1;
+            let k = *t;
+            let _ = writeln!(o, "  br i1 {absent}, label %opt{k}a, label %opt{k}v");
+            let _ = writeln!(o, "opt{k}a:");
+            let u = napi_tmp(o, t, "call ptr @ts_napi_undefined()".into());
+            let _ = writeln!(o, "  br label %opt{k}j");
+            let _ = writeln!(o, "opt{k}v:");
+            let h = self.napi_into(o, t, v, inner, r);
+            let _ = writeln!(o, "  br label %opt{k}j");
+            let _ = writeln!(o, "opt{k}j:");
+            *t += 1;
+            let joined = format!("%t{t}");
+            let _ = writeln!(
+                o,
+                "  {joined} = phi ptr [ {u}, %opt{k}a ], [ {h}, %opt{k}v ]"
+            );
+            return joined;
+        }
         match ty.inner() {
             Ty::Num | Ty::NumSet(_) => {
                 let d = if r == Repr::Int {
@@ -1910,6 +1935,31 @@ impl<'a> Emitter<'a> {
         r: Repr,
     ) -> String {
         use std::fmt::Write as _;
+        // The other direction: `undefined` and `null` from the addon become
+        // whichever of the two the type admits, and anything else is the
+        // inner conversion.
+        if let Ty::Opt(inner, n) = ty {
+            self.rt_used("ts_napi_typeof");
+            let tag = napi_tmp(o, t, format!("call i32 @ts_napi_typeof(ptr {v})"));
+            let lo = napi_tmp(o, t, format!("icmp ule i32 {tag}, 1"));
+            *t += 1;
+            let k = *t;
+            let _ = writeln!(o, "  br i1 {lo}, label %opt{k}a, label %opt{k}v");
+            let _ = writeln!(o, "opt{k}a:");
+            let _ = writeln!(o, "  br label %opt{k}j");
+            let _ = writeln!(o, "opt{k}v:");
+            let h = self.napi_from(o, t, v, inner, r);
+            let _ = writeln!(o, "  br label %opt{k}j");
+            let _ = writeln!(o, "opt{k}j:");
+            *t += 1;
+            let joined = format!("%t{t}");
+            let absent = if n.undef { "null" } else { NULL_VALUE };
+            let _ = writeln!(
+                o,
+                "  {joined} = phi ptr [ {absent}, %opt{k}a ], [ {h}, %opt{k}v ]"
+            );
+            return joined;
+        }
         match ty.inner() {
             Ty::Num | Ty::NumSet(_) => {
                 self.rt_used("ts_napi_to_number");
@@ -5568,6 +5618,20 @@ pub fn str_hash(bytes: &[u8]) -> u32 {
     let h = mumfold(h ^ S0, n as u64);
     let out = (h ^ (h >> 32)) as u32;
     if out == 0 { 1 } else { out }
+}
+
+/// Whether a pointer-shaped optional is absent, by whichever of the two
+/// absences its type admits.
+fn napi_absent_test(o: &mut String, t: &mut usize, v: &str, n: crate::ty::Nullish) -> String {
+    let mut acc: Option<String> = None;
+    for what in [n.undef.then_some("null"), n.null.then_some(NULL_VALUE)].into_iter().flatten() {
+        let one = napi_tmp(o, t, format!("icmp eq ptr {v}, {what}"));
+        acc = Some(match acc {
+            None => one,
+            Some(prev) => napi_tmp(o, t, format!("or i1 {prev}, {one}")),
+        });
+    }
+    acc.expect("an optional admits at least one absence")
 }
 
 /// One numbered temporary in a wrapper, which is written out of a walk rather

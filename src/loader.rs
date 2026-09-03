@@ -1735,6 +1735,17 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         self.out.push((spec, it.source.span));
     }
 
+    /// `import("pkg").Name` in a type position, which is how a generated
+    /// declaration file names a type it did not import at the top.
+    ///
+    /// A type-only edge: nothing runs on the way and nothing is evaluated, so
+    /// it is not in `values` and imposes no order on the bodies. It is still a
+    /// dependency, because the name on the right is resolved in that file.
+    fn visit_ts_import_type(&mut self, it: &TSImportType<'a>) {
+        self.out.push((it.source.value.to_string(), it.source.span));
+        walk::walk_ts_import_type(self, it);
+    }
+
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
         match &it.source {
             Expression::StringLiteral(s) => {

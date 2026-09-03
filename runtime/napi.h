@@ -13,6 +13,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <uchar.h>
 
 typedef struct napi_env__ *napi_env;
 typedef struct napi_env__ *node_api_basic_env;
@@ -23,6 +24,10 @@ typedef struct napi_escapable_handle_scope__ *napi_escapable_handle_scope;
 typedef struct napi_callback_info__ *napi_callback_info;
 typedef struct napi_deferred__ *napi_deferred;
 typedef struct napi_threadsafe_function__ *napi_threadsafe_function;
+typedef struct napi_async_work__ *napi_async_work;
+typedef struct napi_async_context__ *napi_async_context;
+typedef struct napi_callback_scope__ *napi_callback_scope;
+typedef struct napi_async_cleanup_hook_handle__ *napi_async_cleanup_hook_handle;
 
 typedef enum {
   napi_default = 0,
@@ -78,6 +83,11 @@ typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
 typedef void (*napi_finalize)(napi_env, void *data, void *hint);
 typedef napi_value (*napi_addon_register_func)(napi_env, napi_value);
 typedef void (*napi_cleanup_hook)(void *arg);
+typedef napi_finalize node_api_basic_finalize;
+typedef void (*node_api_noenv_finalize)(void *data, void *hint);
+typedef void (*napi_async_execute_callback)(napi_env, void *data);
+typedef void (*napi_async_complete_callback)(napi_env, napi_status, void *data);
+typedef void (*napi_async_cleanup_hook)(napi_async_cleanup_hook_handle, void *);
 
 typedef struct {
   const char *utf8name;
@@ -89,6 +99,52 @@ typedef struct {
   napi_property_attributes attributes;
   void *data;
 } napi_property_descriptor;
+
+typedef enum {
+  napi_int8_array,
+  napi_uint8_array,
+  napi_uint8_clamped_array,
+  napi_int16_array,
+  napi_uint16_array,
+  napi_int32_array,
+  napi_uint32_array,
+  napi_float32_array,
+  napi_float64_array,
+  napi_bigint64_array,
+  napi_biguint64_array,
+  napi_float16_array,
+} napi_typedarray_type;
+
+typedef enum {
+  napi_key_include_prototypes,
+  napi_key_own_only,
+} napi_key_collection_mode;
+
+typedef enum {
+  napi_key_all_properties = 0,
+  napi_key_writable = 1,
+  napi_key_enumerable = 1 << 1,
+  napi_key_configurable = 1 << 2,
+  napi_key_skip_strings = 1 << 3,
+  napi_key_skip_symbols = 1 << 4,
+} napi_key_filter;
+
+typedef enum {
+  napi_key_keep_numbers,
+  napi_key_numbers_to_strings,
+} napi_key_conversion;
+
+typedef struct {
+  uint64_t lower;
+  uint64_t upper;
+} napi_type_tag;
+
+typedef struct {
+  uint32_t major;
+  uint32_t minor;
+  uint32_t patch;
+  const char *release;
+} napi_node_version;
 
 typedef struct {
   const char *error_message;
@@ -108,6 +164,15 @@ typedef struct napi_module {
 } napi_module;
 
 #define NAPI_AUTO_LENGTH SIZE_MAX
+
+// `napi_fatal_error` never comes back, which is part of its ABI rather than a
+// hint: node aborts the process there.
+#define NAPI_NO_RETURN [[noreturn]]
+
+// The loop handle `napi_get_uv_event_loop` answers. Named here so the
+// declaration is complete: this compiler has no libuv, so nothing behind the
+// name exists and no addon in the corpus asks for one.
+struct uv_loop_s;
 
 // ------------------------------------------------------- this side of it
 

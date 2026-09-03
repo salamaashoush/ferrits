@@ -961,6 +961,84 @@ napi_status napi_remove_env_cleanup_hook(node_api_basic_env e,
   return napi_ok;
 }
 
+// ------------------------------------------------ threadsafe functions
+
+// A threadsafe function is a queue onto an event loop, and this compiler's
+// loop is not node's. What is here is the half a registration needs and no
+// more: napi-rs creates one for any module with an async export whether or not
+// a program ever uses it, so refusing at the create would refuse every addon
+// that has one. A call through it is where this stops, by name.
+typedef struct Tsfn {
+  napi_value fn;
+  void *context;
+  napi_finalize finalize;
+  void *finalize_data;
+  uint32_t refs;
+} Tsfn;
+
+napi_status napi_create_threadsafe_function(
+    napi_env e, napi_value fn, napi_value resource, napi_value name,
+    size_t queue, size_t threads, void *finalize_data, napi_finalize finalize,
+    void *context, void *call_js, napi_threadsafe_function *r) {
+  (void)e; (void)resource; (void)name; (void)queue; (void)threads; (void)call_js;
+  Tsfn *t = ts_alloc((int64_t)sizeof *t);
+  t->fn = fn;
+  t->context = context;
+  t->finalize = finalize;
+  t->finalize_data = finalize_data;
+  t->refs = 1;
+  *r = (napi_threadsafe_function)t;
+  return napi_ok;
+}
+
+napi_status napi_get_threadsafe_function_context(napi_threadsafe_function f,
+                                                 void **r) {
+  *r = ((Tsfn *)f)->context;
+  return napi_ok;
+}
+
+napi_status napi_ref_threadsafe_function(node_api_basic_env e,
+                                         napi_threadsafe_function f) {
+  (void)e;
+  ((Tsfn *)f)->refs++;
+  return napi_ok;
+}
+
+napi_status napi_unref_threadsafe_function(node_api_basic_env e,
+                                           napi_threadsafe_function f) {
+  (void)e;
+  Tsfn *t = (Tsfn *)f;
+  if (t->refs) t->refs--;
+  return napi_ok;
+}
+
+napi_status napi_acquire_threadsafe_function(napi_threadsafe_function f) {
+  ((Tsfn *)f)->refs++;
+  return napi_ok;
+}
+
+napi_status napi_release_threadsafe_function(napi_threadsafe_function f,
+                                             int mode) {
+  (void)mode;
+  Tsfn *t = (Tsfn *)f;
+  if (t->refs && --t->refs == 0 && t->finalize)
+    t->finalize(NULL, t->finalize_data, t->context);
+  return napi_ok;
+}
+
+// The one that cannot be answered. A call through a threadsafe function is a
+// job posted to somebody else's event loop from another thread, and what this
+// program has instead is its own; the two are `NEXT-CONCURRENCY.md`'s question
+// and not this file's. It refuses by name rather than dropping the work.
+napi_status napi_call_threadsafe_function(napi_threadsafe_function f, void *data,
+                                          int mode) {
+  (void)f; (void)data; (void)mode;
+  tsi_throw_message(
+      "this addon called a threadsafe function, which posts a job to an event "
+      "loop from another thread. That half of Node-API is not built here: see "
+      "`NEXT-NAPI.md`");
+}
+
 // ------------------------------------------------------------- throwing
 
 napi_status napi_throw(napi_env e, napi_value err) {

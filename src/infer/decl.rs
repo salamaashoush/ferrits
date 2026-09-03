@@ -3262,13 +3262,25 @@ impl<'a> Infer<'a> {
     /// is the whole of what `errors.$ZodIssue` needs. Written the other way,
     /// as a second lookup beside this one, the two drifted: that one reached
     /// three tables and this reaches eight.
-    fn type_ref(&mut self, r: &'a TSTypeReference<'a>, name: &str, home: FileId) -> Ty {
+    /// A named type resolved in `home`, through the eight tables a bare name
+    /// is looked up in.
+    ///
+    /// The span and the type arguments rather than the reference node they
+    /// came from, because `import("m").N` is the same question asked from a
+    /// syntax that is not a `TSTypeReference` at all.
+    fn type_ref(
+        &mut self,
+        span: Span,
+        targs: Option<&'a TSTypeParameterInstantiation<'a>>,
+        name: &str,
+        home: FileId,
+    ) -> Ty {
         let n = name.to_string();
             let arg = |me: &mut Self, i: usize| -> Ty {
-                match &r.type_arguments {
+                match &targs {
                     Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
                     _ => {
-                        me.err(r.span, format!("`{n}` needs a type argument"));
+                        me.err(span, format!("`{n}` needs a type argument"));
                         Ty::Error
                     }
                 }
@@ -3292,7 +3304,7 @@ impl<'a> Infer<'a> {
             // `ReadableStream<Uint8Array>` and so is what `new Response`
             // takes, so bytes it is; a stream of strings is written out.
             let arg_default = |me: &mut Self, i: usize, or: Ty| -> Ty {
-                match &r.type_arguments {
+                match &targs {
                     Some(a) if a.params.len() > i => me.resolve(&a.params[i]),
                     _ => or,
                 }
@@ -3307,11 +3319,11 @@ impl<'a> Infer<'a> {
             if self.generic_aliases[file].contains_key(&n)
                 || self.generic_shapes[file].contains_key(&n)
             {
-                let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
+                let written: Vec<&'a TSType<'a>> = match &targs {
                     Some(a) => a.params.iter().collect(),
                     None => Vec::new(),
                 };
-                return self.instantiate(&n, r.span, &written, home);
+                return self.instantiate(&n, span, &written, home);
             }
             if let Some(k) = self.a.enum_scope[file].get(&n) {
                 return self.a.enums[k].ty();
@@ -3328,11 +3340,11 @@ impl<'a> Infer<'a> {
             // `Box<string>`, which is a class of its own: one field list,
             // one vtable and one set of methods per set of arguments.
             if self.generic_classes[file].contains_key(&n) {
-                let written: Vec<&'a TSType<'a>> = match &r.type_arguments {
+                let written: Vec<&'a TSType<'a>> = match &targs {
                     Some(a) => a.params.iter().collect(),
                     None => Vec::new(),
                 };
-                return self.class_ref(r.span, &n, &written, home).unwrap_or(Ty::Error);
+                return self.class_ref(span, &n, &written, home).unwrap_or(Ty::Error);
             }
             // An alias written in another file names types in that file's
             // scope, so it is resolved there rather than here.
@@ -3397,7 +3409,7 @@ impl<'a> Infer<'a> {
                     };
                 }
                 self.err(
-                    r.span,
+                    span,
                     format!(
                         "`{n}` expands into itself: an alias is a rewrite \
                          rather than a layout, so one that names itself has \
@@ -3417,7 +3429,7 @@ impl<'a> Infer<'a> {
             if let Some(p) = crate::ty::Prim::from_name(&n) {
                 if !p.built() {
                     self.err(
-                        r.span,
+                        span,
                         format!(
                             "`{}` is not built yet; `Uint8Array` is the width this compiler has",
                             p.name()
@@ -3559,7 +3571,7 @@ impl<'a> Infer<'a> {
                     return match self.record_ty(&of) {
                         Some(t) => t,
                         None => {
-                            self.err(r.span, format!("`{of}` is not a record here"));
+                            self.err(span, format!("`{of}` is not a record here"));
                             Ty::Error
                         }
                     };
@@ -3600,7 +3612,7 @@ impl<'a> Infer<'a> {
                     // ordinary lookup table for being precise about its
                     // keys.
                     if !matches!(k, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Error) {
-                        self.err(r.span, format!("`Record` keys must be strings; `{k}` is not"));
+                        self.err(span, format!("`Record` keys must be strings; `{k}` is not"));
                     }
                     return Ty::Dict(Box::new(v));
                 }
@@ -3610,17 +3622,17 @@ impl<'a> Infer<'a> {
                 // offsets and differs only in what may be missing.
                 "Partial" | "Required" | "Readonly" | "NonNullable" => {
                     let t = arg(self, 0);
-                    return self.map_fields(r.span, &n, t);
+                    return self.map_fields(span, &n, t);
                 }
                 "Exclude" | "Extract" => {
                     let a = arg(self, 0);
                     let b = arg(self, 1);
-                    return self.set_difference(r.span, &n, a, b);
+                    return self.set_difference(span, &n, a, b);
                 }
                 "Pick" | "Omit" => {
                     let t = arg(self, 0);
                     let k = arg(self, 1);
-                    return self.pick_fields(r.span, &n, t, k);
+                    return self.pick_fields(span, &n, t, k);
                 }
                 // What a function takes and what it answers, which a
                 // program writes as `Parameters<typeof f>[0]` when it
@@ -3628,7 +3640,7 @@ impl<'a> Infer<'a> {
                 "Parameters" | "ReturnType" => {
                     let t = arg(self, 0);
                     let Ty::Fn(f) = t.inner() else {
-                        self.err(r.span, format!("`{n}` needs a function, got `{}`", self.a.show(&t)));
+                        self.err(span, format!("`{n}` needs a function, got `{}`", self.a.show(&t)));
                         return Ty::Num;
                     };
                     return if n == "Parameters" {
@@ -3656,9 +3668,7 @@ impl<'a> Infer<'a> {
                 // the query names is taken from the syntax instead, which
                 // is the only form either is written in.
                 "InstanceType" | "ConstructorParameters" => {
-                    let named = r
-                        .type_arguments
-                        .as_ref()
+                    let named = targs
                         .and_then(|a| a.params.first())
                         .and_then(|t| match t {
                             TSType::TSTypeQuery(q) => match &q.expr_name {
@@ -3671,7 +3681,7 @@ impl<'a> Infer<'a> {
                         });
                     let Some(k) = named else {
                         self.err(
-                            r.span,
+                            span,
                             format!("`{n}` needs `typeof` a class this file declares"),
                         );
                         return Ty::Num;
@@ -3689,7 +3699,7 @@ impl<'a> Infer<'a> {
                 // case is known too.
                 "Uppercase" | "Lowercase" | "Capitalize" | "Uncapitalize" => {
                     let t = arg(self, 0);
-                    return self.map_str_case(r.span, &n, t);
+                    return self.map_str_case(span, &n, t);
                 }
                 // `NoInfer<T>` is `T` everywhere a type is read. What it
                 // changes is where a type argument may be *inferred*
@@ -3716,21 +3726,21 @@ impl<'a> Infer<'a> {
                 _ => None,
             };
             if let Some(why) = refused {
-                self.err(r.span, why);
+                self.err(span, why);
                 return Ty::Error;
             }
             // A namespace member written the way its own namespace writes it,
             // which is unqualified. `ns_bare` carries the rewrite and holds
             // only the names exactly one namespace declares.
             if let Some(full) = self.ns_bare[home as usize].get(&n).cloned() {
-                return self.type_ref(r, &full, home);
+                return self.type_ref(span, targs, &full, home);
             }
             // A name a global declaration script declares, which is what a
             // `/// <reference />` reaches and what a program writes without
             // importing it.
             if let Some(Some((at, name))) = self.global_types.get(&n).cloned() {
                 if at != home {
-                    return self.type_ref(r, &name, at);
+                    return self.type_ref(span, targs, &name, at);
                 }
             }
             // A file that only re-exports declares no type of its own, and a
@@ -3774,10 +3784,10 @@ impl<'a> Infer<'a> {
                     found = true;
                 }
                 if found {
-                    return self.type_ref(r, &n, home);
+                    return self.type_ref(span, targs, &n, home);
                 }
             }
-            self.err(r.span, format!("unknown type `{n}`"));
+            self.err(span, format!("unknown type `{n}`"));
             Ty::Error
     }
 
@@ -3918,7 +3928,7 @@ impl<'a> Infer<'a> {
                 TSTypeName::IdentifierReference(id) => {
                     let n = id.name.as_str().to_string();
                     let here = self.file;
-                    self.type_ref(r, &n, here)
+                    self.type_ref(r.span, r.type_arguments.as_deref(), &n, here)
                 }
                 // `net.Socket`, which is how every node program annotates a
                 // builtin: the left half names a module the program imported
@@ -3939,7 +3949,7 @@ impl<'a> Infer<'a> {
                     if let Some(flat) = dotted(&r.type_name) {
                         if self.knows_type(&flat, self.file) {
                             let here = self.file;
-                            return self.type_ref(r, &flat, here);
+                            return self.type_ref(r.span, r.type_arguments.as_deref(), &flat, here);
                         }
                     }
                     let TSTypeName::IdentifierReference(ns) = &q.left else {
@@ -3959,7 +3969,7 @@ impl<'a> Infer<'a> {
                         );
                         return Ty::Error;
                     };
-                    self.type_ref(r, q.right.name.as_str(), f)
+                    self.type_ref(r.span, r.type_arguments.as_deref(), q.right.name.as_str(), f)
                 }
                 _ => {
                     self.err(r.span, "a qualified type name is one namespace deep here");
@@ -4370,43 +4380,41 @@ impl<'a> Infer<'a> {
                         return one;
                     }
                 }
-                let mut fields: Vec<Field> = Vec::new();
-                for (p, t) in parts.iter().zip(&written) {
-                    let Ty::Shape(idx) = p.inner() else {
-                        self.err(
-                            t.span(),
-                            format!("`&` joins object types, and `{p}` is not one"),
-                        );
-                        return Ty::Error;
+                // `{ a } & (B | C)` is `({ a } & B) | ({ a } & C)`, which is
+                // TypeScript's own rule and the shape every AST declaration
+                // reaches for: `FormalParameter` is `{ decorators? }` joined
+                // to a union of four patterns. Without the distribution the
+                // union is refused for not being a layout, which is true of
+                // the union and false of every member of it.
+                let union_at = parts.iter().position(|p| {
+                    matches!(p.inner(), Ty::Sum(_) | Ty::Union(_))
+                });
+                if let Some(at) = union_at {
+                    let members = match parts[at].inner() {
+                        Ty::Sum(i) => self.a.sums[*i as usize].members.clone(),
+                        // A tagged union's members are shapes named by their
+                        // tag, which is the index each `(tag, shape)` carries.
+                        Ty::Union(i) => self.a.unions[*i as usize]
+                            .members
+                            .iter()
+                            .map(|(_, sh)| Ty::Shape(*sh))
+                            .collect(),
+                        _ => Vec::new(),
                     };
-                    let from = self.a.shapes[*idx as usize].clone();
-                    // In the order the shape enumerates rather than the order
-                    // it lays out, because that is what the result enumerates
-                    // in and `intern_shape` reads the order it is given.
-                    for name in &from.keys {
-                        let Some((_, f)) = from.field(name) else { continue };
-                        let f = f.clone();
-                        match fields.iter().find(|own| own.name == f.name) {
-                            Some(own) if own.ty != f.ty => self.err(
-                                t.span(),
-                                format!(
-                                    "`{}` is `{}` on one side of the `&` and `{}` on the \
-                                     other, and one layout has one slot for a name",
-                                    f.name, own.ty, f.ty
-                                ),
-                            ),
-                            Some(_) => {}
-                            None => fields.push(f),
+                    let mut u = UnionParts::default();
+                    for m in members {
+                        let mut with = parts.clone();
+                        with[at] = m;
+                        let joined = self.join_shapes(&with, &written, i.span);
+                        if joined == Ty::Error {
+                            return Ty::Error;
                         }
+                        self.collect_member(joined, &mut u);
                     }
+                    return self.assemble_union(i.span, u);
                 }
-                if fields.is_empty() {
-                    self.err(i.span, "`&` with nothing on either side has no layout");
-                    return Ty::Num;
-                }
-                Ty::Shape(self.intern_shape(fields))
-            }
-            // `v is string` and `asserts v is string`. What the call answers is
+                self.join_shapes(&parts, &written, i.span)
+            }            // `v is string` and `asserts v is string`. What the call answers is
             // a `boolean` and nothing respectively; what it *proves* is read
             // off the same annotation by `predicate_of`, which has the
             // parameter list in hand and so can turn the name into a position.
@@ -4417,11 +4425,102 @@ impl<'a> Infer<'a> {
                     Ty::Bool
                 }
             }
+            // `import("pkg").Name`, which is how a generated declaration file
+            // names a type it did not import at the top: napi-rs writes one for
+            // every type that came from another crate's `.d.ts`. The specifier
+            // is a dependency the loader recorded, so this is the same lookup
+            // `m.Name` does with the file found another way.
+            TSType::TSImportType(it) => {
+                let Some(q) = &it.qualifier else {
+                    self.err(
+                        it.span,
+                        "`import(\"...\")` with no name after it is the module's own type, \
+                         which is not a type a value can have here",
+                    );
+                    return Ty::Error;
+                };
+                let TSImportTypeQualifier::Identifier(name) = q else {
+                    self.err(it.span, "an `import(\"...\")` type is one name deep here");
+                    return Ty::Error;
+                };
+                let spec = it.source.value.as_str();
+                let home = match self.dep_of(spec) {
+                    Some(Dep::File(f)) => f,
+                    Some(Dep::Napi(_, dts)) => dts,
+                    _ => {
+                        self.err(
+                            it.span,
+                            format!("`import(\"{spec}\")` names no file this compiler read"),
+                        );
+                        return Ty::Error;
+                    }
+                };
+                self.type_ref(it.span, it.type_arguments.as_deref(), name.name.as_str(), home)
+            }
             other => {
                 self.err(other.span(), "this type is outside the supported subset");
                 Ty::Error
             }
         }
+    }
+
+    /// Every field of every layout in an intersection, in one layout.
+    ///
+    /// Split out of the `&` arm because the distribution over a union calls it
+    /// once per member: the union itself is not a layout and each of its
+    /// members is, which is the whole of what `(A | B) & C` means.
+    fn join_shapes(&mut self, parts: &[Ty], written: &[&'a TSType<'a>], span: Span) -> Ty {
+        let mut fields: Vec<Field> = Vec::new();
+        for (p, t) in parts.iter().zip(written) {
+            let Ty::Shape(idx) = p.inner() else {
+                self.err(t.span(), format!("`&` joins object types, and `{p}` is not one"));
+                return Ty::Error;
+            };
+
+                    let from = self.a.shapes[*idx as usize].clone();
+            // In the order the shape enumerates rather than the order it lays
+            // out, because that is what the result enumerates in and
+            // `intern_shape` reads the order it is given.
+            for name in &from.keys {
+                let Some((_, f)) = from.field(name) else { continue };
+                let f = f.clone();
+                // A name on both sides takes the narrower of the two, which is
+                // what the intersection of the two types is. `@oxc-project/types`
+                // is where that stopped being pedantry: `decorators?: []` on one
+                // side and `decorators?: Array<Decorator>` on the other is the
+                // empty tuple, every `[]` being an array of them.
+                match fields.iter().position(|own| own.name == f.name) {
+                    Some(k) if fields[k].ty == f.ty => {}
+                    Some(k) if narrower(&f.ty, &fields[k].ty) => {
+                        fields[k].ty = f.ty.clone();
+                        fields[k].repr = f.repr;
+                    }
+                    Some(k) if narrower(&fields[k].ty, &f.ty) => {}
+                    Some(k) if self.compatible(&f.ty, &fields[k].ty) => {
+                        fields[k].ty = f.ty.clone();
+                        fields[k].repr = f.repr;
+                    }
+                    Some(k) if self.compatible(&fields[k].ty, &f.ty) => {}
+                    Some(k) => {
+                        let own = fields[k].ty.clone();
+                        self.err(
+                            t.span(),
+                            format!(
+                                "`{}` is `{}` on one side of the `&` and `{}` on the \
+                                 other, and neither is the other",
+                                f.name, own, f.ty
+                            ),
+                        );
+                    }
+                    None => fields.push(f),
+                }
+            }
+        }
+        if fields.is_empty() {
+            self.err(span, "`&` with nothing on either side has no layout");
+            return Ty::Num;
+        }
+        Ty::Shape(self.intern_shape(fields))
     }
 
     /// What a `true` from this function proves, where its return type says so.
@@ -6912,6 +7011,22 @@ fn dotted(t: &TSTypeName<'_>) -> Option<String> {
     }
 }
 
+/// Which of two declarations of one field name an intersection keeps, where
+/// neither is assignable to the other as a value.
+///
+/// The one case is the empty tuple against an array: `[]` is a list with no
+/// elements, so `[] & Array<T>` is `[]`, and `@oxc-project/types` writes
+/// exactly that for a node that can carry no decorators. It is not an
+/// assignability claim and deliberately not in `compatible`: a tuple and an
+/// array are two layouts here, and calling one the other would be a wrong
+/// answer everywhere a value crosses.
+fn narrower(a: &Ty, b: &Ty) -> bool {
+    fn empty_list(t: &Ty) -> bool {
+        matches!(t.inner(), Ty::Tuple(el) if el.is_empty())
+    }
+    empty_list(a) && matches!(b.inner(), Ty::Array(_))
+}
+
 /// Whether an addon export's signature says something this boundary cannot
 /// carry yet, and what to tell the program if so.
 ///
@@ -6922,8 +7037,13 @@ fn dotted(t: &TSTypeName<'_>) -> Option<String> {
 /// as a shape it is not.
 fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -> Option<String> {
     fn carries(t: &Ty, shapes: &[crate::infer::Shape]) -> bool {
-        if matches!(t, Ty::Opt(..)) {
-            return false;
+        // An optional carries when what it wraps does and is pointer-shaped.
+        // `undefined` is the null pointer here and `null` a singleton, so
+        // there is a value to test for; an optional `number` is a spare NaN
+        // instead, which is a second encoding this boundary does not have a
+        // conversion pair for.
+        if let Ty::Opt(inner, _) = t {
+            return inner.is_ptr() && carries(inner, shapes);
         }
         match t.inner() {
             Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Str | Ty::StrLit(_)

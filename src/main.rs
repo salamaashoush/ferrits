@@ -573,9 +573,15 @@ fn main() {
     cc.args(&asm_flags);
     let status = cc
         .args(&objects)
-        .args(&runtime)
         // Every Node-API addon the program imports, linked rather than opened.
+        //
+        // Before the runtime archive rather than after it. A static archive is
+        // scanned once, in order, and a member is taken only for a symbol
+        // already undefined: with the addon after it, nothing had yet asked
+        // for `napi_*` and the whole surface was left out, so `swc` failed to
+        // link against a runtime that defines every symbol it imports.
         .args(napi_link(&graph))
+        .args(&runtime)
         .arg("-lm")
         // The display and the driver, for a program that reached `tsllvm:gfx`.
         //
@@ -1682,7 +1688,7 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 69] = [
+const RUNTIME_UNITS: [&str; 70] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
@@ -1701,10 +1707,15 @@ const RUNTIME_UNITS: [&str; 69] = [
     // the instruction the emitter wrote through the address this resolved.
     "ffi.c",
     // Node-API. Its own unit because it is two things nothing else here wants:
-    // an object model on the addon's side of the boundary, and the sixty-odd
-    // `napi_*` symbols a published addon resolves against this program. A
-    // program that imports no `.node` file reaches none of it.
-    "napi.c",
+    // an object model on the addon's side of the boundary, and the `napi_*`
+    // symbols a published addon resolves against this program. A program that
+    // imports no `.node` file reaches none of it.
+    //
+    // `napi_todo.c` is the rest of that surface, generated from the headers by
+    // `benchmarks/napi/gen-todo.py` and refusing by name. It is not padding: an
+    // addon that imports a symbol rather than resolving it with `dlsym` does
+    // not link without one, and `swc` imports 45 while calling 6.
+    "napi.c", "napi_todo.c",
     // `node:stream`'s own shape over the web streams, and the file that feeds
     // one. Its own unit because neither half belongs to the other two:
     // `stream.c` is the Streams Standard and knows nothing of listeners, and
