@@ -1021,6 +1021,15 @@ impl<'a> Infer<'a> {
             // An array's bound is its element's, which is TypeScript's own
             // rule for one and is unsound for a slot and not for a bound.
             (Ty::Array(g), Ty::Array(w)) => self.satisfies_bound(g, w, d + 1),
+            // A stream is an async iterable, which is what `for await` over
+            // one already is: it goes through the lowering written for an
+            // async generator, unchanged, because from the loop's side the two
+            // are the same pair. Assignable it is not, and must not be: a slot
+            // declared `AsyncIterable<T>` holding a `Readable` would be
+            // released through a generator's destructor. A bound has no slot.
+            (Ty::Readable(g) | Ty::ReadableStream(g) | Ty::Gen(g), Ty::AsyncGen(w)) => {
+                self.satisfies_bound(g, w, d + 1)
+            }
             (_, Ty::Shape(wi) | Ty::Iface(wi)) => {
                 let Some(sh) = self.a.shapes.get(*wi as usize).cloned() else { return false };
                 sh.fields.iter().all(|f| match self.member_for_bound(got, &f.name) {

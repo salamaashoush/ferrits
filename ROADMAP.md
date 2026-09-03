@@ -673,6 +673,28 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `tc_member_of` rather than from a second copy of the rule that makes
       `length` a member of a `string` at all, which is the difference between
       one answer and two that drift
+- [x] BP. `node:stream/consumers`, which is a stream drained into the value it
+      holds. Six names over one drain, and TypeScript rather than a table for
+      the reason `lib/test/` is: a drain is a `for await` and a concatenation,
+      which is a data structure and not a syscall, and as a table it would have
+      been a call boundary around a loop the compiler can see through, with the
+      drain written in C for a `ReadableStream` whose `pull` calls back into
+      compiled code. That is a coroutine the runtime cannot spell.
+
+      The parameter is a *bound* and not an annotation, and that is the whole
+      of why it compiles at all: a `Readable` and a `ReadableStream` are both
+      `AsyncIterable` to `tsc` and neither is assignable to one here, a slot
+      declared that way being released through an async generator's
+      destructor. A bound has no slot, so `satisfies_bound` says yes where
+      assignment says no, and both stream kinds go through the same six.
+
+      The chunk is bytes. Node's six take a stream of strings too, and one body
+      cannot serve both here: the arm for the chunk type an instantiation is
+      not is type-checked all the same, and `typeof c === "string"` does not
+      narrow the other one to the empty type. So a stream of strings is a
+      compile error naming the bound rather than a `Uint8Array` built out of
+      something that was never bytes, and
+      `examples/types/stream_consumers_strings.ts` counts that refusal
 - [x] BL. A module-level binding written once is borrowed rather than counted.
       `draw.rect(RECTS[i], colour)` reads the singleton out of a global and
       the rectangle out of another, and each was dup'd to be passed and

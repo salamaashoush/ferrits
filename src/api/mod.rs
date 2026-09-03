@@ -993,6 +993,10 @@ pub static MODULES: &[&str] = &[
     // rather than the destination: a different member and not a wrapper, which
     // `src/api/stream_promises.rs` says why.
     "stream/promises",
+    // The drains, which are `lib/consumers/index.ts` rather than a table.
+    // Here as well as in `LIBRARIES` because this list is
+    // `module.builtinModules` and node's carries it.
+    "stream/consumers",
     // Every class the standard's stream layer has is already a global here, so
     // this specifier is the whole of what was missing. `MODULE_CLASSES` is
     // what says which, and the five node also exports and this compiler has
@@ -1791,6 +1795,12 @@ pub static LIBRARIES: &[(&str, &str)] = &[
     // the bare name cannot be left to a program's own file the way that one is.
     ("node:timers/promises", "lib/timers/promises.ts"),
     ("timers/promises", "lib/timers/promises.ts"),
+    // `node:stream/consumers`, under both spellings for the reason
+    // `timers/promises` carries both: node resolves the bare name as well.
+    // TypeScript rather than a table because a drain is a `for await` and a
+    // concatenation, which is a data structure and not a syscall.
+    ("node:stream/consumers", "lib/consumers/index.ts"),
+    ("stream/consumers", "lib/consumers/index.ts"),
     ("tsllvm:tui/widgets", "lib/tui/widgets.ts"),
     // Modal editing and the pane that draws it. A surface of its own rather
     // than more of `widgets`, because a program that wants a form should not
