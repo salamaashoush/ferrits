@@ -50,9 +50,11 @@ written here.
 `NEXT-NAPI.md` is no longer a brief: a `.node` addon is linked into the program
 while compiling, its declaration file is the signature table, and a call is a
 wrapper holding the conversions that signature decided. Read it before touching
-`runtime/napi.c`, and note that `runtime/napi_todo.c` is generated: the
-surface declared and not built is 91 functions refusing by name, and an addon
-that imports a symbol rather than resolving it does not link without one.
+`runtime/napi.c`, which is the value model, or `runtime/napi_async.c`, which is
+the half that needs the loop and is a unit of its own because `LOOP` is a
+property of a unit rather than of a helper. `runtime/napi_todo.c` is generated:
+the surface declared and not built is 49 functions refusing by name, and an
+addon that imports a symbol rather than resolving it does not link without one.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
