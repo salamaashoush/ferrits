@@ -26,6 +26,9 @@ declaration-merging forms over four targets, with `src/infer/extend.rs` the
 mechanism and `examples/types/merge_*` the gate. A brief still: SQL checked
 while compiling, the way sqlx does it, whose decision is written with its
 measurements and whose code is not.
+`NEXT-NAPI.md` is the other brief, and its numbers come from linking the real
+addons rather than from reading their symbol tables: `benchmarks/napi/` is that
+harness and `--census` reproduces every count in the file.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
