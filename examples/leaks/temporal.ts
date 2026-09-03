@@ -11,6 +11,10 @@
 // `a.add(d).until(b)` drops the value in the middle of it. The `bigint` an
 // `Instant` carries is the counted one to watch, being a pointer where every
 // other field of this surface is a number.
+//
+// `ZonedDateTime` adds two more: a `Zone` held in a module-level map, which is
+// meant to stay and would grow without bound if it were rebuilt per turn, and
+// the wall clock each value computes once and caches in a field.
 
 const turns = Number(process.argv[2] ?? "20000");
 let acc = 0;
@@ -35,6 +39,19 @@ for (let n = 0; n < turns; n++) {
   const span = Temporal.Duration.from({ days: n % 30, minutes: n % 60 });
   acc += span.total("minutes") > 0 ? 1 : 0;
   acc += span.round({ smallestUnit: "hours" }).toString().length;
+
+  // A zone is parsed once and held in a module-level map, so what this holds
+  // against is everything downstream of it: the wall clock each reading
+  // computes lazily, the `bigint` instant, and the arrays the transition
+  // search walks.
+  const zone = n % 2 === 0 ? "America/New_York" : "Australia/Lord_Howe";
+  const here = instant.toZonedDateTimeISO(zone);
+  acc += here.toString().length + here.offset.length;
+  acc += here.add({ days: 1, hours: 5 }).until(here, { largestUnit: "hour" }).toString().length;
+  acc += here.withTimeZone("Europe/Berlin").startOfDay().hour;
+  acc += here.round({ smallestUnit: "hour" }).toPlainDateTime().toString().length;
+  acc += here.getTimeZoneTransition("next") === null ? 0 : 1;
+  acc += stamp.toZonedDateTime(zone).toPlainDate().day;
 }
 
 console.log("acc:", acc);

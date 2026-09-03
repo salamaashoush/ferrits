@@ -7,13 +7,15 @@
 // is. Everything derived from it is a number again, because a millisecond
 // count is inside the safe range for the next quarter of a million years.
 //
-// It carries no time zone. `toZonedDateTimeISO` is the member that would, and
-// it is declared in `src/api/temporal.rs` and refused by name along with the
-// rest of `ZonedDateTime`.
+// It carries no time zone. `toZonedDateTimeISO` is the member that reads one
+// in, and it is the direction that always answers: an offset at an instant is
+// a lookup, and it is the other way round that a transition makes ambiguous.
 
 import { Duration, type DurationLike, type RoundingMode, type TimeUnit } from "./duration.ts";
-import { pad, padYear, rangeError, subsecond } from "./iso.ts";
+import { noValueOf, pad, padYear, rangeError, subsecond } from "./iso.ts";
+import { canonicalZoneId } from "./tzif.ts";
 import { dateFrom, PlainDateTime, type RoundOptions } from "./plain.ts";
+import { ZonedDateTime } from "./zoned.ts";
 
 const NS_PER_MS = 1000000n;
 const NS_PER_DAY = 86400000000000n;
@@ -100,6 +102,13 @@ export class Instant {
       Math.trunc(sub / 1000000), Math.trunc(sub / 1000) % 1000, sub % 1000);
   }
 
+  /// This instant read in a time zone, which is the direction that always
+  /// answers: an offset is a lookup, and it is the other way round that a
+  /// transition makes ambiguous.
+  toZonedDateTimeISO(timeZone: string): ZonedDateTime {
+    return new ZonedDateTime(this.epochNanoseconds, canonicalZoneId(timeZone));
+  }
+
   toString(): string {
     const dt = this.toPlainDateTimeISO();
     return padYear(dt.year) + "-" + pad(dt.month, 2) + "-" + pad(dt.day, 2)
@@ -112,9 +121,7 @@ export class Instant {
   }
 
   valueOf(): number {
-    throw new Error(
-      "Do not use Temporal.Instant.prototype.valueOf; use Temporal.Instant.compare for comparison.",
-    );
+    throw noValueOf("Instant");
   }
 }
 

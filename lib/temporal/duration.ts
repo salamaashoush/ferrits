@@ -11,7 +11,7 @@
 // the interface does not declare, which is a compile error naming it. That is
 // the same contract the API table keeps, kept by a library instead.
 
-import { floorDiv, floorMod, rangeError, subsecond } from "./iso.ts";
+import { floorDiv, floorMod, noValueOf, rangeError, subsecond } from "./iso.ts";
 
 /// The units `total` and `round` reach, which stop at a day.
 export type TimeUnit =
@@ -287,9 +287,7 @@ export class Duration {
   }
 
   valueOf(): number {
-    throw new Error(
-      "Do not use Temporal.Duration.prototype.valueOf; use Temporal.Duration.compare for comparison.",
-    );
+    throw noValueOf("Duration");
   }
 }
 
@@ -338,13 +336,17 @@ function write(d: Duration): string {
   if (abs.months !== 0) out += abs.months + "M";
   if (abs.weeks !== 0) out += abs.weeks + "W";
   if (abs.days !== 0) out += abs.days + "D";
-  const sub = abs.milliseconds * 1000000 + abs.microseconds * 1000 + abs.nanoseconds;
-  const secs = abs.seconds + floorDiv(sub, 1000000000);
-  const rest = floorMod(sub, 1000000000);
+  // Exact, because these three carry the whole of a difference measured in
+  // milliseconds and a month of them is past 2^53: the last three digits of
+  // `PT108040291.612496376S` are what a double loses here.
+  const sub = BigInt(abs.milliseconds) * 1000000n + BigInt(abs.microseconds) * 1000n
+    + BigInt(abs.nanoseconds);
+  const secs = BigInt(abs.seconds) + sub / 1000000000n;
+  const rest = Number(sub % 1000000000n);
   let time = "";
   if (abs.hours !== 0) time += abs.hours + "H";
   if (abs.minutes !== 0) time += abs.minutes + "M";
-  if (secs !== 0 || rest !== 0) {
+  if (secs !== 0n || rest !== 0) {
     time += secs + subsecond(rest) + "S";
   }
   if (time !== "") out += "T" + time;

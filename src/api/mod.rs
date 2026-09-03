@@ -825,7 +825,6 @@ mod stream;
 mod string;
 mod string_decoder;
 mod symbol;
-mod temporal;
 mod text;
 pub mod tls;
 mod tty;
@@ -906,7 +905,6 @@ static TABLES: &[&[Member]] = &[
     string::MEMBERS,
     string_decoder::MEMBERS,
     symbol::MEMBERS,
-    temporal::MEMBERS,
     text::MEMBERS,
     tls::MEMBERS,
     tty::MEMBERS,

@@ -152,8 +152,11 @@ members! {
         fn setYear(Num) -> Num = Lower::Refused(ANNEX_B_DATE);
         fn toGMTString() -> Str = Lower::Refused(ANNEX_B_DATE);
 
-        // Waits on `Temporal`, which is nine types before it is a surface.
-        // `src/api/temporal.rs` says what that costs.
+        // `Temporal` is built, and this is the one member of it a *table*
+        // would have to name: `lib/temporal/` is a library, so `Instant` is an
+        // ordinary program class with no `ty::BUILTINS` row and no `t!` arm to
+        // spell it with. What is missing is a way for a row here to answer a
+        // library's type, not the type.
         fn toTemporalInstant() -> _ = Lower::Todo;
 }
 }

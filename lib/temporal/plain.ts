@@ -9,14 +9,18 @@
 //
 // None of them carries a time zone, which is what makes all of it exact: a day
 // is 24 hours, a month is what the calendar says, and there is no offset to
-// look up. `ZonedDateTime` is the one that would need the database, and it is
-// declared in `src/api/temporal.rs` and refused by name.
+// look up. `zoned.ts` is the one that does look one up, and `toZonedDateTime`
+// here is the way across: the two files name each other, which is a cycle
+// nothing in either body reads as it runs.
 
 import {
   dateFromEpochDay, dayOfWeekOf, dayOfYearOf, daysInMonthOf, daysInYearOf, epochDayOf,
-  floorDiv, floorMod, fraction, isLeapYear, pad, padYear, rangeError, weekOfYearOf,
+  floorDiv, floorMod, fraction, isLeapYear, noValueOf, pad, padYear, rangeError, weekOfYearOf,
 } from "./iso.ts";
 import { asTimeUnit, Duration, type DurationLike, type RoundingMode, type TimeUnit } from "./duration.ts";
+import {
+  ZonedDateTime, type StartOfDayZone, type ZonedAssignOptions,
+} from "./zoned.ts";
 
 export type Overflow = "constrain" | "reject";
 export type CalendarName = "auto" | "always" | "never" | "critical";
@@ -345,6 +349,28 @@ export class PlainDate {
     return new PlainMonthDay(this.month, this.day);
   }
 
+  /// This date in a time zone, at the start of its day unless a clock is
+  /// given. The start of a day is not always midnight: a zone that springs
+  /// forward at midnight has none that day, and this answers the hour it does
+  /// have.
+  toZonedDateTime(item: string | StartOfDayZone): ZonedDateTime {
+    if (typeof item === "string") {
+      return ZonedDateTime.from({ year: this.year, month: this.month, day: this.day, timeZone: item });
+    }
+    const at = item.plainTime;
+    if (at === undefined) {
+      return ZonedDateTime.from({
+        year: this.year, month: this.month, day: this.day, timeZone: item.timeZone,
+      });
+    }
+    const t = at instanceof PlainTime ? at : PlainTime.from(at as string | PlainTimeLike);
+    return ZonedDateTime.from({
+      year: this.year, month: this.month, day: this.day, hour: t.hour, minute: t.minute,
+      second: t.second, millisecond: t.millisecond, microsecond: t.microsecond,
+      nanosecond: t.nanosecond, timeZone: item.timeZone,
+    });
+  }
+
   toString(options?: ShowCalendar): string {
     return padYear(this.year) + "-" + pad(this.month, 2) + "-" + pad(this.day, 2) + suffix(options);
   }
@@ -354,9 +380,7 @@ export class PlainDate {
   }
 
   valueOf(): number {
-    throw new Error(
-      "Do not use Temporal.PlainDate.prototype.valueOf; use Temporal.PlainDate.compare for comparison.",
-    );
+    throw noValueOf("PlainDate");
   }
 }
 
@@ -442,9 +466,7 @@ export class PlainTime {
   }
 
   valueOf(): number {
-    throw new Error(
-      "Do not use Temporal.PlainTime.prototype.valueOf; use Temporal.PlainTime.compare for comparison.",
-    );
+    throw noValueOf("PlainTime");
   }
 }
 
@@ -560,6 +582,17 @@ export class PlainDateTime {
     return this.toPlainDate().toPlainDateTime(time);
   }
 
+  /// This reading in a time zone, which is where a clock becomes an instant
+  /// and where `disambiguation` decides what a reading inside a transition
+  /// means.
+  toZonedDateTime(timeZone: string, options?: ZonedAssignOptions): ZonedDateTime {
+    return ZonedDateTime.from({
+      year: this.year, month: this.month, day: this.day, hour: this.hour, minute: this.minute,
+      second: this.second, millisecond: this.millisecond, microsecond: this.microsecond,
+      nanosecond: this.nanosecond, timeZone,
+    }, options);
+  }
+
   with(part: PlainDateTimeLike, options?: AssignOptions): PlainDateTime {
     const how = options?.overflow ?? "constrain";
     const date = this.toPlainDate().with({
@@ -626,9 +659,7 @@ export class PlainDateTime {
   }
 
   valueOf(): number {
-    throw new Error(
-      "Do not use Temporal.PlainDateTime.prototype.valueOf; use Temporal.PlainDateTime.compare for comparison.",
-    );
+    throw noValueOf("PlainDateTime");
   }
 }
 
@@ -746,9 +777,7 @@ export class PlainYearMonth {
   }
 
   valueOf(): number {
-    throw new Error(
-      "Do not use Temporal.PlainYearMonth.prototype.valueOf; use Temporal.PlainYearMonth.compare for comparison.",
-    );
+    throw noValueOf("PlainYearMonth");
   }
 }
 
@@ -824,9 +853,7 @@ export class PlainMonthDay {
   }
 
   valueOf(): number {
-    throw new Error(
-      "Do not use Temporal.PlainMonthDay.prototype.valueOf; use Temporal.PlainMonthDay.compare for comparison.",
-    );
+    throw noValueOf("PlainMonthDay");
   }
 }
 
@@ -934,7 +961,7 @@ function timePart(d: Duration): number {
 /// the 31st and then a day is not the same date as adding a day and then a
 /// month, so a duration carrying both is not two additions the caller may
 /// reorder.
-function shiftDate(date: PlainDate, amount: Duration, sign: number, how: Overflow): PlainDate {
+export function shiftDate(date: PlainDate, amount: Duration, sign: number, how: Overflow): PlainDate {
   const months = sign * (amount.years * 12 + amount.months);
   const total = (date.year * 12 + date.month - 1) + months;
   const year = floorDiv(total, 12);
@@ -948,7 +975,7 @@ function shiftDate(date: PlainDate, amount: Duration, sign: number, how: Overflo
 /// Years and months are counted by walking the calendar rather than by
 /// dividing: the answer to "how long from 31 January to 1 March" is one month
 /// and one day, and no number of days says that.
-function dateDifference(from: PlainDate, to: PlainDate, largest: string): Duration {
+export function dateDifference(from: PlainDate, to: PlainDate, largest: string): Duration {
   if (largest === "day" || largest === "days") {
     return new Duration(0, 0, 0, to.epochDay - from.epochDay);
   }

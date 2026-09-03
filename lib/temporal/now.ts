@@ -4,14 +4,13 @@
 // Two readings and no state. The instant is the epoch clock at whatever
 // resolution the platform gives, and the plain types are that instant seen
 // through the system time zone, which `Date`'s local getters already answer
-// through `localtime_r`. That is the one time zone available without a
-// database, and it is exactly the one these five members use;
-// `zonedDateTimeISO` is the sixth and the one that would need the rest of
-// them, so it is declared in `src/api/temporal.rs` and refused by name.
+// through `localtime_r`. `zonedDateTimeISO` is the sixth member and the one
+// that needs the rules rather than the name, which `tzif.ts` reads.
 
 import { readlinkSync } from "node:fs";
 import { Instant } from "./instant.ts";
 import { PlainDate, PlainDateTime, PlainTime } from "./plain.ts";
+import { ZonedDateTime } from "./zoned.ts";
 
 const ZONEINFO = "/usr/share/zoneinfo/";
 
@@ -42,6 +41,11 @@ export class Now {
     const d = new Date();
     return new PlainDateTime(d.getFullYear(), d.getMonth() + 1, d.getDate(),
       d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds());
+  }
+
+  /// The clock in a time zone, which is the system's own where none is given.
+  static zonedDateTimeISO(timeZone?: string): ZonedDateTime {
+    return Now.instant().toZonedDateTimeISO(timeZone ?? Now.timeZoneId());
   }
 
   /// The IANA name of the system time zone.
