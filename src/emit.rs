@@ -192,6 +192,9 @@ pub struct Emitter<'a> {
     /// The wrappers, which are bodies the MIR has never seen and every one of
     /// which can throw.
     napi_unwinding: Vec<String>,
+    /// A constant per field name a conversion reads or writes, so a layout
+    /// crossing twice names each of them once.
+    napi_keys: HashMap<String, String>,
 }
 
 /// LLVM name for a local's slot.
@@ -226,6 +229,7 @@ impl<'a> Emitter<'a> {
             wasm_unwinding: Vec::new(),
             napi_inits: Vec::new(),
             napi_unwinding: Vec::new(),
+            napi_keys: HashMap::default(),
             used_rt: BTreeSet::new(),
             drains_loop: true,
             sets_exit_code: false,
@@ -1830,6 +1834,158 @@ impl<'a> Emitter<'a> {
         )
     }
 
+    /// A value this compiler holds, as a handle in the open scope.
+    ///
+    /// Recursive, because a layout is: an options bag whose fields are numbers
+    /// and strings crosses as an object with those fields on it, built here
+    /// rather than discovered there. The order is the layout's, which is the
+    /// one thing the compiler knows and the addon does not care about.
+    fn napi_into(
+        &mut self,
+        o: &mut String,
+        t: &mut usize,
+        v: &str,
+        ty: &Ty,
+        r: Repr,
+    ) -> String {
+        use std::fmt::Write as _;
+        match ty.inner() {
+            Ty::Num | Ty::NumSet(_) => {
+                let d = if r == Repr::Int {
+                    napi_tmp(o, t, format!("sitofp i64 {v} to double"))
+                } else {
+                    v.to_string()
+                };
+                self.rt_used("ts_napi_from_number");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_number(double {d})"))
+            }
+            Ty::Bool | Ty::BoolLit(_) => {
+                let z = napi_tmp(o, t, format!("zext i1 {v} to i32"));
+                self.rt_used("ts_napi_from_bool");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_bool(i32 {z})"))
+            }
+            Ty::Shape(shape) => {
+                let shape = *shape;
+                self.rt_used("ts_napi_object");
+                self.rt_used("ts_napi_set");
+                let obj = napi_tmp(o, t, "call ptr @ts_napi_object()".into());
+                let fields = self.a.shapes[shape as usize].fields.clone();
+                for (i, f) in fields.iter().enumerate() {
+                    let ll = self.field_ll(&FieldOwner::Shape(shape), i as u32);
+                    *t += 1;
+                    let p = format!("%t{t}");
+                    let _ = writeln!(
+                        o,
+                        "  {p} = getelementptr inbounds %S.{shape}, ptr {v}, i32 0, i32 {i}"
+                    );
+                    *t += 1;
+                    let loaded = format!("%t{t}");
+                    let _ = writeln!(o, "  {loaded} = load {ll}, ptr {p}");
+                    let h = self.napi_into(o, t, &loaded, &f.ty, f.repr);
+                    let key = self.napi_key(&f.name);
+                    let _ = writeln!(o, "  call void @ts_napi_set(ptr {obj}, ptr {key}, ptr {h})");
+                }
+                obj
+            }
+            _ => {
+                self.rt_used("ts_napi_from_string");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_string(ptr {v})"))
+            }
+        }
+    }
+
+    /// The other direction: a handle as the value the signature says it is.
+    ///
+    /// A layout comes back field by field, which is where an accessor's cost
+    /// lands: napi-rs declares a getter for every field of a class, so each of
+    /// these is a call into the addon rather than a load. What the compiler
+    /// buys by knowing the layout is that the walk is emitted here, once, with
+    /// no dispatch and nothing asking a value what it is.
+    fn napi_from(
+        &mut self,
+        o: &mut String,
+        t: &mut usize,
+        v: &str,
+        ty: &Ty,
+        r: Repr,
+    ) -> String {
+        use std::fmt::Write as _;
+        match ty.inner() {
+            Ty::Num | Ty::NumSet(_) => {
+                self.rt_used("ts_napi_to_number");
+                let d =
+                    napi_tmp(o, t, format!("call double @ts_napi_to_number(ptr {v}, i64 %mark)"));
+                if r == Repr::Int {
+                    napi_tmp(o, t, format!("fptosi double {d} to i64"))
+                } else {
+                    d
+                }
+            }
+            Ty::Bool | Ty::BoolLit(_) => {
+                self.rt_used("ts_napi_to_bool");
+                let b = napi_tmp(o, t, format!("call i32 @ts_napi_to_bool(ptr {v}, i64 %mark)"));
+                napi_tmp(o, t, format!("trunc i32 {b} to i1"))
+            }
+            Ty::Shape(shape) => {
+                let shape = *shape;
+                self.rt_used("ts_alloc");
+                self.rt_used("ts_napi_get");
+                let size = self.a.shapes[shape as usize].size;
+                let obj = napi_tmp(o, t, format!("call ptr @ts_alloc(i64 {size})"));
+                if let Some(k) = self.kind_word(&FieldOwner::Shape(shape)) {
+                    *t += 1;
+                    let kp = format!("%t{t}");
+                    let _ = writeln!(o, "  {kp} = getelementptr inbounds i8, ptr {obj}, i64 -4");
+                    let _ = writeln!(o, "  store i32 {k}, ptr {kp}");
+                }
+                let fields = self.a.shapes[shape as usize].fields.clone();
+                for (i, f) in fields.iter().enumerate() {
+                    let key = self.napi_key(&f.name);
+                    let h = napi_tmp(o, t, format!("call ptr @ts_napi_get(ptr {v}, ptr {key}, i64 %mark)"));
+                    let value = self.napi_from(o, t, &h, &f.ty, f.repr);
+                    let ll = self.field_ll(&FieldOwner::Shape(shape), i as u32);
+                    *t += 1;
+                    let p = format!("%t{t}");
+                    let _ = writeln!(
+                        o,
+                        "  {p} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {i}"
+                    );
+                    let _ = writeln!(o, "  store {ll} {value}, ptr {p}");
+                }
+                // Every field was read, so every one is present. A layout that
+                // tracks presence at all only does so for an optional field,
+                // and this boundary carries none yet.
+                if let Some(slot) = self.presence_slot(&FieldOwner::Shape(shape)) {
+                    let bits = (1u32 << fields.len()).wrapping_sub(1);
+                    *t += 1;
+                    let pp = format!("%t{t}");
+                    let _ = writeln!(
+                        o,
+                        "  {pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"
+                    );
+                    let _ = writeln!(o, "  store i32 {bits}, ptr {pp}");
+                }
+                obj
+            }
+            _ => {
+                self.rt_used("ts_napi_to_string");
+                napi_tmp(o, t, format!("call ptr @ts_napi_to_string(ptr {v}, i64 %mark)"))
+            }
+        }
+    }
+
+    /// A field name as the constant the runtime reads it from, once per name.
+    fn napi_key(&mut self, name: &str) -> String {
+        let n = self.napi_keys.len();
+        let sym = match self.napi_keys.get(name) {
+            Some(s) => return s.clone(),
+            None => format!("@ts.napi.k{n}"),
+        };
+        self.pending_globals.push(Self::napi_cstr(sym.trim_start_matches('@'), name));
+        self.napi_keys.insert(name.to_string(), sym.clone());
+        sym
+    }
+
     /// One export, as the function this compiler's own call site goes to.
     ///
     /// The handle is resolved on the first call and kept, rather than at
@@ -1880,69 +2036,29 @@ impl<'a> Emitter<'a> {
         self.rt_used("ts_napi_export");
         self.rt_used("ts_napi_call");
         let mut t = 0usize;
-        let mut tmp = |o: &mut String, line: String| {
-            t += 1;
-            let v = format!("%t{t}");
-            let _ = writeln!(o, "  {v} = {line}");
-            v
-        };
         for (i, (ty, r)) in sig.params.iter().zip(&sig.param_repr).enumerate() {
-            let h = match ty.inner() {
-                Ty::Num | Ty::NumSet(_) => {
-                    let d = if *r == Repr::Int {
-                        tmp(&mut o, format!("sitofp i64 %arg{i} to double"))
-                    } else {
-                        format!("%arg{i}")
-                    };
-                    self.rt_used("ts_napi_from_number");
-                    tmp(&mut o, format!("call ptr @ts_napi_from_number(double {d})"))
-                }
-                Ty::Bool | Ty::BoolLit(_) => {
-                    let z = tmp(&mut o, format!("zext i1 %arg{i} to i32"));
-                    self.rt_used("ts_napi_from_bool");
-                    tmp(&mut o, format!("call ptr @ts_napi_from_bool(i32 {z})"))
-                }
-                _ => {
-                    self.rt_used("ts_napi_from_string");
-                    tmp(&mut o, format!("call ptr @ts_napi_from_string(ptr %arg{i})"))
-                }
-            };
-            let slot = tmp(
-                &mut o,
-                format!("getelementptr inbounds [{n} x ptr], ptr %argv, i64 0, i64 {i}"),
+            let h = self.napi_into(&mut o, &mut t, &format!("%arg{i}"), ty, *r);
+            t += 1;
+            let slot = format!("%t{t}");
+            let _ = writeln!(
+                o,
+                "  {slot} = getelementptr inbounds [{n} x ptr], ptr %argv, i64 0, i64 {i}"
             );
             let _ = writeln!(o, "  store ptr {h}, ptr {slot}");
         }
         let argv = if n > 0 { "ptr %argv" } else { "ptr null" };
-        let r = tmp(
-            &mut o,
-            format!("call ptr @ts_napi_call(ptr %fn, i64 {n}, {argv}, i64 %mark)"),
+        t += 1;
+        let r = format!("%t{t}");
+        let _ = writeln!(
+            o,
+            "  {r} = call ptr @ts_napi_call(ptr %fn, i64 {n}, {argv}, i64 %mark)"
         );
         // The answer, converted before the scope closes: the handle it is in
         // is one of the cells that close releases.
         let answer = if void_ret {
             None
         } else {
-            Some(match sig.ret.inner() {
-                Ty::Num | Ty::NumSet(_) => {
-                    self.rt_used("ts_napi_to_number");
-                    let d = tmp(&mut o, format!("call double @ts_napi_to_number(ptr {r}, i64 %mark)"));
-                    if sig.ret_repr == Repr::Int {
-                        tmp(&mut o, format!("fptosi double {d} to i64"))
-                    } else {
-                        d
-                    }
-                }
-                Ty::Bool | Ty::BoolLit(_) => {
-                    self.rt_used("ts_napi_to_bool");
-                    let b = tmp(&mut o, format!("call i32 @ts_napi_to_bool(ptr {r}, i64 %mark)"));
-                    tmp(&mut o, format!("trunc i32 {b} to i1"))
-                }
-                _ => {
-                    self.rt_used("ts_napi_to_string");
-                    tmp(&mut o, format!("call ptr @ts_napi_to_string(ptr {r}, i64 %mark)"))
-                }
-            })
+            Some(self.napi_from(&mut o, &mut t, &r, &sig.ret, sig.ret_repr))
         };
         let _ = writeln!(o, "  call void @ts_napi_scope_close(i64 %mark)");
         match answer {
@@ -5452,6 +5568,16 @@ pub fn str_hash(bytes: &[u8]) -> u32 {
     let h = mumfold(h ^ S0, n as u64);
     let out = (h ^ (h >> 32)) as u32;
     if out == 0 { 1 } else { out }
+}
+
+/// One numbered temporary in a wrapper, which is written out of a walk rather
+/// than out of the MIR and so has no register allocator of its own.
+fn napi_tmp(o: &mut String, t: &mut usize, line: String) -> String {
+    use std::fmt::Write as _;
+    *t += 1;
+    let name = format!("%t{t}");
+    let _ = writeln!(o, "  {name} = {line}");
+    name
 }
 
 fn escape(bytes: &[u8]) -> String {

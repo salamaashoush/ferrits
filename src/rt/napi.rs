@@ -37,4 +37,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_napi_call", "ptr", &["ptr", "i64", "ptr", "i64"], Flag::NONE),
     rt("ts_napi_construct", "ptr", &["ptr", "i64", "ptr", "i64"], Flag::NONE),
     rt("ts_napi_get", "ptr", &["ptr", "ptr", "i64"], Flag::NONE),
+    // The other direction for an object: one the compiler fills a field at a
+    // time, from the layout it is converting.
+    rt("ts_napi_object", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_napi_set", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
 ];

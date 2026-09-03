@@ -19,17 +19,24 @@ cp benchmarks/napi/addon.d.ts "$work/"
 clang -O2 -shared -fPIC -I "$INC" -o "$work/addon.node" benchmarks/napi/addon.c || exit 1
 cp benchmarks/napi/addon.ts "$work/"
 
-./target/release/tsllvm --release "$work/addon.ts" -o "$work/exe" || exit 1
-"$work/exe" > "$work/mine" 2>&1
 node benchmarks/napi/addon.mjs "$work/addon.node" > "$work/theirs" 2>&1
 
-if diff -q "$work/mine" "$work/theirs" >/dev/null; then
-  echo "ok    addon.ts is byte-identical to node"
-else
-  echo "FAIL  addon.ts"
-  diff "$work/mine" "$work/theirs" | head -20
-  exit 1
-fi
+# Three builds, because the two gates that have an opinion about this boundary
+# are not `cargo build`: a handle owns a count and a scope releases a run of
+# them, so a leak or a double free shows under `--rc-check` and `--sanitize`
+# and nowhere else. The message an addon throws was read past its end until
+# the first of these said so.
+for mode in "--release" "--rc-check" "--sanitize"; do
+  ./target/release/tsllvm $mode "$work/addon.ts" -o "$work/exe" || exit 1
+  "$work/exe" > "$work/mine" 2>&1
+  if diff -q "$work/mine" "$work/theirs" >/dev/null; then
+    echo "ok    addon.ts $mode is byte-identical to node"
+  else
+    echo "FAIL  addon.ts $mode"
+    diff "$work/mine" "$work/theirs" | head -20
+    exit 1
+  fi
+done
 
 # The refusals, which are the other half of the contract: an addon with no
 # declarations beside it, and a signature this boundary cannot carry.

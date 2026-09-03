@@ -6,3 +6,7 @@ export declare function shout(s: string): string
 export declare function isEven(n: number): boolean
 export declare function note(s: string): void
 export declare function boom(): number
+
+export interface Box { width: number; height: number; label: string }
+export interface Described { area: number; summary: string; square: boolean }
+export declare function describe(b: Box): Described

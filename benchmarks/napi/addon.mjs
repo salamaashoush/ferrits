@@ -1,6 +1,6 @@
 // The same program for node, which is what the output is compared against.
 import { createRequire } from "node:module";
-const { add, shout, isEven, note, boom } = createRequire(import.meta.url)(
+const { add, shout, isEven, note, boom, describe } = createRequire(import.meta.url)(
   process.argv[2],
 );
 
@@ -13,3 +13,8 @@ try {
 } catch (e) {
   console.log("caught:", e.message);
 }
+
+const d = describe({ width: 3, height: 4, label: "panel" });
+console.log(d.area, d.summary, d.square);
+const s = describe({ width: 5, height: 5, label: "tile" });
+console.log(s.area, s.summary, s.square);

@@ -6862,7 +6862,7 @@ impl Infer<'_> {
                 // while compiling. A type it cannot is not an approximation
                 // here: the export keeps the body it does not have, and the
                 // sentence below is what the import gets.
-                if let Some(why) = napi_unbuildable(&sig) {
+                if let Some(why) = napi_unbuildable(&sig, &self.a.shapes) {
                     self.a.napi_refused.insert(
                         key,
                         format!("`{name}` is exported by {} and {why}", a.display),
@@ -6920,13 +6920,23 @@ fn dotted(t: &TSTypeName<'_>) -> Option<String> {
 /// Everything else is a member declared and not built, in the same voice
 /// `src/api/` uses for one: the alternative is a wrapper that reads a handle
 /// as a shape it is not.
-fn napi_unbuildable(sig: &crate::infer::FnSig) -> Option<String> {
-    fn carries(t: &Ty) -> bool {
-        matches!(
-            t.inner(),
+fn napi_unbuildable(sig: &crate::infer::FnSig, shapes: &[crate::infer::Shape]) -> Option<String> {
+    fn carries(t: &Ty, shapes: &[crate::infer::Shape]) -> bool {
+        if matches!(t, Ty::Opt(..)) {
+            return false;
+        }
+        match t.inner() {
             Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Str | Ty::StrLit(_)
-                | Ty::StrSet(_)
-        ) && !matches!(t, Ty::Opt(..))
+            | Ty::StrSet(_) => true,
+            // A layout crosses field by field, in its own order, so it carries
+            // exactly when every field does. Recursion terminates because a
+            // shape's index is smaller than any shape holding it: a layout is
+            // interned before anything can name it.
+            Ty::Shape(i) => shapes
+                .get(*i as usize)
+                .is_some_and(|s| s.fields.iter().all(|f| carries(&f.ty, shapes))),
+            _ => false,
+        }
     }
     if sig.is_async || sig.is_generator {
         return Some(
@@ -6939,18 +6949,18 @@ fn napi_unbuildable(sig: &crate::infer::FnSig) -> Option<String> {
         return Some("takes a rest parameter, which Node-API has no arity for".into());
     }
     for (i, p) in sig.params.iter().enumerate() {
-        if !carries(p) {
+        if !carries(p, shapes) {
             return Some(format!(
                 "its parameter {} is `{p}`, and what crosses this boundary is a `number`, \
-                 a `boolean` or a `string`",
+                 a `boolean`, a `string`, or an object whose fields are those",
                 i + 1
             ));
         }
     }
-    if !matches!(sig.ret.inner(), Ty::Void | Ty::Undef) && !carries(&sig.ret) {
+    if !matches!(sig.ret.inner(), Ty::Void | Ty::Undef) && !carries(&sig.ret, shapes) {
         return Some(format!(
-            "it answers `{}`, and what crosses this boundary is a `number`, a `boolean` \
-             or a `string`",
+            "it answers `{}`, and what crosses this boundary is a `number`, a `boolean`, \
+             a `string`, or an object whose fields are those",
             sig.ret
         ));
     }

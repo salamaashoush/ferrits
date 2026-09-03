@@ -195,6 +195,22 @@ static void set_pending(const TsNapiVal *v) {
   has_pending = 1;
 }
 
+// A `TsString`'s bytes as a C string.
+//
+// `ts_str_flatten` answers a pointer and a length and promises no terminator:
+// a slice of a larger string ends where the slice does and the byte after it
+// belongs to something else. Reading one with `%s` walked off the end into
+// freed memory, which `--rc-check` printed as its poison and a release build
+// would have printed as whatever was next.
+static const char *c_str(void *str, char *buf, size_t room) {
+  TsString *s = str;
+  size_t n = (size_t)s->len;
+  if (n >= room) n = room - 1;
+  memcpy(buf, ts_str_flatten(s), n);
+  buf[n] = 0;
+  return buf;
+}
+
 // The message an addon's error carries, for the throw that replaces it. An
 // `Error` the addon built is an object with a `message`; anything else is
 // reported as what it was.
@@ -202,12 +218,12 @@ static void pending_message(char *out, size_t room) {
   if (pending.tag == TS_NV_OBJECT) {
     TsNapiProp *p = prop_of(pending.p, "message");
     if (p && p->value.tag == TS_NV_STRING) {
-      snprintf(out, room, "%s", ts_str_flatten(p->value.p));
+      c_str(p->value.p, out, room);
       return;
     }
   }
   if (pending.tag == TS_NV_STRING) {
-    snprintf(out, room, "%s", ts_str_flatten(pending.p));
+    c_str(pending.p, out, room);
     return;
   }
   snprintf(out, room, "the addon threw a value that is not an error");
@@ -398,6 +414,20 @@ void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark) {
   return (t == TS_NV_OBJECT || t == TS_NV_ARRAY) ? out : H(self);
 }
 
+void *ts_napi_object(void) {
+  TsNapiVal *h = fresh();
+  h->tag = TS_NV_OBJECT;
+  h->owns = 1;
+  h->p = obj_new();
+  return H(h);
+}
+
+void ts_napi_set(void *obj, const char *name, void *value) {
+  TsNapiProp *p = prop_set(V(obj)->p, name);
+  if (p->value.owns) val_release(&p->value);
+  val_retain_into(&p->value, V(value));
+}
+
 void *ts_napi_get(void *obj, const char *name, int64_t mark) {
   TsNapiVal *v = V(obj);
   if (v->tag != TS_NV_OBJECT && v->tag != TS_NV_ARRAY) {
@@ -566,25 +596,33 @@ napi_status napi_has_named_property(napi_env e, napi_value o, const char *k,
 // throughout: its `Object::Set` takes a `Napi::Value`. A symbol key is the
 // string it carries, which keeps an addon's private keys apart from its
 // ordinary ones only by what it chose to describe them as.
-static const char *key_of(napi_value k) {
+//
+// Into the caller's buffer, for the reason `c_str` gives: a property name that
+// arrived as a slice has no terminator of its own.
+enum { TSI_NAPI_KEY = 256 };
+
+static const char *key_of(napi_value k, char *buf) {
   TsNapiVal *v = V(k);
   if (v->tag == TS_NV_STRING || v->tag == TS_NV_SYMBOL)
-    return ts_str_flatten(v->p);
+    return c_str(v->p, buf, TSI_NAPI_KEY);
   return "";
 }
 
 napi_status napi_set_property(napi_env e, napi_value o, napi_value k,
                               napi_value v) {
-  return napi_set_named_property(e, o, key_of(k), v);
+  char buf[TSI_NAPI_KEY];
+  return napi_set_named_property(e, o, key_of(k, buf), v);
 }
 
 napi_status napi_get_property(napi_env e, napi_value o, napi_value k,
                               napi_value *r) {
-  return napi_get_named_property(e, o, key_of(k), r);
+  char buf[TSI_NAPI_KEY];
+  return napi_get_named_property(e, o, key_of(k, buf), r);
 }
 
 napi_status napi_has_property(napi_env e, napi_value o, napi_value k, bool *r) {
-  return napi_has_named_property(e, o, key_of(k), r);
+  char buf[TSI_NAPI_KEY];
+  return napi_has_named_property(e, o, key_of(k, buf), r);
 }
 
 napi_status napi_typeof(napi_env e, napi_value x, napi_valuetype *r) {
@@ -699,8 +737,9 @@ napi_status napi_define_properties(napi_env e, napi_value o, size_t n,
                                    const napi_property_descriptor *d) {
   if (V(o)->tag != TS_NV_OBJECT) return napi_object_expected;
   for (size_t i = 0; i < n; i++) {
+    char kb[TSI_NAPI_KEY];
     const char *name = d[i].utf8name ? d[i].utf8name
-                                     : (d[i].name ? key_of(d[i].name) : NULL);
+                                     : (d[i].name ? key_of(d[i].name, kb) : NULL);
     if (!name) continue;
     TsNapiProp *p = prop_set(V(o)->p, name);
     if (p->value.owns) val_release(&p->value);
@@ -948,8 +987,10 @@ static napi_status make_error(napi_env e, const char *code, const char *msg,
 napi_status napi_create_error(napi_env e, napi_value code, napi_value msg,
                               napi_value *r) {
   (void)code;
-  return make_error(e, NULL, msg && V(msg)->tag == TS_NV_STRING
-                                 ? ts_str_flatten(V(msg)->p) : "", r);
+  char buf[512];
+  return make_error(
+      e, NULL,
+      msg && V(msg)->tag == TS_NV_STRING ? c_str(V(msg)->p, buf, sizeof buf) : "", r);
 }
 
 napi_status napi_create_type_error(napi_env e, napi_value code, napi_value msg,

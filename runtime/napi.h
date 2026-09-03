@@ -210,6 +210,12 @@ void *ts_napi_call(void *fn, int64_t argc, void **argv, int64_t mark);
 // A property off a handle, which is a call wherever the addon declared an
 // accessor and a lookup otherwise.
 void *ts_napi_get(void *obj, const char *name, int64_t mark);
+// An object to build one of the addon's arguments in, and one property on it.
+// The compiler writes one `set` per field of the layout it is converting, in
+// the layout's own order, because that is what it knows and the addon does
+// not care what order they arrive in.
+void *ts_napi_object(void);
+void ts_napi_set(void *obj, const char *name, void *value);
 // A class the addon defined, constructed: `new C(...)`.
 void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark);
 // What a handle is, as this compiler's `typeof` would answer it.

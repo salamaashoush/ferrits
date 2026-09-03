@@ -1,4 +1,4 @@
-import { add, shout, isEven, note, boom } from "./addon.node";
+import { add, shout, isEven, note, boom, describe } from "./addon.node";
 
 console.log(add(2, 3));
 console.log(shout("hello addon"));
@@ -9,3 +9,8 @@ try {
 } catch (e) {
   console.log("caught:", (e as Error).message);
 }
+
+const d = describe({ width: 3, height: 4, label: "panel" });
+console.log(d.area, d.summary, d.square);
+const s = describe({ width: 5, height: 5, label: "tile" });
+console.log(s.area, s.summary, s.square);
