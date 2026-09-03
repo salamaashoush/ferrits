@@ -817,6 +817,7 @@ mod set;
 pub mod sqlite;
 mod dir;
 mod statwatcher;
+mod timers;
 mod dirent;
 pub mod stats;
 mod stdio;
@@ -898,6 +899,7 @@ static TABLES: &[&[Member]] = &[
     stats::MEMBERS,
     dir::MEMBERS,
     statwatcher::MEMBERS,
+    timers::MEMBERS,
     dirent::MEMBERS,
     stdio::MEMBERS,
     stream::MEMBERS,
@@ -971,6 +973,11 @@ pub static MODULES: &[&str] = &[
     "sqlite",
     "stream",
     "string_decoder",
+    // The callback half is a table and the promise half is TypeScript, which
+    // is why only one of them is in `TABLES`. Both are here, because
+    // `module.builtinModules` is this list and node's carries both.
+    "timers",
+    "timers/promises",
     "tls",
     "tty",
     "url",
@@ -1630,6 +1637,11 @@ pub static LIBRARIES: &[(&str, &str)] = &[
     // is `MODULE_NOT_FOUND` there, so the bare name stays a program's own to
     // use and this entry cannot shadow a `./test.ts`.
     ("node:test", "lib/test/index.ts"),
+    // The promise half of the timers, under both spellings: node resolves
+    // `timers/promises` as well as `node:timers/promises`, unlike `test`, so
+    // the bare name cannot be left to a program's own file the way that one is.
+    ("node:timers/promises", "lib/timers/promises.ts"),
+    ("timers/promises", "lib/timers/promises.ts"),
     ("tsllvm:tui/widgets", "lib/tui/widgets.ts"),
     // Modal editing and the pane that draws it. A surface of its own rather
     // than more of `widgets`, because a program that wants a form should not
