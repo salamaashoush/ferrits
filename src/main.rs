@@ -436,7 +436,7 @@ fn main() {
                     coro::split(body, &mut frames);
                     coro::seal(body);
                 }
-                let slots = rc::Slots::new(&analysis, &b.envs, &frames, &b.global_types());
+                let slots = rc::Slots::new(&analysis, &b.envs, &frames, &b.global_types(), &all);
                 for body in &mut all {
                     rc::insert(body, &slots);
                     rc::finish_unwind_edges(body);
@@ -2704,7 +2704,7 @@ fn build_via_mir(
         eprintln!("  coro: {} ms", tc.elapsed().as_millis());
     }
     let tr = std::time::Instant::now();
-    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types());
+    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies);
     for body in &mut bodies {
         if let Err(problems) = verify::verify(body) {
             for p in &problems {

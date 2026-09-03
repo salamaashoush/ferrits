@@ -639,6 +639,25 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       million caught and read in the handler are 6 ms: 3 ns a throw against
       bun's 171 and node's 1,677, on the row where bun led. `await` of a rejected promise still raises: `ts_await_value` is a C
       frame and the exception has to cross it
+- [x] BL. A module-level binding written once is borrowed rather than counted.
+      `draw.rect(RECTS[i], colour)` reads the singleton out of a global and
+      the rectangle out of another, and each was dup'd to be passed and
+      dropped afterwards for a value that cannot go: the binding holds its
+      reference for the whole run. `stable_globals` is the program-wide half,
+      because a body on its own cannot see the assignment in another one, and
+      it asks three things: one write in the program, that write in the module
+      initialiser, and its block not on a cycle. The third is the one that is
+      easy to miss: one assignment *written* is not one assignment *run*, and
+      `for (…) g = new T()` replaces the value every turn. The other half is
+      that nothing in the group may keep the value, which is
+      `mark_borrowed_params`'s own walk with one difference: a copy into
+      another local of the group keeps nothing, because that local is being
+      borrowed too. Without that the group would be the temporary the builder
+      routes every global read through, and that temporary is always copied.
+      A frame making four such calls went from 48 counting operations to 20,
+      which is 1.11 billion instructions retired against 545 million and 27 ms
+      against 14. `benchmarks/micro/singleton.ts` is the row and `just rc` is
+      the gate, the failure mode here being a free rather than a leak
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and

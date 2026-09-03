@@ -640,6 +640,13 @@ pub struct Slots {
     env: Vec<Vec<(Ty, bool)>>,
     frame: Vec<Vec<(Ty, bool)>>,
     global: HashMap<String, Ty>,
+    /// The module-level bindings whose value cannot change once the program is
+    /// running, which is what `mark_global_borrows` is allowed to borrow from.
+    ///
+    /// A question about the program rather than about one body, which is why
+    /// it is computed here: `insert` sees a body at a time, and the assignment
+    /// that would make a binding unstable is usually in another one.
+    stable: HashSet<String>,
 }
 
 impl Slots {
@@ -648,8 +655,10 @@ impl Slots {
         envs: &[Vec<EnvSlot>],
         frames: &[Vec<FrameSlot>],
         globals: &[(String, Ty)],
+        bodies: &[Body],
     ) -> Slots {
         Slots {
+            stable: stable_globals(bodies),
             class: a
                 .classes
                 .iter()
@@ -670,6 +679,12 @@ impl Slots {
                 .collect(),
             global: globals.iter().cloned().collect(),
         }
+    }
+
+    /// Whether a module-level binding still holds what it was given for the
+    /// whole of the run.
+    fn stable_global(&self, name: &str) -> bool {
+        self.stable.contains(name)
     }
 
     /// What a store into this place overwrites, where that is a counted value
@@ -763,6 +778,7 @@ fn overwrites_a_counted_slot(body: &Body, slots: &Slots) -> bool {
 pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_frame_locals(body);
     mark_borrowed_params(body);
+    mark_global_borrows(body, slots);
     mark_element_borrows(body);
     mark_retag_borrows(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
@@ -1453,6 +1469,26 @@ fn mark_borrowed_params(body: &mut Body) {
     if params.is_empty() {
         return;
     }
+    let retained = retained_locals(body, &HashSet::default());
+    for p in params {
+        if !retained.contains(&p) {
+            body.locals[p as usize].borrowed = true;
+        }
+    }
+}
+
+/// The locals this body keeps a value of past the statement that read it.
+///
+/// Storing into a container, building an aggregate, boxing, returning and
+/// throwing all outlive the read, and so does a copy into a local that might
+/// do any of those. Everything else is a borrow: a call holds its arguments
+/// for the length of the call and the caller holds them across it.
+///
+/// `borrowing` is the set being considered for a borrow of its own, and a copy
+/// into one of those keeps nothing: it is the same borrow under another name,
+/// and its own uses are in this walk too. `mark_borrowed_params` passes an
+/// empty set, a parameter arriving borrowed already.
+fn retained_locals(body: &Body, borrowing: &HashSet<LocalId>) -> HashSet<LocalId> {
     let mut retained: HashSet<LocalId> = HashSet::default();
     let note = |o: &Operand, retained: &mut HashSet<LocalId>| {
         if let Some(l) = o.local() {
@@ -1464,6 +1500,11 @@ fn mark_borrowed_params(body: &mut Body) {
         for st in &b.stmts {
             match &st.kind {
                 StmtKind::Assign(place, rv) => {
+                    if let (Place::Local(w), RValue::Use(_)) = (place, rv) {
+                        if borrowing.contains(w) {
+                            continue;
+                        }
+                    }
                     // The base of a field or an index is inspected, not kept.
                     // What is stored *into* one is.
                     match rv {
@@ -1518,12 +1559,7 @@ fn mark_borrowed_params(body: &mut Body) {
             note(o, &mut retained);
         }
     }
-
-    for p in params {
-        if !retained.contains(&p) {
-            body.locals[p as usize].borrowed = true;
-        }
-    }
+    retained
 }
 
 /// A local every one of whose values the escape analysis kept in the frame.
@@ -2343,4 +2379,219 @@ fn seed_locals(body: &mut Body, report: &mut Report) {
     }
     head.extend(std::mem::take(&mut body.blocks[ENTRY as usize].stmts));
     body.blocks[ENTRY as usize].stmts = head;
+}
+
+/// The module-level bindings a body may borrow from rather than count.
+///
+/// The value in one has to be there for as long as any local that read it is
+/// alive, and what makes that true is nothing ever assigning the binding
+/// again. Three conditions, and each is a way it stops being true:
+///
+/// - one assignment in the whole program, because a second is what could let
+///   the value go while a borrow of it is live;
+/// - that assignment in the module initialiser, which is where a `const` at
+///   module level is written and which runs before anything else;
+/// - and its block not on a cycle, because one assignment written is not one
+///   assignment *run*: `for (…) g = new T()` is a single statement that
+///   replaces the value every turn, and a borrow taken before it would name a
+///   value the replacement released.
+///
+/// A binding nothing assigns at all is stable too. It holds null for the whole
+/// run, and counting null is a call that does nothing.
+fn stable_globals(bodies: &[Body]) -> HashSet<String> {
+    let mut writes: HashMap<String, u32> = HashMap::default();
+    let mut at_init: HashSet<String> = HashSet::default();
+    for body in bodies {
+        let init = body.name == "main";
+        let cycles = if init { blocks_on_a_cycle(body) } else { HashSet::default() };
+        for (b, blk) in body.blocks.iter().enumerate() {
+            let mut wrote = |place: &Place| {
+                let Place::Global(g) = place else { return };
+                *writes.entry(g.clone()).or_default() += 1;
+                if init && !cycles.contains(&(b as BlockId)) {
+                    at_init.insert(g.clone());
+                }
+            };
+            for st in &blk.stmts {
+                if let StmtKind::Assign(place, _) = &st.kind {
+                    wrote(place);
+                }
+            }
+            // A call may answer straight into one, which is a write like any
+            // other and is not a statement.
+            if let Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } =
+                &blk.term
+            {
+                wrote(p);
+            }
+        }
+    }
+    // Everything a body could name, less the ones a write disqualifies. The
+    // set is the complement so that a binding nothing writes at all is in it:
+    // one of those holds null for the whole run, which is as stable as a value
+    // gets.
+    let mut out: HashSet<String> = HashSet::default();
+    for body in bodies {
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let StmtKind::Assign(_, RValue::Load(Place::Global(g))) = &st.kind else {
+                    continue;
+                };
+                if writes.get(g).copied().unwrap_or(0) <= 1
+                    && (!writes.contains_key(g) || at_init.contains(g))
+                {
+                    out.insert(g.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every block that can reach itself.
+///
+/// Reachability from each of a block's successors rather than a dominator
+/// tree, because what is being asked is only whether a statement runs more
+/// than once and there are a handful of global assignments to ask it about.
+fn blocks_on_a_cycle(body: &Body) -> HashSet<BlockId> {
+    let mut out = HashSet::default();
+    let n = body.blocks.len() as BlockId;
+    for b in 0..n {
+        let mut seen: HashSet<BlockId> = HashSet::default();
+        let mut stack: Vec<BlockId> = body.blocks[b as usize].term.successors();
+        while let Some(next) = stack.pop() {
+            if next == b {
+                out.insert(b);
+                break;
+            }
+            if !seen.insert(next) {
+                continue;
+            }
+            stack.extend(body.blocks[next as usize].term.successors());
+        }
+    }
+    out
+}
+
+/// A local that names what a module-level binding holds, without keeping it
+/// alive.
+///
+/// `draw.rect(r, colour)` reads the `draw` singleton out of a global and the
+/// rectangle out of an array that is another one, and the pair around each is
+/// pure cost: the binding holds its reference for the whole run, so the value
+/// cannot go while a local that read it is alive. That was 1.8 ns a counted
+/// argument, and one `draw.rect` was paying it twenty-four times.
+///
+/// Two things have to hold and both are checked. The binding has to be one
+/// `stable_globals` answers for, which is the program-wide half. And no local
+/// in the group may be kept: a borrow stored into a container is a reference
+/// that container will release and nobody took, which frees a value the global
+/// still points at rather than leaking one. `retained_locals` is the same walk
+/// `mark_borrowed_params` makes, with one difference that is the whole of what
+/// makes this reach anything: a copy into another local of the group does not
+/// count as keeping it, because that local is being borrowed too. The builder
+/// routes every global read through a temporary, so without that the group
+/// would be the temporary alone and the temporary is always copied.
+fn mark_global_borrows(body: &mut Body, slots: &Slots) {
+    let n = body.locals.len();
+    // Every definition of each local, as either the global it reads, a copy of
+    // another local, or something else.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Def<'a> {
+        Global(&'a str),
+        Copy(LocalId),
+        Undef,
+        Other,
+    }
+    let mut defs: Vec<Vec<Def>> = vec![Vec::new(); n];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            defs[*l as usize].push(match rv {
+                RValue::Load(Place::Global(g)) => Def::Global(g.as_str()),
+                RValue::Use(Operand::Const(Const::Undef)) => Def::Undef,
+                RValue::Use(o) => match o.place() {
+                    Some(Place::Local(m)) => Def::Copy(*m),
+                    _ => Def::Other,
+                },
+                _ => Def::Other,
+            });
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } = &blk.term
+        {
+            defs[*l as usize].push(Def::Other);
+        }
+    }
+
+    let eligible = |l: LocalId| -> bool {
+        let d = &body.locals[l as usize];
+        !d.borrowed && !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
+    };
+
+    let mut group: HashSet<LocalId> = HashSet::default();
+    for l in 0..n as LocalId {
+        if !eligible(l) || defs[l as usize].is_empty() {
+            continue;
+        }
+        let mut names: Option<&str> = None;
+        let ok = defs[l as usize].iter().all(|d| match d {
+            Def::Undef => true,
+            Def::Global(g) => match names {
+                Some(seen) => seen == *g,
+                None => {
+                    names = Some(g);
+                    true
+                }
+            },
+            _ => false,
+        });
+        if ok && names.is_some_and(|g| slots.stable_global(g)) {
+            group.insert(l);
+        }
+    }
+    if group.is_empty() {
+        return;
+    }
+
+    // A local whose every definition is a copy of one already in the group is
+    // the same borrow under another name.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for l in 0..n as LocalId {
+            if group.contains(&l) || !eligible(l) || defs[l as usize].is_empty() {
+                continue;
+            }
+            let joins = defs[l as usize].iter().all(|d| match d {
+                Def::Undef => true,
+                Def::Copy(m) => group.contains(m),
+                _ => false,
+            });
+            if joins {
+                group.insert(l);
+                changed = true;
+            }
+        }
+    }
+
+    // Anything kept comes out, and takes with it whatever was only in because
+    // it was copied there.
+    loop {
+        let kept = retained_locals(body, &group);
+        let bad: Vec<LocalId> = group.iter().copied().filter(|l| kept.contains(l)).collect();
+        if bad.is_empty() {
+            break;
+        }
+        for l in bad {
+            group.remove(&l);
+        }
+        if group.is_empty() {
+            return;
+        }
+    }
+
+    for l in group {
+        body.locals[l as usize].borrowed = true;
+    }
 }
