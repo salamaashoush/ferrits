@@ -1732,12 +1732,36 @@ void ts_loop_pump(double ms) {
       deliver(evs, n);
       continue;
     }
-    struct timespec ts;
-    ts.tv_sec = (time_t)(left / 1000.0);
-    ts.tv_nsec = (long)((left - (double)ts.tv_sec * 1000.0) * 1e6);
-    double slept = now_ms_f();
-    nanosleep(&ts, NULL);
-    lp->idle_ms += now_ms_f() - slept;
+    // The last stretch is slept all but a slice and then spun out.
+    //
+    // `nanosleep` wakes when the scheduler next gets round to it, which at
+    // 144 Hz showed as a worst frame of 7.49 ms against raylib's 6.99 and a
+    // best of 6.41: half a millisecond of jitter either way on a 6.94 ms
+    // budget. raylib reserves five per cent of every wait for the same reason,
+    // in `WaitTime`'s `SUPPORT_PARTIALBUSY_WAIT_LOOP`.
+    //
+    // The reserve is a fifth of a millisecond rather than a percentage,
+    // because what has to be covered is the scheduler's granularity and that
+    // does not scale with the frame. At 144 Hz it is three per cent of a
+    // frame, which is what steady pacing costs; the spin drains the queues
+    // rather than only burning, so a microtask due in that window still runs.
+    const double reserve = 0.2;
+    if (left > reserve) {
+      double nap = left - reserve;
+      struct timespec ts;
+      ts.tv_sec = (time_t)(nap / 1000.0);
+      ts.tv_nsec = (long)((nap - (double)ts.tv_sec * 1000.0) * 1e6);
+      double slept = now_ms_f();
+      nanosleep(&ts, NULL);
+      lp->idle_ms += now_ms_f() - slept;
+      continue;
+    }
+    double spun = now_ms_f();
+    while (now_ms_f() < deadline_ms) {
+      if (lp->tick_head || lp->ready_head) pump_once(0);
+    }
+    lp->idle_ms += now_ms_f() - spun;
+    return;
   }
 }
 
