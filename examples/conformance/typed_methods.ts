@@ -115,3 +115,16 @@ try {
 } catch {
   console.log("with oob", "threw");
 }
+
+// A string conversion is not the join a slot-per-element helper would do: a
+// view's element is its own width, so every one of these but the eight-byte
+// case used to read past the element it was on.
+console.log("str i8  ", String(new Int8Array([-5, 7])));
+console.log("str u8  ", String(new Uint8Array([108, 97])));
+console.log("str i16 ", String(new Int16Array([-500, 7])));
+console.log("str u32 ", String(new Uint32Array([5, 7])));
+console.log("str f32 ", String(new Float32Array([1.5, 2])));
+console.log("str f64 ", String(new Float64Array([1.5, 2])));
+console.log("str big ", String(new BigInt64Array(2)));
+console.log("str none", JSON.stringify(String(new Uint8Array(0))));
+console.log("template", `${new Uint8Array([1, 2])}`);

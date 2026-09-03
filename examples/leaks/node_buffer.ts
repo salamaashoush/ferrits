@@ -23,6 +23,9 @@ for (let i = 0; i < N; i++) {
   const b = Buffer.from(text);
   coded = (coded + b.toString("hex").length + b.toString("base64").length) % 251;
   coded = (coded + b.toString("latin1").length + b.toString().length) % 251;
+  // The decode a string conversion reaches, which is that last one again by
+  // another route: node gives `String(buf)` `Buffer.prototype.toString`.
+  coded = (coded + String(b).length + `${b}`.length) % 251;
   // Answered and dropped on the spot rather than bound, which is the case
   // with its own release path.
   b.toString("utf16le");

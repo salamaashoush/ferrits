@@ -2073,6 +2073,13 @@ that nobody wrote down is the failure mode, not the approximation.
 
 ## Traps that have already cost a day
 
+- A typed array is not an array of slots. `ts_array_join` and everything shaped
+  like it read one slot per element, which is eight bytes, and a view's element
+  is its own width: sending a `Uint8Array` through one read eight bytes at a
+  one-byte stride and answered five numbers for four bytes. `Float64Array` came
+  out right, its width being the slot's, so a probe that tried one width proved
+  nothing. `ts_bytes_join` and the `RecvWidth` argument beside it are what a
+  view's elements are read through.
 - The unit lists in `src/main.rs` are read by `sed` from two shell scripts,
   `runtime/tests/run.sh` and `runtime/tests/linux/run.sh`, and the second is
   skipped where the host is already Linux on glibc. Moving or renaming one of

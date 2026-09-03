@@ -166,6 +166,8 @@ for (let i = 0; i < N; i++) {
   t[1] = -1n;
   for (const v of t) wide64 = (wide64 + v) % 251n;
   wide64 = (wide64 + BigInt(t.indexOf(-1n)) + BigInt(t.join(",").length)) % 251n;
+  // The string form, which is that join through a helper of its own.
+  wide64 = (wide64 + BigInt(String(t).length)) % 251n;
   wide64 = (wide64 + t.map((v) => v + 1n)[0]!) % 251n;
   // Answered and dropped on the spot rather than bound.
   t.toSorted();

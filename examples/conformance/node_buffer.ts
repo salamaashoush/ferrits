@@ -154,3 +154,9 @@ const copied = Buffer.from(original);
 copied[0] = 65;
 console.log(original.toString(), copied.toString());
 console.log(Buffer.from("aGk=", "base64").toString(), Buffer.from("6869", "hex").toString());
+// A `Buffer`'s string form is its bytes decoded rather than listed, which is
+// `Buffer.prototype.toString` and not the one it inherited from `Uint8Array`.
+console.log("string  ", JSON.stringify(String(Buffer.from("late\n"))));
+console.log("template", JSON.stringify(`${Buffer.from("hi")}`));
+console.log("invalid ", JSON.stringify(String(Buffer.from([0xff, 0xfe]))));
+console.log("empty   ", JSON.stringify(String(Buffer.alloc(0))));

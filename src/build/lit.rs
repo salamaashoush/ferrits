@@ -493,18 +493,17 @@ impl<'a> Builder<'a> {
     }
 
     /// An array read as a string, which is its elements joined by commas.
-    fn array_to_string(&mut self, o: Operand, ty: &Ty, span: Span) -> R<Operand> {
-        let elem = match ty {
-            Ty::Array(e) => (**e).clone(),
-            Ty::TypedArray(p) => {
-                if p.is_big() { Ty::BigInt } else { Ty::Num }
-            }
-            other => other.clone(),
-        };
-        let repr = self.a.elem_repr(&elem);
+    fn array_to_string(
+        &mut self,
+        o: Operand,
+        ty: &Ty,
+        elem: &Ty,
+        span: Span,
+    ) -> R<Operand> {
+        let repr = self.a.elem_repr(elem);
         let comma = self.intern(",");
         let o = self.into_temp(RValue::Use(o), ty.clone(), Repr::F64);
-        self.join_op(o, &elem, repr, Operand::Const(Const::Str(comma)), span)
+        self.join_op(o, elem, repr, Operand::Const(Const::Str(comma)), span)
     }
 
     /// A class instance read as a string: the `toString` it declares, or the
@@ -697,9 +696,48 @@ impl<'a> Builder<'a> {
             // is what `Array.prototype.toString` does. It is a loop rather
             // than a call wherever the elements have no bounded spelling, so
             // a nested one joins its own.
-            (Ty::Array(_) | Ty::TypedArray(_), _) => {
-                let of = ty.inner().clone();
-                return self.array_to_string(o, &of, span);
+            (Ty::Array(e), _) => {
+                let elem = (**e).clone();
+                return self.array_to_string(o, ty, &elem, span);
+            }
+            // A `Buffer`'s is its bytes decoded rather than listed, because
+            // node gives a string conversion the `toString` on
+            // `Buffer.prototype` and not the one it inherited:
+            // `String(Buffer.from("hi"))` is `"hi"` where
+            // `String(new Uint8Array([104, 105]))` is `"104,105"`.
+            (Ty::TypedArray(crate::ty::Prim::U8B), _) => {
+                let enc = self.intern("utf8");
+                let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                let rv = self.rt_call(
+                    "ts_buf_to_str",
+                    vec![o, Operand::Const(Const::Str(enc)), Operand::Const(Const::Int(0)), len],
+                    Ty::Str,
+                    Repr::F64,
+                );
+                return Ok(self.into_temp(rv, Ty::Str, Repr::F64));
+            }
+            // Every other width joins the same way an array does, through the
+            // helper `%TypedArray%.prototype.toString` already uses. Not
+            // `ts_array_join`, which reads one slot per element: a view's
+            // element is its own width, so that read eight bytes at a
+            // one-byte stride and answered five numbers for a four-byte
+            // `Uint8Array`. Only `Float64Array` came out right, its width
+            // being the slot's.
+            (Ty::TypedArray(p), _) => {
+                let helper =
+                    if p.is_big() { "ts_bytes_join_big" } else { "ts_bytes_join" };
+                let sep = self.intern(",");
+                let rv = self.rt_call(
+                    helper,
+                    vec![
+                        o,
+                        Operand::Const(Const::Str(sep)),
+                        Operand::Const(Const::Int(p.tag())),
+                    ],
+                    Ty::Str,
+                    Repr::F64,
+                );
+                return Ok(self.into_temp(rv, Ty::Str, Repr::F64));
             }
             // `[object Object]`, which is what node writes for anything whose
             // `toString` is the one it inherited. A class that declares its
