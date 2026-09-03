@@ -12,6 +12,11 @@ namespace below, and `NEXT-GFX.md` is the newest area: raylib, rlgl and raygui
 bound whole, where the binding is **generated** from the C headers rather than
 written, and where the generator is the file to change.
 
+`NEXT-EXTEND.md` is a research brief rather than a built area: SQL checked
+while compiling, the way sqlx does it, and what a program may add to a surface
+this compiler laid out, which is TypeScript's four declaration-merging forms.
+Its two decisions are not made yet and the file says what each turns on.
+
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
 compiler has never heard of. Its counts come from `es/LEDGER.md`, which
