@@ -13,6 +13,9 @@ where the binding is **generated** from the C headers rather than written and
 the generator is the file to change. `NEXT-TEMPORAL.md` is the newest area and
 the one that introduced a global backed by a library: what it decided about the
 ISO calendar, and what the time zone database under `ZonedDateTime` would take.
+`NEXT-ICU.md` is where that data comes from and is the one area with nothing
+built yet: it is what was measured before designing against it, including that
+ICU4X carries the time zone half as well as the locale half.
 
 `NEXT-EXTEND.md` is a research brief rather than a built area: SQL checked
 while compiling, the way sqlx does it, and what a program may add to a surface
