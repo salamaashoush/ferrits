@@ -1,3 +1,7 @@
+// tsc-diverges: TS2769 -- `@types/node` has no `collation` on a `Collator`'s
+// options and no `roundingPriority` on a `PluralRules`'s. Node takes both and
+// reports both back through `resolvedOptions`, which is what this file prints,
+// so the types are behind the runtime.
 // `resolvedOptions`, the one member here whose *shape* the call decides.
 //
 // `{ style: "currency" }` answers three keys a decimal format does not have,
