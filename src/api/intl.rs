@@ -54,6 +54,12 @@ fn segments_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     }
 }
 
+/// What every `formatToParts` here answers: node's own `{ type, value }`, one
+/// per piece, in the order they were written.
+fn parts_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Array(Box::new(crate::api::record::ty(r, "IntlPart")?)))
+}
+
 /// One segment, or nothing where the index is outside the input.
 fn containing_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let word = match r.recv() {
@@ -96,9 +102,12 @@ members! {
         // wrote is one ICU skeleton and this is the format through it.
         fn format(Num) -> Str = Lower::Rt("ts_intl_number_format", &[Recv, At(0)]);
         // The same, split into the pieces node names: `integer`, `group`,
-        // `decimal`, `fraction`, `minusSign` and the rest. A record type per
-        // part, which the table has no way to spell yet.
-        fn formatToParts(Num) -> _ = Lower::Todo;
+        // `decimal`, `fraction`, `minusSign` and the rest. Three of those are
+        // the value's rather than the field's, which is why the helper takes
+        // it: a sign is a minus or a plus by what was formatted, and the
+        // integer field is where `NaN` and `∞` land.
+        fn formatToParts(Num) -> _ from parts_ty =
+            Lower::Rt("ts_intl_number_parts", &[Recv, At(0), Ops]);
         fn formatRange(Num, Num) -> Str = Lower::Todo;
         fn formatRangeToParts(Num, Num) -> _ = Lower::Todo;
         fn resolvedOptions() -> _ = Lower::Todo;
@@ -119,7 +128,10 @@ members! {
         // receiver's time where a `Date` arrives and passes the double either
         // way, so nothing crosses the boundary but a number.
         fn format(_) -> Str = Lower::Custom(crate::build::lower::intl::datetime_format);
-        fn formatToParts(_) -> _ = Lower::Todo;
+        // The same argument in the same two shapes, split into the fields the
+        // pattern wrote and the literals between them.
+        fn formatToParts(_) -> _ from parts_ty =
+            Lower::Custom(crate::build::lower::intl::datetime_parts);
         fn formatRange(_, _) -> Str = Lower::Todo;
         fn resolvedOptions() -> _ = Lower::Todo;
     }
@@ -160,9 +172,9 @@ members! {
 
     "Intl.ListFormat.prototype" {
         fn format([Str]) -> Str = Lower::Rt("ts_intl_list_format", &[Recv, At(0)]);
-        // The same, split into the items and the literals between them, which
-        // needs a record type the table has no way to spell yet.
-        fn formatToParts([Str]) -> _ = Lower::Todo;
+        // The same, split into the items and the literals between them.
+        fn formatToParts([Str]) -> _ from parts_ty =
+            Lower::Rt("ts_intl_list_parts", &[Recv, At(0), Ops]);
         fn resolvedOptions() -> _ = Lower::Todo;
     }
 
@@ -177,6 +189,13 @@ members! {
         // the number. An unknown one is a `RangeError` naming it, as node's.
         fn format(Num, Str) -> Str =
             Lower::Rt("ts_intl_reltime_format", &[Recv, At(0), At(1)]);
+        // The one `formatToParts` not built, and it is node's shape rather
+        // than ICU that stops it: a numeric part carries a third key naming
+        // the unit and a literal part does not, so node's array holds two
+        // object shapes. An array here holds one type, and a record with an
+        // optional `unit` would print the key on the literals, where node has
+        // none. The refusal is the contract: a divergence a program could not
+        // see is worse than a member that says what it cannot do.
         fn formatToParts(Num, Str) -> _ = Lower::Todo;
         fn resolvedOptions() -> _ = Lower::Todo;
     }

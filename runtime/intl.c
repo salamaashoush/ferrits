@@ -32,7 +32,9 @@
 
 #include "rt.h"
 
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <unicode/ubrk.h>
@@ -44,6 +46,8 @@
 #include <unicode/uldnames.h>
 #include <unicode/ulistformatter.h>
 #include <unicode/ucurr.h>
+#include <unicode/ufieldpositer.h>
+#include <unicode/uformattedvalue.h>
 #include <unicode/uloc.h>
 #include <unicode/unumberformatter.h>
 #include <unicode/upluralrules.h>
@@ -67,6 +71,14 @@ typedef struct {
   int64_t isWordLike;
   TsString *segment;
 } TsRecWordSegment;
+
+// One `{ type, value }`, which is what every `formatToParts` here answers.
+// Both orders agree, node enumerating it as written and the layout sorting to
+// the same, which `abi-check` compares anyway.
+typedef struct {
+  TsString *type;
+  TsString *value;
+} TsRecIntlPart;
 
 #include "collections.h"
 #include "except.h"
@@ -535,6 +547,137 @@ TsArray *ts_intl_display_supported_many(TsArray *tags) {
   return tsi_supported_many(tags, TSI_PATH_DISPLAY);
 }
 
+// ------------------------------------------------------------------- parts
+
+/// One `{ type, value }` onto the end of the list being built.
+///
+/// The shape's counting operations travel on the array rather than being named
+/// here, for the reason every record does: a shape's id is interning order and
+/// the runtime can never know one.
+static void tsi_push_part(TsArray *out, const char *type, const UChar *text, int32_t n) {
+  TsRecIntlPart *r = ts_alloc((int64_t)sizeof(TsRecIntlPart));
+  r->type = ts_str_new_lit(type);
+  r->value = tsi_from_utf16(text, n);
+  void *p = r;
+  memcpy(ts_array_push_slot(out), &p, 8);
+}
+
+/// One field ICU reported, as where it sits and what node calls it.
+typedef struct {
+  int32_t from;
+  int32_t to;
+  const char *type;
+} TsiSpan;
+
+/// The list being collected, which starts on the stack.
+///
+/// A number writes at most a dozen fields and a date about the same, but a
+/// list writes two per item and a program may format any number of them, so
+/// this grows rather than being sized by a bound nothing enforces.
+#define TSI_SPAN_STACK 32
+
+typedef struct {
+  TsiSpan *at;
+  int32_t len;
+  int32_t cap;
+  TsiSpan stack[TSI_SPAN_STACK];
+} TsiSpans;
+
+static void tsi_spans_open(TsiSpans *s) {
+  s->at = s->stack;
+  s->len = 0;
+  s->cap = TSI_SPAN_STACK;
+}
+
+static void tsi_span(TsiSpans *s, int32_t from, int32_t to, const char *type) {
+  if (s->len == s->cap) {
+    int32_t cap = s->cap * 2;
+    TsiSpan *bigger = ts_alloc((int64_t)sizeof(TsiSpan) * cap);
+    memcpy(bigger, s->at, sizeof(TsiSpan) * (size_t)s->len);
+    if (s->at != s->stack) ts_free(s->at, (int64_t)sizeof(TsiSpan) * s->cap);
+    s->at = bigger;
+    s->cap = cap;
+  }
+  s->at[s->len].from = from;
+  s->at[s->len].to = to;
+  s->at[s->len].type = type;
+  s->len++;
+}
+
+static void tsi_spans_close(TsiSpans *s) {
+  if (s->at != s->stack) ts_free(s->at, (int64_t)sizeof(TsiSpan) * s->cap);
+}
+
+/// Which field owns a position, which is the innermost one covering it.
+static int32_t tsi_owner(const TsiSpans *s, int32_t at) {
+  int32_t best = -1;
+  for (int32_t i = 0; i < s->len; i++) {
+    if (s->at[i].from > at || s->at[i].to <= at) continue;
+    if (best < 0) {
+      best = i;
+      continue;
+    }
+    int32_t here = s->at[i].to - s->at[i].from;
+    int32_t had = s->at[best].to - s->at[best].from;
+    if (here < had || (here == had && s->at[i].from > s->at[best].from)) best = i;
+  }
+  return best;
+}
+
+/// The parts a set of fields makes, which is node's shape.
+///
+/// **The fields nest.** A number's integer field spans `1,234,567` whole and
+/// the group separators sit inside it, where node writes five parts and gives
+/// the pieces of the outer field its own name rather than the separator's. So
+/// the answer is the innermost field covering each position, and a run of one
+/// owner is one part; the positions no field covers are the literals, which is
+/// what an Arabic negative's leading U+061C is in every engine.
+static TsArray *tsi_flatten_parts(const UChar *text, int32_t len, const TsiSpans *s,
+                                  const TsElemOps *ops) {
+  TsArray *out = ts_array_new(8, 0, ops);
+  int32_t at = 0;
+  while (at < len) {
+    int32_t owner = tsi_owner(s, at);
+    int32_t to = at + 1;
+    while (to < len && tsi_owner(s, to) == owner) to++;
+    tsi_push_part(out, owner < 0 ? "literal" : s->at[owner].type, text + at, to - at);
+    at = to;
+  }
+  return out;
+}
+
+/// The pieces of one `UFormattedValue`.
+static TsArray *tsi_value_parts(const UFormattedValue *v, int32_t category,
+                                const char *(*name)(int32_t, double), double value,
+                                const TsElemOps *ops) {
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t len = 0;
+  const UChar *text = ufmtval_getString(v, &len, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UConstrainedFieldPosition *pos = ucfpos_open(&err);
+  ucfpos_constrainCategory(pos, category, &err);
+  if (U_FAILURE(err)) {
+    if (pos) ucfpos_close(pos);
+    tsi_icu_failed(err);
+  }
+  TsiSpans spans;
+  tsi_spans_open(&spans);
+  while (ufmtval_nextPosition(v, pos, &err) && U_SUCCESS(err)) {
+    int32_t from = 0, to = 0;
+    ucfpos_getIndexes(pos, &from, &to, &err);
+    if (U_FAILURE(err)) break;
+    tsi_span(&spans, from, to, name(ucfpos_getField(pos, &err), value));
+  }
+  ucfpos_close(pos);
+  if (U_FAILURE(err)) {
+    tsi_spans_close(&spans);
+    tsi_icu_failed(err);
+  }
+  TsArray *out = tsi_flatten_parts(text, len, &spans, ops);
+  tsi_spans_close(&spans);
+  return out;
+}
+
 // ------------------------------------------------------------- number format
 
 struct TsNumberFormat {
@@ -706,6 +849,48 @@ TsString *ts_intl_number_format(TsNumberFormat *f, double value) {
   return tsi_number_write(f->fmt, f->result, value);
 }
 
+/// Which of node's part names an ICU number field is.
+///
+/// Three of them are the value's rather than the field's. A sign is a minus or
+/// a plus by what was formatted and not by what was written, which is what
+/// makes `signDisplay: "always"` of NaN a `plusSign`; and the integer field is
+/// where `NaN` and `∞` land, which node reports under names of their own.
+static const char *tsi_number_field(int32_t field, double value) {
+  switch (field) {
+    case UNUM_INTEGER_FIELD:
+      if (isnan(value)) return "nan";
+      if (isinf(value)) return "infinity";
+      return "integer";
+    case UNUM_FRACTION_FIELD: return "fraction";
+    case UNUM_DECIMAL_SEPARATOR_FIELD: return "decimal";
+    case UNUM_EXPONENT_SYMBOL_FIELD: return "exponentSeparator";
+    // ICU writes no sign on a positive exponent, so the only one that reaches
+    // here is the minus.
+    case UNUM_EXPONENT_SIGN_FIELD: return "exponentMinusSign";
+    case UNUM_EXPONENT_FIELD: return "exponentInteger";
+    case UNUM_GROUPING_SEPARATOR_FIELD: return "group";
+    case UNUM_CURRENCY_FIELD: return "currency";
+    case UNUM_PERCENT_FIELD: return "percentSign";
+    case UNUM_SIGN_FIELD:
+      // A negative zero writes its sign, so `value < 0` is not the question.
+      return (value < 0 || (value == 0 && signbit(value))) ? "minusSign" : "plusSign";
+    case UNUM_MEASURE_UNIT_FIELD: return "unit";
+    case UNUM_COMPACT_FIELD: return "compact";
+    case UNUM_APPROXIMATELY_SIGN_FIELD: return "approximatelySign";
+    // `UNUM_PERMILL_FIELD` is the one ECMA-402 has no style for, so nothing a
+    // program can write reaches it.
+    default: return "literal";
+  }
+}
+
+TsArray *ts_intl_number_parts(TsNumberFormat *f, double value, const TsElemOps *ops) {
+  UErrorCode err = U_ZERO_ERROR;
+  unumf_formatDouble(f->fmt, value, f->result, &err);
+  const UFormattedValue *v = unumf_resultAsValue(f->result, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return tsi_value_parts(v, UFIELD_CATEGORY_NUMBER, tsi_number_field, value, ops);
+}
+
 /// `(1234.5).toLocaleString(locales, options)`, which is one construction and
 /// one format and no object left over.
 TsString *ts_intl_number_once(
@@ -798,14 +983,14 @@ TsString *ts_intl_list_locale(TsListFormat *f) {
 
 /// `format(["a", "b", "c"])`. An empty list is the empty string and a list of
 /// one is that one item, both of which the standard says out loud.
-TsString *ts_intl_list_format(TsListFormat *f, TsArray *items) {
+/// The list formatted into the formatter's own result, which is what both
+/// `format` and `formatToParts` read.
+///
+/// The result owns its copy of the text, so the scratch this builds is freed
+/// before the value is handed back.
+static const UFormattedValue *tsi_list_value(TsListFormat *f, TsArray *items) {
   int64_t n = items ? items->len : 0;
   TsString **at = items ? (TsString **)(void *)items->data : NULL;
-  if (n == 0) return ts_str_new_lit("");
-  if (n == 1) {
-    ts_str_dup(at[0]);
-    return at[0];
-  }
   // ICU takes the items as UTF-16, so they go into one scratch buffer rather
   // than one allocation each, and the pointers into it are what it is handed.
   // A list of four short items is then two allocations rather than nine, and
@@ -832,15 +1017,41 @@ TsString *ts_intl_list_format(TsListFormat *f, TsArray *items) {
   UErrorCode err = U_ZERO_ERROR;
   ulistfmt_formatStringsToResult(f->fmt, parts, lens, (int32_t)n, f->result, &err);
   const UFormattedValue *v = ulistfmt_resultAsValue(f->result, &err);
-  int32_t out_len = 0;
-  const UChar *out = ufmtval_getString(v, &out_len, &err);
-  TsString *s = U_SUCCESS(err) ? tsi_from_utf16(out, out_len) : ts_str_new_lit("");
   if (heap) {
     ts_free(text, (int64_t)sizeof(UChar) * room);
     ts_free((void *)parts, (int64_t)sizeof(UChar *) * n);
     ts_free(lens, (int64_t)sizeof(int32_t) * n);
   }
-  return s;
+  return U_SUCCESS(err) ? v : NULL;
+}
+
+TsString *ts_intl_list_format(TsListFormat *f, TsArray *items) {
+  int64_t n = items ? items->len : 0;
+  TsString **at = items ? (TsString **)(void *)items->data : NULL;
+  if (n == 0) return ts_str_new_lit("");
+  if (n == 1) {
+    ts_str_dup(at[0]);
+    return at[0];
+  }
+  const UFormattedValue *v = tsi_list_value(f, items);
+  if (!v) return ts_str_new_lit("");
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t out_len = 0;
+  const UChar *out = ufmtval_getString(v, &out_len, &err);
+  return U_SUCCESS(err) ? tsi_from_utf16(out, out_len) : ts_str_new_lit("");
+}
+
+/// ICU's two list fields under node's names for them. A list covers its whole
+/// string with these, so the gap the shared walk fills never comes up here.
+static const char *tsi_list_field(int32_t field, double unused) {
+  (void)unused;
+  return field == ULISTFMT_ELEMENT_FIELD ? "element" : "literal";
+}
+
+TsArray *ts_intl_list_parts(TsListFormat *f, TsArray *items, const TsElemOps *ops) {
+  const UFormattedValue *v = tsi_list_value(f, items);
+  if (!v) return ts_array_new(8, 0, ops);
+  return tsi_value_parts(v, UFIELD_CATEGORY_LIST, tsi_list_field, 0, ops);
 }
 
 // -------------------------------------------------------------- plural rules
@@ -1334,9 +1545,24 @@ TsString *ts_intl_display_of(TsDisplayNames *d, TsString *code) {
 struct TsDateTimeFormat {
   int32_t rc;
   int32_t kind;
+  /// Whether this object owns the formatter, which is the same question the
+  /// number formatter asks: one built from constants lives in a slot and
+  /// outlives every object that names it.
+  int32_t owned;
   UDateFormat *fmt;
   TsiLocale locale;
 };
+
+/// What a slot holds, which is the formatter *and* the locale it settled on.
+///
+/// The locale is not free to resolve a second time. `hour12` is not a fixed
+/// cycle, so answering it opens a pattern generator, and that is the work the
+/// slot exists to do once; a hit that recomputed the identifier would pay it
+/// on every construction and leave only the `udat_open` saved.
+typedef struct {
+  UDateFormat *fmt;
+  TsiLocale locale;
+} TsiDateShared;
 
 void ts_intl_datetime_dup(void *v) {
   TsDateTimeFormat *f = v;
@@ -1358,7 +1584,7 @@ void ts_intl_datetime_drop(void *v) {
     rc_fail("drop of a DateTimeFormat with a corrupt kind, probably already freed", f);
 #endif
   if (--f->rc > 0) return;
-  if (f->fmt) udat_close(f->fmt);
+  if (f->owned && f->fmt) udat_close(f->fmt);
   ts_free(f, (int64_t)sizeof(TsDateTimeFormat));
 }
 
@@ -1457,8 +1683,8 @@ static int tsi_hour_run(const UChar *pattern, int32_t n, int32_t *at, int32_t *l
 /// wrote, and the generator answers with the locale's own pattern for that:
 /// `en-US` widens from `h:mm:ss a` to `HH:mm:ss` and `ko-KR` does not, because
 /// its own twenty-four hour format is `H시 m분 s초`.
-static void tsi_recycle_hour(TsDateTimeFormat *f, const char *plain, const char *keyword,
-                             const UChar *zone_at, int32_t zone_len,
+static void tsi_recycle_hour(UDateFormat **fmt, const char *id, const char *plain,
+                             const char *keyword, const UChar *zone_at, int32_t zone_len,
                              double date_style, double time_style) {
   UErrorCode err = U_ZERO_ERROR;
   UDateFormat *was = udat_open((UDateFormatStyle)(int)time_style,
@@ -1491,26 +1717,23 @@ static void tsi_recycle_hour(TsDateTimeFormat *f, const char *plain, const char 
   udatpg_close(gen);
   if (U_FAILURE(err)) return;
   // Out with the hour and the day period, in with the one the call asked for
-  // at the width the style had. Which *kind* of marker the style used is kept,
-  // though: `zh-TW` writes the flexible day period rather than am and pm, so
-  // one o'clock is 凌晨1:00 and not 上午1:00, and dropping the `B` for the
-  // generator's own `a` lost that. The generator adds a marker of its own only
-  // where none is asked for, which is what makes taking the hour out safe.
-  UChar marker = 0;
+  // at the width the style had. The marker goes with it: the generator adds
+  // one of its own only where none is asked for, and what it adds is `a`,
+  // which is what node writes for every rebuilt pattern. `zh-TW`'s medium time
+  // style writes the flexible day period, so one o'clock is 凌晨1:05, and
+  // `hourCycle: "h11"` on it is 上午1:05 in node because that pattern is not
+  // the style's any more. A style whose cycle is already the one asked for
+  // never reaches here, which is what keeps 凌晨 where it belongs.
   UChar built[136];
   int32_t k = 0;
   for (int32_t i = 0; i < skel_n && k < 128; i++) {
     UChar c = skel[i];
-    if (c == 'b' || c == 'B') marker = c;
     if (c == 'a' || c == 'b' || c == 'B' || c == 'h' || c == 'H' || c == 'K' || c == 'k') {
       continue;
     }
     built[k++] = c;
   }
   for (int32_t i = 0; i < len && k < 136; i++) built[k++] = want;
-  // Only beside a twelve-hour cycle: a flexible day period next to `H` is a
-  // marker for a format that has no use for one.
-  if (marker && (want == 'h' || want == 'K') && k < 136) built[k++] = marker;
   // The plain locale's generator, not the keyworded one: the letter is already
   // written into the skeleton, so asking a locale that also carries the cycle
   // would apply it twice. `UDATPG_MATCH_HOUR_FIELD_LENGTH` is what makes the
@@ -1526,24 +1749,38 @@ static void tsi_recycle_hour(TsDateTimeFormat *f, const char *plain, const char 
     with, built, k, UDATPG_MATCH_HOUR_FIELD_LENGTH, pattern, 256, &err);
   udatpg_close(with);
   if (U_FAILURE(err)) return;
-  UDateFormat *fixed = udat_open(UDAT_PATTERN, UDAT_PATTERN, f->locale.id,
+  // The letter back, because the generator normalises `K` and `k` away.
+  //
+  // What it answers is the locale's own pattern for the *family* asked for,
+  // twelve hours or twenty-four, and that is what the skeleton is for: `fr`
+  // widens to `HH:mm:ss` and `en-US` does not. Which of the family's two
+  // letters it writes is the locale's preference rather than the call's, so
+  // `hourCycle: "h11"` came back as `hh` and midnight read as 12 where node
+  // writes 00. The width is the generator's and the letter is the call's.
+  int32_t fix_at = 0, fix_len = 0;
+  if (tsi_hour_run(pattern, pat_n, &fix_at, &fix_len)) {
+    for (int32_t i = 0; i < fix_len; i++) pattern[fix_at + i] = want;
+  }
+  UDateFormat *fixed = udat_open(UDAT_PATTERN, UDAT_PATTERN, id,
                                  zone_at, zone_len, pattern, pat_n, &err);
   if (U_FAILURE(err) || !fixed) {
     if (fixed) udat_close(fixed);
     return;
   }
-  udat_close(f->fmt);
-  f->fmt = fixed;
+  udat_close(*fmt);
+  *fmt = fixed;
 }
 
-TsDateTimeFormat *ts_intl_datetime_new(TsString *tag, TsString *skeleton, TsString *tz,
-                                       TsString *cycle, double hour12,
-                                       double date_style, double time_style) {
-  TsDateTimeFormat *f = ts_alloc((int64_t)sizeof(TsDateTimeFormat));
-  memset(f, 0, sizeof *f);
-  f->rc = 1;
-  f->kind = TS_OBJ_DATE_TIME_FORMAT;
-  tsi_locale_of(tag, TSI_PATH_DATETIME, &f->locale);
+/// The formatter a locale, a skeleton and the two lengths describe.
+///
+/// Split out of the constructor because three callers want it: `new
+/// Intl.DateTimeFormat`, `Date.prototype.toLocaleString`, which builds no
+/// object at all, and the slot both of them share.
+static UDateFormat *tsi_datetime_open(TsString *tag, TsString *skeleton, TsString *tz,
+                                      TsString *cycle, double hour12,
+                                      double date_style, double time_style,
+                                      TsiLocale *loc) {
+  tsi_locale_of(tag, TSI_PATH_DATETIME, loc);
   // The hour cycle is a keyword on the identifier rather than a letter in the
   // skeleton, because the generator normalises `K` and `k` to whichever of
   // `h` and `H` the locale prefers: `hourCycle: "h11"` came back as h12, so
@@ -1553,16 +1790,16 @@ TsDateTimeFormat *ts_intl_datetime_new(TsString *tag, TsString *skeleton, TsStri
   if (cycle && ts_str_bytes(cycle) > 0) {
     keyword = tsi_cstr(cycle);
   } else if (hour12 >= 0) {
-    keyword = tsi_hour12_cycle(f->locale.id, (int)hour12);
+    keyword = tsi_hour12_cycle(loc->id, (int)hour12);
   }
   // The locale as it was, which the styled path needs to read the hour's own
   // width out of.
   char plain[ULOC_FULLNAME_CAPACITY];
-  snprintf(plain, sizeof plain, "%s", f->locale.id);
+  snprintf(plain, sizeof plain, "%s", loc->id);
   char id[ULOC_FULLNAME_CAPACITY * 2];
   if (keyword) {
-    snprintf(id, sizeof id, "%s@%s", f->locale.id, keyword);
-    snprintf(f->locale.id, sizeof f->locale.id, "%s", id);
+    snprintf(id, sizeof id, "%s@%s", loc->id, keyword);
+    snprintf(loc->id, sizeof loc->id, "%s", id);
   }
   UChar zone[192];
   int32_t zone_len = 0;
@@ -1577,18 +1814,19 @@ TsDateTimeFormat *ts_intl_datetime_new(TsString *tag, TsString *skeleton, TsStri
     // handing the styles to a keyworded locale would quietly lose what else
     // it carries: `zh-TW` writes a flexible day period, so one o'clock is
     // 凌晨1:00, and the keyworded open gave 上午1:00 for the same cycle.
-    f->fmt = udat_open((UDateFormatStyle)(int)time_style,
-                       (UDateFormatStyle)(int)date_style,
-                       plain, zone_at, zone_len, NULL, 0, &err);
+    UDateFormat *styled = udat_open((UDateFormatStyle)(int)time_style,
+                                    (UDateFormatStyle)(int)date_style,
+                                    plain, zone_at, zone_len, NULL, 0, &err);
     if (U_FAILURE(err)) tsi_icu_failed(err);
     if (keyword) {
-      tsi_recycle_hour(f, plain, keyword, zone_at, zone_len, date_style, time_style);
+      tsi_recycle_hour(&styled, loc->id, plain, keyword, zone_at, zone_len,
+                       date_style, time_style);
     }
-    return f;
+    return styled;
   }
   UChar want[128];
   int32_t want_len = tsi_to_utf16(skeleton, want, 128);
-  UDateTimePatternGenerator *gen = udatpg_open(f->locale.id, &err);
+  UDateTimePatternGenerator *gen = udatpg_open(loc->id, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   UChar pattern[256];
   // `UDATPG_MATCH_HOUR_FIELD_LENGTH` is what keeps a written `hour: "2-digit"`
@@ -1600,9 +1838,57 @@ TsDateTimeFormat *ts_intl_datetime_new(TsString *tag, TsString *skeleton, TsStri
     gen, want, want_len, UDATPG_MATCH_HOUR_FIELD_LENGTH, pattern, 256, &err);
   udatpg_close(gen);
   if (U_FAILURE(err)) tsi_icu_failed(err);
-  f->fmt = udat_open(UDAT_PATTERN, UDAT_PATTERN, f->locale.id, zone_at, zone_len,
-                     pattern, pat_len, &err);
+  UDateFormat *fmt = udat_open(UDAT_PATTERN, UDAT_PATTERN, loc->id, zone_at, zone_len,
+                               pattern, pat_len, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
+  return fmt;
+}
+
+/// The formatter for a locale, a skeleton and a zone the compiler could see,
+/// opened once for the whole program.
+///
+/// The number formatter's slot one surface up, and the reason is the same one
+/// over a larger bill: a date-time format opens a pattern generator, asks it
+/// for the locale's own pattern and opens a formatter on the answer, and every
+/// one of those is the same work every time where the options were written at
+/// the call. A tag read out of a request header passes no slot and is opened
+/// per call, as node's is.
+static UDateFormat *tsi_datetime_shared(TsiDateShared **slot, TsString *tag,
+                                        TsString *skeleton, TsString *tz, TsString *cycle,
+                                        double hour12, double date_style,
+                                        double time_style, TsiLocale *loc) {
+  if (!slot) {
+    return tsi_datetime_open(tag, skeleton, tz, cycle, hour12, date_style, time_style,
+                             loc);
+  }
+  if (*slot) {
+    *loc = (*slot)->locale;
+    return (*slot)->fmt;
+  }
+  UDateFormat *fmt =
+    tsi_datetime_open(tag, skeleton, tz, cycle, hour12, date_style, time_style, loc);
+  // Not `ts_alloc`: the arena is per thread and this outlives every object
+  // that names it, so a worker that reached the slot first would hand the main
+  // thread a formatter in a heap that had already gone.
+  TsiDateShared *made = malloc(sizeof *made);
+  if (!made) return fmt;
+  made->fmt = fmt;
+  made->locale = *loc;
+  *slot = made;
+  return fmt;
+}
+
+TsDateTimeFormat *ts_intl_datetime_new(TsiDateShared **slot, TsString *tag,
+                                       TsString *skeleton, TsString *tz, TsString *cycle,
+                                       double hour12, double date_style,
+                                       double time_style) {
+  TsDateTimeFormat *f = ts_alloc((int64_t)sizeof(TsDateTimeFormat));
+  memset(f, 0, sizeof *f);
+  f->rc = 1;
+  f->kind = TS_OBJ_DATE_TIME_FORMAT;
+  f->owned = slot ? 0 : 1;
+  f->fmt = tsi_datetime_shared(slot, tag, skeleton, tz, cycle, hour12, date_style,
+                               time_style, &f->locale);
   return f;
 }
 
@@ -1618,15 +1904,112 @@ TsString *ts_intl_datetime_locale(TsDateTimeFormat *f) {
 /// date-time behaviour and not a general one, `Intl.NumberFormat` keeping the
 /// same character in French group separators in both engines, which is why
 /// this is here rather than in `tsi_from_utf16`.
-TsString *ts_intl_datetime_format(TsDateTimeFormat *f, double ms) {
+static TsString *tsi_datetime_write(UDateFormat *fmt, double ms) {
   UErrorCode err = U_ZERO_ERROR;
   UChar out[512];
-  int32_t n = udat_format(f->fmt, (UDate)ms, out, 512, NULL, &err);
+  int32_t n = udat_format(fmt, (UDate)ms, out, 512, NULL, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   for (int32_t i = 0; i < n; i++) {
     if (out[i] == 0x202F) out[i] = 0x0020;
   }
   return tsi_from_utf16(out, n);
+}
+
+TsString *ts_intl_datetime_format(TsDateTimeFormat *f, double ms) {
+  return tsi_datetime_write(f->fmt, ms);
+}
+
+/// `date.toLocaleString(locales, options)`, which is one formatter and one
+/// format and no object left over.
+///
+/// Behind the slot this is what the number half measured at 68 milliseconds
+/// against node's 1,181 for 200,000 calls: node resolves the locale, reads the
+/// options and builds the pattern on every call, and here all three were
+/// settled while compiling.
+TsString *ts_intl_datetime_once(TsiDateShared **slot, double ms, TsString *tag,
+                                TsString *skeleton, TsString *tz, TsString *cycle,
+                                double hour12, double date_style, double time_style) {
+  TsiLocale loc;
+  UDateFormat *fmt = tsi_datetime_shared(slot, tag, skeleton, tz, cycle, hour12,
+                                         date_style, time_style, &loc);
+  TsString *out = tsi_datetime_write(fmt, ms);
+  if (!slot) udat_close(fmt);
+  return out;
+}
+
+/// Which of node's part names an ICU date field is.
+///
+/// The four hours and the three day periods are one name each here because
+/// they are one option there: `h`, `H`, `K` and `k` are the four cycles of the
+/// same field, and `a`, `b` and `B` are am/pm, midnight/noon and the locale's
+/// own flexible period. A field ECMA-402 has no option for is a `literal`,
+/// which is what a pattern this surface cannot produce would land on.
+static const char *tsi_date_field(int32_t field, double unused) {
+  (void)unused;
+  switch (field) {
+    case UDAT_ERA_FIELD: return "era";
+    case UDAT_YEAR_FIELD:
+    case UDAT_EXTENDED_YEAR_FIELD: return "year";
+    case UDAT_YEAR_NAME_FIELD: return "yearName";
+    case UDAT_RELATED_YEAR_FIELD: return "relatedYear";
+    case UDAT_MONTH_FIELD:
+    case UDAT_STANDALONE_MONTH_FIELD: return "month";
+    case UDAT_DATE_FIELD: return "day";
+    case UDAT_HOUR_OF_DAY1_FIELD:
+    case UDAT_HOUR_OF_DAY0_FIELD:
+    case UDAT_HOUR1_FIELD:
+    case UDAT_HOUR0_FIELD: return "hour";
+    case UDAT_MINUTE_FIELD: return "minute";
+    case UDAT_SECOND_FIELD: return "second";
+    case UDAT_FRACTIONAL_SECOND_FIELD: return "fractionalSecond";
+    case UDAT_DAY_OF_WEEK_FIELD:
+    case UDAT_DOW_LOCAL_FIELD:
+    case UDAT_STANDALONE_DAY_FIELD: return "weekday";
+    case UDAT_AM_PM_FIELD:
+    case UDAT_AM_PM_MIDNIGHT_NOON_FIELD:
+    case UDAT_FLEXIBLE_DAY_PERIOD_FIELD: return "dayPeriod";
+    case UDAT_TIMEZONE_FIELD:
+    case UDAT_TIMEZONE_RFC_FIELD:
+    case UDAT_TIMEZONE_GENERIC_FIELD:
+    case UDAT_TIMEZONE_SPECIAL_FIELD:
+    case UDAT_TIMEZONE_LOCALIZED_GMT_OFFSET_FIELD:
+    case UDAT_TIMEZONE_ISO_FIELD:
+    case UDAT_TIMEZONE_ISO_LOCAL_FIELD: return "timeZoneName";
+    default: return "literal";
+  }
+}
+
+/// `formatToParts(date)`.
+///
+/// `udat_formatForFields` rather than the `UFormattedValue` walk the other two
+/// take: a plain date format has no such value in ICU's C surface, only the
+/// interval one does, so this is the field iterator instead. The gaps between
+/// the fields are the literals, and the narrow no-break space is replaced
+/// before anything is cut out of the text, so a part carries what `format`
+/// wrote at the same offsets.
+TsArray *ts_intl_datetime_parts(TsDateTimeFormat *f, double ms, const TsElemOps *ops) {
+  UErrorCode err = U_ZERO_ERROR;
+  UChar text[512];
+  UFieldPositionIterator *it = ufieldpositer_open(&err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  int32_t len = udat_formatForFields(f->fmt, (UDate)ms, text, 512, it, &err);
+  if (U_FAILURE(err)) {
+    ufieldpositer_close(it);
+    tsi_icu_failed(err);
+  }
+  for (int32_t i = 0; i < len; i++) {
+    if (text[i] == 0x202F) text[i] = 0x0020;
+  }
+  TsiSpans spans;
+  tsi_spans_open(&spans);
+  int32_t from = 0, to = 0, field;
+  while ((field = ufieldpositer_next(it, &from, &to)) >= 0) {
+    tsi_span(&spans, from, to, tsi_date_field(field, 0));
+  }
+  ufieldpositer_close(it);
+  TsArray *out = tsi_flatten_parts(text, len, &spans, ops);
+  tsi_spans_close(&spans);
+  return out;
 }
 
 TsArray *ts_intl_datetime_supported_one(TsString *tag) {

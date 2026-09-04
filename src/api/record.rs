@@ -86,6 +86,16 @@ records! {
     Segment { segment: Str, index: Num, input: Str }
     WordSegment { segment: Str, index: Num, input: Str, isWordLike: Bool }
 
+    // One piece of what an `Intl` surface formatted, which is node's own
+    // `{ type, value }` and is one record for three of them: a number's
+    // `integer` and `group`, a list's `element`, and a date's `month` and the
+    // literals between them are the same pair of strings under different
+    // names. `Intl.RelativeTimeFormat` is the surface it cannot serve, node
+    // giving a numeric part a third key naming the unit and a literal part
+    // none. The two orders agree, node enumerating it as written and the
+    // layout sorting to the same.
+    IntlPart { type: Str, value: Str }
+
     // What `setFromBase64` and `setFromHex` answer: how much of the input was
     // consumed and how many bytes reached the receiver. The two orders agree
     // here, node enumerating it as `read, written` and the layout sorting to

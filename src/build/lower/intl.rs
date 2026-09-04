@@ -742,7 +742,85 @@ pub fn display_args<'a>(
     Ok(vec![tag, folded(kind), folded(style), folded(fallback), folded(language)])
 }
 
-/// `new Intl.DateTimeFormat(locales, options)`, as the five the runtime takes.
+/// What `ToDateTimeOptions` is asked, which is the whole of the difference
+/// between the four ways into `Intl.DateTimeFormat`.
+///
+/// The standard's own two parameters. *Required* is which fields, if the call
+/// wrote one of them, mean the call has already said what it wants; *defaults*
+/// is which fields are added when it has not. `new Intl.DateTimeFormat` asks
+/// `("any", "date")`, so `{ hour: "numeric" }` is an hour and nothing else and
+/// an empty bag is a date. `toLocaleDateString` asks `("date", "date")`, which
+/// is why `{ hour: "numeric" }` there is a *date and* an hour: an hour is not
+/// one of the fields it counts as having been asked.
+#[derive(Clone, Copy, PartialEq)]
+pub enum DateNeeds {
+    /// `new Intl.DateTimeFormat`: required any, defaults date.
+    Format,
+    /// `toLocaleString`: required any, defaults all.
+    All,
+    /// `toLocaleDateString`: required date, defaults date.
+    Date,
+    /// `toLocaleTimeString`: required time, defaults time.
+    Time,
+}
+
+/// The fields that count as the call having said what it wants.
+const DATE_PARTS: &[&str] = &["weekday", "year", "month", "day"];
+const TIME_PARTS: &[&str] =
+    &["dayPeriod", "hour", "minute", "second", "fractionalSecondDigits"];
+
+/// The fields added where it has not, as the values the standard gives them.
+const DATE_DEFAULTS: &[(&str, &str)] =
+    &[("year", "numeric"), ("month", "numeric"), ("day", "numeric")];
+const TIME_DEFAULTS: &[(&str, &str)] =
+    &[("hour", "numeric"), ("minute", "numeric"), ("second", "numeric")];
+const ALL_DEFAULTS: &[(&str, &str)] = &[
+    ("year", "numeric"),
+    ("month", "numeric"),
+    ("day", "numeric"),
+    ("hour", "numeric"),
+    ("minute", "numeric"),
+    ("second", "numeric"),
+];
+
+impl DateNeeds {
+    fn required(self) -> &'static [&'static [&'static str]] {
+        match self {
+            DateNeeds::Format | DateNeeds::All => &[DATE_PARTS, TIME_PARTS],
+            DateNeeds::Date => &[DATE_PARTS],
+            DateNeeds::Time => &[TIME_PARTS],
+        }
+    }
+
+    fn defaults(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            DateNeeds::Format | DateNeeds::Date => DATE_DEFAULTS,
+            DateNeeds::All => ALL_DEFAULTS,
+            DateNeeds::Time => TIME_DEFAULTS,
+        }
+    }
+
+    /// The style this way in may not be written beside, which is a `TypeError`
+    /// at construction in node and a compile error here.
+    fn forbidden_style(self) -> Option<&'static str> {
+        match self {
+            DateNeeds::Date => Some("timeStyle"),
+            DateNeeds::Time => Some("dateStyle"),
+            _ => None,
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            DateNeeds::Format => "new Intl.DateTimeFormat",
+            DateNeeds::All => "toLocaleString",
+            DateNeeds::Date => "toLocaleDateString",
+            DateNeeds::Time => "toLocaleTimeString",
+        }
+    }
+}
+
+/// `new Intl.DateTimeFormat(locales, options)`, as the eight the runtime takes.
 ///
 /// The two ways in are exclusive and the standard says so: a `dateStyle` or a
 /// `timeStyle` is CLDR's length pattern read whole, and the field options are
@@ -752,42 +830,62 @@ pub fn datetime_args<'a>(
     b: &mut Builder<'a>,
     n: &'a NewExpression<'a>,
 ) -> R<Vec<Operand>> {
-    let tag = locale_operand(b, n.arguments.first())?;
-    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
-    let styled = written(b, opts, "dateStyle", n.span)?.is_some()
-        || written(b, opts, "timeStyle", n.span)?.is_some();
+    datetime_operands(
+        b,
+        n.arguments.first(),
+        n.arguments.get(1),
+        n.span,
+        DateNeeds::Format,
+    )
+}
+
+/// The slot, the locale, the skeleton, the zone, the cycle and the two
+/// lengths, which is what both ways in take: `new Intl.DateTimeFormat` and the
+/// three `toLocale*` members that build no object at all.
+fn datetime_operands<'a>(
+    b: &mut Builder<'a>,
+    locales: Option<&'a Argument<'a>>,
+    options: Option<&'a Argument<'a>>,
+    span: Span,
+    needs: DateNeeds,
+) -> R<Vec<Operand>> {
+    let opts = options.and_then(|a| a.as_expression());
+    if let Some(key) = needs.forbidden_style() {
+        if written(b, opts, key, span)?.is_some() {
+            return err(
+                b.file,
+                span,
+                format!("`{}` cannot be given a `{key}`", needs.what()),
+            );
+        }
+    }
+    let styled = written(b, opts, "dateStyle", span)?.is_some()
+        || written(b, opts, "timeStyle", span)?.is_some();
     // `hour12` and `hourCycle` are not field options: they say how an hour is
     // written rather than that there is one, so they travel beside both ways
     // in and neither of them makes this the skeleton path.
-    let skeleton = datetime_skeleton(b, opts, n.span)?;
+    let implied = date_defaults(b, opts, span, needs)?;
+    let skeleton = datetime_skeleton(b, opts, span, implied)?;
     if styled && !skeleton.is_empty() {
         return err(
             b.file,
-            n.span,
+            span,
             "`dateStyle` and `timeStyle` cannot be written beside the field options;              they are the locale's own pattern and the fields are a skeleton",
         );
     }
     // -1 is `UDAT_NONE`, so a style the call did not write leaves that half of
     // the format out. Both absent is the skeleton path, which the runtime
     // takes when neither is a style.
-    let date_style = match written(b, opts, "dateStyle", n.span)? {
-        Some(_) => index(b, opts, "dateStyle", DATE_STYLE, 0, n.span)? as f64,
+    let date_style = match written(b, opts, "dateStyle", span)? {
+        Some(_) => index(b, opts, "dateStyle", DATE_STYLE, 0, span)? as f64,
         None => -1.0,
     };
-    let time_style = match written(b, opts, "timeStyle", n.span)? {
-        Some(_) => index(b, opts, "timeStyle", DATE_STYLE, 0, n.span)? as f64,
+    let time_style = match written(b, opts, "timeStyle", span)? {
+        Some(_) => index(b, opts, "timeStyle", DATE_STYLE, 0, span)? as f64,
         None => -1.0,
     };
-    // The default, which the standard reaches when nothing at all was written:
-    // a numeric year, month and day.
-    let text = if styled {
-        String::new()
-    } else if skeleton.is_empty() {
-        "yMd".to_string()
-    } else {
-        skeleton
-    };
-    let zone = match written(b, opts, "timeZone", n.span)? {
+    let text = if styled { String::new() } else { skeleton };
+    let zone = match written(b, opts, "timeZone", span)? {
         Some(z) => Operand::Const(Const::Str(b.intern(&z))),
         None => Operand::Const(Const::Undef),
     };
@@ -795,12 +893,23 @@ pub fn datetime_args<'a>(
     // and is the only place it reaches both ways in: a `dateStyle` has no
     // skeleton for a letter to sit in, and `hour12` applies to one all the
     // same.
-    let cycle = match hour_cycle(b, opts, n.span)? {
-        Some(k) => Operand::Const(Const::Str(b.intern(&k))),
+    let (keyword, hour12) = hour_rules(b, opts, span, implied)?;
+    let cycle = match &keyword {
+        Some(k) => Operand::Const(Const::Str(b.intern(k))),
         None => Operand::Const(Const::Undef),
     };
-    let hour12 = hour12_flag(b, opts, n.span)?;
+    // The zone goes in the key: two call sites written the same way share one
+    // formatter, and a `UDateFormat` carries the zone it was opened with.
+    let zone_key = written(b, opts, "timeZone", span)?.unwrap_or_default();
+    let cycle_key = keyword.unwrap_or_default();
+    let slot = formatter_slot(
+        b,
+        locales,
+        &format!("date {text} {zone_key} {cycle_key} {hour12} {date_style} {time_style}"),
+    );
+    let tag = locale_operand(b, locales)?;
     Ok(vec![
+        slot,
         tag,
         Operand::Const(Const::Str(b.intern(&text))),
         zone,
@@ -809,6 +918,68 @@ pub fn datetime_args<'a>(
         Operand::Const(Const::F64(date_style.to_bits())),
         Operand::Const(Const::F64(time_style.to_bits())),
     ])
+}
+
+/// `ToDateTimeOptions`, which decides what a bag that named no field means.
+///
+/// Nothing where the call already asked for one of the fields this way in
+/// counts, or where it wrote a style, which is CLDR's pattern read whole and
+/// has no room for a default beside it.
+fn date_defaults<'a>(
+    b: &mut Builder<'a>,
+    opts: Option<&'a Expression<'a>>,
+    span: Span,
+    needs: DateNeeds,
+) -> R<&'static [(&'static str, &'static str)]> {
+    if written(b, opts, "dateStyle", span)?.is_some()
+        || written(b, opts, "timeStyle", span)?.is_some()
+    {
+        return Ok(&[]);
+    }
+    for group in needs.required() {
+        for key in *group {
+            if property(opts, key).is_some() {
+                return Ok(&[]);
+            }
+        }
+    }
+    Ok(needs.defaults())
+}
+
+/// `date.toLocaleString(locales, options)` and its two siblings, which are one
+/// formatter, one format and no object left over.
+pub fn date_to_locale<'a>(
+    b: &mut Builder<'a>,
+    cx: Cx<'a>,
+    needs: DateNeeds,
+) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let ms = b.rt_call("ts_date_time", vec![recv], Ty::Num, Repr::F64);
+    let ms = b.materialise(ms, Ty::Num, Repr::F64);
+    let rest = datetime_operands(
+        b,
+        cx.call.arguments.first(),
+        cx.call.arguments.get(1),
+        cx.span,
+        needs,
+    )?;
+    // The slot comes first, then the value, then everything the formatter is.
+    let mut args = vec![rest[0].clone(), ms];
+    args.extend(rest[1..].iter().cloned());
+    let rv = b.rt_call("ts_intl_datetime_once", args, Ty::Str, Repr::F64);
+    Ok((rv, Ty::Str, Repr::F64))
+}
+
+pub fn date_to_locale_string<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    date_to_locale(b, cx, DateNeeds::All)
+}
+
+pub fn date_to_locale_date<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    date_to_locale(b, cx, DateNeeds::Date)
+}
+
+pub fn date_to_locale_time<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    date_to_locale(b, cx, DateNeeds::Time)
 }
 
 /// The field options as a CLDR skeleton, built while compiling.
@@ -822,17 +993,18 @@ fn datetime_skeleton<'a>(
     b: &mut Builder<'a>,
     opts: Option<&'a Expression<'a>>,
     span: Span,
+    implied: &'static [(&'static str, &'static str)],
 ) -> R<String> {
     let mut out = String::new();
-    let hour_at = written(b, opts, "dayPeriod", span)?.is_some();
+    let hour_at = field(b, opts, "dayPeriod", implied, span)?.is_some();
     for (key, values) in DATE_FIELDS {
         // Before the day period where there is one and before the minute
         // otherwise, which is the same rule: the hour comes first of the two
         // it has to pair with.
         if (*key == "dayPeriod" && hour_at) || (*key == "minute" && !hour_at) {
-            out.push_str(&hour_stem(b, opts, span)?);
+            out.push_str(&hour_stem(b, opts, implied, span)?);
         }
-        let Some(text) = written(b, opts, key, span)? else { continue };
+        let Some(text) = field(b, opts, key, implied, span)? else { continue };
         let Some((_, stem)) = values.iter().find(|(name, _)| *name == text) else {
             return err(
                 b.file,
@@ -844,11 +1016,6 @@ fn datetime_skeleton<'a>(
             );
         };
         out.push_str(stem);
-    }
-    // An hour with neither a day period nor a minute beside it, which is a
-    // format of its own.
-    if !hour_at && written(b, opts, "minute", span)?.is_none() {
-        out.push_str(&hour_stem(b, opts, span)?);
     }
     // `fractionalSecondDigits` is a count rather than a name: one `S` each.
     if let Some(digits) = count(b, opts, "fractionalSecondDigits", span)? {
@@ -866,13 +1033,28 @@ fn datetime_skeleton<'a>(
     Ok(out)
 }
 
+/// A field option, as the call wrote it or as `ToDateTimeOptions` supplied it.
+fn field<'a>(
+    b: &mut Builder<'a>,
+    opts: Option<&'a Expression<'a>>,
+    key: &str,
+    implied: &'static [(&'static str, &'static str)],
+    span: Span,
+) -> R<Option<String>> {
+    if let Some(text) = written(b, opts, key, span)? {
+        return Ok(Some(text));
+    }
+    Ok(implied.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_string()))
+}
+
 /// The hour, whose stem is the cycle the call asked for or the locale's own.
 fn hour_stem<'a>(
     b: &mut Builder<'a>,
     opts: Option<&'a Expression<'a>>,
+    implied: &'static [(&'static str, &'static str)],
     span: Span,
 ) -> R<String> {
-    let Some(text) = written(b, opts, "hour", span)? else { return Ok(String::new()) };
+    let Some(text) = field(b, opts, "hour", implied, span)? else { return Ok(String::new()) };
     let two = match text.as_str() {
         "2-digit" => true,
         "numeric" => false,
@@ -888,24 +1070,41 @@ fn hour_stem<'a>(
     Ok(if two { "jj".to_string() } else { "j".to_string() })
 }
 
-/// The hour cycle as ICU's own keyword, from whichever of the two options the
-/// call wrote.
+/// How the hour is written: the cycle as ICU's own keyword, and the flag the
+/// runtime resolves against the locale.
 ///
-/// `hour12` is the older spelling of the same thing and the standard resolves
-/// it to a cycle, so it resolves to one here: `true` is h12 and `false` is
-/// h23, which is what node answers for every locale swept.
-fn hour_cycle<'a>(
+/// Three rules, and two of them are node's rather than the standard's.
+///
+/// **`hour12` wins over `hourCycle`.** The standard says so, and node does it:
+/// `{ hour12: false, hourCycle: "h12" }` is h23 in every locale swept. The
+/// cycle a call wrote beside a flag is dropped rather than applied.
+///
+/// **A cycle reaches an hour the call wrote and not one `ToDateTimeOptions`
+/// supplied.** `toLocaleString(l, { hourCycle: "h11", hour: "numeric" })` is
+/// `0 AM` in node and the same call without the `hour` is `12:00:00 AM`, which
+/// is h12. So where the hour is one of the defaults this member added, the
+/// four cycles collapse to the two halves and the locale picks its own
+/// twelve-hour form, which is what `hour12` means. Measured over 30 locales
+/// and four cycles, that is 90 of 360 values where node's two ways of asking
+/// for the same cycle part company.
+fn hour_rules<'a>(
     b: &mut Builder<'a>,
     opts: Option<&'a Expression<'a>>,
     span: Span,
-) -> R<Option<String>> {
-    if let Some(c) = written(b, opts, "hourCycle", span)? {
-        return match c.as_str() {
-            "h11" | "h12" | "h23" | "h24" => Ok(Some(format!("hours={c}"))),
-            _ => err(b.file, span, format!("`{c}` is not an hour cycle")),
-        };
+    implied: &'static [(&'static str, &'static str)],
+) -> R<(Option<String>, f64)> {
+    let flag = hour12_flag(b, opts, span)?;
+    let Some(c) = written(b, opts, "hourCycle", span)? else { return Ok((None, flag)) };
+    if !matches!(c.as_str(), "h11" | "h12" | "h23" | "h24") {
+        return err(b.file, span, format!("`{c}` is not an hour cycle"));
     }
-    Ok(None)
+    if flag >= 0.0 {
+        return Ok((None, flag));
+    }
+    if implied.iter().any(|(k, _)| *k == "hour") && written(b, opts, "hour", span)?.is_none() {
+        return Ok((None, f64::from(u8::from(c == "h11" || c == "h12"))));
+    }
+    Ok((Some(format!("hours={c}")), flag))
 }
 
 /// `hour12`, which is not a cycle and cannot be folded into one.
@@ -936,9 +1135,34 @@ fn hour12_flag<'a>(
 /// is a pointer to the number, so reading it is the same call `getTime` is and
 /// what crosses the boundary is a double whichever was written.
 pub fn datetime_format<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let recv = cx.recv.expect("a receiver, the member being on the prototype");
+    let (recv, ms) = datetime_receiver(b, &cx)?;
+    let rv = b.rt_call("ts_intl_datetime_format", vec![recv, ms], Ty::Str, Repr::F64);
+    Ok((rv, Ty::Str, Repr::F64))
+}
+
+/// `formatToParts(date)`, whose argument is read exactly as `format`'s is and
+/// whose record's counting pair travels beside it.
+pub fn datetime_parts<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (recv, ms) = datetime_receiver(b, &cx)?;
+    let out = cx.ty.clone();
+    // The same pair `Arg::Ops` would have named, which is the record's: this
+    // member is `Custom` for its argument's two shapes and not for its result.
+    let Ty::Array(part) = out.inner() else {
+        return err(b.file, cx.call.span, "`formatToParts` answers a list of parts");
+    };
+    let ops = Operand::Const(Const::ElemOps((**part).clone()));
+    let rv = b.rt_call("ts_intl_datetime_parts", vec![recv, ms, ops], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+/// The formatter and the milliseconds, which `format` and `formatToParts` read
+/// the same way: node's own signature takes a `Date` or the number one holds,
+/// and a `Date` is a pointer to that number, so what crosses the boundary is a
+/// double whichever was written.
+fn datetime_receiver<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<(Operand, Operand)> {
+    let recv = cx.recv.clone().expect("a receiver, the member being on the prototype");
     let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
-        return err(b.file, cx.call.span, "`format` takes the date to write");
+        return err(b.file, cx.call.span, format!("`{}` takes the date to write", cx.name()));
     };
     let (rv, ty, repr) = b.expr(arg)?;
     let value = b.materialise(rv, ty.clone(), repr);
@@ -952,13 +1176,13 @@ pub fn datetime_format<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
             b.file,
             cx.call.span,
             format!(
-                "`format` takes a `Date` or the milliseconds one holds; this is a {}",
+                "`{}` takes a `Date` or the milliseconds one holds; this is a {}",
+                cx.name(),
                 b.a.show(&ty)
             ),
         );
     };
-    let rv = b.rt_call("ts_intl_datetime_format", vec![recv, ms], Ty::Str, Repr::F64);
-    Ok((rv, Ty::Str, Repr::F64))
+    Ok((recv, ms))
 }
 
 /// `new Intl.Segmenter(locales, { granularity })`.

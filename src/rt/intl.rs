@@ -30,6 +30,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_number_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_number_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_number_format", "ptr", &["ptr", "double"], Flag::NONE),
+    // The same split into the pieces node names, whose record's counting pair
+    // travels as an argument: a shape's id is interning order, so the runtime
+    // is handed the table and never names the shape.
+    rt("ts_intl_number_parts", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_intl_number_locale", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_number_numbering", "ptr", &["ptr"], Flag::NOUNWIND),
     // `new Intl.ListFormat(locales, { type, style })`, which is the two
@@ -38,6 +42,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_list_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_list_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_list_format", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_intl_list_parts", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_intl_list_locale", "ptr", &["ptr"], Flag::NOUNWIND),
     // `new Intl.PluralRules(locales, { type, ...digits })`. The digit options
     // are the skeleton, because they decide the answer rather than only its
@@ -111,12 +116,22 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt(
         "ts_intl_datetime_new",
         "ptr",
-        &["ptr", "ptr", "ptr", "ptr", "double", "double", "double"],
+        &["ptr", "ptr", "ptr", "ptr", "ptr", "double", "double", "double"],
+        Flag::NONE,
+    ),
+    // The same without an object: `date.toLocaleString(locales, options)` is
+    // one formatter, one format and nothing left over, and behind the slot the
+    // formatter is the program's rather than the call's.
+    rt(
+        "ts_intl_datetime_once",
+        "ptr",
+        &["ptr", "double", "ptr", "ptr", "ptr", "ptr", "double", "double", "double"],
         Flag::NONE,
     ),
     rt("ts_intl_datetime_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_format", "ptr", &["ptr", "double"], Flag::NONE),
+    rt("ts_intl_datetime_parts", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_intl_datetime_locale", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_datetime_supported_many", "ptr", &["ptr"], Flag::NONE),
