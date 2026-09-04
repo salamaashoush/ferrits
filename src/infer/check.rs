@@ -624,6 +624,27 @@ impl<'a> Infer<'a> {
         answer
     }
 
+    /// A member the target does not name, held under one that it does.
+    ///
+    /// `string | Buffer` into `string | Uint8Array` is the case: `tsc` takes
+    /// it, node's `Buffer` being a `Uint8Array`, and this used to refuse it
+    /// while accepting the same widening outside a union. What makes it sound
+    /// is the slot: two members that share one are the same word in the cell,
+    /// so the conversion is `SumRetag` renumbering a tag and never a move.
+    /// A member whose slot differs is refused here rather than retagged into
+    /// a cell that means something else.
+    fn member_widens(&self, got: &Ty, want: &Ty, m: &Ty, ys: &[Ty]) -> bool {
+        let (Some(f), Some(t)) = (self.a.tagged_slots(got), self.a.tagged_slots(want)) else {
+            return false;
+        };
+        let Some((_, ms, _)) = f.iter().find(|(n, _, _)| n == m) else {
+            return false;
+        };
+        ys.iter().any(|y| {
+            m.assignable_to(y) && t.iter().any(|(n, s, _)| n == y && s == ms)
+        })
+    }
+
     fn compatible_inner(&self, got: &Ty, want: &Ty) -> bool {
         match (got, want) {
             // `undefined` is assignable to `void` and not the other way round,
@@ -692,6 +713,7 @@ impl<'a> Infer<'a> {
                             || (*want == Ty::Unknown
                                 && crate::ty::unknown_member_for(m)
                                     .is_some_and(|u| ys.contains(&u)))
+                            || self.member_widens(got, want, m, &ys)
                     }),
                     _ => false,
                 }

@@ -28,15 +28,14 @@ if (typeof one !== "string") {
 }
 
 // The return position, where the widening is at the `return` rather than at a
-// binding. One `return` per arm rather than a ternary: a ternary makes the
-// value `string | Buffer` first and a union whose member is a subtype of the
-// target's is refused here, which `tsc` accepts and which is a gap rather than
-// this one.
+// binding. A ternary rather than one `return` per arm, because that makes the
+// value a `string | Buffer` first and asks the second question: a union whose
+// member is a subtype of the target's member. The tag is what decides it, and
+// two members sharing a slot are the same word in the cell, so `SumRetag`
+// renumbers a tag and never moves anything. A member whose slot differed
+// would be refused rather than retagged into a cell meaning something else.
 function held(bytes: boolean): string | Uint8Array {
-  if (bytes) {
-    return Buffer.from("held");
-  }
-  return "held";
+  return bytes ? Buffer.from("held") : "held";
 }
 
 const r = held(true);
@@ -53,3 +52,12 @@ const back = xs[0];
 if (back !== undefined && typeof back !== "string") {
   console.log(back[0], back[1], back[2]);
 }
+
+// The same widening where neither side is the member's own type: a literal
+// under the `string` that collapses it, which is the other pair that shares a
+// slot. `tsc` takes this too and it went the same way.
+function tag(n: boolean): string | number {
+  return n ? 1 : "x";
+}
+
+console.log(tag(true), tag(false));
