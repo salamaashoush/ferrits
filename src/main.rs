@@ -270,6 +270,7 @@ fn main() {
     let mut emit_mir = false;
     let mut rc_check = false;
     let mut sanitize = false;
+    let mut tsan = false;
     // BoringSSL's module is validated as one contiguous image, so a build that
     // wants to go on to its delocate step must not let the linker take the
     // module apart. Off by default because per-function sections are worth
@@ -291,6 +292,7 @@ fn main() {
             "--stats" => stats = true,
             "--rc-check" => rc_check = true,
             "--sanitize" => sanitize = true,
+            "--tsan" => tsan = true,
             "--fips-module" => fips_module = true,
             "--no-lto" => lto = Some(false),
             "--release" => release = true,
@@ -522,16 +524,41 @@ fn main() {
     // Undefined behaviour is the one thing the warning set cannot see, because
     // it is about values rather than about shapes. `-fno-sanitize-recover`
     // makes the first one fatal rather than a line on stderr nobody reads.
-    let sanitize_flags: &[&str] = &[
-        "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all",
-        "-fno-omit-frame-pointer",
-        // The bump allocator hands out slices of a `malloc`ed chunk, so the
-        // sanitiser sees one live block and cannot tell one value from the
-        // next inside it. Leaks it can still see, and those are what the
-        // counting is for.
-        "-g",
-    ];
+    //
+    // `--tsan` is the other one and is not a variation on it: address and
+    // thread cannot both be on, their shadow memories being two claims on the
+    // same address space, so a build says which. What it is for is the claim
+    // `tsllvm:parallel` and `node:worker_threads` rest on, which is that no
+    // counted value ever reaches two threads. The positive reference-count
+    // path is a plain increment by design, so if that claim is ever wrong this
+    // is what says so, and it is the only tool that can: `--rc-check` counts
+    // and cannot see a race, and a wrong count from a lost update is a use
+    // after free rather than a wrong number.
+    let sanitize_flags: &[&str] = if tsan {
+        &["-fsanitize=thread", "-fno-omit-frame-pointer", "-g"]
+    } else {
+        &[
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer",
+            // The bump allocator hands out slices of a `malloc`ed chunk, so
+            // the sanitiser sees one live block and cannot tell one value from
+            // the next inside it. Leaks it can still see, and those are what
+            // the counting is for.
+            "-g",
+        ]
+    };
+    if sanitize && tsan {
+        fail(
+            "`--sanitize` and `--tsan` cannot both be on: address and thread each map the \
+             whole address space to a shadow of their own, and clang refuses the pair",
+        );
+    }
+    // Everything below asks "is a sanitiser on" rather than which, because
+    // what it decides is the same either way: dead stripping is off, the ICU
+    // archive arrives whole, and the C++ shim is neither bitcode nor
+    // instrumented.
+    let sanitize = sanitize || tsan;
     if sanitize {
         cflags.extend(sanitize_flags.iter().map(|s| (*s).to_string()));
     }
@@ -2665,6 +2692,9 @@ OPTIONS
     --no-lto      link the runtime without cross-module inlining
     --emit-mir    print the mid-level representation and stop
     --rc-check    trap on a reference counting mistake instead of carrying on
+    --tsan        build with the thread sanitiser, which is what holds the
+                  claim that no counted value reaches two threads. Not with
+                  `--sanitize`: the two shadow the same address space
     --sanitize    build with the address and undefined behaviour sanitisers,
                   and stop at the first thing either of them finds
     --emit-llvm   same as the `emit` command

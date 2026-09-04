@@ -105,11 +105,19 @@ static void buffer_free(TsBuffer *b) {
 // free has to see every write the other thread made through the buffer before
 // it let go.
 void ts_buffer_dup(TsBuffer *b) {
-  if (!b || b->rc == TS_RC_PERSISTENT) return;
+  if (!b) return;
+  // The shared test comes before the persistent one, which `--tsan` is what
+  // decided. `shared` is written once, before the buffer can reach a second
+  // thread, so reading it plainly is safe; `rc` is not, and a plain read of it
+  // beside the atomic writes below is a data race even though the answer is
+  // always the same. Asking which kind of buffer this is first is what lets
+  // the count be read the way it is written.
   if (b->shared) {
+    if (__atomic_load_n(&b->rc, __ATOMIC_RELAXED) == TS_RC_PERSISTENT) return;
     __atomic_fetch_add(&b->rc, 1, __ATOMIC_RELAXED);
     return;
   }
+  if (b->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (b->rc < 0) rc_fail("dup of a buffer whose count is already negative", b);
   if (b->kind != TS_OBJ_BUFFER)
@@ -119,12 +127,14 @@ void ts_buffer_dup(TsBuffer *b) {
 }
 
 void ts_buffer_drop(TsBuffer *b) {
-  if (!b || b->rc == TS_RC_PERSISTENT) return;
+  if (!b) return;
   if (b->shared) {
+    if (__atomic_load_n(&b->rc, __ATOMIC_RELAXED) == TS_RC_PERSISTENT) return;
     if (__atomic_fetch_sub(&b->rc, 1, __ATOMIC_ACQ_REL) != 1) return;
     buffer_free(b);
     return;
   }
+  if (b->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (b->rc < 0) rc_fail("drop of a buffer whose count is already negative", b);
   if (b->kind != TS_OBJ_BUFFER)

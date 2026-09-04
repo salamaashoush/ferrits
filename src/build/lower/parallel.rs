@@ -132,15 +132,16 @@ fn sendable<'a>(b: &Builder<'a>, lam: &crate::infer::Lambda, span: Span, what: &
             );
         }
         let ty = b.var_ty(*sym);
-        if !crossable(&ty) {
+        if !capturable(&ty) {
             return err(
                 b.file,
                 span,
                 format!(
-                    "`{what}`'s body captures `{name}`, a `{}`, which several threads cannot \
-                     read at once: its reference count is a plain increment, so two of them \
-                     lose an update. A number, a boolean, a typed array and a buffer may \
-                     cross; everything else has to be read before the call",
+                    "`{what}`'s body captures `{name}`, a `{}`, and a capture is owned rather \
+                     than borrowed: the body takes a reference to it on every slice, and the \
+                     positive reference-count path is a plain increment, so two of them lose \
+                     an update. Bind it at module scope, which a body reads where it stands, \
+                     or hand it to `parMap` or `parReduce` as the array",
                     b.a.show(&ty)
                 ),
             );
@@ -318,6 +319,30 @@ fn callee_out(func: &Callee) -> Option<String> {
         Callee::Virtual { class, .. } => Some(format!("a method of `{class}`")),
         Callee::Bound { .. } => Some("an interface method".into()),
         _ => Some("a foreign function".into()),
+    }
+}
+
+/// What a body may capture, which is narrower than what it may read.
+///
+/// A capture is copied into the closure's environment and the body binds it to
+/// a local, which takes a reference: `--tsan` reported `ts_array_dup` from
+/// several slices at once on a `parFor` whose output array was a `const` inside
+/// a function. A module binding is not that. The body reads it where it stands
+/// and the read is a plain load, which is why the two questions have different
+/// answers and why this is a second predicate rather than the same one.
+///
+/// A `SharedArrayBuffer` is the exception and is counted atomically, both
+/// threads holding one being the whole of what it is for.
+///
+/// What would relax this is the environment being borrowed rather than owned.
+/// The closure is alive for as long as the call runs, the caller holding it,
+/// so every value in it is; `LocalDecl::borrows` is the flag that already says
+/// so for an interior pointer, and marking a lifted body's env reads with it
+/// is a change to the counting pass rather than to this file.
+fn capturable(t: &Ty) -> bool {
+    match t.inner() {
+        Ty::SharedArrayBuffer => true,
+        other => !crate::rc::runtime_counts(other) && crossable(other),
     }
 }
 

@@ -1571,6 +1571,18 @@ static int fire_one_timer(void) {
   return 1;
 }
 
+// The poller a foreign thread wakes this loop through, written once.
+//
+// Only this loop's own thread writes it and it always writes the same address,
+// but a *pool* thread and a worker both read it, and the second write of a
+// value that is already there is a data race by the memory model however
+// harmless the answer. `--tsan` is what found that. Testing first turns every
+// call after the first into a read, and the one write there is happens before
+// the queue is published to any other thread.
+static void set_wake(TsLoop *lp) {
+  if (lp->pool.wake != &lp->poll) lp->pool.wake = &lp->poll;
+}
+
 // One step of the loop: a ready task if there is one, otherwise the earliest
 // timer once it is due. Tasks first, because a timer callback's continuation
 // lands on that queue and has to run before the next timer fires.
@@ -1580,7 +1592,7 @@ int tsi_loop_submit(TsWork *w) {
   // files registers no descriptor, so without this it would post to a poller
   // nobody can wake and then sleep for ever.
   if (!tsi_poll_ensure(&lp->poll)) return 0;
-  lp->pool.wake = &lp->poll;
+  set_wake(lp);
   return tsi_pool_submit(&lp->pool, w);
 }
 
@@ -1591,7 +1603,7 @@ TsQueue *tsi_loop_queue(void) {
   // has to exist before that thread is told about the queue.
   if (!tsi_poll_ensure(&lp->poll)) return NULL;
   if (!tsi_pool_arm(&lp->pool)) return NULL;
-  lp->pool.wake = &lp->poll;
+  set_wake(lp);
   return &lp->pool;
 }
 

@@ -132,12 +132,23 @@ for (let i = from; i < to; i++) { ...data[i]... }
 
 `to <= n` is true and is not provable without knowing `slot < W`. One test
 outside the loop settles it, and `LoopGuard` in `src/infer/mod.rs` already
-splits a loop on exactly that shape for the growth check. What it would need
-here that it does not need there is that the two copies disagree about the
-*type* of `data[i]`, which is decided once by the checker: the fast copy reads
-a `number` and the slow one has to synthesise the `undefined` NaN it already
-synthesises today. That is one flag on the builder and a conditional entry in
-`unchecked`, and it is the next 2x on `benchmarks/threads/map.ts`.
+splits a loop on exactly that shape for the growth check. What it needs that
+the growth check does not is that the *type* of `data[i]` stays what it was:
+the checker decides that once, so the guard cannot change it, and what the fast
+copy gets instead is a builder flag naming the arrays it may read unchecked,
+read where `no_grow` already is.
+
+Do not expect that alone to vectorise `benchmarks/threads/map.ts`, which is
+where this was measured and where it is not enough. Its kernel is a
+`parentPort` listener rather than a top level. The disassembly has three things
+in that loop rather than one: the bounds branch, `@g.data` reloaded from the
+module global every iteration, and an induction variable that is a **double**.
+The last is because `from` and `to` come out of `Math.floor`, so the loop
+counts in a `number` at `Repr::F64`. `fptosi` per element and a
+floating-point increment are each worth more than the branch. `tsllvm:parallel`
+reaches the same workload with none of the three, its kernel being written by
+the compiler with an `i64` counter and the array in a register, which is why
+that file is 21 ms and this one is 44.
 
 ## 3. Escape analysis: `new` without the heap
 

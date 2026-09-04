@@ -672,6 +672,44 @@ typing them `number` for `parFor` put them in the floating-point registers and
 every argument after them was read out of the wrong place, so the body silently
 never ran.
 
+### `--tsan`, and the three races it found on its first run
+
+Landed 2026-09-04, and it is item eight of the second brief. "A data race is a
+compile error" holds only while the analysis is complete, and a thread
+sanitiser build is how that claim stops being an assertion.
+
+The brief expected a suppression list. There is none, and there should not be:
+every report was a bug and all three are fixed.
+
+- **`worker_dup` and `worker_release` read the count plainly** to test whether
+  it is persistent, beside the atomic writes that are the whole reason
+  `TsWorker`'s count is atomic. A `TsWorker` is never persistent, so the answer
+  was always the same and the race was harmless, and it was still a race.
+- **`ts_buffer_dup` and `ts_buffer_drop` did the same**, and the fix moved the
+  `shared` test in front of the persistent one: `shared` is written once before
+  the buffer can reach a second thread, so reading *it* plainly is safe, and
+  asking which kind of buffer this is first is what lets the count be read the
+  way it is written.
+- **`tsi_loop_queue` wrote `pool.wake` on every call**, with the same address
+  every time, while a worker and a pool thread were reading it. Testing before
+  writing turns every call after the first into a read, and the one write there
+  is happens before the queue reaches another thread.
+
+**And one bug in `tsllvm:parallel` itself, which is what the tool is for.** A
+`parFor` whose output array was a `const` inside a function captured it, and a
+capture is *owned*: the body binds it to a local, which takes a reference, so
+every slice ran `ts_array_dup` on the same header at once. A module binding is
+not that, the body reading it where it stands, which is why
+`examples/extensions/parallel.ts` was clean and a body one scope down was not.
+`capturable` is now a second predicate beside `crossable` and refuses a counted
+capture by name. What would relax it is the environment being borrowed rather
+than owned, which is a change to the counting pass.
+
+`just tsan` finds its files by what they import rather than by a list, so a
+threaded example added later is covered without anyone remembering, and it is
+in `ready`. `--tsan` and `--sanitize` cannot both be on: address and thread
+each map the whole address space to a shadow of their own.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:

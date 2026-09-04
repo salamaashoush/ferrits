@@ -124,8 +124,15 @@ static _Thread_local double this_thread_id;
 
 static int64_t next_thread_id = 1;
 
+// The persistent check is an atomic load and not a plain one, which
+// `--tsan` is what found. Every *write* to this count is already atomic, both
+// threads holding a reference, so a plain read beside them is a data race by
+// the memory model even though the answer here is always the same: a
+// `TsWorker` is allocated with a count of one and nothing ever makes it
+// persistent. Relaxed is all it needs, the question being about one word and
+// nothing being published alongside it.
 static void worker_dup(TsWorker *w) {
-  if (!w || w->rc == TS_RC_PERSISTENT) return;
+  if (!w || __atomic_load_n(&w->rc, __ATOMIC_RELAXED) == TS_RC_PERSISTENT) return;
   __atomic_fetch_add(&w->rc, 1, __ATOMIC_RELAXED);
 }
 
@@ -141,7 +148,7 @@ static void worker_free(TsWorker *w) {
 }
 
 static void worker_release(TsWorker *w) {
-  if (!w || w->rc == TS_RC_PERSISTENT) return;
+  if (!w || __atomic_load_n(&w->rc, __ATOMIC_RELAXED) == TS_RC_PERSISTENT) return;
   // Acquire-release, unlike the relaxed increment: whoever runs the free has
   // to see every write the other thread made through this object before it let
   // go of it.

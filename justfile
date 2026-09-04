@@ -262,6 +262,48 @@ sanitize: build
     [ $bad -eq 0 ] && echo "sanitizers clean"
     exit $bad
 
+# What `--rc-check` cannot see and `--sanitize` cannot either. The positive
+# reference-count path is a plain increment by design, so a counted value that
+# reaches two threads loses an update, and what that produces is a use after
+# free rather than a wrong number. `tsllvm:parallel` and `node:worker_threads`
+# both rest on the claim that no counted value ever crosses, and this is the
+# only thing that can hold it.
+#
+# Every example that starts a thread, found by what it imports rather than by a
+# list, so one added later is covered without anyone remembering. There are no
+# suppressions and there should not be: a report here is a bug, and three were
+# fixed by the run that introduced this recipe.
+[doc("Every threaded example under the thread sanitiser")]
+tsan: build
+    #!/usr/bin/env bash
+    set -uo pipefail
+    work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+    bad=0
+    files=$(grep -rl 'node:worker_threads\|tsllvm:parallel' examples --include='*.ts' \
+            | grep -v '\.reference\.ts$' | sort)
+    for f in $files; do
+      # A worker's own file and a module a main file imports are compiled as
+      # part of it rather than run on their own.
+      case "$f" in */work.ts|*/echo.ts|*/main.ts) [ "${f##*/}" = main.ts ] || continue ;; esac
+      d="$work/$(echo "$f" | tr '/.' '__')"
+      if ! ./target/release/tsllvm build --tsan "$f" -o "$d" 2>"$d.err"; then
+        # A program that names a thread surface and is refused by this compiler
+        # is `conformance.sh`'s business rather than this recipe's.
+        continue
+      fi
+      "$d" 20 >/dev/null 2>"$d.tsan"
+      n=$(grep -c 'WARNING: ThreadSanitizer' "$d.tsan")
+      if [ "$n" != 0 ]; then
+        echo "FAIL  $f: $n data race(s)"
+        grep -A 6 'WARNING: ThreadSanitizer' "$d.tsan" | head -8
+        bad=1
+      else
+        echo "ok    $f"
+      fi
+    done
+    [ $bad -eq 0 ] && echo "no data races"
+    exit $bad
+
 [doc("The timing table; needs a quiet machine to mean anything")]
 bench runs="7":
     RUNS={{runs}} ./benchmarks/run.sh
@@ -278,7 +320,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance types pg testrunner reproducible rc runtime _linux verify values napi sanitize tui _gfx
+ready: clippy abi test conformance types pg testrunner reproducible rc runtime _linux verify values napi sanitize tsan tui _gfx
     @echo "ready"
 
 [doc("Delete build output")]
