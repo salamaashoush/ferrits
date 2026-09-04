@@ -50,7 +50,7 @@ impl<'a> Builder<'a> {
             param_patterns: Vec::new(),
             taken_globals: HashSet::default(),
             static_globals: std::collections::BTreeMap::new(),
-            worker_globals: HashSet::default(),
+            worker_globals: std::collections::BTreeMap::new(),
             json_compact: false,
         }
     }

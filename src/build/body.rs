@@ -33,7 +33,7 @@ impl<'a> Builder<'a> {
                     // A binding in a file only a worker reaches belongs to the
                     // thread running it, so two workers on one file have two.
                     if self.graph.worker_only.contains(&f) {
-                        self.worker_globals.insert(name.clone());
+                        self.worker_globals.insert(name.clone(), (ty.clone(), repr));
                     }
                     self.globals.insert(sym, (name, ty, repr));
                 }
@@ -91,7 +91,7 @@ impl<'a> Builder<'a> {
             for f in &ci.statics {
                 let g = Analysis::static_global(name, &f.name);
                 if worker_classes.contains(name) {
-                    self.worker_globals.insert(g.clone());
+                    self.worker_globals.insert(g.clone(), (f.ty.clone(), f.repr));
                 }
                 self.static_globals.insert(g.clone(), f.ty.ll_repr(f.repr));
             }
@@ -138,7 +138,7 @@ impl<'a> Builder<'a> {
         out.dedup();
         out.into_iter()
             .map(|(n, t)| {
-                let per_thread = self.worker_globals.contains(&n);
+                let per_thread = self.worker_globals.contains_key(&n);
                 (n, t, per_thread)
             })
             .collect()
@@ -168,8 +168,39 @@ impl<'a> Builder<'a> {
             let files = self.worker_files(entry);
             let name = crate::build::worker_body_name(entry);
             out.push(self.build_top_level(name, &files)?);
+            out.push(self.build_worker_end(entry));
         }
         Ok(out)
+    }
+
+    /// What a worker's module bodies bound, let go, as a body of its own.
+    ///
+    /// A module global is never released in `main` and must not be: it holds
+    /// its value for the program and the process ending is what releases it. A
+    /// worker's thread ends while the process runs, so one it left holding a
+    /// value is a leak that grows with the number of workers started, which
+    /// `examples/leaks/workers.ts` is what caught.
+    ///
+    /// A store rather than a release, because the builder never writes one:
+    /// overwriting a counted global is already how the counting pass is told
+    /// the old value is finished with.
+    ///
+    /// Every worker global is cleared rather than only this worker's. The cost
+    /// is a store of a null over a null for another worker's file, which on
+    /// this thread is the zero it was initialised to, and what it buys is not
+    /// having to ask which file a global came from twice.
+    fn build_worker_end(&mut self, entry: FileId) -> Body {
+        self.body = Body::new(crate::build::worker_end_name(entry), (Ty::Void, Repr::Int));
+        self.body.is_worker = true;
+        let block = self.fresh();
+        self.reachable.clear();
+        self.start_entry(block);
+        for (name, (ty, repr)) in self.worker_globals.clone() {
+            let zero = zero_of(&ty, repr);
+            self.emit(StmtKind::Assign(Place::Global(name), RValue::Use(zero)));
+        }
+        self.terminate(Term::Return(None));
+        std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)))
     }
 
     fn build_top_level(&mut self, name: String, files: &[FileId]) -> R<Body> {

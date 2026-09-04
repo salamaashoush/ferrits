@@ -60,6 +60,10 @@ struct TsWorker {
   int32_t kind;
 
   TsWorkerEntry entry;
+  // What lets go of the bindings `entry` made, run once the loop has drained.
+  // See `Builder::build_worker_end`: a worker's module globals are per thread
+  // and the thread ends while the process runs, so nothing else would.
+  TsWorkerEntry end;
   pthread_t thread;
   double id;
   // What `new Worker(f, { workerData })` sent, which is a
@@ -153,10 +157,23 @@ static void free_message(TsMessage *m) {
 // On the receiving thread, from the queue. The two ends run the same shape and
 // differ only in whose listener list they reach, which is why one function
 // would have had to ask which thread it was on.
+// A reference of the delivery's own, taken before the message gives its back.
+//
+// A listener list holds closures, and a closure that captured the worker it is
+// registered on holds a reference to it. So letting go of the message can be
+// the release that frees the worker, and everything below reads one. It cost
+// an afternoon: without it `worker_exited` freed `on_message`, that release
+// freed the worker, and `tsi_listeners_free(&w->on_exit)` on the next line
+// walked a poisoned header. Only `--rc-check` saw it, because an ordinary
+// build reads the freed bytes and finds a plausible null.
 static void deliver_to_child(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
-  tsi_emit_num(&m->w->port_on_message, m->value);
+  TsWorker *w = m->w;
+  double v = m->value;
+  worker_dup(w);
   free_message(m);
+  tsi_emit_num(&w->port_on_message, v);
+  worker_release(w);
 }
 
 static void worker_exited(TsWorker *w, double code) {
@@ -183,9 +200,11 @@ static void deliver_to_parent(TsWork *work) {
   TsWorker *w = m->w;
   double v = m->value;
   int32_t exit = m->exit;
+  worker_dup(w);
   free_message(m);
   if (exit) worker_exited(w, v);
   else tsi_emit_num(&w->on_message, v);
+  worker_release(w);
 }
 
 static TsMessage *message_new(TsWorker *w, double v, void (*done)(TsWork *)) {
@@ -231,6 +250,9 @@ static void *worker_thread(void *arg) {
   if (q && !__atomic_load_n(&w->stop, __ATOMIC_RELAXED)) {
     w->entry();
     while (!__atomic_load_n(&w->stop, __ATOMIC_RELAXED) && tsi_loop_alive()) tsi_loop_turn();
+    // After the loop and not at the end of the body: the body registers
+    // listeners and returns, and the loop is what runs them.
+    w->end();
   }
 
   // Node's code is 1 for a worker its parent terminated and 0 for one whose
@@ -255,12 +277,13 @@ static void *worker_thread(void *arg) {
   return NULL;
 }
 
-void *ts_worker_start(TsWorkerEntry entry, TsBuffer *data) {
+void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data) {
   TsWorker *w = ts_alloc((int64_t)sizeof(TsWorker));
   memset(w, 0, sizeof *w);
   w->rc = 1;
   w->kind = TS_OBJ_WORKER;
   w->entry = entry;
+  w->end = end;
   // A reference of the worker's own, taken here rather than handed over: the
   // argument is an ordinary borrow at the call, so the parent releases its
   // binding at whatever turns out to be its last use, and that is

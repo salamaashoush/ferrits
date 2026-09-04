@@ -69,6 +69,16 @@ void tsi_random_bytes(void *p, size_t n) {
 };
 
 #ifdef TS_STATS
+// Every counter is atomic, and relaxed is all any of them needs: each is a sum
+// nothing else is published alongside, and what is read is the total at exit
+// rather than a value some other write is ordered against.
+//
+// A worker allocates on its own thread through the same accounting, so a plain
+// increment here is a lost update and `live=` is then a number that means
+// nothing. It read 408 at five hundred turns and 344 at a thousand, which is
+// the leak check reporting a leak that runs backwards. Nothing outside
+// `--stats` pays for this: an ordinary build compiles the three below to
+// nothing at all.
 static struct {
   uint64_t allocs;
   uint64_t bytes;
@@ -80,15 +90,26 @@ static struct {
 } ts_stats;
 
 void tsi_stat_req_k(size_t n, enum TsAllocKind k) {
-  ts_stats.allocs++;
-  ts_stats.bytes += n;
-  ts_stats.live += n;
-  if (ts_stats.live > ts_stats.peak) ts_stats.peak = ts_stats.live;
-  ts_stats.k_allocs[k]++;
-  ts_stats.k_bytes[k] += n;
+  __atomic_fetch_add(&ts_stats.allocs, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&ts_stats.bytes, n, __ATOMIC_RELAXED);
+  uint64_t live = __atomic_add_fetch(&ts_stats.live, n, __ATOMIC_RELAXED);
+  // The high-water mark, which is the one counter a fetch-and-add cannot
+  // carry: it is a maximum rather than a sum, so it is a compare-exchange
+  // until this thread's reading is no longer the larger.
+  uint64_t peak = __atomic_load_n(&ts_stats.peak, __ATOMIC_RELAXED);
+  while (live > peak
+         && !__atomic_compare_exchange_n(&ts_stats.peak, &peak, live, 1,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+  }
+  __atomic_fetch_add(&ts_stats.k_allocs[k], 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&ts_stats.k_bytes[k], n, __ATOMIC_RELAXED);
 }
-void tsi_stat_reserve(size_t n) { ts_stats.reserved += n; }
-void tsi_stat_release(size_t n) { ts_stats.live -= n; }
+void tsi_stat_reserve(size_t n) {
+  __atomic_fetch_add(&ts_stats.reserved, n, __ATOMIC_RELAXED);
+}
+void tsi_stat_release(size_t n) {
+  __atomic_fetch_sub(&ts_stats.live, n, __ATOMIC_RELAXED);
+}
 
 static void ts_stats_dump(void) {
   fprintf(stderr,

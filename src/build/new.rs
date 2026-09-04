@@ -286,6 +286,7 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, format!("`{lit}` is not a file"));
             };
             let name = crate::build::worker_body_name(entry);
+            let end = crate::build::worker_end_name(entry);
             // `workerData`, or a null where the program sent nothing. The
             // reference is handed over: `ts_worker_start` keeps it for the
             // worker's life, so the buffer outlives the thread that reads it
@@ -299,7 +300,11 @@ impl<'a> Builder<'a> {
                 .unwrap_or(Operand::Const(Const::Undef));
             let rv = self.rt_call(
                 "ts_worker_start",
-                vec![Operand::Const(Const::FnRef(name)), data],
+                vec![
+                    Operand::Const(Const::FnRef(name)),
+                    Operand::Const(Const::FnRef(end)),
+                    data,
+                ],
                 Ty::Worker,
                 Repr::F64,
             );
