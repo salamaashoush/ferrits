@@ -179,6 +179,7 @@ mod napi;
 mod net;
 mod nodestream;
 mod os;
+mod parallel;
 mod path;
 mod process;
 mod promise;
@@ -235,6 +236,7 @@ static TABLES: &[&[Rt]] = &[
     net::MEMBERS,
     nodestream::MEMBERS,
     os::MEMBERS,
+    parallel::MEMBERS,
     path::MEMBERS,
     process::MEMBERS,
     promise::MEMBERS,

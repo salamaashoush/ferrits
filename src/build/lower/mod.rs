@@ -111,6 +111,7 @@ pub mod net;
 pub mod module;
 pub mod number;
 pub mod object;
+pub mod parallel;
 pub mod path;
 pub mod process;
 pub mod promise;

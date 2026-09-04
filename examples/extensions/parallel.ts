@@ -1,0 +1,78 @@
+// `tsllvm:parallel`, whose three primitives answer what the serial loop
+// answers and get there on every core.
+//
+// This is a construct JavaScript does not have, so it is paired with
+// `parallel.reference.ts`: the same program with the loops written out, run
+// under node, and `test.sh` requires the exit status and the output to agree.
+// That is what pins the semantics against a real engine rather than against a
+// golden file this repository wrote for itself.
+//
+// Two of the three deserve their spelling explained.
+//
+// `parReduce` is rayon's `reduce` and not JavaScript's. The slices are folded
+// independently and their partials folded afterwards, so the combining step
+// has to be associative and `init` has to be its identity. `Array.reduce`
+// promises neither and promises an order besides, which is why this has a
+// different name rather than the same one with a footnote.
+//
+// `parFor` hands the body an index rather than an element, which is the only
+// one of the three that needs no array at all: what it writes into is whatever
+// it reached, and here that is two views over the same allocation.
+import { parMap, parFor, parReduce, width } from "tsllvm:parallel";
+
+const N = 4096;
+
+const src = new Float64Array(N);
+for (let i = 0; i < N; i++) src[i] = i + 1;
+
+// A map, whose output is a new array of the same width. The body is compiled
+// into a thread entry point, so `Math.sqrt` here is the same instruction it is
+// in a loop written out.
+const roots = parMap(src, (x) => Math.sqrt(x) * 2);
+console.log("map " + Math.round(roots[0]! * 1000) + " " + Math.round(roots[N - 1]! * 1000));
+
+// The same over an `Int32Array`, whose elements are narrower than a double and
+// which the result type follows: a member has one signature and there are
+// thirteen widths, so which one this is, is a rule over the argument.
+const counts = new Int32Array(N);
+for (let i = 0; i < N; i++) counts[i] = i;
+const tripled = parMap(counts, (x) => x * 3);
+console.log("int " + tripled[0] + " " + tripled[N - 1] + " " + tripled.length);
+
+// A loop over a range, writing an element per index. Every slice writes its
+// own elements and no two write the same one, which is what makes this need no
+// lock and no atomic.
+const out = new Float64Array(N);
+parFor(0, N, (i) => {
+  out[i] = src[i]! * src[i]!;
+});
+console.log("for " + out[0] + " " + out[N - 1]);
+
+// A fold. Both of these are associative with the identity written beside them,
+// which is the contract; `+` with 0 and `max` with -Infinity.
+const total = parReduce(src, 0, (a, b) => a + b);
+const most = parReduce(src, -Infinity, (a, b) => (a > b ? a : b));
+console.log("sum " + total + " max " + most);
+
+// A range that is empty, and one of a single element: the first runs no slice
+// at all and the second runs one.
+parFor(3, 3, (i) => {
+  out[i] = -1;
+});
+parFor(0, 1, (i) => {
+  out[i] = -2;
+});
+console.log("edges " + out[3] + " " + out[0]);
+
+// A map small enough that the pool is not worth waking, which runs on the
+// calling thread and has to answer the same thing.
+const few = new Float64Array(3);
+few[0] = 1;
+few[1] = 2;
+few[2] = 3;
+console.log("few " + parMap(few, (x) => x * 10).join(","));
+
+// The pool's width is a number the program may ask for. What it is depends on
+// the machine, so what is printed is that it is one at least: the answer has
+// to be the same under node, where the reference computes it serially.
+console.log("width " + (width() >= 1));

@@ -1696,7 +1696,7 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 74] = [
+const RUNTIME_UNITS: [&str; 75] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
@@ -1706,6 +1706,10 @@ const RUNTIME_UNITS: [&str; 74] = [
     // this binary already has, with a loop of its own and the completion queue
     // that already existed between two loops as the port between them.
     "worker.c",
+    // `tsllvm:parallel`. Its own unit because nothing in it may carry
+    // `Flag::LOOP`: a `parMap` returns with every slice finished, so a program
+    // that writes one must not gain an event loop it would otherwise not have.
+    "parallel.c",
     // `tsllvm:sql`, which is postgres over protocol version 3 on the socket
     // this project already has. `NEXT-POSTGRES.md` measures why it is not
     // libpq, and it is not that libpq is slow.

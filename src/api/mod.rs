@@ -831,6 +831,7 @@ mod nodestream;
 mod number;
 mod object;
 mod os;
+mod parallel;
 mod path;
 mod perf_hooks;
 mod process;
@@ -917,6 +918,7 @@ static TABLES: &[&[Member]] = &[
     number::MEMBERS,
     object::MEMBERS,
     os::MEMBERS,
+    parallel::MEMBERS,
     path::MEMBERS,
     perf_hooks::MEMBERS,
     process::MEMBERS,
@@ -1080,6 +1082,10 @@ pub static MODULES: &[&str] = &[
     // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode UI.
     "tsllvm:gfx/raw/gl",
     "tsllvm:gfx/raw/gui",
+    // A map, a loop and a fold that run on every core. Not `node:` because
+    // node has nothing like it: what it replaces there is `worker_threads`
+    // plus a second file plus a message protocol per call site.
+    "tsllvm:parallel",
     // A pseudoterminal and a child on the far end of it, which node has no
     // surface for at all: a terminal pane in a TUI needs one, and
     // `child_process` cannot give a child a controlling terminal.
