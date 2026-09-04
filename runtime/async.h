@@ -140,6 +140,20 @@ uint64_t ts_await_value_or(TsPromise *p, int32_t *failed);
 void *tsi_repeat_new(double ms, void (*fn)(void *), void (*drop)(void *),
                      void *ctx);
 
+// Whether this loop still has something that could happen, and one turn of it.
+// `runtime/worker.c` drives a loop that has a second reason to stop.
+int32_t tsi_loop_alive(void);
+void tsi_loop_turn(void);
+
+// This thread owns an event loop of its own.
+//
+// The loop is thread-local, so a thread that reaches it without one gets a
+// zeroed second loop rather than a crash. Under `--rc-check` that is a trap
+// instead, and this is what arms it: the main thread claims one before the
+// program's first statement, a worker claims one as it starts, and nothing
+// else may. It compiles to nothing in an ordinary build.
+void tsi_loop_claim(void);
+
 // What `performance.eventLoopUtilization` reads: how long this loop has been
 // running and how much of that it spent waiting for something to happen.
 double tsi_loop_idle_ms(void);

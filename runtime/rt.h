@@ -136,6 +136,7 @@ enum {
   TS_OBJ_PG = 0x8A,
   TS_OBJ_PG_STMT = 0x8B,
   TS_OBJ_NAPI_HELD = 0x8C,
+  TS_OBJ_WORKER = 0x8D,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*
@@ -717,6 +718,18 @@ void *tsi_bump_k_at(size_t n, enum TsAllocKind k, const char *file, int line);
 #define tsi_bump_k(n, k) tsi_bump_k_at((n), (k), __FILE__, __LINE__)
 #define bump(n) tsi_bump_k((n), TS_K_MISC)
 void tsi_bump_free(void *p, size_t n);
+
+// A thread that is ending hands its chunk and its free lists back, and one
+// starting takes them.
+//
+// The arena is per thread and a chunk can never be unmapped: a block moved
+// across a port is freed by the thread that received it, and a block this
+// thread allocated may still be alive somewhere else. So what a worker's
+// arena can be is reused, not returned, and this bounds the two megabytes a
+// worker costs at the peak number of threads alive at once rather than at the
+// number ever started.
+void tsi_arena_retire(void);
+void tsi_arena_adopt(void);
 
 // A buffer large enough to hold a file. Safe from any thread, unlike every
 // other allocator here, because a pool thread fills the buffer a file read

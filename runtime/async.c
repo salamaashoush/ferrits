@@ -438,9 +438,39 @@ typedef struct TsLoop {
   int32_t in_micro;
 } TsLoop;
 
-static TsLoop the_loop;
+// One per thread. A worker is a `pthread` running this program's own compiled
+// code with a loop of its own, so every field above is a property of the
+// thread rather than of the process, and the struct being thread-local is what
+// makes that true without a pointer being threaded through the runtime.
+//
+// It costs the same addressing mode the per-thread arena costs and for the
+// same reason; `runtime/core.c` has the measurement, which is 1.6% of
+// `benchmarks/micro/await.ts` for the two together.
+//
+// A thread that is not a loop thread must never reach this. It would get a
+// zeroed loop of its own, which is silently a second loop rather than a crash,
+// so `--rc-check` traps instead: `tsi_loop_claim` is called by the two places
+// a loop thread starts and nowhere else.
+static _Thread_local TsLoop the_loop;
 
+#ifdef TS_RC_CHECK
+static _Thread_local int32_t loop_claimed;
+// The main thread owns one before the program's first statement, and a
+// constructor is where that is true without the emitter having to say it.
+__attribute__((constructor)) static void loop_claim_main(void) { loop_claimed = 1; }
+void tsi_loop_claim(void) { loop_claimed = 1; }
+[[noreturn]] static void loop_unclaimed(void) {
+  fputs("tsllvm: the event loop was reached from a thread that does not own one\n", stderr);
+  abort();
+}
+static inline TsLoop *cur_loop(void) {
+  if (!loop_claimed) loop_unclaimed();
+  return &the_loop;
+}
+#else
+void tsi_loop_claim(void) {}
 static inline TsLoop *cur_loop(void) { return &the_loop; }
+#endif
 
 
 static double now_ms_f(void) {
@@ -1907,15 +1937,28 @@ void ts_loop_pump(double ms) {
   }
 }
 
-void ts_run_loop(void) {
+// Whether this loop has anything left that could still happen, and one turn of
+// it.
+//
+// The pair exists because a worker's loop has a second reason to stop, which
+// is its parent asking it to, and `runtime/worker.c` drives its own loop for
+// that. Written here rather than there so that what "still has work" means is
+// one expression: `ts_run_loop` is the same two lines.
+int32_t tsi_loop_alive(void) {
   TsLoop *lp = cur_loop();
+  return lp->tick_head || lp->ready_head || immediates_live(lp) || timers_live(lp)
+         || lp->poll.watched || tsi_pool_outstanding(&lp->pool);
+}
+
+void tsi_loop_turn(void) {
+  pump_once(1);
+  check_unhandled();
+}
+
+void ts_run_loop(void) {
   // The top-level body has just finished, which ends the first turn.
   check_unhandled();
-  while (lp->tick_head || lp->ready_head || immediates_live(lp) || timers_live(lp)
-         || lp->poll.watched || tsi_pool_outstanding(&lp->pool)) {
-    pump_once(1);
-    check_unhandled();
-  }
+  while (tsi_loop_alive()) tsi_loop_turn();
 }
 
 static Timer *timer_new(double ms) {
