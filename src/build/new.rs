@@ -961,6 +961,12 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_intl_display_new", args, Ty::DisplayNames, Repr::F64);
             return Ok((rv, Ty::DisplayNames, Repr::F64));
         }
+        if cname == "Intl.DateTimeFormat" {
+            let args = crate::build::lower::intl::datetime_args(self, n)?;
+            let rv =
+                self.rt_call("ts_intl_datetime_new", args, Ty::DateTimeFormat, Repr::F64);
+            return Ok((rv, Ty::DateTimeFormat, Repr::F64));
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };
             let most = if cname == "URL" { 2 } else { 1 };

@@ -35,7 +35,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <unicode/ucal.h>
 #include <unicode/ucol.h>
+#include <unicode/udat.h>
 #include <unicode/udata.h>
 #include <unicode/udatpg.h>
 #include <unicode/uldnames.h>
@@ -1292,4 +1294,325 @@ TsString *ts_intl_display_of(TsDisplayNames *d, TsString *code) {
   // which the caller reads as `undefined`.
   return d->fallback ? (code ? (ts_str_dup(code), code) : ts_str_new_lit(""))
                      : ts_str_new_lit("");
+}
+
+// ----------------------------------------------------------- date and time
+
+/// `Intl.DateTimeFormat`, which is `udat_*` over a pattern.
+///
+/// Two ways in, and ECMA-402 makes them exclusive. `dateStyle` and `timeStyle`
+/// are CLDR's length patterns read whole, which is what `udat_open` takes as
+/// two lengths; everything else is a set of field options that becomes a
+/// *skeleton* while compiling, exactly as the number options do, and
+/// `udatpg_getBestPattern` turns that into the locale's own pattern.
+///
+/// The skeleton is what makes the second path a constant. `{ year: "numeric",
+/// month: "long", day: "numeric" }` is the four characters `yMMMd` before the
+/// program runs, so a formatter built from a written locale and a written
+/// option bag is the same one every time and lives in the object rather than
+/// being resolved per construction.
+struct TsDateTimeFormat {
+  int32_t rc;
+  int32_t kind;
+  UDateFormat *fmt;
+  TsiLocale locale;
+};
+
+void ts_intl_datetime_dup(void *v) {
+  TsDateTimeFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("dup of a DateTimeFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_DATE_TIME_FORMAT)
+    rc_fail("dup of a DateTimeFormat with a corrupt kind, probably already freed", f);
+#endif
+  f->rc++;
+}
+
+void ts_intl_datetime_drop(void *v) {
+  TsDateTimeFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("drop of a DateTimeFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_DATE_TIME_FORMAT)
+    rc_fail("drop of a DateTimeFormat with a corrupt kind, probably already freed", f);
+#endif
+  if (--f->rc > 0) return;
+  if (f->fmt) udat_close(f->fmt);
+  ts_free(f, (int64_t)sizeof(TsDateTimeFormat));
+}
+
+TS_ELEM_OPS(ts_elem_date_time_format, void, ts_intl_datetime_dup, ts_intl_datetime_drop);
+
+/// A time zone the call named, as the UTF-16 `udat_open` takes.
+///
+/// An unknown one is a `RangeError` naming it, which is what node answers and
+/// is not something the compiler can decide: the zone may be read out of a
+/// request. ICU has no "is this a zone" call that does not also open one, so
+/// the check is that the canonical id comes back.
+static int tsi_zone_of(TsString *tz, UChar *out, int32_t cap, int32_t *len) {
+  if (!tz || ts_str_bytes(tz) == 0) {
+    *len = 0;
+    return 1;
+  }
+  UErrorCode err = U_ZERO_ERROR;
+  UChar want[128];
+  int32_t n = tsi_to_utf16(tz, want, 128);
+  int32_t wrote = ucal_getCanonicalTimeZoneID(want, n, out, cap, NULL, &err);
+  if (U_FAILURE(err) || wrote <= 0) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "Invalid time zone specified: %s", tsi_cstr(tz));
+    tsi_throw_named("RangeError", msg);
+  }
+  *len = wrote;
+  return 1;
+}
+
+/// `hour12` as the cycle it means, which the locale decides and not this.
+///
+/// It is not a fixed pair, and it is not the locale's *default* cycle either:
+/// `de-DE` and `ja-JP` both default to h23 and `hour12: true` is h12 in the
+/// first and h11 in the second. What decides it is which twelve-hour form
+/// CLDR allows the region, and the pattern generator already answers that.
+/// Asking it for a twelve-hour skeleton gives `h:mm a` nearly everywhere and
+/// `aK:mm` for Japan, so the letter that comes back is the cycle.
+///
+/// `false` is h23 for every locale measured, twenty of them, and h24 is a
+/// cycle no region prefers.
+static const char *tsi_hour12_cycle(const char *id, int on) {
+  if (!on) return "hours=h23";
+  UErrorCode err = U_ZERO_ERROR;
+  UDateTimePatternGenerator *gen = udatpg_open(id, &err);
+  if (U_FAILURE(err)) {
+    if (gen) udatpg_close(gen);
+    return "hours=h12";
+  }
+  static const UChar TWELVE[2] = { 'h', 'm' };
+  UChar pattern[128];
+  int32_t n = udatpg_getBestPattern(gen, TWELVE, 2, pattern, 128, &err);
+  udatpg_close(gen);
+  if (U_FAILURE(err)) return "hours=h12";
+  for (int32_t i = 0; i < n; i++) {
+    if (pattern[i] == 'K') return "hours=h11";
+  }
+  return "hours=h12";
+}
+
+/// The hour run in a pattern, as its letter and where it sits.
+///
+/// Quoted text is skipped, because a literal `h` inside one is a letter and
+/// not a field: German writes `HH 'Uhr'`, and taking the `h` in `Uhr` for an
+/// hour rewrites the word.
+static int tsi_hour_run(const UChar *pattern, int32_t n, int32_t *at, int32_t *len) {
+  int quoted = 0;
+  for (int32_t i = 0; i < n; i++) {
+    if (pattern[i] == '\'') {
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted) continue;
+    UChar c = pattern[i];
+    if (c != 'h' && c != 'H' && c != 'K' && c != 'k') continue;
+    int32_t j = i;
+    while (j < n && pattern[j] == c) j++;
+    *at = i;
+    *len = j - i;
+    return 1;
+  }
+  return 0;
+}
+
+/// Rebuild a styled format whose hour cycle the call changed.
+///
+/// `dateStyle` and `timeStyle` are CLDR's length patterns read whole, and
+/// there is no skeleton for a letter to sit in, so the cycle has to be applied
+/// to the pattern itself. Handing the styles to a keyworded locale is not it:
+/// that answers with *that* locale's own length pattern, which disagrees about
+/// the hour's width in both directions and matches node in neither.
+///
+/// What does match, over thirty-five locales, is the walk node makes. Where
+/// the style's own cycle is already the one asked for, the pattern stands.
+/// Where it is not, the pattern becomes a skeleton, the day period and the
+/// hour come out of it, the wanted letter goes back in at the width the style
+/// wrote, and the generator answers with the locale's own pattern for that:
+/// `en-US` widens from `h:mm:ss a` to `HH:mm:ss` and `ko-KR` does not, because
+/// its own twenty-four hour format is `H시 m분 s초`.
+static void tsi_recycle_hour(TsDateTimeFormat *f, const char *plain, const char *keyword,
+                             const UChar *zone_at, int32_t zone_len,
+                             double date_style, double time_style) {
+  UErrorCode err = U_ZERO_ERROR;
+  UDateFormat *was = udat_open((UDateFormatStyle)(int)time_style,
+                               (UDateFormatStyle)(int)date_style,
+                               plain, zone_at, zone_len, NULL, 0, &err);
+  if (U_FAILURE(err)) {
+    if (was) udat_close(was);
+    return;
+  }
+  UChar before[256];
+  int32_t before_n = udat_toPattern(was, false, before, 256, &err);
+  udat_close(was);
+  if (U_FAILURE(err)) return;
+  int32_t at = 0, len = 0;
+  if (!tsi_hour_run(before, before_n, &at, &len)) return;
+  // The letter the keyword asks for. `hours=` is the only shape this is
+  // given, and the four values are the four cycles.
+  UChar want = 'H';
+  if (strstr(keyword, "h11")) want = 'K';
+  else if (strstr(keyword, "h12")) want = 'h';
+  else if (strstr(keyword, "h24")) want = 'k';
+  if (before[at] == want) return;
+  UDateTimePatternGenerator *gen = udatpg_open(plain, &err);
+  if (U_FAILURE(err)) {
+    if (gen) udatpg_close(gen);
+    return;
+  }
+  UChar skel[128];
+  int32_t skel_n = udatpg_getSkeleton(gen, before, before_n, skel, 128, &err);
+  udatpg_close(gen);
+  if (U_FAILURE(err)) return;
+  // Out with the hour and the day period, in with the one the call asked for
+  // at the width the style had. Which *kind* of marker the style used is kept,
+  // though: `zh-TW` writes the flexible day period rather than am and pm, so
+  // one o'clock is 凌晨1:00 and not 上午1:00, and dropping the `B` for the
+  // generator's own `a` lost that. The generator adds a marker of its own only
+  // where none is asked for, which is what makes taking the hour out safe.
+  UChar marker = 0;
+  UChar built[136];
+  int32_t k = 0;
+  for (int32_t i = 0; i < skel_n && k < 128; i++) {
+    UChar c = skel[i];
+    if (c == 'b' || c == 'B') marker = c;
+    if (c == 'a' || c == 'b' || c == 'B' || c == 'h' || c == 'H' || c == 'K' || c == 'k') {
+      continue;
+    }
+    built[k++] = c;
+  }
+  for (int32_t i = 0; i < len && k < 136; i++) built[k++] = want;
+  // Only beside a twelve-hour cycle: a flexible day period next to `H` is a
+  // marker for a format that has no use for one.
+  if (marker && (want == 'h' || want == 'K') && k < 136) built[k++] = marker;
+  // The plain locale's generator, not the keyworded one: the letter is already
+  // written into the skeleton, so asking a locale that also carries the cycle
+  // would apply it twice. `UDATPG_MATCH_HOUR_FIELD_LENGTH` is what makes the
+  // four cases agree with node, `en-GB` widening to `hh:mm:ss a` and `ko-KR`
+  // staying at `H:mm:ss`, which are its own formats for those cycles.
+  UDateTimePatternGenerator *with = udatpg_open(plain, &err);
+  if (U_FAILURE(err)) {
+    if (with) udatpg_close(with);
+    return;
+  }
+  UChar pattern[256];
+  int32_t pat_n = udatpg_getBestPatternWithOptions(
+    with, built, k, UDATPG_MATCH_HOUR_FIELD_LENGTH, pattern, 256, &err);
+  udatpg_close(with);
+  if (U_FAILURE(err)) return;
+  UDateFormat *fixed = udat_open(UDAT_PATTERN, UDAT_PATTERN, f->locale.id,
+                                 zone_at, zone_len, pattern, pat_n, &err);
+  if (U_FAILURE(err) || !fixed) {
+    if (fixed) udat_close(fixed);
+    return;
+  }
+  udat_close(f->fmt);
+  f->fmt = fixed;
+}
+
+TsDateTimeFormat *ts_intl_datetime_new(TsString *tag, TsString *skeleton, TsString *tz,
+                                       TsString *cycle, double hour12,
+                                       double date_style, double time_style) {
+  TsDateTimeFormat *f = ts_alloc((int64_t)sizeof(TsDateTimeFormat));
+  memset(f, 0, sizeof *f);
+  f->rc = 1;
+  f->kind = TS_OBJ_DATE_TIME_FORMAT;
+  tsi_locale_of(tag, TSI_PATH_DATETIME, &f->locale);
+  // The hour cycle is a keyword on the identifier rather than a letter in the
+  // skeleton, because the generator normalises `K` and `k` to whichever of
+  // `h` and `H` the locale prefers: `hourCycle: "h11"` came back as h12, so
+  // midnight read as 12 where node writes 0. It is also the only place that
+  // reaches both ways in, a `dateStyle` having no skeleton to put a letter in.
+  const char *keyword = NULL;
+  if (cycle && ts_str_bytes(cycle) > 0) {
+    keyword = tsi_cstr(cycle);
+  } else if (hour12 >= 0) {
+    keyword = tsi_hour12_cycle(f->locale.id, (int)hour12);
+  }
+  // The locale as it was, which the styled path needs to read the hour's own
+  // width out of.
+  char plain[ULOC_FULLNAME_CAPACITY];
+  snprintf(plain, sizeof plain, "%s", f->locale.id);
+  char id[ULOC_FULLNAME_CAPACITY * 2];
+  if (keyword) {
+    snprintf(id, sizeof id, "%s@%s", f->locale.id, keyword);
+    snprintf(f->locale.id, sizeof f->locale.id, "%s", id);
+  }
+  UChar zone[192];
+  int32_t zone_len = 0;
+  tsi_zone_of(tz, zone, 192, &zone_len);
+  const UChar *zone_at = zone_len > 0 ? zone : NULL;
+  UErrorCode err = U_ZERO_ERROR;
+  if (date_style >= 0 || time_style >= 0) {
+    // `UDAT_NONE` is -1 and is what a style the call left out becomes, which
+    // is how `{ timeStyle: "short" }` is a time and no date.
+    // On the locale as it was, not the keyworded one. Where the cycle asked
+    // for is the one the style already writes, that pattern is the answer and
+    // handing the styles to a keyworded locale would quietly lose what else
+    // it carries: `zh-TW` writes a flexible day period, so one o'clock is
+    // 凌晨1:00, and the keyworded open gave 上午1:00 for the same cycle.
+    f->fmt = udat_open((UDateFormatStyle)(int)time_style,
+                       (UDateFormatStyle)(int)date_style,
+                       plain, zone_at, zone_len, NULL, 0, &err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    if (keyword) {
+      tsi_recycle_hour(f, plain, keyword, zone_at, zone_len, date_style, time_style);
+    }
+    return f;
+  }
+  UChar want[128];
+  int32_t want_len = tsi_to_utf16(skeleton, want, 128);
+  UDateTimePatternGenerator *gen = udatpg_open(f->locale.id, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UChar pattern[256];
+  // `UDATPG_MATCH_HOUR_FIELD_LENGTH` is what keeps a written `hour: "2-digit"`
+  // two digits. Without it the generator takes the hour's length from the
+  // locale's own pattern and `hh` comes back as `h`, so `01:46 PM` was
+  // `1:46 PM`. V8 passes the same flag, and it is only the hour: the other
+  // fields keep the length the skeleton asked for either way.
+  int32_t pat_len = udatpg_getBestPatternWithOptions(
+    gen, want, want_len, UDATPG_MATCH_HOUR_FIELD_LENGTH, pattern, 256, &err);
+  udatpg_close(gen);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  f->fmt = udat_open(UDAT_PATTERN, UDAT_PATTERN, f->locale.id, zone_at, zone_len,
+                     pattern, pat_len, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return f;
+}
+
+TsString *ts_intl_datetime_locale(TsDateTimeFormat *f) {
+  return tsi_locale_tag(&f->locale);
+}
+
+/// `format(date)`, where the argument is the milliseconds a `Date` holds.
+///
+/// The narrow no-break space CLDR 42 put in front of `AM` does not reach the
+/// answer, because it does not reach node's: V8 writes U+0020 there and every
+/// date this surface produces has to agree with it byte for byte. It is a
+/// date-time behaviour and not a general one, `Intl.NumberFormat` keeping the
+/// same character in French group separators in both engines, which is why
+/// this is here rather than in `tsi_from_utf16`.
+TsString *ts_intl_datetime_format(TsDateTimeFormat *f, double ms) {
+  UErrorCode err = U_ZERO_ERROR;
+  UChar out[512];
+  int32_t n = udat_format(f->fmt, (UDate)ms, out, 512, NULL, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  for (int32_t i = 0; i < n; i++) {
+    if (out[i] == 0x202F) out[i] = 0x0020;
+  }
+  return tsi_from_utf16(out, n);
+}
+
+TsArray *ts_intl_datetime_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, TSI_PATH_DATETIME);
+}
+
+TsArray *ts_intl_datetime_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, TSI_PATH_DATETIME);
 }

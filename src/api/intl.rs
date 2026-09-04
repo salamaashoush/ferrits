@@ -36,7 +36,10 @@
 //! and for the same reason. `Collator` is the one that could not have existed
 //! under a table read out of node at all: `compare` answers an ordering and
 //! never a weight, so nothing can read the sort keys back out of the engine.
-//! `DateTimeFormat` and `Segmenter` are the two still declared and not built.
+//! `DateTimeFormat` is the one with two ways in, and the standard makes them
+//! exclusive: a `dateStyle` is CLDR's length pattern read whole and the field
+//! options are a skeleton, which is the same compile-time constant the number
+//! options become. `Segmenter` is the one still declared and not built.
 
 use super::*;
 
@@ -78,11 +81,19 @@ members! {
     // table has and answers for rather than a namespace the walk cannot
     // resolve. ICU has all five; what is missing is the binding.
     "Intl.DateTimeFormat" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::datetime_supported_locales);
     }
 
     "Intl.DateTimeFormat.prototype" {
-        fn format(Num) -> Str = Lower::Todo;
+        // A `Date` or the milliseconds one holds, which is node's own
+        // signature and is two shapes of one argument: the lowering reads the
+        // receiver's time where a `Date` arrives and passes the double either
+        // way, so nothing crosses the boundary but a number.
+        fn format(_) -> Str = Lower::Custom(crate::build::lower::intl::datetime_format);
+        fn formatToParts(_) -> _ = Lower::Todo;
+        fn formatRange(_, _) -> Str = Lower::Todo;
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.Collator" {

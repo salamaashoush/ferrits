@@ -2666,6 +2666,7 @@ impl<'a> Infer<'a> {
             ("Intl.Collator", Ty::Collator),
             ("Intl.RelativeTimeFormat", Ty::RelativeFormat),
             ("Intl.DisplayNames", Ty::DisplayNames),
+            ("Intl.DateTimeFormat", Ty::DateTimeFormat),
         ] {
             if cname != name {
                 continue;

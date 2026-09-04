@@ -104,4 +104,20 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_display_locale", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_display_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_display_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.DateTimeFormat(locales, options)`: a locale, a skeleton, a
+    // zone and the two lengths. The skeleton is a constant string the way the
+    // number one is, and the two lengths are -1 where the call wrote neither,
+    // which is what puts it on the skeleton path.
+    rt(
+        "ts_intl_datetime_new",
+        "ptr",
+        &["ptr", "ptr", "ptr", "ptr", "double", "double", "double"],
+        Flag::NONE,
+    ),
+    rt("ts_intl_datetime_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_format", "ptr", &["ptr", "double"], Flag::NONE),
+    rt("ts_intl_datetime_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_datetime_supported_many", "ptr", &["ptr"], Flag::NONE),
 ];

@@ -1454,6 +1454,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Collator
         | Ty::RelativeFormat
         | Ty::DisplayNames
+        | Ty::DateTimeFormat
         | Ty::Group(_)
         | Ty::Tuple(_) => true,
         // `number | undefined` is a pointer to a boxed double, so it is

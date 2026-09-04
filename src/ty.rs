@@ -683,6 +683,14 @@ pub enum Ty {
     /// display names for three of them, `ucurr_getName` for a currency and the
     /// pattern generator's own field names for `dateTimeField`.
     DisplayNames,
+    /// `Intl.DateTimeFormat`, which is a pattern and a zone.
+    ///
+    /// Two ways in and the standard makes them exclusive: a `dateStyle` is
+    /// CLDR's length pattern read whole, which `udat_open` takes as a length,
+    /// and the field options are a skeleton `udatpg_getBestPattern` turns into
+    /// the locale's own. Both are settled while compiling, so the formatter in
+    /// here is built once rather than resolved per construction.
+    DateTimeFormat,
     /// What `JSON.rawJSON` answers: text `stringify` writes out verbatim,
     /// which is how a program round-trips a number too large for a double
     /// without losing digits.
@@ -1408,6 +1416,7 @@ impl Ty {
             | Ty::Collator
             | Ty::RelativeFormat
             | Ty::DisplayNames
+            | Ty::DateTimeFormat
             | Ty::Controller
             | Ty::Http2Session
             | Ty::Http2Server
@@ -1568,6 +1577,7 @@ impl std::fmt::Display for Ty {
             Ty::Collator => f.write_str("Intl.Collator"),
             Ty::RelativeFormat => f.write_str("Intl.RelativeTimeFormat"),
             Ty::DisplayNames => f.write_str("Intl.DisplayNames"),
+            Ty::DateTimeFormat => f.write_str("Intl.DateTimeFormat"),
             Ty::PluralRules => f.write_str("Intl.PluralRules"),
             Ty::RawJson => f.write_str("RawJSON"),
             Ty::SearchParams => f.write_str("URLSearchParams"),
@@ -1930,6 +1940,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Collator, Some("Intl.Collator.prototype"), ("ts_intl_collator_dup", "ts_intl_collator_drop"), "@ts_elem_collator"),
     b(Ty::RelativeFormat, Some("Intl.RelativeTimeFormat.prototype"), ("ts_intl_reltime_dup", "ts_intl_reltime_drop"), "@ts_elem_relative_format"),
     b(Ty::DisplayNames, Some("Intl.DisplayNames.prototype"), ("ts_intl_display_dup", "ts_intl_display_drop"), "@ts_elem_display_names"),
+    b(Ty::DateTimeFormat, Some("Intl.DateTimeFormat.prototype"), ("ts_intl_datetime_dup", "ts_intl_datetime_drop"), "@ts_elem_date_time_format"),
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     // The signal's surface is `src/api/signal.rs` and holds its listener and
     // nothing else: an event's listener signature is looked up by surface, so
