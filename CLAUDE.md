@@ -58,6 +58,15 @@ property of a unit rather than of a helper. `runtime/napi_todo.c` is generated:
 the surface declared and not built is 49 functions refusing by name, and an
 addon that imports a symbol rather than resolving it does not link without one.
 
+`NEXT-CONCURRENCY.md` is async and the threads over it, and it is the newest
+thing to land. A worker here is a `pthread` running an entry point this binary
+already has rather than an isolate, which is 127x on spawn; read its "A worker
+is a thread" section before touching `runtime/worker.c`, the bump arena in
+`runtime/core.c` or `TsLoop`, all three of which are now per thread. What it
+decided about what may cross a port is the rule the rest of that area rests on:
+a message is a `number`, a `SharedArrayBuffer` crosses as `workerData`, and
+anything else is a compile error naming the type.
+
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
 compiler has never heard of. Its counts come from `es/LEDGER.md`, which
@@ -181,6 +190,20 @@ other.** `plain.ts` and `zoned.ts` name each other, which is what node's own
 import *as its body runs*, so a class named only inside a method is not an
 ordering constraint; a `const` initialised from the other file still is.
 `ROADMAP.md` has the rule.
+
+**A second entry point is a worker's file.** `build_main` is every module's top
+level as one body, and `build_workers` is the same walk once per file a
+`new Worker(...)` names, which `Body::is_worker` marks. That flag is not
+`is_entry`: `is_entry` carries `main`'s signature and `main`'s prologue, and a
+worker body emitted under it segfaults on the second thread's first
+instruction. What the two share is that nothing in the module names them, so
+both are roots of the dead-code walk.
+
+A file nothing but `new Worker` reaches is *worker-only*: `code_files` still
+compiles its functions, `main_files` leaves its top level out of `main`, and
+its module bindings are emitted `thread_local` so two workers on one file get
+two of everything it binds. A file an `import` also reaches is not one, and a
+worker reaching a module binding in one is a compile error naming the binding.
 
 **A surface that is TypeScript rather than a table** is a file under `lib/` and
 a line in `LIBRARIES` in `src/api/mod.rs`. `build.rs` packs `lib/` into the

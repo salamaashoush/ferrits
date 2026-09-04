@@ -485,6 +485,27 @@ the pieces a first example needed:
   libffi writes one at run time and needs memory that is both writable and
   executable to do it. libc's `qsort` sorting through a TypeScript comparator
   is `examples/conformance/ffi.ts`.
+- **`node:worker_threads`**, where a worker is a thread rather than an isolate.
+  `new Worker("./w.ts")` names a file the loader resolves while compiling, so
+  its module top level becomes a function of this binary and starting a worker
+  is that function's address handed to a `pthread`. Nothing is resolved at run
+  time, nothing is parsed and no heap is built: 0.14 ms against node's 17.9,
+  and a message round trip at 2.1 microseconds against 4.9.
+
+  Shared-nothing, which is what makes that safe without a sharing analysis
+  first. The bump arena and the event loop are per thread; a file only
+  `new Worker` reaches has its module bindings emitted `thread_local`, so two
+  workers on one file share none of them; and one an `import` also reaches is a
+  compile error naming the binding, because that is the data race no runtime
+  check can find. A message is a `number` and every other type is refused where
+  it is written.
+
+  `SharedArrayBuffer` is the memory both threads do read, handed over as
+  `workerData`, and `Atomics` is what they may do to it. Which width and
+  signedness an element has is decided while compiling, so a `Float64Array` is
+  a compile error naming the type rather than the `TypeError` an engine raises
+  at the call. `Atomics.wait` and `Atomics.notify` are a parking lot with the
+  address kept per waiter, so a notify counts only its own.
 
 ## The terminal
 
@@ -896,6 +917,31 @@ arity the compiler knew passes its segments rather than packing them.
 iteration and thirteen of its nineteen milliseconds are the kernel's. What the
 three differ in is what each wraps around the same `stat`, which is six
 milliseconds here against bun's fifteen and node's twenty-nine.
+
+### A parallel map, against rayon
+
+`benchmarks/threads/run.sh`. Eight million doubles, twenty-four `Math.sqrt`
+steps each, eight threads, and the same checksum from every column because
+`sqrt` is correctly rounded everywhere. Milliseconds, lower is better.
+
+| case | tsllvm | bun | node | rust + rayon |
+|---|---:|---:|---:|---:|
+| serial | 322 | 328 | 332 | **158** |
+| parallel, eight ways | **43** | 55 | 77 | 20 |
+| speedup over its own serial | 7.5x | 6.0x | 4.3x | 7.9x |
+
+A worker here is a `pthread` running an entry point the binary already has:
+`new Worker("./w.ts")` names a file the loader resolved while compiling, so
+starting one is a thread and a condvar rather than an isolate, a module loader
+and a bytecode compiler. That is 0.14 ms against node's 17.9, and a message
+round trip is 2.1 microseconds against 4.9. The array is a `SharedArrayBuffer`
+and nothing is copied in either direction.
+
+The threading is rayon's, 7.5 of a possible 8. The scalar loop is not: Rust's
+serial pass is twice as fast because LLVM vectorises it four lanes at a time,
+and here the bounds check on each element and the view's data pointer reloaded
+through its header keep the body scalar. That is worth 2x on every typed-array
+loop in the project and it is not a threading result.
 
 ### Reading the table honestly
 

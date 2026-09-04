@@ -412,7 +412,82 @@ to this table is take the parallel column to rayon's 20.
 
 `examples/conformance/atomics.ts` pins the arithmetic on one thread, at every
 width, against node and bun; `examples/modules/shared` is the same operations
-with a second thread behind them.
+with a second thread behind them; and `examples/modules/threadlocal` is the
+claim the whole shape rests on, which is that two workers running one file get
+their own copy of what it binds. Six answers out of two workers reading
+1,3,6 twice rather than 1,3,6,10,15,21 once, and node and bun answer the same
+six.
+
+**Node-API needed nothing.** An addon called from a worker works, both halves
+of it: `benchmarks/napi/addon.c`'s `add` synchronously and its `soon`, whose
+work goes to a pool thread and whose completion has to come back to the
+*worker's* loop rather than the main one. Three things already had it right and
+this only confirmed them. `napi_create_threadsafe_function` calls
+`tsi_loop_queue()` on the thread that creates it, so the queue it captures is
+that thread's; `tsi_pool_submit` records `home` from the submitting loop's
+queue, so a pool thread posts the completion where it came from; and
+`tsi_pool_steal` refuses work whose `home` is not this loop, which is what stops
+one loop running another's completion. All three were written for the addon
+work and none of them assumed there was one loop.
+
+### Three bugs a leaks example caught, and one it did not
+
+`examples/leaks/workers.ts` starts a worker, speaks to it and stops it every
+turn, and `live=` has to be the same at five hundred turns and at a thousand.
+Writing it found all three of these and nothing else did.
+
+**A worker's module globals needed a second entry point.** They are per thread,
+and a thread ends while the process runs, so a global left holding a value is a
+leak that grows with the number of workers started: 160 bytes a turn, which is
+a view and the buffer under it. `main` never releases a module global and must
+not, the process ending being what releases it, so this is a rule that belongs
+to the worker rather than to the body. The first attempt cleared them at the
+end of the worker's top level and segfaulted at once: a worker's body registers
+listeners and returns, and the loop is what runs them, so the binding was freed
+under the first callback that read it. `worker.N.end` is a body of its own and
+`runtime/worker.c` calls it after the loop has drained.
+
+**A delivery has to hold its own reference.** A listener list holds closures,
+and a closure that captured the worker it is registered on holds a reference to
+it, which is a cycle `worker_exited` breaks by freeing both lists. Freeing the
+first one was the release that freed the worker, and the line freeing the
+second walked a poisoned header. Only `--rc-check` saw it: an ordinary build
+reads the freed bytes and finds a plausible null, so the program ran and the
+gate was green. `deliver_to_parent` and `deliver_to_child` now take a reference
+before the message gives its back.
+
+**And one this did not catch.** `--sanitize` reports twelve leaked allocations
+in `examples/conformance/stream_consumers.ts`, and the same compiler built
+before any of this work reports them too, so it is not a thread. Narrowed, it
+it is a node `Buffer` widened into a union, with no stream and nothing
+asynchronous anywhere near it:
+
+```ts
+const b = Buffer.alloc(11);
+const c: string | Uint8Array = b;   // leaks 67 bytes
+```
+
+Sixty-seven bytes a turn, growing. The same widening of a `new Uint8Array(11)`
+is flat, and the two differ in the emitted IR by one instruction: the
+`Uint8Array` gets an `or i64 %p, 2`, which is the member's tag, and the
+`Buffer` gets nothing and goes into the cell as a bare pointer. Reading it back
+masks the low three bits, finds zero, and zero is the tag reserved for the
+values that are not there, so the sum's drop has no arm for it and releases
+nothing.
+
+`tagged_member_for` in `src/build/expr.rs` is where it is decided, and the
+comment above the arm that fires says this case cannot be done. It fires
+because `Prim::U8B` is not `Prim::U8`: a `Buffer` is a `Uint8Array` by every
+runtime measure and a surface of its own to the checker, `Ty::assignable_to`
+has no `TypedArray` arm at all, and the checker accepted the assignment through
+some other rule. `node:stream/consumers` is where it shows, node's own
+signature for a chunk being `string | Uint8Array` and a file stream handing it
+`Buffer`s.
+
+Not fixed here, and deliberately: `tagged_member_for` decides every union in
+the compiler, so it is its own change with its own gate rather than one tacked
+onto this. No `examples/leaks/` case covers it, which is why nothing found it
+before.
 
 ### What is not done
 
@@ -435,10 +510,12 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
 - A work-stealing scheduler, and the end of `pump_once` re-entrancy.
   `Promise.all`, `race`, `any` and `ts_group_join` all drive a nested loop
   today precisely because they can.
-- **A worker whose entry point throws.** Node fires an `error` event on the
-  parent and exits the worker with code 1; here the throw leaves
-  `worker_thread` and the process reports it uncaught. That is a divergence and
-  it is the next thing to close.
+- **A worker's `error` event**, which is declared nowhere and so is refused by
+  name. What a worker that throws already does is what node does with no
+  `error` listener on it, which was read off node rather than assumed: the
+  message goes to standard error and the process exits 1, with no `exit` event
+  either side. What the event would need is an `Error` crossing a port, which
+  is the first item above.
 - **`Atomics.waitAsync`**, whose answer is
   `{ async: false, value: string } | { async: true, value: Promise<string> }`.
   A discriminated union of two records is a shape the table cannot spell as a

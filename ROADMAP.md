@@ -978,8 +978,15 @@ These are compile errors with a specific message, never silent divergence:
   turn. `DisposableStack` and `AsyncDisposableStack` are declared and not built
 - `next(v)` sending a value into a generator, and `return v` out of one
 - cancelling a task, and any scope that owns its children
-- threads: every count is thread-local, and the encoding's negative half
-  is designed and not implemented
+- a value that crosses a port and is not a `number` or a `SharedArrayBuffer`.
+  A worker is a thread and shared memory works, but what a `postMessage`
+  carries is eight bytes and what `workerData` carries is a shared buffer;
+  anything else is a compile error naming the type, because moving a counted
+  value across a thread needs the sharing analysis below
+- the reference count encoding's negative half. It is designed and unused: the
+  two types both threads hold, `TsWorker` and a shared `TsBuffer`, each have
+  their own dup and drop pair and got an atomic count there, which keeps
+  `--rc-check`'s rule that a negative count is a bug
 - a wasm module whose bytes are not known when the program is compiled.
   `WebAssembly.compile` and `WebAssembly.instantiate` over a buffer have no
   type section to read and no code to call, so they are refused by name;
@@ -1004,11 +1011,11 @@ generator rather than copied:
 <!-- ledger:counts -->
 
 ```
- 531  built
- 132  declared and refused by name
+ 547  built
+ 121  declared and refused by name
   20  refused, and not in the API table at all
- 156  on a type that does not exist here
-  51  known to the checker, no probe could call them
+ 150  on a type that does not exist here
+  52  known to the checker, no probe could call them
  890  members in all
 
 ES2026    16 of 16 built
@@ -1717,16 +1724,24 @@ which is where the list lives now: `grep -rn "Lower::Refused" src/api/` is the
 inventory of what this project has decided not to build and why, and
 `Lower::Todo` beside it is what nobody has got to yet.
 
-**5. Parallelism.** The decision was yes, so this is the one that needs the rc
-encoding's negative half. Shared values get atomic counts and the positive path
-stays a plain increment. Which values are shared is a compiler question, not a
-runtime one: something like Rust's `Send`, computed over the whole-program field
-graph, and a value that crosses a thread without it is a compile error naming
-the value, because a data race is the one class of bug `--rc-check` cannot find.
-The bump allocator needs per-thread chunks, and `pump_once` has to stop being
-re-entrant: `Promise.all`, `race` and `any` drive a nested loop today only
-because they can. Measure it against a parallel map over a large array, against
-rayon and against bun, not a microbenchmark.
+**5. Parallelism.** Half done. A worker is a `pthread` running an entry point
+this binary already has, with a loop and a bump arena of its own, and starting
+one costs 0.14 ms against node's 17.9 because there is no module resolution, no
+parse and no isolate. `SharedArrayBuffer` and `Atomics` are the memory both
+threads read. The measurement that was asked for, a parallel map over eight
+million doubles rather than a microbenchmark, is `benchmarks/threads/run.sh`:
+43 ms here against bun's 55, node's 77 and rayon's 20, which is 7.5 of a
+possible 8 against rayon's 7.9.
+
+What is left is the analysis. Which values are shared is a compiler question,
+not a runtime one: something like Rust's `Send`, computed over the whole-program
+field graph, and a value that crosses a thread without it is a compile error
+naming the value, because a data race is the one class of bug `--rc-check`
+cannot find. What stands in for it today is a rule about files: a module binding
+in a file both a worker and start-up reach is refused by name, and one in a file
+only a worker reaches is emitted `thread_local`. `pump_once` also has to stop
+being re-entrant: `Promise.all`, `race` and `any` drive a nested loop today only
+because they can. `NEXT-CONCURRENCY.md` has the rest.
 
 ## The crypto and protocol decisions
 

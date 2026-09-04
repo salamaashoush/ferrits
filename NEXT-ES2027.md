@@ -58,11 +58,11 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 531  built
- 132  declared and refused by name
+ 547  built
+ 121  declared and refused by name
   20  refused, and not in the API table at all
- 156  on a type that does not exist here
-  51  known to the checker, no probe could call them
+ 150  on a type that does not exist here
+  52  known to the checker, no probe could call them
  890  members in all
 
 ES2026    16 of 16 built
