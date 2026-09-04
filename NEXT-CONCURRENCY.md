@@ -866,6 +866,105 @@ What this unlocks is a parallel body reading counted data: `parFor(0, n, (i)
 unlock is `parMap` over one, which needs the kernel to count its elements as it
 reads and writes them and is a separate thing.
 
+### A throw out of a parallel body, and the first value to cross that is not a number
+
+Landed 2026-09-04, and it is item one of the third brief. `parFor(0, n, (i) =>
+{ out[i] = names[i]!.length })` did not compile, because `!` on an element is
+`ts_null_assert`, which can throw, and a body that could throw was refused
+whole. The refusal was honest and it made a great many ordinary bodies
+uncompilable.
+
+**The propagation is a landing pad per kernel and per thunk.** The compiler
+already had the machinery, `Builder::unwind` being what a `try` uses, so what
+changed is that the call to the lifted lambda goes through `call_with` rather
+than out as an rvalue: it gets an unwind edge, the pad calls `ts_par_caught`,
+and the slice returns. `ts_par_run`, `ts_par_join` and `ts_par_scope_close`
+raise it again on the thread that started the call, once every slice is in.
+
+**The error crosses as a move and needs no atomic count.** One thread makes it,
+nobody else touches it, and the join is a happens-before: the mutex
+`par_dispatch` waits on for a slice, and the release and acquire on
+`TsParTask::state` for a task. That is the first value to cross a thread
+boundary here that is not a number, and it is the shape the port half wants
+too.
+
+**`tsi_exc` and `tsi_exc_ops` are per thread now**, and that is not a detail of
+this feature but the bug under it. A raise writes both before it looks for a
+handler and the handler reads them back, so two threads raising at once left
+one of them reading the other's value. Workers had that already; a `parMap`
+whose body throws makes it ordinary rather than exotic, because every slice
+that reaches the same element throws at the same instant.
+
+**Which error a call raises is the program's and not the schedule's**, which is
+the whole of what pairs it with a reference at all. A slice walks its range
+upwards and the slices divide the range in order, so the lowest slice holding
+an error holds the element a serial loop would have stopped at: `publish_err`
+keeps the lowest slot rather than the first to arrive. `join` raises its left
+half's, which is what running the two in order would have done, and a scope its
+earliest-spawned task's. `examples/extensions/parallel_throw.ts` is byte
+identical to a reference under node over twelve runs at one, two, eight and
+thirty-two threads.
+
+**A half that throws does not stop the other one, and it cannot.** By the time
+the calling thread knows, a thief may already be running the other half, and
+the task lives on the frame's stack, so returning before it is done is a use
+after free rather than an early exit. Both halves run and the left one's error
+is the one raised.
+
+**`thread_safe` no longer refuses an unwinding helper**, which was the fifth of
+the five refusals and is now none of them. The four that remain are the ones a
+pad cannot help with: assigning a module binding, reading a counted one,
+writing through a captured cell, and a call this walk cannot follow. What that
+opens up is wider than the motivating case: `readFileSync` in a body compiles
+now, a blocking syscall on a pool thread needing no event loop, and `LOOP` is
+still what says which helpers do.
+
+**And a leak underneath it, which the same pad fixed.** A `scope` whose *body*
+threw never reached the close: the lowering emits it on the way out and an
+exception takes a different way, so `ts_par_scope_drop` freed the task table
+without waiting for the tasks or giving back the reference each holds on its
+closure. `scope_drain` is both ways out of a scope now, and it saves and
+restores `tsi_exc` across itself because a task it runs may raise one of its
+own over the exception already in flight. Measured on
+`examples/leaks/parallel.ts`, which grew a turn that does exactly that: 48
+bytes a turn before, `live=90600` at five hundred turns against `114600` at a
+thousand, and flat at `66600` after.
+
+Nothing measurable was paid for it, and the kernel is the proof rather than a
+stopwatch. The lifted lambda is `nounwind` where it cannot throw, so LLVM turns
+the `invoke` back into a call and deletes the pad: `benchmarks/threads/map_par.ts`
+still has its 24 `sqrtpd`, which an `invoke` in the loop would have cost
+outright. `map_par.ts` is 21 ms either side of the change and `fork_join.ts` 6,
+interleaved and taking the minimum of ten at eight threads, with the same
+checksum and the same 24 vector roots in the kernel.
+
+Count that at `--release` and nowhere else. A plain `tsllvm build` is `-O1`,
+where the same kernel has one `sqrtsd` and the whole program runs 2x slower;
+half an hour went into reading that as a regression.
+
+**One benchmark did move, and it is the price of the thread-local.**
+`benchmarks/micro/throws.ts` is 268.4M instructions against 314.4M, 35.3M
+cycles against 39.8M: 17% and 13%, and 23 instructions on each of its two
+million throws. `awaitthrow.ts` did not move a single instruction, and nothing
+in `benchmarks/suite/` can: not one of its seventeen programs writes a `throw`
+or a `catch`, so none of them reaches either global.
+
+What was lost is a constant fold rather than an access. The fast throw path
+stores the value and its operations and branches to a pad in the same frame,
+and while those two were plain globals LLVM forwarded the *constant* operations
+into `ts_current_exc_unknown`'s load and folded its whole seven-arm switch and
+the described box under it away. It will not forward through a thread-local, so
+the switch, the `desc` load and the tag are all back at run time. The TLS model
+is not the cause and is not the cure: `initialexec` and `localexec` both emit
+the same 314,376,3xx instructions, and the access itself is already one `%fs:`
+move.
+
+Getting it back means specialising the fast path's continuation, because the
+pad is reached both ways: every call inside the `try` unwinds to it too, so the
+operations are only constant on one of its edges. A duplicated pad for the fast
+edge is what would fold again, and it is an emitter change of its own rather
+than part of this one.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
@@ -893,14 +992,11 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   error and the process exits 1, with no `exit` event either side. What the
   event would need is an `Error` crossing a port, which is the first item
   above. `messageerror` and `MessagePort`'s `close` are declared beside it.
-- **A parallel body that calls the program's own functions.** `thread_safe`
-  stops at a call and refuses it, so `parMap(xs, (x) => helper(x))` does not
-  compile. Following the call graph is the whole of what would relax it, and
-  what it needs is the callee's MIR, which the builder does not have while it
-  is building `main`.
-- **A throw out of a parallel body**, which is refused for the same reason a
-  worker's `error` event is: an exception has no way back to the thread that
-  started the call.
+- **The fast throw path's constant fold, lost to the thread-local.**
+  `benchmarks/micro/throws.ts` is 17% more instructions since `tsi_exc` and
+  `tsi_exc_ops` went per thread, because LLVM no longer folds
+  `ts_current_exc_unknown`'s switch through them. A pad duplicated for the fast
+  edge is what would fold again. See the section above for the numbers.
 - **`Atomics.waitAsync`**, whose answer is
   `{ async: false, value: string } | { async: true, value: Promise<string> }`.
   A discriminated union of two records is a shape the table cannot spell as a
@@ -1277,6 +1373,19 @@ this reason. `examples/conformance/async_values.ts` and
 say so. `ts_array_sort` claimed `nounwind`, so a `try` around a `sort` got no
 landing pad and the throw walked out of the process. Every new callback-taking
 helper is the same question.
+
+**`tsi_exc` and `tsi_exc_ops` are per thread.** A raise writes both before it
+looks for a handler, so two threads raising at once had one of them reading the
+other's value. `@tsi_exc = external thread_local global ptr` in `emit.rs` is
+the other half of that, and a plain `external global` there compiles, links and
+silently reads the wrong thread's slot.
+
+**A helper that runs the program's own code during unwinding has to put
+`tsi_exc` back.** `ts_par_scope_drop` reaches `scope_drain` on exactly one
+path, the scope's body having thrown, and a task it runs there may raise an
+error of its own over the one already in flight. Saving and restoring the two
+around the drain is what stops the handler that was already on its way reading
+the wrong value.
 
 **Do not add a second suspension mechanism.** `then` is `await` through a
 different door and an async generator is two state machines that are really

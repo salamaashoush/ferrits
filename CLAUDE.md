@@ -96,11 +96,20 @@ that nothing in it carries `Flag::LOOP`.
 What a parallel body may touch is **read off the bodies it reaches** rather
 than annotated, which is `Builder::check_parallel` and runs once every body in
 the program is built. It may not assign a module binding, write through a
-captured cell, throw, be `async`, or make a call this walk cannot follow, and
-each is a compile error naming what it found. What it *may* do is read a
-counted module binding, because the call site hands that binding to the threads
-first: the reference count encoding's negative half is in use, and
-`rc::mark_env_borrows` is what stops a capture being counted at all.
+captured cell, be `async`, or make a call this walk cannot follow, and each is
+a compile error naming what it found. What it *may* do is read a counted module
+binding, because the call site hands that binding to the threads first: the
+reference count encoding's negative half is in use, and `rc::mark_env_borrows`
+is what stops a capture being counted at all.
+
+It may also **throw**. Every kernel and every thunk calls the lifted body under
+a landing pad, so an exception raised on a pool thread stops there and
+`ts_par_run`, `ts_par_join` and `ts_par_scope_close` raise it again on the
+thread that started the call, once every slice is in. It crosses as a move and
+needs no count either thread can touch, which makes it the first value here
+that is not a number. Which error a call raises is the program's rather than
+the schedule's: the lowest slice's, `join`'s left half's, a scope's earliest
+task's.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
