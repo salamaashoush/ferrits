@@ -188,6 +188,10 @@ TS_ELEM_OPS(ts_elem_worker, void, ts_worker_dup, ts_worker_drop);
 
 static void free_message(TsMessage *m) {
   TsWorker *w = m->w;
+  // A message nobody delivered still owns the reference its string took. The
+  // delivery clears this first, so what reaches here holding one is a message
+  // that never ran.
+  if (m->str) ts_str_drop(m->str);
   tsi_bump_free(m, sizeof(TsMessage));
   worker_release(w);
 }
@@ -224,6 +228,7 @@ static void deliver_to_child(TsWork *work) {
   double v = m->value;
   void *str = m->str;
   int32_t kind = m->kind;
+  m->str = NULL;
   worker_dup(w);
   free_message(m);
   emit_message(&w->port_on_message, NULL, kind, v, str);
@@ -256,6 +261,7 @@ static void deliver_to_parent(TsWork *work) {
   double v = m->value;
   void *str = m->str;
   int32_t kind = m->kind;
+  m->str = NULL;
   worker_dup(w);
   free_message(m);
   switch (kind) {
@@ -319,12 +325,28 @@ static void *worker_thread(void *arg) {
   TsMessage *queued = w->pending;
   w->pending = NULL;
   w->pending_tail = NULL;
+  // Handed over under the lock, and that is the ordering rather than a detail.
+  // Publishing `child` is what makes the parent post straight to the queue, so
+  // a post between the publish and this loop would land in front of a message
+  // that had been waiting since before the thread existed. A port is FIFO, and
+  // this showed as `2,1,3` about once in sixty runs of
+  // `examples/modules/threadlocal/main.ts`.
+  if (q) {
+    for (TsMessage *m = queued; m;) {
+      TsMessage *next = m->qnext;
+      m->qnext = NULL;
+      tsi_pool_post(q, &m->work);
+      m = next;
+    }
+    queued = NULL;
+  }
   pthread_mutex_unlock(&w->lock);
+  // A loop that would not open, so there is nobody to deliver to. Freed
+  // outside the lock: the last release of a message is the last release of the
+  // worker, and that would free the mutex being held.
   for (TsMessage *m = queued; m;) {
     TsMessage *next = m->qnext;
-    m->qnext = NULL;
-    if (q) tsi_pool_post(q, &m->work);
-    else free_message(m);
+    free_message(m);
     m = next;
   }
 
