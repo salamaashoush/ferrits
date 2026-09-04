@@ -5,8 +5,8 @@
 
 #include "rt.h"
 
-extern void *tsi_exc;
-extern const TsElemOps *tsi_exc_ops;
+extern _Thread_local void *tsi_exc;
+extern _Thread_local const TsElemOps *tsi_exc_ops;
 extern size_t tsi_error_msg_off;
 extern size_t tsi_error_name_off;
 extern size_t tsi_error_size;

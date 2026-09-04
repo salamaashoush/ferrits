@@ -30,12 +30,17 @@ typedef struct TsExc {
 // The thrown value itself never lives in the header. A catch reads it here
 // before anything else can raise, which is what lets the header be freed the
 // moment a handler takes control.
-void *tsi_exc = NULL;
+// Per thread, and that is not a detail. A raise writes this before it looks
+// for a handler and the handler reads it back, so two threads raising at once
+// would leave one of them reading the other's value. `tsllvm:parallel` makes
+// that ordinary rather than exotic: a body that throws throws on every slice
+// that reaches the same element.
+_Thread_local void *tsi_exc = NULL;
 // How to count what was thrown, from the type at the `throw` site. A value
 // thrown once and caught once needs none of this, and neither does a value
 // that is not counted. It exists because a rejected promise hands the same
 // value to every `await` of it, and each of those takes ownership of it.
-const TsElemOps *tsi_exc_ops = NULL;
+_Thread_local const TsElemOps *tsi_exc_ops = NULL;
 
 // The Itanium ABI requires `_Unwind_Exception` to be double-word aligned, and
 // the unwinder reads it there. The bump allocator hands out eight-aligned
