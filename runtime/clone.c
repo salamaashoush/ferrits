@@ -19,6 +19,7 @@
 // simply joins the freeing thread's list. Nothing counts it concurrently,
 // because the sender hands over its only reference and never names the copy
 // again.
+#include "arraybuffer.h"
 #include "collections.h"
 #include "rt.h"
 #include "text.h"
@@ -193,6 +194,88 @@ void *ts_clone_elems(void *p, void *memo, TsCloneFn f) {
   for (int64_t i = 0; i < a->len; i++) {
     void *e = ts_load_ptr(a->data + i * a->elem_size);
     ts_store_ptr(d->data + i * d->elem_size, f(e, memo));
+  }
+  return d;
+}
+
+// The bytes an `ArrayBuffer` holds, copied. Node's clone of one is a second
+// buffer with the same bytes, and a view over the original keeps reading the
+// original.
+void *ts_clone_buffer(void *p, void *memo) {
+  TsBuffer *b = p;
+  if (!b) return NULL;
+  void *hit = ts_clone_find(memo, b);
+  if (hit) {
+    ts_buffer_dup(hit);
+    return hit;
+  }
+  TsBuffer *d = ts_buffer_new((double)b->len, (double)b->max_len, b->resizable);
+  ts_clone_add(memo, b, d);
+  if (b->len > 0 && b->data) memcpy(d->data, b->data, (size_t)b->len);
+  return d;
+}
+
+// A `SharedArrayBuffer` is the one thing here that crosses without being
+// copied, and it is the one that may: its bytes are what both threads are
+// meant to read and its count is atomic for exactly this. Copying one would
+// be the opposite of what the program asked for.
+void *ts_clone_shared(void *p, void *memo) {
+  (void)memo;
+  if (p) ts_buffer_dup(p);
+  return p;
+}
+
+// A `Map` or a `Record`, key by key. `key` is null where the key is a number,
+// which is its own word, and `val` is null where the value is: a
+// `Map<string, number>` has no counted value and its slot is eight bytes the
+// copy carries over.
+//
+// `ts_map_insert` takes a reference on the key of its own, so the one the
+// walk just made is one too many and goes straight back.
+void *ts_clone_map(void *p, void *memo, TsCloneFn key, TsCloneFn val) {
+  TsMap *m = p;
+  if (!m) return NULL;
+  void *hit = ts_clone_find(memo, m);
+  if (hit) {
+    ts_map_dup(hit);
+    return hit;
+  }
+  TsMap *d = tsi_map_like(m);
+  ts_clone_add(memo, m, d);
+  for (int64_t i = 0, n = tsi_map_slots(m); i < n; i++) {
+    double kn;
+    void *ks;
+    void *v;
+    if (!tsi_map_entry(m, i, &kn, &ks, &v)) continue;
+    void *nk = key ? key(ks, memo) : ks;
+    uint64_t *slot = ts_map_insert(d, kn, nk);
+    if (key) tsi_map_key_drop(d, nk);
+    void *nv = val ? val(v, memo) : v;
+    memcpy(slot, &nv, 8);
+  }
+  return d;
+}
+
+// A `Set`, which is the same table with no value at all: the slot each insert
+// hands back is left as it is, exactly as `set_like` in `collections.c` does.
+void *ts_clone_set(void *p, void *memo, TsCloneFn key) {
+  TsMap *m = p;
+  if (!m) return NULL;
+  void *hit = ts_clone_find(memo, m);
+  if (hit) {
+    ts_map_dup(hit);
+    return hit;
+  }
+  TsMap *d = tsi_map_like(m);
+  ts_clone_add(memo, m, d);
+  for (int64_t i = 0, n = tsi_map_slots(m); i < n; i++) {
+    double kn;
+    void *ks;
+    void *v;
+    if (!tsi_map_entry(m, i, &kn, &ks, &v)) continue;
+    void *nk = key ? key(ks, memo) : ks;
+    ts_map_insert(d, kn, nk);
+    if (key) tsi_map_key_drop(d, nk);
   }
   return d;
 }

@@ -3558,12 +3558,39 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_clone_strs");
                 "@ts_clone_strs".into()
             }
+            // A typed array is a `TsArray` whose payload is bytes however wide
+            // an element is, so it is the same `memcpy` an uncounted array is.
+            // A view over a buffer copies out into an array of its own, which
+            // is what node's clone of one answers too.
+            Ty::TypedArray(_) => {
+                self.rt_used("ts_clone_plain");
+                "@ts_clone_plain".into()
+            }
+            Ty::ArrayBuffer => {
+                self.rt_used("ts_clone_buffer");
+                "@ts_clone_buffer".into()
+            }
+            // The one value that crosses without being copied and the one that
+            // may: the bytes are what both threads are meant to read.
+            Ty::SharedArrayBuffer => {
+                self.rt_used("ts_clone_shared");
+                "@ts_clone_shared".into()
+            }
             other => {
                 let sym = clone_symbol_of(other);
                 self.clones.insert(sym.clone(), other.clone());
                 format!("@{sym}")
             }
         }
+    }
+
+    /// The walk for a type that has one, or `null` for a value that is its own
+    /// word.
+    ///
+    /// A table's key and value slots are eight bytes whatever is in them, so a
+    /// number key needs no call at all and the runtime carries the word over.
+    fn counted_clone(&mut self, t: &Ty) -> String {
+        if crate::rc::runtime_counts(t) { self.clone_symbol(t) } else { "null".into() }
     }
 
     /// The walk for one type, written once every function is emitted.
@@ -3595,6 +3622,37 @@ impl<'a> Emitter<'a> {
                 let out = self.t();
                 self.line(format!(
                     "{out} = call ptr @ts_clone_elems(ptr %p, ptr %memo, ptr {f})"
+                ));
+                self.line(format!("ret ptr {out}"));
+            }
+            // A table, whose key and value each name a walk or name none: a
+            // number is its own word and there is nothing to call for it.
+            Ty::Map(k, v) => {
+                let kf = self.counted_clone(k);
+                let vf = self.counted_clone(v);
+                self.rt_used("ts_clone_map");
+                let out = self.t();
+                self.line(format!(
+                    "{out} = call ptr @ts_clone_map(ptr %p, ptr %memo, ptr {kf}, ptr {vf})"
+                ));
+                self.line(format!("ret ptr {out}"));
+            }
+            Ty::Dict(v) => {
+                self.rt_used("ts_clone_str");
+                let vf = self.counted_clone(v);
+                self.rt_used("ts_clone_map");
+                let out = self.t();
+                self.line(format!(
+                    "{out} = call ptr @ts_clone_map(ptr %p, ptr %memo, ptr @ts_clone_str, ptr {vf})"
+                ));
+                self.line(format!("ret ptr {out}"));
+            }
+            Ty::Set(k) => {
+                let kf = self.counted_clone(k);
+                self.rt_used("ts_clone_set");
+                let out = self.t();
+                self.line(format!(
+                    "{out} = call ptr @ts_clone_set(ptr %p, ptr %memo, ptr {kf})"
                 ));
                 self.line(format!("ret ptr {out}"));
             }

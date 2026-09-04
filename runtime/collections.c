@@ -1046,6 +1046,24 @@ int tsi_map_at(const TsMap *m, int64_t i, TsString **key, void **val) {
   return 1;
 }
 
+int tsi_map_entry(const TsMap *m, int64_t i, double *kn, void **ks, void **val) {
+  const MapEntry *e = &m->entries[i];
+  if (!e->live) return 0;
+  *kn = e->kn;
+  *ks = e->ks;
+  memcpy(val, &e->val, sizeof *val);
+  return 1;
+}
+
+TsMap *tsi_map_like(const TsMap *m) {
+  return ts_map_new(m->key_kind, m->kops, m->vops);
+}
+
+void tsi_map_key_drop(TsMap *m, void *k) {
+  if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(k);
+  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->drop) m->kops->drop(k);
+}
+
 TsArray *ts_map_keys(TsMap *m) {
   const TsElemOps *kops = m->key_kind == TS_MAP_KEY_STR ? &ts_elem_str
                         : m->key_kind == TS_MAP_KEY_OBJ ? m->kops

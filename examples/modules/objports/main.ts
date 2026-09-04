@@ -20,6 +20,13 @@ interface Job {
   name: string;
   tags: string[];
   nested: { depth: number; label: string };
+  // A table and a width, which cross the way a record does and for the same
+  // reason. A typed array's payload is bytes, so the copy of one is a
+  // `memcpy`; a table is walked key by key, and a key or a value that is
+  // itself a record is the same question one level down.
+  counts: Map<string, number>;
+  seen: Set<string>;
+  widths: Float64Array;
 }
 
 interface Done {
@@ -41,12 +48,28 @@ w.on("exit", (code: number) => {
   console.log("exit=" + code);
 });
 
+function bag(n: number): Job {
+  const widths = new Float64Array(2);
+  widths[0] = n * 10;
+  return {
+    id: n,
+    name: "n" + n,
+    tags: [],
+    nested: { depth: n, label: "x" },
+    counts: new Map<string, number>([["k", n]]),
+    seen: new Set<string>(["s"]),
+    widths,
+  };
+}
+
 const shared = { depth: 7, label: "shared" };
-const job: Job = { id: 1, name: "one", tags: ["a", "b"], nested: shared };
+const job: Job = { ...bag(1), name: "one", tags: ["a", "b"], nested: shared };
 w.postMessage(job);
 // The copy went with the message, so what the worker answers for `id: 1`
-// carries the name this had at the send and not the one below.
+// carries the name this had at the send, and the table below is the sender's
+// rather than the one the worker read.
 job.name = "mutated after the send";
-w.postMessage({ id: 2, name: "two", tags: [], nested: { depth: 0, label: "x" } });
-w.postMessage({ id: 3, name: "three", tags: ["z"], nested: shared });
-console.log("still " + job.nested.label + " " + shared.depth);
+job.counts.set("k", 999);
+w.postMessage({ ...bag(2), name: "two" });
+w.postMessage({ ...bag(3), name: "three", tags: ["z"], nested: shared });
+console.log("still " + job.nested.label + " " + shared.depth + " " + job.counts.get("k"));

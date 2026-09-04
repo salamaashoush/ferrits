@@ -33,10 +33,7 @@ fn helper(what: &Ty, port: bool) -> Option<&'static str> {
         Ty::Opt(inner, _) if matches!(&**inner, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => {
             pick("ts_worker_post_str", "ts_port_post_str")
         }
-        Ty::Array(_) | Ty::Tuple(_) | Ty::Shape(_) => pick("ts_worker_post_obj", "ts_port_post_obj"),
-        Ty::Opt(inner, _) if matches!(&**inner, Ty::Array(_) | Ty::Tuple(_) | Ty::Shape(_)) => {
-            pick("ts_worker_post_obj", "ts_port_post_obj")
-        }
+        _ if crate::infer::crossable_pointer(what) => pick("ts_worker_post_obj", "ts_port_post_obj"),
         _ => None,
     }
 }

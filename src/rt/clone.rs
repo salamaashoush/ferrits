@@ -9,7 +9,7 @@
 //! is a global a program with no threads in it calls, and a unit of its own is
 //! what keeps a program that calls neither from linking either.
 
-use super::{Flag, Rt, f, rt};
+use super::{Flag, Rt, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // The memo lives for one clone. `ts_clone_value` is the whole of its life
@@ -27,5 +27,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     // a share, or a clone of its own.
     rt("ts_clone_plain", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_clone_strs", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_clone_elems", "ptr", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::NONE)),
+    rt("ts_clone_elems", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    // The bytes of a buffer, copied; and the bytes of a *shared* one, which
+    // are the one thing that crosses without being copied and the one thing
+    // that may.
+    rt("ts_clone_buffer", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_clone_shared", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A table, whose key and value each get a walk of their own or none: a
+    // number key and a number value are their own words.
+    rt("ts_clone_map", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_clone_set", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
 ];

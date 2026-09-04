@@ -174,10 +174,8 @@ pub fn crossable(a: &Analysis, t: &Ty) -> Result<(), String> {
         // null pointer and `null` is a singleton, and sharing either is the
         // no-op a persistent count already makes it.
         Ty::Opt(inner, _) if is_str(inner) => Ok(()),
-        Ty::Array(_) | Ty::Tuple(_) | Ty::Shape(_) => carriable(a, t, &mut Vec::new()),
-        Ty::Opt(inner, _) if matches!(&**inner, Ty::Array(_) | Ty::Tuple(_) | Ty::Shape(_)) => {
-            carriable(a, inner, &mut Vec::new())
-        }
+        _ if crossable_pointer(t) => carriable(a, t, &mut Vec::new()),
+        Ty::Opt(inner, _) if crossable_pointer(inner) => carriable(a, inner, &mut Vec::new()),
         // What is left is one of two things and the walk tells them apart. A
         // type it cannot copy at all is refused for that, which is the more
         // useful reason and so is asked first. One it *can* copy is a value
@@ -196,6 +194,28 @@ pub fn crossable(a: &Analysis, t: &Ty) -> Result<(), String> {
 
 fn is_str(t: &Ty) -> bool {
     matches!(t, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+}
+
+/// Whether a whole message of this type travels as a pointer to a copy.
+///
+/// Everything a `postMessage` may be that is not a number and not a string,
+/// which is the same list `carriable` walks and is written here as well because
+/// only some of what may be a *field* may be a message: a `boolean` is neither
+/// a double nor a pointer.
+pub fn crossable_pointer(t: &Ty) -> bool {
+    let t = t.inner();
+    matches!(
+        t,
+        Ty::Array(_)
+            | Ty::Tuple(_)
+            | Ty::Shape(_)
+            | Ty::TypedArray(_)
+            | Ty::ArrayBuffer
+            | Ty::SharedArrayBuffer
+            | Ty::Map(..)
+            | Ty::Dict(_)
+            | Ty::Set(_)
+    )
 }
 
 /// Whether the emitted walk can copy a value of this type.
@@ -223,6 +243,18 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
         Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef => Ok(()),
         _ if is_str(t) => Ok(()),
         Ty::Array(e) => carriable(a, e, seen),
+        // A typed array's payload is bytes and a buffer's is nothing else, so
+        // the copy of either is one `memcpy` and there is nothing under it to
+        // walk. A `SharedArrayBuffer` is not copied at all: the bytes are what
+        // both threads are meant to read and its count is atomic for exactly
+        // that.
+        Ty::TypedArray(_) | Ty::ArrayBuffer | Ty::SharedArrayBuffer => Ok(()),
+        Ty::Map(k, v) => {
+            carriable(a, k, seen)?;
+            carriable(a, v, seen)
+        }
+        Ty::Dict(v) => carriable(a, v, seen),
+        Ty::Set(k) => carriable(a, k, seen),
         Ty::Tuple(items) => {
             if !a.tuple_shape.contains_key(items) {
                 return Err(format!("a `{}` has no layout in this program", a.show(t)));
@@ -259,9 +291,19 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
             seen.pop();
             out
         }
+        // Node's structured clone drops the prototype, so a class instance
+        // arrives there as a plain object: `m instanceof C` is false at the
+        // other end. Copying one into the class the type names would be
+        // faster and would answer differently, so it is refused and the
+        // refusal says which shape to write instead.
+        Ty::Class(c) => Err(format!(
+            "node's structured clone drops the prototype, so a `{c}` arrives at the other end \
+             as a plain object and `instanceof` answers false there. Send a record with the \
+             fields it needs"
+        )),
         other => Err(format!(
-            "a `{}` is not a layout this compiler can copy: a message is a number, a boolean, \
-             a string, an array, a tuple or a record of those",
+            "a `{}` is not a layout this compiler can copy: a message holds numbers, booleans, \
+             strings, arrays, typed arrays, buffers, tables, tuples and records of those",
             a.show(other)
         )),
     }

@@ -43,6 +43,16 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks);
 int64_t tsi_map_slots(const TsMap *m);
 int tsi_map_at(const TsMap *m, int64_t i, TsString **key, void **val);
 const TsElemOps *tsi_map_vops(const TsMap *m);
+// The three halves of one entry, which `tsi_map_at` answers two of: a key is
+// a number, a string or an object, and a copy has to put back whichever of
+// them was there.
+int tsi_map_entry(const TsMap *m, int64_t i, double *kn, void **ks, void **val);
+// An empty table with the same key kind and the same two counting pairs.
+TsMap *tsi_map_like(const TsMap *m);
+// One release of a key, through whichever pair the key kind names. What
+// `runtime/clone.c` needs it for is that `ts_map_insert` takes a reference of
+// its own, so the copy the walk made is one reference too many.
+void tsi_map_key_drop(TsMap *m, void *k);
 void ts_map_dup(TsMap *m);
 void ts_map_drop(TsMap *m);
 
