@@ -1,3 +1,7 @@
+// tsc-diverges: TS2339 -- `Intl.PluralRules.prototype.selectRange` is ES2023
+// and every engine has it; TypeScript's `PluralRules` type does not, so every
+// call to it here reads as a missing property.
+//
 // The four members that take two values instead of one, and the six lists the
 // package answers about itself.
 //
@@ -85,7 +89,7 @@ for (const p of [[1, 2], [0, 1], [1, 1], [2, 5], [0.5, 1.5], [100, 200], [1, 100
 }
 
 // The six lists, each sorted and each under the name BCP-47 gives it.
-for (const key of ["calendar", "collation", "currency", "numberingSystem", "timeZone", "unit"]) {
+for (const key of ["calendar", "collation", "currency", "numberingSystem", "timeZone", "unit"] as const) {
   const values = Intl.supportedValuesOf(key);
   console.log(key, values.length);
   for (const v of values) {
