@@ -135,6 +135,10 @@ pub struct Emitter<'a> {
     finalizes: std::collections::BTreeMap<String, FieldOwner>,
     /// Cell releases asked for, by the type each cell holds.
     cells: std::collections::BTreeMap<String, Ty>,
+    /// Structured clones asked for, by the type each one copies. Written to a
+    /// fixed point beside the releases and for the same reason: cloning a
+    /// record asks for the clone of every field it holds.
+    clones: std::collections::BTreeMap<String, Ty>,
     /// The retains a tagged type needs written, by symbol.
     retains: std::collections::BTreeMap<String, Ty>,
     /// Whether the runtime this links against validates every count.
@@ -281,6 +285,7 @@ impl<'a> Emitter<'a> {
             drops: std::collections::BTreeMap::new(),
             finalizes: std::collections::BTreeMap::new(),
             cells: std::collections::BTreeMap::new(),
+            clones: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
             builds_unknown: false,
             builds_sql_cell: false,
@@ -745,8 +750,22 @@ impl<'a> Emitter<'a> {
                 .filter(|(k, _)| !written.contains(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            if pending.is_empty() && cells.is_empty() && fins.is_empty() {
+            let clones: Vec<(String, Ty)> = self
+                .clones
+                .iter()
+                .filter(|(k, _)| !written.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if pending.is_empty() && cells.is_empty() && fins.is_empty() && clones.is_empty() {
                 break;
+            }
+            // Beside the releases and to the same fixed point: cloning a
+            // record asks for the clone of every counted field it holds, and
+            // a record holding a record holding an array needs all three.
+            for (sym, ty) in clones {
+                written.insert(sym.clone());
+                let text = self.layout_clone_body(&sym, &ty);
+                m.push_str(&text);
             }
             for (sym, owner) in pending {
                 written.insert(sym);
@@ -3516,6 +3535,141 @@ impl<'a> Emitter<'a> {
         format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
     }
 
+    /// The function that structured-clones a value of this type, as an
+    /// operand.
+    ///
+    /// One shape per kind of value rather than one per type: a string is
+    /// shared, an array of uncounted elements is a `memcpy`, an array of
+    /// strings is that with each element shared, and everything else is a
+    /// walk this emitter writes. `src/infer/ports.rs::crossable` is the half
+    /// that decides which types get here at all, so a type with no arm below
+    /// is one that was already refused by name.
+    fn clone_symbol(&mut self, t: &Ty) -> String {
+        match t.inner() {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                self.rt_used("ts_clone_str");
+                "@ts_clone_str".into()
+            }
+            Ty::Array(e) if !crate::rc::runtime_counts(e) => {
+                self.rt_used("ts_clone_plain");
+                "@ts_clone_plain".into()
+            }
+            Ty::Array(e) if matches!(e.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => {
+                self.rt_used("ts_clone_strs");
+                "@ts_clone_strs".into()
+            }
+            other => {
+                let sym = clone_symbol_of(other);
+                self.clones.insert(sym.clone(), other.clone());
+                format!("@{sym}")
+            }
+        }
+    }
+
+    /// The walk for one type, written once every function is emitted.
+    ///
+    /// Two guards before anything else, and both are needed at every call
+    /// site rather than at some of them: `undefined` is the null pointer and
+    /// `null` is a singleton in read-only memory, so a field typed `T | null`
+    /// hands over one of three things and only the third is a value to copy.
+    /// Putting them here rather than at the field keeps a call to a clone one
+    /// instruction wherever the field cannot be either.
+    fn layout_clone_body(&mut self, sym: &str, ty: &Ty) -> String {
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let undef = self.t();
+        self.line(format!("{undef} = icmp eq ptr %p, null"));
+        self.line(format!("br i1 {undef}, label %same, label %notundef"));
+        self.body.push_str("notundef:\n");
+        let isnull = self.t();
+        self.line(format!("{isnull} = icmp eq ptr %p, {NULL_VALUE}"));
+        self.line(format!("br i1 {isnull}, label %same, label %live"));
+        self.body.push_str("live:\n");
+        match ty {
+            // An array whose elements are cloned one at a time. The loop is
+            // the runtime's, because it is the same loop for every element
+            // type and only the call inside it differs.
+            Ty::Array(e) => {
+                let f = self.clone_symbol(e);
+                self.rt_used("ts_clone_elems");
+                let out = self.t();
+                self.line(format!(
+                    "{out} = call ptr @ts_clone_elems(ptr %p, ptr %memo, ptr {f})"
+                ));
+                self.line(format!("ret ptr {out}"));
+            }
+            other => match self.layout_of(other) {
+                Some(owner) => self.record_clone(other, &owner),
+                // Refused by `crossable` before it reaches here, and a pointer
+                // handed back unchanged is the one answer that cannot corrupt
+                // anything if that ever stops being true.
+                None => self.line("ret ptr %p"),
+            },
+        }
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!(
+            "\ndefine internal ptr @{sym}(ptr %p, ptr %memo) #0 {{\nentry:\n{body}same:\n  ret ptr %p\n}}\n"
+        )
+    }
+
+    /// The body of a record's or a tuple's clone, from the `live` block on.
+    ///
+    /// The block is copied whole and the counted fields are then written over
+    /// with clones of their own. That is what makes an uncounted field free:
+    /// a number, a boolean, an optional field's presence word and the padding
+    /// between them all travel in the one `memcpy`, and `layout_fields`
+    /// already answers with exactly the fields that do not.
+    fn record_clone(&mut self, ty: &Ty, owner: &FieldOwner) {
+        let (fields, size) = self.layout_fields(owner);
+        self.rt_used("ts_alloc");
+        self.rt_used("ts_clone_find");
+        self.rt_used("ts_clone_add");
+        let hit = self.t();
+        self.line(format!("{hit} = call ptr @ts_clone_find(ptr %memo, ptr %p)"));
+        let seen = self.t();
+        self.line(format!("{seen} = icmp ne ptr {hit}, null"));
+        self.line(format!("br i1 {seen}, label %again, label %fresh"));
+        // A second reference to one object is a second reference to one copy,
+        // so the count goes up exactly as it would have on the original.
+        self.body.push_str("again:\n");
+        self.emit_retain(&hit, ty);
+        self.line(format!("ret ptr {hit}"));
+        self.body.push_str("fresh:\n");
+        let dst = self.t();
+        self.line(format!("{dst} = call ptr @ts_alloc(i64 {size})"));
+        if let Some(k) = self.kind_word(owner) {
+            let kp = self.t();
+            self.line(format!("{kp} = getelementptr inbounds i8, ptr {dst}, i64 -4"));
+            self.line(format!("store i32 {k}, ptr {kp}"));
+        }
+        self.line(format!(
+            "call void @llvm.memcpy.p0.p0.i64(ptr align 8 {dst}, ptr align 8 %p, i64 {size}, i1 false)"
+        ));
+        self.intrinsics.insert(
+            "declare void @llvm.memcpy.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)"
+                .to_string(),
+        );
+        // Before the fields, so a value that reaches itself finds the copy
+        // half built rather than making a second one for ever.
+        self.line(format!("call void @ts_clone_add(ptr %memo, ptr %p, ptr {dst})"));
+        for (i, ty, cell) in fields {
+            // A cell is a box the closure conversion made, which nothing
+            // crossable holds; leaving the copied pointer alone would be a
+            // second owner of one cell, so this refuses to be silent about it.
+            debug_assert!(!cell, "a crossable layout has no cells in it");
+            let src = self.field_ptr("%p", i, owner);
+            let v = self.t();
+            self.line(format!("{v} = load ptr, ptr {src}"));
+            let f = self.clone_symbol(&ty);
+            let c = self.t();
+            self.line(format!("{c} = call ptr {f}(ptr {v}, ptr %memo)"));
+            let dp = self.field_ptr(&dst, i, owner);
+            self.line(format!("store ptr {c}, ptr {dp}"));
+        }
+        self.line(format!("ret ptr {dst}"));
+    }
+
     /// The `kind` word a value of this layout is allocated with.
     ///
     /// `ts_alloc` writes `TS_OBJ_PLAIN` already, so this is only stored where
@@ -5396,6 +5550,7 @@ impl<'a> Emitter<'a> {
                 format!("@{n}")
             }
             Const::ElemOps(t) => self.elem_ops_symbol(t),
+            Const::CloneOf(t) => self.clone_symbol(t),
             Const::AnyOps(t) => self.any_ops_symbol(t),
             Const::BigIntSlot(i) => {
                 let sym = format!("@ts.bigint.{i}");
@@ -6304,6 +6459,19 @@ fn crelease_symbol(owner: &FieldOwner) -> String {
     format!("ts.crel.{}", drop_symbol(owner).trim_start_matches("ts.drop."))
 }
 
+/// The symbol a type's structured clone is written under.
+///
+/// By type rather than by layout, unlike a release: an array carries its
+/// element type and two arrays with the same runtime shape and different
+/// elements clone differently.
+fn clone_symbol_of(ty: &Ty) -> String {
+    match ty {
+        Ty::Shape(i) => format!("ts.clone.S.{i}"),
+        Ty::Class(c) => format!("ts.clone.C.{c}"),
+        other => format!("ts.clone.{}", sanitise_ty(&format!("{other}"))),
+    }
+}
+
 fn drop_symbol(owner: &FieldOwner) -> String {
     match owner {
         FieldOwner::Class(c) => format!("ts.drop.C.{c}"),
@@ -6372,6 +6540,7 @@ fn const_ll(c: &Const) -> String {
         | Const::FnRef(_)
         | Const::Global(_)
         | Const::ElemOps(_)
+        | Const::CloneOf(_)
         | Const::AnyOps(_)
         | Const::BigIntSlot(_)
         | Const::IntlSlot(_) => "ptr".into(),

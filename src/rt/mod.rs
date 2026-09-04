@@ -155,6 +155,7 @@ mod buffer;
 mod atomics;
 mod bytes;
 mod child;
+mod clone;
 mod collection;
 mod console;
 mod core;
@@ -213,6 +214,7 @@ static TABLES: &[&[Rt]] = &[
     atomics::MEMBERS,
     bytes::MEMBERS,
     child::MEMBERS,
+    clone::MEMBERS,
     collection::MEMBERS,
     console::MEMBERS,
     core::MEMBERS,

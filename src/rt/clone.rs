@@ -1,0 +1,31 @@
+//! The structured clone's runtime half.
+//!
+//! The walk itself is written by the emitter, one function per layout, because
+//! the compiler is the side that knows the fields. What is here is the part no
+//! layout decides: the memo that makes two fields holding one object clone to
+//! two fields holding one copy, and the three array shapes.
+//!
+//! Not `worker.c`'s, though `postMessage` is what wanted it: `structuredClone`
+//! is a global a program with no threads in it calls, and a unit of its own is
+//! what keeps a program that calls neither from linking either.
+
+use super::{Flag, Rt, f, rt};
+
+pub(super) static MEMBERS: &[Rt] = &[
+    // The memo lives for one clone. `ts_clone_value` is the whole of its life
+    // for a caller that wants a copy and nothing else; the emitted walks are
+    // handed one and pass it down.
+    rt("ts_clone_memo_new", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_clone_memo_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_clone_find", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_clone_add", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_clone_value", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A string is shared rather than copied, so this is the one clone that
+    // answers what it was given.
+    rt("ts_clone_str", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // The three arrays, which differ only in what an element costs: nothing,
+    // a share, or a clone of its own.
+    rt("ts_clone_plain", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_clone_strs", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_clone_elems", "ptr", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::NONE)),
+];

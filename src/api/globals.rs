@@ -40,6 +40,19 @@ fn fetch_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Box::new(Ty::Response)))
 }
 
+/// `structuredClone`, whose result is what it was given.
+///
+/// Which types it may be given is not decidable here: it is a walk over the
+/// shapes a record reaches, which is `src/infer/ports.rs::crossable` and needs
+/// the whole analysis rather than the arguments at one call. So the refusal is
+/// the lowering's, and it names the field that stopped it.
+fn clone_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args().first() {
+        Some(t) => Ok(t.clone()),
+        None => Err("`structuredClone` needs a value to copy".into()),
+    }
+}
+
 members! {
     "" {
         opt1 parseInt(Str, Num) -> Num = Lower::Custom(crate::build::lower::globals::call);
@@ -96,7 +109,13 @@ members! {
         opt1 fetch(_, _) -> (Promise<Response>) from fetch_ty =
             Lower::Custom(crate::build::lower::httpc::fetch);
 
-        fn structuredClone(Str) -> Str = Lower::Todo;
+        // The copy a `postMessage` makes, under the name a program with no
+        // threads in it calls. Its result is its argument's type and its
+        // refusal is the port's: `src/infer/ports.rs::crossable` is the one
+        // place that decides what this compiler can copy, so the two cannot
+        // disagree about a type.
+        fn structuredClone(_) -> _ from clone_ty =
+            Lower::Custom(crate::build::lower::globals::structured_clone);
 
         // One helper per direction, and a flag for which of the two members it
         // is. The pair differs only in whether the reserved characters are

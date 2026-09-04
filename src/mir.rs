@@ -961,6 +961,11 @@ pub enum Const {
     /// walker. The emitter resolves it, because for a class or an object the
     /// release is a function it emits itself.
     ElemOps(Ty),
+    /// The address of the function that structured-clones a value of this
+    /// type, which the emitter writes for the same reason it writes a release:
+    /// the walk is the layout's fields and their types, and it is the only
+    /// side that knows them.
+    CloneOf(Ty),
     /// The table a container names for its slots.
     ///
     /// Separate from `ElemOps` because a container has a question nothing else
@@ -1602,6 +1607,7 @@ impl std::fmt::Display for Const {
             Const::FnRef(n) => write!(f, "fn {n}"),
             Const::Global(n) => write!(f, "@{n}"),
             Const::ElemOps(t) => write!(f, "@eops({t})"),
+            Const::CloneOf(t) => write!(f, "@clone({t})"),
             Const::AnyOps(t) => write!(f, "@anyops({t})"),
             Const::BigIntSlot(i) => write!(f, "@bigint#{i}"),
             Const::IntlSlot(i) => write!(f, "@intl#{i}"),

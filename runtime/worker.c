@@ -38,7 +38,13 @@
 typedef void (*TsWorkerEntry)(void);
 typedef struct TsWorker TsWorker;
 
-enum { TS_MSG_VALUE = 0, TS_MSG_EXIT = 1, TS_MSG_ONLINE = 2, TS_MSG_STR = 3 };
+enum { TS_MSG_VALUE = 0, TS_MSG_EXIT = 1, TS_MSG_ONLINE = 2, TS_MSG_STR = 3, TS_MSG_OBJ = 4 };
+
+// Every emitted structured clone has this shape: the value, and the memo that
+// spans the walk. Declared as a function pointer rather than a `void *`
+// because C has no portable cast between the two and `-Wpedantic` is on.
+typedef void *(*TsCloneFn)(void *, void *);
+void *ts_clone_value(void *p, TsCloneFn f);
 
 // One message, in the receiving loop's completion queue.
 //
@@ -52,16 +58,25 @@ typedef struct TsMessage {
   // was in flight would otherwise be freed under the delivery.
   TsWorker *w;
   double value;
-  // A string message, which is the one counted value that crosses a port.
+  // The counted value a message carries, where it carries one. The message
+  // owns a reference and the delivery gives it back, the listener borrowing
+  // exactly as every other emit's pointer argument is borrowed.
   //
-  // It is shared rather than copied, and that is sound because a string here
-  // is immutable: `ts_share_str` moves its count into the encoding's negative
-  // half, so every dup and drop of it from either thread is atomic, and what
-  // node's structured clone would have produced is a second string nothing
-  // can tell from this one. The message owns a reference and the delivery
-  // gives it back, the listener borrowing exactly as every other emit's
-  // pointer argument is borrowed.
-  void *str;
+  // A string is *shared* rather than copied, and that is sound because a
+  // string here is immutable: `ts_share_str` moves its count into the
+  // encoding's negative half, so every dup and drop of it from either thread
+  // is atomic, and what node's structured clone would have produced is a
+  // second string nothing can tell from this one.
+  //
+  // Anything else is the copy `runtime/clone.c` and the emitted walk made, and
+  // it is copied because node's structured clone is: a sender that keeps its
+  // value sees an unchanged one. The copy is made on the sending thread and
+  // freed on the receiving one, which is the case `core.c` already describes,
+  // and nothing counts it from two threads because the sender never names it.
+  void *val;
+  // How to let go of `val`, which is null for a string and the layout's own
+  // pair for a copy. It is the only thing the two deliveries differ by.
+  const TsElemOps *ops;
   // Which of the three the worker sends. `TS_MSG_VALUE` is a `postMessage`;
   // the other two are the bookends, sent once each by the thread itself, and
   // they go through this queue rather than beside it so that `online` cannot
@@ -188,10 +203,13 @@ TS_ELEM_OPS(ts_elem_worker, void, ts_worker_dup, ts_worker_drop);
 
 static void free_message(TsMessage *m) {
   TsWorker *w = m->w;
-  // A message nobody delivered still owns the reference its string took. The
+  // A message nobody delivered still owns the reference its value took. The
   // delivery clears this first, so what reaches here holding one is a message
   // that never ran.
-  if (m->str) ts_str_drop(m->str);
+  if (m->val) {
+    if (m->ops && m->ops->drop) m->ops->drop(m->val);
+    else ts_str_drop(m->val);
+  }
   tsi_bump_free(m, sizeof(TsMessage));
   worker_release(w);
 }
@@ -199,14 +217,14 @@ static void free_message(TsMessage *m) {
 // The one value a delivery has to hand over and then let go of. Every emitter
 // here passes a pointer argument borrowed, so the reference the message took
 // is the message's to give back.
-static void emit_message(TsListener **head, TsMessage *m, int32_t kind, double v,
-                         void *str) {
-  if (kind == TS_MSG_STR) {
-    tsi_emit1(head, str);
-    ts_str_drop(str);
+static void emit_message(TsListener **head, int32_t kind, double v, void *val,
+                         const TsElemOps *ops) {
+  if (kind == TS_MSG_STR || kind == TS_MSG_OBJ) {
+    tsi_emit1(head, val);
+    if (ops && ops->drop) ops->drop(val);
+    else ts_str_drop(val);
     return;
   }
-  (void)m;
   tsi_emit_num(head, v);
 }
 
@@ -226,12 +244,13 @@ static void deliver_to_child(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
   TsWorker *w = m->w;
   double v = m->value;
-  void *str = m->str;
+  void *val = m->val;
+  const TsElemOps *ops = m->ops;
   int32_t kind = m->kind;
-  m->str = NULL;
+  m->val = NULL;
   worker_dup(w);
   free_message(m);
-  emit_message(&w->port_on_message, NULL, kind, v, str);
+  emit_message(&w->port_on_message, kind, v, val, ops);
   worker_release(w);
 }
 
@@ -259,16 +278,17 @@ static void deliver_to_parent(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
   TsWorker *w = m->w;
   double v = m->value;
-  void *str = m->str;
+  void *val = m->val;
+  const TsElemOps *ops = m->ops;
   int32_t kind = m->kind;
-  m->str = NULL;
+  m->val = NULL;
   worker_dup(w);
   free_message(m);
   switch (kind) {
     case TS_MSG_EXIT: worker_exited(w, v); break;
     // No value, so an empty emit: node's `online` listener takes none either.
     case TS_MSG_ONLINE: tsi_emit0(&w->on_online); break;
-    default: emit_message(&w->on_message, NULL, kind, v, str); break;
+    default: emit_message(&w->on_message, kind, v, val, ops); break;
   }
   worker_release(w);
 }
@@ -468,7 +488,26 @@ void ts_worker_post_str(void *p, void *s) {
   ts_str_dup(s);
   TsMessage *m = message_new(w, 0, deliver_to_child);
   m->kind = TS_MSG_STR;
-  m->str = s;
+  m->val = s;
+  post_to_child(w, m);
+}
+
+// The two an object or an array goes over as, which differ from the string
+// pair only in that the value is *copied* rather than shared. That is node's
+// own semantics and not a concession: `postMessage` structured-clones, so the
+// sender keeps what it had.
+//
+// The copy is made here, on the sending thread, and the reference it carries
+// is the message's. The argument itself stays borrowed, which is the runtime's
+// convention and is what lets the caller release it wherever its last use
+// turns out to be.
+void ts_worker_post_obj(void *p, void *v, const TsElemOps *ops, TsCloneFn f) {
+  TsWorker *w = p;
+  if (w->exited) return;
+  TsMessage *m = message_new(w, 0, deliver_to_child);
+  m->kind = TS_MSG_OBJ;
+  m->ops = ops;
+  m->val = ts_clone_value(v, f);
   post_to_child(w, m);
 }
 
@@ -485,7 +524,16 @@ void ts_port_post_str(void *p, void *s) {
   ts_str_dup(s);
   TsMessage *m = message_new(w, 0, deliver_to_parent);
   m->kind = TS_MSG_STR;
-  m->str = s;
+  m->val = s;
+  tsi_pool_post(w->parent, &m->work);
+}
+
+void ts_port_post_obj(void *p, void *v, const TsElemOps *ops, TsCloneFn f) {
+  TsWorker *w = p;
+  TsMessage *m = message_new(w, 0, deliver_to_parent);
+  m->kind = TS_MSG_OBJ;
+  m->ops = ops;
+  m->val = ts_clone_value(v, f);
   tsi_pool_post(w->parent, &m->work);
 }
 

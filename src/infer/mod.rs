@@ -49,7 +49,7 @@ use fill::Empty;
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
 pub use call::compression_format;
-pub use ports::port_property;
+pub use ports::{crossable, port_property};
 pub use closure::LamBody;
 pub use call::{written_name, written_prop};
 pub use sql::{Cell, SqlColumn};

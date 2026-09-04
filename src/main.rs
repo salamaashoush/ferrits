@@ -1804,12 +1804,17 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 75] = [
+const RUNTIME_UNITS: [&str; 76] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c", "pty.c", "assert.c",
+    // The structured clone's runtime half: the memo, and the three array
+    // shapes. Its own unit because `structuredClone` is a global a program
+    // with no threads in it calls, so it cannot live beside `postMessage`,
+    // and because a program that calls neither should link neither.
+    "clone.c",
     // `node:worker_threads`. A worker is a `pthread` running an entry point
     // this binary already has, with a loop of its own and the completion queue
     // that already existed between two loops as the port between them.

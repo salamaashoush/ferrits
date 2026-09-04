@@ -37,3 +37,33 @@ pub fn immediate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(recv), Ty::Immediate, cx.repr))
 }
+
+/// `structuredClone`, which is `postMessage`'s copy under another name.
+///
+/// The same emitted walk and the same refusal, deliberately: a value that may
+/// cross a port is a value this can copy, and one that may not is one it
+/// cannot. Two paths would be two answers to one question.
+///
+/// A `number` and a `boolean` are their own bytes, so the copy of one is the
+/// value. A `string` is immutable, so the copy of one is the string; node's
+/// makes a second and no program can tell the two apart.
+pub fn structured_clone<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`structuredClone` needs a value to copy");
+    };
+    let (rv, ty, r) = b.expr(arg)?;
+    if !crate::rc::runtime_counts(&ty) {
+        return Ok((rv, ty, r));
+    }
+    if let Err(why) = crate::infer::crossable(b.a, &ty) {
+        return err(b.file, cx.span, format!("`structuredClone` cannot copy this: {why}"));
+    }
+    let v = b.materialise(rv, ty.clone(), r);
+    let out = b.rt_call(
+        "ts_clone_value",
+        vec![v, Operand::Const(Const::CloneOf(ty.clone()))],
+        ty.clone(),
+        r,
+    );
+    Ok((out, ty, r))
+}

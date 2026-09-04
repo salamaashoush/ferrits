@@ -1071,7 +1071,11 @@ impl<'a> Builder<'a> {
             // The one global whose lowering is a whole file, because what it
             // reads is an options object written at the call rather than a
             // list of arguments.
-            "fetch" => {
+            // The two globals whose lowering is a file of its own rather than
+            // a call, for opposite reasons: `fetch` reads an options object
+            // written at the call, and `structuredClone` walks the type it was
+            // handed and names the function the emitter wrote for it.
+            "fetch" | "structuredClone" => {
                 let cx = crate::build::lower::Cx {
                     member: entry,
                     call: c,
@@ -1082,7 +1086,10 @@ impl<'a> Builder<'a> {
                     span: c.span,
                     visible: None,
                 };
-                Ok(Some(crate::build::lower::httpc::fetch(self, cx)?))
+                if name == "fetch" {
+                    return Ok(Some(crate::build::lower::httpc::fetch(self, cx)?));
+                }
+                Ok(Some(crate::build::lower::globals::structured_clone(self, cx)?))
             }
             "String" => {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {

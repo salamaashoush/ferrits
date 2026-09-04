@@ -84,16 +84,8 @@ impl<'a> Infer<'a> {
             // annotation is what decided it and a program may write one and
             // never send anything. What a listener declares is what the other
             // end has to be able to hand over.
-            if !crossable(&ty) {
-                let shown = self.a.show(&ty);
-                self.err(
-                    ann.span(),
-                    format!(
-                        "a `{shown}` cannot cross a port: a message is a `number` or a \
-                         `string`, and anything else would have to be copied, which this \
-                         compiler does not write yet"
-                    ),
-                );
+            if let Err(why) = crossable(&self.a, &ty) {
+                self.err(ann.span(), format!("this cannot cross a port: {why}"));
             }
             // Recorded whichever way, so the listener the annotation is on
             // still checks against it: the build has stopped either way, and
@@ -152,15 +144,127 @@ impl<'a> Infer<'a> {
     }
 }
 
-/// Whether a value of this type may cross a port.
+/// Whether a value of this type may cross a port, and what stops it where it
+/// may not.
 ///
-/// Two shapes today. A `number` is a word and always crossed. A `string` is
-/// shared rather than copied: it is immutable, so what node's structured clone
-/// would have made is a second one nothing can tell from this. Everything else
-/// would have to be copied through a function the emitter does not write yet,
-/// and is a compile error naming the type.
-pub fn crossable(t: &Ty) -> bool {
-    matches!(t.inner(), Ty::Num | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+/// Three ways over, and which one a type takes is not a preference. A `number`
+/// is a word. A `string` is *shared* rather than copied: it is immutable, so
+/// the second one node's structured clone would have made is one no program
+/// can tell from this. Everything else is **copied**, which is node's own
+/// semantics rather than a concession: `postMessage` structured-clones, so a
+/// sender that keeps its value has to see an unchanged one.
+///
+/// The copy is a function the emitter writes per layout, so what is left to
+/// decide here is which layouts it can write one for. A field it could not
+/// copy is refused by the *name of the field*, because that is where a program
+/// can fix it.
+pub fn crossable(a: &Analysis, t: &Ty) -> Result<(), String> {
+    // What may be a whole message is narrower than what may be a field of one,
+    // and only at the top: a message travels as a `double` or as a pointer,
+    // and a `boolean` is neither. Inside a record it costs nothing, the copy
+    // being one `memcpy` over every field that is not counted.
+    match t {
+        Ty::Num | Ty::NumSet(_) => Ok(()),
+        // `number | null` is a double too: it is one of the two shapes an
+        // optional takes that costs no allocation, the absent one being a
+        // payload no arithmetic produces rather than a box.
+        Ty::Opt(inner, _) if **inner == Ty::Num => Ok(()),
+        _ if is_str(t) => Ok(()),
+        // `string | null` goes over as the pointer it is: `undefined` is the
+        // null pointer and `null` is a singleton, and sharing either is the
+        // no-op a persistent count already makes it.
+        Ty::Opt(inner, _) if is_str(inner) => Ok(()),
+        Ty::Array(_) | Ty::Tuple(_) | Ty::Shape(_) => carriable(a, t, &mut Vec::new()),
+        Ty::Opt(inner, _) if matches!(&**inner, Ty::Array(_) | Ty::Tuple(_) | Ty::Shape(_)) => {
+            carriable(a, inner, &mut Vec::new())
+        }
+        // What is left is one of two things and the walk tells them apart. A
+        // type it cannot copy at all is refused for that, which is the more
+        // useful reason and so is asked first. One it *can* copy is a value
+        // that has no way of travelling on its own: a `boolean` is neither a
+        // double nor a pointer, and inside a record it costs nothing.
+        other => {
+            carriable(a, other, &mut Vec::new())?;
+            Err(format!(
+                "a `{}` is a value a message may hold rather than one a message may be: send a \
+                 record carrying it",
+                a.show(other)
+            ))
+        }
+    }
+}
+
+fn is_str(t: &Ty) -> bool {
+    matches!(t, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+}
+
+/// Whether the emitted walk can copy a value of this type.
+///
+/// `seen` is the shapes already on the path, so a type that reaches itself is
+/// answered rather than walked for ever. The copy of one terminates for the
+/// same reason at run time: the memo holds the half-built copy, which is what
+/// makes this a structured clone and not a deep one.
+fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
+    // `undefined` is the null pointer and `null` is a singleton the module
+    // emits, so an optional *pointer* is the pointer and two addresses the
+    // walk already tests for. An optional number is a heap cell holding a
+    // double, which is a layout with no field list and so no walk.
+    if let Ty::Opt(inner, _) = t {
+        if crate::ty::opt_boxed(inner) {
+            return Err(format!(
+                "a `{}` is a boxed number rather than a pointer, and the copy is written \
+                 over a layout's fields",
+                a.show(t)
+            ));
+        }
+        return carriable(a, inner, seen);
+    }
+    match t {
+        Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef => Ok(()),
+        _ if is_str(t) => Ok(()),
+        Ty::Array(e) => carriable(a, e, seen),
+        Ty::Tuple(items) => {
+            if !a.tuple_shape.contains_key(items) {
+                return Err(format!("a `{}` has no layout in this program", a.show(t)));
+            }
+            for it in items {
+                carriable(a, it, seen)?;
+            }
+            Ok(())
+        }
+        Ty::Shape(i) => {
+            if seen.contains(i) {
+                return Ok(());
+            }
+            let Some(sh) = a.shapes.get(*i as usize) else {
+                return Err(format!("a `{}` has no layout in this program", a.show(t)));
+            };
+            // A type whose members are all methods is a witness rather than a
+            // layout: what a slot of one holds is the value and the table of
+            // its methods, and neither end of a port can call the other's code.
+            if sh.iface {
+                return Err(format!(
+                    "a `{}` is a set of methods rather than a layout, and code does not cross \
+                     a thread",
+                    a.show(t)
+                ));
+            }
+            seen.push(*i);
+            let fields = sh.fields.clone();
+            let out = fields.iter().try_for_each(|f| {
+                carriable(a, &f.ty, seen).map_err(|why| {
+                    format!("`{}`, whose `{}` is the problem: {why}", a.show(t), f.name)
+                })
+            });
+            seen.pop();
+            out
+        }
+        other => Err(format!(
+            "a `{}` is not a layout this compiler can copy: a message is a number, a boolean, \
+             a string, an array, a tuple or a record of those",
+            a.show(other)
+        )),
+    }
 }
 
 /// The one module property whose type is a property of the *file* asking

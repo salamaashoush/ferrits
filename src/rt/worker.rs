@@ -42,6 +42,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // it atomic.
     rt("ts_worker_post_str", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_post_str", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // And for everything else, which is *copied*. Four arguments because the
+    // copy is the emitter's: the walk for this layout and the counting pair
+    // the message releases the result with, neither of which the runtime could
+    // write down.
+    rt("ts_worker_post_obj", "void", &["ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_post_obj", "void", &["ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_on_exit", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `online`, which the worker posts through the same queue as a message
