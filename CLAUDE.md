@@ -74,9 +74,15 @@ thing to land. A worker here is a `pthread` running an entry point this binary
 already has rather than an isolate, which is 127x on spawn; read its "A worker
 is a thread" section before touching `runtime/worker.c`, the bump arena in
 `runtime/core.c` or `TsLoop`, all three of which are now per thread. What it
-decided about what may cross a port is the rule the rest of that area rests on:
-a message is a `number`, a `SharedArrayBuffer` crosses as `workerData`, and
-anything else is a compile error naming the type.
+decided about what may cross a port is the rule the rest of that area rests on,
+and it is in the *type*: `Ty::Worker` and `Ty::MessagePort` carry what each end
+sends and what its `message` listener is handed, because a member's signature
+is a function of its receiver and of nothing else. `src/infer/ports.rs` fills
+the pair from the annotation on the listener at each end, before any body is
+typed, so a `postMessage` is checked against a parameter declared in a file the
+sender never reads. A `number` crosses as a word, a `string` crosses by being
+*shared* rather than copied, a `SharedArrayBuffer` crosses as `workerData`, and
+anything else is a compile error naming the annotation that asked for it.
 
 `tsllvm:parallel` is the other half of that area and is a different mechanism.
 A callback is **lifted into a thread entry point while compiling**, so there is

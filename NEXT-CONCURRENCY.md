@@ -965,17 +965,84 @@ operations are only constant on one of its edges. A duplicated pad for the fast
 edge is what would fold again, and it is an emitter change of its own rather
 than part of this one.
 
+### What crosses a port, typed, and the string that does
+
+Landed 2026-09-04, and it is item two of the third brief. `postMessage` took a
+`number` and every other type was a compile error naming it. It takes what the
+port carries now, and a `string` is the first counted value to cross one.
+
+**The pair is in the type, and that is forced rather than chosen.** A member's
+signature is `(self.params)(recv)`, a function of its receiver and of nothing
+else, so `postMessage`'s parameter can only depend on the receiver.
+`Ty::Worker(To, From)` and `Ty::MessagePort(To, From)` hold what this end sends
+and what its `message` listener is handed, and the port's is the worker's
+swapped. `Worker<In, Out>` was the obvious alternative and is `TS2558` under
+`tsc --strict`, which every example here also has to pass; that was measured
+rather than assumed, and so was node's own `postMessage(value: any)` accepting
+an inferred type at both ends with no annotation change.
+
+Carrying the pair takes both out of `ty::BUILTINS`, which used to answer their
+surface, their counting pair and their element operations. Each of those is a
+line of its own now, and `Ty::is_ptr` read that table too: six other types that
+carry a type were already missing from it, so `AsyncLocalStorage<string> | null`
+and `Channel<Msg> | null` laid the optional out as a boxed double and stored a
+pointer into it. That is IR that does not verify, which is the good case.
+
+**What fills the pair is syntax, so there is no fixpoint.**
+`src/infer/ports.rs` reads the annotation on the `message` listener at each
+end: `parentPort.on("message", (m: T))` in the worker's own file says what the
+parent sends, and `w.on("message", (m: T))` where the program wrote
+`new Worker` says what comes back. Both are annotations rather than inferred
+types, so the pass slots in where every file's declarations are already
+collected and before the first body is typed. That ordering is the whole point:
+the parent's `postMessage` is checked against a parameter declared in a file
+the parent never reads, which is the one thing here only whole-program
+compilation can do.
+
+The two argument types are the other half of the brief's four constraints and
+are not read. A program that only sends is refused and told to annotate, which
+is honest and is what the second checking round would relax.
+
+**A string is shared, not moved and not copied.** Node structured-clones every
+message, so a copy is the semantics; a move needs the sender proved not to keep
+the value. Neither is necessary here, because a string is *immutable*: the
+second one a clone would have made is one no program can tell from this.
+`ts_share_str` at the send moves its count into the reference-count encoding's
+negative half and every dup and drop of it from either thread is atomic from
+then on, which is the same mechanism `tsllvm:parallel` already uses for a
+counted module binding a body reads. Sharing is one way and belongs at the
+send, because the receiving thread cannot be the one to publish it.
+
+The message owns a reference and the delivery gives it back, the listener
+borrowing it exactly as every other emitter's pointer argument is borrowed.
+`examples/leaks/strports.ts` is flat at `live=344` at two hundred turns and at
+four hundred, `just tsan` reports nothing on it, and
+`examples/modules/ports/main.ts` is byte identical to node over five runs.
+
+**Everything else is still a compile error, and it names the annotation.** An
+array or an object would have to be copied through a function the emitter does
+not write. So `parentPort.on("message", (m: Job))` is refused where `Job` is
+written rather than where a `postMessage` sends one: the annotation is what
+decided it, and a program may write one and never send anything. The type is
+recorded anyway so the listener still checks against it, two errors for one
+mistake being worse than one.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
 
-- **What crosses a port that is not a number.** A value the sender does not
-  keep can be moved: hand the pointer over and let the sender's local die.
-  That is the `Send` question restricted to what crosses a port, which is far
-  smaller than "which values are shared" and is answerable from the same
-  whole-program field graph. Anything else stays a compile error naming the
-  value. A `SharedArrayBuffer` already crosses, through `workerData`, and it is
-  the only thing that does.
+- **A message that is an array or an object.** A `number` and a `string` cross
+  and a `SharedArrayBuffer` crosses through `workerData`; everything else is a
+  compile error naming the annotation. What it needs is the copy: a function
+  the emitter writes per layout, which is node's own semantics and is what
+  `structuredClone` would share. A *move* where the sender does not keep the
+  value is the optimisation over that rather than the way in, and it needs the
+  whole-program field graph.
+- **The message types read off the senders as well as the listeners.**
+  `w.postMessage(x)` and `parentPort.postMessage(y)` are the other two of the
+  four constraints, and both need the checker, so taking them wants a second
+  checking round. A program that sends and never listens is refused today and
+  told to annotate.
 - Which values are shared, computed rather than annotated, over the same
   whole-program field graph the cycle check in `NEXT.md` wants. What stands in
   for it today is a rule about *files*: a module binding in a file both a

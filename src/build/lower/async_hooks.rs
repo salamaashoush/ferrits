@@ -43,7 +43,7 @@ fn store_of<'a>(
     };
     let (rv, ty, repr) = b.expr(e)?;
     if ty.inner() == &Ty::Num {
-        let v = b.materialise(rv, ty.clone(), repr);
+        let v = b.materialise(rv, ty, repr);
         return Ok((b.coerce(v, Ty::Num, repr, Repr::F64), None));
     }
     let ops = Operand::Const(Const::ElemOps(ty.inner().clone()));
