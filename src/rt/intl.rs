@@ -138,6 +138,15 @@ pub(super) static MEMBERS: &[Rt] = &[
           "double", "double", "double"],
         Flag::NONE,
     ),
+    // The same split into the pieces node names. A list separator is text no
+    // item owns, and that is exactly where the `unit` key is left off.
+    rt(
+        "ts_intl_duration_parts",
+        "ptr",
+        &["ptr", "double", "double", "double", "double", "double", "double", "double",
+          "double", "double", "double", "ptr"],
+        Flag::NONE,
+    ),
     rt("ts_intl_duration_locale", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_duration_numbering", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_new", "ptr", &["ptr", "double", "double"], Flag::NONE),

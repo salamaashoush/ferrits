@@ -253,6 +253,11 @@ members! {
         // because a duration that wrote nothing is a `TypeError` where one
         // that wrote a zero is the empty string.
         fn format(_) -> Str = Lower::Custom(crate::build::lower::intl::duration_format);
+        // The same in pieces, which carry the unit each belongs to. The text
+        // the list put between two of them belongs to neither and has no
+        // `unit` key at all, which is the record's optional field again.
+        fn formatToParts(_) -> _ from relative_parts_ty =
+            Lower::Custom(crate::build::lower::intl::duration_parts);
         fn resolvedOptions() -> _ from resolved_ty =
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }

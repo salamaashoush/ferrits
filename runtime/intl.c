@@ -4165,10 +4165,49 @@ static UListFormatter *tsi_duration_list(TsDurationFormat *f) {
   return f->list;
 }
 
+/// One piece of a formatted duration: where it sits, what node calls it, and
+/// which unit it belongs to.
+typedef struct {
+  int32_t from;
+  int32_t to;
+  const char *type;
+  /// The unit this piece is part of, or -1 for the text the list put between
+  /// two of them. The list separators are the only pieces node leaves the key
+  /// off entirely.
+  int32_t unit;
+} TsiDurPiece;
+
+/// What one unit's own number contributed, in the positions it occupies inside
+/// its own text rather than inside the joined result.
+typedef struct {
+  int32_t count;
+  TsiDurPiece at[24];
+} TsiDurSpans;
+
+/// The fields of one measure-unit number, read off the result ICU already has.
+static void tsi_duration_fields(const UFormattedValue *v, int unit, double value,
+                                TsiDurSpans *out) {
+  out->count = 0;
+  UErrorCode err = U_ZERO_ERROR;
+  UConstrainedFieldPosition *pos = ucfpos_open(&err);
+  ucfpos_constrainCategory(pos, UFIELD_CATEGORY_NUMBER, &err);
+  while (U_SUCCESS(err) && ufmtval_nextPosition(v, pos, &err) && out->count < 24) {
+    int32_t from = 0, to = 0;
+    ucfpos_getIndexes(pos, &from, &to, &err);
+    if (U_FAILURE(err)) break;
+    TsiDurPiece *p = &out->at[out->count++];
+    p->from = from;
+    p->to = to;
+    p->type = tsi_number_field(ucfpos_getField(pos, &err), value);
+    p->unit = unit;
+  }
+  if (pos) ucfpos_close(pos);
+}
+
 /// One unit written as its own measure, which is the skeleton this project
 /// already builds for `{ style: "unit" }` with the width the code names.
 static int32_t tsi_duration_unit(TsDurationFormat *f, int at, double value, int width_code,
-                                 UChar *out, int32_t cap) {
+                                 TsiDurSpans *spans, UChar *out, int32_t cap) {
   char skeleton[96];
   const char *width = width_code == 'l' ? "unit-width-full-name"
                     : width_code == 'n' ? "unit-width-narrow"
@@ -4188,6 +4227,11 @@ static int32_t tsi_duration_unit(TsDurationFormat *f, int at, double value, int 
     tsi_icu_failed(err);
   }
   unumf_formatDouble(nf, value, r, &err);
+  if (spans) {
+    UErrorCode look = U_ZERO_ERROR;
+    const UFormattedValue *v = unumf_resultAsValue(r, &look);
+    if (U_SUCCESS(look)) tsi_duration_fields(v, at, value, spans);
+  }
   int32_t n = unumf_resultToString(r, out, cap, &err);
   unumf_closeResult(r);
   unumf_close(nf);
@@ -4198,7 +4242,8 @@ static int32_t tsi_duration_unit(TsDurationFormat *f, int at, double value, int 
 /// One integer of the digital run, written in the locale's own digits with the
 /// minimum width the style asks for and no grouping.
 static int32_t tsi_duration_digits(TsDurationFormat *f, double value, int least,
-                                   UChar *out, int32_t cap) {
+                                   int unit, TsiDurSpans *spans, UChar *out,
+                                   int32_t cap) {
   char skeleton[64];
   snprintf(skeleton, sizeof skeleton, "integer-width/%s group-off",
            least >= 2 ? "*00" : "*0");
@@ -4216,6 +4261,11 @@ static int32_t tsi_duration_digits(TsDurationFormat *f, double value, int least,
     tsi_icu_failed(err);
   }
   unumf_formatDouble(nf, value, r, &err);
+  if (spans) {
+    UErrorCode look = U_ZERO_ERROR;
+    const UFormattedValue *v = unumf_resultAsValue(r, &look);
+    if (U_SUCCESS(look)) tsi_duration_fields(v, unit, value, spans);
+  }
   int32_t n = unumf_resultToString(r, out, cap, &err);
   unumf_closeResult(r);
   unumf_close(nf);
@@ -4226,7 +4276,7 @@ static int32_t tsi_duration_digits(TsDurationFormat *f, double value, int least,
 /// The seconds of the digital run, which carry whatever the three units below
 /// them are worth as a fraction.
 static int32_t tsi_duration_seconds(TsDurationFormat *f, const double *v, int least,
-                                    UChar *out, int32_t cap) {
+                                    TsiDurSpans *spans, UChar *out, int32_t cap) {
   double whole = v[6];
   double fraction = 0;
   for (int i = 0; i < 3; i++) fraction += v[7 + i] / TSI_DUR_SUB[i];
@@ -4263,6 +4313,11 @@ static int32_t tsi_duration_seconds(TsDurationFormat *f, const double *v, int le
     tsi_icu_failed(err);
   }
   unumf_formatDouble(nf, whole + fraction, r, &err);
+  if (spans) {
+    UErrorCode look = U_ZERO_ERROR;
+    const UFormattedValue *value = unumf_resultAsValue(r, &look);
+    if (U_SUCCESS(look)) tsi_duration_fields(value, 6, whole + fraction, spans);
+  }
   int32_t n = unumf_resultToString(r, out, cap, &err);
   unumf_closeResult(r);
   unumf_close(nf);
@@ -4294,10 +4349,12 @@ static int tsi_duration_run(const char *codes, int *from) {
 /// none of them. So there is no question here of whether a unit shows, only of
 /// how many digits it takes.
 static int32_t tsi_duration_clock(TsDurationFormat *f, const double *v, int from,
-                                  int negative, int *dropped, UChar *out, int32_t cap) {
+                                  int negative, int *dropped, TsiDurSpans *spans,
+                                  UChar *out, int32_t cap) {
   const char *codes = tsi_cstr(f->styles);
   const char *shown = tsi_cstr(f->shown);
   *dropped = 0;
+  if (spans) spans->count = 0;
   int32_t used = 0;
   int wrote = 0;
   for (int i = from; i <= 6; i++) {
@@ -4309,7 +4366,18 @@ static int32_t tsi_duration_clock(TsDurationFormat *f, const double *v, int from
       *dropped = 1;
       continue;
     }
-    if (wrote && used < cap) out[used++] = ':';
+    if (wrote && used < cap) {
+      if (spans && spans->count < 24) {
+        TsiDurPiece *p = &spans->at[spans->count++];
+        p->from = used;
+        p->to = used + 1;
+        p->type = "literal";
+        // The colon between two numbers of the run carries no unit, as the
+        // list separator between two items does not.
+        p->unit = -1;
+      }
+      out[used++] = ':';
+    }
     // The first number of the run is written as it stands, so a negative
     // duration takes the locale's own minus sign there rather than a hyphen
     // this could have put in front of the text. Every later one is a
@@ -4317,13 +4385,25 @@ static int32_t tsi_duration_clock(TsDurationFormat *f, const double *v, int from
     double value = v[i] < 0 ? -v[i] : v[i];
     if (!wrote && negative) value = -value;
     int least = codes[i] == 'd' ? 2 : (wrote ? 2 : 1);
+    TsiDurSpans own;
+    int32_t at_start = used;
     if (i == 6) {
       double seconds[10];
       for (int j = 0; j < 10; j++) seconds[j] = v[j] < 0 ? -v[j] : v[j];
       if (!wrote && negative) seconds[6] = -seconds[6];
-      used += tsi_duration_seconds(f, seconds, least, out + used, cap - used);
+      used += tsi_duration_seconds(f, seconds, least, spans ? &own : NULL, out + used,
+                                   cap - used);
     } else {
-      used += tsi_duration_digits(f, value, least, out + used, cap - used);
+      used += tsi_duration_digits(f, value, least, i, spans ? &own : NULL, out + used,
+                                  cap - used);
+    }
+    if (spans) {
+      for (int32_t k = 0; k < own.count && spans->count < 24; k++) {
+        TsiDurPiece *p = &spans->at[spans->count++];
+        *p = own.at[k];
+        p->from += at_start;
+        p->to += at_start;
+      }
     }
     wrote = 1;
   }
@@ -4382,7 +4462,7 @@ TsString *ts_intl_duration_format(TsDurationFormat *f, double v0, double v1, dou
     // minus in the locale's own place rather than a hyphen in front.
     if (n == 0 && negative) value = -value;
     items[n] = text + used;
-    lens[n] = tsi_duration_unit(f, i, value, codes[i], text + used,
+    lens[n] = tsi_duration_unit(f, i, value, codes[i], NULL, text + used,
                                 (int32_t)(sizeof text / sizeof(UChar)) - used);
     used += lens[n];
     n++;
@@ -4391,7 +4471,7 @@ TsString *ts_intl_duration_format(TsDurationFormat *f, double v0, double v1, dou
     UChar clock[128];
     int dropped = 0;
     int32_t clock_len =
-      tsi_duration_clock(f, v, from, negative && n == 0, &dropped, clock, 128);
+      tsi_duration_clock(f, v, from, negative && n == 0, &dropped, NULL, clock, 128);
     if (clock_len > 0) {
       // A run that dropped its leading unit joins the item before it with a
       // colon rather than through the list: `{ hoursDisplay: "auto" }` of five
@@ -4420,4 +4500,200 @@ TsString *ts_intl_duration_format(TsDurationFormat *f, double v0, double v1, dou
   int32_t out_len = ulistfmt_format(list, items, lens, n, out, 1152, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   return tsi_from_utf16(out, out_len);
+}
+
+/// `formatToParts(duration)`, which is the same walk with the pieces named.
+///
+/// Each item is formatted on its own and keeps the fields ICU reported inside
+/// it; the list is then formatted over the same items and its `element` spans
+/// say where each one landed. Laying the first over the second is what the
+/// number range does, and for the same reason: a list separator is text no
+/// item owns, and node leaves the `unit` key off exactly there.
+TsArray *ts_intl_duration_parts(TsDurationFormat *f, double v0, double v1, double v2,
+                                double v3, double v4, double v5, double v6, double v7,
+                                double v8, double v9, const TsElemOps *ops) {
+  double v[10] = { v0, v1, v2, v3, v4, v5, v6, v7, v8, v9 };
+  int written = 0;
+  for (int i = 0; i < 10; i++) {
+    if (isnan(v[i])) {
+      v[i] = 0;
+    } else {
+      written = 1;
+    }
+  }
+  if (!written) {
+    tsi_throw_named("TypeError", "Invalid duration format options");
+  }
+  int negative = 0;
+  int positive = 0;
+  for (int i = 0; i < 10; i++) {
+    if (v[i] < 0) negative = 1;
+    if (v[i] > 0) positive = 1;
+  }
+  if (negative && positive) {
+    tsi_throw_named("RangeError", "Invalid duration field value");
+  }
+  const char *codes = tsi_cstr(f->styles);
+  const char *shown = tsi_cstr(f->shown);
+  int from = 10;
+  int digital = tsi_duration_run(codes, &from);
+  UChar text[1024];
+  const UChar *items[11];
+  int32_t lens[11];
+  TsiDurSpans owned[11];
+  int32_t n = 0;
+  int32_t used = 0;
+  for (int i = 0; i < (digital ? from : 10); i++) {
+    double value = v[i] < 0 ? -v[i] : v[i];
+    if (value == 0 && shown[i] != 'w') continue;
+    if (n == 0 && negative) value = -value;
+    items[n] = text + used;
+    lens[n] = tsi_duration_unit(f, i, value, codes[i], &owned[n], text + used,
+                                (int32_t)(sizeof text / sizeof(UChar)) - used);
+    used += lens[n];
+    n++;
+  }
+  int joined = 0;
+  if (digital) {
+    UChar clock[128];
+    TsiDurSpans own;
+    int dropped = 0;
+    int32_t clock_len =
+      tsi_duration_clock(f, v, from, negative && n == 0, &dropped, &own, clock, 128);
+    if (clock_len > 0 && dropped && n > 0) {
+      // The colon-joined shape, where the run is part of the item before it.
+      TsiDurSpans *last = &owned[n - 1];
+      int32_t base = lens[n - 1];
+      if (last->count < 24) {
+        TsiDurPiece *p = &last->at[last->count++];
+        p->from = base;
+        p->to = base + 1;
+        p->type = "literal";
+        p->unit = -1;
+      }
+      text[used++] = ':';
+      memcpy(text + used, clock, sizeof(UChar) * (size_t)clock_len);
+      used += clock_len;
+      for (int32_t k = 0; k < own.count && last->count < 24; k++) {
+        TsiDurPiece *p = &last->at[last->count++];
+        *p = own.at[k];
+        p->from += base + 1;
+        p->to += base + 1;
+      }
+      lens[n - 1] = (int32_t)(text + used - items[n - 1]);
+      joined = 1;
+    } else if (clock_len > 0) {
+      memcpy(text + used, clock, sizeof(UChar) * (size_t)clock_len);
+      items[n] = text + used;
+      lens[n] = clock_len;
+      owned[n] = own;
+      used += clock_len;
+      n++;
+    }
+  }
+  (void)joined;
+  TsArray *out = ts_array_new(8, 0, ops);
+  if (n == 0) return out;
+  // One item is its own text, the list having nothing to put between.
+  UChar result[1152];
+  int32_t result_len = 0;
+  int32_t starts[11];
+  if (n == 1) {
+    memcpy(result, items[0], sizeof(UChar) * (size_t)lens[0]);
+    result_len = lens[0];
+    starts[0] = 0;
+  } else {
+    UErrorCode err = U_ZERO_ERROR;
+    UListFormatter *list = tsi_duration_list(f);
+    ulistfmt_formatStringsToResult(list, items, lens, n, f->list_result, &err);
+    const UFormattedValue *lv = ulistfmt_resultAsValue(f->list_result, &err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    const UChar *joined_text = ufmtval_getString(lv, &result_len, &err);
+    if (U_FAILURE(err) || !joined_text) tsi_icu_failed(err);
+    if (result_len > 1152) result_len = 1152;
+    memcpy(result, joined_text, sizeof(UChar) * (size_t)result_len);
+    for (int32_t i = 0; i < n; i++) starts[i] = -1;
+    UConstrainedFieldPosition *pos = ucfpos_open(&err);
+    ucfpos_constrainCategory(pos, UFIELD_CATEGORY_LIST, &err);
+    int32_t seen = 0;
+    while (U_SUCCESS(err) && ufmtval_nextPosition(lv, pos, &err) && seen < n) {
+      if (ucfpos_getField(pos, &err) != ULISTFMT_ELEMENT_FIELD) continue;
+      int32_t a = 0, b = 0;
+      ucfpos_getIndexes(pos, &a, &b, &err);
+      if (U_FAILURE(err)) break;
+      starts[seen++] = a;
+    }
+    if (pos) ucfpos_close(pos);
+  }
+  // The pieces, laid over the joined text. ICU reports a number's integer
+  // field as the whole of `1,500` and the group separator as a field inside
+  // it, so the innermost owner of a position is the part, which is what
+  // `tsi_span` and `tsi_owner` already answer.
+  TsiSpans spans;
+  tsi_spans_open(&spans);
+  for (int32_t i = 0; i < n; i++) {
+    if (starts[i] < 0) continue;
+    for (int32_t k = 0; k < owned[i].count; k++) {
+      tsi_span(&spans, owned[i].at[k].from + starts[i], owned[i].at[k].to + starts[i],
+               owned[i].at[k].type);
+    }
+  }
+  // Which unit each character belongs to, so the text between two fields of
+  // one item keeps that item's unit and the text between two items does not.
+  int32_t belongs[1152];
+  for (int32_t i = 0; i < result_len && i < 1152; i++) belongs[i] = -1;
+  for (int32_t i = 0; i < n; i++) {
+    if (starts[i] < 0) continue;
+    int32_t unit = -1;
+    for (int32_t k = 0; k < owned[i].count; k++) {
+      if (owned[i].at[k].unit >= 0) {
+        unit = owned[i].at[k].unit;
+        break;
+      }
+    }
+    for (int32_t c = starts[i]; c < starts[i] + lens[i] && c < result_len; c++) {
+      belongs[c] = unit;
+    }
+  }
+  // A run joined into the item before it keeps each half's own unit, so the
+  // per-piece answer wins over the item's wherever there is one.
+  for (int32_t i = 0; i < n; i++) {
+    if (starts[i] < 0) continue;
+    for (int32_t k = 0; k < owned[i].count; k++) {
+      // A piece that belongs to no unit takes the key off rather than
+      // inheriting the item's: the colon between two numbers of the digital
+      // run has none, as the list separator between two items has none.
+      for (int32_t c = owned[i].at[k].from + starts[i];
+           c < owned[i].at[k].to + starts[i] && c < result_len; c++) {
+        belongs[c] = owned[i].at[k].unit;
+      }
+    }
+  }
+  int32_t at = 0;
+  while (at < result_len) {
+    int32_t owner = tsi_owner(&spans, at);
+    // A run stops where its owner changes and, for the text no field covers,
+    // where the unit does: that is what separates the `, ` between two items
+    // from the space inside one.
+    int32_t stop = at + 1;
+    while (stop < result_len && tsi_owner(&spans, stop) == owner
+           && belongs[stop] == belongs[at]) {
+      stop++;
+    }
+    TsRecIntlRelativePart *r = ts_alloc((int64_t)sizeof(TsRecIntlRelativePart));
+    r->type = ts_str_new_lit(owner < 0 ? "literal" : spans.at[owner].type);
+    r->value = tsi_from_utf16(result + at, stop - at);
+    r->present = TSI_REL_HAS_TYPE | TSI_REL_HAS_VALUE;
+    if (belongs[at] >= 0) {
+      r->unit = ts_str_new_lit(TSI_DUR_UNITS[belongs[at]]);
+      r->present |= TSI_REL_HAS_UNIT;
+    } else {
+      r->unit = NULL;
+    }
+    void *p = r;
+    memcpy(ts_array_push_slot(out), &p, 8);
+    at = stop;
+  }
+  tsi_spans_close(&spans);
+  return out;
 }

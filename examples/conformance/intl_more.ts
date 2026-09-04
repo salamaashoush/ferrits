@@ -108,6 +108,14 @@ for (const d of durations) {
   console.log("dur f0", new Intl.DurationFormat("en-US", { style: "digital", fractionalDigits: 0 }).format(d));
   console.log("dur ha", new Intl.DurationFormat("en-US", { style: "digital", hoursDisplay: "auto" }).format(d));
 }
+// The pieces, which carry the unit each belongs to. The text the list put
+// between two of them belongs to neither and has no `unit` key at all, and
+// nor does the colon between two numbers of the digital run.
+for (const d of durations) {
+  console.log("dp l  ", JSON.stringify(new Intl.DurationFormat("en-US", { style: "long" }).formatToParts(d)));
+  console.log("dp d  ", JSON.stringify(new Intl.DurationFormat("de-DE", { style: "digital" }).formatToParts(d)));
+  console.log("dp k  ", JSON.stringify(new Intl.DurationFormat("en-US", { style: "long" }).formatToParts(d).map((p) => p.unit)));
+}
 console.log("dur ro", JSON.stringify(new Intl.DurationFormat("en-US").resolvedOptions()));
 console.log("dur ro", JSON.stringify(new Intl.DurationFormat("de-DE", { style: "digital" }).resolvedOptions()));
 console.log("dur ro", JSON.stringify(new Intl.DurationFormat("en-US-u-nu-arab", { hours: "2-digit", minutes: "2-digit" }).resolvedOptions()));

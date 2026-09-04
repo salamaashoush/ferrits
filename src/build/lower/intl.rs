@@ -1801,6 +1801,13 @@ const DURATION_STYLE_NAMES: &[&str] = &["long", "short", "narrow", "digital"];
 /// be written at the call: what it asks is that its *type* name the fields,
 /// which an object literal, a `const` bound to one and a parameter all do.
 pub fn duration_format<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let args = duration_values(b, &cx)?;
+    let rv = b.rt_call("ts_intl_duration_format", args, Ty::Str, Repr::F64);
+    Ok((rv, Ty::Str, Repr::F64))
+}
+
+/// The receiver and the ten fields, which both members take.
+fn duration_values<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Vec<Operand>> {
     let recv = cx.recv.clone().expect("a receiver, the member being on the prototype");
     let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.call.span, "`format` takes the duration to write");
@@ -1837,6 +1844,19 @@ pub fn duration_format<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
     }
     let mut args = vec![recv];
     args.extend(values);
-    let rv = b.rt_call("ts_intl_duration_format", args, Ty::Str, Repr::F64);
-    Ok((rv, Ty::Str, Repr::F64))
+    Ok(args)
+}
+
+/// The same duration in pieces, which is the same ten doubles and the record's
+/// counting pair beside them.
+pub fn duration_parts<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let out = cx.ty.clone();
+    let Ty::Array(part) = out.inner() else {
+        return err(b.file, cx.call.span, "`formatToParts` answers a list of parts");
+    };
+    let ops = Operand::Const(Const::ElemOps((**part).clone()));
+    let mut args = duration_values(b, &cx)?;
+    args.push(ops);
+    let rv = b.rt_call("ts_intl_duration_parts", args, out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
 }
