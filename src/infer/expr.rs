@@ -2807,7 +2807,12 @@ impl<'a> Infer<'a> {
         // sense that the table cannot have it: a name the table already has is
         // not registered as an extension at all.
         if let Some(key) = self.ext_property_for(&obj, prop, false) {
-            return self.a.fns.get(&key).map(|s| s.ret.clone()).unwrap_or(Ty::Error);
+            return self
+                .a
+                .fns
+                .get(&key)
+                .map(super::extend::accessor_result)
+                .unwrap_or(Ty::Error);
         }
         if let Some(m) = crate::api::property_on(obj.inner(), prop) {
             if let Some(why) = m.lower.unbuilt(m.surface, m.name) {

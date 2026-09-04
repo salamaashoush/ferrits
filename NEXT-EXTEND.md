@@ -772,17 +772,43 @@ A *stored* property is still impossible and always will be: the layout is
 fixed. Swift's rule in its own words is a computed property and never a stored
 one, and that is now exactly the line here.
 
+### The optional property and the coroutine accessor, built
+
+Both were refused here with a reason, and both reasons were wrong. They are
+written out because the *shape* of being wrong is the useful part: each argued
+from a mechanism this compiler has rather than from what the program means.
+
+**An optional computed property.** The refusal said "whether the getter answers
+is not something a layout records here", which is true and beside the point: a
+computed property has no slot, so nothing ever asks a layout. `p?: T` is a fact
+about the type and `tsc` means by it what it means everywhere, `T | undefined`,
+which is what the getter answers and what narrowing then takes apart.
+`merge_global_optional.ts` reads `xs.last` as a `number | undefined` and
+`empty.last` as `undefined`.
+
+**An accessor that is a coroutine.** The refusal said "a property read is not a
+call a program can await", which had it backwards: reading the property *is*
+the call that makes the promise, and `await x.p` is how a program waits for one.
+The declaration says `Promise<T>`, the body answers a `T`, and it is the same
+`unwrap_async` a method's body goes through. A generator body is the same shape
+and works too.
+
+**The write half stays refused, and that one is about what an assignment is.**
+`x.p = v` is a statement and answers nothing, so a promise a setter made would
+have nowhere to go and nothing could wait for it.
+`merge_global_async_setter.ts` pins it.
+
+What the read of one is worth is not what its signature says, an `async`
+getter's body answering a `T` where the read gives a `Promise<T>`, so
+`extend::accessor_result` is the one function that says which and both the
+checker and the builder read it. Two answers there would be a value read at the
+wrong type.
+
 ### What a program still cannot add
 
 An augmentation that **adds an export**, and a namespace carrying a value. Both
 are refused because node and bun refuse them too, which makes them
 compatibility answers rather than gaps.
-
-An **optional** computed property. A property that is computed is a call, and
-whether the getter answers is not something a layout records.
-
-An **accessor that is a coroutine**, because a property read is not a call a
-program can await.
 
 One laxness rather than a refusal, and it goes the other way: `tsc` types
 `this` on `Number` as the wrapper object and this compiler has no wrapper type,
@@ -845,10 +871,12 @@ database the program did not create, a connection whose name leaves
 what it had before, which is names from the token walk where it can read them
 and node's record where it cannot.
 
-**Item 2 is built and three things about it are deliberate refusals**, each
-named where a program hits it: an optional computed property, an accessor that
-is a coroutine, and an augmentation that adds an export. The first two are
-gaps somebody could close; the third is node's answer and should stay.
+**Item 2 is built and one thing about it is a deliberate refusal**: an
+augmentation that adds an export, which is node's own answer and should stay.
+The two that were gaps are closed, an optional computed property and a
+coroutine accessor, and the section above says why both reasons for refusing
+them were wrong. A coroutine *setter* is refused and is not a gap: an
+assignment is a statement and has nowhere to put a promise.
 
 **One laxness in item 2 goes the other way.** `tsc` types `this` on `Number` as
 the wrapper object and this compiler has no wrapper type, so `this * 2` inside

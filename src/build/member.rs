@@ -412,9 +412,12 @@ impl<'a> Builder<'a> {
             let (rv, _, _) =
                 self.convert(RValue::Use(o.clone()), base.clone(), _or, &base, Repr::F64);
             let recv = self.materialise(rv, base.clone(), Repr::F64);
-            let rv =
-                self.user_call(sig.ll_name.clone(), vec![recv], sig.ret.clone(), sig.ret_repr);
-            return Ok((rv, sig.ret.clone(), sig.ret_repr));
+            // What the read is worth rather than what the body answers: an
+            // `async` getter's body answers a `T` and reading it gives a
+            // `Promise<T>`. The checker reads it through the same function.
+            let out = crate::infer::extend::accessor_result(&sig);
+            let rv = self.user_call(sig.ll_name.clone(), vec![recv], out.clone(), sig.ret_repr);
+            return Ok((rv, out, sig.ret_repr));
         }
         if let Some(m) = crate::api::property_on(&base, prop) {
             let what = (m.surface, m.name);
