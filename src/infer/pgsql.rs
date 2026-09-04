@@ -121,6 +121,33 @@ impl<'a> Infer<'a> {
                 w.visit_statement(st);
             }
         }
+        // The second schema source, and for postgres it is the one that
+        // matters: a program here connects to a server it did not make, so
+        // most of them have no `CREATE TABLE` in their source at all and get
+        // nothing from the walk below.
+        //
+        // **Naming one makes it the schema**, exactly as `src/infer/sql.rs`
+        // has it for sqlite: the program's own `exec` is then setup code and
+        // contributes nothing to the catalogue, though it is still parsed.
+        // Merging the two would make a schema file that mirrors the setup
+        // code, which is what one usually is, into a table declared twice.
+        //
+        // Two keys and not one, because a schema is written in a dialect and
+        // a `CREATE TABLE` in sqlite's fed to postgres's parser is a compile
+        // error about a program that runs.
+        let file = self.graph.config.postgres_schema.clone();
+        let named = file.is_some();
+        if let Some(path) = file {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                // The whole file at once, so a statement is checked in the
+                // context of the ones before it and the offsets are the
+                // file's own. There is no source to map back to, so what a
+                // reader is shown is the path and postgres's own words.
+                if let Some(tree) = self.pg_parse_file(&path, &text) {
+                    self.pg_catalog.apply(&tree);
+                }
+            }
+        }
         // Every statement parsed once, the syntax reported as it goes, and
         // every `CREATE TABLE` applied. The catalogue has to be whole before
         // the first `prepare` is resolved, for the reason `check_sql` runs
@@ -140,8 +167,8 @@ impl<'a> Infer<'a> {
             };
             let Some(tree) = self.pg_parse(c.file, &c.text, c.at, &parts) else { continue };
             match c.member.as_str() {
-                "exec" if !c.guarded => self.pg_catalog.apply(&tree),
-                "exec" => {}
+                "exec" if named || c.guarded => {}
+                "exec" => self.pg_catalog.apply(&tree),
                 _ => prepares.push((c, parts, tree)),
             }
         }
@@ -152,6 +179,29 @@ impl<'a> Infer<'a> {
             let cols = self.pg_resolve(c.file, &tree, c.at, &parts);
             if let Some(cols) = cols {
                 self.a.pg_rows.insert((c.file, c.call.start), cols);
+            }
+        }
+    }
+
+    /// A schema file parsed on its own, with postgres's complaint reported
+    /// against the file rather than against any program text.
+    ///
+    /// A `.sql` is not a unit and has no `FileId`, so the message carries the
+    /// path and the position, which is where a reader has to look anyway.
+    fn pg_parse_file(&mut self, at: &std::path::Path, text: &str) -> Option<serde_json::Value> {
+        if self.pg.is_none() {
+            self.pg = Some(pgcheck::Parser::open());
+        }
+        let Some(Some(p)) = self.pg.as_mut() else { return None };
+        match p.parse(text) {
+            Ok(tree) => serde_json::from_str(&tree).ok(),
+            Err(e) => {
+                let (line, col) = at_line(text, e.cursor);
+                self.err(
+                    Span::new(0, 0),
+                    format!("{}:{line}:{col}: postgres: {}", at.display(), e.message),
+                );
+                None
             }
         }
     }
@@ -298,6 +348,26 @@ impl<'a> Infer<'a> {
             .max(1);
         Some(Span::new(u32::try_from(start).ok()?, u32::try_from(start + len).ok()?))
     }
+}
+
+/// Postgres's one-based character position as a line and a column, which is
+/// what a file with no `FileId` has to say instead of a span.
+fn at_line(text: &str, cursor: usize) -> (usize, usize) {
+    let Some(at) = cursor.checked_sub(1) else { return (1, 1) };
+    let mut line = 1;
+    let mut col = 1;
+    for (i, ch) in text.chars().enumerate() {
+        if i == at {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
 }
 
 /// Every postgres connection a file opens and every statement written on one.

@@ -1,0 +1,12 @@
+# What this compiler is told about a program that its own source cannot say.
+#
+# A file of this project's own rather than a key in `tsconfig.json`, which
+# stays TypeScript's: `src/config.rs` says why, and the short version is that a
+# surface this project invented goes under a name it owns.
+
+[sql]
+# The schema a postgres program is checked against, for a server it connects to
+# rather than creates. Naming this says it *is* the schema: the program's own
+# `CREATE TABLE` is then setup code and is read past, exactly as an `INSERT`
+# already is, and the two are never merged.
+postgres = "./schema.sql"

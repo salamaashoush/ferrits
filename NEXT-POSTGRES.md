@@ -788,13 +788,78 @@ the digits postgres printed. An array of anything is a `string` too, and that
 one is load-bearing: reading `integer[]` as a number is the one way this
 mapping could have gone wrong.
 
-### What the slice does not have, in the order it is worth having
+## The second schema source, built, and it is not in `tsconfig.json`
 
-**The second schema source**, which is a `.sql` file named in `tsconfig.json`.
-The binder is the whole of the machinery and the catalogue is the one input it
-has; a program pointed at a database it did not create gets nothing today and
-would get everything from one line of configuration. `NEXT-EXTEND.md`'s
-"What is left" has the same item for sqlite and it is one reader for both.
+**`tsllvm.toml`, the first one at or above the entry, names the schema a
+program is checked against.** `src/config.rs` is the reader,
+`examples/sql/schema/` is a whole program using it, and
+`examples/sql/refused/badconfig/` is what pins a misspelled key.
+
+    [sql]
+    postgres = "./schema.sql"
+
+That is the line that matters most in this whole area, because a postgres
+program *normally* has no `CREATE TABLE` in it at all: the server is older than
+the source and was made by somebody else. Such a program got nothing from the
+binder and now gets all of it. `examples/sql/schema/main.ts` has not one
+`CREATE` in it and reads a `SELECT *` as a laid-out record with a narrowed cell
+per column.
+
+### A file of this project's own, which reverses what this file said
+
+`NEXT-EXTEND.md` designed a `"tsllvm"` key beside `compilerOptions`, and it
+measured the right thing: `tsc` 7.0.2 takes one and exits 0 with nothing to
+say. That says the key is *possible*. It was never ours. `CLAUDE.md`'s rule for
+module names is the same question one level up, and it answers it the other
+way: a surface this project invented goes under a name it owns, because
+claiming one in somebody else's namespace shadows whatever they put there next.
+
+Two things follow from the file rather than the key. JSON has no comments, and
+every key here is one whose *reason* matters more than its value: naming a
+schema file is an assertion about a database this compiler cannot see. And the
+keys accumulate, `NEXT-ICU.md`'s `--icu` slice and this file's own rejected
+compile-time connection string both being candidates, so a growing object
+inside somebody else's file gets worse with each one.
+
+**The `toml` crate is free.** Measured by adding it as a direct dependency and
+re-resolving: 577 crates before, 577 after, because `aube` and `aube-settings`
+already bring it. Writing a TOML subset by hand was the other option and is the
+wrong one: a reader that accepts what TOML rejects is a divergence in a file
+format, and a divergence is a bug here.
+
+**There is no `extends` chain.** `tsconfig.json` has one because its ecosystem
+layers presets over each other and nothing layers this. The walk goes up from
+the entry to the first `tsllvm.toml` and stops, and paths in it are relative to
+the file that named them, which is the only reading that survives the file
+being moved.
+
+**Every key is named in `KEYS`**, so a misspelling is an error naming it and
+what it takes instead. A config that decides whether a program's SQL is checked
+at all is the last place to accept a key and quietly ignore it.
+
+### Naming one makes it the schema, and the two are never merged
+
+The program's own `CREATE TABLE` is then setup code and is read past, exactly
+as an `INSERT` already is. That is a rule rather than a merge, and the reason
+is the one this whole area keeps meeting: a schema file usually mirrors the
+setup code, so merging them declares every table twice, which for sqlite is
+`table t already exists` reported as the program's own error. A compile error
+about a program that runs is the one failure worth any amount of rule-writing
+to avoid.
+
+The same key exists for sqlite, `[sql] sqlite`, and two keys rather than one is
+not tidiness: a schema is written in a dialect, and a `CREATE TABLE` in
+sqlite's fed to postgres's parser is that same compile error again.
+
+For sqlite the file also changes *which* databases are checked. Without one the
+schema is the program's own, so only `new DatabaseSync(":memory:")` with a name
+that never escapes qualifies; with one the schema does not come from the source
+at all, so a `CREATE TABLE` the pass cannot see cannot make the catalogue
+wrong, and a database on disk is checked like any other. `deserialize` and
+`loadExtension` still take one out, because both are the program saying the
+database is something else entirely.
+
+### What the slice does not have, in the order it is worth having
 
 **The rest of bun's `sql`**: `.values()` for rows as arrays, `sql.file`, and
 `LISTEN`/`NOTIFY`. `sql.unsafe(text, params)` is `db.prepare(text)` and is

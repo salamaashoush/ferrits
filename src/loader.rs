@@ -211,6 +211,10 @@ pub struct Graph<'a> {
     pub wasm: Vec<crate::wasm::Instance>,
     /// Every `.node` addon it names, in the order their registration runs in.
     pub addons: Vec<Addon>,
+    /// What `tsllvm.toml` said, if the program has one. Read here rather than
+    /// in `infer` because the loader is what has the entry's path, and the
+    /// file it names is one more thing a compilation depends on.
+    pub config: crate::config::Config,
     pub timing: Timing,
 }
 
@@ -784,11 +788,24 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     };
 
     let entry = absolute(entry);
+    // What this compiler was told about the program, which is a file of this
+    // project's own rather than a key in `tsconfig.json`; `src/config.rs` says
+    // why. Read before the entry so that a config error is the first thing a
+    // program hears, and so that the graph carries it whichever way the load
+    // goes.
+    let (config, said) = crate::config::Config::find(&entry);
     // The global type packages before the entry, so that what they declare is
     // in scope for every file: `declare_types` files a global script's names
     // as it reads it, and the order a unit is added in is the order that runs.
     for t in tsconfig_types(&entry) {
         l.add(&t, None);
+    }
+    // Against the entry, at its first character, because a `tsllvm.toml` is not
+    // a unit and has no `FileId` of its own. The message carries the file and
+    // the key it is about, which is where a reader has to look anyway.
+    let entry_id = l.units.len() as FileId;
+    for msg in said {
+        l.errors.push(Error { file: entry_id, span: Span::new(0, 0), msg });
     }
     if l.add(&entry, None).is_none() {
         return (
@@ -798,6 +815,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
+                config: crate::config::Config::default(),
                 timing: l.timing,
             },
             l.errors,
@@ -873,6 +891,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
+                config: crate::config::Config::default(),
                 timing: l.timing,
             },
             l.errors,
@@ -889,6 +908,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 cycle,
                 wasm: l.wasm,
                 addons: l.addons,
+                config,
                 timing: l.timing,
             },
             Vec::new(),
@@ -900,6 +920,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
+                config,
                 timing: l.timing,
             },
             vec![e],

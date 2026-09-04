@@ -26,8 +26,12 @@ pass=0 fail=0
 # the file: without it a gap is a thing somebody remembers, and with it the
 # refusal is pinned to its message and both directions fail. A refusal that
 # stops firing is a line to delete rather than a silent pass.
-for f in examples/sql/refused/*.ts; do
-  base=$(basename "$f" .ts)
+for f in examples/sql/refused/*.ts examples/sql/refused/*/main.ts; do
+  # The directory where one carries a `tsllvm.toml` of its own, which is the
+  # only way to hold a configuration error to its message: a config applies to
+  # every program at or below it, so a bad one needs a directory nobody else
+  # compiles from.
+  base=$(basename "$(dirname "$f")")/$(basename "$f" .ts)
   want=$(sed -n 's|^// tsllvm-refuses: ||p' "$f" | head -1)
   if [ -z "$want" ]; then
     echo "FAIL  $base: no \`// tsllvm-refuses:\` line, so it pins nothing"
@@ -52,7 +56,7 @@ done
 # The other direction, and the one that matters more: the example that uses
 # every member of this surface has to stay clean. A checker that refused
 # everything would pass the loop above.
-for f in examples/sql/*.ts; do
+for f in examples/sql/*.ts examples/sql/schema/*.ts; do
   base=$(basename "$f" .ts)
   if ! out=$("$TSLLVM" check "$f" 2>&1); then
     echo "FAIL  $base: does not compile"

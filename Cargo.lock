@@ -5001,6 +5001,7 @@ dependencies = [
  "serde_json",
  "sqlcheck",
  "tokio",
+ "toml",
 ]
 
 [[package]]
