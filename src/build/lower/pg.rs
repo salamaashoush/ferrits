@@ -406,6 +406,53 @@ pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
 }
 
+/// `db.file(path)`: a `.sql` file, read while compiling and run as a statement.
+///
+/// bun reads it at run time and this does not, which is a divergence worth
+/// stating rather than hiding. `sql` is bun's name and not node's, so nothing
+/// obliges this to match it; what decides is that a statement read at run time
+/// is a file that has to be deployed beside the binary, is checked by nobody,
+/// and can differ from the one the program was compiled against. Read here it
+/// travels inside the executable, `src/infer/pgsql.rs` holds it against
+/// postgres's own parser, and a `CREATE TABLE` in it is a table the binder
+/// knows about.
+///
+/// So the path is written at the call, exactly as `copy`'s table name is, and
+/// it is resolved against the source file that wrote it rather than against
+/// wherever the program happens to run.
+pub fn file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`file` needs the path of a `.sql` file");
+    };
+    let path = written_literal(b, cx.call.arguments.first(), cx.span, "a path")?;
+    let _ = e;
+    let at = b.graph.unit(b.file).path.parent().map(|d| d.join(&path));
+    let Some(at) = at else {
+        return err(b.file, cx.span, format!("`{path}` has nowhere to be relative to"));
+    };
+    let text = match std::fs::read_to_string(&at) {
+        Ok(t) => t,
+        Err(e) => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`{path}` could not be read: {e}. It is read while compiling, so it \
+                         has to be there now rather than when the program runs"),
+            )
+        }
+    };
+    let sql = Operand::Const(Const::Str(b.intern(&text)));
+    let pool = matches!(cx.recv_ty.inner(), Ty::Sql);
+    if pool {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &recv, cx.span)?;
+    }
+    let helper = if pool { "ts_pg_pool_simple" } else { "ts_pg_simple" };
+    let call = b.rt_call(helper, vec![recv, sql], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
 /// `db.copy(table, columns, rows)`.
 ///
 /// The statement is built here out of a table name and a column list the
@@ -1312,6 +1359,63 @@ pub fn get<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
     b.start(join);
     Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
+}
+
+/// `stmt.values()`: each row as a tuple, read positionally.
+///
+/// Simpler than `all` rather than harder, and the reason is worth a line. A
+/// record's fields are stored alphabetically so that two object literals
+/// written in different orders share one layout, so `read_row` has to map
+/// column *i* to the slot the sorted name list gives it. A tuple is positional
+/// by construction, so column *i* is position *i* and there is no map at all.
+pub fn values<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (stmt, _) = stmt_of(b, &cx)?;
+    let ty = cx.ty.clone();
+    let Ty::Array(elem) = ty.inner().clone() else {
+        return err(b.file, cx.span, "`values` answers rows");
+    };
+    let Ty::Tuple(parts) = elem.inner().clone() else {
+        return err(b.file, cx.span, "`values` answers a tuple per row");
+    };
+    let Some(&tshape) = b.a.tuple_shape.get(&parts) else {
+        return err(b.file, cx.span, "this tuple type has no layout");
+    };
+    let rows = b.into_temp(
+        RValue::Array { elem: (*elem).clone(), elem_repr: Repr::F64, items: Vec::new() },
+        ty.clone(),
+        Repr::F64,
+    );
+    bind_all(b, &cx, &stmt)?;
+
+    let head = b.fresh();
+    let body = b.fresh();
+    let done = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let cond = b.rt_call("ts_pg_step", vec![stmt.clone()], Ty::Bool, Repr::Int);
+    let cond = b.into_temp(cond, Ty::Bool, Repr::Int);
+    b.terminate(Term::If { cond, then: body, else_: done });
+
+    b.start(body);
+    let mut items = Vec::with_capacity(parts.len());
+    for (i, want) in parts.iter().enumerate() {
+        let at = Operand::Const(Const::F64((i as f64).to_bits()));
+        items.push(read_field(b, &stmt, at, want)?);
+    }
+    let value = b.into_temp(
+        RValue::Tuple { shape: tshape, items },
+        (*elem).clone(),
+        Repr::F64,
+    );
+    let slot = b.slot_temp((*elem).clone(), Repr::F64, &rows);
+    let call = b.rt_call("ts_array_push_slot", vec![rows.clone()], (*elem).clone(), Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(slot), call));
+    b.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
+    b.terminate(Term::Goto(head));
+
+    b.start(done);
+    Ok((RValue::Use(rows), ty, Repr::F64))
 }
 
 pub fn all<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

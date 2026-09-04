@@ -877,10 +877,27 @@ database is something else entirely.
 
 ### What the slice does not have, in the order it is worth having
 
-**The rest of bun's `sql`**: `.values()` for rows as arrays, `sql.file`, and
-`LISTEN`/`NOTIFY`. `sql.unsafe(text, params)` is `db.prepare(text)` and is
-already there under its own name: `prepare` takes a string built at run time
-and answers node's record for it, which is what `unsafe` means.
+**`LISTEN` and `NOTIFY`**, which is what is left of bun's `sql`. `NOTIFY` is
+an `exec` already; `LISTEN` is the one that needs the loop, a connection of its
+own and a callback the runtime calls.
+
+`.values()` and `db.file` are built. `.values()` answers each row as a *tuple*,
+so position 0 is a number and position 1 a string and neither needs narrowing;
+it is a member with its own result type and not bun's `setReturnArrays` mode,
+for the reason that mode is still rejected below. A statement whose column list
+nothing could read has no arity to make one from and is refused by name.
+
+`db.file(path)` reads its `.sql` **while compiling**, which is where it
+diverges from bun's and the divergence is the point: read here it travels
+inside the binary rather than beside it, postgres's own parser checks it, and a
+`CREATE TABLE` in it is a table the binder knows about. `sql` is bun's name
+rather than node's, so nothing obliges this to match it. The cost is that the
+file has to exist at compile time, and a program is told so where it wrote the
+name.
+
+`sql.unsafe(text, params)` is `db.prepare(text)` and is already there under its
+own name: `prepare` takes a string built at run time and answers node's record
+for it, which is what `unsafe` means.
 
 **Richer decoding.** A `numeric`, a `timestamptz`, a `uuid`, a `json` and an
 array all arrive as the text postgres printed, which is exact and lossless, and

@@ -356,6 +356,55 @@ fn many_rows(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Array(Box::new(row_ty(r.recv()))))
 }
 
+/// What `values` answers: each row as a tuple, in the order the statement
+/// names its columns.
+///
+/// A tuple and not an array, which is the whole of what this member is for: an
+/// array would be one element type over every column, so a `SELECT id, name`
+/// would read back as `(number | string)[]` and every use of it would need
+/// narrowing. A tuple says which position is which type, so `row[0] + 1` and
+/// `row[1].toUpperCase()` are both ordinary.
+///
+/// bun spells this as a *mode*, `setReturnArrays`, and that is what
+/// `NEXT-POSTGRES.md` rejected and still rejects: what a statement answers is
+/// its type here, settled where it was prepared, and a call cannot change one
+/// a program is already compiled against. A member with its own result type
+/// changes nothing about the statement.
+fn values_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let row = row_ty(r.recv());
+    let Ty::Shape(idx) = row.inner() else {
+        // Written as one piece rather than with continuations, because a
+        // trailing backslash in a Rust string does not survive being edited
+        // through a heredoc: `NEXT-POSTGRES.md` records `runMany`'s refusal
+        // printing forty spaces in the middle of itself for exactly this,
+        // and this line did it again before it was read back.
+        return Err(concat!(
+            "`values` answers each row as a tuple, so it needs the column list: ",
+            "this statement's could not be read, and what it answers is the hash ",
+            "table `all` gives. A `SELECT` with its columns written out has one, ",
+            "and so does any statement resolved against a schema"
+        )
+        .to_string());
+    };
+    let idx = *idx;
+    // The layout's *enumeration* order, which is the order the statement names
+    // its columns; the field order is alphabetical so two literals written
+    // differently share one set of offsets. A tuple is positional, so it is
+    // the first of the two that it has to follow.
+    let keys = r.keys_of(idx);
+    let fields = r.fields_of(idx);
+    let parts: Vec<Ty> = keys
+        .iter()
+        .map(|k| {
+            fields.iter().find(|f| &f.name == k).map_or(Ty::Unknown, |f| f.ty.clone())
+        })
+        .collect();
+    if parts.is_empty() {
+        return Err("`values` needs a statement that answers columns".to_string());
+    }
+    Ok(Ty::Array(Box::new(Ty::Tuple(parts))))
+}
+
 /// What `run` answers, which is the count postgres puts in its
 /// `CommandComplete` and nothing else: there is no `lastInsertRowid` here
 /// because postgres has no rowid and `RETURNING` is what a program writes
@@ -387,6 +436,12 @@ members! {
         // simple-query path would take several statements at once; this is the
         // extended one, so it is one statement and one round trip.
         fn exec(Str) -> Void = Lower::Custom(crate::build::lower::pg::exec);
+        // A `.sql` file run as a statement, which is bun's `sql.file` and is
+        // read *while compiling* rather than at run time. `src/build/lower/pg.rs`
+        // says why, and the short version is that a schema read at run time is
+        // a file that has to be deployed beside the binary and is checked by
+        // nobody.
+        fn file(Str) -> Void = Lower::Custom(crate::build::lower::pg::file);
         // The body inside a transaction, committed where it returns and
         // rolled back where it throws, which is bun's own shape. The callback
         // takes one of the pool's connections and holds it for the whole body,
@@ -426,6 +481,7 @@ members! {
         fn prepare(Str) -> _ from prepared =
             Lower::Custom(crate::build::lower::pg::prepare);
         fn exec(Str) -> Void = Lower::Custom(crate::build::lower::pg::exec);
+        fn file(Str) -> Void = Lower::Custom(crate::build::lower::pg::file);
         rest copy() -> _ from copied = Lower::Custom(crate::build::lower::pg::copy);
         // Declared and not built. A `BEGIN` inside a transaction is not a
         // second transaction in postgres; what bun answers for one is a
@@ -455,6 +511,12 @@ members! {
             Lower::Custom(crate::build::lower::pg::run_many);
         rest get() -> _ from one_row = Lower::Custom(crate::build::lower::pg::get);
         rest all() -> _ from many_rows = Lower::Custom(crate::build::lower::pg::all);
+        // The same rows read positionally: a tuple per row rather than a
+        // record, so a program that wants the columns and not their names
+        // pays for neither. bun writes this as a mode and that is what this
+        // surface will not have; `values_ty` says why.
+        rest values() -> _ from values_ty =
+            Lower::Custom(crate::build::lower::pg::values);
         fn close() -> Void = Lower::Rt("ts_pg_stmt_close", &[Recv]);
     }
 }

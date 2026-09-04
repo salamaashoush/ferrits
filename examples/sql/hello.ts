@@ -139,6 +139,16 @@ const bulk: [number, string, number, string | null][] = [
 console.log(db.copy("people", ["id", "name", "score", "note"], bulk));
 console.log(db.prepare("SELECT count(*) AS n FROM people").get());
 
+// The same rows read positionally: a tuple per row rather than a record, so a
+// program that wants the columns and not their names pays for neither. It is a
+// member with its own result type rather than bun's `setReturnArrays` mode,
+// because what a statement answers is its *type* here and a call cannot change
+// one a program is already compiled against. Position 0 is a number and
+// position 1 a string, so neither needs narrowing.
+for (const row of db.prepare("SELECT id, name FROM people ORDER BY id").values()) {
+  console.log(row[0] + 1000, row[1].toUpperCase());
+}
+
 // A transaction, committed where the body returns and rolled back where it
 // throws. The rollback is a landing pad of the lowering's own, which is why
 // this is a member rather than three `exec`s somebody remembers to write: a

@@ -35,6 +35,11 @@ struct PgCall {
     /// resolved against it.
     member: String,
     text: String,
+    /// Where the text came from, where that is not the program's own source:
+    /// `db.file("./schema.sql")` is read while compiling, so a complaint about
+    /// it names the file and the line rather than a span in a `.ts` that does
+    /// not hold it.
+    from_file: Option<std::path::PathBuf>,
     /// Whether it was written inside a `try`, which takes a `CREATE TABLE` out
     /// of the catalogue for the reason `IF NOT EXISTS` is out of it: both are
     /// how a program says the table may already be there and may not be the
@@ -53,6 +58,11 @@ struct PgCall {
 struct PgFound {
     conns: HashSet<SymbolId>,
     calls: Vec<PgCall>,
+    /// A `db.file(...)` whose file is not there, reported where it was
+    /// written. It is read while compiling, so it has to be there now rather
+    /// than when the program runs, and a program told that early is a program
+    /// that does not ship without it.
+    missing: Vec<(FileId, Span, String)>,
 }
 
 /// The names this file can write a postgres pool under.
@@ -114,6 +124,7 @@ impl<'a> Infer<'a> {
                 sem: &unit.semantic,
                 direct,
                 namespaces,
+                dir: unit.path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
                 guarded: 0,
                 out: &mut found,
             };
@@ -147,6 +158,18 @@ impl<'a> Infer<'a> {
                 self.pg_catalog.apply(&tree);
             }
         }
+        for (file, at, why) in std::mem::take(&mut found.missing) {
+            let was = self.file;
+            self.file = file;
+            self.err(
+                at,
+                format!(
+                    "`{why}`. A `.sql` a program names is read while compiling, so it has \
+                     to be there now rather than when the program runs"
+                ),
+            );
+            self.file = was;
+        }
         // Every statement parsed once, the syntax reported as it goes, and
         // every `CREATE TABLE` applied. The catalogue has to be whole before
         // the first `prepare` is resolved, for the reason `check_sql` runs
@@ -164,7 +187,14 @@ impl<'a> Infer<'a> {
                 Some(off) => vec![(0usize, c.at.start + u32::try_from(off).unwrap_or(0))],
                 None => Vec::new(),
             };
-            let Some(tree) = self.pg_parse(c.file, &c.text, c.at, &parts) else { continue };
+            // A `.sql` the program named is parsed as one, so its complaint
+            // carries the path and the line rather than a span in a `.ts`
+            // that does not hold the text.
+            let tree = match &c.from_file {
+                Some(at) => self.pg_parse_file(&at.clone(), &c.text),
+                None => self.pg_parse(c.file, &c.text, c.at, &parts),
+            };
+            let Some(tree) = tree else { continue };
             match c.member.as_str() {
                 "exec" if named || c.guarded => {}
                 "exec" => self.pg_catalog.apply(&tree),
@@ -377,6 +407,10 @@ struct PgWalk<'x, 'a> {
     /// What this file imported `SQL` as, and what it imported the module as.
     direct: Vec<String>,
     namespaces: Vec<String>,
+    /// The directory this file is in, which is what a `db.file(...)` path is
+    /// relative to: the source that wrote it, rather than wherever the program
+    /// happens to run.
+    dir: std::path::PathBuf,
     /// How many `try` blocks this is inside.
     guarded: u32,
     out: &'x mut PgFound,
@@ -442,10 +476,35 @@ impl<'a> Visit<'a> for PgWalk<'_, 'a> {
                             file: self.file,
                             member: m.property.name.as_str().to_string(),
                             text,
+                            from_file: None,
                             guarded: self.guarded > 0,
                             at,
                             call: c.span,
                         });
+                    }
+                }
+                // `db.file("./schema.sql")`, whose statements are the file's
+                // and are read here for the same reason the lowering reads
+                // them: a statement read while compiling is one this can check
+                // and one the binder can resolve against.
+                if known && m.property.name == "file" {
+                    let arg = c.arguments.first().and_then(|a| a.as_expression());
+                    if let Some((rel, at)) = arg.and_then(written_pg) {
+                        let path = self.dir.join(&rel);
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => self.out.calls.push(PgCall {
+                                file: self.file,
+                                member: "exec".to_string(),
+                                text,
+                                from_file: Some(path),
+                                guarded: self.guarded > 0,
+                                at,
+                                call: c.span,
+                            }),
+                            Err(e) => {
+                                self.out.missing.push((self.file, at, format!("{rel}: {e}")));
+                            }
+                        }
                     }
                 }
             }
