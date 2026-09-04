@@ -835,9 +835,9 @@ question.** It said a `"tsllvm"` key beside `compilerOptions` is free because
 `tsc` 7.0.2 takes one and exits 0, which says the key is *possible*. It was
 never ours. `CLAUDE.md`'s rule for module names is the same question one level
 up and answers it the other way, and JSON has no comments for a key whose
-reason matters more than its value. The `toml` crate is free too, measured:
-577 crates in the lock before adding it as a direct dependency and 577 after,
-`aube` already bringing it. `NEXT-POSTGRES.md` has the rest of the decision.
+reason matters more than its value. The `toml` crate cost nothing when that was
+measured, `aube` already bringing it, and costs six crates of 121 now that
+`aube` has gone. `NEXT-POSTGRES.md` has the rest of the decision.
 
 **The three shapes item 1 declines are each a sentence and none is a gap.** A
 database the program did not create, a connection whose name leaves

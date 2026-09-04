@@ -823,11 +823,12 @@ keys accumulate, `NEXT-ICU.md`'s `--icu` slice and this file's own rejected
 compile-time connection string both being candidates, so a growing object
 inside somebody else's file gets worse with each one.
 
-**The `toml` crate is free.** Measured by adding it as a direct dependency and
-re-resolving: 577 crates before, 577 after, because `aube` and `aube-settings`
-already bring it. Writing a TOML subset by hand was the other option and is the
-wrong one: a reader that accepts what TOML rejects is a divergence in a file
-format, and a divergence is a bug here.
+**The `toml` crate was free and is now six crates.** It was free while `aube`
+was a dependency, which brought it; `aube` has since gone, and measured by
+removing `toml` and re-resolving, the tree is 121 crates with it and 115
+without. Writing a TOML subset by hand was the other option and is the wrong
+one at six crates as much as at zero: a reader that accepts what TOML rejects
+is a divergence in a file format, and a divergence is a bug here.
 
 **There is no `extends` chain.** `tsconfig.json` has one because its ecosystem
 layers presets over each other and nothing layers this. The walk goes up from

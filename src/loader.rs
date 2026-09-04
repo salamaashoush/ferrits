@@ -646,6 +646,59 @@ fn json_strings(o: &ObjectExpression<'_>, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// A package name rather than a path or a builtin, which is the only kind of
+/// specifier a package manager could do anything about.
+fn bare_specifier(spec: &str) -> bool {
+    !spec.starts_with('.')
+        && !spec.starts_with('/')
+        && !spec.contains(':')
+        && !spec.is_empty()
+}
+
+/// The nearest directory at or above this file with a `package.json`, which is
+/// the project a package manager would be run in.
+fn project_root(from: &Path) -> Option<PathBuf> {
+    let mut at = from.parent();
+    while let Some(d) = at {
+        if d.join("package.json").is_file() {
+            return Some(d.to_path_buf());
+        }
+        at = d.parent();
+    }
+    None
+}
+
+/// Which package manager made this `node_modules`, by the lockfile it left.
+///
+/// The lockfile rather than a preference, because a tree installed by one and
+/// topped up by another is a tree with two hoisting rules in it. With none,
+/// the first of them on `PATH`, which is what a project with no lockfile yet
+/// is about to have.
+fn package_manager(root: &Path) -> Option<(String, Option<&'static str>)> {
+    for (lock, pm) in [
+        ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("package-lock.json", "npm"),
+    ] {
+        if root.join(lock).is_file() {
+            return Some((pm.to_string(), Some(lock)));
+        }
+    }
+    for pm in ["bun", "pnpm", "npm"] {
+        if on_path(pm) {
+            return Some((pm.to_string(), None));
+        }
+    }
+    None
+}
+
+fn on_path(cmd: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|d| d.join(cmd).is_file())
+}
+
 /// The resolver, built once for a whole load.
 ///
 /// Once, because it carries a cache of what it has asked the filesystem, and a
@@ -782,6 +835,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         node_base: 1,
         sym_base: 0,
         timing: Timing::default(),
+        installed: false,
         resolver: code,
         dts,
         dts_roots: Vec::new(),
@@ -940,6 +994,11 @@ struct Loader<'a> {
     node_base: usize,
     sym_base: usize,
     timing: Timing,
+    /// Whether the project's package manager has already been run for this
+    /// load. Once, whatever fails afterwards: a second install would answer
+    /// the same thing and a build that ran one per unresolved import would be
+    /// a build that ran twenty.
+    installed: bool,
     resolver: oxc_resolver::Resolver,
     /// The same resolver asking for the declaration half. See `dts_resolver`.
     dts: oxc_resolver::Resolver,
@@ -1029,6 +1088,20 @@ impl<'a> Loader<'a> {
         }
         self.timing.resolve += t.elapsed();
         self.timing.resolved += 1;
+        // A bare name that will not resolve is usually a dependency nobody
+        // has installed yet, which is a thing `cargo build` fixes for you and
+        // a compiler has no business making you do by hand. So the project's
+        // own package manager runs, once, and the resolution is asked again.
+        if resolved.is_err() && bare_specifier(spec) && self.install_once(file) {
+            let t = Instant::now();
+            resolved = self.resolver.resolve_file(file, spec);
+            if resolved.is_err() && declaration_file(file) {
+                if let Ok(r) = self.dts.resolve_dts(file, spec) {
+                    resolved = Ok(r);
+                }
+            }
+            self.timing.resolve += t.elapsed();
+        }
         let path = match resolved {
             Ok(r) => r.into_path_buf(),
             Err(e) => {
@@ -1588,6 +1661,60 @@ impl<'a> Loader<'a> {
             body_deps: HashSet::default(),
         });
         Some(id)
+    }
+
+    /// The project's own package manager, run once, because a dependency the
+    /// program names and `node_modules` has not got is what one is for.
+    ///
+    /// **This installs nothing itself, and that is the whole design.**
+    /// Resolution, fetching, the store, the lockfile and the `node_modules`
+    /// layout are a package manager's job and there are good ones; a compiler
+    /// that grew its own would be a second one with a second lockfile. What is
+    /// here is the part `cargo build` does for you and this used to make you
+    /// do by hand: notice, run the thing, and carry on.
+    ///
+    /// It costs nothing when everything is installed, which is every build but
+    /// the first: it is reached only where a bare specifier has already failed
+    /// to resolve.
+    ///
+    /// Which manager is the project's own comes from its lockfile, because
+    /// that is the file that says which one made `node_modules` and mixing two
+    /// is how a tree ends up half-hoisted. With no lockfile, the first of them
+    /// on `PATH`.
+    fn install_once(&mut self, from: &Path) -> bool {
+        if self.installed {
+            return false;
+        }
+        self.installed = true;
+        let Some(root) = project_root(from) else { return false };
+        let Some((pm, lock)) = package_manager(&root) else { return false };
+        eprintln!(
+            "tsllvm: a dependency is not installed; running `{pm} install`{}",
+            match lock {
+                Some(l) => format!(" ({l} says this project is {pm}'s)"),
+                None => " (no lockfile, so this is the first on PATH)".to_string(),
+            }
+        );
+        let ran = std::process::Command::new(&pm)
+            .arg("install")
+            .current_dir(&root)
+            .status();
+        match ran {
+            Ok(st) if st.success() => {}
+            Ok(st) => {
+                eprintln!("tsllvm: `{pm} install` exited {}", st.code().unwrap_or(-1));
+                return false;
+            }
+            Err(e) => {
+                eprintln!("tsllvm: `{pm} install` could not be run: {e}");
+                return false;
+            }
+        }
+        // Both resolvers cached the tree as it was before the install, so a
+        // second question about the same path would answer the same absence.
+        self.resolver.clear_cache();
+        self.dts.clear_cache();
+        true
     }
 
     fn err(&mut self, file: FileId, span: Span, msg: String) {

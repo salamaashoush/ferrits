@@ -16,10 +16,11 @@
 //! keys accumulate, so a growing object inside somebody else's file gets worse
 //! with each one.
 //!
-//! The `toml` crate is already in the tree. Measured by re-resolving with it
-//! added as a direct dependency: 577 crates before and 577 after, because
-//! `aube` and `aube-settings` bring it. Writing a TOML subset by hand would
-//! have been the cheaper-looking option and is the wrong one: a reader that
+//! The `toml` crate costs six crates of 121, measured by removing it and
+//! re-resolving: `toml`, `toml_parser`, `toml_datetime`, `toml_writer`,
+//! `serde_spanned` and `winnow`. It cost nothing at all while `aube` was a
+//! dependency, which brought it, and `aube` is gone. Writing a TOML subset by
+//! hand would have avoided the six and is the wrong trade: a reader that
 //! accepts what TOML rejects is a divergence in a file format, and a
 //! divergence is a bug here.
 //!

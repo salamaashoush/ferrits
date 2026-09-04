@@ -246,6 +246,23 @@ gates for this and not `cargo build`.
 A type that carries another type, `Map<K, V>` or a stream of something, is not
 in that table and still costs an arm in each of the five.
 
+## There is no install step, and no package manager in here
+
+A build that cannot resolve a bare specifier runs the project's own package
+manager, once, and asks again. That is `cargo build`'s shape and it is the
+whole of it: `src/loader.rs::install_once` is reached only where a resolution
+has already failed, so a build with everything installed pays nothing. Which
+manager is the project's own comes from its lockfile, `bun.lock` and the four
+others, because that is the file that says which one made `node_modules`; with
+none, the first of them on `PATH`.
+
+**Resolution, fetching, the store, the lockfile and the `node_modules` layout
+are a package manager's job.** This compiler had one embedded, `aube`, behind
+`tsllvm install` and `tsllvm add`, and removing it took the tree from 577
+crates to 121 and the binary from 41.1 MB to 20.5. Both subcommands are refused
+by name now and say that a build already does it. Adding a dependency is
+`bun add` or its equivalent; nothing here writes a manifest.
+
 ## What a program is told, and where
 
 `tsllvm.toml`, the first one at or above the entry, is what this compiler is
