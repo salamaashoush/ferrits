@@ -32,9 +32,11 @@
 //! and 1,317. A tag read out of a request header gets no slot and is opened
 //! per call, as node's is.
 //!
-//! The five other constructors are declared and not built. `DateTimeFormat`,
-//! `RelativeTimeFormat`, `DisplayNames`, `Collator` and `Segmenter` are all
-//! ICU surfaces this has not bound yet rather than data it does not have.
+//! `Collator`, `RelativeTimeFormat` and `DisplayNames` are bound the same way
+//! and for the same reason. `Collator` is the one that could not have existed
+//! under a table read out of node at all: `compare` answers an ordering and
+//! never a weight, so nothing can read the sort keys back out of the engine.
+//! `DateTimeFormat` and `Segmenter` are the two still declared and not built.
 
 use super::*;
 
@@ -84,11 +86,16 @@ members! {
     }
 
     "Intl.Collator" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::collator_supported_locales);
     }
 
     "Intl.Collator.prototype" {
-        fn compare(Str, Str) -> Num = Lower::Todo;
+        // -1, 0 or 1, which is node's answer and not ICU's: ICU names the
+        // three and the standard asks for the numbers.
+        fn compare(Str, Str) -> Num =
+            Lower::Rt("ts_intl_collator_compare", &[Recv, At(0), At(1)]);
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.PluralRules" {
@@ -121,19 +128,32 @@ members! {
     }
 
     "Intl.RelativeTimeFormat" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::relative_supported_locales);
     }
 
     "Intl.RelativeTimeFormat.prototype" {
-        fn format(Num, Str) -> Str = Lower::Todo;
+        // The unit is an argument rather than an option, so unlike everything
+        // else here it is not folded: a program reads it from wherever it read
+        // the number. An unknown one is a `RangeError` naming it, as node's.
+        fn format(Num, Str) -> Str =
+            Lower::Rt("ts_intl_reltime_format", &[Recv, At(0), At(1)]);
+        fn formatToParts(Num, Str) -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.DisplayNames" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::display_supported_locales);
     }
 
     "Intl.DisplayNames.prototype" {
-        fn of(Str) -> Str = Lower::Todo;
+        // `string | undefined`, because `fallback: "none"` answers nothing for
+        // a code the locale has no name for. The runtime hands back the empty
+        // string for that and the lowering reads it as the absent one, which
+        // keeps the boundary one pointer.
+        fn of(Str) -> (Opt<Str>) = Lower::Custom(crate::build::lower::intl::display_of);
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.Segmenter" {

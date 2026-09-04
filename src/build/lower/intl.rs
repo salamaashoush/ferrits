@@ -37,6 +37,19 @@ const TRAILING: &[&str] = &["auto", "stripIfInteger"];
 const PLURAL_TYPE: &[&str] = &["cardinal", "ordinal"];
 const LIST_TYPE: &[&str] = &["conjunction", "disjunction", "unit"];
 const LIST_STYLE: &[&str] = &["long", "short", "narrow"];
+const COLLATOR_USAGE: &[&str] = &["sort", "search"];
+/// ICU's four strengths under ECMA-402's names for them, except `case`, which
+/// is a tertiary comparison with the accents off and no strength of its own.
+/// `ts_intl_collator_new` turns the case level on for it.
+const SENSITIVITY: &[&str] = &["base", "accent", "case", "variant"];
+const CASE_FIRST: &[&str] = &["false", "upper", "lower"];
+const RELATIVE_NUMERIC: &[&str] = &["auto", "always"];
+const RELATIVE_STYLE: &[&str] = &["long", "short", "narrow"];
+const DISPLAY_TYPE: &[&str] =
+    &["language", "region", "script", "currency", "calendar", "dateTimeField"];
+const DISPLAY_STYLE: &[&str] = &["long", "short", "narrow"];
+const DISPLAY_FALLBACK: &[&str] = &["none", "code"];
+const LANGUAGE_DISPLAY: &[&str] = &["dialect", "standard"];
 
 /// ECMA-402's nine rounding modes, under ICU's names for the same nine.
 const ROUNDING: &[(&str, &str)] = &[
@@ -85,6 +98,21 @@ pub fn list_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue,
 /// The same for plural rules, whose set is smaller again.
 pub fn plural_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     locale_list(b, cx, "ts_intl_plural_supported_one", "ts_intl_plural_supported_many")
+}
+
+/// And one apiece for the three bound here, because ICU keeps their data in
+/// different places: collation is a package of its own, the relative units are
+/// a key in the locale's bundle and the display names are another.
+pub fn collator_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    locale_list(b, cx, "ts_intl_collator_supported_one", "ts_intl_collator_supported_many")
+}
+
+pub fn relative_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    locale_list(b, cx, "ts_intl_reltime_supported_one", "ts_intl_reltime_supported_many")
+}
+
+pub fn display_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    locale_list(b, cx, "ts_intl_display_supported_one", "ts_intl_display_supported_many")
 }
 
 /// A tag or a list of them, as the list every one of these answers.
@@ -555,6 +583,119 @@ pub fn list_format_args<'a>(
 
 fn folded(v: usize) -> Operand {
     Operand::Const(Const::F64((v as f64).to_bits()))
+}
+
+/// An option written as `true` or `false` at the call.
+///
+/// Its own reader rather than `index` over the two words, because a program
+/// writes the boolean and not the string: `{ numeric: true }` is what the
+/// standard's examples say and `{ numeric: "true" }` is the locale keyword's
+/// spelling, which is a different option in a different place.
+fn flag<'a>(
+    b: &mut Builder<'a>,
+    opts: Option<&'a Expression<'a>>,
+    key: &str,
+    span: Span,
+) -> R<usize> {
+    match property(opts, key) {
+        None => Ok(0),
+        Some(Expression::BooleanLiteral(v)) => Ok(usize::from(v.value)),
+        Some(_) => err(
+            b.file,
+            span,
+            format!("`{key}` has to be written out as `true` or `false` at the call here"),
+        ),
+    }
+}
+
+/// `new Intl.Collator(locales, options)`, as the seven the runtime takes.
+///
+/// `collation` is the one that is not folded to a number: it names one of
+/// ICU's collation types and travels as the text, because the set is the
+/// locale's rather than the standard's and a program may write one this
+/// compiler has never heard of.
+pub fn collator_args<'a>(
+    b: &mut Builder<'a>,
+    n: &'a NewExpression<'a>,
+) -> R<Vec<Operand>> {
+    let tag = locale_operand(b, n.arguments.first())?;
+    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    let usage = index(b, opts, "usage", COLLATOR_USAGE, 0, n.span)?;
+    // The standard's default is `"variant"` for sorting and the locale's own
+    // for searching, and ICU's is `variant` either way, so writing it out is
+    // what makes the two agree.
+    let sensitivity = index(b, opts, "sensitivity", SENSITIVITY, 3, n.span)?;
+    let ignore = flag(b, opts, "ignorePunctuation", n.span)?;
+    let numeric = flag(b, opts, "numeric", n.span)?;
+    let case_first = index(b, opts, "caseFirst", CASE_FIRST, 0, n.span)?;
+    let collation = match written(b, opts, "collation", n.span)? {
+        Some(name) => Operand::Const(Const::Str(b.intern(&name))),
+        None => Operand::Const(Const::Undef),
+    };
+    Ok(vec![
+        tag,
+        folded(usage),
+        folded(sensitivity),
+        folded(ignore),
+        folded(numeric),
+        folded(case_first),
+        collation,
+    ])
+}
+
+/// `new Intl.RelativeTimeFormat(locales, { numeric, style })`.
+pub fn relative_args<'a>(
+    b: &mut Builder<'a>,
+    n: &'a NewExpression<'a>,
+) -> R<Vec<Operand>> {
+    let tag = locale_operand(b, n.arguments.first())?;
+    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    let numeric = index(b, opts, "numeric", RELATIVE_NUMERIC, 1, n.span)?;
+    let style = index(b, opts, "style", RELATIVE_STYLE, 0, n.span)?;
+    Ok(vec![tag, folded(numeric), folded(style)])
+}
+
+/// `new Intl.DisplayNames(locales, { type, style, fallback, languageDisplay })`.
+///
+/// `type` is the one option the standard makes required, and a missing one is
+/// a `TypeError` at construction in node. It is written at the call here, so
+/// it is a compile error naming it instead.
+pub fn display_args<'a>(
+    b: &mut Builder<'a>,
+    n: &'a NewExpression<'a>,
+) -> R<Vec<Operand>> {
+    let tag = locale_operand(b, n.arguments.first())?;
+    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    if written(b, opts, "type", n.span)?.is_none() {
+        return err(
+            b.file,
+            n.span,
+            "`new Intl.DisplayNames` needs a `type` written beside it, one of              language, region, script, currency, calendar or dateTimeField",
+        );
+    }
+    let kind = index(b, opts, "type", DISPLAY_TYPE, 0, n.span)?;
+    let style = index(b, opts, "style", DISPLAY_STYLE, 0, n.span)?;
+    let fallback = index(b, opts, "fallback", DISPLAY_FALLBACK, 1, n.span)?;
+    let language = index(b, opts, "languageDisplay", LANGUAGE_DISPLAY, 0, n.span)?;
+    Ok(vec![tag, folded(kind), folded(style), folded(fallback), folded(language)])
+}
+
+/// `of(code)`, whose answer is `string | undefined`.
+///
+/// The runtime hands back the empty string for the absent one, which is what
+/// `fallback: "none"` asks for and is a case no locale's real answer collides
+/// with: a display name is never empty. So the boundary stays one pointer and
+/// this is where the two spellings meet.
+pub fn display_of<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.recv.expect("a receiver, the member being on the prototype");
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.call.span, "`of` takes the code to name");
+    };
+    let (rv, ty, repr) = b.expr(arg)?;
+    let code = b.materialise(rv, ty, repr);
+    let out = Ty::Str.opt();
+    let rv = b.rt_call("ts_intl_display_of", vec![recv, code], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
 }
 
 /// The currency an amount is in, which `style: "currency"` requires and

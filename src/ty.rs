@@ -666,6 +666,23 @@ pub enum Ty {
     /// options that decide what `v` and `f` are: `(1).toLocaleString` with a
     /// minimum fraction digit is `other` in English where a bare 1 is `one`.
     PluralRules,
+    /// `Intl.Collator`, which is `ucol_*`.
+    ///
+    /// The surface a table generated out of node could not have reached at
+    /// all: `compare` answers an ordering and never a weight, so the sort keys
+    /// behind it cannot be read back from the engine. Its options are keywords
+    /// on the locale identifier, which is where the standard puts them too.
+    Collator,
+    /// `Intl.RelativeTimeFormat`, which is a locale and two constants.
+    ///
+    /// `numeric` is two ICU entry points rather than an option: `"auto"` is
+    /// what turns -1 day into `yesterday` where the locale has a word for it,
+    /// and falls back to the numeric spelling where it does not.
+    RelativeFormat,
+    /// `Intl.DisplayNames`, whose six types are four ICU calls: the locale
+    /// display names for three of them, `ucurr_getName` for a currency and the
+    /// pattern generator's own field names for `dateTimeField`.
+    DisplayNames,
     /// What `JSON.rawJSON` answers: text `stringify` writes out verbatim,
     /// which is how a program round-trips a number too large for a double
     /// without losing digits.
@@ -1388,6 +1405,9 @@ impl Ty {
             | Ty::NumberFormat
             | Ty::ListFormat
             | Ty::PluralRules
+            | Ty::Collator
+            | Ty::RelativeFormat
+            | Ty::DisplayNames
             | Ty::Controller
             | Ty::Http2Session
             | Ty::Http2Server
@@ -1545,6 +1565,9 @@ impl std::fmt::Display for Ty {
             Ty::Url => f.write_str("URL"),
             Ty::NumberFormat => f.write_str("Intl.NumberFormat"),
             Ty::ListFormat => f.write_str("Intl.ListFormat"),
+            Ty::Collator => f.write_str("Intl.Collator"),
+            Ty::RelativeFormat => f.write_str("Intl.RelativeTimeFormat"),
+            Ty::DisplayNames => f.write_str("Intl.DisplayNames"),
             Ty::PluralRules => f.write_str("Intl.PluralRules"),
             Ty::RawJson => f.write_str("RawJSON"),
             Ty::SearchParams => f.write_str("URLSearchParams"),
@@ -1904,6 +1927,9 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::NumberFormat, Some("Intl.NumberFormat.prototype"), ("ts_intl_number_dup", "ts_intl_number_drop"), "@ts_elem_number_format"),
     b(Ty::ListFormat, Some("Intl.ListFormat.prototype"), ("ts_intl_list_dup", "ts_intl_list_drop"), "@ts_elem_list_format"),
     b(Ty::PluralRules, Some("Intl.PluralRules.prototype"), ("ts_intl_plural_dup", "ts_intl_plural_drop"), "@ts_elem_plural_rules"),
+    b(Ty::Collator, Some("Intl.Collator.prototype"), ("ts_intl_collator_dup", "ts_intl_collator_drop"), "@ts_elem_collator"),
+    b(Ty::RelativeFormat, Some("Intl.RelativeTimeFormat.prototype"), ("ts_intl_reltime_dup", "ts_intl_reltime_drop"), "@ts_elem_relative_format"),
+    b(Ty::DisplayNames, Some("Intl.DisplayNames.prototype"), ("ts_intl_display_dup", "ts_intl_display_drop"), "@ts_elem_display_names"),
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     // The signal's surface is `src/api/signal.rs` and holds its listener and
     // nothing else: an event's listener signature is looked up by surface, so

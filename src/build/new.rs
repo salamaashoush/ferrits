@@ -946,6 +946,21 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_intl_list_new", args, Ty::ListFormat, Repr::F64);
             return Ok((rv, Ty::ListFormat, Repr::F64));
         }
+        if cname == "Intl.Collator" {
+            let args = crate::build::lower::intl::collator_args(self, n)?;
+            let rv = self.rt_call("ts_intl_collator_new", args, Ty::Collator, Repr::F64);
+            return Ok((rv, Ty::Collator, Repr::F64));
+        }
+        if cname == "Intl.RelativeTimeFormat" {
+            let args = crate::build::lower::intl::relative_args(self, n)?;
+            let rv = self.rt_call("ts_intl_reltime_new", args, Ty::RelativeFormat, Repr::F64);
+            return Ok((rv, Ty::RelativeFormat, Repr::F64));
+        }
+        if cname == "Intl.DisplayNames" {
+            let args = crate::build::lower::intl::display_args(self, n)?;
+            let rv = self.rt_call("ts_intl_display_new", args, Ty::DisplayNames, Repr::F64);
+            return Ok((rv, Ty::DisplayNames, Repr::F64));
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };
             let most = if cname == "URL" { 2 } else { 1 };

@@ -136,6 +136,11 @@ enum {
   TS_OBJ_PG = 0x8A,
   TS_OBJ_PG_STMT = 0x8B,
   TS_OBJ_NAPI_HELD = 0x8C,
+  TS_OBJ_COLLATOR = 0x8D,
+  TS_OBJ_RELATIVE_FORMAT = 0x8E,
+  TS_OBJ_DISPLAY_NAMES = 0x8F,
+  TS_OBJ_SEGMENTER = 0x90,
+  TS_OBJ_DATE_TIME_FORMAT = 0x91,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

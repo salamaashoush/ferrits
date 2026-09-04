@@ -64,4 +64,44 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `supportedLocalesOf` reports each surface's own answer.
     rt("ts_intl_list_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_list_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.Collator(locales, options)`. Six folded constants and one
+    // string: `collation` is a keyword on the locale identifier rather than an
+    // attribute, which is where the standard puts it too, so it travels as the
+    // text the call wrote.
+    rt(
+        "ts_intl_collator_new",
+        "ptr",
+        &["ptr", "double", "double", "double", "double", "double", "ptr"],
+        Flag::NONE,
+    ),
+    rt("ts_intl_collator_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_collator_drop", "void", &["ptr"], Flag::NOUNWIND),
+    // `ucol_strcollUTF8` under it, so sorting an array of strings converts
+    // nothing: a string here is already the form ICU compares.
+    rt("ts_intl_collator_compare", "double", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_intl_collator_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_collator_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_collator_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.RelativeTimeFormat(locales, { numeric, style })`.
+    rt("ts_intl_reltime_new", "ptr", &["ptr", "double", "double"], Flag::NONE),
+    rt("ts_intl_reltime_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_reltime_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_reltime_format", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
+    rt("ts_intl_reltime_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_reltime_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_reltime_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.DisplayNames(locales, { type, style, fallback,
+    // languageDisplay })`, all four folded.
+    rt(
+        "ts_intl_display_new",
+        "ptr",
+        &["ptr", "double", "double", "double", "double"],
+        Flag::NONE,
+    ),
+    rt("ts_intl_display_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_display_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_display_of", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_intl_display_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_display_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_display_supported_many", "ptr", &["ptr"], Flag::NONE),
 ];
