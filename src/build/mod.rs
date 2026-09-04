@@ -286,6 +286,11 @@ pub struct Builder<'a> {
     pub frame_of: HashMap<String, u32>,
     /// Bodies lifted out of expressions, emitted alongside the rest.
     pub extra: Vec<Body>,
+    /// Every body `tsllvm:parallel` will run on a pool thread, checked once
+    /// every body in the program is built rather than where the call is
+    /// lowered: what one touches has to be followed through the calls it
+    /// makes, and `main` is built before the functions it calls are in hand.
+    pub par_bodies: Vec<crate::build::lower::parallel::ParBody>,
     /// What `convert` could not build, reported once every body is.
     ///
     /// It answers a triple rather than an `R`, being called from several

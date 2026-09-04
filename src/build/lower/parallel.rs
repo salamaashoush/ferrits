@@ -139,128 +139,243 @@ fn sendable<'a>(b: &Builder<'a>, lam: &crate::infer::Lambda, span: Span, what: &
     Ok(())
 }
 
-/// What the lifted body itself does, which is the half `sendable` cannot see.
+/// One body `tsllvm:parallel` will run on a pool thread, remembered until
+/// every body in the program is built.
 ///
-/// A top-level binding a function body reads is a module global rather than a
-/// capture, so `lam.captures` is empty for the shape every kernel actually has:
-/// `parFor(0, n, (i) => { out[i] = src[i]! * 2 })` over two `const` arrays
-/// captures nothing at all and reaches both through `@g.out` and `@g.src`.
-///
-/// Reading one is a plain load and several threads may do it. Three things may
-/// not, and each is a compile error naming what it found:
-///
-///   - **writing one**, which is several threads writing eight bytes with no
-///     atomic anywhere near them;
-///   - **reading a counted one**, because whatever the body then does with the
-///     value takes a reference, and the positive reference-count path is a
-///     plain increment by design: two threads lose an update, which is a use
-///     after free rather than a wrong number;
-///   - **calling out of the body**, because this walk stops at the call and
-///     the callee may do either of the first two. Following the call graph is
-///     what would relax it, and a runtime helper that neither counts nor needs
-///     the event loop is already allowed.
-fn thread_safe<'a>(b: &Builder<'a>, fname: &str, span: Span, what: &str) -> R<()> {
-    let Some(body) = b.extra.iter().find(|x| x.name.trim_start_matches('@') == fname) else {
-        return Ok(());
-    };
-    // The emitted symbol back to the name the program wrote, so a message
-    // names `total` rather than `g.total`.
-    let globals: std::collections::HashMap<&str, (String, Ty)> = b
-        .globals
-        .iter()
-        .map(|(sym, (name, ty, _))| {
-            (name.as_str(), (b.graph.symbol_name(*sym).to_string(), ty.clone()))
-        })
-        .collect();
-    let shown = |g: &str| -> String {
-        globals.get(g).map(|(n, _)| n.clone()).unwrap_or_else(|| g.to_string())
-    };
-    let mut trouble: Option<String> = None;
-    let mut note = |msg: String| {
-        if trouble.is_none() {
-            trouble = Some(msg);
-        }
-    };
-    // A function under the name the program gave it rather than the symbol the
-    // emitter made, which is the same courtesy the globals get above.
-    let source_name = |ll: &str| -> String {
-        b.a.fns
+/// The check cannot happen where the call is lowered. `main` is built after
+/// the functions it calls but the builder does not keep their bodies, and a
+/// parallel body that calls one has to be read through that call: a recursive
+/// `join` is the shape the whole fork-join half exists for, and refusing every
+/// call was what made it impossible to write. So the call site records what it
+/// needs and `Builder::check_parallel` walks the finished program.
+pub struct ParBody {
+    pub root: String,
+    pub file: crate::loader::FileId,
+    pub span: Span,
+    pub what: &'static str,
+}
+
+impl<'a> Builder<'a> {
+    /// What every parallel body touches, followed through the calls it makes.
+    ///
+    /// A pool thread has no event loop and shares the program's heap, so five
+    /// things are refused wherever in the call graph they turn up:
+    ///
+    ///   - **assigning a module binding**, which is several threads writing
+    ///     eight bytes with no atomic anywhere near them;
+    ///   - **reading a counted one**, because using the value takes a
+    ///     reference and the positive count path is a plain increment;
+    ///   - **writing through a captured cell**, which is the same thing one
+    ///     rung in: the cell is a location the frame and the closure share;
+    ///   - **anything that can throw**, because an exception raised on a pool
+    ///     thread has no handler above it and would leave the thread rather
+    ///     than the call;
+    ///   - **a call this walk cannot follow**: through a value, through a
+    ///     vtable, or into a foreign function.
+    ///
+    /// A direct call to a function of the program's own *is* followed, which
+    /// is the whole difference between this and what it replaced.
+    pub fn check_parallel(&self, bodies: &[Body]) -> Option<crate::infer::Error> {
+        let by_name: std::collections::HashMap<&str, &Body> =
+            bodies.iter().map(|b| (b.name.trim_start_matches('@'), b)).collect();
+        let globals: std::collections::HashMap<&str, (String, Ty)> = self
+            .globals
             .iter()
-            .find(|(_, sig)| sig.ll_name.trim_start_matches('@') == ll)
-            .map(|(n, _)| n.clone())
-            .unwrap_or_else(|| ll.to_string())
-    };
-    let called = |name: String| {
-        let name = source_name(&name);
-        format!(
-            "`{what}`'s body calls `{name}`, and what a parallel body may touch is \
-             checked by reading the body itself, which stops at a call. Write the step \
-             out in the body, or do it on one thread"
-        )
-    };
-    for blk in &body.blocks {
-        for st in &blk.stmts {
-            let (written, rv) = match &st.kind {
-                StmtKind::Assign(p, rv) => (Some(p), Some(rv)),
-                StmtKind::Eval(rv) => (None, Some(rv)),
-                _ => (None, None),
+            .map(|(sym, (name, ty, _))| {
+                (name.as_str(), (self.graph.symbol_name(*sym).to_string(), ty.clone()))
+            })
+            .collect();
+        for root in &self.par_bodies {
+            if let Some(msg) = self.walk_parallel(&by_name, &globals, root) {
+                return Some(crate::infer::Error { file: root.file, span: root.span, msg });
+            }
+        }
+        None
+    }
+
+    fn walk_parallel(
+        &self,
+        by_name: &std::collections::HashMap<&str, &Body>,
+        globals: &std::collections::HashMap<&str, (String, Ty)>,
+        root: &ParBody,
+    ) -> Option<String> {
+        let what = root.what;
+        let mut seen: std::collections::BTreeSet<String> = Default::default();
+        let mut stack = vec![root.root.clone()];
+        seen.insert(root.root.clone());
+        // The chain a message names, so a refusal three calls deep says how it
+        // got there rather than pointing at a function the reader did not
+        // write at the call.
+        let mut via: std::collections::BTreeMap<String, String> = Default::default();
+        while let Some(name) = stack.pop() {
+            let Some(body) = by_name.get(name.as_str()) else {
+                // A body this walk cannot see is one the emitter writes rather
+                // than the builder: a bound-method thunk or a witness table.
+                // Neither can reach a global or a count.
+                continue;
             };
-            match written {
-                Some(Place::Global(g)) => note(format!(
-                    "`{what}`'s body assigns `{}`, which is one module binding every \
-                     slice would be writing at once. Give each slice an element of its \
-                     own, or fold with `parReduce`",
-                    shown(g)
-                )),
-                // A captured variable the body writes lives in a heap cell the
-                // frame around it shares, so every slice would be writing the
-                // same eight bytes. Reading one is a load and is fine, which is
-                // why this is about the write and not about the capture: a
-                // parameter a closure names is in a cell whether the body
-                // writes it or not.
-                Some(Place::Cell(l)) => {
-                    let n = body.locals[*l as usize].name.clone();
-                    note(format!(
-                        "`{what}`'s body assigns `{}`, which lives in a cell it shares \
-                         with the frame around it; every slice would be writing the same \
-                         eight bytes. Give each slice an element of its own, or fold with \
-                         `parReduce`",
-                        n.unwrap_or_else(|| "a captured variable".into())
-                    ));
-                }
-                _ => {}
-            }
-            if let Some(rv) = rv {
-                for g in read_globals(rv) {
-                    match globals.get(g.as_str()) {
-                        Some((_, t)) if crossable(t) => {}
-                        Some((n, t)) => note(format!(
-                            "`{what}`'s body reads `{n}`, a `{}`: using it takes a \
-                             reference, and the count is a plain increment, so two \
-                             slices lose an update. Read what the body needs out of it \
-                             before the call",
-                            b.a.show(t)
-                        )),
-                        None => {}
+            let here = match via.get(&name) {
+                Some(v) if *v != root.root => format!(", reached through `{}`", show_fn(self, v)),
+                _ => String::new(),
+            };
+            let where_ = here.as_str();
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    let (written, rv) = match &st.kind {
+                        StmtKind::Assign(p, rv) => (Some(p), Some(rv)),
+                        StmtKind::Eval(rv) => (None, Some(rv)),
+                        _ => (None, None),
+                    };
+                    match written {
+                        Some(Place::Global(g)) => {
+                            let n = globals.get(g.as_str()).map_or(g.clone(), |(n, _)| n.clone());
+                            return Some(format!(
+                                "`{what}`'s body assigns `{n}`{}, which is one module binding \
+                                 every slice would be writing at once. Give each slice an \
+                                 element of its own, or fold with `parReduce`",
+                                where_
+                            ));
+                        }
+                        Some(Place::Cell(l)) => {
+                            let n = body.locals[*l as usize]
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| "a captured variable".into());
+                            return Some(format!(
+                                "`{what}`'s body assigns `{n}`{}, which lives in a cell it \
+                                 shares with the frame around it; every slice would be \
+                                 writing the same eight bytes. Give each slice an element of \
+                                 its own, or fold with `parReduce`",
+                                where_
+                            ));
+                        }
+                        _ => {}
+                    }
+                    let Some(rv) = rv else { continue };
+                    for g in read_globals(rv) {
+                        match globals.get(g.as_str()) {
+                            Some((_, t)) if crossable(t) => {}
+                            Some((n, t)) => {
+                                return Some(format!(
+                                    "`{what}`'s body reads `{n}`{}, a `{}`: using it takes a \
+                                     reference, and the count is a plain increment, so two \
+                                     slices lose an update. Read what the body needs out of \
+                                     it before the call",
+                                    where_,
+                                    self.a.show(t)
+                                ))
+                            }
+                            None => {}
+                        }
+                    }
+                    if let RValue::Call { func, .. } = rv {
+                        if let Some(next) = self.follow(func, &name, what, &mut via, where_) {
+                            match next {
+                                Ok(callee) => {
+                                    if seen.insert(callee.clone()) {
+                                        stack.push(callee);
+                                    }
+                                }
+                                Err(msg) => return Some(msg),
+                            }
+                        }
                     }
                 }
-                if let RValue::Call { func, .. } = rv {
-                    if let Some(name) = callee_out(func) {
-                        note(called(name));
+                if let Term::Call { func, .. } = &blk.term {
+                    if let Some(next) = self.follow(func, &name, what, &mut via, where_) {
+                        match next {
+                            Ok(callee) => {
+                                if seen.insert(callee.clone()) {
+                                    stack.push(callee);
+                                }
+                            }
+                            Err(msg) => return Some(msg),
+                        }
                     }
                 }
             }
         }
-        if let Term::Call { func, .. } = &blk.term {
-            if let Some(name) = callee_out(func) {
-                note(called(name));
+        None
+    }
+
+    /// The body a call reaches, the refusal where it reaches somewhere this
+    /// walk cannot go, or nothing where there is no body behind it.
+    fn follow(
+        &self,
+        func: &Callee,
+        from: &str,
+        what: &str,
+        via: &mut std::collections::BTreeMap<String, String>,
+        where_: &str,
+    ) -> Option<Result<String, String>> {
+        let refuse = |name: &str, why: &str| {
+            Some(Err(format!(
+                "`{what}`'s body calls {name}{}, and {why}. Write the step out in the body, \
+                 or do it on one thread",
+                where_
+            )))
+        };
+        match func {
+            Callee::Intrinsic(..) => None,
+            // The mechanism itself. `ts_par_join` unwinds because the bodies
+            // it runs may, and those bodies are roots of this walk in their
+            // own right: a nested `join` is the shape the fork-join half
+            // exists for, and refusing one because the helper under it can
+            // throw would refuse every recursive algorithm there is.
+            Callee::Runtime(
+                "ts_par_join" | "ts_par_run" | "ts_par_scope_open" | "ts_par_scope_spawn"
+                | "ts_par_scope_close" | "ts_par_width",
+            ) => None,
+            Callee::Runtime(n) => {
+                let ok = crate::rt::find(n).is_some_and(|r| {
+                    !r.unwinds()
+                        && !r.flags.has(crate::rt::Flag::LOOP)
+                        && !r.flags.has(crate::rt::Flag::UNKNOWN)
+                });
+                if ok {
+                    return None;
+                }
+                let why = if crate::rt::find(n).is_some_and(|r| r.unwinds()) {
+                    "it can throw: an exception raised on a pool thread has no handler above \
+                     it, so it would leave the thread rather than the call"
+                } else {
+                    "it needs the event loop, which a pool thread deliberately has none of"
+                };
+                refuse(&format!("`{n}`"), why)
             }
+            Callee::Static(n) | Callee::Lambda { func: n, .. } => {
+                let callee = n.trim_start_matches('@').to_string();
+                via.entry(callee.clone()).or_insert_with(|| from.to_string());
+                Some(Ok(callee))
+            }
+            Callee::Closure(_) => refuse(
+                "a function value",
+                "what a parallel body touches is read off the bodies it reaches, which needs \
+                 the call to name one",
+            ),
+            Callee::Virtual { class, .. } => refuse(
+                &format!("a method of `{class}`"),
+                "a virtual call names no one body, so what it touches cannot be read",
+            ),
+            Callee::Bound { .. } => refuse(
+                "an interface method",
+                "a call through a witness names no one body, so what it touches cannot be read",
+            ),
+            _ => refuse(
+                "a foreign function",
+                "what it touches is not this compiler's to read",
+            ),
         }
     }
-    match trouble {
-        Some(msg) => err(b.file, span, msg),
-        None => Ok(()),
-    }
+}
+
+/// A lifted name under the name the program gave it.
+fn show_fn(b: &Builder<'_>, ll: &str) -> String {
+    b.a.fns
+        .iter()
+        .find(|(_, sig)| sig.ll_name.trim_start_matches('@') == ll)
+        .map(|(n, _)| n.clone())
+        .unwrap_or_else(|| ll.to_string())
 }
 
 /// Every module binding an rvalue reads, by name.
@@ -404,7 +519,9 @@ fn build<'a>(b: &mut Builder<'a>, cx: Cx<'a>, kind: Kind) -> R<(RValue, Ty, Repr
     // Building it put the lifted body in `extra`, and reading that body is the
     // other half of the `Send` question: a capture is not the only way a value
     // reaches a thread.
-    thread_safe(b, &fname, cb_e.span(), what)?;
+    // What the body touches is checked once every body in the program is
+    // built, which is where a call into one can be followed. See `ParBody`.
+    b.par_bodies.push(ParBody { root: fname.clone(), file: b.file, span: cb_e.span(), what });
     // The environment is alive for the whole call, so the body may read it
     // without a reference of its own. That promise is this lowering's to make
     // and nobody else's: the callback is written at the call, so the closure
@@ -791,4 +908,210 @@ fn kernel<'a>(
     }
     b.terminate(Term::Return(None));
     Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+}
+
+// ------------------------------------------------------------- fork-join
+//
+// `join(a, b)` and `scope((s) => ...)`, which are the primitive the three
+// above could have been written on. What they share with them is the thunk:
+// a compiler-emitted body per call site whose whole job is to call one lifted
+// lambda and put its answer where the runtime was told to look.
+//
+// The thunk exists because a task carries a closure and a lifted lambda takes
+// an environment. `Callee::Lambda` is what turns one into the other, and it
+// needs the closure in a register rather than in a struct the runtime would
+// have to be told the layout of.
+
+/// `void ts.thunk.N(ptr closure, ptr out)`: call the lambda, store the answer.
+///
+/// `out` is null where the body answers nothing, which `scope`'s tasks do and
+/// `join`'s halves may.
+fn thunk<'a>(b: &mut Builder<'a>, name: &str, fname: &str, ret: &Ty) -> R<Body> {
+    b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
+    b.vars.clear();
+    let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
+    let out = b.body.new_local(Ty::TypedArray(crate::ty::Prim::F64), Repr::F64, Some("out".into()));
+    b.body.params = vec![clo, out];
+    let entry = b.fresh();
+    b.reachable.clear();
+    b.start_entry(entry);
+    let rv = RValue::Call {
+        func: Callee::Lambda {
+            func: fname.to_string(),
+            closure: Operand::Copy(Place::Local(clo)),
+        },
+        args: Vec::new(),
+    };
+    if matches!(ret, Ty::Void | Ty::Never) {
+        b.emit(StmtKind::Eval(rv));
+    } else {
+        // Through a one-element `Float64Array`, which is a pointer and a
+        // payload and needs no layout the runtime has to be told: what crosses
+        // is a `double`, and every answer a body may give is one until a
+        // counted value can be held by two threads.
+        let v = b.into_temp(rv, Ty::Num, Repr::F64);
+        b.emit(StmtKind::Assign(
+            Place::Index { base: out, index: Box::new(Operand::Const(Const::Int(0))) },
+            RValue::Use(v),
+        ));
+    }
+    b.terminate(Term::Return(None));
+    Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+}
+
+/// What a parallel body may answer.
+///
+/// A number, or nothing. Anything else is a value the thread that ran the body
+/// made and the thread that reads it did not, which is the whole of what a
+/// shared reference count is for and is not built.
+fn answerable<'a>(b: &Builder<'a>, t: &Ty, span: Span, what: &str) -> R<()> {
+    if matches!(t.inner(), Ty::Num | Ty::Void | Ty::Never | Ty::Bool) {
+        return Ok(());
+    }
+    err(
+        b.file,
+        span,
+        format!(
+            "`{what}`'s body answers a `{}`, and what comes back from another thread has to \
+             be a number: a counted value made on one thread and read on another needs a \
+             count both may touch, which this compiler does not build yet. Write the answer \
+             into an element of a typed array instead",
+            b.a.show(t)
+        ),
+    )
+}
+
+/// One half of a `join`, or one `spawn`: the closure, its thunk, and the
+/// one-element array its answer lands in.
+fn half<'a>(
+    b: &mut Builder<'a>,
+    cb_e: &'a Expression<'a>,
+    what: &'static str,
+) -> R<(Operand, String, Ty, Option<Operand>)> {
+    let (fname, lam) = lifted(b, cb_e, what)?;
+    sendable(b, &lam, cb_e.span(), what)?;
+    let (crv, ct, cr) = b.expr(cb_e)?;
+    let closure = b.materialise(crv, ct.clone(), cr);
+    b.par_bodies.push(ParBody { root: fname.clone(), file: b.file, span: cb_e.span(), what });
+    if let Some(lifted) = b.extra.iter_mut().find(|x| x.name.trim_start_matches('@') == fname) {
+        lifted.env_borrowed = true;
+    }
+    let ret = match ct.inner() {
+        Ty::Fn(f) => f.ret.clone(),
+        _ => Ty::Void,
+    };
+    answerable(b, &ret, cb_e.span(), what)?;
+    let name = format!("ts.thunk.{}", b.extra.len());
+    let saved = b.swap_out();
+    let built = thunk(b, &name, &fname, &ret);
+    b.swap_in(saved);
+    b.extra.push(built?);
+    let slot = if matches!(ret.inner(), Ty::Void | Ty::Never) {
+        None
+    } else {
+        let one = b.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(crate::ty::Prim::F64.size())),
+                Operand::Const(Const::Int(1)),
+                Operand::Const(Const::AnyOps(Ty::Num)),
+            ],
+            Ty::TypedArray(crate::ty::Prim::F64),
+            Repr::F64,
+        );
+        Some(b.materialise(one, Ty::TypedArray(crate::ty::Prim::F64), Repr::F64))
+    };
+    Ok((closure, name, ret, slot))
+}
+
+pub fn join<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(a_e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`join` needs two bodies");
+    };
+    let Some(b_e) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`join` needs two bodies");
+    };
+    let (ca, ta, ra, sa) = half(b, a_e, "join")?;
+    let (cb, tb, rb, sb) = half(b, b_e, "join")?;
+    let null = Operand::Const(Const::Undef);
+    let call = b.rt_call(
+        "ts_par_join",
+        vec![
+            Operand::Const(Const::FnRef(ta)),
+            ca,
+            sa.clone().unwrap_or_else(|| null.clone()),
+            Operand::Const(Const::FnRef(tb)),
+            cb,
+            sb.clone().unwrap_or_else(|| null.clone()),
+        ],
+        Ty::Void,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Eval(call));
+
+    // The pair, read back out of the two slots. A body that answers nothing
+    // puts `undefined` in its half, which is what its declared `void` is.
+    let items = vec![ra.clone(), rb.clone()];
+    let Some(&shape) = b.a.tuple_shape.get(&items) else {
+        return err(b.file, cx.span, "`join`'s pair has no layout");
+    };
+    let mut read = |slot: Option<Operand>, t: &Ty| -> Operand {
+        match slot {
+            Some(o) => {
+                let l = o.local().expect("a slot is a local");
+                let rv = RValue::Load(Place::Index {
+                    base: l,
+                    index: Box::new(Operand::Const(Const::Int(0))),
+                });
+                b.into_temp(rv, Ty::Num, Repr::F64)
+            }
+            None => {
+                let _ = t;
+                Operand::Const(Const::Undef)
+            }
+        }
+    };
+    let va = read(sa, &ra);
+    let vb = read(sb, &rb);
+    let rv = RValue::Tuple { items: vec![va, vb], shape };
+    Ok((rv, Ty::Tuple(items), Repr::F64))
+}
+
+pub fn scope<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(body_e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`scope` needs a body");
+    };
+    // The scope is opened first and handed to the body as its one argument,
+    // and closed after it returns, which is what makes leaving the scope wait.
+    let open = b.rt_call("ts_par_scope_open", vec![], Ty::ParScope, Repr::F64);
+    let sc = b.materialise(open, Ty::ParScope, Repr::F64);
+    let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::ParScope], Ty::Void)));
+    let (crv, ct, cr) = b.expr_as(body_e, &want, Repr::F64)?;
+    let cb = b.materialise(crv, ct, cr);
+    let call = b.indirect_call(Callee::Closure(cb), vec![sc.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    let close = b.rt_call("ts_par_scope_close", vec![sc], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(close));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+pub fn spawn<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let sc = cx.receiver(b)?;
+    let Some(cb_e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`spawn` needs a body");
+    };
+    let (closure, tname, _, slot) = half(b, cb_e, "spawn")?;
+    let call = b.rt_call(
+        "ts_par_scope_spawn",
+        vec![
+            sc,
+            Operand::Const(Const::FnRef(tname)),
+            closure,
+            slot.unwrap_or(Operand::Const(Const::Undef)),
+        ],
+        Ty::Void,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }

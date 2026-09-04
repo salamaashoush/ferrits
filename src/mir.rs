@@ -1464,6 +1464,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Timeout
         | Ty::Immediate
         | Ty::Worker
+        | Ty::ParScope
         | Ty::MessagePort
         | Ty::Channel(_)
         | Ty::TracingChannel(_)

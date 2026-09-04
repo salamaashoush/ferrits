@@ -27,7 +27,7 @@
 // a call is worth splitting, so most turns run on the calling thread and the
 // pool's own threads are started once and reused; what is being measured is
 // the per-call allocation and not the per-thread one.
-import { parMap, parFor, parReduce } from "tsllvm:parallel";
+import { parMap, parFor, parReduce, join, scope } from "tsllvm:parallel";
 
 const TURNS = Number(process.argv[2] ?? "500");
 
@@ -51,9 +51,39 @@ function inFunction(by: number): number {
   return into[N - 1]!;
 }
 
+// A `join` and a `scope`, whose closures the runtime holds rather than the
+// caller's frame. `join`'s two live on the stack of the call and cannot
+// outlive it; a `spawn`'s does outlive the call, so the scope takes a
+// reference of its own and gives it back when the task is done. Getting that
+// wrong is a use after free rather than a leak, and getting the *other* half
+// wrong is this: a reference taken and never released, one closure a turn.
+function forked(): number {
+  const [a, b] = join(
+    () => {
+      out[0] = 1;
+      return 2;
+    },
+    () => {
+      out[1] = 3;
+      return 4;
+    },
+  );
+  let n = 0;
+  scope((s) => {
+    for (let k = 0; k < 4; k++) {
+      s.spawn(() => {
+        out[k + 2] = k;
+      });
+    }
+  });
+  for (let k = 0; k < 4; k++) n += out[k + 2]!;
+  return a + b + n;
+}
+
 let sink = 0;
 for (let t = 0; t < TURNS; t++) {
   sink += inFunction(t % 3);
+  sink += forked();
 
   const doubled = parMap(src, (x) => x * 2);
   sink += doubled[N - 1]!;

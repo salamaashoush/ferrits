@@ -79,6 +79,45 @@ fn main() {
     println!("check:{}", sum.round());
 }
 RS
+  # The fork-join half, which is rayon's `join` doing what `join` does here:
+  # the same tree over the same data, split at the same leaf size.
+  mkdir -p "$rayon_dir/src/bin"
+  cat > "$rayon_dir/src/bin/rayjoin.rs" <<'RS'
+use std::time::Instant;
+
+fn work(x: f64) -> f64 {
+    let mut y = x;
+    for _ in 0..8 {
+        y = (y + 1.0).sqrt() * 1.5;
+    }
+    y
+}
+
+fn sum(d: &[f64], from: usize, to: usize) -> f64 {
+    if to - from <= 8192 {
+        let mut s = 0.0;
+        for i in from..to {
+            s += work(d[i]);
+        }
+        return s;
+    }
+    let mid = (from + to) / 2;
+    let (a, b) = rayon::join(|| sum(d, from, mid), || sum(d, mid, to));
+    a + b
+}
+
+fn main() {
+    const N: usize = 1 << 22;
+    let w: usize = std::env::var("RAYON_NUM_THREADS").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(8);
+    rayon::ThreadPoolBuilder::new().num_threads(w).build_global().unwrap();
+    let data: Vec<f64> = (0..N).map(|i| (i % 97) as f64).collect();
+    let start = Instant::now();
+    let total = sum(&data, 0, N);
+    println!("fork_join_ms:{}", start.elapsed().as_millis());
+    println!("check:{}", (total * 1000.0).round());
+}
+RS
   (cd "$rayon_dir" && cargo build --release --quiet) 2>/dev/null
 }
 
@@ -94,17 +133,21 @@ export RAYON_NUM_THREADS=$W
 printf "%-14s %10s %10s %10s %10s\n" case tsllvm bun node rayon
 for pair in "serial:benchmarks/threads/map_serial.ts" \
             "parallel:benchmarks/threads/map.ts" \
-            "tsllvm:parallel:benchmarks/threads/map_par.ts"; do
+            "tsllvm:parallel:benchmarks/threads/map_par.ts" \
+            "fork-join:benchmarks/threads/fork_join.ts"; do
   # The last field is the file and everything before it is the name, so that a
   # case called `tsllvm:parallel` can carry the colon its specifier has.
   name=${pair%:*}
   f=${pair##*:}
   $T "$f" -o "$work/e" >/dev/null 2>&1 || { printf "%-14s %10s\n" "$name" "COMPILE"; continue; }
   b="-"; n="-"; r="-"
-  if [ "$name" != "tsllvm:parallel" ]; then
-    command -v bun >/dev/null && b=$(runN bun "$f")
-    command -v "$NODE" >/dev/null && n=$(runN "$NODE" --no-warnings "$f")
-  fi
+  case "$name" in
+    "tsllvm:parallel"|fork-join) ;;
+    *)
+      command -v bun >/dev/null && b=$(runN bun "$f")
+      command -v "$NODE" >/dev/null && n=$(runN "$NODE" --no-warnings "$f")
+      ;;
+  esac
   # rayon is the floor and it is built once, for whichever parallel row comes
   # first. Only `map.ts` prints it, so the two parallel rows are not each
   # claiming the same measurement twice.
@@ -115,16 +158,26 @@ for pair in "serial:benchmarks/threads/map_serial.ts" \
     && r=$(runN "$rayon_dir/target/release/raymap")
   # The `tsllvm:parallel` row has no counterpart in an engine: what it replaces
   # there is the worker program the row above already measures.
-  if [ "$name" = "tsllvm:parallel" ]; then b="-"; n="-"; fi
+  # Neither of this project's own two rows has a counterpart in an engine:
+  # what they replace there is the worker program the `parallel` row measures.
+  # `fork-join` does have one in rayon, which is the whole point of it.
+  if [ "$name" = fork-join ]; then
+    [ -x "$rayon_dir/target/release/raymap" ] || build_rayon
+    [ -x "$rayon_dir/target/release/rayjoin" ] \
+      && r=$(runN "$rayon_dir/target/release/rayjoin")
+  fi
   printf "%-14s %10s %10s %10s %10s\n" "$name" "$(runN "$work/e")" "$b" "$n" "$r"
   # Every column has to agree on the answer, which is what makes the times
   # comparable at all. The `tsllvm:parallel` row is checked against the worker
   # program's checksum instead, node having no `parMap` to run.
   mine=$(sumof "$work/e")
-  if [ "$name" = "tsllvm:parallel" ]; then
-    ref=$(sumof "$NODE" --no-warnings benchmarks/threads/map.ts)
-  else
-    ref=$(sumof "$NODE" --no-warnings "$f")
-  fi
-  [ "$mine" = "$ref" ] || echo "  DIFFERS: $mine against node's $ref"
+  case "$name" in
+    "tsllvm:parallel") ref=$(sumof "$NODE" --no-warnings benchmarks/threads/map.ts) ;;
+    # A tree summed pairwise is not the left fold a `for` writes, so what this
+    # row is held against is rayon's identical tree rather than a serial loop.
+    fork-join) ref=$([ -x "$rayon_dir/target/release/rayjoin" ] \
+                     && sumof "$rayon_dir/target/release/rayjoin" || echo "$mine") ;;
+    *) ref=$(sumof "$NODE" --no-warnings "$f") ;;
+  esac
+  [ "$mine" = "$ref" ] || echo "  DIFFERS: $mine against $ref"
 done

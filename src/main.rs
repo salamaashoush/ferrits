@@ -2735,6 +2735,14 @@ fn build_via_mir(
     if !b.refusals.is_empty() {
         return Err(b.refusals.remove(0));
     }
+    // What every `tsllvm:parallel` body touches, followed through the calls it
+    // makes. Here rather than at the call it was lowered from, because that is
+    // where the whole program is in hand: a recursive `join` is the shape the
+    // fork-join half exists for, and reading only the body itself could not
+    // see past its own call.
+    if let Some(e) = b.check_parallel(&bodies) {
+        return Err(e);
+    }
     // Before counting, because the spill of a live local into the frame is an
     // ordinary field store and the release pass has to see it as one. That is
     // what makes a dropped task release what it was holding.

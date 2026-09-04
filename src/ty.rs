@@ -741,6 +741,14 @@ pub enum Ty {
     /// for them, and an error in one cancels the rest, so no task outlives the
     /// `taskGroup` that started it.
     Group(Box<Ty>),
+    /// The scope `tsllvm:parallel`'s `scope` hands its body, which owns the
+    /// tasks `spawn` starts on the pool.
+    ///
+    /// `Ty::Group` one layer down and not the same thing: that one is
+    /// concurrency, its children being tasks on this thread's own loop, and
+    /// this one is parallelism. A task here runs on a pool thread and answers
+    /// nothing, so the scope carries no element type.
+    ParScope,
     /// What a construct that has already been refused answers.
     ///
     /// Not a type a program can write and not one any value has: reaching it
@@ -1414,6 +1422,7 @@ impl Ty {
             | Ty::Timeout
             | Ty::Immediate
             | Ty::Worker
+            | Ty::ParScope
             | Ty::MessagePort
             | Ty::Blob
             | Ty::WebSocket
@@ -1609,6 +1618,7 @@ impl std::fmt::Display for Ty {
             Ty::TextEncoder => f.write_str("TextEncoder"),
             Ty::Awaitable(t) => write!(f, "{t} | Promise<{t}>"),
             Ty::Group(t) => write!(f, "TaskGroup<{t}>"),
+            Ty::ParScope => f.write_str("ParScope"),
             Ty::Dict(v) => write!(f, "Record<string, {v}>"),
             Ty::Union(i) => write!(f, "union#{i}"),
             Ty::Sum(i) => write!(f, "sum#{i}"),
@@ -1932,6 +1942,16 @@ pub static BUILTINS: &[Builtin] = &[
         "@ts_elem_immediate",
     ),
     b(Ty::Worker, Some("Worker.prototype"), ("ts_worker_dup", "ts_worker_drop"), "@ts_elem_worker"),
+    // A parallel scope. Counted like everything else even though nothing but
+    // the body can name one: leaving the scope is what *waits*, and the count
+    // is what frees, so a scope a program somehow kept holds a struct whose
+    // tasks are all finished rather than a dangling wait.
+    b(
+        Ty::ParScope,
+        Some("ParScope.prototype"),
+        ("ts_par_scope_dup", "ts_par_scope_drop"),
+        "@ts_elem_par_scope",
+    ),
     b(Ty::MessagePort, Some("MessagePort.prototype"), ("ts_worker_dup", "ts_worker_drop"), "@ts_elem_worker"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),

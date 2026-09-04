@@ -729,6 +729,61 @@ threaded example added later is covered without anyone remembering, and it is
 in `ready`. `--tsan` and `--sanitize` cannot both be on: address and thread
 each map the whole address space to a shadow of their own.
 
+### `join` and `scope`, and the deque under them
+
+Landed 2026-09-04. `parMap`, `parFor` and `parReduce` are one flat range
+divided once, which is what a static split can do and is not what a parallel
+runtime is for. `join(a, b)` and `scope((s) => ...)` are the other half: the
+work is decided as the program runs, and what balances it is that an idle
+thread takes work off a busy one's deque.
+
+| | 1 thread | 2 | 4 | 8 | 16 | 32 | rayon at 8 |
+|-|-|-|-|-|-|-|-|
+| recursive fork-join sum, 4M elements | 48 ms | 24 | 13 | 6 | 5 | 5 | **6** |
+
+Level with rayon on its own primitive, and near-linear to eight.
+`benchmarks/threads/fork_join.ts` is the program and `run.sh` builds rayon's
+identical tree beside it.
+
+**The deque is `join`'s and not the other way round.** A task lives on the
+stack of whoever pushed it, so a `join` allocates nothing at all. The owner
+pushes and pops at one end and a thief takes at the other. And the thread
+waiting for a stolen task **steals on its behalf** rather than sleeping, which
+is what stops a nest of joins needing a thread per level.
+
+The lock is a plain mutex and that is a measurement rather than a concession.
+An uncontended `pthread_mutex_lock` is 13 nanoseconds here against a `join`'s
+96, so a Chase-Lev deque would take three round trips of 39 down to about 6 and
+is the thing to reach for once `join` is cheap enough for it to show.
+
+**A `join` tree is deterministic and a `parReduce` is not**, and both are
+rayon's properties rather than this compiler's. The tree's shape is the
+program's, so the answer is bit-identical at one thread and at thirty-two;
+`benchmarks/threads/fork_join.ts` and `examples/extensions/parallel.ts` are
+both checked that way. A `parReduce`'s partials are one per slice, so its
+answer follows the pool's width. Neither is the left fold a `for` writes,
+summing in a different order being what a parallel reduction is.
+
+**A `spawn`'s closure needs a reference and a `join`'s does not**, which cost a
+wrong answer to find. `join` holds both closures across the call, so neither
+can go while a thief has one. `spawn` returns before its task runs, so the
+release pass frees the closure at what looks like its last use and the task
+runs through a pointer the allocator has handed out again: two of eight
+elements came back zero. The scope takes a reference of its own and gives it
+back when the task is done.
+
+**What a parallel body may touch is checked over the call graph now**, which is
+what made `join` usable at all. It was read off the body alone and stopped at
+every call, so a recursive `join` -- the shape the whole fork-join half exists
+for -- could not be written. `Builder::check_parallel` runs once every body in
+the program is built, which is where a call into one can be followed;
+`ParBody` is what the call site records. The five refusals are unchanged and
+they now name the function they were reached through.
+
+`ts_par_join` and its four neighbours are allowed inside a parallel body even
+though `ts_par_join` unwinds. It unwinds because the bodies it runs may, and
+those bodies are roots of the same walk in their own right.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:

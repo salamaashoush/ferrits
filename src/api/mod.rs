@@ -535,6 +535,7 @@ macro_rules! t {
     ($r:expr, Signal) => { Ty::Signal };
     ($r:expr, Immediate) => { Ty::Immediate };
     ($r:expr, Worker) => { Ty::Worker };
+    ($r:expr, ParScope) => { Ty::ParScope };
     ($r:expr, MessagePort) => { Ty::MessagePort };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather

@@ -18,7 +18,7 @@
 // `parFor` hands the body an index rather than an element, which is the only
 // one of the three that needs no array at all: what it writes into is whatever
 // it reached, and here that is two views over the same allocation.
-import { parMap, parFor, parReduce, width } from "tsllvm:parallel";
+import { parMap, parFor, parReduce, join, scope, width } from "tsllvm:parallel";
 
 const N = 4096;
 
@@ -50,9 +50,9 @@ console.log("for " + out[0] + " " + out[N - 1]);
 
 // A fold. Both of these are associative with the identity written beside them,
 // which is the contract; `+` with 0 and `max` with -Infinity.
-const total = parReduce(src, 0, (a, b) => a + b);
+const whole = parReduce(src, 0, (a, b) => a + b);
 const most = parReduce(src, -Infinity, (a, b) => (a > b ? a : b));
-console.log("sum " + total + " max " + most);
+console.log("sum " + whole + " max " + most);
 
 // A range that is empty, and one of a single element: the first runs no slice
 // at all and the second runs one.
@@ -90,6 +90,51 @@ function scaled(by: number): number {
   return sum;
 }
 console.log("captured " + scaled(3) + " " + scaled(0.5));
+
+// `join`, which is the fork-join primitive the three above could have been
+// written on. Its two bodies run at once and its answer is a pair of what they
+// answer, which a signature cannot spell and a rule over the arguments can.
+const left = new Float64Array(N);
+const right = new Float64Array(N);
+const [ln, rn] = join(
+  () => {
+    for (let i = 0; i < N; i++) left[i] = i * 2;
+    return N;
+  },
+  () => {
+    for (let i = 0; i < N; i++) right[i] = i * 3;
+    return N * 2;
+  },
+);
+console.log("join " + ln + " " + rn + " " + left[N - 1] + " " + right[N - 1]);
+
+// And nested, which is the shape `join` exists for and the static split cannot
+// do: the halves are decided as the program runs. The tree is the program's
+// rather than the pool's, so the answer is the same however many threads run
+// it, which is what makes a floating-point fold reproducible here.
+function total(from: number, to: number): number {
+  if (to - from <= 64) {
+    let s = 0;
+    for (let i = from; i < to; i++) s += left[i]!;
+    return s;
+  }
+  const mid = (from + to) >> 1;
+  const [a, b] = join(() => total(from, mid), () => total(mid, to));
+  return a + b;
+}
+console.log("nested " + total(0, N));
+
+// A scope, which is `join` for a number of tasks not known while compiling.
+// Leaving it waits for every one of them.
+const slots = new Float64Array(16);
+scope((s) => {
+  for (let k = 0; k < 16; k++) {
+    s.spawn(() => {
+      slots[k] = k * k;
+    });
+  }
+});
+console.log("scope " + slots.join(","));
 
 // The pool's width is a number the program may ask for. What it is depends on
 // the machine, so what is printed is that it is one at least: the answer has

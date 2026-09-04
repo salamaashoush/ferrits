@@ -46,6 +46,7 @@ impl<'a> Builder<'a> {
             frame_of: HashMap::default(),
             extra: Vec::new(),
             refusals: Vec::new(),
+            par_bodies: Vec::new(),
             param_cells: Vec::new(),
             param_boxes: Vec::new(),
             param_patterns: Vec::new(),

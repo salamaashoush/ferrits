@@ -52,12 +52,47 @@ members! {
         // is different for exactly that reason.
         fn parReduce(_, Num, (Fn(Num, Num) -> Num)) -> Num =
             Lower::Custom(crate::build::lower::parallel::reduce);
+        // Two pieces of work at once, which is the fork-join primitive
+        // everything else here could have been written on top of. Its answer
+        // is a tuple of what the two bodies answer, which a signature cannot
+        // spell and a rule over the arguments can.
+        fn join(_, _) -> _ from join_ty = Lower::Custom(crate::build::lower::parallel::join);
+        // A number of tasks not known while compiling. The scope owns them and
+        // leaving it waits, which is `taskGroup` one layer down: that one is
+        // concurrency on one thread and this one is parallelism.
+        fn scope((Fn(ParScope) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::parallel::scope);
+
         // How many ways a call splits, which is this machine's thread count or
         // whatever `TSLLVM_PAR_THREADS` says. A program that wants to size
         // something per slice needs it, and a program that does not never
         // starts the pool by asking.
         fn width() -> Num = Lower::Rt("ts_par_width", &[]);
     }
+
+    // What `scope` hands its body. `spawn` is the only thing that may be done
+    // with one, and it may not outlive the body: the scope is closed on the way
+    // out, which is what makes leaving it wait.
+    "ParScope.prototype" {
+        fn spawn((Fn() -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::parallel::spawn);
+    }
+}
+
+/// The tuple `join` answers: what its two bodies answer, in order.
+///
+/// A member has one signature and these two do not have to agree, so the pair
+/// is a rule over the arguments rather than something the table could write.
+fn join_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let ret = |i: usize| match r.args().get(i).map(Ty::inner) {
+        Some(Ty::Fn(f)) => Ok(f.ret.clone()),
+        _ => Err(format!(
+            "`join`'s {} argument has to be a function of no arguments, written at the call",
+            if i == 0 { "first" } else { "second" }
+        )),
+    };
+    let (a, b) = (ret(0)?, ret(1)?);
+    Ok(Ty::Tuple(vec![a, b]))
 }
 
 /// A `parMap` answers an array of the same width as the one it was given.

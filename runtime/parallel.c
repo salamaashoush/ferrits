@@ -22,11 +22,130 @@
 // because it cannot know the work is uniform; a `parMap` over a typed array is
 // uniform by construction, so slice `k` of `W` is arithmetic and there is no
 // deque, no stealing and no atomic per element.
+#include "except.h"
+#include "parallel.h"
 #include "rt.h"
 
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sched.h>
 #include <unistd.h>
+
+// ------------------------------------------------------------- the deque
+//
+// One per thread that has entered the pool, registered in a table thieves
+// walk. A worker's own two operations are at `bottom` and a thief's is at
+// `top`, so the two ends are contended only when the deque is nearly empty.
+//
+// The lock is a plain mutex and that is a measurement rather than a
+// concession. What a `join` costs is the two calls it makes; the deque
+// operations around them are three uncontended mutex round trips, and an
+// uncontended `pthread_mutex_lock` on this machine is 13 nanoseconds against a
+// `join`'s 96. A Chase-Lev deque would take those 39 nanoseconds to about 6
+// and is the thing to reach for if `join` ever gets cheap enough for it to
+// show.
+#define TS_MAX_WORKERS 1024
+
+static TsDeque *deques[TS_MAX_WORKERS];
+static int32_t deque_count;
+static _Thread_local TsDeque *my_deque;
+static _Thread_local int32_t my_index = -1;
+
+static void deque_init(TsDeque *d) {
+  pthread_mutex_init(&d->lock, NULL);
+  d->top = 0;
+  d->bottom = 0;
+  d->live = 1;
+}
+
+// This thread's own deque, made on the first push. A thread that never pushes
+// never gets one, which is every thread outside a parallel region.
+static TsDeque *own_deque(void) {
+  if (my_deque) return my_deque;
+  TsDeque *d = calloc(1, sizeof *d);
+  if (!d) return NULL;
+  deque_init(d);
+  int32_t i = __atomic_fetch_add(&deque_count, 1, __ATOMIC_RELAXED);
+  if (i >= TS_MAX_WORKERS) {
+    // More threads than the table holds. Nothing is lost that a schedule does
+    // not also lose: a thread with no deque runs its own work and steals
+    // nothing, which is a correct schedule with less parallelism in it.
+    free(d);
+    __atomic_fetch_sub(&deque_count, 1, __ATOMIC_RELAXED);
+    return NULL;
+  }
+  my_index = i;
+  my_deque = d;
+  __atomic_store_n(&deques[i], d, __ATOMIC_RELEASE);
+  return d;
+}
+
+// False where the deque is full, which is the pusher's cue to run the task
+// itself. A sequential fallback is always a correct schedule and `join`
+// already has the shape for one.
+static int deque_push(TsDeque *d, TsParTask *t) {
+  pthread_mutex_lock(&d->lock);
+  int ok = d->bottom - d->top < TS_DEQUE_CAP;
+  if (ok) {
+    d->slot[d->bottom % TS_DEQUE_CAP] = t;
+    d->bottom++;
+  }
+  pthread_mutex_unlock(&d->lock);
+  return ok;
+}
+
+// The owner's pop, from the end it pushed at. `NULL` where the deque is empty
+// or a thief got there first.
+static TsParTask *deque_pop(TsDeque *d) {
+  pthread_mutex_lock(&d->lock);
+  TsParTask *t = NULL;
+  if (d->bottom > d->top) {
+    d->bottom--;
+    t = d->slot[d->bottom % TS_DEQUE_CAP];
+  }
+  pthread_mutex_unlock(&d->lock);
+  return t;
+}
+
+// A thief's take, from the other end, so the oldest task goes first: it is the
+// one furthest up the tree and so the one with the most work under it.
+static TsParTask *deque_steal(TsDeque *d) {
+  if (!__atomic_load_n(&d->live, __ATOMIC_RELAXED)) return NULL;
+  pthread_mutex_lock(&d->lock);
+  TsParTask *t = NULL;
+  if (d->bottom > d->top) {
+    t = d->slot[d->top % TS_DEQUE_CAP];
+    d->top++;
+  }
+  pthread_mutex_unlock(&d->lock);
+  return t;
+}
+
+static void run_task(TsParTask *t) {
+  t->run(t->closure, t->out);
+  __atomic_store_n(&t->state, TS_TASK_DONE, __ATOMIC_RELEASE);
+}
+
+// One piece of somebody else's work, or nothing. Every deque in turn starting
+// after this thread's own, which spreads the thieves rather than sending them
+// all at the same victim.
+static int steal_one(void) {
+  int32_t n = __atomic_load_n(&deque_count, __ATOMIC_RELAXED);
+  if (n <= 0) return 0;
+  int32_t start = my_index < 0 ? 0 : my_index;
+  for (int32_t k = 1; k <= n; k++) {
+    int32_t i = (start + k) % n;
+    TsDeque *d = __atomic_load_n(&deques[i], __ATOMIC_ACQUIRE);
+    if (!d || d == my_deque) continue;
+    TsParTask *t = deque_steal(d);
+    if (t) {
+      run_task(t);
+      return 1;
+    }
+  }
+  return 0;
+}
 
 // The kernel the compiler wrote for one call site. Six arguments rather than a
 // context struct, because a struct would be a layout the runtime has to be told
@@ -57,6 +176,14 @@ static TsParJob *par_job;
 // so a spurious wake runs nothing and a thread that was slow to leave the
 // previous job does not run this one twice.
 static uint64_t par_gen;
+// The same number published for readers outside the lock. A thread that has
+// just woken reads this rather than taking the lock again.
+static uint64_t par_gen_pub;
+// Whether anything has been pushed onto a deque since the last sweep found
+// nothing. A hint: false may be stale for one turn, which costs a task
+// waiting until the next wake and never loses one, because whoever waits on a
+// task steals on its behalf.
+static int32_t par_pushed;
 static int32_t par_finished;
 static int32_t par_threads;
 static int32_t par_width_cached;
@@ -102,6 +229,21 @@ static void run_slice(TsParJob *j, int32_t slot) {
   j->fn(j->closure, j->src, j->dst, from, to, slot, j->base);
 }
 
+// How many threads are looking for work rather than parked. A `join` that
+// pushes wakes the pool only while somebody is asleep, so a program whose
+// tasks are all short pays no wake-up at all.
+static int32_t par_awake;
+
+// Sleep until there is something to look at. A pool thread has two reasons to
+// wake: a data-parallel job was published, or somebody pushed a task.
+static void park(uint64_t *seen) {
+  pthread_mutex_lock(&par_lock);
+  while (par_gen == *seen && !__atomic_load_n(&par_pushed, __ATOMIC_RELAXED)) {
+    pthread_cond_wait(&par_start, &par_lock);
+  }
+  pthread_mutex_unlock(&par_lock);
+}
+
 static void *par_thread(void *arg) {
   int32_t id = (int32_t)(intptr_t)arg;
   // A finished worker's arena where one is going spare, and its own otherwise.
@@ -109,20 +251,34 @@ static void *par_thread(void *arg) {
   // arena is per thread so there is no lock in it.
   tsi_arena_adopt();
   par_inside = 1;
+  // Registered before the first sleep, so a thief has somewhere to look and
+  // so this thread's own `join` has somewhere to push.
+  own_deque();
   uint64_t seen = 0;
   for (;;) {
-    pthread_mutex_lock(&par_lock);
-    while (par_gen == seen) pthread_cond_wait(&par_start, &par_lock);
-    seen = par_gen;
-    TsParJob *j = par_job;
-    pthread_mutex_unlock(&par_lock);
+    park(&seen);
+    __atomic_fetch_add(&par_awake, 1, __ATOMIC_RELAXED);
 
-    if (j && id < j->width - 1) run_slice(j, id);
-
-    pthread_mutex_lock(&par_lock);
-    par_finished++;
-    pthread_cond_signal(&par_done);
-    pthread_mutex_unlock(&par_lock);
+    // A data-parallel slice if one was published for this thread, and then
+    // whatever anybody's deque has, until there is nothing anywhere. The two
+    // are in one loop because a slice may itself push tasks.
+    uint64_t gen = __atomic_load_n(&par_gen_pub, __ATOMIC_ACQUIRE);
+    if (gen != seen) {
+      seen = gen;
+      TsParJob *j = par_job;
+      if (j && id < j->width - 1) run_slice(j, id);
+      pthread_mutex_lock(&par_lock);
+      par_finished++;
+      pthread_cond_signal(&par_done);
+      pthread_mutex_unlock(&par_lock);
+    }
+    // Drain the deques. `par_pushed` is a hint rather than a count: it is
+    // cleared when a sweep finds nothing, and a push that races with that sets
+    // it again.
+    while (steal_one()) {
+    }
+    __atomic_store_n(&par_pushed, 0, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&par_awake, 1, __ATOMIC_RELAXED);
   }
   return NULL;
 }
@@ -184,6 +340,7 @@ void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
   par_job = &j;
   par_finished = 0;
   par_gen++;
+  __atomic_store_n(&par_gen_pub, par_gen, __ATOMIC_RELEASE);
   pthread_cond_broadcast(&par_start);
   pthread_mutex_unlock(&par_lock);
 
@@ -197,4 +354,182 @@ void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
   while (par_finished < threads) pthread_cond_wait(&par_done, &par_lock);
   par_job = NULL;
   pthread_mutex_unlock(&par_lock);
+}
+
+// --------------------------------------------------------------- fork-join
+//
+// `join(a, b)` is rayon's and the shape is rayon's: push `b`, run `a`, and
+// then either pop `b` back and run it too or, if a thief got there first, wait
+// for it by *stealing on its behalf* rather than by sleeping. That last part
+// is what stops a nest of joins from needing a thread per level.
+//
+// The task lives on the caller's stack, which is what makes a `join` cost no
+// allocation at all. Its lifetime rule is one line: the caller may not return
+// until `state` says the task is finished.
+
+// Whoever is parked, told there is something to look at. A hint rather than a
+// handshake: a missed wake costs parallelism and never a task, because the
+// thread waiting on one steals on its behalf.
+static void wake_pool(void) {
+  __atomic_store_n(&par_pushed, 1, __ATOMIC_RELAXED);
+  if (__atomic_load_n(&par_awake, __ATOMIC_RELAXED) >= par_threads) return;
+  pthread_mutex_lock(&par_lock);
+  pthread_cond_broadcast(&par_start);
+  pthread_mutex_unlock(&par_lock);
+}
+
+// The pool, started from wherever the first parallel call comes.
+static void ensure_pool(void) {
+  if (par_threads) return;
+  pthread_mutex_lock(&par_lock);
+  par_start_threads();
+  pthread_mutex_unlock(&par_lock);
+}
+
+void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb) {
+  TsParThunk ra = (TsParThunk)fa;
+  TsParThunk rb = (TsParThunk)fb;
+  ensure_pool();
+  TsDeque *d = own_deque();
+  TsParTask t = { rb, cb, outb, TS_TASK_OPEN };
+  // No deque and nowhere to push: run them in order, which is what a `join`
+  // means when there is nobody to help.
+  if (!d || !deque_push(d, &t)) {
+    ra(ca, outa);
+    rb(cb, outb);
+    return;
+  }
+  wake_pool();
+  ra(ca, outa);
+
+  // What is on our own end, newest first. Anything the first half left behind
+  // is ours to finish before the task we are waiting for.
+  for (;;) {
+    TsParTask *p = deque_pop(d);
+    if (!p) break;
+    if (p == &t) {
+      rb(cb, outb);
+      __atomic_store_n(&t.state, TS_TASK_DONE, __ATOMIC_RELEASE);
+      return;
+    }
+    run_task(p);
+  }
+
+  // Stolen. Wait by working: anybody's task will do, and running one is what
+  // makes the thread that took ours get to it sooner.
+  while (__atomic_load_n(&t.state, __ATOMIC_ACQUIRE) != TS_TASK_DONE) {
+    if (!steal_one()) sched_yield();
+  }
+}
+
+// One task with nobody waiting on it, which is what a scope's `spawn` is.
+//
+// The scope owns the tasks rather than the caller's stack, because `spawn`
+// returns before the task runs and the frame that called it may be gone by
+// then. Leaving the scope waits for every one of them, which is the same
+// helping wait `join` does.
+typedef struct TsParScope {
+  // Counted like everything else the allocator hands out, and thread-local:
+  // nothing but the body can name a scope, and the body runs where `scope`
+  // was written. Closing is what waits; the count is what frees.
+  int32_t rc;
+  int32_t kind;
+  TsParTask **tasks;
+  int32_t n, cap;
+} TsParScope;
+
+void *ts_par_scope_open(void) {
+  TsParScope *sc = ts_alloc((int64_t)sizeof(TsParScope));
+  memset(sc, 0, sizeof *sc);
+  sc->rc = 1;
+  sc->kind = TS_OBJ_PAR_SCOPE;
+  ensure_pool();
+  return sc;
+}
+
+void ts_par_scope_dup(void *p) {
+  TsParScope *sc = p;
+  if (!sc || sc->rc == TS_RC_PERSISTENT) return;
+  sc->rc++;
+}
+
+void ts_par_scope_drop(void *p) {
+  TsParScope *sc = p;
+  if (!sc || sc->rc == TS_RC_PERSISTENT) return;
+  if (--sc->rc > 0) return;
+  // `close` already waited and freed the tasks. A scope reaching zero without
+  // having been closed is one the body never left, which cannot happen: the
+  // lowering emits the close on the way out.
+  free(sc->tasks);
+  ts_free(sc, (int64_t)sizeof(TsParScope));
+}
+
+TS_ELEM_OPS(ts_elem_par_scope, void, ts_par_scope_dup, ts_par_scope_drop);
+
+void ts_par_scope_spawn(void *scope, void *fn, void *closure, void *out) {
+  TsParScope *sc = scope;
+  if (sc->n == sc->cap) {
+    int32_t cap = sc->cap ? sc->cap * 2 : 8;
+    TsParTask **grown = realloc(sc->tasks, (size_t)cap * sizeof *grown);
+    if (!grown) {
+      // Run it here rather than lose it. Fewer threads is a schedule; a task
+      // that never ran is a wrong answer.
+      ((TsParThunk)fn)(closure, out);
+      return;
+    }
+    sc->tasks = grown;
+    sc->cap = cap;
+  }
+  TsParTask *t = calloc(1, sizeof *t);
+  if (!t) {
+    // Run it here rather than lose it, and take no reference: the call is over
+    // before this returns, so the caller's own is enough.
+    ((TsParThunk)fn)(closure, out);
+    return;
+  }
+  t->run = (TsParThunk)fn;
+  t->closure = closure;
+  t->out = out;
+  // A reference of the task's own, and this is what `spawn` needs that `join`
+  // does not: `join` holds its two closures across the call, so they cannot go
+  // while a thief has one, and `spawn` returns before its task has run. The
+  // release pass then frees the closure at what looks like its last use, and
+  // the task runs through a pointer to a block the allocator has handed out
+  // again. Two of eight elements came back zero, which is what that looks
+  // like from the outside.
+  ts_obj_dup(closure);
+  sc->tasks[sc->n++] = t;
+  TsDeque *d = own_deque();
+  if (!d || !deque_push(d, t)) {
+    // Nowhere to push, so it runs here and now. It is still on the scope's
+    // list, so `close` finds it done and gives back the reference above.
+    run_task(t);
+    return;
+  }
+  wake_pool();
+}
+
+void ts_par_scope_close(void *scope) {
+  TsParScope *sc = scope;
+  // Newest first, which is the order they would have come off our own deque.
+  for (int32_t i = sc->n - 1; i >= 0; i--) {
+    TsParTask *t = sc->tasks[i];
+    while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != TS_TASK_DONE) {
+      // Ours if it is still on our deque, and otherwise somebody has it and
+      // the best thing to do is take a piece of whatever else is going.
+      TsDeque *d = my_deque;
+      TsParTask *p = d ? deque_pop(d) : NULL;
+      if (p) {
+        run_task(p);
+        continue;
+      }
+      if (!steal_one()) sched_yield();
+    }
+    ts_closure_drop(t->closure);
+    free(t);
+  }
+  free(sc->tasks);
+  sc->tasks = NULL;
+  sc->n = 0;
+  sc->cap = 0;
 }

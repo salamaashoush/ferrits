@@ -27,11 +27,11 @@ for (let i = 0; i < N; i++) {
 }
 console.log("for " + out[0] + " " + out[N - 1]);
 
-let total = 0;
-for (let i = 0; i < N; i++) total = total + src[i]!;
+let whole = 0;
+for (let i = 0; i < N; i++) whole = whole + src[i]!;
 let most = -Infinity;
 for (let i = 0; i < N; i++) most = most > src[i]! ? most : src[i]!;
-console.log("sum " + total + " max " + most);
+console.log("sum " + whole + " max " + most);
 
 for (let i = 3; i < 3; i++) {
   out[i] = -1;
@@ -61,5 +61,36 @@ function scaled(by: number): number {
   return sum;
 }
 console.log("captured " + scaled(3) + " " + scaled(0.5));
+
+const left = new Float64Array(N);
+const right = new Float64Array(N);
+const ln = ((): number => {
+  for (let i = 0; i < N; i++) left[i] = i * 2;
+  return N;
+})();
+const rn = ((): number => {
+  for (let i = 0; i < N; i++) right[i] = i * 3;
+  return N * 2;
+})();
+console.log("join " + ln + " " + rn + " " + left[N - 1] + " " + right[N - 1]);
+
+function total(from: number, to: number): number {
+  if (to - from <= 64) {
+    let s = 0;
+    for (let i = from; i < to; i++) s += left[i]!;
+    return s;
+  }
+  const mid = (from + to) >> 1;
+  const a = total(from, mid);
+  const b = total(mid, to);
+  return a + b;
+}
+console.log("nested " + total(0, N));
+
+const slots = new Float64Array(16);
+for (let k = 0; k < 16; k++) {
+  slots[k] = k * k;
+}
+console.log("scope " + slots.join(","));
 
 console.log("width " + true);

@@ -17,4 +17,20 @@ pub(super) static MEMBERS: &[Rt] = &[
     // program's own code, and a helper that calls back into it has to say so or
     // the landing pad around the call is deleted.
     rt("ts_par_run", "void", &["ptr", "ptr", "ptr", "ptr", "double", "double"], Flag::NONE),
+    // The fork-join half. Two thunks, two closures and somewhere to put each
+    // answer: `join` pushes the second, runs the first, and either takes the
+    // second back or waits for it by stealing on its behalf.
+    rt(
+        "ts_par_join",
+        "void",
+        &["ptr", "ptr", "ptr", "ptr", "ptr", "ptr"],
+        Flag::NONE,
+    ),
+    // A scope, which is `join` for a number of tasks not known while
+    // compiling. It owns them, because `spawn` returns before its task runs.
+    rt("ts_par_scope_open", "ptr", &[], Flag::NONE),
+    rt("ts_par_scope_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_par_scope_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_par_scope_spawn", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_par_scope_close", "void", &["ptr"], Flag::NONE),
 ];
