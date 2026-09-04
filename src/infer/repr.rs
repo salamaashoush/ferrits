@@ -895,13 +895,17 @@ impl<'a> Infer<'a> {
                     _ => false,
                 };
                 if let ForStatementLeft::VariableDeclaration(d) = &s.left {
-                    if bound_f64 {
-                        if let BindingPattern::BindingIdentifier(id) = &d.declarations[0].id {
-                            if let Some(sym) = self.binding_sym(id) {
-                                self.demote_var(sym);
-                            }
-                        }
-                    }
+                    // The element the loop binds, walked the same way a
+                    // declaration's initialiser is: `for (const [q, r] of
+                    // pairs)` binds two names by position and demoting only a
+                    // plain identifier truncated both.
+                    let elem = crate::api::elem_of(arr_ty.as_ref().unwrap_or(&Ty::Void));
+                    let src = (!matches!(elem, Ty::Void)).then_some(elem);
+                    // `bound_f64` is the whole-element question the loop
+                    // already asked. A pattern reads *into* the element, so
+                    // where that says nothing the width is the position's.
+                    let r = if bound_f64 { Repr::F64 } else { Repr::Int };
+                    self.demote_pattern(&d.declarations[0].id, src.as_ref(), r);
                 }
                 self.rp_stmt(&s.body);
             }
@@ -935,26 +939,106 @@ impl<'a> Infer<'a> {
                 // `0 1`, in a class, in an object literal and in a function
                 // alike, and nothing said so. It hid because the obvious test
                 // of it uses whole numbers.
-                BindingPattern::ObjectPattern(o) => {
-                    let obj = self.ty_at_opt(init.node_id());
-                    for prop in &o.properties {
-                        let Some(name) = crate::infer::field_name(&prop.key) else {
-                            continue;
-                        };
-                        let BindingPattern::BindingIdentifier(id) = &prop.value else {
-                            continue;
-                        };
-                        let Some(s) = self.binding_sym(id) else { continue };
-                        if !self.var_ty_of(s).is_some_and(|t| t.inner().is_num()) {
-                            continue;
-                        }
-                        if self.member_repr(obj.as_ref(), &name) == Repr::F64 {
-                            self.demote_var(s);
-                        }
-                    }
+                other => {
+                    let src = self.ty_at_opt(init.node_id());
+                    self.demote_pattern(other, src.as_ref(), r);
                 }
-                _ => {}
             }
+        }
+    }
+
+    /// Every name a pattern binds, demoted where what it is bound to is a
+    /// double.
+    ///
+    /// One walk rather than an arm per shape, because a pattern nests: the
+    /// `[n, o]` inside `const [m, [n, o]] = ...` is the same question one
+    /// level down, and two flat arms answered it for the outer names and left
+    /// the inner ones at the default. The default is the integer, so what that
+    /// produced was `9 10` where the program wrote `9.25` and `10.125`.
+    ///
+    /// It is also why `for (const [q, r] of pairs)` was wrong: the loop
+    /// demoted a plain identifier and nothing else.
+    fn demote_pattern(&mut self, pat: &'a BindingPattern<'a>, src: Option<&Ty>, r: Repr) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                if r != Repr::F64 {
+                    return;
+                }
+                let Some(s) = self.binding_sym(id) else { return };
+                if self.var_ty_of(s).is_some_and(|t| t.inner().is_num()) {
+                    self.demote_var(s);
+                }
+            }
+            BindingPattern::ArrayPattern(ap) => {
+                for (i, el) in ap.elements.iter().enumerate() {
+                    let Some(el) = el else { continue };
+                    let sub = self.element_ty(src, i);
+                    self.demote_pattern(el, sub.as_ref(), self.element_repr(src, i));
+                }
+                // A rest element binds an array rather than a number and has
+                // no width of its own to get wrong.
+            }
+            BindingPattern::ObjectPattern(o) => {
+                for prop in &o.properties {
+                    let Some(name) = crate::infer::field_name(&prop.key) else { continue };
+                    let sub = self.member_ty(src, &name);
+                    let r = self.member_repr(src, &name);
+                    self.demote_pattern(&prop.value, sub.as_ref(), r);
+                }
+            }
+            // A default is the same name with a fall-back beside it, so what
+            // it binds is decided the same way.
+            BindingPattern::AssignmentPattern(ap) => {
+                self.demote_pattern(&ap.left, src, r)
+            }
+        }
+    }
+
+    /// The type at position `i` of a tuple, or of every element of an array.
+    fn element_ty(&self, src: Option<&Ty>, i: usize) -> Option<Ty> {
+        match src.map(Ty::inner) {
+            Some(Ty::Tuple(items)) => items.get(i).cloned(),
+            Some(Ty::Array(e)) => Some((**e).clone()),
+            _ => None,
+        }
+    }
+
+    /// The type of one property, for the same walk one shape along.
+    fn member_ty(&self, obj: Option<&Ty>, prop: &str) -> Option<Ty> {
+        match obj.map(Ty::inner) {
+            Some(Ty::Class(c)) => {
+                self.a.classes.get(c).and_then(|ci| ci.field(prop)).map(|(_, f)| f.ty.clone())
+            }
+            Some(Ty::Shape(i)) => self
+                .a
+                .shapes
+                .get(*i as usize)
+                .and_then(|sh| sh.fields.iter().find(|f| f.name == prop))
+                .map(|f| f.ty.clone()),
+            Some(Ty::Dict(v)) => Some((**v).clone()),
+            _ => None,
+        }
+    }
+
+    /// What reading position `i` out of this value answers as.
+    ///
+    /// `F64` where the type does not say, for the reason `member_repr` gives:
+    /// an integer held as a double is slower and right, and a double held as
+    /// an integer is a wrong number.
+    fn element_repr(&self, src: Option<&Ty>, i: usize) -> Repr {
+        match src.map(Ty::inner) {
+            Some(Ty::Tuple(items)) => self
+                .a
+                .tuple_shape
+                .get(items)
+                .and_then(|sh| self.a.shapes.get(*sh as usize))
+                .and_then(|sh| sh.fields.get(i))
+                .map_or(Repr::F64, |f| f.repr),
+            // Every element of an array is the same width, and that width is
+            // the fixpoint's own answer for the element type rather than a
+            // second opinion here.
+            Some(Ty::Array(e)) if e.is_num() => self.a.elem_repr(e),
+            _ => Repr::F64,
         }
     }
 
