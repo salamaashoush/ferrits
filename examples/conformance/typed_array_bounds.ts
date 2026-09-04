@@ -1,3 +1,8 @@
+// tsc-diverges: TS2532 -- `rmw[i] += 5` and `rmw[i]++` under an index this
+// compiler proved inside the view keep the plain element type. `tsc
+// --noUncheckedIndexedAccess` has no such proof and always adds `undefined`,
+// so it asks for a check that cannot fail. That proof is the point of this
+// file, so the divergence is the feature rather than an accident of it.
 // Where a loop over a typed array may drop its bounds check, and where it may
 // not.
 //

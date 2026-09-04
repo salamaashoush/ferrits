@@ -359,6 +359,12 @@ checksum, `sqrt` being correctly rounded everywhere:
 | parallel, eight ways | 43 ms | 55 | 77 | 20 |
 | speedup over its own serial | 7.5x | 6.0x | 4.3x | 7.9x |
 
+Both of this compiler's columns moved afterwards, and neither move was a
+threading change. The serial one is 162 ms once the bounds check comes off the
+kernel's loop, and `tsllvm:parallel` is 21 ms against the worker program's 44.
+The two sections below have each measurement; this table is what they are
+measured against.
+
 Two things are in that table and they pull opposite ways.
 
 **The threading is as good as rayon's.** 7.5 of a possible 8 against rayon's
@@ -503,6 +509,169 @@ the compiler, so it is its own change with its own gate rather than one tacked
 onto this. No `examples/leaks/` case covers it, which is why nothing found it
 before.
 
+### Four names node has that this said it did not
+
+Landed 2026-09-04. `MessageChannel`, `BroadcastChannel`, `w.threadName` and
+`w.cpuUsage()` were each refused as a name `node:worker_threads` does not
+export, which is a claim about node and is false. They are declared now, so
+each reads as a gap here rather than as a lie about the surface.
+
+The same for five events, and that one needed a mechanism. `Worker` has
+`online`, `error` and `messageerror`, `MessagePort` has `messageerror` and
+`close`, and an event with no row in `src/api/event.rs` refuses with
+"`Worker` has no `error` event", which is the same lie one rung down. An empty
+`set` on an `Event` is that table's `Lower::Todo`: `abi-check` skips it, and
+both the checker and the lowering refuse it as declared and not built. It has
+to be a row rather than an absence because the two refusals read differently
+and only one of them is true.
+
+**`online` is built rather than declared**, and the ordering is the whole of
+what there was to decide. The worker posts it from its own thread just before
+its module body runs, through the queue a message goes through, so it cannot
+arrive after an answer to a message sent before it. `examples/modules/online`
+pins `online message:1 message:2 message:3 exit:1` against node and bun over
+ten runs, and the case it pins is the one the parent writes:
+`new Worker(f); w.postMessage(1)` on the next line, where the thread has not
+reached its first statement and the message waits on the worker.
+
+`error` is still declared and not built, and it is the item below rather than
+this one: what it needs is an `Error` crossing a port.
+
+### A `parMap` that answers to rayon, and the 2x that was not a thread
+
+Landed 2026-09-04. `NEXT-CONCURRENCY`'s table said the parallel column was 43
+ms against rayon's 20, and that the gap was not scheduling: the serial pass was
+321 ms against Rust's 158 because LLVM vectorises theirs and not ours. Both
+halves are closed and neither was a threading change.
+
+| | before | after | rayon |
+|-|--------|-------|-------|
+| serial map, 8M doubles, 24 sqrt each | 321 ms | **162** | 158 |
+| parallel, eight ways | 43 ms | **21** | 20 |
+
+**The serial half was two branches.** `for (let i = 0; i < N; i++)` over a
+`new Float64Array(N)` kept a bounds check on the read and a range test on the
+store, because `bce.rs` wanted the loop test to name `data.length` and a
+numeric kernel writes the length once and uses it. It is the same fact: a
+view's length is its buffer's, the buffer is the view's own, and `resize` and
+`transfer` both have to be spelled through `.buffer`. `OPTIMIZATIONS.md` 2a has
+the rule and the measurement, and the store was the half that mattered, a
+branch out of the loop body being enough on its own to stop the vectoriser.
+The inner loop was already being unrolled before any of this.
+
+**The parallel half is `tsllvm:parallel`**, which is item four of the brief and
+is below.
+
+What is left of that gap is a loop whose bounds are computed, which is what
+every hand-written slice looks like:
+`for (let i = from; i < to; i++)` with `to` a `Math.floor` of something. `to <=
+n` is true and is not provable without knowing `slot < W`; one test outside the
+loop settles it, and `LoopGuard` already splits a loop on exactly that shape
+for the growth check. `OPTIMIZATIONS.md` says what it would need, which is that
+the two copies disagree about the *type* of `data[i]` and the checker decides
+that once.
+
+### `tsllvm:parallel`: the closure is the thread entry point
+
+Landed 2026-09-04, and it is item four of the second brief. `parMap`, `parFor`
+and `parReduce` under this project's own prefix, node having nothing like them.
+
+**Why it is not a library.** `benchmarks/threads/map.ts` is thirty lines to say
+"map this array eight ways": a second file, `workerData` wiring, slot numbers
+handed out by `postMessage`, and a message count to know when it is done. That
+is a protocol the programmer implements each time, and no library written in
+JavaScript can do better, because a library cannot compile the callback into
+anything.
+
+Four things do it, and no library in an engine could do any of them.
+
+- **The callback is lifted into a thread entry point while compiling.**
+  `lower::parallel` writes a kernel per call site, `ts.par.N`, whose loop calls
+  the lifted lambda through `Callee::Lambda` -- a direct call to a known symbol
+  with the environment read out of the closure. LLVM inlines it and vectorises
+  the loop exactly as it does one written out: `benchmarks/threads/map_par.ts`
+  has 24 `sqrtpd` in its kernel. An indirect call per element would have given
+  up the whole point, and it is why a callback reached through a variable is
+  refused rather than compiled.
+- **The pool is persistent.** `runtime/parallel.c` starts one thread per
+  hardware thread on the first call and parks them on a condition variable in
+  between. `new Worker` is 0.14 ms, which is fine once and ruinous per call.
+- **The split is static.** rayon splits recursively and pays a `join` per level
+  because it cannot know the work is uniform; a `parMap` over a typed array is
+  uniform by construction, so slice `k` of `W` is arithmetic and there is no
+  deque, no stealing and no atomic per element. The dynamic alternative was not
+  built, and the reason is the scaling below rather than an opinion.
+- **The calling thread runs the last slice.** So a width of one needs no
+  threads at all and every call saves a wake-up.
+
+**The measurement, on a thirty-two thread machine with the load average under
+three.** Eight million doubles, twenty-four `Math.sqrt` steps each:
+
+| threads | 1 | 2 | 4 | 8 | 16 | 32 |
+|-|-|-|-|-|-|-|
+| `parMap` | 165 ms | 83 | 42 | 21 | 21 | 14 |
+
+One thread is 165 against the serial loop's 162, so the abstraction is free.
+Eight is 21 against rayon's 20 at the same width and against the worker
+program's 44. The last two columns are why there is no cap on the pool's width:
+sixteen was written here first, as the physical core count, and the machine's
+other sixteen hardware threads are worth 1.4x on a workload that is arithmetic
+and nothing else. `TSLLVM_PAR_THREADS` is rayon's `RAYON_NUM_THREADS` under
+this project's own name, and `benchmarks/threads/run.sh` pins both to eight so
+the comparison is one.
+
+**What a body may touch is read off the body, and that is the `Send` question
+made small.** The brief expected the environment layout to be enough, and it is
+not: a top-level binding a function body reads is a *module global* rather than
+a capture, so `lam.captures` is empty for the shape every kernel actually has.
+`parFor(0, n, (i) => { out[i] = src[i]! * 2 })` over two `const` arrays
+captures nothing at all and reaches both through `@g.out` and `@g.src`.
+
+So the check is two halves. `sendable` reads the closure's captures, and
+`thread_safe` walks the lifted body's MIR. Five things are refused by name.
+
+- **Assigning a module binding.** Several threads writing eight bytes with no
+  atomic anywhere near them.
+- **Reading a counted one.** Using the value takes a reference, and the
+  positive count path is a plain increment by design.
+- **Calling out of the body.** The walk stops at the call, and the callee may
+  do either of the first two. Following the call graph is what would relax it.
+- **Anything that can throw**, `new Error` included. An exception raised on a
+  pool thread has no handler above it, so it walks out of the thread rather
+  than out of the `parMap`.
+- **An `async` or generator body.** It parks into an event loop a pool thread
+  deliberately does not have.
+
+Reading a module global is allowed and is a plain load. Allocating on a pool
+thread is allowed and needs nothing: the bump arena is per thread already, and
+`par_thread` adopts a finished worker's the way a worker does.
+
+**`parReduce` is rayon's `reduce` and not JavaScript's**, and the name says so
+on purpose. The slices are folded independently and their partials folded
+afterwards, so the step has to be associative and `init` has to be its
+identity. That is also the mechanism: the partials are a `Float64Array` of `W`
+seeded with `init`, slice `k` reads `dst[k]` and writes it back, and a slice
+that never ran leaves an identity that folds to nothing.
+
+**No `Flag::LOOP` on anything in `parallel.c`, and it is its own unit for
+that.** A call returns with every slice finished, so a program that writes
+`parMap` must not gain an event loop it would otherwise not have. It is the
+same reason `napi_async.c` is separate, and it is why a pool thread must never
+reach `cur_loop()`.
+
+**One kernel signature serves all three**, which is what keeps the runtime to
+one helper:
+
+```
+void ts.par.N(ptr closure, ptr src, ptr dst, i64 from, i64 to, i64 slot, i64 base)
+```
+
+`parFor` leaves the arrays null and carries its range's start in `base`. Both
+array slots stay pointer-shaped even when unused, which cost an afternoon:
+typing them `number` for `parFor` put them in the floating-point registers and
+every argument after them was read out of the wrong place, so the body silently
+never ran.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
@@ -524,12 +693,20 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
 - A work-stealing scheduler, and the end of `pump_once` re-entrancy.
   `Promise.all`, `race`, `any` and `ts_group_join` all drive a nested loop
   today precisely because they can.
-- **A worker's `error` event**, which is declared nowhere and so is refused by
-  name. What a worker that throws already does is what node does with no
-  `error` listener on it, which was read off node rather than assumed: the
-  message goes to standard error and the process exits 1, with no `exit` event
-  either side. What the event would need is an `Error` crossing a port, which
-  is the first item above.
+- **A worker's `error` event**, which is declared now and not built. What a
+  worker that throws already does is what node does with no `error` listener on
+  it, which was read off node rather than assumed: the message goes to standard
+  error and the process exits 1, with no `exit` event either side. What the
+  event would need is an `Error` crossing a port, which is the first item
+  above. `messageerror` and `MessagePort`'s `close` are declared beside it.
+- **A parallel body that calls the program's own functions.** `thread_safe`
+  stops at a call and refuses it, so `parMap(xs, (x) => helper(x))` does not
+  compile. Following the call graph is the whole of what would relax it, and
+  what it needs is the callee's MIR, which the builder does not have while it
+  is building `main`.
+- **A throw out of a parallel body**, which is refused for the same reason a
+  worker's `error` event is: an exception has no way back to the thread that
+  started the call.
 - **`Atomics.waitAsync`**, whose answer is
   `{ async: false, value: string } | { async: true, value: Promise<string> }`.
   A discriminated union of two records is a shape the table cannot spell as a

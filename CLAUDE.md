@@ -73,6 +73,16 @@ decided about what may cross a port is the rule the rest of that area rests on:
 a message is a `number`, a `SharedArrayBuffer` crosses as `workerData`, and
 anything else is a compile error naming the type.
 
+`tsllvm:parallel` is the other half of that area and is a different mechanism.
+A `parMap`'s callback is **lifted into a thread entry point while compiling**,
+so there is no second file, no port and no message: `src/build/lower/parallel.rs`
+writes a kernel per call site whose loop calls the lifted lambda by name, LLVM
+inlines it, and the loop vectorises like one written out. That takes the
+parallel map to 21 ms against rayon's 20 where the worker program is 44. What a
+body may touch is read off the body's own MIR rather than annotated, and the
+five things it may not do are in that file's `thread_safe`. `runtime/parallel.c`
+is a unit of its own so that nothing in it carries `Flag::LOOP`.
+
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
 compiler has never heard of. Its counts come from `es/LEDGER.md`, which

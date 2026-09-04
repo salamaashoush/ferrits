@@ -983,6 +983,10 @@ These are compile errors with a specific message, never silent divergence:
   carries is eight bytes and what `workerData` carries is a shared buffer;
   anything else is a compile error naming the type, because moving a counted
   value across a thread needs the sharing analysis below
+- a `tsllvm:parallel` body that calls out, throws, or is `async`. What it may
+  touch is read off its own MIR. That walk stops at a call, so following the
+  call graph would relax the first; the other two want an exception to have a
+  way back to the thread that started the call
 - the reference count encoding's negative half. It is designed and unused: the
   two types both threads hold, `TsWorker` and a shared `TsBuffer`, each have
   their own dup and drop pair and got an atomic count there, which keeps
@@ -1729,9 +1733,18 @@ this binary already has, with a loop and a bump arena of its own, and starting
 one costs 0.14 ms against node's 17.9 because there is no module resolution, no
 parse and no isolate. `SharedArrayBuffer` and `Atomics` are the memory both
 threads read. The measurement that was asked for, a parallel map over eight
-million doubles rather than a microbenchmark, is `benchmarks/threads/run.sh`:
-43 ms here against bun's 55, node's 77 and rayon's 20, which is 7.5 of a
-possible 8 against rayon's 7.9.
+million doubles rather than a microbenchmark, is `benchmarks/threads/run.sh`.
+
+The number it prints is now 21 ms against rayon's 20, and getting there took no
+threading change at all. `tsllvm:parallel` is `parMap`, `parFor` and
+`parReduce`. The callback is lifted into a thread entry point while the program
+compiles: `src/build/lower/parallel.rs` writes a kernel per call site whose loop
+calls the lifted lambda by name, so LLVM inlines it and vectorises the loop. The
+pool behind it is persistent rather than a worker per call. The serial column
+moved with it, 322 ms to 162, because `bce.rs` now knows a typed array's length
+where a name holds it, and the branch that check left in the loop was what
+stopped the vectoriser. The worker program is still 44 ms and is what the
+surface replaces.
 
 What is left is the analysis. Which values are shared is a compiler question,
 not a runtime one: something like Rust's `Send`, computed over the whole-program
