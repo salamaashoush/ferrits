@@ -74,14 +74,28 @@ a message is a `number`, a `SharedArrayBuffer` crosses as `workerData`, and
 anything else is a compile error naming the type.
 
 `tsllvm:parallel` is the other half of that area and is a different mechanism.
-A `parMap`'s callback is **lifted into a thread entry point while compiling**,
-so there is no second file, no port and no message: `src/build/lower/parallel.rs`
-writes a kernel per call site whose loop calls the lifted lambda by name, LLVM
-inlines it, and the loop vectorises like one written out. That takes the
-parallel map to 21 ms against rayon's 20 where the worker program is 44. What a
-body may touch is read off the body's own MIR rather than annotated, and the
-five things it may not do are in that file's `thread_safe`. `runtime/parallel.c`
-is a unit of its own so that nothing in it carries `Flag::LOOP`.
+A callback is **lifted into a thread entry point while compiling**, so there is
+no second file, no port and no message: `src/build/lower/parallel.rs` writes a
+kernel per call site whose loop calls the lifted lambda by name, LLVM inlines
+it, and the loop vectorises like one written out. That takes the parallel map
+to 21 ms against rayon's 20 where the worker program is 44, and a recursive
+`join` to 6 ms against rayon's 6.
+
+Sixteen members over two halves. The data-parallel one is `parMap`, `parFor`,
+`parReduce` and eight folds whose step this compiler supplies; the fork-join
+one is `join` and `scope`, over a work-stealing deque where the thread waiting
+for a stolen task steals on its behalf. `configure` settles the pool's width,
+stack and name before it starts. `runtime/parallel.c` is a unit of its own so
+that nothing in it carries `Flag::LOOP`.
+
+What a parallel body may touch is **read off the bodies it reaches** rather
+than annotated, which is `Builder::check_parallel` and runs once every body in
+the program is built. It may not assign a module binding, write through a
+captured cell, throw, be `async`, or make a call this walk cannot follow, and
+each is a compile error naming what it found. What it *may* do is read a
+counted module binding, because the call site hands that binding to the threads
+first: the reference count encoding's negative half is in use, and
+`rc::mark_env_borrows` is what stops a capture being counted at all.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the

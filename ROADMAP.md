@@ -987,10 +987,11 @@ These are compile errors with a specific message, never silent divergence:
   touch is read off its own MIR. That walk stops at a call, so following the
   call graph would relax the first; the other two want an exception to have a
   way back to the thread that started the call
-- the reference count encoding's negative half. It is designed and unused: the
-  two types both threads hold, `TsWorker` and a shared `TsBuffer`, each have
-  their own dup and drop pair and got an atomic count there, which keeps
-  `--rc-check`'s rule that a negative count is a bug
+- the reference count encoding's negative half for every type. It is in use for
+  the four pairs a parallel body can reach, which are an object, a string, an
+  array and the generic path; the other seventy-five each have a dup and drop
+  of their own and none of them is a value that can cross. A socket, a timer
+  and a database handle are refused where they are written
 - a wasm module whose bytes are not known when the program is compiled.
   `WebAssembly.compile` and `WebAssembly.instantiate` over a buffer have no
   type section to read and no code to call, so they are refused by name;
@@ -1736,17 +1737,20 @@ threads read. The measurement that was asked for, a parallel map over eight
 million doubles rather than a microbenchmark, is `benchmarks/threads/run.sh`.
 
 The number it prints is now 21 ms against rayon's 20, and getting there took no
-threading change at all. `tsllvm:parallel` is `parMap`, `parFor` and
-`parReduce`. The callback is lifted into a thread entry point while the program
-compiles: `src/build/lower/parallel.rs` writes a kernel per call site whose loop
-calls the lifted lambda by name, so LLVM inlines it and vectorises the loop. The
-pool behind it is persistent rather than a worker per call. The serial column
-moved with it, 322 ms to 162, because `bce.rs` now knows a typed array's length
-where a name holds it, and the branch that check left in the loop was what
-stopped the vectoriser. The worker program is still 44 ms and is what the
-surface replaces.
+threading change at all. `tsllvm:parallel` is sixteen members over two halves.
+The data-parallel one is `parMap`, `parFor`, `parReduce` and eight folds whose
+step this compiler supplies; the fork-join one is `join` and `scope`, over a
+work-stealing deque, and a recursive `join` is 6 ms against rayon's 6. The
+callback is lifted into a thread entry point while the program compiles:
+`src/build/lower/parallel.rs` writes a kernel per call site whose loop calls the
+lifted lambda by name, so LLVM inlines it and vectorises the loop. The pool
+behind it is persistent rather than a worker per call, and `configure` settles
+its width, stack and name. The serial column moved with it, 322 ms to 162,
+because `bce.rs` now knows a typed array's length where a name holds it, and the
+branch that check left in the loop was what stopped the vectoriser. The worker
+program is still 44 ms and is what the surface replaces.
 
-What is left is the analysis. Which values are shared is a compiler question,
+What is left of the analysis is the coarse half. Which values are shared is a compiler question,
 not a runtime one: something like Rust's `Send`, computed over the whole-program
 field graph, and a value that crosses a thread without it is a compile error
 naming the value, because a data race is the one class of bug `--rc-check`

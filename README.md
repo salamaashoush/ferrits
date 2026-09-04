@@ -507,6 +507,52 @@ the pieces a first example needed:
   at the call. `Atomics.wait` and `Atomics.notify` are a parking lot with the
   address kept per waiter, so a notify counts only its own.
 
+## Data parallelism
+
+```ts
+import { parMap, parFor, parReduce, join, scope } from "tsllvm:parallel";
+
+const out = parMap(data, (x) => Math.sqrt(x + 1) * 1.5);
+const total = parReduce(data, 0, (a, b) => a + b);
+const [l, r] = join(() => sort(lo), () => sort(hi));
+```
+
+Node has nothing like it, so it takes this project's own prefix. What it
+replaces there is `worker_threads` plus a second file plus a message protocol
+per call site: `benchmarks/threads/map.ts` is thirty lines to say "map this
+array eight ways", and `map_par.ts` is one call.
+
+**The callback is lifted into a thread entry point while the program
+compiles.** There is no second file, no port and no message. The compiler
+writes a kernel per call site whose loop calls the lifted lambda by name, so
+LLVM inlines the body and vectorises the loop exactly as it does one written
+out, and the pool underneath is started once rather than per call. Eight
+million doubles with twenty-four `Math.sqrt` steps each, at eight threads:
+
+| | serial | worker threads | `tsllvm:parallel` | rust + rayon |
+|-|--------|----------------|-------------------|--------------|
+| map | 162 ms | 44 | **21** | 20 |
+| recursive fork-join | 48 ms | - | **6** | 6 |
+
+One thread is 165 ms against a hand-written loop's 162, so the abstraction is
+free.
+
+Sixteen members. `parMap`, `parFor` and `parReduce`; the folds `parSum`,
+`parMin`, `parMax`, `parCount`, `parAny`, `parAll`, `parFindIndex` and
+`parFilter`, whose step the compiler supplies so their kernels are arithmetic;
+`join` and `scope` over a work-stealing deque, where the thread waiting for a
+stolen task steals on its behalf rather than sleeping; and `configure` and
+`width` for the pool itself.
+
+**What a body may touch is read off the bodies it reaches**, rather than
+annotated the way Rust's `Send` is. It may not assign a module binding, write
+through a captured cell, throw, be `async`, or make a call the walk cannot
+follow, and each is a compile error naming what it found. What it may do is
+read a counted module binding: the call hands that binding to the threads
+first, which is the reference count encoding's negative half, and a capture is
+borrowed rather than owned so it is not counted at all. `--tsan` is what holds
+all of it, and it found four races on its first run.
+
 ## The terminal
 
 `import { Terminal, Block, List } from "tsllvm:tui/widgets"` is a TUI with
