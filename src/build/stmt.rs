@@ -1463,8 +1463,14 @@ impl<'a> Builder<'a> {
                          program never interned",
                     );
                 };
+                // The record's own operations and not the array's. `inner()`
+                // takes an option off a type and leaves an array alone, so
+                // asking it here handed `ts_elem_array` to a list of records
+                // and each one was released as though it were one: allocated
+                // as 32 bytes and freed as 24, which is what `--rc-check`
+                // trapped on.
+                let ops = crate::build::elem_ops_operand(&elem);
                 let arr_ty = Ty::Array(Box::new(elem));
-                let ops = crate::build::elem_ops_operand(arr_ty.inner());
                 let rv = self.rt_call(
                     "ts_intl_segments_all",
                     vec![subject, ops],

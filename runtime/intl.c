@@ -1664,6 +1664,12 @@ struct TsSegments {
   TsString *input;
   UChar *text;
   int32_t text_len;
+  /// What was asked of the allocator, which is not `text_len`: the buffer is
+  /// sized at one unit per input byte, which is the most UTF-8 can become, and
+  /// the conversion writes fewer for anything outside ASCII. Freeing the
+  /// written length instead is a size the allocator never handed out, which is
+  /// what `--rc-check` traps on.
+  int32_t text_cap;
   TsiLocale locale;
 };
 
@@ -1713,7 +1719,7 @@ void ts_intl_segments_drop(void *v) {
 #endif
   if (--s->rc > 0) return;
   if (s->input) ts_str_drop(s->input);
-  if (s->text) ts_free(s->text, (int64_t)sizeof(UChar) * (s->text_len + 1));
+  if (s->text) ts_free(s->text, (int64_t)sizeof(UChar) * s->text_cap);
   ts_free(s, (int64_t)sizeof(TsSegments));
 }
 
@@ -1746,6 +1752,7 @@ TsSegments *ts_intl_segmenter_segment(TsSegmenter *s, TsString *input) {
   // One UTF-16 unit per byte is the most any UTF-8 sequence becomes, so this
   // is a bound rather than a guess and the buffer is sized once.
   int32_t cap = (int32_t)bytes + 1;
+  out->text_cap = cap;
   out->text = ts_alloc((int64_t)sizeof(UChar) * cap);
   UErrorCode err = U_ZERO_ERROR;
   int32_t wrote = 0;

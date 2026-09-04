@@ -388,12 +388,19 @@ pub fn layout(r: &Record) -> Result<String, String> {
     for f in layout_fields(r) {
         parts.push(match &f.ty {
             Ty::Num => "double",
-            // A boolean, which every field here is a `double` of: the macro
-            // gives each one `Repr::F64` and the runtime writes 1 or 0. Its
-            // width is as obvious as a number's and it counts nothing, which
-            // is the whole of what this list is asking. `isWordLike` on a word
-            // segment is the one that wanted it, and it has to be a boolean
-            // rather than a number because node prints `true` there.
+            // A boolean, which is the one field whose declared width and the
+            // emitter's are not the same word. The shape the emitter lays out
+            // holds an `i1`, and this says `i64` because that is what the C
+            // side writes; the two agree where it counts, which is that the
+            // field starts at the same offset and the record is the same size,
+            // an `i1` in a struct taking a byte and the next pointer landing
+            // on the same eight-byte boundary either way. What the C writes is
+            // 1 or 0, so the byte the `i1` reads is the value.
+            //
+            // It has to be a boolean rather than a number because node prints
+            // `true` for `isWordLike`, and it needed a representation of its
+            // own because at `Repr::F64` a `1.0` is the bits
+            // `3ff0000000000000`, whose low bit is clear.
             Ty::Bool => "i64",
             Ty::Str => "ptr",
             // A `string | undefined` is the string's pointer or a null one, so
