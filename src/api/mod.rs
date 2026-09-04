@@ -306,6 +306,20 @@ pub trait Ret {
 /// what it wanted, which is the contract everywhere else here.
 pub type RetFrom = fn(&mut dyn Ret) -> Result<Ty, String>;
 
+/// The parameter types a call asks for, given the arguments typed before this
+/// one.
+///
+/// `params` reads the receiver, which is enough for a method on a container:
+/// `Array<T>.map`'s callback takes a `T` because the receiver holds one. It is
+/// not enough for a module function whose callback follows an *argument*, and
+/// `parMap(xs, (x) => ...)` is that shape: what the body is handed is what
+/// `xs` holds, and a module function has no receiver to read it off.
+///
+/// A hint rather than a second check. `ret_from` is still what validates the
+/// call, which is what keeps this from growing into a signature language: all
+/// it decides is what an unannotated lambda infers its parameters from.
+pub type ParamsFrom = fn(&[Ty]) -> Vec<Ty>;
+
 pub struct Member {
     /// What this member hangs off: a node module such as `fs`, or a type such
     /// as `Uint8Array`. The two are looked up the same way; only the first
@@ -341,6 +355,9 @@ pub struct Member {
     /// `tc_call` computing a type the table then had to be trusted not to
     /// contradict. Most members have nothing here.
     pub ret_from: Option<RetFrom>,
+    /// What a callback argument is hinted with, where the declared parameters
+    /// cannot say it. See [`ParamsFrom`]. Most members have nothing here.
+    pub params_from: Option<ParamsFrom>,
     pub lower: Lower,
 }
 
@@ -719,13 +736,18 @@ macro_rules! t {
 macro_rules! members {
     // The optional `from` clause, which most members do not have.
     (@from) => { None };
-    (@from $p:path) => { Some($p) };
+    (@from $p:ident) => { Some($p) };
+    // And `hint`, which is `from` for the parameters rather than the result.
+    // It comes first because a `path` fragment may not be followed by a bare
+    // word, and one written after `from` would be exactly that.
+    (@hint) => { None };
+    (@hint $p:ident) => { Some($p) };
     ($(
         $module:literal {
             $(
                 $(#[$meta:meta])*
                 $kind:ident $name:ident ( $($ptype:tt),* ) -> $ret:tt
-                    $(from $from:path)? = $lower:expr ;
+                    $(hint $hint:ident)? $(from $from:ident)? = $lower:expr ;
             )*
         }
     )*) => {
@@ -742,6 +764,7 @@ macro_rules! members {
                     is_property: is_property(stringify!($kind)),
                     is_setter: is_setter(stringify!($kind)),
                     ret_from: members!(@from $($from)?),
+                    params_from: members!(@hint $($hint)?),
                     lower: $lower,
                 },
             )*)*

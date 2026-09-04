@@ -3691,17 +3691,23 @@ impl<'a> Infer<'a> {
             matches!(e, Expression::ArrayExpression(a) if a.elements.is_empty())
                 && matches!(t.inner(), Ty::Array(_))
         };
-        let args: Vec<Ty> = c
-            .arguments
-            .iter()
-            .filter_map(|a| a.as_expression())
-            .enumerate()
-            .map(|(i, e)| {
-                let hint =
-                    want.get(i).filter(|t| hinted(t) || empty_list(e, t)).cloned();
-                self.tc_expr(e, hint.as_ref())
-            })
-            .collect();
+        // A member whose callback follows an *argument* rather than the
+        // receiver says so, and is handed what has been typed so far: the
+        // array comes first, so by the time the callback is reached its
+        // element type is known. `parMap` is the shape that wanted it.
+        let mut args: Vec<Ty> = Vec::new();
+        for e in c.arguments.iter().filter_map(|a| a.as_expression()) {
+            let shape = match m.params_from {
+                Some(rule) => rule(&args),
+                None => want.clone(),
+            };
+            let hint = shape
+                .get(args.len())
+                .filter(|t| hinted(t) || empty_list(e, t))
+                .cloned();
+            let t = self.tc_expr(e, hint.as_ref());
+            args.push(t);
+        }
         let type_args = match &c.type_arguments {
             Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
             None => Vec::new(),
