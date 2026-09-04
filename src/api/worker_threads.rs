@@ -15,12 +15,20 @@
 //! it, and a constant would have been wrong in exactly the file the feature
 //! exists for.
 //!
-//! **A message is a `number`.** Nothing counted crosses a port yet, which is
-//! what `NEXT-CONCURRENCY.md` has left rather than what it has: a value that
-//! would have to be moved rather than copied is a compile error naming its
-//! type, because the alternative to a divergence is stopping. What that buys
-//! is that the shape is proved without the sharing analysis being a
-//! prerequisite.
+//! **What crosses is in the type.** A member's signature is `(self.params)(recv)`,
+//! a function of its receiver and of nothing else, so `postMessage`'s parameter
+//! can only come from the type it is called on: `Ty::Worker` and
+//! `Ty::MessagePort` carry what this end sends and what its `message` listener
+//! is handed, and `src/infer/ports.rs` fills the pair from the annotation on
+//! that listener at each end.
+//!
+//! A `number` crosses as a word and a `string` crosses by being *shared*: it is
+//! immutable, so the second one node's structured clone would have made is one
+//! no program can tell from this, and `ts_share_str` moves its count into the
+//! encoding's negative half. An array or an object would have to be copied
+//! through a function the emitter does not write, so it is a compile error
+//! naming the annotation that asked for it: the alternative to a divergence is
+//! stopping.
 
 use super::*;
 
@@ -28,10 +36,9 @@ members! {
     "worker_threads" {
         prop isMainThread() -> Bool = Lower::Rt("ts_worker_is_main", &[]);
         prop threadId() -> Num = Lower::Rt("ts_worker_current_id", &[]);
-        // The empty string, which is what node's main thread answers: a name
-        // is something `new Worker(..., { name })` gives, and this compiler
-        // has no `name` option to give one.
-        prop threadName() -> Str = Lower::Const(S(""));
+        // What this thread was called, which is the empty string on the main
+        // one and on a worker `new Worker` named nothing.
+        prop threadName() -> Str = Lower::Rt("ts_worker_current_name", &[]);
         // False, and node's own answer for every thread a program can see:
         // the ones this is true of are node's own.
         prop isInternalThread() -> Bool = Lower::Const(B(false));
@@ -87,11 +94,12 @@ members! {
 
     // The parent's handle on a worker.
     "Worker.prototype" {
-        // A number, and every other type is refused where it is written. See
-        // the module comment: what else may cross a port is what
-        // `NEXT-CONCURRENCY.md` has left, and a copy of eight bytes is the
-        // whole of what is decided today.
-        fn postMessage(Num) -> Void = Lower::Rt("ts_worker_post", &[Recv, At(0)]);
+        // What this end sends, which the type carries: a member's signature is
+        // a function of its receiver, so the pair has to be in the type rather
+        // than in two type arguments `tsc --strict` would refuse.
+        // `src/infer/ports.rs` is what fills it, off the annotation on the
+        // `message` listener at each end.
+        fn postMessage(Sends) -> Void = Lower::Custom(crate::build::lower::worker::post);
         // Node's answers a promise carrying the exit code, and so does this:
         // 1 for a worker its parent stopped, which is what node reports for
         // the same call.
@@ -106,18 +114,20 @@ members! {
         fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
 
+        prop threadName() -> Str = Lower::Rt("ts_worker_thread_name", &[Recv]);
+
         // The rest of node's surface, each needing something this does not
         // have yet. `ref` and `unref` are whether a worker keeps its parent's
         // loop up, which it always does here; `stdin`, `stdout` and `stderr`
-        // are the `stdio: true` option; `resourceLimits` and
-        // `performance` are a worker's own accounting; `threadName` is what
-        // `new Worker(..., { name })` gave it and there is no `name` option
-        // yet; `cpuUsage` is this thread's share of the process's, which is
-        // `pthread_getcpuclockid` and a record to put it in.
-        prop threadName() -> Str = Lower::Todo;
+        // are the `stdio: true` option; `resourceLimits` and `performance` are
+        // a worker's own accounting; `cpuUsage` is this thread's share of the
+        // process's, which is `pthread_getcpuclockid` and a record to put it
+        // in.
         fn cpuUsage() -> _ = Lower::Todo;
-        fn ref() -> Self = Lower::Todo;
-        fn unref() -> Self = Lower::Todo;
+        // Whether this worker keeps its parent's loop up. Node answers the
+        // worker itself from both, which is what makes them chain.
+        fn ref() -> Self = Lower::Rt("ts_worker_ref", &[Recv]);
+        fn unref() -> Self = Lower::Rt("ts_worker_unref", &[Recv]);
         fn getHeapSnapshot() -> _ = Lower::Todo;
         fn getHeapStatistics() -> _ = Lower::Todo;
         prop stdin() -> _ = Lower::Todo;
@@ -133,7 +143,7 @@ members! {
     // Node has two because it has two heaps; one struct with a listener list
     // at each end says the same thing and cannot get the pairing wrong.
     "MessagePort.prototype" {
-        fn postMessage(Num) -> Void = Lower::Rt("ts_port_post", &[Recv, At(0)]);
+        fn postMessage(Sends) -> Void = Lower::Custom(crate::build::lower::worker::post);
 
         fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
@@ -141,13 +151,19 @@ members! {
         fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
 
-        // `close` and the pair that decide whether a port keeps its loop up.
-        // A port here is ref'd exactly while it has a `message` listener,
-        // which is what `runtime/worker.c` does and what node's own default
-        // is; what is not built is saying otherwise.
+        // A port is ref'd exactly while it has a `message` listener, which is
+        // what node's own default is. These two say otherwise, and `unref` is
+        // an override rather than a hold given back: a listener registered
+        // after it would take the hold again.
+        fn ref() -> Void = Lower::Rt("ts_port_ref", &[Recv]);
+        fn unref() -> Void = Lower::Rt("ts_port_unref", &[Recv]);
+
+        // `close` disconnects both ends and both hear a `close` event, which
+        // is a message from one thread to the other of a kind this queue does
+        // not carry: what it needs is the `close` event below, and that needs
+        // the other end told. `start` is the half of the standard's port that
+        // node's `on("message")` already does.
         fn close() -> Void = Lower::Todo;
-        fn ref() -> Void = Lower::Todo;
-        fn unref() -> Void = Lower::Todo;
         fn start() -> Void = Lower::Todo;
     }
 }

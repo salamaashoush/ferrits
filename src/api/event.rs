@@ -68,6 +68,10 @@ macro_rules! ev_ty {
     // own element type and not a width fixed here: a `Readable` over a file
     // carries `Buffer`s and `Readable.from(["a"])` carries strings.
     ($r:expr, Elem) => { crate::api::elem_of($r.recv()) };
+    // What the other end of a port sends. The fall-through below hands `t!` a
+    // `void` receiver, so a parameter that is a function of the real one needs
+    // an arm here.
+    ($r:expr, Sent) => { crate::api::sent_to($r.recv()) };
     // Every remaining shape, handed to `t!` whole. Many tokens rather than one
     // tree, because a type spelled with angle brackets is several and `t!` is
     // the half that knows them: `Null<Num>` reaches here as four.
@@ -112,7 +116,7 @@ events! {
     // file reaches back through. Two surfaces because the two ends hear
     // different things: only the parent can be told the worker has gone.
     args "Worker.prototype" {
-        message(Num) = "ts_worker_on_message";
+        message(Sent) = "ts_worker_on_message";
         exit(Num) = "ts_worker_on_exit";
         // The thread has reached its first statement. Node fires it when the
         // worker begins executing JavaScript and so does this, from the worker
@@ -132,7 +136,7 @@ events! {
     }
 
     args "MessagePort.prototype" {
-        message(Num) = "ts_port_on_message";
+        message(Sent) = "ts_port_on_message";
         // `close` fires when the other end goes, which needs `port.close()`,
         // and that is declared and not built too.
         messageerror(Error) = "";

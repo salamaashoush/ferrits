@@ -1207,17 +1207,20 @@ impl<'a> Infer<'a> {
     /// what has to be at the call site is the object, so that the set of
     /// fields is known.
     /// The same again, for options whose value is a type other than a number.
-    fn check_options(
-        &mut self,
-        e: &'a Expression<'a>,
-        allowed: &[&str],
-        what: &str,
-        want: &Ty,
-    ) {
+    /// An options bag whose keys each have a type of their own.
+    ///
+    /// A key nobody meant is a compile error naming it, which is what every
+    /// options bag here does: the alternative is a setting that silently did
+    /// not happen.
+    fn check_options(&mut self, e: &'a Expression<'a>, allowed: &[(&str, Ty)], what: &str) {
+        let names = || allowed.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" and ");
         let Expression::ObjectExpression(o) = e else {
             self.err(
                 e.span(),
-                format!("`{what}` options have to be written out here, as `{{ {} }}`", allowed[0]),
+                format!(
+                    "`{what}` options have to be written out here, as `{{ {} }}`",
+                    allowed[0].0
+                ),
             );
             return;
         };
@@ -1230,13 +1233,13 @@ impl<'a> Infer<'a> {
                 self.err(e.span(), format!("`{what}` options take a plain name"));
                 continue;
             };
-            if !allowed.contains(&name.as_ref()) {
+            let Some((_, want)) = allowed.iter().find(|(k, _)| *k == name.as_ref()) else {
                 self.err(
                     e.span(),
-                    format!("`{what}` has no `{name}` option; it takes {}", allowed.join(" and ")),
+                    format!("`{what}` has no `{name}` option; it takes {}", names()),
                 );
                 continue;
-            }
+            };
             let got = self.tc_expr(&p.value, Some(want));
             self.check_assign(p.value.span(), &got, want);
         }
@@ -1930,6 +1933,12 @@ impl<'a> Infer<'a> {
         // bindings, and a worker reading them would be reading what another
         // thread writes. Both are refused by name.
         if cname == "Worker" {
+            // What crosses this worker's port, which `src/infer/ports.rs` read
+            // off the annotation on the `message` listener at each end.
+            let mut ty = Ty::worker(Ty::Num, Ty::Num);
+            if let Some(f) = self.graph.worker_entry(self.file, n) {
+                ty = self.a.worker_ty(f);
+            }
             // A specifier the loader could not read is already reported there,
             // which is where it had to be a literal for the file to be
             // compiled at all. Saying it twice would be two errors for one
@@ -1953,21 +1962,26 @@ impl<'a> Infer<'a> {
                     None => self.err(span, format!("`{spec}` is not a file")),
                 }
             }
-            // `workerData`, which is the one thing a worker may be handed at
-            // birth. A `SharedArrayBuffer` and nothing else: it is the one
-            // value that crosses a thread without being copied, its bytes
-            // being what both threads are meant to read.
+            // `workerData` is the one value a worker may be handed at birth:
+            // a `SharedArrayBuffer` and nothing else, it being the one thing
+            // that crosses a thread without being copied. `name` is what the
+            // thread calls itself, which `threadName` answers at both ends and
+            // which `top` and `perf` also show.
             if let Some(opts) = n.arguments.get(1).and_then(|a| a.as_expression()) {
-                self.check_options(opts, &["workerData"], "new Worker", &Ty::SharedArrayBuffer);
+                self.check_options(
+                    opts,
+                    &[("workerData", Ty::SharedArrayBuffer), ("name", Ty::Str)],
+                    "new Worker",
+                );
             }
             if n.arguments.len() > 2 {
                 self.err(
                     n.span,
-                    "`new Worker` takes the file and its options: `env`, `stdio`, `name`, \
+                    "`new Worker` takes the file and its options: `env`, `stdio`, \
                      `resourceLimits` and the rest of node's are declared and not built",
                 );
             }
-            return Ty::Worker;
+            return ty;
         }
         if cname == "AbortController" {
             if !n.arguments.is_empty() {
@@ -2038,11 +2052,14 @@ impl<'a> Infer<'a> {
                 },
             };
             // A context frame holds its value through the counting operations
-            // for its type, and a bare number has none: it is eight bytes of
-            // double rather than a pointer. Saying so is the honest answer;
-            // storing one as a boxed double would answer a different value
-            // from the one that went in.
-            if !store.is_ptr() && store != Ty::Void {
+            // for its type, and a `number` has none: it is eight bytes of
+            // double rather than a pointer. That is not a reason to refuse
+            // one, the bits fitting the slot exactly and nothing there ever
+            // dereferencing a value, so a `number` store has three helpers of
+            // its own. What is left is the types that are neither, a
+            // `boolean` among them: those are narrower than the word and
+            // would need the box an optional over one already is.
+            if !store.is_ptr() && store != Ty::Void && store.inner() != &Ty::Num {
                 self.err(
                     n.span,
                     format!(
@@ -3682,17 +3699,23 @@ impl<'a> Infer<'a> {
             matches!(e, Expression::ArrayExpression(a) if a.elements.is_empty())
                 && matches!(t.inner(), Ty::Array(_))
         };
-        let args: Vec<Ty> = c
-            .arguments
-            .iter()
-            .filter_map(|a| a.as_expression())
-            .enumerate()
-            .map(|(i, e)| {
-                let hint =
-                    want.get(i).filter(|t| hinted(t) || empty_list(e, t)).cloned();
-                self.tc_expr(e, hint.as_ref())
-            })
-            .collect();
+        // A member whose callback follows an *argument* rather than the
+        // receiver says so, and is handed what has been typed so far: the
+        // array comes first, so by the time the callback is reached its
+        // element type is known. `parMap` is the shape that wanted it.
+        let mut args: Vec<Ty> = Vec::new();
+        for e in c.arguments.iter().filter_map(|a| a.as_expression()) {
+            let shape = match m.params_from {
+                Some(rule) => rule(&args),
+                None => want.clone(),
+            };
+            let hint = shape
+                .get(args.len())
+                .filter(|t| hinted(t) || empty_list(e, t))
+                .cloned();
+            let t = self.tc_expr(e, hint.as_ref());
+            args.push(t);
+        }
         let type_args = match &c.type_arguments {
             Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
             None => Vec::new(),

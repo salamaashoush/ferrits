@@ -977,7 +977,7 @@ impl<'a> Builder<'a> {
                 // going outside traps. Under noUncheckedIndexedAccess it is
                 // `T | undefined` and going outside yields undefined, which
                 // means the read itself is a branch.
-                if !ty.is_opt() || self.a.unchecked.contains(&node) {
+                if !ty.is_opt() || self.proved_in_range(node) {
                     self.bounds_check(o, idx.clone(), node);
                     let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
                     let (load, elem_ty, er) = match ot.inner() {
@@ -1079,7 +1079,7 @@ impl<'a> Builder<'a> {
     /// A read outside the array traps. `infer.rs` marks the accesses it proved
     /// in range, and those skip the check entirely.
     fn bounds_check(&mut self, arr: Operand, index: Operand, node: NodeId) {
-        if self.a.unchecked.contains(&node) {
+        if self.proved_in_range(node) {
             return;
         }
         let len = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);

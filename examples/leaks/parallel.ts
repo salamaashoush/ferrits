@@ -39,6 +39,7 @@ import {
   parAll,
   parFindIndex,
   parFilter,
+  parSort,
   join,
   scope,
 } from "tsllvm:parallel";
@@ -94,6 +95,72 @@ function forked(): number {
   return a + b + n;
 }
 
+// An error raised on a pool thread and released on the one that started the
+// call, which is the only value here that crosses a thread boundary and is not
+// a number. Nothing counts it: the thread that made it hands the pointer over
+// and lets its own local die, so a move that forgot to hand one over grows by
+// an `Error` and its message a turn.
+//
+// Four ways one comes back, because they are four different holders. A slice's
+// goes through the job, and `WIDE` is over `TS_PAR_MIN` so that the call
+// really does split and the error really does cross. A `join`'s left half is
+// raised off this thread and its right half through a task a thief may have
+// run. A scope's comes off the task list, and a scope whose *body* threw never
+// reaches the close at all: what waits for its tasks and frees them is the
+// scope's release, on the way past.
+const WIDE = 8192;
+const wide = new Float64Array(WIDE);
+
+function threw(): number {
+  let n = 0;
+  try {
+    parFor(0, WIDE, (i) => {
+      if (i === 9) throw new Error("slice " + i);
+      wide[i] = i;
+    });
+  } catch (e) {
+    n += e instanceof Error ? e.message.length : 0;
+  }
+  try {
+    const [a, b] = join(
+      () => {
+        if (out[0]! >= 0) throw new Error("left half");
+        return 1;
+      },
+      () => {
+        if (out[1]! >= 0) throw new Error("right half");
+        return 2;
+      },
+    );
+    n += a + b;
+  } catch (e) {
+    n += e instanceof Error ? e.message.length : 0;
+  }
+  try {
+    scope((s) => {
+      for (let k = 0; k < 4; k++) {
+        s.spawn(() => {
+          if (k === 1) throw new Error("task " + k);
+          out[k] = k;
+        });
+      }
+    });
+  } catch (e) {
+    n += e instanceof Error ? e.message.length : 0;
+  }
+  try {
+    scope((s) => {
+      s.spawn(() => {
+        out[0] = 1;
+      });
+      throw new Error("scope body");
+    });
+  } catch (e) {
+    n += e instanceof Error ? e.message.length : 0;
+  }
+  return n;
+}
+
 // Built rather than written out: a literal lives in read-only memory with a
 // count of zero and is never counted at all, so one would prove nothing.
 const words: string[] = [];
@@ -103,6 +170,7 @@ let sink = 0;
 for (let t = 0; t < TURNS; t++) {
   sink += inFunction(t % 3);
   sink += forked();
+  sink += threw();
 
   // The folds and the filter, whose partials and output array the lowering
   // allocates and the program never sees. `parFilter` allocates three: the
@@ -125,6 +193,18 @@ for (let t = 0; t < TURNS; t++) {
 
   const doubled = parMap(src, (x) => x * 2);
   sink += doubled[N - 1]!;
+
+  // The same over counted elements, whose kernel reads and writes pointers.
+  // Three references a turn: the array handed to the threads, the element the
+  // body is given, and the string it makes and the calling thread releases. A
+  // body that answers its own input is the fourth, which takes a reference to
+  // a shared value and gives it back on another thread.
+  sink += parMap(words, (w) => w + "!").length;
+  // A sort, whose two scratch buffers are allocations the program never sees,
+  // and a call whose minimum keeps it on this thread.
+  sink += parSort(src)[0]!;
+  sink += parReduce(src, 0, (a, b) => a + b, { minLen: 1000000 });
+  sink += parMap(words, (w) => w)[0]!.length;
 
   parFor(0, N, (i) => {
     out[i] = src[i]! + 1;

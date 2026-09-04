@@ -434,6 +434,9 @@ pub fn layout(r: &Record) -> Result<String, String> {
             // surface. `CryptoKeyPair` is what wanted this: `generateKey`
             // answers two keys and node's shape is the object holding them.
             t if crate::ty::builtin(t).is_some() => "ptr",
+            // The two ends of a port, which carry what crosses and so are not
+            // in that table.
+            Ty::Worker(..) | Ty::MessagePort(..) => "ptr",
             // An array, at any element type, and a typed array at any width.
             // Both are a `TsArray *` and both release through `ts_array_drop`,
             // which is one rule whatever they hold: the payload's own

@@ -716,6 +716,9 @@ impl<'a> Builder<'a> {
     /// path that breaks, throws, or never runs; the test does not touch it, and
     /// the slow copy is the program as it was.
     fn for_stmt(&mut self, s: &'a ForStatement<'a>) -> R<()> {
+        if let Some(g) = self.a.slice_guards.get(&s.node_id()).cloned() {
+            return self.for_slice(s, &g);
+        }
         let guard = self.a.loop_guards.get(&s.node_id()).cloned();
         let Some(guard) = guard else { return self.for_loop(s, &[]) };
         let Some(cond) = self.long_enough(&guard)? else { return self.for_loop(s, &[]) };
@@ -735,6 +738,83 @@ impl<'a> Builder<'a> {
 
         self.start(join);
         Ok(())
+    }
+
+    /// A `for` loop over a computed range, emitted twice: once behind a test
+    /// that the range is inside every array it reads, and once as it was.
+    ///
+    /// `for (let i = from; i < to; i++) a[i]` is in range exactly when
+    /// `from >= 0 && to <= a.length`, which is one test rather than one per
+    /// element. What the fast copy gets is the accesses named, so the *type*
+    /// of `a[i]` stays what the checker decided once and only the check goes.
+    fn for_slice(&mut self, s: &'a ForStatement<'a>, g: &crate::infer::SliceGuard) -> R<()> {
+        let Some(cond) = self.range_inside(g)? else { return self.for_loop(s, &[]) };
+
+        let fast = self.fresh();
+        let slow = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond, then: fast, else_: slow });
+
+        self.start(fast);
+        let saved = std::mem::replace(&mut self.no_check, g.accesses.iter().copied().collect());
+        let r = self.for_loop(s, &[]);
+        self.no_check = saved;
+        r?;
+        self.terminate(Term::Goto(join));
+
+        self.start(slow);
+        self.for_loop(s, &[])?;
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok(())
+    }
+
+    /// `from >= 0 && to <= a.length` for every array the loop reads, or `None`
+    /// where one of the three is not a local this frame can name.
+    ///
+    /// Each comparison is made in the *value's own* representation, and both
+    /// ways of not doing that are wrong. Converting a double to an integer
+    /// first makes a `NaN` bound poison, and `NaN >= 0` is what has to answer
+    /// false so the slow copy runs; converting an integer to a double rounds
+    /// above 2^53, and a bound that rounded down onto the length would pass a
+    /// test it fails.
+    fn range_inside(&mut self, g: &crate::infer::SliceGuard) -> R<Option<Operand>> {
+        let (Some((from, fr)), Some((to, tr))) =
+            (self.num_by_symbol(g.from), self.num_by_symbol(g.to))
+        else {
+            return Ok(None);
+        };
+        let zero = match fr {
+            Repr::Int => Operand::Const(Const::Int(0)),
+            Repr::F64 => Operand::Const(Const::F64(0f64.to_bits())),
+        };
+        let mut cond =
+            self.into_temp(RValue::Binary(BinOp::Ge, from, zero), Ty::Bool, Repr::Int);
+        for a in &g.arrays {
+            let Some(arr) = self.array_by_symbol(*a) else { return Ok(None) };
+            let len = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);
+            let len = self.coerce(len, Ty::Num, Repr::Int, tr);
+            let ok =
+                self.into_temp(RValue::Binary(BinOp::Le, to.clone(), len), Ty::Bool, Repr::Int);
+            cond = self.into_temp(RValue::Binary(BinOp::BitAnd, cond, ok), Ty::Bool, Repr::Int);
+        }
+        Ok(Some(cond))
+    }
+
+    /// A number-valued variable named by its symbol, and how it is held. The
+    /// guard is not written in the program, so there is no expression to lower.
+    fn num_by_symbol(&mut self, sym: SymbolId) -> Option<(Operand, Repr)> {
+        if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+            let v = self.into_temp(RValue::Load(Place::Global(name)), ty, repr);
+            return Some((v, repr));
+        }
+        let l = *self.vars.get(&sym)?;
+        let d = &self.body.locals[l as usize];
+        if d.boxed {
+            return None;
+        }
+        Some((Operand::Copy(Place::Local(l)), d.repr))
     }
 
     /// `every guarded array is at least as long as the loop's bound`, or

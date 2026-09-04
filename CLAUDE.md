@@ -76,9 +76,15 @@ thing to land. A worker here is a `pthread` running an entry point this binary
 already has rather than an isolate, which is 127x on spawn; read its "A worker
 is a thread" section before touching `runtime/worker.c`, the bump arena in
 `runtime/core.c` or `TsLoop`, all three of which are now per thread. What it
-decided about what may cross a port is the rule the rest of that area rests on:
-a message is a `number`, a `SharedArrayBuffer` crosses as `workerData`, and
-anything else is a compile error naming the type.
+decided about what may cross a port is the rule the rest of that area rests on,
+and it is in the *type*: `Ty::Worker` and `Ty::MessagePort` carry what each end
+sends and what its `message` listener is handed, because a member's signature
+is a function of its receiver and of nothing else. `src/infer/ports.rs` fills
+the pair from the annotation on the listener at each end, before any body is
+typed, so a `postMessage` is checked against a parameter declared in a file the
+sender never reads. A `number` crosses as a word, a `string` crosses by being
+*shared* rather than copied, a `SharedArrayBuffer` crosses as `workerData`, and
+anything else is a compile error naming the annotation that asked for it.
 
 `tsllvm:parallel` is the other half of that area and is a different mechanism.
 A callback is **lifted into a thread entry point while compiling**, so there is
@@ -88,21 +94,31 @@ it, and the loop vectorises like one written out. That takes the parallel map
 to 21 ms against rayon's 20 where the worker program is 44, and a recursive
 `join` to 6 ms against rayon's 6.
 
-Sixteen members over two halves. The data-parallel one is `parMap`, `parFor`,
-`parReduce` and eight folds whose step this compiler supplies; the fork-join
-one is `join` and `scope`, over a work-stealing deque where the thread waiting
-for a stolen task steals on its behalf. `configure` settles the pool's width,
-stack and name before it starts. `runtime/parallel.c` is a unit of its own so
-that nothing in it carries `Flag::LOOP`.
+Seventeen members over two halves. The data-parallel one is `parMap`, `parFor`,
+`parReduce`, `parSort` and eight folds whose step this compiler supplies; the
+fork-join one is `join` and `scope`, over a work-stealing deque where the
+thread waiting for a stolen task steals on its behalf. `configure` settles the
+pool's width, stack and name before it starts, and the four that take a body
+take `{ minLen }`, the smallest slice worth making. `runtime/parallel.c` is a
+unit of its own so that nothing in it carries `Flag::LOOP`.
 
 What a parallel body may touch is **read off the bodies it reaches** rather
 than annotated, which is `Builder::check_parallel` and runs once every body in
 the program is built. It may not assign a module binding, write through a
-captured cell, throw, be `async`, or make a call this walk cannot follow, and
-each is a compile error naming what it found. What it *may* do is read a
-counted module binding, because the call site hands that binding to the threads
-first: the reference count encoding's negative half is in use, and
-`rc::mark_env_borrows` is what stops a capture being counted at all.
+captured cell, be `async`, or make a call this walk cannot follow, and each is
+a compile error naming what it found. What it *may* do is read a counted module
+binding, because the call site hands that binding to the threads first: the
+reference count encoding's negative half is in use, and `rc::mark_env_borrows`
+is what stops a capture being counted at all.
+
+It may also **throw**. Every kernel and every thunk calls the lifted body under
+a landing pad, so an exception raised on a pool thread stops there and
+`ts_par_run`, `ts_par_join` and `ts_par_scope_close` raise it again on the
+thread that started the call, once every slice is in. It crosses as a move and
+needs no count either thread can touch, which makes it the first value here
+that is not a number. Which error a call raises is the program's rather than
+the schedule's: the lowest slice's, `join`'s left half's, a scope's earliest
+task's.
 
 `NEXT-ES2027.md` is the standard library rather than an area: which of the
 current edition is built, which is declared and refused by name, and which the
@@ -160,6 +176,12 @@ Four ways a member lowers:
   lowering that outlived its member are both compile errors here.
 - **`Todo`** is declared and not built. A program reaching one is told which
   member is missing, by name.
+
+A member's *parameters* may need the same treatment its result does, and
+`hint` is the clause that says so: `params_from` is handed the arguments typed
+before this one, which is what lets `parMap`'s callback follow the array rather
+than the receiver a module function does not have. It decides only what an
+unannotated lambda infers from; the `from` rule still validates the call.
 
 A member whose result the receiver cannot describe adds `from`, naming a rule
 beside it: `Object.entries` answers in terms of an object's fields and

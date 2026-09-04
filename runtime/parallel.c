@@ -22,6 +22,7 @@
 // because it cannot know the work is uniform; a `parMap` over a typed array is
 // uniform by construction, so slice `k` of `W` is arithmetic and there is no
 // deque, no stealing and no atomic per element.
+#include "collections.h"
 #include "except.h"
 #include "text.h"
 #include "parallel.h"
@@ -127,8 +128,68 @@ static TsParTask *deque_steal(TsDeque *d) {
   return t;
 }
 
+// ------------------------------------------------------------- the error
+//
+// A body that throws used to be refused, because an exception raised on a pool
+// thread has no handler above it and would leave the thread rather than the
+// call. The compiler writes a landing pad into every kernel and every thunk
+// now, and the pad calls `ts_par_caught`: the error stops here, whoever ran
+// the body takes it away, and the thread that started the call raises it again
+// once every slice is in.
+//
+// **It crosses as a move and needs no atomic count.** One thread made it,
+// nobody else touches it, and the wait at the end of the call is a
+// happens-before. That is the first value to cross a thread boundary here that
+// is not a number.
+static _Thread_local void *par_err;
+static _Thread_local const TsElemOps *par_err_ops;
+
+void ts_par_caught(void) {
+  void *e = tsi_exc;
+  const TsElemOps *ops = tsi_exc_ops;
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  // A body raises once and returns, and whoever ran it takes the error away
+  // before running another, so there is never a second one to keep.
+  if (par_err) {
+    if (e && ops && ops->drop) ops->drop(e);
+    return;
+  }
+  par_err = e;
+  par_err_ops = ops;
+}
+
+static void drop_err(void *e, const TsElemOps *ops) {
+  if (e && ops && ops->drop) ops->drop(e);
+}
+
+// This thread's error, moved into a slot that outlives the body that raised it.
+static void take_err(void **e, const TsElemOps **ops) {
+  *e = par_err;
+  *ops = par_err_ops;
+  par_err = NULL;
+  par_err_ops = NULL;
+}
+
+// The same, keeping whichever came first. `join` runs its left half before its
+// right, so a pair where both throw raises what running them in order would
+// have raised.
+static void keep_err(void **e, const TsElemOps **ops) {
+  void *n = NULL;
+  const TsElemOps *n_ops = NULL;
+  take_err(&n, &n_ops);
+  if (!n) return;
+  if (*e) {
+    drop_err(n, n_ops);
+    return;
+  }
+  *e = n;
+  *ops = n_ops;
+}
+
 static void run_task(TsParTask *t) {
   t->run(t->closure, t->out);
+  take_err(&t->err, &t->err_ops);
   __atomic_store_n(&t->state, TS_TASK_DONE, __ATOMIC_RELEASE);
 }
 
@@ -183,10 +244,22 @@ typedef struct TsParJob {
   void *offsets;
   int64_t n;
   int64_t base;
+  // The smallest slice worth making, which the call may set and which
+  // `TS_PAR_MIN` is the default for. It decides two things and they are the
+  // same thing twice: whether to wake the pool at all, and how many ways to
+  // divide once woken.
+  int64_t min;
   int32_t width;
   // Which of the two `fn` is. A flag rather than two job types, the rest of
   // the job being the same either way.
   int32_t scatter;
+  // What the lowest slice to throw raised, and which slice that was. Under
+  // `par_lock`, which is free here: a throw ends the call, so the lock is
+  // taken once rather than per element, and a pair of atomics would need two
+  // words kept in step anyway.
+  void *err;
+  const TsElemOps *err_ops;
+  int32_t err_slot;
 } TsParJob;
 
 // One data-parallel job in flight at a time. `par_job` is a pointer to the
@@ -278,16 +351,44 @@ int32_t ts_par_configure(double threads, double stack, void *name) {
   return 1;
 }
 
+// The error this slice raised, kept if this is the lowest slice to have raised
+// one.
+//
+// Lowest rather than first to arrive. A slice walks its own range upwards and
+// the slices divide the range in order, so the lowest slice holding an error
+// is the element a serial loop would have stopped at: which error a `parMap`
+// throws is the program's rather than the schedule's, and the same at one
+// thread and at thirty-two.
+static void publish_err(TsParJob *j, int32_t slot) {
+  void *e = NULL;
+  const TsElemOps *ops = NULL;
+  take_err(&e, &ops);
+  if (!e) return;
+  pthread_mutex_lock(&par_lock);
+  if (!j->err || slot < j->err_slot) {
+    void *old = j->err;
+    const TsElemOps *old_ops = j->err_ops;
+    j->err = e;
+    j->err_ops = ops;
+    j->err_slot = slot;
+    e = old;
+    ops = old_ops;
+  }
+  pthread_mutex_unlock(&par_lock);
+  drop_err(e, ops);
+}
+
 static void run_slice(TsParJob *j, int32_t slot) {
   int64_t from = j->n * slot / j->width;
   int64_t to = j->n * (slot + 1) / j->width;
   if (j->scatter) {
     TsParScatter run = (TsParScatter)j->fn;
     run(j->closure, j->src, j->dst, j->offsets, from, to, slot);
-    return;
+  } else {
+    TsParKernel run = (TsParKernel)j->fn;
+    run(j->closure, j->src, j->dst, from, to, slot, j->base);
   }
-  TsParKernel run = (TsParKernel)j->fn;
-  run(j->closure, j->src, j->dst, from, to, slot, j->base);
+  publish_err(j, slot);
 }
 
 // How many threads are looking for work rather than parked. A `join` that
@@ -397,9 +498,10 @@ static int32_t par_start_threads(void) {
 
 static void par_dispatch(TsParJob *j) {
   if (j->n <= 0) return;
+  int64_t min = j->min > 0 ? j->min : TS_PAR_MIN;
   // One slice, on this thread, for a workload too small to divide and for a
   // body that is already inside one.
-  if (par_inside || j->n < TS_PAR_MIN) {
+  if (par_inside || j->n < min) {
     run_slice(j, 0);
     return;
   }
@@ -411,6 +513,10 @@ static void par_dispatch(TsParJob *j) {
   pthread_mutex_lock(&par_lock);
   int32_t threads = par_start_threads();
   j->width = threads + 1;
+  // Never so many ways that a slice is smaller than the call asked for. The
+  // two passes of a `parFilter` divide the same range with the same minimum,
+  // which is what keeps the offsets the first pass wrote true of the second.
+  if ((int64_t)j->width > j->n / min) j->width = (int32_t)(j->n / min);
   if (j->width <= 1) {
     pthread_mutex_unlock(&par_lock);
     pthread_mutex_unlock(&par_job_lock);
@@ -438,7 +544,7 @@ static void par_dispatch(TsParJob *j) {
 }
 
 void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
-                double base) {
+                double base, double min) {
   TsParJob j;
   memset(&j, 0, sizeof j);
   j.fn = fn;
@@ -447,15 +553,19 @@ void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
   j.dst = dst;
   j.n = (int64_t)n;
   j.base = (int64_t)base;
+  j.min = (int64_t)min;
   j.width = 1;
   par_dispatch(&j);
+  // Every slice is in by here, which is what makes raising it now safe: the
+  // wait above is the happens-before, and nothing else holds the value.
+  if (j.err) ts_throw(j.err, j.err_ops);
 }
 
 // `parFilter`'s second pass. Through the same splitter, so a scatter is
 // divided exactly as the count that produced its offsets was: that is what
 // makes slice `k`'s run start where slice `k-1`'s ended.
 void ts_par_scatter(void *fn, void *closure, void *src, void *dst, void *offsets,
-                    double n) {
+                    double n, double min) {
   TsParJob j;
   memset(&j, 0, sizeof j);
   j.fn = fn;
@@ -464,9 +574,11 @@ void ts_par_scatter(void *fn, void *closure, void *src, void *dst, void *offsets
   j.dst = dst;
   j.offsets = offsets;
   j.n = (int64_t)n;
+  j.min = (int64_t)min;
   j.width = 1;
   j.scatter = 1;
   par_dispatch(&j);
+  if (j.err) ts_throw(j.err, j.err_ops);
 }
 
 // --------------------------------------------------------------- fork-join
@@ -499,21 +611,34 @@ static void ensure_pool(void) {
   pthread_mutex_unlock(&par_lock);
 }
 
-void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb) {
-  TsParThunk ra = (TsParThunk)fa;
-  TsParThunk rb = (TsParThunk)fb;
+// A half that threw does not stop the other one, and it cannot: by the time
+// this thread knows, a thief may already be running it, and the task lives on
+// this frame's stack so returning before it is done is not an option. Both
+// halves run, and the left one's error is the one raised, which is what
+// running them in order would have done.
+// The runtime's own entry, with the thunks typed. `ts_par_join` below takes
+// them as `void *` because that is what the emitter hands over, and C has no
+// portable conversion between a function pointer and one.
+static void join_thunks(TsParThunk ra, void *ca, void *outa, TsParThunk rb,
+                        void *cb, void *outb) {
   ensure_pool();
   TsDeque *d = own_deque();
-  TsParTask t = { rb, cb, outb, TS_TASK_OPEN };
+  TsParTask t = { rb, cb, outb, NULL, NULL, TS_TASK_OPEN };
+  void *err = NULL;
+  const TsElemOps *err_ops = NULL;
   // No deque and nowhere to push: run them in order, which is what a `join`
   // means when there is nobody to help.
   if (!d || !deque_push(d, &t)) {
     ra(ca, outa);
+    take_err(&err, &err_ops);
     rb(cb, outb);
+    keep_err(&err, &err_ops);
+    if (err) ts_throw(err, err_ops);
     return;
   }
   wake_pool();
   ra(ca, outa);
+  take_err(&err, &err_ops);
 
   // What is on our own end, newest first. Anything the first half left behind
   // is ours to finish before the task we are waiting for.
@@ -522,7 +647,9 @@ void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb)
     if (!p) break;
     if (p == &t) {
       rb(cb, outb);
+      keep_err(&err, &err_ops);
       __atomic_store_n(&t.state, TS_TASK_DONE, __ATOMIC_RELEASE);
+      if (err) ts_throw(err, err_ops);
       return;
     }
     run_task(p);
@@ -533,6 +660,253 @@ void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb)
   while (__atomic_load_n(&t.state, __ATOMIC_ACQUIRE) != TS_TASK_DONE) {
     if (!steal_one()) sched_yield();
   }
+  // The acquire above is what makes these two safe to read: whoever ran the
+  // task wrote them before the release that ended the wait.
+  if (err) {
+    drop_err(t.err, t.err_ops);
+  } else {
+    err = t.err;
+    err_ops = t.err_ops;
+  }
+  if (err) ts_throw(err, err_ops);
+}
+
+void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb) {
+  join_thunks((TsParThunk)fa, ca, outa, (TsParThunk)fb, cb, outb);
+}
+
+// ---------------------------------------------------------- the sort
+//
+// A parallel merge sort over a typed array, in place and numeric.
+//
+// The elements are lifted to doubles for the same reason the sequential sort
+// lifts them: every width a typed array can hold round-trips exactly through
+// one, so a single comparison serves thirteen and the recursion below moves
+// eight bytes whatever the array is.
+//
+// The shape is `join`'s and the merge is the only new code. Two halves are
+// sorted at once and merged into the buffer the caller wants the answer in,
+// and the two buffers swap at every level: an alternating merge sort copies
+// nothing back, which is what makes the merge the only pass over the data.
+// The invariant that makes the swap work is that both buffers hold the same
+// elements when a level begins, which the copy before the first call
+// establishes and every level preserves.
+
+// Below this a slice is sorted where it stands. The handshake a `join` costs
+// is 96 nanoseconds and sorting four thousand doubles is far more, so the
+// cutoff is about the recursion's own depth rather than the split's: past it
+// the deque holds more tasks than the pool can use and every one of them is a
+// lock.
+#define TS_SORT_MIN 4096
+
+typedef struct TsSortHalf {
+  double *from;
+  double *into;
+  int64_t lo, hi;
+} TsSortHalf;
+
+// Merging two sorted runs, in parallel.
+//
+// The merge at the top of the tree touches every element and a plain merge
+// sort does it on one thread, which is what its speed-up is bounded by: the
+// top merge, then two of half the size, then four, is half the data again
+// however many threads are running. So a merge worth splitting is split the
+// way rayon's is: halve the longer run, find where that element belongs in the
+// other by binary search, and the two pieces either side merge into disjoint
+// ranges of the output.
+//
+// The bound differs by which run was halved, and that is what keeps the order
+// stable: an element from the left run comes before an equal one from the
+// right, so halving the left looks for the first element *not less* than it
+// and halving the right looks for the first *greater*. Nothing here can see
+// the difference, `tsi_num_order` answering zero only for the same value, but
+// the two searches cost the same and one of them is right.
+#define TS_MERGE_MIN 32768
+
+typedef struct TsMergePart {
+  const double *v;
+  int64_t alo, ahi, blo, bhi;
+  double *out;
+  int64_t olo;
+} TsMergePart;
+
+static void merge_runs(const double *v, int64_t alo, int64_t ahi, int64_t blo,
+                       int64_t bhi, double *out, int64_t olo);
+
+static void merge_part(void *closure, void *out) {
+  (void)out;
+  TsMergePart *m = closure;
+  merge_runs(m->v, m->alo, m->ahi, m->blo, m->bhi, m->out, m->olo);
+}
+
+// The first index in `[lo, hi)` whose element is not less than `key`, and the
+// first that is greater.
+static int64_t lower_bound(const double *v, int64_t lo, int64_t hi, double key) {
+  while (lo < hi) {
+    int64_t mid = lo + (hi - lo) / 2;
+    if (tsi_num_order(v[mid], key) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+static int64_t upper_bound(const double *v, int64_t lo, int64_t hi, double key) {
+  while (lo < hi) {
+    int64_t mid = lo + (hi - lo) / 2;
+    if (tsi_num_order(v[mid], key) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+static void merge_runs(const double *v, int64_t alo, int64_t ahi, int64_t blo,
+                       int64_t bhi, double *out, int64_t olo) {
+  int64_t na = ahi - alo, nb = bhi - blo;
+  if (na + nb <= TS_MERGE_MIN || na == 0 || nb == 0) {
+    int64_t i = alo, j = blo, k = olo;
+    while (i < ahi && j < bhi) {
+      out[k++] = tsi_num_order(v[i], v[j]) <= 0 ? v[i++] : v[j++];
+    }
+    while (i < ahi) out[k++] = v[i++];
+    while (j < bhi) out[k++] = v[j++];
+    return;
+  }
+  int64_t am, bm;
+  if (na >= nb) {
+    am = alo + na / 2;
+    bm = lower_bound(v, blo, bhi, v[am]);
+  } else {
+    bm = blo + nb / 2;
+    am = upper_bound(v, alo, ahi, v[bm]);
+  }
+  int64_t split = olo + (am - alo) + (bm - blo);
+  TsMergePart left = { v, alo, am, blo, bm, out, olo };
+  TsMergePart right = { v, am, ahi, bm, bhi, out, split };
+  join_thunks(merge_part, &left, NULL, merge_part, &right, NULL);
+}
+
+static void sort_range(double *from, int64_t lo, int64_t hi, double *into);
+
+static void sort_half(void *closure, void *out) {
+  (void)out;
+  TsSortHalf *h = closure;
+  sort_range(h->from, h->lo, h->hi, h->into);
+}
+
+// `from[lo..hi)` and `into[lo..hi)` hold the same elements; this leaves
+// `into[lo..hi)` sorted and `from[lo..hi)` as scratch.
+static void sort_range(double *from, int64_t lo, int64_t hi, double *into) {
+  int64_t n = hi - lo;
+  if (n < 2) return;
+  if (n <= TS_SORT_MIN) {
+    // `from[lo..hi)` holds the same elements and nothing reads it after this,
+    // so the leaf's scratch is already in hand.
+    tsi_sort_f64(into + lo, from + lo, n);
+    return;
+  }
+  int64_t mid = lo + n / 2;
+  // The halves swap the two buffers, so they leave their answers in `from`
+  // and the merge below reads them there.
+  TsSortHalf a = { into, from, lo, mid };
+  TsSortHalf b = { into, from, mid, hi };
+  join_thunks(sort_half, &a, NULL, sort_half, &b, NULL);
+  merge_runs(from, lo, mid, mid, hi, into, lo);
+}
+
+void *ts_par_sort(void *arr, double width) {
+  TsArray *a = arr;
+  ts_array_dup(a);
+  if (a->len < 2) return a;
+  TsPrim p = (TsPrim)(int64_t)width;
+  size_t bytes = (size_t)a->len * sizeof(double);
+  // A `Float64Array`'s payload already *is* the doubles, so it is sorted where
+  // it stands. Every other width is lifted, and the lift is a loop per width
+  // rather than `tsi_prim_load` per element: that one switches on the width
+  // inside the loop, which on eight million elements is the sort's own cost
+  // again.
+  double *answer;
+  // A view may start at any byte of the buffer under it, so the payload is
+  // reached through `memcpy` here exactly as `tsi_prim_load` reaches it: the
+  // copy of eight bytes is a single load and the alignment is not this side's
+  // to assume.
+  int in_place = p == TS_P_F64 && (uintptr_t)a->data % sizeof(double) == 0;
+  int64_t sz = a->elem_size;
+  if (in_place) {
+    memcpy(&answer, &a->data, sizeof answer);
+  } else {
+    answer = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
+    const char *d = a->data;
+    // A loop per width rather than `tsi_prim_load` per element, which
+    // switches on the width inside the loop: on eight million elements that
+    // dispatch is the sort's own cost again.
+    switch (p) {
+      case TS_P_F64:
+        for (int64_t i = 0; i < a->len; i++) memcpy(&answer[i], d + i * 8, 8);
+        break;
+      case TS_P_I32:
+        for (int64_t i = 0; i < a->len; i++) {
+          int32_t v;
+          memcpy(&v, d + i * 4, 4);
+          answer[i] = v;
+        }
+        break;
+      case TS_P_U32:
+        for (int64_t i = 0; i < a->len; i++) {
+          uint32_t v;
+          memcpy(&v, d + i * 4, 4);
+          answer[i] = v;
+        }
+        break;
+      case TS_P_F32:
+        for (int64_t i = 0; i < a->len; i++) {
+          float v;
+          memcpy(&v, d + i * 4, 4);
+          answer[i] = (double)v;
+        }
+        break;
+      default:
+        for (int64_t i = 0; i < a->len; i++) {
+          answer[i] = tsi_prim_load(d + i * sz, p);
+        }
+    }
+  }
+  // Both buffers hold the same elements before the first level, which is the
+  // invariant every level after it preserves, and the small case wants the
+  // scratch anyway.
+  double *scratch = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
+  if (a->len <= TS_SORT_MIN) {
+    tsi_sort_f64(answer, scratch, a->len);
+  } else {
+    memcpy(scratch, answer, bytes);
+    ensure_pool();
+    sort_range(scratch, 0, a->len, answer);
+  }
+  tsi_stat_release(bytes);
+  free(scratch);
+  if (!in_place) {
+    char *d = a->data;
+    switch (p) {
+      case TS_P_F64:
+        for (int64_t i = 0; i < a->len; i++) memcpy(d + i * 8, &answer[i], 8);
+        break;
+      case TS_P_F32:
+        for (int64_t i = 0; i < a->len; i++) {
+          float v = (float)answer[i];
+          memcpy(d + i * 4, &v, 4);
+        }
+        break;
+      default:
+        // Every other width goes back through the store that knows its
+        // wrapping: a `Uint8Array` takes the low byte and a `Uint8ClampedArray`
+        // saturates, and neither falls out of a cast.
+        for (int64_t i = 0; i < a->len; i++) {
+          tsi_prim_store(d + i * sz, p, answer[i]);
+        }
+    }
+    tsi_stat_release(bytes);
+    free(answer);
+  }
+  return a;
 }
 
 // One task with nobody waiting on it, which is what a scope's `spawn` is.
@@ -549,7 +923,64 @@ typedef struct TsParScope {
   int32_t kind;
   TsParTask **tasks;
   int32_t n, cap;
+  // What the earliest-spawned task to throw raised, and which task that was.
+  // The tasks are waited for newest first, so the index is what keeps the
+  // answer the program's rather than the order they happened to finish in.
+  void *err;
+  const TsElemOps *err_ops;
+  int32_t err_at;
 } TsParScope;
+
+static void scope_err(TsParScope *sc, int32_t at, void *e, const TsElemOps *ops) {
+  if (!e) return;
+  if (sc->err && at > sc->err_at) {
+    drop_err(e, ops);
+    return;
+  }
+  drop_err(sc->err, sc->err_ops);
+  sc->err = e;
+  sc->err_ops = ops;
+  sc->err_at = at;
+}
+
+// Every task waited for and freed, with the earliest error left on the scope.
+//
+// Both ways out of a scope come here. `close` is the ordinary one and raises
+// what this leaves; `drop` is the one an exception took, and a task still
+// holds a pointer into the frame that spawned it either way, so the waiting is
+// not optional.
+static void scope_drain(TsParScope *sc) {
+  // What an exception already in flight is carrying. A task run from here may
+  // raise one of its own, and a raise writes these two before it looks for a
+  // handler, so without this the handler already on its way would read the
+  // wrong value. `drop` reaches here on exactly that path.
+  void *held = tsi_exc;
+  const TsElemOps *held_ops = tsi_exc_ops;
+  // Newest first, which is the order they would have come off our own deque.
+  for (int32_t i = sc->n - 1; i >= 0; i--) {
+    TsParTask *t = sc->tasks[i];
+    while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != TS_TASK_DONE) {
+      // Ours if it is still on our deque, and otherwise somebody has it and
+      // the best thing to do is take a piece of whatever else is going.
+      TsDeque *d = my_deque;
+      TsParTask *p = d ? deque_pop(d) : NULL;
+      if (p) {
+        run_task(p);
+        continue;
+      }
+      if (!steal_one()) sched_yield();
+    }
+    scope_err(sc, i, t->err, t->err_ops);
+    ts_closure_drop(t->closure);
+    free(t);
+  }
+  free(sc->tasks);
+  sc->tasks = NULL;
+  sc->n = 0;
+  sc->cap = 0;
+  tsi_exc = held;
+  tsi_exc_ops = held_ops;
+}
 
 void *ts_par_scope_open(void) {
   TsParScope *sc = ts_alloc((int64_t)sizeof(TsParScope));
@@ -570,10 +1001,12 @@ void ts_par_scope_drop(void *p) {
   TsParScope *sc = p;
   if (!sc || sc->rc == TS_RC_PERSISTENT) return;
   if (--sc->rc > 0) return;
-  // `close` already waited and freed the tasks. A scope reaching zero without
-  // having been closed is one the body never left, which cannot happen: the
-  // lowering emits the close on the way out.
-  free(sc->tasks);
+  // Usually `close` has already waited and left nothing to do. A scope
+  // reaching zero with tasks still on it is one whose body threw, so the close
+  // never ran and this is the last chance to wait for them; their own errors
+  // go with the one already in flight.
+  scope_drain(sc);
+  drop_err(sc->err, sc->err_ops);
   ts_free(sc, (int64_t)sizeof(TsParScope));
 }
 
@@ -587,7 +1020,11 @@ void ts_par_scope_spawn(void *scope, void *fn, void *closure, void *out) {
     if (!grown) {
       // Run it here rather than lose it. Fewer threads is a schedule; a task
       // that never ran is a wrong answer.
+      void *e = NULL;
+      const TsElemOps *ops = NULL;
       ((TsParThunk)fn)(closure, out);
+      take_err(&e, &ops);
+      scope_err(sc, sc->n, e, ops);
       return;
     }
     sc->tasks = grown;
@@ -597,7 +1034,11 @@ void ts_par_scope_spawn(void *scope, void *fn, void *closure, void *out) {
   if (!t) {
     // Run it here rather than lose it, and take no reference: the call is over
     // before this returns, so the caller's own is enough.
+    void *e = NULL;
+    const TsElemOps *ops = NULL;
     ((TsParThunk)fn)(closure, out);
+    take_err(&e, &ops);
+    scope_err(sc, sc->n, e, ops);
     return;
   }
   t->run = (TsParThunk)fn;
@@ -624,25 +1065,10 @@ void ts_par_scope_spawn(void *scope, void *fn, void *closure, void *out) {
 
 void ts_par_scope_close(void *scope) {
   TsParScope *sc = scope;
-  // Newest first, which is the order they would have come off our own deque.
-  for (int32_t i = sc->n - 1; i >= 0; i--) {
-    TsParTask *t = sc->tasks[i];
-    while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != TS_TASK_DONE) {
-      // Ours if it is still on our deque, and otherwise somebody has it and
-      // the best thing to do is take a piece of whatever else is going.
-      TsDeque *d = my_deque;
-      TsParTask *p = d ? deque_pop(d) : NULL;
-      if (p) {
-        run_task(p);
-        continue;
-      }
-      if (!steal_one()) sched_yield();
-    }
-    ts_closure_drop(t->closure);
-    free(t);
-  }
-  free(sc->tasks);
-  sc->tasks = NULL;
-  sc->n = 0;
-  sc->cap = 0;
+  scope_drain(sc);
+  void *e = sc->err;
+  const TsElemOps *ops = sc->err_ops;
+  sc->err = NULL;
+  sc->err_ops = NULL;
+  if (e) ts_throw(e, ops);
 }

@@ -19,7 +19,7 @@
 // The message type is written at the `channel` call. Node's own declarations
 // are generic in exactly that, so a subscriber is handed the type the
 // publisher wrote rather than something to narrow.
-import dc from "node:diagnostics_channel";
+import dc, { Channel } from "node:diagnostics_channel";
 
 interface Msg {
   id: number;
@@ -123,4 +123,22 @@ const half = { start: phases.start, error: phases.end };
 console.log("half:", watched.unsubscribe(half));
 console.log("the rest:", watched.unsubscribe(phases));
 console.log("now:", watched.hasSubscribers);
+
+// A channel and a tracing channel held as `T | null`, which is a nullable
+// pointer rather than a boxed one. Both carry the message type, so neither
+// has a row in `ty::BUILTINS` and `Ty::is_ptr` has to name them itself; it
+// did not, and the optional was laid out as a box holding a double while the
+// channel went in as a pointer.
+const spare: Channel<Msg> | null = dc.channel<Msg>("example.spare");
+// The same type written through the namespace, which is how a program that
+// imports the module as one writes it. A type carrying another type has no row
+// in `ty::BUILTINS`, which is the only place the qualified lookup used to
+// look, so `dc.Channel<Msg>` read as "names no module this file imported as a
+// namespace" while the bare spelling above resolved.
+const qualified: dc.Channel<Msg> | null = spare;
+console.log("qualified:", qualified === null ? "none" : "some");
+const qualifiedPhases: dc.TracingChannel<Msg> | null = watched;
+console.log("qualified tracing:", qualifiedPhases === null ? "none" : qualifiedPhases.hasSubscribers);
+console.log("nullable channel:", spare === null ? "none" : "some");
+if (spare !== null) console.log("published:", spare.publish({ id: 11, what: "spare" }));
 export {};

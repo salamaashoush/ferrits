@@ -346,20 +346,51 @@ TsArray *ts_bytes_to_reversed(TsArray *a) {
 // `new Int32Array([10, 9]).sort()` is `[9, 10]`.
 //
 // NaN sorts last and -0 sorts before +0, neither of which falls out of `<`.
-static int cmp_num(const void *x, const void *y) {
+int tsi_cmp_num(const void *x, const void *y) {
   double a, b;
   memcpy(&a, x, sizeof a);
   memcpy(&b, y, sizeof b);
-  if (a != a) return b != b ? 0 : 1;
-  if (b != b) return -1;
-  if (a < b) return -1;
-  if (a > b) return 1;
-  // Equal under `<` and `>`, so the only pair left that is not the same value
-  // is the two zeroes. `signbit` is what tells them apart, `-0.0 == 0.0`
-  // being true.
-  int sa = signbit(a) != 0, sb = signbit(b) != 0;
-  if (sa != sb) return sa ? -1 : 1;
-  return 0;
+  return tsi_num_order(a, b);
+}
+
+// Where a merge stops paying and an insertion sort is faster, which is the
+// usual place for it: below this the run fits in a handful of cache lines and
+// the comparisons are already predicted.
+#define TS_SORT_RUN 32
+
+void tsi_sort_f64(double *a, double *tmp, int64_t n) {
+  if (n < 2) return;
+  for (int64_t lo = 0; lo < n; lo += TS_SORT_RUN) {
+    int64_t hi = lo + TS_SORT_RUN < n ? lo + TS_SORT_RUN : n;
+    for (int64_t i = lo + 1; i < hi; i++) {
+      double v = a[i];
+      int64_t j = i;
+      while (j > lo && tsi_num_order(a[j - 1], v) > 0) {
+        a[j] = a[j - 1];
+        j--;
+      }
+      a[j] = v;
+    }
+  }
+  double *src = a;
+  double *dst = tmp;
+  for (int64_t w = TS_SORT_RUN; w < n; w *= 2) {
+    for (int64_t lo = 0; lo < n; lo += 2 * w) {
+      int64_t mid = lo + w < n ? lo + w : n;
+      int64_t hi = lo + 2 * w < n ? lo + 2 * w : n;
+      int64_t i = lo, j = mid, k = lo;
+      while (i < mid && j < hi) {
+        dst[k++] = tsi_num_order(src[i], src[j]) <= 0 ? src[i++] : src[j++];
+      }
+      while (i < mid) dst[k++] = src[i++];
+      while (j < hi) dst[k++] = src[j++];
+    }
+    double *t = src;
+    src = dst;
+    dst = t;
+  }
+  // An odd number of passes leaves the answer in the scratch.
+  if (src != a) memcpy(a, src, (size_t)n * sizeof(double));
 }
 
 // Every width round-trips exactly through a double: the widest integer here is
@@ -368,12 +399,16 @@ static int cmp_num(const void *x, const void *y) {
 // store uses, rather than a comparator per width.
 static void sort_in_place(TsArray *a, TsPrim p) {
   if (a->len < 2) return;
-  double *tmp = tsi_xalloc_uninit_k((size_t)a->len * sizeof(double), TS_K_MISC);
+  size_t bytes = (size_t)a->len * sizeof(double);
+  double *tmp = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
+  double *scratch = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
   int64_t sz = a->elem_size;
   for (int64_t i = 0; i < a->len; i++) tmp[i] = tsi_prim_load(a->data + i * sz, p);
-  qsort(tmp, (size_t)a->len, sizeof(double), cmp_num);
+  tsi_sort_f64(tmp, scratch, a->len);
   for (int64_t i = 0; i < a->len; i++) tsi_prim_store(a->data + i * sz, p, tmp[i]);
-  tsi_stat_release((size_t)a->len * sizeof(double));
+  tsi_stat_release(bytes);
+  free(scratch);
+  tsi_stat_release(bytes);
   free(tmp);
 }
 

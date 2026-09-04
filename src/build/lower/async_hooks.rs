@@ -28,13 +28,26 @@ fn helpers(name: &str) -> (&'static str, &'static str) {
 /// The value's reference travels into the context frame, which is why the
 /// operations go with it: a frame outlives the call that made it and releases
 /// what it holds through them.
-fn store_of<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<(Operand, Operand)> {
+///
+/// `None` for the operations where the store is a `number`, which goes into
+/// the frame's value slot as its own bits: the same eight bytes, nothing to
+/// count, and a pair of helpers of its own so the read can tell a stored `0`
+/// from no frame at all.
+fn store_of<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    at: usize,
+) -> R<(Operand, Option<Operand>)> {
     let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, format!("`{}` needs a store", cx.name()));
     };
     let (rv, ty, repr) = b.expr(e)?;
+    if ty.inner() == &Ty::Num {
+        let v = b.materialise(rv, ty, repr);
+        return Ok((b.coerce(v, Ty::Num, repr, Repr::F64), None));
+    }
     let ops = Operand::Const(Const::ElemOps(ty.inner().clone()));
-    Ok((b.materialise(rv, ty, repr), ops))
+    Ok((b.materialise(rv, ty, repr), Some(ops)))
 }
 
 /// The callback, and the arguments node passes on to it.
@@ -134,7 +147,10 @@ pub fn run<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         "run" => {
             let (store, ops) = store_of(b, &cx, 0)?;
             let (callee, args, ret) = body_of(b, &cx, 1)?;
-            let rv = b.rt_call(enter, vec![recv, store, ops], Ty::Undef, Repr::F64);
+            let rv = match ops {
+                Some(ops) => b.rt_call(enter, vec![recv, store, ops], Ty::Undef, Repr::F64),
+                None => b.rt_call("ts_als_enter_num", vec![recv, store], Ty::Undef, Repr::F64),
+            };
             scoped(b, &cx, rv, leave, callee, args, ret)
         }
         // `exit` is `run` with no binding: the context goes back to the empty
@@ -182,6 +198,17 @@ pub fn get_store<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         );
     };
     let ty = (**v).clone().opt();
+    // A `number` store is its own bits in the frame's value slot, so what says
+    // whether one was found is the walk rather than a null pointer: a stored
+    // `0` is the same word as no frame at all. The absent encoding travels in
+    // so the answer needs no branch here.
+    if v.inner() == &Ty::Num {
+        let absent = Operand::Const(Const::F64(crate::ty::opt_num_absent(
+            crate::ty::Nullish::UNDEF,
+        )));
+        let rv = b.rt_call("ts_als_get_num", vec![recv, absent], ty.clone(), Repr::F64);
+        return Ok((rv, ty, Repr::F64));
+    }
     let rv = b.rt_call("ts_als_get", vec![recv], ty.clone(), Repr::F64);
     Ok((rv, ty, Repr::F64))
 }
@@ -191,6 +218,11 @@ pub fn get_store<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 pub fn enter_with<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     let (store, ops) = store_of(b, &cx, 0)?;
-    let rv = b.rt_call("ts_als_enter_with", vec![recv, store, ops], Ty::Void, Repr::Int);
+    let rv = match ops {
+        Some(ops) => {
+            b.rt_call("ts_als_enter_with", vec![recv, store, ops], Ty::Void, Repr::Int)
+        }
+        None => b.rt_call("ts_als_enter_with_num", vec![recv, store], Ty::Void, Repr::Int),
+    };
     Ok((rv, Ty::Void, Repr::Int))
 }

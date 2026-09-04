@@ -16,6 +16,7 @@ impl<'a> Builder<'a> {
             cur: 0,
             vars: HashMap::default(),
             no_grow: HashSet::default(),
+            no_check: HashSet::default(),
             loops: Vec::new(),
             labels: HashMap::default(),
             pending_label: None,
@@ -371,6 +372,12 @@ impl<'a> Builder<'a> {
             return None;
         }
         crate::ty::builtin_named(id.name.as_str())
+    }
+
+    /// Whether this access was proved in range: outright by the checker, or
+    /// by the test a slice guard put outside this copy of the loop.
+    pub(in crate::build) fn proved_in_range(&self, node: NodeId) -> bool {
+        self.a.unchecked.contains(&node) || self.no_check.contains(&node)
     }
 
     pub(in crate::build) fn module_binding(&self, d: &VariableDeclarator<'_>) -> bool {

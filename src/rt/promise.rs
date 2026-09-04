@@ -150,6 +150,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_als_leave", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_als_get", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_als_enter_with", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    // The same three for a `number` store, which goes in the frame's value
+    // slot as its own bits with no operations beside it. The read is its own
+    // helper because a stored `0` and no frame at all are the same word.
+    rt("ts_als_enter_num", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_als_enter_with_num", "void", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_als_get_num", "double", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_als_disable", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_async_resource_new", "ptr", &[], Flag::NOUNWIND),
     rt("ts_async_resource_dup", "void", &["ptr"], Flag::NOUNWIND),

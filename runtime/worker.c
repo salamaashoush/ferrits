@@ -26,14 +26,19 @@
 #include "poll.h"
 #include "pool.h"
 #include "rt.h"
+#include "text.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 typedef void (*TsWorkerEntry)(void);
 typedef struct TsWorker TsWorker;
 
-enum { TS_MSG_VALUE = 0, TS_MSG_EXIT = 1, TS_MSG_ONLINE = 2 };
+enum { TS_MSG_VALUE = 0, TS_MSG_EXIT = 1, TS_MSG_ONLINE = 2, TS_MSG_STR = 3 };
 
 // One message, in the receiving loop's completion queue.
 //
@@ -47,6 +52,16 @@ typedef struct TsMessage {
   // was in flight would otherwise be freed under the delivery.
   TsWorker *w;
   double value;
+  // A string message, which is the one counted value that crosses a port.
+  //
+  // It is shared rather than copied, and that is sound because a string here
+  // is immutable: `ts_share_str` moves its count into the encoding's negative
+  // half, so every dup and drop of it from either thread is atomic, and what
+  // node's structured clone would have produced is a second string nothing
+  // can tell from this one. The message owns a reference and the delivery
+  // gives it back, the listener borrowing exactly as every other emit's
+  // pointer argument is borrowed.
+  void *str;
   // Which of the three the worker sends. `TS_MSG_VALUE` is a `postMessage`;
   // the other two are the bookends, sent once each by the thread itself, and
   // they go through this queue rather than beside it so that `online` cannot
@@ -70,6 +85,11 @@ struct TsWorker {
   TsWorkerEntry end;
   pthread_t thread;
   double id;
+  // What `new Worker(f, { name })` called it. Node answers this at both ends:
+  // `w.threadName` in the thread that started it and `threadName` inside. It
+  // is the parent's string shared rather than copied, for the reason a message
+  // that is one is: a string here is immutable.
+  TsString *name;
   // What `new Worker(f, { workerData })` sent, which is a
   // `SharedArrayBuffer` or nothing.
   //
@@ -110,6 +130,10 @@ struct TsWorker {
   // keeps a parent alive until its workers exit, and what the deadlock check
   // reads is the same count a piece of work in flight bumps.
   int32_t holds_parent;
+  // Whether the program asked for the port not to hold this loop up. It is an
+  // override rather than a hold given back, because a port's hold follows its
+  // listener list and a listener added later would take it again.
+  int32_t port_unrefed;
 
   // The worker's own side, touched only on the worker's thread.
   TsListener *port_on_message;
@@ -138,6 +162,7 @@ static void worker_dup(TsWorker *w) {
 
 static void worker_free(TsWorker *w) {
   if (w->data) ts_buffer_drop(w->data);
+  if (w->name) ts_str_drop(w->name);
   tsi_listeners_free(&w->on_message);
   tsi_listeners_free(&w->on_exit);
   tsi_listeners_free(&w->on_online);
@@ -163,8 +188,26 @@ TS_ELEM_OPS(ts_elem_worker, void, ts_worker_dup, ts_worker_drop);
 
 static void free_message(TsMessage *m) {
   TsWorker *w = m->w;
+  // A message nobody delivered still owns the reference its string took. The
+  // delivery clears this first, so what reaches here holding one is a message
+  // that never ran.
+  if (m->str) ts_str_drop(m->str);
   tsi_bump_free(m, sizeof(TsMessage));
   worker_release(w);
+}
+
+// The one value a delivery has to hand over and then let go of. Every emitter
+// here passes a pointer argument borrowed, so the reference the message took
+// is the message's to give back.
+static void emit_message(TsListener **head, TsMessage *m, int32_t kind, double v,
+                         void *str) {
+  if (kind == TS_MSG_STR) {
+    tsi_emit1(head, str);
+    ts_str_drop(str);
+    return;
+  }
+  (void)m;
+  tsi_emit_num(head, v);
 }
 
 // On the receiving thread, from the queue. The two ends run the same shape and
@@ -183,9 +226,12 @@ static void deliver_to_child(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
   TsWorker *w = m->w;
   double v = m->value;
+  void *str = m->str;
+  int32_t kind = m->kind;
+  m->str = NULL;
   worker_dup(w);
   free_message(m);
-  tsi_emit_num(&w->port_on_message, v);
+  emit_message(&w->port_on_message, NULL, kind, v, str);
   worker_release(w);
 }
 
@@ -213,14 +259,16 @@ static void deliver_to_parent(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
   TsWorker *w = m->w;
   double v = m->value;
+  void *str = m->str;
   int32_t kind = m->kind;
+  m->str = NULL;
   worker_dup(w);
   free_message(m);
   switch (kind) {
     case TS_MSG_EXIT: worker_exited(w, v); break;
     // No value, so an empty emit: node's `online` listener takes none either.
     case TS_MSG_ONLINE: tsi_emit0(&w->on_online); break;
-    default: tsi_emit_num(&w->on_message, v); break;
+    default: emit_message(&w->on_message, NULL, kind, v, str); break;
   }
   worker_release(w);
 }
@@ -235,6 +283,26 @@ static TsMessage *message_new(TsWorker *w, double v, void (*done)(TsWork *)) {
   return m;
 }
 
+// What a profile shows, set by the thread on itself.
+//
+// From inside rather than from `pthread_create`, for the reason
+// `parallel.c`'s `name_self` is: the two platforms spell the outside version
+// differently and glibc's is behind `_GNU_SOURCE`, which this runtime is
+// deliberately compiled without. `pthread_setname_np` takes fifteen characters
+// and a terminator and fails silently on a longer one, so this truncates.
+static void name_thread(TsString *name) {
+  if (!name) return;
+  const char *c = tsi_cstr(name);
+  if (!c || !*c) return;
+  char buf[16];
+  snprintf(buf, sizeof buf, "%s", c);
+#if defined(__APPLE__)
+  pthread_setname_np(buf);
+#elif defined(__linux__)
+  prctl(PR_SET_NAME, buf, 0, 0, 0);
+#endif
+}
+
 // The thread. Everything above the loop is startup and everything below it is
 // the one message the parent is owed.
 static void *worker_thread(void *arg) {
@@ -246,6 +314,7 @@ static void *worker_thread(void *arg) {
   tsi_loop_claim();
   self = w;
   this_thread_id = w->id;
+  name_thread(w->name);
 
   // The poller opened and the queue armed, both before the parent is told
   // where to post: a message reaching a queue whose wake does not exist yet
@@ -256,12 +325,28 @@ static void *worker_thread(void *arg) {
   TsMessage *queued = w->pending;
   w->pending = NULL;
   w->pending_tail = NULL;
+  // Handed over under the lock, and that is the ordering rather than a detail.
+  // Publishing `child` is what makes the parent post straight to the queue, so
+  // a post between the publish and this loop would land in front of a message
+  // that had been waiting since before the thread existed. A port is FIFO, and
+  // this showed as `2,1,3` about once in sixty runs of
+  // `examples/modules/threadlocal/main.ts`.
+  if (q) {
+    for (TsMessage *m = queued; m;) {
+      TsMessage *next = m->qnext;
+      m->qnext = NULL;
+      tsi_pool_post(q, &m->work);
+      m = next;
+    }
+    queued = NULL;
+  }
   pthread_mutex_unlock(&w->lock);
+  // A loop that would not open, so there is nobody to deliver to. Freed
+  // outside the lock: the last release of a message is the last release of the
+  // worker, and that would free the mutex being held.
   for (TsMessage *m = queued; m;) {
     TsMessage *next = m->qnext;
-    m->qnext = NULL;
-    if (q) tsi_pool_post(q, &m->work);
-    else free_message(m);
+    free_message(m);
     m = next;
   }
 
@@ -301,7 +386,8 @@ static void *worker_thread(void *arg) {
   return NULL;
 }
 
-void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data) {
+void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data,
+                      TsString *name) {
   TsWorker *w = ts_alloc((int64_t)sizeof(TsWorker));
   memset(w, 0, sizeof *w);
   w->rc = 1;
@@ -317,6 +403,11 @@ void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data) {
   // it.
   w->data = data;
   if (data) ts_buffer_dup(data);
+  w->name = name;
+  if (name) {
+    ts_share_str(name);
+    ts_str_dup(name);
+  }
   w->id = (double)__atomic_fetch_add(&next_thread_id, 1, __ATOMIC_RELAXED);
   pthread_mutex_init(&w->lock, NULL);
 
@@ -346,10 +437,11 @@ void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data) {
 // Parent to worker. Where the thread has not reached its first statement the
 // message waits on the worker rather than being dropped, which is what makes
 // `new Worker(f); w.postMessage(1)` mean what it reads as.
-void ts_worker_post(void *p, double v) {
-  TsWorker *w = p;
-  if (w->exited) return;
-  TsMessage *m = message_new(w, v, deliver_to_child);
+// The two ways in, which differ only in what the message carries. A string is
+// shared before it is queued and the reference the message takes is atomic
+// from then on; sharing is one way and belongs here, at the send, because the
+// receiving thread cannot be the one to publish it.
+static void post_to_child(TsWorker *w, TsMessage *m) {
   pthread_mutex_lock(&w->lock);
   TsQueue *q = w->child;
   if (!q) {
@@ -363,11 +455,38 @@ void ts_worker_post(void *p, double v) {
   if (q) tsi_pool_post(q, &m->work);
 }
 
+void ts_worker_post(void *p, double v) {
+  TsWorker *w = p;
+  if (w->exited) return;
+  post_to_child(w, message_new(w, v, deliver_to_child));
+}
+
+void ts_worker_post_str(void *p, void *s) {
+  TsWorker *w = p;
+  if (w->exited) return;
+  ts_share_str(s);
+  ts_str_dup(s);
+  TsMessage *m = message_new(w, 0, deliver_to_child);
+  m->kind = TS_MSG_STR;
+  m->str = s;
+  post_to_child(w, m);
+}
+
 // Worker to parent. No handshake at all: the parent's queue was armed before
 // this thread existed.
 void ts_port_post(void *p, double v) {
   TsWorker *w = p;
   tsi_pool_post(w->parent, &message_new(w, v, deliver_to_parent)->work);
+}
+
+void ts_port_post_str(void *p, void *s) {
+  TsWorker *w = p;
+  ts_share_str(s);
+  ts_str_dup(s);
+  TsMessage *m = message_new(w, 0, deliver_to_parent);
+  m->kind = TS_MSG_STR;
+  m->str = s;
+  tsi_pool_post(w->parent, &m->work);
 }
 
 void ts_worker_on_message(void *p, void *cb, double mode, const TsElemOps *ops) {
@@ -408,10 +527,64 @@ void ts_port_on_message(void *p, void *cb, double mode, const TsElemOps *ops) {
   // node's ref'd `MessagePort` is. Without it a worker whose whole body is
   // `parentPort.on("message", ...)` would run out of work at the end of its
   // first turn and exit before the first message arrived.
-  if (has && !had && w->child && !w->holds_child) {
+  if (has && !had && w->child && !w->holds_child && !w->port_unrefed) {
     tsi_pool_hold(w->child, 1);
     w->holds_child = 1;
   } else if (!has && had && w->holds_child) {
+    tsi_pool_hold(w->child, -1);
+    w->holds_child = 0;
+  }
+}
+
+// Whether a worker keeps the loop that started it up.
+//
+// The hold is the one `new Worker` took and holds until the thread exits, so
+// this is that hold given back and taken again rather than a count of its own:
+// node's `unref` lets the process exit with the worker still running, and its
+// `ref` puts it back. Both are the parent's thread only, which is the same
+// thread `worker_exited` runs on, so the flag needs no atomic.
+void *ts_worker_ref(void *p) {
+  TsWorker *w = p;
+  if (!w->exited && !w->holds_parent) {
+    tsi_pool_hold(w->parent, 1);
+    w->holds_parent = 1;
+  }
+  worker_dup(w);
+  return w;
+}
+
+void *ts_worker_unref(void *p) {
+  TsWorker *w = p;
+  if (w->holds_parent) {
+    tsi_pool_hold(w->parent, -1);
+    w->holds_parent = 0;
+  }
+  worker_dup(w);
+  return w;
+}
+
+// The same question for the port a worker reaches back through, and it has an
+// answer of its own because a port's hold is taken by its listener rather than
+// by its birth: a port with a `message` listener is a reason for the loop to
+// stay up, which is what stops a worker whose whole body is one from running
+// out of work before the first message arrives.
+//
+// So `unref` is an override rather than a hold given back. Without the flag a
+// listener registered after it would take the hold again and the port would be
+// ref'd once more, which is neither what the program wrote nor what node does.
+void ts_port_ref(void *p) {
+  TsWorker *w = p;
+  w->port_unrefed = 0;
+  if (w->on_message && w->child && !w->holds_child) {
+    tsi_pool_hold(w->child, 1);
+    w->holds_child = 1;
+  }
+}
+
+void ts_port_unref(void *p) {
+  TsWorker *w = p;
+  w->port_unrefed = 1;
+  if (w->holds_child) {
     tsi_pool_hold(w->child, -1);
     w->holds_child = 0;
   }
@@ -474,3 +647,20 @@ double ts_worker_thread_id(void *p) { return ((TsWorker *)p)->id; }
 int32_t ts_worker_is_main(void) { return self == NULL; }
 
 double ts_worker_current_id(void) { return this_thread_id; }
+
+// The name this thread was given, which is the empty string on the main one
+// and on a worker `new Worker` named nothing. Node answers the same.
+TsString *ts_worker_current_name(void) {
+  TsString *n = self ? self->name : NULL;
+  if (!n) return ts_str_new_lit("");
+  ts_str_dup(n);
+  return n;
+}
+
+// The same seen from the thread that started it.
+TsString *ts_worker_thread_name(void *p) {
+  TsWorker *w = p;
+  if (!w->name) return ts_str_new_lit("");
+  ts_str_dup(w->name);
+  return w->name;
+}

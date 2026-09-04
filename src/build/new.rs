@@ -287,6 +287,9 @@ impl<'a> Builder<'a> {
             };
             let name = crate::build::worker_body_name(entry);
             let end = crate::build::worker_end_name(entry);
+            // The same pair the checker read, through the same helper: what
+            // crosses this worker's port each way.
+            let ty = self.a.worker_ty(entry);
             // `workerData`, or a null where the program sent nothing. The
             // reference is handed over: `ts_worker_start` keeps it for the
             // worker's life, so the buffer outlives the thread that reads it
@@ -298,17 +301,24 @@ impl<'a> Builder<'a> {
                 // a singleton object: what the runtime asks is whether there
                 // is a buffer at all, and the singleton would answer yes.
                 .unwrap_or(Operand::Const(Const::Undef));
+            // What the thread calls itself. A null rather than the empty
+            // string, so the runtime can tell "named nothing" from "named the
+            // empty string" without a comparison.
+            let named = self
+                .option_as(opts, "name", &Ty::Str, Repr::F64, n.span)?
+                .unwrap_or(Operand::Const(Const::Undef));
             let rv = self.rt_call(
                 "ts_worker_start",
                 vec![
                     Operand::Const(Const::FnRef(name)),
                     Operand::Const(Const::FnRef(end)),
                     data,
+                    named,
                 ],
-                Ty::Worker,
+                ty.clone(),
                 Repr::F64,
             );
-            return Ok((rv, Ty::Worker, Repr::F64));
+            return Ok((rv, ty, Repr::F64));
         }
         if cname == "AbortController" {
             let rv = self.rt_call_pure("ts_signal_new");

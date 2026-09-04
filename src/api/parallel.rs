@@ -40,17 +40,21 @@ members! {
         // is the argument's, so `parMap` over an `Int32Array` answers one:
         // a rule rather than a written type, because a member has one
         // signature and there are thirteen widths.
-        fn parMap(_, (Fn(Num) -> Num)) -> _ from map_ty =
+        // The optional third is `{ minLen }`, the smallest slice worth
+        // making. It is on the four that take a body, which are the ones whose
+        // cost per element a program knows and this compiler does not; the
+        // folds' steps are arithmetic and the default is right for them.
+        opt2 parMap(_, (Fn(Num) -> Num), _) -> _ hint map_params from map_ty =
             Lower::Custom(crate::build::lower::parallel::map);
         // The general one, and the only one that needs no array at all: it
         // hands the body an index and the body indexes whatever it captured.
-        fn parFor(Num, Num, (Fn(Num) -> Void)) -> Void =
+        opt3 parFor(Num, Num, (Fn(Num) -> Void), _) -> Void =
             Lower::Custom(crate::build::lower::parallel::each);
         // A fold whose combining step has to be associative, because the
         // slices are folded independently and their partials folded after.
         // That is rayon's `reduce` and not JavaScript's `reduce`, and the name
         // is different for exactly that reason.
-        fn parReduce(_, Num, (Fn(Num, Num) -> Num)) -> Num =
+        opt3 parReduce(_, Num, (Fn(Num, Num) -> Num), _) -> Num =
             Lower::Custom(crate::build::lower::parallel::reduce);
         // The folds. Each is `parReduce` with its step built in, which is
         // what lets the kernel be arithmetic rather than a call per element:
@@ -63,6 +67,18 @@ members! {
         fn parSum(_) -> Num = Lower::Custom(crate::build::lower::parallel::fold);
         fn parMin(_) -> Num = Lower::Custom(crate::build::lower::parallel::fold);
         fn parMax(_) -> Num = Lower::Custom(crate::build::lower::parallel::fold);
+
+        // A sort, in place and numeric, which is `TypedArray.prototype.sort`'s
+        // order rather than an ordinary array's string one. rayon's
+        // `par_sort` is the same primitive and the shape is `join`'s: two
+        // halves sorted at once and merged, with the merge the only new code.
+        //
+        // No comparator, for the reason the sequential one has none: it would
+        // be a call per comparison inside a loop the runtime owns, and the
+        // body would be a parallel one besides. Saying so beats sorting by the
+        // wrong order.
+        fn parSort(_) -> _ from sort_ty =
+            Lower::Custom(crate::build::lower::parallel::sort);
 
         // The predicates. `parAny` and `parAll` stop the moment the answer is
         // settled, which they may because a boolean does not depend on which
@@ -86,7 +102,7 @@ members! {
         // know where its own output begins until every slice before it has
         // counted, so the first pass counts and the second writes. rayon's
         // `filter().collect()` is the same two passes for the same reason.
-        fn parFilter(_, (Fn(Num) -> Bool)) -> _ from map_ty =
+        opt2 parFilter(_, (Fn(Num) -> Bool), _) -> _ from map_ty =
             Lower::Custom(crate::build::lower::parallel::filter);
 
         // Two pieces of work at once, which is the fork-join primitive
@@ -146,13 +162,52 @@ fn join_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 ///
 /// The element type is a number at every width this compiler has, so what the
 /// rule carries is the width rather than a type the signature could not spell.
-fn map_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+/// What a `parMap` body is handed and what it answers, which is what the array
+/// holds rather than what the declaration could write.
+///
+/// A module function has no receiver, so the declared `(number) => number` is
+/// the only thing an unannotated lambda could infer from and is wrong for
+/// every array that is not a typed one. `map_ty` still validates the call;
+/// this only decides what the body infers.
+fn map_params(args: &[Ty]) -> Vec<Ty> {
+    let elem = match args.first().map(Ty::inner) {
+        Some(Ty::Array(e)) => (**e).clone(),
+        _ => Ty::Num,
+    };
+    vec![
+        Ty::Undef,
+        Ty::Fn(Box::new(crate::ty::FnTy::new(vec![elem.clone()], elem))),
+    ]
+}
+
+/// `parSort` answers what it was given, which is the array it sorted in place.
+fn sort_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     match r.args().first().map(Ty::inner) {
         Some(Ty::TypedArray(p)) => Ok(Ty::TypedArray(*p)),
         Some(other) => Err(format!(
-            "`parMap` needs a typed array, and this is a `{other}`: the slices are \
-             ranges of one allocation, which is what lets several threads write it \
-             at once without a lock"
+            "`parSort` needs a typed array, and this is a `{other}`: the merge writes \
+             ranges of one allocation, which is what lets several threads run at once \
+             without a lock"
+        )),
+        None => Err("`parSort` needs an array".into()),
+    }
+}
+
+fn map_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::TypedArray(p)) => Ok(Ty::TypedArray(*p)),
+        // An ordinary array whose elements are counted, whose kernel reads and
+        // writes pointers and counts either side rather than converting to a
+        // double and back. A `string[]` and nothing else so far: what makes it
+        // sound is that the array is handed to the threads before the pool is
+        // woken, so every count of an element is atomic from then on.
+        Some(Ty::Array(e)) if matches!(e.inner(), Ty::Str) => {
+            Ok(Ty::Array(Box::new((**e).clone())))
+        }
+        Some(other) => Err(format!(
+            "`parMap` needs a typed array or a `string[]`, and this is a `{other}`: the \
+             slices are ranges of one allocation, which is what lets several threads \
+             write it at once without a lock"
         )),
         None => Err("`parMap` needs an array and a function of one element".into()),
     }

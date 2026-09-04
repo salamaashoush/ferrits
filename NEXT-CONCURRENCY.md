@@ -862,21 +862,324 @@ to reach itself, so `ts_elem_str` is `TS_CHILD_NONE` and the walk that read it
 shared the array and skipped every element in it. `--tsan` found that too.
 
 What this unlocks is a parallel body reading counted data: `parFor(0, n, (i)
-=> { lens[i] = words[i % 4]!.length })` over a `string[]`. What it does not
-unlock is `parMap` over one, which needs the kernel to count its elements as it
-reads and writes them and is a separate thing.
+=> { lens[i] = words[i % 4]!.length })` over a `string[]`. `parMap` over one
+followed, and it is the section below.
+
+### A throw out of a parallel body, and the first value to cross that is not a number
+
+Landed 2026-09-04, and it is item one of the third brief. `parFor(0, n, (i) =>
+{ out[i] = names[i]!.length })` did not compile, because `!` on an element is
+`ts_null_assert`, which can throw, and a body that could throw was refused
+whole. The refusal was honest and it made a great many ordinary bodies
+uncompilable.
+
+**The propagation is a landing pad per kernel and per thunk.** The compiler
+already had the machinery, `Builder::unwind` being what a `try` uses, so what
+changed is that the call to the lifted lambda goes through `call_with` rather
+than out as an rvalue: it gets an unwind edge, the pad calls `ts_par_caught`,
+and the slice returns. `ts_par_run`, `ts_par_join` and `ts_par_scope_close`
+raise it again on the thread that started the call, once every slice is in.
+
+**The error crosses as a move and needs no atomic count.** One thread makes it,
+nobody else touches it, and the join is a happens-before: the mutex
+`par_dispatch` waits on for a slice, and the release and acquire on
+`TsParTask::state` for a task. That is the first value to cross a thread
+boundary here that is not a number, and it is the shape the port half wants
+too.
+
+**`tsi_exc` and `tsi_exc_ops` are per thread now**, and that is not a detail of
+this feature but the bug under it. A raise writes both before it looks for a
+handler and the handler reads them back, so two threads raising at once left
+one of them reading the other's value. Workers had that already; a `parMap`
+whose body throws makes it ordinary rather than exotic, because every slice
+that reaches the same element throws at the same instant.
+
+**Which error a call raises is the program's and not the schedule's**, which is
+the whole of what pairs it with a reference at all. A slice walks its range
+upwards and the slices divide the range in order, so the lowest slice holding
+an error holds the element a serial loop would have stopped at: `publish_err`
+keeps the lowest slot rather than the first to arrive. `join` raises its left
+half's, which is what running the two in order would have done, and a scope its
+earliest-spawned task's. `examples/extensions/parallel_throw.ts` is byte
+identical to a reference under node over twelve runs at one, two, eight and
+thirty-two threads.
+
+**A half that throws does not stop the other one, and it cannot.** By the time
+the calling thread knows, a thief may already be running the other half, and
+the task lives on the frame's stack, so returning before it is done is a use
+after free rather than an early exit. Both halves run and the left one's error
+is the one raised.
+
+**`thread_safe` no longer refuses an unwinding helper**, which was the fifth of
+the five refusals and is now none of them. The four that remain are the ones a
+pad cannot help with: assigning a module binding, reading a counted one,
+writing through a captured cell, and a call this walk cannot follow. What that
+opens up is wider than the motivating case: `readFileSync` in a body compiles
+now, a blocking syscall on a pool thread needing no event loop, and `LOOP` is
+still what says which helpers do.
+
+**And a leak underneath it, which the same pad fixed.** A `scope` whose *body*
+threw never reached the close: the lowering emits it on the way out and an
+exception takes a different way, so `ts_par_scope_drop` freed the task table
+without waiting for the tasks or giving back the reference each holds on its
+closure. `scope_drain` is both ways out of a scope now, and it saves and
+restores `tsi_exc` across itself because a task it runs may raise one of its
+own over the exception already in flight. Measured on
+`examples/leaks/parallel.ts`, which grew a turn that does exactly that: 48
+bytes a turn before, `live=90600` at five hundred turns against `114600` at a
+thousand, and flat at `66600` after.
+
+Nothing measurable was paid for it, and the kernel is the proof rather than a
+stopwatch. The lifted lambda is `nounwind` where it cannot throw, so LLVM turns
+the `invoke` back into a call and deletes the pad: `benchmarks/threads/map_par.ts`
+still has its 24 `sqrtpd`, which an `invoke` in the loop would have cost
+outright. `map_par.ts` is 21 ms either side of the change and `fork_join.ts` 6,
+interleaved and taking the minimum of ten at eight threads, with the same
+checksum and the same 24 vector roots in the kernel.
+
+Count that at `--release` and nowhere else. A plain `tsllvm build` is `-O1`,
+where the same kernel has one `sqrtsd` and the whole program runs 2x slower;
+half an hour went into reading that as a regression.
+
+**One benchmark did move, and it is the price of the thread-local.**
+`benchmarks/micro/throws.ts` is 268.4M instructions against 314.4M, 35.3M
+cycles against 39.8M: 17% and 13%, and 23 instructions on each of its two
+million throws. `awaitthrow.ts` did not move a single instruction, and nothing
+in `benchmarks/suite/` can: not one of its seventeen programs writes a `throw`
+or a `catch`, so none of them reaches either global.
+
+What was lost is a constant fold rather than an access. The fast throw path
+stores the value and its operations and branches to a pad in the same frame,
+and while those two were plain globals LLVM forwarded the *constant* operations
+into `ts_current_exc_unknown`'s load and folded its whole seven-arm switch and
+the described box under it away. It will not forward through a thread-local, so
+the switch, the `desc` load and the tag are all back at run time. The TLS model
+is not the cause and is not the cure: `initialexec` and `localexec` both emit
+the same 314,376,3xx instructions, and the access itself is already one `%fs:`
+move.
+
+Getting it back means specialising the fast path's continuation, because the
+pad is reached both ways: every call inside the `try` unwinds to it too, so the
+operations are only constant on one of its edges. A duplicated pad for the fast
+edge is what would fold again, and it is an emitter change of its own rather
+than part of this one.
+
+### A thread's name, and what keeps a loop up
+
+Landed 2026-09-04, and it is the first two of item five's list. Twenty-six of
+`node:worker_threads` were declared and not built; five of them are built now.
+
+**`new Worker(f, { name })` names the thread and both ends read it back.**
+`threadName` inside and `w.threadName` outside, which is node's own shape and
+was two `Todo`s and an option refused in an error message. The name is the
+parent's string *shared* rather than copied, for the reason a message that is
+one is: a string here is immutable. It is also the name the operating system
+knows the thread by, through the same `prctl` the pool's threads use and for
+the same reason: `_GNU_SOURCE` is off, so the name is set from inside.
+
+**`ref` and `unref` are two different mechanisms under one pair of names, and
+the difference is the whole of what makes them right.** A worker holds its
+parent's loop from `new Worker` until it exits, so `w.unref()` is that one hold
+given back and `w.ref()` is it taken again. A *port* holds its own loop for as
+long as it has a `message` listener, which is what stops a worker whose whole
+body is `parentPort.on("message", ...)` running out of work before the first
+message arrives. So `port.unref()` is an **override** rather than a hold given
+back: without the flag a listener registered after it would take the hold
+again, which is neither what the program wrote nor what node does.
+
+Both are the shape a program can see. `examples/modules/named/main.ts` exits 0
+where the same program without the `unref` waits for a message nobody is going
+to send, and node does both.
+
+### `parSort`, and the merge that had to be parallel too
+
+Landed 2026-09-04, and it is item four of the third brief. rayon has `par_sort`
+and this had neither it nor anything like it.
+
+The shape is `join`'s and the recursion is `fork_join.ts`'s, exactly as the
+brief said, and the merge is the only new code. What the brief did not say is
+that the merge has to be parallel as well, and that is most of the answer.
+
+| threads | 1 | 2 | 4 | 8 | 16 | 32 | serial | rayon at 8 |
+|-|-|-|-|-|-|-|-|-|
+| 8M doubles | 599 ms | 302 | 154 | **83** | 49 | 35 | 633 | **65** |
+
+One thread is 599 against the sequential sort's 633, so the merge sort itself
+is no worse than what it replaces, and eight is 7.2x that. Near-linear all the
+way to thirty-two, which a sort bounded by memory has no right to be and is
+what the parallel merge bought.
+
+**Three things moved it, and the last is the one worth remembering.**
+
+*The leaf stopped calling `qsort`.* A comparator behind a function pointer is
+an indirect call per comparison and that is most of what sorting doubles costs.
+`tsi_sort_f64` is a bottom-up merge with runs of thirty-two built by insertion
+and the comparison inlined at every step, and it took the *sequential* sort
+from 981 ms to 636 -- past node's 655 and within reach of bun's 451. `sort()`
+on a typed array goes through it too, which is the same fix for free.
+
+*A `Float64Array` is sorted where it stands.* Every other width is lifted to a
+double, and the lift is a loop per width rather than `tsi_prim_load` per
+element: that one switches on the width inside the loop, which over eight
+million elements is the sort's own cost again.
+
+*The merge is split the way rayon's is,* and this is what took 137 ms to 82.
+The merge at the top of the tree touches every element, and a plain parallel
+merge sort does it on one thread: the top merge, then two of half the size,
+then four, is half the data again however many threads are running. So a merge
+worth splitting halves the longer run, binary-searches that element in the
+other, and the two pieces either side merge into disjoint ranges of the output.
+Which bound the search uses is what keeps the order stable, and nothing here
+can see the difference: `tsi_num_order` answers zero only for the same value.
+
+**The leaf size hardly matters and the split threshold does not either.** 4096
+against 262144 is 134 ms against 139, and the merge cutoff across sixteen times
+its range is two milliseconds. What the sort is bounded by is the memory the
+merges move, which is the same at every leaf size.
+
+`parSort` answers what a sequential sort answers, at every width and every
+shape: `sortcheck` runs eighteen sizes across all three cutoffs by four shapes,
+at one, two, three, eight and thirty-two threads, against `sort()` itself.
+
+**The split control beside it is `minLen` and only `minLen`.** rayon has
+`with_min_len` and `with_max_len`; the first is what the pool's own
+`TS_PAR_MIN` was a hardcoded 4096 of, and the four members that take a body
+take it as an option read at the call the way `configure`'s are. `maxLen` is
+refused by name: the split here is static, so a slice is the range divided by
+the pool's width and there is nothing left to bound above. An option that
+quietly did nothing would be worse than one that says so.
+
+The minimum decides two things and they are the same thing twice: whether to
+wake the pool at all, and how many ways to divide once woken. `parFilter`
+passes the same one to both of its passes, which is what keeps the offsets its
+first pass wrote true of its second.
+
+### `parMap` over a `string[]`, and the hint that made it spellable
+
+Landed 2026-09-04, and it is item three of the third brief. `parFor` could read
+a shared string and `parMap` could not answer one: every data-parallel call
+wanted a typed array, and `width_of` refused anything else by name.
+
+**The kernel is the only new code, and it is `kernel` with the two conversions
+taken out.** A typed array's element is a width, so the kernel reads it, widens
+it to a double, calls the body and narrows the answer back. A counted array's
+element is a pointer, so the kernel reads it, calls the body and stores the
+answer, and the counting either side is the reference-counting pass's rather
+than written here: the dup on the element it reads and the release of what it
+overwrites are what that pass already emits for `xs[i]`.
+
+Two things make it sound and both were already built. The array is handed to
+the threads before the pool is woken, exactly as a counted module binding a
+body reads is, so every dup and drop of an element is atomic from then on;
+`ts_share_array` walks the elements, which is what a `string[]` needs and what
+`--tsan` found missing the first time. And the output is fresh with a zeroed
+payload, so each slice writes its own range and the store into a slot releases
+nothing.
+
+A body that answers one of its *own inputs* hands a shared string straight back
+out, which is the case the atomic half exists for. A body that builds one makes
+it on a pool thread and the calling thread releases it, which is the same move
+an error out of a parallel body makes and needs no count either thread can
+touch.
+
+**What it cost was a hint, and that is a new thing in the table.** A member's
+parameters are `(self.params)(recv)`, which is enough for a method on a
+container and not for a module function whose callback follows an *argument*.
+`parMap`'s declared `(number) => number` is the only thing an unannotated
+lambda could infer from, and it is wrong for every array that is not a typed
+one. `params_from` is `ret_from` for the parameters, handed the arguments typed
+so far, and a `hint` clause in `members!` is how a line names one. It decides
+nothing but what the body infers; `map_ty` still validates the call, which is
+what keeps it from growing into a signature language.
+
+`examples/extensions/parallel.ts` is byte identical to its reference over eight
+runs at one, two, eight and thirty-two threads, and `examples/leaks/parallel.ts`
+grew two turns of it and stayed flat at `live=66600`.
+
+### What crosses a port, typed, and the string that does
+
+Landed 2026-09-04, and it is item two of the third brief. `postMessage` took a
+`number` and every other type was a compile error naming it. It takes what the
+port carries now, and a `string` is the first counted value to cross one.
+
+**The pair is in the type, and that is forced rather than chosen.** A member's
+signature is `(self.params)(recv)`, a function of its receiver and of nothing
+else, so `postMessage`'s parameter can only depend on the receiver.
+`Ty::Worker(To, From)` and `Ty::MessagePort(To, From)` hold what this end sends
+and what its `message` listener is handed, and the port's is the worker's
+swapped. `Worker<In, Out>` was the obvious alternative and is `TS2558` under
+`tsc --strict`, which every example here also has to pass; that was measured
+rather than assumed, and so was node's own `postMessage(value: any)` accepting
+an inferred type at both ends with no annotation change.
+
+Carrying the pair takes both out of `ty::BUILTINS`, which used to answer their
+surface, their counting pair and their element operations. Each of those is a
+line of its own now, and `Ty::is_ptr` read that table too: six other types that
+carry a type were already missing from it, so `AsyncLocalStorage<string> | null`
+and `Channel<Msg> | null` laid the optional out as a boxed double and stored a
+pointer into it. That is IR that does not verify, which is the good case.
+
+**What fills the pair is syntax, so there is no fixpoint.**
+`src/infer/ports.rs` reads the annotation on the `message` listener at each
+end: `parentPort.on("message", (m: T))` in the worker's own file says what the
+parent sends, and `w.on("message", (m: T))` where the program wrote
+`new Worker` says what comes back. Both are annotations rather than inferred
+types, so the pass slots in where every file's declarations are already
+collected and before the first body is typed. That ordering is the whole point:
+the parent's `postMessage` is checked against a parameter declared in a file
+the parent never reads, which is the one thing here only whole-program
+compilation can do.
+
+The two argument types are the other half of the brief's four constraints and
+are not read. A program that only sends is refused and told to annotate, which
+is honest and is what the second checking round would relax.
+
+**A string is shared, not moved and not copied.** Node structured-clones every
+message, so a copy is the semantics; a move needs the sender proved not to keep
+the value. Neither is necessary here, because a string is *immutable*: the
+second one a clone would have made is one no program can tell from this.
+`ts_share_str` at the send moves its count into the reference-count encoding's
+negative half and every dup and drop of it from either thread is atomic from
+then on, which is the same mechanism `tsllvm:parallel` already uses for a
+counted module binding a body reads. Sharing is one way and belongs at the
+send, because the receiving thread cannot be the one to publish it.
+
+The message owns a reference and the delivery gives it back, the listener
+borrowing it exactly as every other emitter's pointer argument is borrowed.
+`examples/leaks/strports.ts` is flat at `live=344` at two hundred turns and at
+four hundred, `just tsan` reports nothing on it, and
+`examples/modules/ports/main.ts` is byte identical to node over five runs.
+
+**Everything else is still a compile error, and it names the annotation.** An
+array or an object would have to be copied through a function the emitter does
+not write. So `parentPort.on("message", (m: Job))` is refused where `Job` is
+written rather than where a `postMessage` sends one: the annotation is what
+decided it, and a program may write one and never send anything. The type is
+recorded anyway so the listener still checks against it, two errors for one
+mistake being worse than one.
 
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
 
-- **What crosses a port that is not a number.** A value the sender does not
-  keep can be moved: hand the pointer over and let the sender's local die.
-  That is the `Send` question restricted to what crosses a port, which is far
-  smaller than "which values are shared" and is answerable from the same
-  whole-program field graph. Anything else stays a compile error naming the
-  value. A `SharedArrayBuffer` already crosses, through `workerData`, and it is
-  the only thing that does.
+- **A message that is an array or an object.** A `number` and a `string` cross
+  and a `SharedArrayBuffer` crosses through `workerData`; everything else is a
+  compile error naming the annotation. What it needs is the copy: a function
+  the emitter writes per layout, which is node's own semantics and is what
+  `structuredClone` would share. A *move* where the sender does not keep the
+  value is the optimisation over that rather than the way in, and it needs the
+  whole-program field graph.
+- **The rest of `node:worker_threads`, which is twenty-one lines rather than
+  twenty-six.** `MessageChannel` as a real class, `receiveMessageOnPort`, and
+  `setEnvironmentData`/`getEnvironmentData` are what a program next reaches
+  for. `port.close()` is the one with a decision in it: node disconnects both
+  ends and both hear a `close` event, which is a message from one thread to the
+  other of a kind this queue does not carry.
+- **The message types read off the senders as well as the listeners.**
+  `w.postMessage(x)` and `parentPort.postMessage(y)` are the other two of the
+  four constraints, and both need the checker, so taking them wants a second
+  checking round. A program that sends and never listens is refused today and
+  told to annotate.
 - Which values are shared, computed rather than annotated, over the same
   whole-program field graph the cycle check in `NEXT.md` wants. What stands in
   for it today is a rule about *files*: a module binding in a file both a
@@ -893,14 +1196,15 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   error and the process exits 1, with no `exit` event either side. What the
   event would need is an `Error` crossing a port, which is the first item
   above. `messageerror` and `MessagePort`'s `close` are declared beside it.
-- **A parallel body that calls the program's own functions.** `thread_safe`
-  stops at a call and refuses it, so `parMap(xs, (x) => helper(x))` does not
-  compile. Following the call graph is the whole of what would relax it, and
-  what it needs is the callee's MIR, which the builder does not have while it
-  is building `main`.
-- **A throw out of a parallel body**, which is refused for the same reason a
-  worker's `error` event is: an exception has no way back to the thread that
-  started the call.
+- **The fast throw path's constant fold, lost to the thread-local.**
+  `benchmarks/micro/throws.ts` is 17% more instructions since `tsi_exc` and
+  `tsi_exc_ops` went per thread, because LLVM no longer folds
+  `ts_current_exc_unknown`'s switch through them. A pad duplicated for the fast
+  edge is what would fold again. See the section above for the numbers.
+- **A sort with a comparator.** `parSort` orders numerically, which is what a
+  typed array's own `sort` does with no comparator and is the only order the
+  runtime has. One the program writes would be a parallel body per comparison,
+  which is the callback machinery `parMap` has and the sort does not.
 - **`Atomics.waitAsync`**, whose answer is
   `{ async: false, value: string } | { async: true, value: Promise<string> }`.
   A discriminated union of two records is a shape the table cannot spell as a
@@ -1277,6 +1581,19 @@ this reason. `examples/conformance/async_values.ts` and
 say so. `ts_array_sort` claimed `nounwind`, so a `try` around a `sort` got no
 landing pad and the throw walked out of the process. Every new callback-taking
 helper is the same question.
+
+**`tsi_exc` and `tsi_exc_ops` are per thread.** A raise writes both before it
+looks for a handler, so two threads raising at once had one of them reading the
+other's value. `@tsi_exc = external thread_local global ptr` in `emit.rs` is
+the other half of that, and a plain `external global` there compiles, links and
+silently reads the wrong thread's slot.
+
+**A helper that runs the program's own code during unwinding has to put
+`tsi_exc` back.** `ts_par_scope_drop` reaches `scope_drain` on exactly one
+path, the scope's body having thrown, and a task it runs there may raise an
+error of its own over the one already in flight. Saving and restoring the two
+around the drain is what stops the handler that was already on its way reading
+the wrong value.
 
 **Do not add a second suspension mechanism.** `then` is `await` through a
 different door and an async generator is two state machines that are really

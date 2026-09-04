@@ -16,7 +16,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the two arrays, the element count and where the range began. Not `NOUNWIND`: the kernel runs the
     // program's own code, and a helper that calls back into it has to say so or
     // the landing pad around the call is deleted.
-    rt("ts_par_run", "void", &["ptr", "ptr", "ptr", "ptr", "double", "double"], Flag::NONE),
+    rt(
+        "ts_par_run",
+        "void",
+        &["ptr", "ptr", "ptr", "ptr", "double", "double", "double"],
+        Flag::NONE,
+    ),
     // The fork-join half. Two thunks, two closures and somewhere to put each
     // answer: `join` pushes the second, runs the first, and either takes the
     // second back or waits for it by stealing on its behalf.
@@ -31,7 +36,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt(
         "ts_par_scatter",
         "void",
-        &["ptr", "ptr", "ptr", "ptr", "ptr", "double"],
+        &["ptr", "ptr", "ptr", "ptr", "ptr", "double", "double"],
         Flag::NONE,
     ),
     // A scope, which is `join` for a number of tasks not known while
@@ -41,11 +46,21 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_par_scope_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_par_scope_spawn", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_par_scope_close", "void", &["ptr"], Flag::NONE),
+    // The landing pad the compiler writes into every kernel and every thunk.
+    // An exception raised on a pool thread has no handler above it, so this is
+    // the handler: it takes the error out of the raise's two globals, and the
+    // three helpers above raise it again on the thread that started the call.
+    rt("ts_par_caught", "void", &[], Flag::NOUNWIND),
     // What hands a value to the threads: its count becomes the encoding's
     // negative half and every later dup and drop of it is atomic. One way
     // only, and only for the two shapes a parallel body may read.
     rt("ts_share_str", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_share_array", "void", &["ptr"], Flag::NOUNWIND),
+    // A parallel merge sort over a typed array, in place. The elements are
+    // lifted to doubles for the same reason the sequential sort lifts them:
+    // every width round-trips exactly through one, so a single comparison
+    // serves thirteen. Answers the array, which is what `sort` does.
+    rt("ts_par_sort", "ptr", &["ptr", "double"], Flag::NOUNWIND),
     // The pool's width, its stack size and its name, all three settled before
     // the first parallel call. Answers whether it was in time.
     rt("ts_par_configure", "i32", &["double", "double", "ptr"], Flag::NOUNWIND),

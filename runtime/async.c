@@ -967,6 +967,41 @@ void *ts_als_get(void *als) {
   return NULL;
 }
 
+// The same, for a store that is a `number`.
+//
+// A frame's value is a `void *` and a double is the same eight bytes, so the
+// bits go in the slot with null operations: nothing counts a number and
+// nothing here ever dereferences a value. `AsyncLocalStorage<number>` is an
+// ordinary node program and refusing it was a divergence rather than a limit.
+//
+// It is a pair of helpers rather than a cast at the call because of the read:
+// a stored `0` and no frame at all are the same word, so only the walk can say
+// which it found, and `absent` is the caller's own encoding of `undefined` for
+// a `number`.
+void *ts_als_enter_num(void *als, double v) {
+  union {
+    double d;
+    void *p;
+  } u = { .d = v };
+  return ts_als_enter(als, u.p, NULL);
+}
+
+void ts_als_enter_with_num(void *als, double v) { (void)ts_als_enter_num(als, v); }
+
+double ts_als_get_num(void *als, double absent) {
+  const TsAls *a = als;
+  for (TsAlsFrame *f = cur_loop()->als_cur; f; f = f->prev) {
+    if (f->als != als) continue;
+    if (a && f->generation != a->generation) continue;
+    union {
+      double d;
+      void *p;
+    } u = { .p = f->value };
+    return u.d;
+  }
+  return absent;
+}
+
 // `als.enterWith(store)`, which node describes as entering a context for the
 // rest of the current synchronous execution and everything it schedules. There
 // is nothing to give back: the frame stays current until whatever entered the

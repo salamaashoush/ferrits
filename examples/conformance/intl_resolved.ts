@@ -1,9 +1,7 @@
-// tsc-diverges: TS2769 -- two option values `tsc` has not caught up with and
-// node takes. `{ collation: "bogus" }` is well-formed BCP-47 and no collation,
-// which the standard says to drop rather than refuse, and TypeScript types the
-// option as the set of names ICU has; and `roundingPriority` reaches
-// `PluralRules` in every engine, where `PluralRulesOptions` has no such key.
-//
+// tsc-diverges: TS2769 -- `@types/node` has no `collation` on a `Collator`'s
+// options and no `roundingPriority` on a `PluralRules`'s. Node takes both and
+// reports both back through `resolvedOptions`, which is what this file prints,
+// so the types are behind the runtime.
 // `resolvedOptions`, the one member here whose *shape* the call decides.
 //
 // `{ style: "currency" }` answers three keys a decimal format does not have,

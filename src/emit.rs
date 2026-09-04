@@ -777,8 +777,8 @@ impl<'a> Emitter<'a> {
         // raising. `runtime/except.c` owns both and `ts_throw` sets the same
         // two, so a handler cannot tell which way it was reached.
         if self.direct_throw_used {
-            m.push_str("\n@tsi_exc = external global ptr\n");
-            m.push_str("@tsi_exc_ops = external global ptr\n");
+            m.push_str("\n@tsi_exc = external thread_local global ptr\n");
+            m.push_str("@tsi_exc_ops = external thread_local global ptr\n");
         }
         if !self.cyclic.is_empty() {
             m.push_str("\ndeclare void @tsi_cycle_candidate(ptr)\n");
@@ -1811,6 +1811,7 @@ impl<'a> Emitter<'a> {
             Ty::Dict(_) => self.rt_eops("@ts_elem_rec"),
             Ty::Map(..) | Ty::Set(_) => self.rt_eops("@ts_elem_map"),
             Ty::AsyncLocalStorage(_) => self.rt_eops("@ts_elem_als"),
+            Ty::Worker(..) | Ty::MessagePort(..) => self.rt_eops("@ts_elem_worker"),
             Ty::Channel(_) => self.rt_eops("@ts_elem_channel"),
             Ty::TracingChannel(_) => self.rt_eops("@ts_elem_tracing"),
             Ty::Fn(_) => self.rt_eops("@ts_elem_closure"),

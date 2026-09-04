@@ -121,8 +121,10 @@ not hold: a bound that is a `const` and is not this array's length, a shorter
 view written at the same index, a view over a buffer somebody else owns, a
 bound that moves, and a function body whose facts are its own.
 
-**What this does not reach**, and what is worth taking next: a loop whose
-bounds are computed, which is what every parallel kernel's slice looks like.
+### 2b. A loop whose range is computed
+
+The shape above wants the loop to start at a literal and stop at a length. A
+slice does neither.
 
 ```ts
 const from = Math.floor((n * slot) / W);
@@ -130,25 +132,48 @@ const to = Math.floor((n * (slot + 1)) / W);
 for (let i = from; i < to; i++) { ...data[i]... }
 ```
 
-`to <= n` is true and is not provable without knowing `slot < W`. One test
-outside the loop settles it, and `LoopGuard` in `src/infer/mod.rs` already
-splits a loop on exactly that shape for the growth check. What it needs that
-the growth check does not is that the *type* of `data[i]` stays what it was:
-the checker decides that once, so the guard cannot change it, and what the fast
-copy gets instead is a builder flag naming the arrays it may read unchecked,
-read where `no_grow` already is.
+Nothing about the range is provable here and nothing needs to be: `from >= 0`
+and `to <= data.length` is one test outside the loop, and it makes every
+`data[i]` inside in range. So the loop is emitted twice, the way the growth
+guard already emits one, and `SliceGuard` is that fact.
 
-Do not expect that alone to vectorise `benchmarks/threads/map.ts`, which is
-where this was measured and where it is not enough. Its kernel is a
-`parentPort` listener rather than a top level. The disassembly has three things
-in that loop rather than one: the bounds branch, `@g.data` reloaded from the
-module global every iteration, and an induction variable that is a **double**.
-The last is because `from` and `to` come out of `Math.floor`, so the loop
-counts in a `number` at `Repr::F64`. `fptosi` per element and a
-floating-point increment are each worth more than the branch. `tsllvm:parallel`
-reaches the same workload with none of the three, its kernel being written by
-the compiler with an `i64` counter and the array in a register, which is why
-that file is 21 ms and this one is 44.
+What it needs that the growth guard does not is that the *type* of `data[i]`
+stays what it was. The checker decides that once and both copies get it, so the
+guard names the **accesses** rather than the arrays: `no_check` is a set of node
+ids read where `no_grow` already is, the fast copy reads them without a test and
+the slow copy reads them exactly as it did.
+
+Measured on the same eight million doubles and twenty-four `Math.sqrt` steps,
+with both loops in one program so the two are the same binary:
+
+| | literal bounds | computed bounds |
+|-|----------------|-----------------|
+| before | 163 ms | 322 ms |
+| after | 163 ms | **160 ms** |
+
+The same checksum, and the disassembly goes from 24 `sqrtpd` to 48: both loops
+vectorise now where only the first one did. The bounds branch was the whole of
+it, exactly as it was for the literal shape.
+
+**Both ends have to be plain names**, because the guard reads them again
+outside the loop and an expression evaluated twice is a second effect. And the
+comparison is made in each bound's own representation rather than a common one:
+a `NaN` bound converted to an integer is poison, and an integer bound converted
+to a double rounds above 2^53. `examples/conformance/slice_bounds.ts` pins
+every way the range can fall outside, including both of those.
+
+**It does not vectorise `benchmarks/threads/map.ts`**, and that was known before
+it was written. Its kernel is a `parentPort` listener rather than a top level,
+and its loop has three things in it rather than one: the bounds branch, `@g.data`
+reloaded from the module global every iteration, and an induction variable that
+is a **double**. The last is because `from` and `to` come out of `Math.floor`,
+so the loop counts in a `number` at `Repr::F64`. `fptosi` per element and a
+floating-point increment are each worth more than the branch. Two of the three
+are what is left here.
+
+`tsllvm:parallel` reaches the same workload with none of them, its kernel being
+written by the compiler with an `i64` counter and the array in a register, which
+is why that file is 21 ms and this one is 44.
 
 ## 3. Escape analysis: `new` without the heap
 

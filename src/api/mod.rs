@@ -306,6 +306,20 @@ pub trait Ret {
 /// what it wanted, which is the contract everywhere else here.
 pub type RetFrom = fn(&mut dyn Ret) -> Result<Ty, String>;
 
+/// The parameter types a call asks for, given the arguments typed before this
+/// one.
+///
+/// `params` reads the receiver, which is enough for a method on a container:
+/// `Array<T>.map`'s callback takes a `T` because the receiver holds one. It is
+/// not enough for a module function whose callback follows an *argument*, and
+/// `parMap(xs, (x) => ...)` is that shape: what the body is handed is what
+/// `xs` holds, and a module function has no receiver to read it off.
+///
+/// A hint rather than a second check. `ret_from` is still what validates the
+/// call, which is what keeps this from growing into a signature language: all
+/// it decides is what an unannotated lambda infers its parameters from.
+pub type ParamsFrom = fn(&[Ty]) -> Vec<Ty>;
+
 pub struct Member {
     /// What this member hangs off: a node module such as `fs`, or a type such
     /// as `Uint8Array`. The two are looked up the same way; only the first
@@ -341,6 +355,9 @@ pub struct Member {
     /// `tc_call` computing a type the table then had to be trusted not to
     /// contradict. Most members have nothing here.
     pub ret_from: Option<RetFrom>,
+    /// What a callback argument is hinted with, where the declared parameters
+    /// cannot say it. See [`ParamsFrom`]. Most members have nothing here.
+    pub params_from: Option<ParamsFrom>,
     pub lower: Lower,
 }
 
@@ -543,9 +560,15 @@ macro_rules! t {
     ($r:expr, Timeout) => { Ty::Timeout };
     ($r:expr, Signal) => { Ty::Signal };
     ($r:expr, Immediate) => { Ty::Immediate };
-    ($r:expr, Worker) => { Ty::Worker };
+    // Both ends carry what crosses each way. Where a line spells one bare it
+    // means the pair nothing has narrowed, which is a number each way.
+    ($r:expr, Worker) => { Ty::worker(Ty::Num, Ty::Num) };
     ($r:expr, ParScope) => { Ty::ParScope };
-    ($r:expr, MessagePort) => { Ty::MessagePort };
+    ($r:expr, MessagePort) => { Ty::message_port(Ty::Num, Ty::Num) };
+    // What crosses this end of a port, which is the receiver's own and is why
+    // both ends carry the pair rather than taking two type arguments.
+    ($r:expr, Sends) => { crate::api::sends_of($r) };
+    ($r:expr, Sent) => { crate::api::sent_to($r) };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
@@ -713,13 +736,18 @@ macro_rules! t {
 macro_rules! members {
     // The optional `from` clause, which most members do not have.
     (@from) => { None };
-    (@from $p:path) => { Some($p) };
+    (@from $p:ident) => { Some($p) };
+    // And `hint`, which is `from` for the parameters rather than the result.
+    // It comes first because a `path` fragment may not be followed by a bare
+    // word, and one written after `from` would be exactly that.
+    (@hint) => { None };
+    (@hint $p:ident) => { Some($p) };
     ($(
         $module:literal {
             $(
                 $(#[$meta:meta])*
                 $kind:ident $name:ident ( $($ptype:tt),* ) -> $ret:tt
-                    $(from $from:path)? = $lower:expr ;
+                    $(hint $hint:ident)? $(from $from:ident)? = $lower:expr ;
             )*
         }
     )*) => {
@@ -736,6 +764,7 @@ macro_rules! members {
                     is_property: is_property(stringify!($kind)),
                     is_setter: is_setter(stringify!($kind)),
                     ret_from: members!(@from $($from)?),
+                    params_from: members!(@hint $($hint)?),
                     lower: $lower,
                 },
             )*)*
@@ -1420,6 +1449,27 @@ fn prototype_surface(t: &Ty) -> Option<&'static str> {
     }
 }
 
+/// What `postMessage` on this end of a port takes.
+///
+/// Both ends carry the pair, so a member's signature can read it: a
+/// signature is `(self.params)(recv)` and this is the receiver's own half.
+/// A receiver that is neither is a `number`, which is what a `postMessage`
+/// took before either end could say otherwise.
+pub fn sends_of(recv: &Ty) -> Ty {
+    match recv.inner() {
+        Ty::Worker(to, _) | Ty::MessagePort(to, _) => (**to).clone(),
+        _ => Ty::Num,
+    }
+}
+
+/// The other half: what this end's `message` listener is handed.
+pub fn sent_to(recv: &Ty) -> Ty {
+    match recv.inner() {
+        Ty::Worker(_, from) | Ty::MessagePort(_, from) => (**from).clone(),
+        _ => Ty::Num,
+    }
+}
+
 pub fn surface_of(t: &Ty) -> Option<&'static str> {
     // A builtin object's surface comes from the one row that also holds
     // its counting pair, so the two cannot name different types.
@@ -1444,6 +1494,8 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Array(_) => Some("Array.prototype"),
         Ty::Map(..) => Some("Map.prototype"),
         Ty::AsyncLocalStorage(_) => Some("AsyncLocalStorage.prototype"),
+        Ty::Worker(..) => Some("Worker.prototype"),
+        Ty::MessagePort(..) => Some("MessagePort.prototype"),
         Ty::Channel(_) => Some("Channel.prototype"),
         Ty::TracingChannel(_) => Some("TracingChannel.prototype"),
         Ty::Set(_) => Some("Set.prototype"),

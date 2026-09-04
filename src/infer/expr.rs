@@ -533,6 +533,11 @@ impl<'a> Infer<'a> {
                         return t.clone();
                     }
                     if let Some((module, member)) = self.a.imports.get(&s).cloned() {
+                        if let Some(t) =
+                            crate::infer::port_property(&self.a, self.file, &module, &member)
+                        {
+                            return t;
+                        }
                         if let Some(t) = crate::api::property(&module, &member) {
                             return t;
                         }

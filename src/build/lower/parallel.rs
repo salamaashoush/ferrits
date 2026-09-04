@@ -253,7 +253,7 @@ pub struct ParBody {
 impl<'a> Builder<'a> {
     /// What every parallel body touches, followed through the calls it makes.
     ///
-    /// A pool thread has no event loop and shares the program's heap, so five
+    /// A pool thread has no event loop and shares the program's heap, so four
     /// things are refused wherever in the call graph they turn up:
     ///
     ///   - **assigning a module binding**, which is several threads writing
@@ -262,14 +262,16 @@ impl<'a> Builder<'a> {
     ///     reference and the positive count path is a plain increment;
     ///   - **writing through a captured cell**, which is the same thing one
     ///     rung in: the cell is a location the frame and the closure share;
-    ///   - **anything that can throw**, because an exception raised on a pool
-    ///     thread has no handler above it and would leave the thread rather
-    ///     than the call;
     ///   - **a call this walk cannot follow**: through a value, through a
     ///     vtable, or into a foreign function.
     ///
     /// A direct call to a function of the program's own *is* followed, which
     /// is the whole difference between this and what it replaced.
+    ///
+    /// Throwing was the fifth and is not one any more. Every kernel and every
+    /// thunk calls the body under a landing pad, so an exception raised
+    /// anywhere under one stops on the thread that raised it and is raised
+    /// again on the thread that started the call.
     pub fn check_parallel(&self, bodies: &[Body]) -> Option<crate::infer::Error> {
         let by_name: std::collections::HashMap<&str, &Body> =
             bodies.iter().map(|b| (b.name.trim_start_matches('@'), b)).collect();
@@ -421,31 +423,21 @@ impl<'a> Builder<'a> {
         };
         match func {
             Callee::Intrinsic(..) => None,
-            // The mechanism itself. `ts_par_join` unwinds because the bodies
-            // it runs may, and those bodies are roots of this walk in their
-            // own right: a nested `join` is the shape the fork-join half
-            // exists for, and refusing one because the helper under it can
-            // throw would refuse every recursive algorithm there is.
-            Callee::Runtime(
-                "ts_par_join" | "ts_par_run" | "ts_par_scatter" | "ts_par_scope_open"
-                | "ts_par_scope_spawn" | "ts_par_scope_close" | "ts_par_width",
-            ) => None,
+            // A helper that unwinds is allowed, `ts_par_join` and the rest of
+            // the mechanism included. The pad in the kernel takes whatever it
+            // raises, so what is left to refuse is the event loop.
             Callee::Runtime(n) => {
                 let ok = crate::rt::find(n).is_some_and(|r| {
-                    !r.unwinds()
-                        && !r.flags.has(crate::rt::Flag::LOOP)
+                    !r.flags.has(crate::rt::Flag::LOOP)
                         && !r.flags.has(crate::rt::Flag::UNKNOWN)
                 });
                 if ok {
                     return None;
                 }
-                let why = if crate::rt::find(n).is_some_and(|r| r.unwinds()) {
-                    "it can throw: an exception raised on a pool thread has no handler above \
-                     it, so it would leave the thread rather than the call"
-                } else {
-                    "it needs the event loop, which a pool thread deliberately has none of"
-                };
-                refuse(&format!("`{n}`"), why)
+                refuse(
+                    &format!("`{n}`"),
+                    "it needs the event loop, which a pool thread deliberately has none of",
+                )
             }
             Callee::Static(n) | Callee::Lambda { func: n, .. } => {
                 let callee = n.trim_start_matches('@').to_string();
@@ -662,6 +654,21 @@ fn build<'a>(b: &mut Builder<'a>, cx: Cx<'a>, kind: Kind) -> R<(RValue, Ty, Repr
     }
 }
 
+/// The element type of an ordinary `Array` a `parMap` may run over, where it
+/// has one.
+///
+/// A string and nothing else so far. Its elements are pointers rather than a
+/// width, so the kernel counts as it reads and writes rather than converting
+/// to a double and back; what makes that sound is the same thing that makes a
+/// string cross a port, which is that the count is shared before the pool is
+/// woken and atomic from then on.
+fn counted_elem(t: &Ty) -> Option<Ty> {
+    match t.inner() {
+        Ty::Array(e) if matches!(e.inner(), Ty::Str) => Some((**e).clone()),
+        _ => None,
+    }
+}
+
 fn build_map<'a>(
     b: &mut Builder<'a>,
     cx: Cx<'a>,
@@ -672,6 +679,11 @@ fn build_map<'a>(
         return err(b.file, cx.span, "`parMap` needs an array");
     };
     let (srv, sty, sr) = b.expr(src_e)?;
+    if let Some(elem) = counted_elem(&sty) {
+        let src = b.materialise(srv, sty, sr);
+        let min = split_min(b, &cx, 2)?;
+        return map_counted(b, fname, closure, src, elem, min);
+    }
     let prim = width_of(b, &sty, src_e.span(), "parMap")?;
     let src = b.materialise(srv, sty, sr);
     let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
@@ -697,8 +709,145 @@ fn build_map<'a>(
     b.swap_in(saved);
     b.extra.push(built?);
 
-    run(b, &name, closure, Some(src), Some(dst.clone()), n, None);
+    let min = split_min(b, &cx, 2)?;
+    run(b, &name, closure, Some(src), Some(dst.clone()), n, None, min);
     Ok((RValue::Use(dst), out_ty, Repr::F64))
+}
+
+/// `parMap` over an array whose elements are counted.
+///
+/// Two things differ from the typed-array path and both are the count. The
+/// array is handed to the threads before the pool is woken, exactly as a
+/// counted module binding a body reads is, so every dup and drop of an element
+/// from then on is atomic; and the kernel reads a pointer rather than a width,
+/// so what the body is given is a reference the counting pass takes and gives
+/// back rather than a double.
+///
+/// The output is fresh and each slice writes its own range of it, so the store
+/// into a slot releases the zero that was there and nothing is written twice.
+/// A string the body *made* is one thread's until the wait at the end of the
+/// call hands it over, which is the same move an error out of a parallel body
+/// makes.
+fn map_counted<'a>(
+    b: &mut Builder<'a>,
+    fname: &str,
+    closure: Operand,
+    src: Operand,
+    elem: Ty,
+    min: Operand,
+) -> R<(RValue, Ty, Repr)> {
+    let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+    let arr_ty = Ty::Array(Box::new(elem.clone()));
+    let dst = b.rt_call(
+        "ts_array_new",
+        vec![
+            // Every element is a pointer, so eight bytes.
+            Operand::Const(Const::Int(8)),
+            n.clone(),
+            Operand::Const(Const::AnyOps(elem.clone())),
+        ],
+        arr_ty.clone(),
+        Repr::F64,
+    );
+    let dst = b.materialise(dst, arr_ty.clone(), Repr::F64);
+
+    // Before the pool is woken, and on this thread: sharing is one store and
+    // doing it from inside the body would be the slices racing to write the
+    // same word. `ts_share_array` walks the elements too, which is what a
+    // `string[]` needs.
+    let share = b.rt_call("ts_share_array", vec![src.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(share));
+
+    let name = kernel_name(b);
+    let saved = b.swap_out();
+    let built = counted_kernel(b, &name, &elem, fname);
+    b.swap_in(saved);
+    b.extra.push(built?);
+
+    run(b, &name, closure, Some(src), Some(dst.clone()), n, None, min);
+    Ok((RValue::Use(dst), arr_ty, Repr::F64))
+}
+
+/// The body the pool threads run for a `parMap` over counted elements.
+///
+/// `kernel`'s shape with the two conversions taken out: the element is a
+/// pointer the body is handed and the answer is a pointer stored back, and the
+/// counting either side is the reference-counting pass's rather than written
+/// here.
+fn counted_kernel<'a>(
+    b: &mut Builder<'a>,
+    name: &str,
+    elem: &Ty,
+    fname: &str,
+) -> R<Body> {
+    let arr = Ty::Array(Box::new(elem.clone()));
+    b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
+    b.vars.clear();
+    let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
+    let src = b.body.new_local(arr.clone(), Repr::F64, Some("src".into()));
+    let dst = b.body.new_local(arr, Repr::F64, Some("dst".into()));
+    let from = b.body.new_local(Ty::Num, Repr::Int, Some("from".into()));
+    let to = b.body.new_local(Ty::Num, Repr::Int, Some("to".into()));
+    let slot = b.body.new_local(Ty::Num, Repr::Int, Some("slot".into()));
+    let base = b.body.new_local(Ty::Num, Repr::Int, Some("base".into()));
+    b.body.params = vec![clo, src, dst, from, to, slot, base];
+
+    let entry = b.fresh();
+    b.reachable.clear();
+    b.start_entry(entry);
+    let handler = pad(b);
+
+    let i = b.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Copy(Place::Local(from)))));
+    let head = b.fresh();
+    let body = b.fresh();
+    let exit = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let c = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), Operand::Copy(Place::Local(to))),
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: c, then: body, else_: exit });
+
+    b.start(body);
+    let x = b.into_temp(
+        RValue::Load(Place::Index {
+            base: src,
+            index: Box::new(Operand::Copy(Place::Local(i))),
+        }),
+        elem.clone(),
+        Repr::F64,
+    );
+    let rv = b.call_with(
+        Callee::Lambda {
+            func: fname.to_string(),
+            closure: Operand::Copy(Place::Local(clo)),
+        },
+        vec![x],
+        elem.clone(),
+        Repr::F64,
+    );
+    let y = b.into_temp(rv, elem.clone(), Repr::F64);
+    b.emit(StmtKind::Assign(
+        Place::Index { base: dst, index: Box::new(Operand::Copy(Place::Local(i))) },
+        RValue::Use(y),
+    ));
+    let next = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        Ty::Num,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(next)));
+    b.terminate(Term::Goto(head));
+
+    b.start(exit);
+    let _ = base;
+    b.terminate(Term::Return(None));
+    caught(b, handler);
+    Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
 }
 
 fn build_for<'a>(
@@ -727,7 +876,8 @@ fn build_for<'a>(
     b.swap_in(saved);
     b.extra.push(built?);
 
-    run(b, &name, closure, None, None, n, Some(from));
+    let min = split_min(b, &cx, 3)?;
+    run(b, &name, closure, None, None, n, Some(from), min);
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
@@ -780,7 +930,8 @@ fn build_reduce<'a>(
     b.swap_in(saved);
     b.extra.push(built?);
 
-    run(b, &name, closure.clone(), Some(src), Some(parts), n, None);
+    let min = split_min(b, &cx, 3)?;
+    run(b, &name, closure.clone(), Some(src), Some(parts), n, None, min);
 
     // The partials folded with the same step, on this thread. `W` is small and
     // the fold is the one place the answer stops being per slice.
@@ -859,7 +1010,16 @@ fn build_fold<'a>(
     let built = fold_kernel(b, &name, f, prim, fname);
     b.swap_in(saved);
     b.extra.push(built?);
-    run(b, &name, closure, Some(src), Some(parts), n, None);
+    run(
+        b,
+        &name,
+        closure,
+        Some(src),
+        Some(parts),
+        n,
+        None,
+        Operand::Const(Const::F64(0f64.to_bits())),
+    );
 
     // The partials, folded here with the same step. `W` is small and this is
     // the one place the answer stops being per slice.
@@ -1056,6 +1216,87 @@ fn kernel_name(b: &Builder<'_>) -> String {
     format!("ts.par.{}", b.extra.len())
 }
 
+/// The block a kernel or a thunk calls the lifted body under.
+///
+/// An exception raised on a pool thread has no handler above it and would
+/// leave the thread rather than the call, which is why a body that could throw
+/// was refused. This is the handler. It is made before the call that names it
+/// and filled in by [`caught`] after, because a block nothing reaches is one
+/// the builder writes nothing into.
+fn pad<'a>(b: &mut Builder<'a>) -> BlockId {
+    let pad = b.fresh();
+    b.body.blocks[pad as usize].catches = true;
+    b.unwind.push(pad);
+    pad
+}
+
+/// `ts_par_caught` and a return, which is the whole of the handler.
+///
+/// The error stops on this thread and the slice ends; `ts_par_run`,
+/// `ts_par_join` and `ts_par_scope_close` raise it again on the thread that
+/// started the call, once every slice is in. A slice that ends early leaves
+/// its output half written, which nothing reads: the call it belongs to throws
+/// rather than answers.
+fn caught<'a>(b: &mut Builder<'a>, pad: BlockId) {
+    b.unwind.pop();
+    b.start(pad);
+    let rv = b.rt_call("ts_par_caught", vec![], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(rv));
+    b.terminate(Term::Return(None));
+}
+
+/// `{ minLen }`, read at the call the way `configure`'s options are.
+///
+/// The smallest slice worth making, which is what the pool's own `TS_PAR_MIN`
+/// is a default for: a body costing a microsecond an element wants a smaller
+/// one and a body costing a nanosecond wants a larger. Zero means the default.
+///
+/// `maxLen` is rayon's other half and is refused by name. The split here is
+/// static, so a slice is `n / width` and the width is the pool's: there is
+/// nothing left to bound it above, and an option that quietly did nothing
+/// would be worse than one that says so.
+fn split_min<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    at: usize,
+) -> R<Operand> {
+    let zero = Operand::Const(Const::F64(0f64.to_bits()));
+    let Some(opts) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
+        return Ok(zero);
+    };
+    if let Expression::ObjectExpression(o) = opts.without_parentheses() {
+        for prop in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                return err(b.file, cx.span, format!("`{}` takes no spread", cx.name()));
+            };
+            match prop.key.static_name().as_deref() {
+                Some("minLen") => {}
+                Some("maxLen") => {
+                    return err(
+                        b.file,
+                        prop.span,
+                        format!(
+                            "`{}` has no `maxLen`: the split is static, so a slice is the \
+                             range divided by the pool's width and there is nothing to \
+                             bound it above. `minLen` is the half that means something here",
+                            cx.name()
+                        ),
+                    )
+                }
+                Some(n) => {
+                    return err(
+                        b.file,
+                        prop.span,
+                        format!("`{}` has no `{n}` option; it takes minLen", cx.name()),
+                    )
+                }
+                None => return err(b.file, cx.span, format!("`{}` takes a plain name", cx.name())),
+            }
+        }
+    }
+    Ok(b.option_as(Some(opts), "minLen", &Ty::Num, Repr::F64, cx.span)?.unwrap_or(zero))
+}
+
 fn run<'a>(
     b: &mut Builder<'a>,
     name: &str,
@@ -1064,6 +1305,7 @@ fn run<'a>(
     dst: Option<Operand>,
     n: Operand,
     base: Option<Operand>,
+    min: Operand,
 ) {
     let count = b.coerce(n, Ty::Num, Repr::Int, Repr::F64);
     let base = match base {
@@ -1074,7 +1316,15 @@ fn run<'a>(
     let dst = dst.unwrap_or(Operand::Const(Const::Undef));
     let call = b.rt_call(
         "ts_par_run",
-        vec![Operand::Const(Const::FnRef(name.to_string())), closure, src, dst, count, base],
+        vec![
+            Operand::Const(Const::FnRef(name.to_string())),
+            closure,
+            src,
+            dst,
+            count,
+            base,
+            min,
+        ],
         Ty::Void,
         Repr::Int,
     );
@@ -1121,6 +1371,7 @@ fn kernel<'a>(
     let entry = b.fresh();
     b.reachable.clear();
     b.start_entry(entry);
+    let handler = pad(b);
 
     let acc = b.body.new_local(Ty::Num, Repr::F64, Some("acc".into()));
     if kind == Kind::Reduce {
@@ -1149,15 +1400,18 @@ fn kernel<'a>(
     b.terminate(Term::If { cond: c, then: body, else_: exit });
 
     b.start(body);
-    let call_lam = |b: &mut Builder<'a>, args: Vec<Operand>| -> Operand {
-        let rv = RValue::Call {
-            func: Callee::Lambda {
+    // Through `call_with` rather than as an rvalue, which is what gives the
+    // call its unwind edge to the pad above.
+    let call_lam = |b: &mut Builder<'a>, args: Vec<Operand>, ty: Ty, repr: Repr| -> RValue {
+        b.call_with(
+            Callee::Lambda {
                 func: fname.to_string(),
                 closure: Operand::Copy(Place::Local(clo)),
             },
             args,
-        };
-        b.into_temp(rv, Ty::Num, Repr::F64)
+            ty,
+            repr,
+        )
     };
     match kind {
         Kind::Map => {
@@ -1170,7 +1424,8 @@ fn kernel<'a>(
                 prim.map(|p| p.repr()).unwrap_or(Repr::F64),
             );
             let x = b.to_f64(raw);
-            let y = call_lam(b, vec![x]);
+            let rv = call_lam(b, vec![x], Ty::Num, Repr::F64);
+            let y = b.into_temp(rv, Ty::Num, Repr::F64);
             let stored = b.to_elem(prim.expect("a map has a width"), y);
             b.emit(StmtKind::Assign(
                 Place::Index { base: dst, index: Box::new(Operand::Copy(Place::Local(i))) },
@@ -1190,7 +1445,9 @@ fn kernel<'a>(
                 Repr::Int,
             );
             let x = b.coerce(idx, Ty::Num, Repr::Int, Repr::F64);
-            let _ = call_lam(b, vec![x]);
+            // Nothing reads what the body answers, and asking for one where it
+            // declared `void` would be a load from a slot the call never wrote.
+            call_lam(b, vec![x], Ty::Void, Repr::Int);
         }
         Kind::Reduce => {
             let raw = b.into_temp(
@@ -1202,7 +1459,8 @@ fn kernel<'a>(
                 prim.map(|p| p.repr()).unwrap_or(Repr::F64),
             );
             let x = b.to_f64(raw);
-            let y = call_lam(b, vec![Operand::Copy(Place::Local(acc)), x]);
+            let rv = call_lam(b, vec![Operand::Copy(Place::Local(acc)), x], Ty::Num, Repr::F64);
+            let y = b.into_temp(rv, Ty::Num, Repr::F64);
             b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(y)));
         }
         Kind::Fold(_) => unreachable!("a fold has `fold_kernel` of its own"),
@@ -1223,6 +1481,7 @@ fn kernel<'a>(
         ));
     }
     b.terminate(Term::Return(None));
+    caught(b, handler);
     Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
 }
 
@@ -1251,20 +1510,19 @@ fn thunk<'a>(b: &mut Builder<'a>, name: &str, fname: &str, ret: &Ty) -> R<Body> 
     let entry = b.fresh();
     b.reachable.clear();
     b.start_entry(entry);
-    let rv = RValue::Call {
-        func: Callee::Lambda {
-            func: fname.to_string(),
-            closure: Operand::Copy(Place::Local(clo)),
-        },
-        args: Vec::new(),
+    let handler = pad(b);
+    let callee = Callee::Lambda {
+        func: fname.to_string(),
+        closure: Operand::Copy(Place::Local(clo)),
     };
     if matches!(ret, Ty::Void | Ty::Never) {
-        b.emit(StmtKind::Eval(rv));
+        b.call_with(callee, Vec::new(), Ty::Void, Repr::Int);
     } else {
         // Through a one-element `Float64Array`, which is a pointer and a
         // payload and needs no layout the runtime has to be told: what crosses
         // is a `double`, and every answer a body may give is one until a
         // counted value can be held by two threads.
+        let rv = b.call_with(callee, Vec::new(), Ty::Num, Repr::F64);
         let v = b.into_temp(rv, Ty::Num, Repr::F64);
         b.emit(StmtKind::Assign(
             Place::Index { base: out, index: Box::new(Operand::Const(Const::Int(0))) },
@@ -1272,6 +1530,10 @@ fn thunk<'a>(b: &mut Builder<'a>, name: &str, fname: &str, ret: &Ty) -> R<Body> 
         ));
     }
     b.terminate(Term::Return(None));
+    // A body that threw wrote nothing into `out`, which is what makes the
+    // slot's contents irrelevant: the `join` or the `scope` around it raises
+    // rather than answering the pair.
+    caught(b, handler);
     Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
 }
 
@@ -1345,6 +1607,29 @@ fn half<'a>(
         Some(b.materialise(one, Ty::TypedArray(crate::ty::Prim::F64), Repr::F64))
     };
     Ok((closure, name, ret, slot))
+}
+
+/// `parSort(xs)`, in place and numeric.
+///
+/// A plain call: there is no body to lift and no closure to hand over, so what
+/// the runtime needs is the array and its width. The width is the same tag the
+/// sequential `sort` passes, and it is here for the same reason: a payload is
+/// uniform bytes and only this side knows what they mean.
+pub fn sort<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(src_e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`parSort` needs an array");
+    };
+    let (srv, sty, sr) = b.expr(src_e)?;
+    let prim = width_of(b, &sty, src_e.span(), "parSort")?;
+    let out_ty = Ty::TypedArray(prim);
+    let src = b.materialise(srv, sty, sr);
+    let rv = b.rt_call(
+        "ts_par_sort",
+        vec![src, Operand::Const(Const::F64((prim.tag() as f64).to_bits()))],
+        out_ty.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out_ty, Repr::F64))
 }
 
 pub fn join<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
@@ -1526,6 +1811,7 @@ fn fold_kernel<'a>(
     let entry = b.fresh();
     b.reachable.clear();
     b.start_entry(entry);
+    let handler = pad(b);
 
     let acc = b.body.new_local(Ty::Num, Repr::F64, Some("acc".into()));
     b.emit(StmtKind::Assign(
@@ -1585,17 +1871,16 @@ fn fold_kernel<'a>(
     let v = match (f, fname) {
         (Fold::Sum | Fold::Min | Fold::Max, _) => x,
         (_, Some(fname)) => {
-            let hit = b.into_temp(
-                RValue::Call {
-                    func: Callee::Lambda {
-                        func: fname.to_string(),
-                        closure: Operand::Copy(Place::Local(clo)),
-                    },
-                    args: vec![x],
+            let rv = b.call_with(
+                Callee::Lambda {
+                    func: fname.to_string(),
+                    closure: Operand::Copy(Place::Local(clo)),
                 },
+                vec![x],
                 Ty::Bool,
                 Repr::Int,
             );
+            let hit = b.into_temp(rv, Ty::Bool, Repr::Int);
             let one = Operand::Const(Const::F64(1f64.to_bits()));
             let zero = Operand::Const(Const::F64(0f64.to_bits()));
             match f {
@@ -1633,6 +1918,7 @@ fn fold_kernel<'a>(
         RValue::Use(Operand::Copy(Place::Local(acc))),
     ));
     b.terminate(Term::Return(None));
+    caught(b, handler);
     Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
 }
 
@@ -1681,7 +1967,21 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let built = fold_kernel(b, &cname, Fold::Count, prim, Some(&fname));
     b.swap_in(saved);
     b.extra.push(built?);
-    run(b, &cname, closure.clone(), Some(src.clone()), Some(counts.clone()), n.clone(), None);
+    // The same minimum in both passes, which is what keeps the offsets the
+    // first one wrote true of the second: the width follows the minimum, and
+    // two passes that divided the range differently would have slice `k`
+    // writing where slice `k-1` did not stop.
+    let min = split_min(b, &cx, 2)?;
+    run(
+        b,
+        &cname,
+        closure.clone(),
+        Some(src.clone()),
+        Some(counts.clone()),
+        n.clone(),
+        None,
+        min.clone(),
+    );
 
     // The counts turned into offsets, in place, and the total left over.
     // Serial and over one number per slice, which is a handful of turns.
@@ -1714,7 +2014,7 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // second pass needs that the first did not: `src`, `dst` and the slice are
     // already there, and a fourth array would be a fourth allocation for one
     // number a slice.
-    run_scatter(b, &wname, closure, src, dst.clone(), counts, n);
+    run_scatter(b, &wname, closure, src, dst.clone(), counts, n, min);
     Ok((RValue::Use(dst), out_ty, Repr::F64))
 }
 
@@ -1778,6 +2078,7 @@ fn run_scatter<'a>(
     dst: Operand,
     offsets: Operand,
     n: Operand,
+    min: Operand,
 ) {
     let count = b.coerce(n, Ty::Num, Repr::Int, Repr::F64);
     let call = b.rt_call(
@@ -1789,6 +2090,7 @@ fn run_scatter<'a>(
             dst,
             offsets,
             count,
+            min,
         ],
         Ty::Void,
         Repr::Int,
@@ -1822,6 +2124,7 @@ fn scatter_kernel<'a>(
     let entry = b.fresh();
     b.reachable.clear();
     b.start_entry(entry);
+    let handler = pad(b);
 
     let at = b.body.new_local(Ty::Num, Repr::Int, Some("at".into()));
     let start = b.into_temp(
@@ -1861,17 +2164,16 @@ fn scatter_kernel<'a>(
         prim.repr(),
     );
     let x = b.to_f64(raw);
-    let hit = b.into_temp(
-        RValue::Call {
-            func: Callee::Lambda {
-                func: fname.to_string(),
-                closure: Operand::Copy(Place::Local(clo)),
-            },
-            args: vec![x.clone()],
+    let rv = b.call_with(
+        Callee::Lambda {
+            func: fname.to_string(),
+            closure: Operand::Copy(Place::Local(clo)),
         },
+        vec![x.clone()],
         Ty::Bool,
         Repr::Int,
     );
+    let hit = b.into_temp(rv, Ty::Bool, Repr::Int);
     b.terminate(Term::If { cond: hit, then: keep, else_: step });
 
     b.start(keep);
@@ -1899,6 +2201,7 @@ fn scatter_kernel<'a>(
 
     b.start(exit);
     b.terminate(Term::Return(None));
+    caught(b, handler);
     Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
 }
 

@@ -39,6 +39,7 @@ mod bce;
 mod escape;
 mod closure;
 mod pgbind;
+mod ports;
 mod pgsql;
 mod sql;
 pub mod extend;
@@ -48,6 +49,7 @@ use fill::Empty;
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
 pub use call::compression_format;
+pub use ports::port_property;
 pub use closure::LamBody;
 pub use call::{written_name, written_prop};
 pub use sql::{Cell, SqlColumn};
@@ -633,6 +635,25 @@ impl std::fmt::Display for Shown<'_> {
     }
 }
 
+impl Analysis {
+    /// A handle on a worker whose file is this one: what `postMessage` on it
+    /// takes, and what its `message` listener is handed.
+    ///
+    /// A side nothing annotated is `number`, which is what a `postMessage`
+    /// took before either end could say otherwise.
+    pub fn worker_ty(&self, f: FileId) -> Ty {
+        let (to, from) = self.ports.get(&f).cloned().unwrap_or((None, None));
+        Ty::worker(to.unwrap_or(Ty::Num), from.unwrap_or(Ty::Num))
+    }
+
+    /// The same pair from the worker's own side, which is the parent's
+    /// swapped: what the worker sends is what the parent's listener is handed.
+    pub fn parent_port_ty(&self, f: FileId) -> Ty {
+        let (to, from) = self.ports.get(&f).cloned().unwrap_or((None, None));
+        Ty::message_port(from.unwrap_or(Ty::Num), to.unwrap_or(Ty::Num))
+    }
+}
+
 #[derive(Default)]
 pub struct Analysis {
     pub ty: HashMap<NodeId, Ty>,
@@ -789,6 +810,12 @@ pub struct Analysis {
     /// `import * as fs from "node:fs"` and `import * as m from "./m"` bind a
     /// symbol to a whole module.
     pub namespaces: HashMap<SymbolId, Dep>,
+    /// What crosses a worker file's port, each way: what the thread that
+    /// started it sends, and what it sends back. `src/infer/ports.rs` reads
+    /// both off the annotation on the `message` listener at each end, and a
+    /// side nothing annotated is `number`, which is what a `postMessage` took
+    /// before any of this.
+    pub ports: HashMap<FileId, (Option<Ty>, Option<Ty>)>,
     /// An imported binding names the exporting file's binding. Resolving a
     /// reference through this is what makes the two one variable, so an
     /// exported `let` is not copied at the module boundary.
@@ -809,6 +836,8 @@ pub struct Analysis {
     /// it stop growing. Keyed by the statement so the builder can split the
     /// loop in two, one copy with the growth check and one without.
     pub loop_guards: HashMap<NodeId, LoopGuard>,
+    /// The same for a loop whose range is computed. See [`SliceGuard`].
+    pub slice_guards: HashMap<NodeId, SliceGuard>,
     /// What a generic function's body means for one set of type arguments.
     ///
     /// Two instantiations are the same syntax, so they carry the same
@@ -939,6 +968,30 @@ pub struct Analysis {
     /// `new`: it is handed `Error`'s layout and vtable and fills one in
     /// itself, and a cancelled task raises a `CancellationError` the same way.
     pub instantiated: HashSet<String>,
+}
+
+/// What a loop over a computed range has to prove outside itself before the
+/// accesses inside it can stop checking.
+///
+/// `for (let i = from; i < to; i++) a[i]` is in range exactly when
+/// `from >= 0 && to <= a.length`, which is one test rather than one per
+/// element. That is the shape every parallel kernel's slice has, and it is
+/// worth 2x: a bounds branch in the body is on its own enough to stop the
+/// vectoriser.
+#[derive(Clone)]
+pub struct SliceGuard {
+    /// The names the loop runs between. Both are read again outside the loop,
+    /// which is safe because both are plain names rather than expressions.
+    pub from: SymbolId,
+    pub to: SymbolId,
+    /// The arrays the range has to be inside. Each is a typed array whose
+    /// length is under a name, which is the same fact section 2a of
+    /// `OPTIMIZATIONS.md` already proves.
+    pub arrays: Vec<SymbolId>,
+    /// The accesses the test makes safe. The fast copy reads them without a
+    /// check and the slow copy reads them exactly as it did, which is what
+    /// lets the *type* stay what the checker decided once.
+    pub accesses: Vec<NodeId>,
 }
 
 /// What a loop has to prove outside itself before the stores inside it can
@@ -1742,6 +1795,18 @@ struct LoopFact {
     bound_lens: Vec<SymbolId>,
     /// The induction variable starts at a provably non-negative value.
     nonneg: bool,
+    /// A loop whose range is computed rather than written: the name it starts
+    /// at and the name it stops at.
+    ///
+    /// Nothing about the range is provable here, so an access under one is
+    /// proved *conditionally*: `from >= 0 && to <= a.length` is one test the
+    /// builder emits outside the loop, and the loop is emitted twice. The
+    /// accesses go in `slice_guards` rather than in `unchecked`, which is what
+    /// keeps the slow copy the program as it was.
+    slice: Option<(SymbolId, SymbolId)>,
+    /// Which loop the guard belongs to, for the entry the accesses are filed
+    /// under.
+    at: Option<NodeId>,
 }
 
 /// What a loop body does to the names a loop fact depends on.
@@ -2079,6 +2144,13 @@ fn analyze_once<'a>(
     // resolves no name. `src/infer/pgsql.rs` says why a name is never an
     // error there.
     inf.check_pg();
+
+    // What crosses each worker file's port, read off the annotation on the
+    // `message` listener at each end. Before any body is typed, because the
+    // two ends constrain each other: the parent's `postMessage` is checked
+    // against what the worker's own listener declared, and that is a file the
+    // parent never reads.
+    inf.ports_pass();
 
     // Pass 0: prove which array accesses are in range. This is purely
     // syntactic, and it has to run first because whether `a[i]` has type `T`
