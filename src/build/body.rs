@@ -30,6 +30,11 @@ impl<'a> Builder<'a> {
                     let ty = self.var_ty(sym);
                     let repr = self.var_repr(sym);
                     let name = self.unique_global(id.name.as_str());
+                    // A binding in a file only a worker reaches belongs to the
+                    // thread running it, so two workers on one file have two.
+                    if self.graph.worker_only.contains(&f) {
+                        self.worker_globals.insert(name.clone());
+                    }
                     self.globals.insert(sym, (name, ty, repr));
                 }
             }
@@ -66,10 +71,28 @@ impl<'a> Builder<'a> {
     /// Every static field, as a module global. A static is one variable the
     /// class owns, so a subclass reading it reads the same one.
     pub fn declare_statics(&mut self) {
+        // Which classes a worker's own files declared, so their statics are
+        // per thread for the same reason their module bindings are: two
+        // workers running one file each want their own.
+        let mut worker_classes: HashSet<String> = HashSet::default();
+        for f in self.code_files() {
+            if !self.graph.worker_only.contains(&f) {
+                continue;
+            }
+            let body = &self.graph.unit(f).program.body;
+            for stmt in crate::loader::top_level(body) {
+                if let Some((_, name)) = stmt.as_class() {
+                    worker_classes.insert(name.to_string());
+                }
+            }
+        }
         for name in &self.a.class_order {
             let Some(ci) = self.a.classes.get(name) else { continue };
             for f in &ci.statics {
                 let g = Analysis::static_global(name, &f.name);
+                if worker_classes.contains(name) {
+                    self.worker_globals.insert(g.clone());
+                }
                 self.static_globals.insert(g.clone(), f.ty.ll_repr(f.repr));
             }
         }
@@ -93,8 +116,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Every module global, for the emitter to define.
-    pub fn global_defs(&self) -> Vec<(String, &'static str)> {
+    /// Every module global, for the emitter to define, and whether each is one
+    /// thread's or the program's.
+    pub fn global_defs(&self) -> Vec<(String, &'static str, bool)> {
         let mut out: Vec<(String, &'static str)> = self
             .globals
             .values()
@@ -112,7 +136,12 @@ impl<'a> Builder<'a> {
         );
         out.sort();
         out.dedup();
-        out
+        out.into_iter()
+            .map(|(n, t)| {
+                let per_thread = self.worker_globals.contains(&n);
+                (n, t, per_thread)
+            })
+            .collect()
     }
 
     /// Every module's top level, in dependency order, as one body. A module
@@ -120,12 +149,38 @@ impl<'a> Builder<'a> {
     /// reads what it produced, and that order is the only thing that makes a
     /// top-level binding readable across the boundary without a global.
     pub fn build_main(&mut self) -> R<Body> {
-        self.body = Body::new("main".into(), (Ty::Void, Repr::Int));
-        self.body.is_entry = true;
+        let files = self.main_files();
+        self.build_top_level("main".into(), &files)
+    }
+
+    /// One body per worker entry point, which is the whole of what makes a
+    /// worker a thread rather than an isolate: `new Worker("./w.ts")` names a
+    /// function this binary already has.
+    ///
+    /// Shaped exactly like `main` and built by the same walk, because it is
+    /// the same thing one rung along: every module body the second thread
+    /// runs, in dependency order, as one function. What differs is that the
+    /// bindings those bodies write are per thread, which `Builder::is_worker`
+    /// decides and `globals_of` writes down.
+    pub fn build_workers(&mut self) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        for entry in self.worker_entries() {
+            let files = self.worker_files(entry);
+            let name = crate::build::worker_body_name(entry);
+            out.push(self.build_top_level(name, &files)?);
+        }
+        Ok(out)
+    }
+
+    fn build_top_level(&mut self, name: String, files: &[FileId]) -> R<Body> {
+        let worker = name != "main";
+        self.body = Body::new(name, (Ty::Void, Repr::Int));
+        self.body.is_entry = !worker;
+        self.body.is_worker = worker;
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
-        for f in self.code_files() {
+        for f in files.iter().copied() {
             self.file = f;
             let body = &self.graph.unit(f).program.body;
             for top in crate::loader::top_level(body) {

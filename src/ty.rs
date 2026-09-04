@@ -525,6 +525,21 @@ pub enum Ty {
     /// nothing there. `tsc` refuses the pair too, `Immediate` being its own
     /// interface in `@types/node`.
     Immediate,
+    /// A worker: a thread of this program, running an entry point the binary
+    /// already has.
+    ///
+    /// Not a handle to something a run time went and made. The specifier
+    /// `new Worker("./w.ts")` names was resolved and compiled while this
+    /// program was, so what the object holds is a `pthread`, a loop and the
+    /// queue at each end of it. See `runtime/worker.c`.
+    Worker,
+    /// The other end of that conversation, which is what a worker's own file
+    /// reaches through `parentPort`.
+    ///
+    /// The same object as the `Worker` underneath, seen from the other side.
+    /// Node has two because it has two heaps; one struct with a listener list
+    /// at each end says the same thing and cannot get the pairing wrong.
+    MessagePort,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1369,6 +1384,8 @@ impl Ty {
             | Ty::AsyncResource
             | Ty::Timeout
             | Ty::Immediate
+            | Ty::Worker
+            | Ty::MessagePort
             | Ty::Blob
             | Ty::WebSocket
             | Ty::ServerSentEvents
@@ -1556,6 +1573,8 @@ impl std::fmt::Display for Ty {
             Ty::Blob => f.write_str("Blob"),
             Ty::Timeout => f.write_str("Timeout"),
             Ty::Immediate => f.write_str("Immediate"),
+            Ty::Worker => f.write_str("Worker"),
+            Ty::MessagePort => f.write_str("MessagePort"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
@@ -1881,6 +1900,8 @@ pub static BUILTINS: &[Builtin] = &[
         ("ts_immediate_dup", "ts_immediate_drop"),
         "@ts_elem_immediate",
     ),
+    b(Ty::Worker, Some("Worker.prototype"), ("ts_worker_dup", "ts_worker_drop"), "@ts_elem_worker"),
+    b(Ty::MessagePort, Some("MessagePort.prototype"), ("ts_worker_dup", "ts_worker_drop"), "@ts_elem_worker"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),

@@ -271,6 +271,29 @@ impl<'a> Builder<'a> {
         if self.a.classes.contains_key(&cname) {
             return self.new_class_expr(cname, n);
         }
+        // `new Worker("./work.ts")`, whose whole argument is resolved before
+        // the program runs: the specifier named a file, the file's module top
+        // level is a function this module already defines, and starting the
+        // worker is that function's address handed to a thread.
+        //
+        // There is no module resolution here, no parse and no bytecode, which
+        // is the entire reason a worker costs 0.036 ms rather than 15.3.
+        if cname == "Worker" {
+            let Some((lit, span, _)) = crate::loader::worker_arg_of(n) else {
+                return err(self.file, n.span, "`new Worker()` needs the file the worker runs");
+            };
+            let Some(entry) = self.graph.worker_entry(self.file, n) else {
+                return err(self.file, span, format!("`{lit}` is not a file"));
+            };
+            let name = crate::build::worker_body_name(entry);
+            let rv = self.rt_call(
+                "ts_worker_start",
+                vec![Operand::Const(Const::FnRef(name))],
+                Ty::Worker,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::Worker, Repr::F64));
+        }
         if cname == "AbortController" {
             let rv = self.rt_call_pure("ts_signal_new");
             self.used_rt.insert("ts_signal_new");

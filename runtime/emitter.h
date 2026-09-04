@@ -92,6 +92,8 @@ void tsi_emit1(TsListener **head, void *arg);
 // `close` is its close, a code and a reason.
 void tsi_emit_data(TsListener **head, void *bytes, bool binary);
 void tsi_emit_close(TsListener **head, double code, void *reason);
+// One `number`, which is a worker's message and a worker's exit code.
+void tsi_emit_num(TsListener **head, double v);
 
 // Whether anything is listening, which is what an emitter asks before it
 // builds the value it would otherwise hand over.
@@ -132,6 +134,7 @@ void tsi_emit_data_at(TsListener **head, void *bytes, bool binary,
                       TS_EMIT_HOOKS);
 void tsi_emit_close_at(TsListener **head, double code, void *reason,
                        TS_EMIT_HOOKS);
+void tsi_emit_num_at(TsListener **head, double v, TS_EMIT_HOOKS);
 
 // Releases the list and everything on it. This is what breaks the cycle a
 // listener that captured its own emitter makes: an emitter calls it when it

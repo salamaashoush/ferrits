@@ -246,6 +246,9 @@ TSI_EMIT_SHAPE(tsi_emit_close_at,
                (TsListener **head, double code, void *reason, TS_EMIT_HOOKS),
                ((void (*)(void *, double, void *))c->code)(c->env, code, reason))
 
+TSI_EMIT_SHAPE(tsi_emit_num_at, (TsListener **head, double v, TS_EMIT_HOOKS),
+               ((void (*)(void *, double))c->code)(c->env, v))
+
 // The plain spellings, for a surface with no standard listeners to build an
 // event for. One walk under all of them, so a rule cannot hold in one and not
 // in the other.
@@ -255,6 +258,10 @@ void tsi_emit_data(TsListener **head, void *bytes, bool binary) {
 
 void tsi_emit_close(TsListener **head, double code, void *reason) {
   tsi_emit_close_at(head, code, reason, NULL, NULL, NULL, NULL);
+}
+
+void tsi_emit_num(TsListener **head, double v) {
+  tsi_emit_num_at(head, v, NULL, NULL, NULL, NULL);
 }
 
 void tsi_emit(TsListener **head, void *const *args, int32_t n) {

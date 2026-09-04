@@ -1426,6 +1426,52 @@ impl<'a> Infer<'a> {
     }
 
     /// What `new WASI` accepts, which is node's option list and no more.
+    /// A module binding a worker would be sharing with the thread that started
+    /// it, named, or nothing where the worker's files are its own.
+    ///
+    /// The rule is about start-up rather than about the worker: a file only a
+    /// worker reaches runs its top level on the worker's thread and its
+    /// bindings are that thread's, which `Builder::worker_globals` is what
+    /// makes true. A file this program *also* imports ran at start-up, on the
+    /// main thread, and its bindings are one set of globals two threads would
+    /// then be reading and writing. That is the data race the whole-program
+    /// sharing analysis exists to find and it has to be a compile error, so a
+    /// worker reaching one is refused by the binding's own name.
+    ///
+    /// A shared file with no module binding at all is not one. Its functions
+    /// and classes are code, which both threads may run, and nothing about
+    /// running the same instructions twice is a race.
+    fn worker_reaches_shared(&self, entry: crate::loader::FileId) -> Option<String> {
+        let mut seen: std::collections::BTreeSet<crate::loader::FileId> = Default::default();
+        let mut stack = vec![entry];
+        seen.insert(entry);
+        while let Some(id) = stack.pop() {
+            if !self.graph.worker_only.contains(&id) && !self.graph.unit(id).declaration {
+                let body = &self.graph.unit(id).program.body;
+                for stmt in crate::loader::top_level(body) {
+                    let Some(Statement::VariableDeclaration(decl)) = stmt.as_stmt() else {
+                        continue;
+                    };
+                    let Some(d) = decl.declarations.first() else { continue };
+                    let BindingPattern::BindingIdentifier(name) = &d.id else { continue };
+                    return Some(format!(
+                        "this worker reads `{}`, which is imported by this program too, so \
+                         `{}` in it is one binding on two threads; a worker's files are \
+                         the ones nothing but `new Worker` reaches",
+                        self.graph.unit(id).display(),
+                        name.name
+                    ));
+                }
+            }
+            for (_, dep) in &self.graph.unit(id).deps {
+                let crate::loader::Dep::File(f) = dep else { continue };
+                if seen.insert(*f) {
+                    stack.push(*f);
+                }
+            }
+        }
+        None
+    }
     fn tc_wasi_options(&mut self, n: &'a NewExpression<'a>) {
         let Some(opts) = n.arguments.first().and_then(|a| a.as_expression()) else {
             return;
@@ -1736,6 +1782,50 @@ impl<'a> Infer<'a> {
                 None => self.err(n.span, "`new Promise` needs an executor"),
             }
             return Ty::Promise(Box::new(t));
+        }
+        // `new Worker("./work.ts")`, which names an entry point this binary
+        // already has rather than a file something goes and loads.
+        //
+        // The loader resolved the specifier while it was walking imports, and
+        // it refused a computed one there: what is left to check here is what
+        // the file turned out to be. A file this program's own start-up also
+        // reaches has already run its top level on the main thread, so running
+        // it again on a worker's would be a second initialisation of one set of
+        // bindings, and a worker reading them would be reading what another
+        // thread writes. Both are refused by name.
+        if cname == "Worker" {
+            // A specifier the loader could not read is already reported there,
+            // which is where it had to be a literal for the file to be
+            // compiled at all. Saying it twice would be two errors for one
+            // mistake.
+            if let Some((spec, span, _)) = crate::loader::worker_arg_of(n) {
+                match self.graph.worker_entry(self.file, n) {
+                    Some(f) if !self.graph.worker_only.contains(&f) => self.err(
+                        span,
+                        format!(
+                            "`{spec}` is imported by this program as well as run as a \
+                             worker, so its top level has already run on this thread and \
+                             its bindings are shared with it; a worker's file is reached \
+                             by `new Worker` and nothing else"
+                        ),
+                    ),
+                    Some(f) => {
+                        if let Some(msg) = self.worker_reaches_shared(f) {
+                            self.err(span, msg);
+                        }
+                    }
+                    None => self.err(span, format!("`{spec}` is not a file")),
+                }
+            }
+            if n.arguments.len() > 1 {
+                self.err(
+                    n.span,
+                    "`new Worker` takes the file and nothing else: `workerData`, `env`, \
+                     `stdio`, `resourceLimits` and the rest of node's options are declared \
+                     and not built",
+                );
+            }
+            return Ty::Worker;
         }
         if cname == "AbortController" {
             if !n.arguments.is_empty() {

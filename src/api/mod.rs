@@ -526,6 +526,8 @@ macro_rules! t {
     ($r:expr, Timeout) => { Ty::Timeout };
     ($r:expr, Signal) => { Ty::Signal };
     ($r:expr, Immediate) => { Ty::Immediate };
+    ($r:expr, Worker) => { Ty::Worker };
+    ($r:expr, MessagePort) => { Ty::MessagePort };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
@@ -1148,6 +1150,12 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
         ],
     ),
     ("util", &["TextDecoder", "TextEncoder"]),
+    // `Worker` is the one with a constructor, and `MessagePort` is what
+    // `parentPort` answers rather than something a program makes. `MessageChannel`
+    // and `BroadcastChannel` are node's other two and are not here: neither has
+    // a surface behind it, so importing one is refused as a class this compiler
+    // has not built rather than as a name node does not export.
+    ("worker_threads", &["MessagePort", "Worker"]),
     ("wasi", &["WASI"]),
     ("ws", &["WebSocket", "WebSocketServer"]),
 ];

@@ -2,36 +2,47 @@
 //! parallelism decision: one loop per thread sharing no heap needs none of the
 //! whole-program sharing analysis stage 7 of `NEXT-CONCURRENCY.md` wants.
 //!
-//! Four of these are built, and they are built as constants because that is
-//! what node answers. A program compiled here cannot make a worker, so it is
-//! always the main thread: node's `isMainThread` is `true` in it, its
-//! `threadId` is 0, its `threadName` is the empty string and
-//! `isInternalThread` is false. Answering those is not a stand-in for workers,
-//! it is the same answer node gives the same program, and it is what lets a
-//! library that guards on `isMainThread` compile at all.
+//! A worker here is a `pthread` running an entry point this binary already
+//! has. `new Worker("./w.ts")` names a file, the loader resolves it while
+//! compiling, and its module top level becomes a function of its own; starting
+//! one is a thread and a condvar rather than an isolate, a module loader and a
+//! bytecode compiler, which is 0.036 ms against node's 15.3. See
+//! `runtime/worker.c` and `NEXT-CONCURRENCY.md`.
 //!
-//! What needs a worker to mean anything is declared and refused by name. Most
-//! of it needs a `MessagePort` as well, which is a type this compiler has no
-//! reason to have until there is a second loop to reach.
+//! `isMainThread` and `threadId` were constants while a program could not make
+//! a worker and are a thread-local read now that it can. They are the two
+//! members here that a worker answers differently from the thread that started
+//! it, and a constant would have been wrong in exactly the file the feature
+//! exists for.
+//!
+//! **A message is a `number`.** Nothing counted crosses a port yet, which is
+//! the second item of `NEXT-THREADS.md` and not this one: a value that would
+//! have to be moved rather than copied is a compile error naming its type,
+//! because the alternative to a divergence is stopping. What that buys is that
+//! the shape is proved without the sharing analysis being a prerequisite.
 
 use super::*;
 
 members! {
     "worker_threads" {
-        prop isMainThread() -> Bool = Lower::Const(B(true));
-        prop threadId() -> Num = Lower::Const(I(0));
+        prop isMainThread() -> Bool = Lower::Rt("ts_worker_is_main", &[]);
+        prop threadId() -> Num = Lower::Rt("ts_worker_current_id", &[]);
         // The empty string, which is what node's main thread answers: a name
-        // is something `new Worker(..., { name })` gives.
+        // is something `new Worker(..., { name })` gives, and this compiler
+        // has no `name` option to give one.
         prop threadName() -> Str = Lower::Const(S(""));
         // False, and node's own answer for every thread a program can see:
         // the ones this is true of are node's own.
         prop isInternalThread() -> Bool = Lower::Const(B(false));
 
-        // The port back to whoever started this thread, and the data they
-        // sent with it. Node answers `null` for both in the main thread,
-        // which is the only thread here, and the type of the first is a
-        // `MessagePort` that does not exist and of the second is `any`.
-        prop parentPort() -> _ = Lower::Todo;
+        // The port back to whoever started this thread. Null on the main
+        // thread, which is what makes a file able to ask which end of the
+        // conversation it is on without a flag of its own.
+        prop parentPort() -> (Null<MessagePort>) =
+            Lower::Rt("ts_worker_parent_port", &[]);
+        // What `new Worker(f, { workerData })` sent. Its type is `any`, which
+        // is not a type here, and the option that would carry it is not built:
+        // a first `postMessage` says the same thing with a type on it.
         prop workerData() -> _ = Lower::Todo;
 
         // The rest of the surface, each needing a second thread to mean
@@ -61,5 +72,66 @@ members! {
         prop SHARE_ENV() -> _ = Lower::Todo;
         // Node 24's web locks, which are a scheduler over threads.
         prop locks() -> _ = Lower::Todo;
+    }
+
+    // The parent's handle on a worker.
+    "Worker.prototype" {
+        // A number, and every other type is refused where it is written. See
+        // the module comment: what crosses a port is the second item of
+        // `NEXT-THREADS.md`, and a copy of eight bytes is the whole of what is
+        // decided today.
+        fn postMessage(Num) -> Void = Lower::Rt("ts_worker_post", &[Recv, At(0)]);
+        // Node's answers a promise carrying the exit code, and so does this:
+        // 1 for a worker its parent stopped, which is what node reports for
+        // the same call.
+        fn terminate() -> (Promise<Num>) = Lower::Rt("ts_worker_terminate", &[Recv]);
+        prop threadId() -> Num = Lower::Rt("ts_worker_thread_id", &[Recv]);
+
+        // `message` and `exit`, whose listener signatures are in
+        // `src/api/event.rs` beside every other emitter's.
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+
+        // The rest of node's surface, each needing something this does not
+        // have yet. `ref` and `unref` are whether a worker keeps its parent's
+        // loop up, which it always does here; `stdin`, `stdout` and `stderr`
+        // are the `stdio: true` option; `resourceLimits` and
+        // `performance` are a worker's own accounting.
+        fn ref() -> Self = Lower::Todo;
+        fn unref() -> Self = Lower::Todo;
+        fn getHeapSnapshot() -> _ = Lower::Todo;
+        fn getHeapStatistics() -> _ = Lower::Todo;
+        prop stdin() -> _ = Lower::Todo;
+        prop stdout() -> _ = Lower::Todo;
+        prop stderr() -> _ = Lower::Todo;
+        prop resourceLimits() -> _ = Lower::Todo;
+        prop performance() -> _ = Lower::Todo;
+    }
+
+    // The worker's own end, which `parentPort` answers.
+    //
+    // The same object as the `Worker` underneath, seen from the other side.
+    // Node has two because it has two heaps; one struct with a listener list
+    // at each end says the same thing and cannot get the pairing wrong.
+    "MessagePort.prototype" {
+        fn postMessage(Num) -> Void = Lower::Rt("ts_port_post", &[Recv, At(0)]);
+
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+
+        // `close` and the pair that decide whether a port keeps its loop up.
+        // A port here is ref'd exactly while it has a `message` listener,
+        // which is what `runtime/worker.c` does and what node's own default
+        // is; what is not built is saying otherwise.
+        fn close() -> Void = Lower::Todo;
+        fn ref() -> Void = Lower::Todo;
+        fn unref() -> Void = Lower::Todo;
+        fn start() -> Void = Lower::Todo;
     }
 }

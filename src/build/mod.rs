@@ -188,6 +188,15 @@ enum FmtPiece {
     Slot(FmtKind),
 }
 
+/// What the body carrying one worker's module top level is called.
+///
+/// By the file rather than by the `new Worker` that names it: two of them
+/// naming the same file start the same entry point, which is one function and
+/// not two.
+pub fn worker_body_name(entry: crate::loader::FileId) -> String {
+    format!("worker.{entry}")
+}
+
 pub struct Builder<'a> {
     a: &'a Analysis,
     graph: &'a Graph<'a>,
@@ -311,6 +320,14 @@ pub struct Builder<'a> {
     taken_globals: HashSet<String>,
     /// Globals a static field lives in, named by the class that declared it.
     static_globals: std::collections::BTreeMap<String, &'static str>,
+    /// The module globals that belong to a worker's own files.
+    ///
+    /// Shared-nothing means each worker thread has its own copy of the
+    /// bindings its module bodies write, so these are emitted `thread_local`
+    /// and a second worker on the same file gets a second `count`. Only the
+    /// files nothing but a worker reaches are in here: one an `import` also
+    /// reaches is the program's and is refused where the worker names it.
+    worker_globals: HashSet<String>,
     /// The `JSON.stringify` being lowered writes the compact form, so a
     /// property's separator is decided here rather than by the writer. Set
     /// only where the spacing argument is one the checker settled.

@@ -1695,12 +1695,16 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 73] = [
+const RUNTIME_UNITS: [&str; 74] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c", "pty.c", "assert.c",
+    // `node:worker_threads`. A worker is a `pthread` running an entry point
+    // this binary already has, with a loop of its own and the completion queue
+    // that already existed between two loops as the port between them.
+    "worker.c",
     // `tsllvm:sql`, which is postgres over protocol version 3 on the socket
     // this project already has. `NEXT-POSTGRES.md` measures why it is not
     // libpq, and it is not that libpq is slow.
@@ -2695,6 +2699,10 @@ fn build_via_mir(
     bodies.extend(b.build_classes()?);
     bodies.extend(b.build_spawners()?);
     bodies.push(b.build_main()?);
+    // One per worker entry point, each an entry of its own so the dead-code
+    // walk below keeps it: nothing in the module names them, the caller being
+    // `ts_worker_start` through a pointer.
+    bodies.extend(b.build_workers()?);
     // Lambdas are lifted out of the expressions that made them.
     bodies.extend(std::mem::take(&mut b.extra));
     // Before counting, because the spill of a live local into the frame is an
@@ -2768,7 +2776,7 @@ fn build_via_mir(
     let tp = std::time::Instant::now();
     let mut roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for body in &bodies {
-        if body.is_entry {
+        if body.is_entry || body.is_worker {
             roots.insert(body.name.trim_start_matches('@').to_string());
         }
     }
