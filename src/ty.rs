@@ -683,6 +683,20 @@ pub enum Ty {
     /// display names for three of them, `ucurr_getName` for a currency and the
     /// pattern generator's own field names for `dateTimeField`.
     DisplayNames,
+    /// `Intl.Segmenter`, which is `ubrk_*`, and the granularity it was built
+    /// with: `true` is words.
+    ///
+    /// The granularity is in the type because the answer's shape depends on
+    /// it. A word segment carries `isWordLike` and the other two do not, so
+    /// what `segment` returns is a different record, and that is settled while
+    /// compiling because the option is written at the call like every other.
+    Segmenter(bool),
+    /// What `segment(s)` answers: the input, and the boundaries over it.
+    ///
+    /// Its own type rather than an array, because node's is: it is iterated
+    /// and it answers `containing`, and a program that prints one sees an
+    /// object. The bool is the segmenter's, for the same reason.
+    Segments(bool),
     /// `Intl.DateTimeFormat`, which is a pattern and a zone.
     ///
     /// Two ways in and the standard makes them exclusive: a `dateStyle` is
@@ -1417,6 +1431,8 @@ impl Ty {
             | Ty::RelativeFormat
             | Ty::DisplayNames
             | Ty::DateTimeFormat
+            | Ty::Segmenter(_)
+            | Ty::Segments(_)
             | Ty::Controller
             | Ty::Http2Session
             | Ty::Http2Server
@@ -1578,6 +1594,8 @@ impl std::fmt::Display for Ty {
             Ty::RelativeFormat => f.write_str("Intl.RelativeTimeFormat"),
             Ty::DisplayNames => f.write_str("Intl.DisplayNames"),
             Ty::DateTimeFormat => f.write_str("Intl.DateTimeFormat"),
+            Ty::Segmenter(_) => f.write_str("Intl.Segmenter"),
+            Ty::Segments(_) => f.write_str("Segments"),
             Ty::PluralRules => f.write_str("Intl.PluralRules"),
             Ty::RawJson => f.write_str("RawJSON"),
             Ty::SearchParams => f.write_str("URLSearchParams"),
@@ -1941,6 +1959,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::RelativeFormat, Some("Intl.RelativeTimeFormat.prototype"), ("ts_intl_reltime_dup", "ts_intl_reltime_drop"), "@ts_elem_relative_format"),
     b(Ty::DisplayNames, Some("Intl.DisplayNames.prototype"), ("ts_intl_display_dup", "ts_intl_display_drop"), "@ts_elem_display_names"),
     b(Ty::DateTimeFormat, Some("Intl.DateTimeFormat.prototype"), ("ts_intl_datetime_dup", "ts_intl_datetime_drop"), "@ts_elem_date_time_format"),
+    b(Ty::Segmenter(false), Some("Intl.Segmenter.prototype"), ("ts_intl_segmenter_dup", "ts_intl_segmenter_drop"), "@ts_elem_segmenter"),
+    b(Ty::Segments(false), Some("Segments.prototype"), ("ts_intl_segments_dup", "ts_intl_segments_drop"), "@ts_elem_segments"),
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     // The signal's surface is `src/api/signal.rs` and holds its listener and
     // nothing else: an event's listener signature is looked up by surface, so

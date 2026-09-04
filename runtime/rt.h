@@ -141,6 +141,7 @@ enum {
   TS_OBJ_DISPLAY_NAMES = 0x8F,
   TS_OBJ_SEGMENTER = 0x90,
   TS_OBJ_DATE_TIME_FORMAT = 0x91,
+  TS_OBJ_SEGMENTS = 0x92,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

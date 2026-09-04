@@ -1449,6 +1449,31 @@ impl<'a> Builder<'a> {
                 let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
                 (val, arr_ty)
             }
+            // Segments walk as the records they hold, which is the same
+            // dense snapshot a `Set` gets. Which record it is depends on the
+            // granularity, so the shape's counting operations travel as an
+            // argument rather than being something the runtime knows.
+            Ty::Segments(word) => {
+                let name = if word { "WordSegment" } else { "Segment" };
+                let Some(elem) = crate::api::record::interned(&self.a.shapes, name) else {
+                    return crate::build::err(
+                        self.file,
+                        s.span,
+                        "walking a `Segments` needs the segment record, which this \
+                         program never interned",
+                    );
+                };
+                let arr_ty = Ty::Array(Box::new(elem));
+                let ops = crate::build::elem_ops_operand(arr_ty.inner());
+                let rv = self.rt_call(
+                    "ts_intl_segments_all",
+                    vec![subject, ops],
+                    arr_ty.clone(),
+                    Repr::F64,
+                );
+                let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (v, arr_ty)
+            }
             // A query walks as its pairs, which is the same zip a `Map` gets
             // over a different pair of helpers.
             Ty::SearchParams => {

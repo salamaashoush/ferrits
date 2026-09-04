@@ -1465,6 +1465,20 @@ impl<'a> Infer<'a> {
                     // The same pairs a `Map` walks, and for the same reason:
                     // a query is a list of name and value.
                     Ty::SearchParams => Ty::Tuple(vec![Ty::Str, Ty::Str]),
+                    // Segments walk as the records they hold. Which record it
+                    // is came from the granularity written at the call, which
+                    // is why the type carries it.
+                    Ty::Segments(word) => {
+                        let name = if *word { "WordSegment" } else { "Segment" };
+                        // Interned here rather than looked up: a program that
+                        // only walks its segments never reaches `containing`,
+                        // so nothing else would have made the shape and the
+                        // builder would find none.
+                        match crate::api::record::find(name) {
+                            Some(rec) => Ty::Shape(self.intern_shape((rec.fields)())),
+                            None => Ty::Error,
+                        }
+                    }
                     other => {
                         self.err(
                             s.right.span(),

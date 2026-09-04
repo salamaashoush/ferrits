@@ -39,9 +39,37 @@
 //! `DateTimeFormat` is the one with two ways in, and the standard makes them
 //! exclusive: a `dateStyle` is CLDR's length pattern read whole and the field
 //! options are a skeleton, which is the same compile-time constant the number
-//! options become. `Segmenter` is the one still declared and not built.
+//! options become. `Segmenter` is `ubrk_*` and the second surface a table read
+//! out of node could not have reached: the boundaries are the rules, and node
+//! exposes only their answers.
 
 use super::*;
+
+/// What `segment(s)` answers, which carries the granularity the segmenter was
+/// built with because that decides the record's shape.
+fn segments_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.recv() {
+        Ty::Segmenter(word) => Ok(Ty::Segments(*word)),
+        other => Err(format!("`segment` is a member of `Intl.Segmenter`, not of {other}")),
+    }
+}
+
+/// One segment, or nothing where the index is outside the input.
+fn containing_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let word = match r.recv() {
+        Ty::Segments(word) => *word,
+        other => {
+            return Err(format!("`containing` is a member of `Segments`, not of {other}"));
+        }
+    };
+    Ok(crate::api::record::ty(r, if word { "WordSegment" } else { "Segment" })?.opt())
+}
+
+/// The element a walk over one yields, which is the same record without the
+/// absence: iterating cannot run off the end.
+pub fn segment_record(r: &mut dyn Ret, word: bool) -> Result<Ty, String> {
+    crate::api::record::ty(r, if word { "WordSegment" } else { "Segment" })
+}
 
 members! {
     "Intl" {
@@ -168,10 +196,28 @@ members! {
     }
 
     "Intl.Segmenter" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::segmenter_supported_locales);
     }
 
     "Intl.Segmenter.prototype" {
-        fn segment(Str) -> _ = Lower::Todo;
+        // The granularity travels in the receiver's type, because it decides
+        // the shape of what comes back: a word segment carries `isWordLike`
+        // and the other two do not.
+        fn segment(Str) -> _ from segments_ty =
+            Lower::Rt("ts_intl_segmenter_segment", &[Recv, At(0)]);
+        fn resolvedOptions() -> _ = Lower::Todo;
+    }
+
+    // What `segment` answers, which is node's own object rather than an array:
+    // it is iterated, it answers `containing`, and a program that prints one
+    // sees an object. `for...of` and a spread both walk it as the array
+    // `ts_intl_segments_all` builds.
+    "Segments.prototype" {
+        // `containing` and the walk, which is the whole surface: node's
+        // `Segments` carries no `input` of its own, the segments it hands over
+        // carrying one each instead.
+        fn containing(Num) -> _ from containing_ty =
+            Lower::Custom(crate::build::lower::intl::segments_containing);
     }
 }

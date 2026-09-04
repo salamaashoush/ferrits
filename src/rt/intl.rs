@@ -120,4 +120,23 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_datetime_locale", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_datetime_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.Segmenter(locales, { granularity })`, and the two halves of
+    // what it answers. `segment` converts the input to UTF-16 once and keeps
+    // it, which is what makes `containing` a lookup rather than a second
+    // conversion and what makes the indices node's: ICU counts UTF-16 and so
+    // does a string's own `length` here.
+    rt("ts_intl_segmenter_new", "ptr", &["ptr", "double"], Flag::NONE),
+    rt("ts_intl_segmenter_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_segmenter_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_segmenter_segment", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_intl_segmenter_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_segmenter_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_segmenter_supported_many", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_segments_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_segments_drop", "void", &["ptr"], Flag::NOUNWIND),
+    // The element operations travel as an argument, because which record a
+    // segment is depends on the granularity and the shape's id is interning
+    // order rather than anything the runtime knows.
+    rt("ts_intl_segments_all", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_intl_segments_containing", "ptr", &["ptr", "double"], Flag::NONE),
 ];

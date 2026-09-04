@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <unicode/ubrk.h>
 #include <unicode/ucal.h>
 #include <unicode/ucol.h>
 #include <unicode/udat.h>
@@ -50,6 +51,22 @@
 #include <unicode/ures.h>
 #include <unicode/ustring.h>
 #include <unicode/utypes.h>
+
+// The two record shapes a segment takes, in layout order, which is
+// alphabetical and is not the order node enumerates them in. `abi-check`
+// holds both against the compiler's own layout.
+typedef struct {
+  double index;
+  TsString *input;
+  TsString *segment;
+} TsRecSegment;
+
+typedef struct {
+  double index;
+  TsString *input;
+  int64_t isWordLike;
+  TsString *segment;
+} TsRecWordSegment;
 
 #include "collections.h"
 #include "except.h"
@@ -261,15 +278,18 @@ static int tsi_available(const char *id, int surface) {
     ures_close(b);
     return has;
   }
-  // Three surfaces read a package of their own, and the locale being in it is
+  // Two surfaces read a package of their own, and the locale being in it is
   // the whole answer: ICU carries no `coll/` entry for one that borrows its
   // collation, which is how `agq` is in every other set and not in that one.
+  //
+  // `Segmenter` is not one of them, though `brkitr/` is a package too: node
+  // lists `th` and `agq` under it and ICU has a break-iterator entry for
+  // neither, so what it reports is the general set. A dictionary-based break
+  // is data the root bundle carries rather than the locale's own.
   const char *pkg = NULL;
   switch (surface) {
     case TSI_SURFACE_COLLATOR:
       pkg = U_ICUDATA_NAME U_TREE_SEPARATOR_STRING "coll"; break;
-    case TSI_SURFACE_SEGMENTER:
-      pkg = U_ICUDATA_NAME U_TREE_SEPARATOR_STRING "brkitr"; break;
     case TSI_SURFACE_DISPLAY:
       pkg = U_ICUDATA_NAME U_TREE_SEPARATOR_STRING "lang"; break;
     default: break;
@@ -1615,4 +1635,198 @@ TsArray *ts_intl_datetime_supported_one(TsString *tag) {
 
 TsArray *ts_intl_datetime_supported_many(TsArray *tags) {
   return tsi_supported_many(tags, TSI_PATH_DATETIME);
+}
+
+// ----------------------------------------------------------------- segmenter
+
+/// `Intl.Segmenter`, which is `ubrk_*`.
+///
+/// The second surface a table read out of node could not have reached: the
+/// boundaries are the rules and node exposes only their answers.
+struct TsSegmenter {
+  int32_t rc;
+  int32_t kind;
+  int32_t granularity;
+  TsiLocale locale;
+};
+
+/// What `segment(s)` answers, which is the input and the iterator over it.
+///
+/// The offsets are ICU's, and ICU counts UTF-16, so they are already the
+/// indices node reports: a string here is UTF-8 and the index in a segment is
+/// the one a program would use with `slice`, which this runtime counts in
+/// UTF-16 too. Converting once and keeping the buffer is what makes
+/// `containing` a lookup rather than a second conversion.
+struct TsSegments {
+  int32_t rc;
+  int32_t kind;
+  int32_t granularity;
+  TsString *input;
+  UChar *text;
+  int32_t text_len;
+  TsiLocale locale;
+};
+
+void ts_intl_segmenter_dup(void *v) {
+  TsSegmenter *s = v;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a Segmenter whose count is already negative", s);
+  if (s->kind != TS_OBJ_SEGMENTER)
+    rc_fail("dup of a Segmenter with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
+}
+
+void ts_intl_segmenter_drop(void *v) {
+  TsSegmenter *s = v;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("drop of a Segmenter whose count is already negative", s);
+  if (s->kind != TS_OBJ_SEGMENTER)
+    rc_fail("drop of a Segmenter with a corrupt kind, probably already freed", s);
+#endif
+  if (--s->rc > 0) return;
+  ts_free(s, (int64_t)sizeof(TsSegmenter));
+}
+
+TS_ELEM_OPS(ts_elem_segmenter, void, ts_intl_segmenter_dup, ts_intl_segmenter_drop);
+
+void ts_intl_segments_dup(void *v) {
+  TsSegments *s = v;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a Segments whose count is already negative", s);
+  if (s->kind != TS_OBJ_SEGMENTS)
+    rc_fail("dup of a Segments with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
+}
+
+void ts_intl_segments_drop(void *v) {
+  TsSegments *s = v;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("drop of a Segments whose count is already negative", s);
+  if (s->kind != TS_OBJ_SEGMENTS)
+    rc_fail("drop of a Segments with a corrupt kind, probably already freed", s);
+#endif
+  if (--s->rc > 0) return;
+  if (s->input) ts_str_drop(s->input);
+  if (s->text) ts_free(s->text, (int64_t)sizeof(UChar) * (s->text_len + 1));
+  ts_free(s, (int64_t)sizeof(TsSegments));
+}
+
+TS_ELEM_OPS(ts_elem_segments, void, ts_intl_segments_dup, ts_intl_segments_drop);
+
+TsSegmenter *ts_intl_segmenter_new(TsString *tag, double granularity) {
+  TsSegmenter *s = ts_alloc((int64_t)sizeof(TsSegmenter));
+  memset(s, 0, sizeof *s);
+  s->rc = 1;
+  s->kind = TS_OBJ_SEGMENTER;
+  s->granularity = (int32_t)granularity;
+  tsi_locale_of(tag, TSI_PATH_SEGMENTER, &s->locale);
+  return s;
+}
+
+TsString *ts_intl_segmenter_locale(TsSegmenter *s) {
+  return tsi_locale_tag(&s->locale);
+}
+
+TsSegments *ts_intl_segmenter_segment(TsSegmenter *s, TsString *input) {
+  TsSegments *out = ts_alloc((int64_t)sizeof(TsSegments));
+  memset(out, 0, sizeof *out);
+  out->rc = 1;
+  out->kind = TS_OBJ_SEGMENTS;
+  out->granularity = s->granularity;
+  out->locale = s->locale;
+  out->input = input;
+  if (input) ts_str_dup(input);
+  int64_t bytes = input ? ts_str_bytes(input) : 0;
+  // One UTF-16 unit per byte is the most any UTF-8 sequence becomes, so this
+  // is a bound rather than a guess and the buffer is sized once.
+  int32_t cap = (int32_t)bytes + 1;
+  out->text = ts_alloc((int64_t)sizeof(UChar) * cap);
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t wrote = 0;
+  u_strFromUTF8(out->text, cap, &wrote, input ? tsi_cstr(input) : "", (int32_t)bytes, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  out->text_len = wrote;
+  out->text[wrote] = 0;
+  return out;
+}
+
+static UBreakIterator *tsi_break_open(const TsSegments *s) {
+  static const UBreakIteratorType KINDS[3] = {
+    UBRK_CHARACTER, UBRK_WORD, UBRK_SENTENCE,
+  };
+  UErrorCode err = U_ZERO_ERROR;
+  UBreakIterator *b = ubrk_open(KINDS[s->granularity], s->locale.id,
+                                s->text, s->text_len, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return b;
+}
+
+/// One segment as the record the compiler laid out.
+///
+/// Two shapes, because node's are two: `isWordLike` is a property of a word
+/// segment and is not there at all under the other two granularities, so a
+/// record carrying it always would print a key node does not have.
+static void *tsi_segment_record(const TsSegments *s, int32_t from, int32_t to,
+                                int32_t word_like) {
+  TsString *piece = tsi_from_utf16(s->text + from, to - from);
+  if (s->granularity == 1) {
+    TsRecWordSegment *r = ts_alloc((int64_t)sizeof(TsRecWordSegment));
+    r->index = (double)from;
+    r->input = s->input;
+    ts_str_dup(s->input);
+    r->isWordLike = word_like ? 1 : 0;
+    r->segment = piece;
+    return r;
+  }
+  TsRecSegment *r = ts_alloc((int64_t)sizeof(TsRecSegment));
+  r->index = (double)from;
+  r->input = s->input;
+  ts_str_dup(s->input);
+  r->segment = piece;
+  return r;
+}
+
+/// Every segment, which is what `for...of` and a spread both walk.
+TsArray *ts_intl_segments_all(TsSegments *s, const TsElemOps *ops) {
+  TsArray *out = ts_array_new(8, 0, ops);
+  UBreakIterator *b = tsi_break_open(s);
+  int32_t from = ubrk_first(b);
+  for (int32_t to = ubrk_next(b); to != UBRK_DONE; from = to, to = ubrk_next(b)) {
+    int32_t status = ubrk_getRuleStatus(b);
+    void *rec = tsi_segment_record(s, from, to, status != UBRK_WORD_NONE);
+    memcpy(ts_array_push_slot(out), &rec, 8);
+  }
+  ubrk_close(b);
+  return out;
+}
+
+/// The segment holding an index, or nothing where the index is outside it.
+void *ts_intl_segments_containing(TsSegments *s, double at) {
+  if (!(at >= 0) || at >= (double)s->text_len) return NULL;
+  int32_t want = (int32_t)at;
+  UBreakIterator *b = tsi_break_open(s);
+  int32_t to = ubrk_following(b, want);
+  if (to == UBRK_DONE) to = s->text_len;
+  int32_t from = ubrk_previous(b);
+  if (from == UBRK_DONE) from = 0;
+  // The status belongs to the boundary that ends the segment, so the iterator
+  // is put back on it before it is read.
+  ubrk_following(b, want);
+  int32_t status = ubrk_getRuleStatus(b);
+  ubrk_close(b);
+  return tsi_segment_record(s, from, to, status != UBRK_WORD_NONE);
+}
+
+TsArray *ts_intl_segmenter_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, TSI_PATH_SEGMENTER);
+}
+
+TsArray *ts_intl_segmenter_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, TSI_PATH_SEGMENTER);
 }

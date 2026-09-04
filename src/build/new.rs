@@ -961,6 +961,13 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_intl_display_new", args, Ty::DisplayNames, Repr::F64);
             return Ok((rv, Ty::DisplayNames, Repr::F64));
         }
+        if cname == "Intl.Segmenter" {
+            let words = crate::build::lower::intl::segmenter_words(self, n)?;
+            let args = crate::build::lower::intl::segmenter_args(self, n)?;
+            let ty = Ty::Segmenter(words);
+            let rv = self.rt_call("ts_intl_segmenter_new", args, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
         if cname == "Intl.DateTimeFormat" {
             let args = crate::build::lower::intl::datetime_args(self, n)?;
             let rv =

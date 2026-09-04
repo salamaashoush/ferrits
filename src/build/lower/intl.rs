@@ -50,6 +50,7 @@ const DISPLAY_TYPE: &[&str] =
 const DISPLAY_STYLE: &[&str] = &["long", "short", "narrow"];
 const DISPLAY_FALLBACK: &[&str] = &["none", "code"];
 const LANGUAGE_DISPLAY: &[&str] = &["dialect", "standard"];
+const GRANULARITY: &[&str] = &["grapheme", "word", "sentence"];
 /// ECMA-402's four lengths under `UDateFormatStyle`'s numbers for them, which
 /// run the other way: `full` is 0 and `short` is 3, and `UDAT_NONE` is -1 and
 /// is what a style the call left out becomes.
@@ -161,6 +162,10 @@ pub fn display_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RVal
 
 pub fn datetime_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     locale_list(b, cx, "ts_intl_datetime_supported_one", "ts_intl_datetime_supported_many")
+}
+
+pub fn segmenter_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    locale_list(b, cx, "ts_intl_segmenter_supported_one", "ts_intl_segmenter_supported_many")
 }
 
 /// A tag or a list of them, as the list every one of these answers.
@@ -945,6 +950,43 @@ pub fn datetime_format<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
     };
     let rv = b.rt_call("ts_intl_datetime_format", vec![recv, ms], Ty::Str, Repr::F64);
     Ok((rv, Ty::Str, Repr::F64))
+}
+
+/// `new Intl.Segmenter(locales, { granularity })`.
+pub fn segmenter_args<'a>(
+    b: &mut Builder<'a>,
+    n: &'a NewExpression<'a>,
+) -> R<Vec<Operand>> {
+    let tag = locale_operand(b, n.arguments.first())?;
+    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    let granularity = index(b, opts, "granularity", GRANULARITY, 0, n.span)?;
+    Ok(vec![tag, folded(granularity)])
+}
+
+/// Whether a segmenter written here walks words, which decides the record.
+pub fn segmenter_words<'a>(
+    b: &mut Builder<'a>,
+    n: &'a NewExpression<'a>,
+) -> R<bool> {
+    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    Ok(index(b, opts, "granularity", GRANULARITY, 0, n.span)? == 1)
+}
+
+/// `containing(i)`, whose answer is one segment or nothing.
+///
+/// The record's counting operations travel as an argument, because which
+/// record it is depends on the granularity and a shape's id is interning order
+/// rather than anything the runtime can know.
+pub fn segments_containing<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.recv.expect("a receiver, the member being on the prototype");
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.call.span, "`containing` takes the index to look up");
+    };
+    let (rv, ty, repr) = b.expr(arg)?;
+    let at = b.materialise(rv, ty, repr);
+    let out = cx.ty.clone();
+    let rv = b.rt_call("ts_intl_segments_containing", vec![recv, at], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
 }
 
 /// `of(code)`, whose answer is `string | undefined`.

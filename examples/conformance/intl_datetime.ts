@@ -1,3 +1,9 @@
+// bun-diverges: bun writes a plain space where node writes U+2009 THIN SPACE
+// in front of `zh-TW`'s flexible day period. Both engines bundle ICU4C and
+// this is a difference in which of them applies the spacing, not in what
+// either formats. node is the reference the contract names, so what is
+// compared exactly is node.
+//
 // `Intl.DateTimeFormat`, which has two ways in and the standard makes them
 // exclusive. `dateStyle` and `timeStyle` are CLDR's length patterns read
 // whole, which `udat_open` takes as two lengths; the field options become a

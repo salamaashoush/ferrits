@@ -60,7 +60,16 @@ macro_rules! records {
                     fields: || vec![$(Field {
                         name: stringify!($f).into(),
                         ty: t!(&Ty::Void, $t),
-                        repr: Repr::F64,
+                        // Every field but a boolean is a pointer or a double,
+                        // and a boolean is neither: read back at `Repr::F64` a
+                        // `1.0` is the bits `3ff0000000000000`, whose low bit
+                        // is clear, so `isWordLike` answered false for every
+                        // word until this said which representation it is.
+                        repr: if matches!(t!(&Ty::Void, $t), Ty::Bool) {
+                            Repr::Int
+                        } else {
+                            Repr::F64
+                        },
                     }),*],
                 },
             )*
@@ -69,6 +78,14 @@ macro_rules! records {
 }
 
 records! {
+    // One segment of `Intl.Segmenter`, whose two shapes are node's two:
+    // `isWordLike` is a property of a word segment and is absent under the
+    // other granularities rather than false, so a record carrying it always
+    // would print a key node does not have. The granularity is written at the
+    // call, so which of the two a `segment` answers is settled while compiling.
+    Segment { segment: Str, index: Num, input: Str }
+    WordSegment { segment: Str, index: Num, input: Str, isWordLike: Bool }
+
     // What `setFromBase64` and `setFromHex` answer: how much of the input was
     // consumed and how many bytes reached the receiver. The two orders agree
     // here, node enumerating it as `read, written` and the layout sorting to
@@ -371,6 +388,13 @@ pub fn layout(r: &Record) -> Result<String, String> {
     for f in layout_fields(r) {
         parts.push(match &f.ty {
             Ty::Num => "double",
+            // A boolean, which every field here is a `double` of: the macro
+            // gives each one `Repr::F64` and the runtime writes 1 or 0. Its
+            // width is as obvious as a number's and it counts nothing, which
+            // is the whole of what this list is asking. `isWordLike` on a word
+            // segment is the one that wanted it, and it has to be a boolean
+            // rather than a number because node prints `true` there.
+            Ty::Bool => "i64",
             Ty::Str => "ptr",
             // A `string | undefined` is the string's pointer or a null one, so
             // it is the same slot and the same counting: the pair the compiler

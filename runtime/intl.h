@@ -11,6 +11,8 @@ typedef struct TsCollator TsCollator;
 typedef struct TsRelativeFormat TsRelativeFormat;
 typedef struct TsDisplayNames TsDisplayNames;
 typedef struct TsDateTimeFormat TsDateTimeFormat;
+typedef struct TsSegmenter TsSegmenter;
+typedef struct TsSegments TsSegments;
 
 void ts_intl_number_dup(void *f);
 void ts_intl_number_drop(void *f);
@@ -33,5 +35,11 @@ extern const TsElemOps ts_elem_display_names;
 void ts_intl_datetime_dup(void *f);
 void ts_intl_datetime_drop(void *f);
 extern const TsElemOps ts_elem_date_time_format;
+void ts_intl_segmenter_dup(void *f);
+void ts_intl_segmenter_drop(void *f);
+extern const TsElemOps ts_elem_segmenter;
+void ts_intl_segments_dup(void *f);
+void ts_intl_segments_drop(void *f);
+extern const TsElemOps ts_elem_segments;
 
 #endif

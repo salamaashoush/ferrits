@@ -538,6 +538,7 @@ macro_rules! t {
     ($r:expr, RelativeFormat) => { Ty::RelativeFormat };
     ($r:expr, DisplayNames) => { Ty::DisplayNames };
     ($r:expr, DateTimeFormat) => { Ty::DateTimeFormat };
+    ($r:expr, Segments) => { Ty::Segments(false) };
     ($r:expr, PluralRules) => { Ty::PluralRules };
     ($r:expr, RawJson) => { Ty::RawJson };
     ($r:expr, SearchParams) => { Ty::SearchParams };
