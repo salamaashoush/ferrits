@@ -143,10 +143,9 @@ members! {
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
-    // The five that are not bound yet. Each is declared as a surface as well
-    // as a prototype, so `Intl.Collator.supportedLocalesOf` is a member the
-    // table has and answers for rather than a namespace the walk cannot
-    // resolve. ICU has all five; what is missing is the binding.
+    // Each of the remaining five is declared as a surface as well as a
+    // prototype, so `Intl.Collator.supportedLocalesOf` is a member the table
+    // has and answers for rather than a namespace the walk cannot resolve.
     "Intl.DateTimeFormat" {
         opt1 supportedLocalesOf(_, _) -> [Str] =
             Lower::Custom(crate::build::lower::intl::datetime_supported_locales);
@@ -167,6 +166,11 @@ members! {
         // buys over formatting twice.
         fn formatRange(_, _) -> Str =
             Lower::Custom(crate::build::lower::intl::datetime_range);
+        // Declared and not built, so that the gap is a sentence naming it.
+        // `formatRange` above already holds the `UFormattedDateInterval` this
+        // needs; what is left is the walk over its two field categories and
+        // the record with the third key on it, which the number half is.
+        fn formatRangeToParts(_, _) -> _ = Lower::Todo;
         fn resolvedOptions() -> _ from resolved_ty =
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }

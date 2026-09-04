@@ -604,6 +604,18 @@ impl<'a> Infer<'a> {
                     if crate::api::has_surface(&dotted) {
                         return Some(dotted);
                     }
+                    // Neither a surface the table holds nor a module anything
+                    // imported, so there is nothing left to resolve it
+                    // against. Said here rather than left to the builder,
+                    // which is reached only where the typecheck found nothing
+                    // at all: `new` answered `number` for one of these, so
+                    // `new Intl.DurationFormat(...).format(d)` was told that a
+                    // number has no `format` and never which construction the
+                    // number came from.
+                    if self.module_of(&m.object).is_none() {
+                        self.err(span, crate::infer::call::no_such_class(&dotted));
+                        return None;
+                    }
                 }
                 let dep = self.module_of(&m.object)?;
                 let prop = m.property.name.as_str().to_string();
@@ -4042,6 +4054,19 @@ impl<'a> Infer<'a> {
                     };
                     if let Some(t) = self.qualified_builtin(ns, &q.right.name) {
                         return t;
+                    }
+                    // `Intl.NumberFormat` in a type position, which nothing
+                    // above resolves: the global is not a module, so there is
+                    // no namespace to look the right half up in. Guarded on
+                    // the name being unbound, so a program with an `Intl` of
+                    // its own keeps it.
+                    if ns.name == "Intl" && self.sym_of(ns).is_none() {
+                        if let Some(t) = crate::infer::call::intl_type(&q.right.name) {
+                            return t;
+                        }
+                        let why = crate::infer::call::no_such_intl_type(&q.right.name);
+                        self.err(r.span, why);
+                        return Ty::Error;
                     }
                     let Some(f) = self.namespace_file(ns) else {
                         self.err(

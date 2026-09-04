@@ -5985,6 +5985,60 @@ fn stream_not_built(name: &str) -> Option<&'static str> {
     })
 }
 
+/// `Intl.NumberFormat` and the rest in a *type* position.
+///
+/// TypeScript declares these as interfaces inside an `Intl` namespace, so a
+/// program annotating one writes the same dotted name it constructs. Nothing
+/// else resolves it: `Intl` is a global rather than a module, so there is no
+/// namespace symbol to look the right half up in.
+///
+/// `Segmenter` and `Segments` are not here and are refused by name. Both carry
+/// the granularity in the type, a word segment having a field the other two do
+/// not, so neither name stands for one type.
+pub(super) fn intl_type(name: &str) -> Option<Ty> {
+    Some(match name {
+        "NumberFormat" => Ty::NumberFormat,
+        "DateTimeFormat" => Ty::DateTimeFormat,
+        "Collator" => Ty::Collator,
+        "PluralRules" => Ty::PluralRules,
+        "ListFormat" => Ty::ListFormat,
+        "RelativeTimeFormat" => Ty::RelativeFormat,
+        "DisplayNames" => Ty::DisplayNames,
+        _ => return None,
+    })
+}
+
+/// Why one of the two that are not in `intl_type` is refused.
+pub(super) fn no_such_intl_type(name: &str) -> String {
+    match name {
+        "Segmenter" | "Segments" => format!(
+            "`Intl.{name}` carries its granularity in the type here, a word segment \
+             having an `isWordLike` the other two do not, so the bare name stands for \
+             no one type; let the construction give it its type instead"
+        ),
+        _ => format!("`Intl.{name}` is not a type this build has"),
+    }
+}
+
+/// What a `new` on a dotted name nothing resolves is told.
+///
+/// Two of them are ECMA-402's own and are named rather than unknown, which is
+/// the difference between a gap and a typo. The rest take the phrasing the
+/// builder already uses, this being the same answer given one pass earlier.
+pub(super) fn no_such_class(dotted: &str) -> String {
+    match dotted {
+        "Intl.DurationFormat" => {
+            "`Intl.DurationFormat` is not built yet, which is what \
+             `Temporal.Duration.toLocaleString` waits on"
+        }
+        "Intl.Locale" => {
+            "`Intl.Locale` is not built yet; every surface here takes its tag as a string"
+        }
+        _ => return format!("unknown class `{dotted}`"),
+    }
+    .to_string()
+}
+
 /// An expression with its parentheses taken off.
 ///
 /// Only the arms that read an argument as it is written need this. Everything
