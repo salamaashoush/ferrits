@@ -23,22 +23,30 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn bce_pass(&mut self, program: &'a Program<'a>) {
-        for top in crate::loader::top_level(&program.body) {
+        // The top level is one body and a fact travels across it: the `const`
+        // in the third statement bounds the loop in the tenth. So the lengths
+        // are gathered over the whole list before any of it is walked.
+        let tops: Vec<crate::loader::Top<'a>> = crate::loader::top_level(&program.body).into_iter().collect();
+        let outer: Vec<&'a Statement<'a>> = tops
+            .iter()
+            .filter_map(|t| match t {
+                crate::loader::Top::Stmt(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        self.len_facts = self.len_facts_of(outer.iter().copied());
+        for top in tops {
             match top {
                 crate::loader::Top::Fn(f) => {
                     if let Some(b) = &f.body {
-                        for s in &b.statements {
-                            self.bce_stmt(s);
-                        }
+                        self.bce_body(&b.statements);
                     }
                 }
                 crate::loader::Top::Class(c, _) => {
                     for el in &c.body.body {
                         if let ClassElement::MethodDefinition(m) = el {
                             if let Some(b) = &m.value.body {
-                                for s in &b.statements {
-                                    self.bce_stmt(s);
-                                }
+                                self.bce_body(&b.statements);
                             }
                         }
                     }
@@ -46,6 +54,88 @@ impl<'a> Infer<'a> {
                 crate::loader::Top::Stmt(other) => self.bce_stmt(other),
             }
         }
+        self.len_facts.clear();
+    }
+
+    /// One function body, with the lengths its own statements say.
+    ///
+    /// The top level's are put aside rather than shared: a name a function
+    /// reads is a module binding, and this pass does not follow one to the
+    /// statement that wrote it.
+    fn bce_body(&mut self, stmts: &'a oxc_allocator::Vec<'a, Statement<'a>>) {
+        let here = self.len_facts_of(stmts.iter());
+        let saved = std::mem::replace(&mut self.len_facts, here);
+        for s in stmts {
+            self.bce_stmt(s);
+        }
+        self.len_facts = saved;
+    }
+
+    /// Which typed arrays in this body have their length under a name already.
+    ///
+    /// `const data = new Float64Array(N)` says `data.length === N`, and says it
+    /// for as long as `data` exists rather than only at that statement: a
+    /// view's length is its buffer's, the buffer here is the view's own and no
+    /// other name in the program reaches it, and the only two things that
+    /// change a buffer's length are `resize` and `transfer`. Both have to be
+    /// spelled through `.buffer`, so a body that never writes the word cannot
+    /// have taken the fact away.
+    ///
+    /// That last test is the crude one and is deliberately so. It is a
+    /// substring of the file rather than a walk looking for the member, which
+    /// costs a program that has a variable called `buffer` an optimisation and
+    /// cannot cost one a wrong answer. Sharpening it means a walk that finds
+    /// every route to a view's buffer including a destructuring, which is more
+    /// machinery than the fact is worth until something needs it.
+    fn len_facts_of(
+        &self,
+        stmts: impl Iterator<Item = &'a Statement<'a>>,
+    ) -> std::collections::BTreeMap<SymbolId, SymbolId> {
+        let mut found: std::collections::BTreeMap<SymbolId, SymbolId> = Default::default();
+        if self.graph.unit(self.file).source.contains("buffer") {
+            return found;
+        }
+        let mut consts: std::collections::BTreeSet<SymbolId> = Default::default();
+        let mut views: Vec<(SymbolId, SymbolId)> = Vec::new();
+        for s in stmts {
+            let Statement::VariableDeclaration(d) = s else { continue };
+            if d.kind != VariableDeclarationKind::Const {
+                continue;
+            }
+            for x in &d.declarations {
+                let BindingPattern::BindingIdentifier(id) = &x.id else { continue };
+                let Some(bound_here) = self.binding_sym(id) else { continue };
+                consts.insert(bound_here);
+                let Some(Expression::NewExpression(n)) = x.init.as_ref() else { continue };
+                // A typed array and nothing else. `new Array(n)` has the
+                // length too and `push` then changes it, where a view's cannot
+                // change without its buffer's doing so first.
+                let Expression::Identifier(ctor) = &n.callee else { continue };
+                // `Buffer` is `Prim::U8B` and is not a constructor a program writes.
+                let width = crate::ty::Prim::from_name(ctor.name.as_str());
+                if !matches!(width, Some(w) if w != crate::ty::Prim::U8B) {
+                    continue;
+                }
+                // Built from a length. `new Float64Array(sab)` is a window on
+                // bytes somebody else owns and says nothing about how many.
+                let Some(Expression::Identifier(len)) =
+                    n.arguments.first().and_then(|a| a.as_expression())
+                else {
+                    continue;
+                };
+                if let Some(bound) = self.sym_of(len) {
+                    views.push((bound_here, bound));
+                }
+            }
+        }
+        // The bound has to be a `const` of this body's too, or it is a name
+        // something else may move under the loop.
+        for (arr, bound) in views {
+            if consts.contains(&bound) {
+                found.insert(arr, bound);
+            }
+        }
+        found
     }
 
     /// Recognises `for (let i = <const >= 0>; i < a.length; i++)` where neither
@@ -76,12 +166,30 @@ impl<'a> Infer<'a> {
         if self.sym_of(lhs) != Some(iv) {
             return None;
         }
-        let Expression::StaticMemberExpression(len) = &test.right else { return None };
-        if len.property.name.as_str() != "length" {
-            return None;
-        }
-        let Expression::Identifier(arr_id) = &len.object else { return None };
-        let arr = self.sym_of(arr_id)?;
+        // Two ways the bound says how far the loop goes. `i < a.length` reads
+        // it off the array, and `i < N` reads it off a name the array's own
+        // length is known to equal, which is what `len_facts_of` proved.
+        let (arr, bound_lens) = match &test.right {
+            Expression::StaticMemberExpression(len) if len.property.name.as_str() == "length" => {
+                let Expression::Identifier(arr_id) = &len.object else { return None };
+                (Some(self.sym_of(arr_id)?), Vec::new())
+            }
+            Expression::Identifier(n) => {
+                let bound = self.sym_of(n)?;
+                let mut lens: Vec<SymbolId> = self
+                    .len_facts
+                    .iter()
+                    .filter(|(_, b)| **b == bound)
+                    .map(|(a, _)| *a)
+                    .collect();
+                lens.sort();
+                if lens.is_empty() {
+                    return None;
+                }
+                (None, lens)
+            }
+            _ => return None,
+        };
 
         let Some(Expression::UpdateExpression(u)) = &s.update else { return None };
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(uid) = &u.argument else {
@@ -93,27 +201,44 @@ impl<'a> Infer<'a> {
         }
 
         // The body must not move the induction variable or resize the array.
-        let mut eff = Effects { exempt: Some((iv, arr)), ..Effects::default() };
+        let mut eff = Effects {
+            exempt: arr.map(|a| (iv, a)),
+            // A store into a typed array cannot lengthen it, so `data[i] = y`
+            // is not the reason to give this fact up. `resized` is about an
+            // ordinary array, where a store past the end is what grows it.
+            views: bound_lens.iter().copied().collect(),
+            ..Effects::default()
+        };
         self.collect_effects(&s.body, &mut eff);
-        if eff.assigned.contains(&iv)
-            || eff.assigned.contains(&arr)
-            || eff.resized.contains(&arr)
-            || eff.opaque_call
-        {
+        if eff.assigned.contains(&iv) || eff.opaque_call {
             return None;
+        }
+        for a in arr.iter().chain(&bound_lens) {
+            if eff.assigned.contains(a) || eff.resized.contains(a) {
+                return None;
+            }
         }
         // A store at the induction variable into some *other* array cannot
         // grow that array once it is as long as this loop's bound. The array
         // has to be one nothing else in the body resizes, or the guard would
         // stop holding partway through.
-        let mut guarded: Vec<SymbolId> = eff
-            .at_iv
-            .iter()
-            .copied()
-            .filter(|b| *b != arr && !eff.resized_elsewhere.contains(b) && !eff.assigned.contains(b))
-            .collect();
+        //
+        // Only for the `a.length` shape: the guard the builder emits tests
+        // every guarded array against `bound.length`, and there is no such
+        // array to test against where the bound is a plain name.
+        let mut guarded: Vec<SymbolId> = match arr {
+            None => Vec::new(),
+            Some(arr) => eff
+                .at_iv
+                .iter()
+                .copied()
+                .filter(|b| {
+                    *b != arr && !eff.resized_elsewhere.contains(b) && !eff.assigned.contains(b)
+                })
+                .collect(),
+        };
         guarded.sort();
-        Some(LoopFact { guarded, iv, bound_array: Some(arr), nonneg: true })
+        Some(LoopFact { guarded, iv, bound_array: arr, bound_lens, nonneg: true })
     }
 
     fn collect_effects(&self, s: &'a Statement<'a>, eff: &mut Effects) {
@@ -344,9 +469,9 @@ impl<'a> Infer<'a> {
         let Expression::Identifier(arr) = &m.object else { return false };
         let Expression::Identifier(idx) = &m.expression else { return false };
         let (Some(a), Some(i)) = (self.sym_of(arr), self.sym_of(idx)) else { return false };
-        self.loop_facts
-            .iter()
-            .any(|f| f.iv == i && f.nonneg && f.bound_array == Some(a))
+        self.loop_facts.iter().any(|f| {
+            f.iv == i && f.nonneg && (f.bound_array == Some(a) || f.bound_lens.contains(&a))
+        })
     }
 
     fn bce_expr(&mut self, e: &'a Expression<'a>) {

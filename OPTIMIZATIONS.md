@@ -71,6 +71,74 @@ never assigned in the body, and `a` neither reassigned nor resized in the body
 their own fact, which is why `10_nested_loops` gets both `a[i]` and `a[j]`
 unchecked.
 
+### 2a. A typed array's length written as a name
+
+The pattern above wants the test to be `i < a.length`, and a numeric kernel
+does not write that. It writes the length once and uses it:
+
+```ts
+const N = 8_000_000;
+const data = new Float64Array(N);
+for (let i = 0; i < N; i++) { ...data[i]... }
+```
+
+`const data = new Float64Array(N)` says `data.length === N` for as long as
+`data` exists, not only at the statement that made it. A view's length is its
+buffer's; the buffer here is the view's own, made from a length rather than
+handed in, so no other name in the program reaches it; and the only two things
+that change a buffer's length are `resize` and `transfer`, both of which have
+to be spelled through `.buffer`. So `i < N` bounds `data[i]` exactly as
+`i < data.length` does, and both the read and the store lose their test.
+
+The store matters as much as the read and was the harder half. A typed array's
+store is a branch rather than a trap, JavaScript dropping one that lands
+outside the view, so it survived every check the read did not and a branch out
+of the loop body is on its own enough to stop the vectoriser.
+
+Measured on `benchmarks/threads/map_serial.ts`, eight million doubles with
+twenty-four `Math.sqrt` steps each, `--release` and the two binaries run
+alternately:
+
+| | before | after |
+|-|--------|-------|
+| serial map | 322 ms | 159 ms |
+| `sqrtpd` in the loop | 0 | 24 |
+| `sqrtsd` in the loop | 24 | 0 |
+
+The same checksum either way. That is level with Rust and rayon's serial pass,
+which is 158 ms on this machine and was the reason to look: LLVM vectorises the
+outer loop two lanes wide with the inner one unrolled per lane, and it could
+not while a branch left the body. The inner loop was already being unrolled
+before this; the branches were the whole of it.
+
+The test for `.buffer` is a substring of the file rather than a walk looking
+for the member. That costs a program with a variable called `buffer` the
+optimisation and cannot cost one a wrong answer, and sharpening it means a walk
+that finds every route to a view's buffer including a destructuring.
+
+`examples/conformance/typed_array_bounds.ts` pins the cases where the fact does
+not hold: a bound that is a `const` and is not this array's length, a shorter
+view written at the same index, a view over a buffer somebody else owns, a
+bound that moves, and a function body whose facts are its own.
+
+**What this does not reach**, and what is worth taking next: a loop whose
+bounds are computed, which is what every parallel kernel's slice looks like.
+
+```ts
+const from = Math.floor((n * slot) / W);
+const to = Math.floor((n * (slot + 1)) / W);
+for (let i = from; i < to; i++) { ...data[i]... }
+```
+
+`to <= n` is true and is not provable without knowing `slot < W`. One test
+outside the loop settles it, and `LoopGuard` in `src/infer/mod.rs` already
+splits a loop on exactly that shape for the growth check. What it would need
+here that it does not need there is that the two copies disagree about the
+*type* of `data[i]`, which is decided once by the checker: the fast copy reads
+a `number` and the slow one has to synthesise the `undefined` NaN it already
+synthesises today. That is one flag on the builder and a conditional entry in
+`unchecked`, and it is the next 2x on `benchmarks/threads/map.ts`.
+
 ## 3. Escape analysis: `new` without the heap
 
 ```ts

@@ -83,10 +83,18 @@ impl<'a> Builder<'a> {
     /// A typed array is fixed length, so a store outside it is dropped: it
     /// neither grows the array the way `Array` does nor traps the way a checked
     /// read does.
+    /// The base, the index, and the test that says the store lands inside the
+    /// view, or `None` for that test where `infer.rs` has already proved it.
+    ///
+    /// A typed array's store is a branch rather than a trap, JavaScript
+    /// dropping one outside the view, and a branch out of a loop body is on its
+    /// own enough to stop the vectoriser. `bce.rs` proves the index in range
+    /// for the shape every numeric kernel has, and there is nothing left to
+    /// test when it does.
     fn typed_index_parts(
         &mut self,
         m: &'a ComputedMemberExpression<'a>,
-    ) -> R<(crate::mir::LocalId, Operand, Operand)> {
+    ) -> R<(crate::mir::LocalId, Operand, Option<Operand>)> {
         let (orv, ot, or_) = self.expr(&m.object)?;
         let o = self.materialise(orv, ot, or_);
         let (irv, it, ir) = self.expr(&m.expression)?;
@@ -99,6 +107,9 @@ impl<'a> Builder<'a> {
                 "this assignment target is not supported yet in the MIR builder",
             );
         };
+        if self.a.unchecked.contains(&m.node_id()) {
+            return Ok((base, idx, None));
+        }
         let len = self.into_temp(RValue::Len(o), Ty::Num, Repr::Int);
         let nonneg = self.into_temp(
             RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
@@ -112,7 +123,7 @@ impl<'a> Builder<'a> {
             Ty::Bool,
             Repr::Int,
         );
-        Ok((base, idx, in_range))
+        Ok((base, idx, Some(in_range)))
     }
 
     /// Read an element, operate on it, store it back: `b[i] += x` and `b[i]++`
@@ -136,25 +147,33 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let (base, idx, in_range) = self.typed_index_parts(m)?;
         let old = self.temp(Ty::Num, Repr::F64);
-        let have = self.fresh();
-        let missing = self.fresh();
-        let read = self.fresh();
-        self.terminate(Term::If { cond: in_range.clone(), then: have, else_: missing });
+        let load = |b: &mut Self, idx: &Operand| {
+            let rv = RValue::Load(Place::Index { base, index: Box::new(idx.clone()) });
+            let (widened, _, _) = b.convert(rv, Ty::Num, prim.repr(), &Ty::Num, Repr::F64);
+            b.emit(StmtKind::Assign(Place::Local(old), widened));
+        };
+        match &in_range {
+            None => load(self, &idx),
+            Some(cond) => {
+                let have = self.fresh();
+                let missing = self.fresh();
+                let read = self.fresh();
+                self.terminate(Term::If { cond: cond.clone(), then: have, else_: missing });
 
-        self.start(have);
-        let load = RValue::Load(Place::Index { base, index: Box::new(idx.clone()) });
-        let (widened, _, _) = self.convert(load, Ty::Num, prim.repr(), &Ty::Num, Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(old), widened));
-        self.terminate(Term::Goto(read));
+                self.start(have);
+                load(self, &idx);
+                self.terminate(Term::Goto(read));
 
-        self.start(missing);
-        self.emit(StmtKind::Assign(
-            Place::Local(old),
-            RValue::Use(Operand::Const(Const::F64(f64::NAN.to_bits()))),
-        ));
-        self.terminate(Term::Goto(read));
+                self.start(missing);
+                self.emit(StmtKind::Assign(
+                    Place::Local(old),
+                    RValue::Use(Operand::Const(Const::F64(f64::NAN.to_bits()))),
+                ));
+                self.terminate(Term::Goto(read));
 
-        self.start(read);
+                self.start(read);
+            }
+        }
         // JavaScript reads the element before it evaluates the right hand
         // side, so this is where the right hand side goes.
         let rhs = match rhs {
@@ -170,16 +189,19 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
         let stored = self.to_elem(prim, res.clone());
-        let store = self.fresh();
-        let join = self.fresh();
-        self.terminate(Term::If { cond: in_range, then: store, else_: join });
-        self.start(store);
-        self.emit(StmtKind::Assign(
-            Place::Index { base, index: Box::new(idx) },
-            RValue::Use(stored),
-        ));
-        self.terminate(Term::Goto(join));
-        self.start(join);
+        let place = Place::Index { base, index: Box::new(idx) };
+        match in_range {
+            None => self.emit(StmtKind::Assign(place, RValue::Use(stored))),
+            Some(cond) => {
+                let store = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond, then: store, else_: join });
+                self.start(store);
+                self.emit(StmtKind::Assign(place, RValue::Use(stored)));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+            }
+        }
         let answer = if want_old { Operand::Copy(Place::Local(old)) } else { res };
         Ok((RValue::Use(answer), Ty::Num, Repr::F64))
     }
@@ -483,16 +505,19 @@ impl<'a> Builder<'a> {
                     let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, rr)?;
                     let v = self.materialise(vrv, vt, vr);
                     let stored = self.to_elem(prim, v.clone());
-                    let store = self.fresh();
-                    let join = self.fresh();
-                    self.terminate(Term::If { cond: in_range, then: store, else_: join });
-                    self.start(store);
-                    self.emit(StmtKind::Assign(
-                        Place::Index { base, index: Box::new(idx) },
-                        RValue::Use(stored),
-                    ));
-                    self.terminate(Term::Goto(join));
-                    self.start(join);
+                    let place = Place::Index { base, index: Box::new(idx) };
+                    match in_range {
+                        None => self.emit(StmtKind::Assign(place, RValue::Use(stored))),
+                        Some(cond) => {
+                            let store = self.fresh();
+                            let join = self.fresh();
+                            self.terminate(Term::If { cond, then: store, else_: join });
+                            self.start(store);
+                            self.emit(StmtKind::Assign(place, RValue::Use(stored)));
+                            self.terminate(Term::Goto(join));
+                            self.start(join);
+                        }
+                    }
                     return Ok(self.convert(RValue::Use(v), Ty::Num, vr, &want, wr));
                 }
 

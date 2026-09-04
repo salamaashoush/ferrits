@@ -1663,6 +1663,19 @@ pub struct Infer<'a> {
     scope: u32,
     this_sym: Vec<Ty>,
     loop_facts: Vec<LoopFact>,
+    /// A typed array whose length is a name the program already has.
+    ///
+    /// `const data = new Float64Array(N)` says `data.length === N` for the
+    /// whole life of `data`: a typed array's length is its buffer's, and the
+    /// only two things that change a buffer's length are `resize` and
+    /// `transfer`, both of which have to be reached through `data.buffer`.
+    /// So a loop bounded by `N` is bounded by the length, and `a[i]` in it
+    /// needs no check.
+    ///
+    /// `bce.rs` fills it, once per body it walks, from the array's symbol to
+    /// the bound's. Keyed the way `loop_fact` asks: it has the identifier the
+    /// test names and wants the array it bounds.
+    len_facts: std::collections::BTreeMap<SymbolId, SymbolId>,
     /// Functions still waiting on their call sites, in the order they were
     /// declared.
     ///
@@ -1709,6 +1722,13 @@ struct LoopFact {
     iv: SymbolId,
     /// Array whose `.length` bounds the induction variable, if any.
     bound_array: Option<SymbolId>,
+    /// Typed arrays whose length is the name the test bounds against.
+    ///
+    /// `for (let i = 0; i < N; i++)` over a `new Float64Array(N)` is the same
+    /// fact as `i < data.length` written the way a program that has the length
+    /// under a name writes it, and it is the shape every numeric kernel has.
+    /// More than one, because two views built from one `N` are both bounded.
+    bound_lens: Vec<SymbolId>,
     /// The induction variable starts at a provably non-negative value.
     nonneg: bool,
 }
@@ -1735,6 +1755,10 @@ struct Effects {
     /// store cannot grow its array once the array is as long as the loop's
     /// bound, which is a condition the loop can be split on.
     at_iv: HashSet<SymbolId>,
+    /// Typed arrays, whose length a store can never change: writing past the
+    /// end of a view is a no-op rather than a growth, and the only two things
+    /// that move a view's length are on the buffer under it.
+    views: HashSet<SymbolId>,
     /// Arrays the body may lengthen by some *other* means than a store at the
     /// induction variable. A guard on the length only survives the loop if
     /// nothing in here touches the array, and `resized` cannot answer that:
@@ -1749,6 +1773,9 @@ impl Effects {
         target: SymbolId,
         index: &Expression<'_>,
     ) -> bool {
+        if self.views.contains(&target) {
+            return true;
+        }
         let Some((_, arr)) = self.exempt else { return false };
         target == arr && self.indexed_at_iv(inf, index)
     }
@@ -1853,6 +1880,7 @@ fn analyze_once<'a>(
         scope: 0,
         this_sym: Vec::new(),
         loop_facts: Vec::new(),
+        len_facts: Default::default(),
         elem_cb: HashSet::default(),
         pending: Vec::new(),
         unsettled: HashSet::default(),
