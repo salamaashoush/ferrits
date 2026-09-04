@@ -593,6 +593,12 @@ fn main() {
         // program with no `ts_gfx_` call in it therefore links exactly what it
         // did before this existed.
         .args(gl_libraries(&ir))
+        // ICU, for a program that reached `Intl`. Asked for by what the module
+        // emitted rather than by what it imported, as the display libraries
+        // above are: a program with no `ts_intl_` call in it links none of it,
+        // and `runtime/intl.c` is a translation unit of its own so the archive
+        // member is not taken either.
+        .args(icu_libraries(&ir, sanitize))
         // `ada` is the only thing left asking for this, and it asks for the
         // whole standard library rather than a corner of it: it is C++ and it
         // builds `std::string`. A program that never mentions a URL reaches no
@@ -2511,6 +2517,30 @@ fn napi_link(graph: &loader::Graph<'_>) -> Vec<String> {
     // `drains_loop`'s question rather than the linker's.
     out.push("-Wl,--undefined=napi_create_threadsafe_function".to_string());
     out
+}
+
+/// What `Intl` links, which is the same ICU4C node bundles.
+///
+/// The version has to be node's for the output to be node's, and this build
+/// takes the machine's: ICU 78.3 here against node 26.8.1's ICU 78.3. That is
+/// a coincidence of an up-to-date box rather than a rule, and it is why the
+/// library is to be vendored rather than found. `NEXT-ICU.md` carries it.
+fn icu_libraries(ir: &str, sanitize: bool) -> Vec<String> {
+    // The counting tables pull `intl.o` in as surely as a call does, and a
+    // program that names one of the three types without ever formatting emits
+    // the table and not the call. The TUI golden build is where that showed
+    // up: `ts_elem_plural_rules_drop` with no `ts_intl_` anywhere in the
+    // module, and the linker blamed the archive.
+    // Under the sanitisers dead stripping is off, so the archive is taken
+    // whole and `intl.o` arrives whether the program reached it or not. That
+    // is what the TUI golden build found: `ts_elem_plural_rules_drop` undefined
+    // in a scene with no `Intl` in it at all.
+    let reaches = ["@ts_intl_", "@ts_elem_number_format", "@ts_elem_list_format",
+                   "@ts_elem_plural_rules"];
+    if !sanitize && !reaches.iter().any(|n| ir.contains(n)) {
+        return Vec::new();
+    }
+    ["-licui18n", "-licuuc", "-licudata"].iter().map(|s| (*s).to_string()).collect()
 }
 
 fn gl_libraries(ir: &str) -> Vec<String> {

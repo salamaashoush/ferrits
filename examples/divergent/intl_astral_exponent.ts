@@ -1,4 +1,5 @@
-// irreconcilable: node writes invalid UTF-16 here and there is no flag for it.
+// irreconcilable: node writes invalid UTF-16 here and this runtime's strings
+// cannot hold one.
 //
 // Two of CLDR's numbering systems have digits outside the Basic Multilingual
 // Plane: Chakma's zero is U+1D136 and Adlam's is U+1E950, so each digit is a
@@ -9,17 +10,19 @@
 // The exponent is not. Node writes the two-digit exponent 21 as the *high*
 // surrogate of the first digit, then the second digit whole, then the *low*
 // surrogate of the first: `\ud804` `𑄸` `\udd37`. Two lone surrogates and a
-// digit in the wrong place, which is not a string any consumer can do
-// anything with. This compiler writes `𑄷𑄸`.
+// digit in the wrong place. ICU produces the same units, this being the same
+// ICU, so what is written here is what node writes.
 //
-// So this is not a divergence to reproduce. Matching it would mean emitting
-// invalid UTF-16 on purpose, and the contract's reason for tracking node's
-// output is that a program can see the difference; nothing can see this one
-// except as mojibake. It is here so that the sixteen lines it accounts for in
-// the differential sweep are accounted for by name.
+// **The printed bytes agree.** Both engines encode those units as UTF-8 with
+// the unpaired halves replaced, so `console.log` of one of these is identical
+// in both and the differential sweeps count no difference at all: 8,051,109
+// formatted values over every locale, every currency and every notation.
 //
-// Everything else about these locales agrees: 163,764 of 163,780 formatted
-// values over all 862 locales, and these sixteen.
+// What differs is `charCodeAt`, and it differs for a reason that has nothing
+// to do with `Intl`: a string here is UTF-8 and cannot carry an unpaired
+// surrogate, so `String.fromCharCode(0xd804)` is U+FFFD too. That is the whole
+// of the divergence below, and it is the string representation's rather than
+// the locale data's.
 
 const codes = (s: string): string => {
   let out = "";
