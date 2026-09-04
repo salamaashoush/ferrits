@@ -36,7 +36,14 @@ fn main() {
         let name = f.file_name().and_then(|e| e.to_str()).unwrap_or("");
         // The licences travel with it: what this binary emits is linked
         // against them, so their notices belong wherever it goes.
-        matches!(ext, "c" | "h" | "cc" | "cpp" | "S" | "inc")
+        // `dat` is ICU's data package, which is not a source and travels for
+        // the same reason they do: `Intl` is ICU4C, the library reads its
+        // locale data from `icudt78l.dat` and nothing else, and a compiler
+        // that carried the code without it would answer every format with
+        // `U_MISSING_RESOURCE_ERROR`. One little-endian package serves every
+        // LE target, so unlike an object it is packed once rather than per
+        // target.
+        matches!(ext, "c" | "h" | "cc" | "cpp" | "S" | "inc" | "dat")
             || name.starts_with("LICENSE")
             || name == "NOTICE"
     });

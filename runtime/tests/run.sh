@@ -147,10 +147,6 @@ for f in "${VENDOR_CXX[@]}"; do
   CXXOBJ+=("$o")
 done
 case "$(uname -s)" in Darwin) CXXLIB=-lc++ ;; *) CXXLIB=-lstdc++ ;; esac
-# `intl.c` is ICU4C, so a test that links the whole runtime links ICU too. The
-# compiler asks for these only where a program reached `Intl`, which nothing
-# here can tell; the tests take every unit, so they take the libraries with it.
-ICULIB=(-licui18n -licuuc -licudata)
 for t in runtime/tests/*_test.c; do
   n=$(basename "$t" .c)
   # The same standard and the same warnings the compiler builds the runtime
@@ -163,7 +159,6 @@ for t in runtime/tests/*_test.c; do
         -Wmissing-noreturn -Werror \
         "${INC[@]}" \
         "$t" "${UNITS[@]}" "${VOBJ[@]}" "${CXXOBJ[@]}" "$BSSL" -lm $CXXLIB \
-        "${ICULIB[@]}" \
         -o "$out/$n" 2>"$out/err"; then
     echo "FAIL  $n (compile)"; sed -n 1,3p "$out/err"; fail=1; continue
   fi
