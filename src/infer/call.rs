@@ -1207,17 +1207,20 @@ impl<'a> Infer<'a> {
     /// what has to be at the call site is the object, so that the set of
     /// fields is known.
     /// The same again, for options whose value is a type other than a number.
-    fn check_options(
-        &mut self,
-        e: &'a Expression<'a>,
-        allowed: &[&str],
-        what: &str,
-        want: &Ty,
-    ) {
+    /// An options bag whose keys each have a type of their own.
+    ///
+    /// A key nobody meant is a compile error naming it, which is what every
+    /// options bag here does: the alternative is a setting that silently did
+    /// not happen.
+    fn check_options(&mut self, e: &'a Expression<'a>, allowed: &[(&str, Ty)], what: &str) {
+        let names = || allowed.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" and ");
         let Expression::ObjectExpression(o) = e else {
             self.err(
                 e.span(),
-                format!("`{what}` options have to be written out here, as `{{ {} }}`", allowed[0]),
+                format!(
+                    "`{what}` options have to be written out here, as `{{ {} }}`",
+                    allowed[0].0
+                ),
             );
             return;
         };
@@ -1230,13 +1233,13 @@ impl<'a> Infer<'a> {
                 self.err(e.span(), format!("`{what}` options take a plain name"));
                 continue;
             };
-            if !allowed.contains(&name.as_ref()) {
+            let Some((_, want)) = allowed.iter().find(|(k, _)| *k == name.as_ref()) else {
                 self.err(
                     e.span(),
-                    format!("`{what}` has no `{name}` option; it takes {}", allowed.join(" and ")),
+                    format!("`{what}` has no `{name}` option; it takes {}", names()),
                 );
                 continue;
-            }
+            };
             let got = self.tc_expr(&p.value, Some(want));
             self.check_assign(p.value.span(), &got, want);
         }
@@ -1959,17 +1962,22 @@ impl<'a> Infer<'a> {
                     None => self.err(span, format!("`{spec}` is not a file")),
                 }
             }
-            // `workerData`, which is the one thing a worker may be handed at
-            // birth. A `SharedArrayBuffer` and nothing else: it is the one
-            // value that crosses a thread without being copied, its bytes
-            // being what both threads are meant to read.
+            // `workerData` is the one value a worker may be handed at birth:
+            // a `SharedArrayBuffer` and nothing else, it being the one thing
+            // that crosses a thread without being copied. `name` is what the
+            // thread calls itself, which `threadName` answers at both ends and
+            // which `top` and `perf` also show.
             if let Some(opts) = n.arguments.get(1).and_then(|a| a.as_expression()) {
-                self.check_options(opts, &["workerData"], "new Worker", &Ty::SharedArrayBuffer);
+                self.check_options(
+                    opts,
+                    &[("workerData", Ty::SharedArrayBuffer), ("name", Ty::Str)],
+                    "new Worker",
+                );
             }
             if n.arguments.len() > 2 {
                 self.err(
                     n.span,
-                    "`new Worker` takes the file and its options: `env`, `stdio`, `name`, \
+                    "`new Worker` takes the file and its options: `env`, `stdio`, \
                      `resourceLimits` and the rest of node's are declared and not built",
                 );
             }

@@ -301,12 +301,19 @@ impl<'a> Builder<'a> {
                 // a singleton object: what the runtime asks is whether there
                 // is a buffer at all, and the singleton would answer yes.
                 .unwrap_or(Operand::Const(Const::Undef));
+            // What the thread calls itself. A null rather than the empty
+            // string, so the runtime can tell "named nothing" from "named the
+            // empty string" without a comparison.
+            let named = self
+                .option_as(opts, "name", &Ty::Str, Repr::F64, n.span)?
+                .unwrap_or(Operand::Const(Const::Undef));
             let rv = self.rt_call(
                 "ts_worker_start",
                 vec![
                     Operand::Const(Const::FnRef(name)),
                     Operand::Const(Const::FnRef(end)),
                     data,
+                    named,
                 ],
                 ty.clone(),
                 Repr::F64,

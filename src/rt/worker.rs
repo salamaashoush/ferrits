@@ -15,13 +15,24 @@ pub(super) static MEMBERS: &[Rt] = &[
     // bound. The second runs after the worker's loop has drained rather than
     // at the end of the first, because the loop is where the work happens and
     // a binding cleared before it would be freed under the first callback.
-    rt("ts_worker_start", "ptr", &["ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_worker_start", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
     // `workerData`, which is the one value that crosses without being copied:
     // a `SharedArrayBuffer`'s bytes are what both threads are meant to read
     // and its count is atomic for exactly this.
     rt("ts_worker_data", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     // A message, in each direction. The same struct at both ends, so the pair
     // differs only in which loop it posts to.
+    // The name `new Worker(f, { name })` gave a thread, answered at both ends
+    // as node answers it: `threadName` inside and `w.threadName` outside.
+    // Whether a handle keeps the loop it belongs to up. A worker's is the
+    // hold `new Worker` took given back and taken again; a port's is an
+    // override, its hold following the listener list.
+    rt("ts_worker_ref", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_unref", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_ref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_unref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_current_name", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_thread_name", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_post", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_post", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The same two for a string, which is the one counted value that crosses.
