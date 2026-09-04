@@ -821,6 +821,51 @@ publishing while the first waits would leave both waiting on the wrong job. Two
 `node:worker_threads` workers each writing `parMap` is the shape that reaches
 it. A nested call does not: `par_inside` runs that one where it stands.
 
+### The reference count encoding's negative half, in use at last
+
+Landed 2026-09-04. `rt.h` has described Lean 4's encoding since the runtime was
+written and only ever used two thirds of it: positive for a thread-local count,
+zero for persistent, and the negative half reserved. It is what a counted value
+several threads touch needs, and until now the answer was to refuse the
+program.
+
+**It costs nothing, and the shape of the test is why.** The fast path was
+`if (rc == 0) return; rc++`. It is now `if (rc <= 0) <slow>; rc++`, which is
+the same single comparison: the extra case rides inside the test that was
+already there. `benchmarks/run.sh` and `benchmarks/micro/run.sh` did not move a
+line.
+
+**Which access is atomic and which is not is load-bearing.** The *read* is a
+relaxed atomic, because it races with another thread's atomic write to a value
+that has been shared, and `--tsan` reported exactly that four times on the
+first program to share anything. The thread-local *write* stays plain, and that
+is deliberate: two threads incrementing a thread-local count lose an update,
+and making that store atomic too would have removed the report without removing
+the bug. A relaxed atomic increment from two threads is a lost update no
+sanitiser calls a race.
+
+**The persistent test comes before the kind check**, which cost fourteen
+programs to relearn. A value the emitter wrote into read-only memory carries a
+count of zero and a kind of its own, so asking about the kind first refused
+every one of them. The poisoned-block case the reordering was meant to catch is
+caught anyway: `--rc-check` fills a freed block with 0xDD, which is not zero.
+
+**Sharing is one way and belongs to the call site.** `lower::parallel` emits
+`ts_share_str` or `ts_share_array` for each counted module binding the body
+reads, before the pool is woken. From inside the body it would be the slices
+racing to write the same word, and there is no route back: a value several
+threads have held cannot be proved into one thread's hands again.
+
+**A string array's elements are reached through `eops->any` and not through
+`eops->child`.** The collector never follows a string, a string having no way
+to reach itself, so `ts_elem_str` is `TS_CHILD_NONE` and the walk that read it
+shared the array and skipped every element in it. `--tsan` found that too.
+
+What this unlocks is a parallel body reading counted data: `parFor(0, n, (i)
+=> { lens[i] = words[i % 4]!.length })` over a `string[]`. What it does not
+unlock is `parMap` over one, which needs the kernel to count its elements as it
+reads and writes them and is a separate thing.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:

@@ -40,13 +40,12 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
 }
 
 void ts_array_dup(TsArray *a) {
-  if (!a || a->rc == TS_RC_PERSISTENT) return;
+  if (!a || tsi_rc_read(&a->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (a->rc < 0) rc_fail("dup of an array whose count is already negative", a);
   if (a->kind != TS_OBJ_ARRAY)
     rc_fail("dup of an array with a corrupt kind, probably already freed", a);
 #endif
-  a->rc++;
+  tsi_rc_dup(&a->rc);
 }
 
 // Split so the count that does not reach zero can be inlined into the caller,
@@ -55,14 +54,56 @@ void ts_array_dup(TsArray *a) {
 __attribute__((noinline)) static void array_free(TsArray *a);
 
 void ts_array_drop(TsArray *a) {
-  if (!a || a->rc == TS_RC_PERSISTENT) return;
+  if (!a || tsi_rc_read(&a->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (a->rc < 0) rc_fail("drop of an array whose count is already negative", a);
   if (a->kind != TS_OBJ_ARRAY)
     rc_fail("drop of an array with a corrupt kind, probably already freed", a);
 #endif
-  if (--a->rc > 0) return;
+  if (!tsi_rc_release(&a->rc)) return;
+  // At one, because `array_free` and everything under it read the count the
+  // way a thread-local value carries it. A shared array reaches its last
+  // reference from below, which leaves a zero that means persistent.
+  a->rc = 1;
   array_free(a);
+}
+
+// Hand a value and everything it reaches to the threads.
+//
+// One way only, and once done it stays done: a value several threads have held
+// cannot be proved back into one thread's hands, and the alternative to that
+// proof is a wrong answer. So what it costs is that the thread that shared it
+// pays an atomic on every later count of it too, which is the price of the
+// value being readable from a parallel body at all.
+//
+// The walk is shallow by design and deep enough for what may cross. A string
+// has nothing under it. An array's elements are reached through the same
+// `eops->child` the cycle collector's traversal uses, so an array of strings
+// shares its strings and an array of numbers has nothing to share. A value
+// this cannot walk is refused where the program wrote it, in
+// `lower::parallel`, rather than half-shared here.
+void ts_share_str(TsString *s) {
+  if (s) tsi_rc_share(&s->rc);
+}
+
+void ts_share_array(TsArray *a) {
+  if (!a) return;
+  tsi_rc_share(&a->rc);
+  if (!a->eops || !a->eops->drop) return;
+  for (int64_t i = 0; i < a->len; i++) {
+    void *e = ts_load_ptr(a->data + i * a->elem_size);
+    if (!e) continue;
+    // A string's count is its first field and `child` says nothing about it:
+    // the collector never follows one, a string having no way to reach
+    // itself, so `ts_elem_str` is `TS_CHILD_NONE` and the walk that reads it
+    // skipped every element. `--tsan` is what said so, on a `parFor` reading
+    // an array of strings none of which had been handed over.
+    if (a->eops->any == TSI_ANY_STR) {
+      tsi_rc_share(&((TsString *)e)->rc);
+      continue;
+    }
+    TsCounted *c = tsi_child_of(e, a->eops->child);
+    if (c) tsi_rc_share(&c->rc);
+  }
 }
 
 // The blocks an array is made of, without touching the elements.

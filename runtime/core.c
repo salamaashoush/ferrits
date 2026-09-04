@@ -789,13 +789,20 @@ void *ts_alloc_raw(int64_t size, int32_t kind) {
 void ts_obj_dup(void *p) {
   if (!p) return;
   TsHeader *h = ts_header(p);
-  if (h->rc == TS_RC_PERSISTENT) return;
+  // Persistent first and the kind after, which is the order this always had
+  // and is not a detail: a value the emitter wrote into read-only memory
+  // carries a count of zero and a kind of its own, and asking about the kind
+  // before the count refused every one of them.
+  //
+  // The poisoned-block case is still caught. `--rc-check` fills a freed block
+  // with 0xDD, which is not zero, so it falls through to the kind check rather
+  // than into the count.
+  if (tsi_rc_read(&h->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (h->rc < 0) rc_fail("dup of an object whose count is already negative", p);
   if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN)
     rc_fail("dup of an object with a corrupt kind, probably already freed", p);
 #endif
-  h->rc++;
+  tsi_rc_dup(&h->rc);
 }
 
 /// Drops one reference and answers whether that was the last one. The fields a
@@ -804,13 +811,12 @@ void ts_obj_dup(void *p) {
 int32_t ts_obj_release(void *p) {
   if (!p) return 0;
   TsHeader *h = ts_header(p);
-  if (h->rc == TS_RC_PERSISTENT) return 0;
+  if (tsi_rc_read(&h->rc) == TS_RC_PERSISTENT) return 0;
 #ifdef TS_RC_CHECK
-  if (h->rc < 0) rc_fail("drop of an object whose count is already negative", p);
   if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN)
     rc_fail("drop of an object with a corrupt kind, probably already freed", p);
 #endif
-  return --h->rc == 0;
+  return tsi_rc_release(&h->rc);
 }
 
 void ts_free(void *p, int64_t size) {

@@ -107,6 +107,18 @@ let at = 0;
 for (let i = 0; i < N; i++) if (src[i]! % 2 === 1) odds[at++] = src[i]!;
 console.log("filter " + odds.length + " " + odds[0] + " " + odds[1] + " " + odds[odds.length - 1]);
 
+const words: string[] = [];
+for (let k = 0; k < 4; k++) words.push("word" + k + "-built");
+const mark = "." + "end";
+
+const lens = new Float64Array(N);
+for (let i = 0; i < N; i++) {
+  lens[i] = (words[i % 4] ?? "").length + mark.length;
+}
+let widths = 0;
+for (let i = 0; i < N; i++) widths += lens[i]!;
+console.log("shared " + widths + " " + words.join(",") + " " + mark);
+
 const left = new Float64Array(N);
 const right = new Float64Array(N);
 const ln = ((): number => {

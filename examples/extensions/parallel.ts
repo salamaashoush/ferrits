@@ -133,6 +133,27 @@ console.log("find " + parFindIndex(src, (x) => x > 4090) + " " + parFindIndex(sr
 const odds = parFilter(src, (x) => x % 2 === 1);
 console.log("filter " + odds.length + " " + odds[0] + " " + odds[1] + " " + odds[odds.length - 1]);
 
+// A body reading a counted module binding, which is the encoding's negative
+// half in use. A string's count is a plain increment by design, so several
+// slices touching one would lose an update; `parFor` hands the two bindings
+// below to the threads before it starts, and from then on every count of them
+// is atomic. It is one way only, and only the call site can do it: doing it
+// from inside the body would be the slices racing to write the same word.
+//
+// The strings are built rather than written out, because a literal lives in
+// read-only memory with a count of zero and is never counted at all.
+const words: string[] = [];
+for (let k = 0; k < 4; k++) words.push("word" + k + "-built");
+const mark = "." + "end";
+
+const lens = new Float64Array(N);
+parFor(0, N, (i) => {
+  lens[i] = (words[i % 4] ?? "").length + mark.length;
+});
+let widths = 0;
+for (let i = 0; i < N; i++) widths += lens[i]!;
+console.log("shared " + widths + " " + words.join(",") + " " + mark);
+
 // `join`, which is the fork-join primitive the three above could have been
 // written on. Its two bodies run at once and its answer is a pair of what they
 // answer, which a signature cannot spell and a rule over the arguments can.

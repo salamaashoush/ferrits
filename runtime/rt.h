@@ -25,6 +25,78 @@
 // write to one would fault.
 #define TS_RC_PERSISTENT 0
 
+// The two halves of that encoding, in one place.
+//
+// `rc <= 0` is the same single comparison `rc == TS_RC_PERSISTENT` was, so a
+// program that shares nothing pays *nothing at all* for the facility: the fast
+// path is the increment it always was and the extra test rides inside the one
+// that was already there. That is the whole reason the encoding has this shape
+// rather than a flag beside the count, and it is what
+// `benchmarks/run.sh` holds: not one line of it moved when the negative half
+// came into use.
+//
+// A shared count's magnitude is its number of references, so taking one is a
+// *decrement*. Relaxed on the way up, because nothing is published alongside
+// it; acquire-release on the way down, because whoever runs the free has to
+// see every write the other threads made through the value before they let go.
+// The *read* is a relaxed atomic and the thread-local *write* is plain, and
+// which is which is load-bearing rather than an oversight.
+//
+// Neither costs anything: on every machine this targets a relaxed load is the
+// same `mov` a plain one is, with no fence and no lock prefix.
+//
+// The read has to be atomic because it races with another thread's atomic
+// write to a value that has been shared. `--tsan` reported exactly that, four
+// times, on the first program to share anything, and the report is right.
+//
+// The thread-local write has to stay plain because that is the bug this whole
+// design is trying not to have. Two threads incrementing a *thread-local*
+// count lose an update, and if that store were atomic too the report would go
+// away without the bug going away with it: a relaxed atomic increment from two
+// threads is a lost update that no sanitiser calls a race. Making it plain is
+// what keeps `--tsan` able to say so.
+// A count read for a test rather than for a change.
+//
+// Atomic for the reason the reads inside the two below are: a value that has
+// been shared is written atomically by other threads, and a plain read beside
+// that is a data race whatever the answer. Relaxed, so it is the same `mov`
+// either way, and LLVM merges it with the read that follows.
+static inline int32_t tsi_rc_read(const int32_t *rc) {
+  return __atomic_load_n(rc, __ATOMIC_RELAXED);
+}
+
+static inline void tsi_rc_dup(int32_t *rc) {
+  int32_t n = __atomic_load_n(rc, __ATOMIC_RELAXED);
+  if (n <= 0) {
+    if (n == TS_RC_PERSISTENT) return;
+    __atomic_fetch_sub(rc, 1, __ATOMIC_RELAXED);
+    return;
+  }
+  *rc = n + 1;
+}
+
+// Whether that was the last reference.
+static inline int32_t tsi_rc_release(int32_t *rc) {
+  int32_t n = __atomic_load_n(rc, __ATOMIC_RELAXED);
+  if (n <= 0) {
+    if (n == TS_RC_PERSISTENT) return 0;
+    return __atomic_fetch_add(rc, 1, __ATOMIC_ACQ_REL) == -1;
+  }
+  *rc = n - 1;
+  return n == 1;
+}
+
+// Make a value's count shared, if it is not already and is not persistent.
+//
+// One way only: nothing here ever makes a shared count thread-local again. A
+// value several threads have held cannot be proved back into one thread's
+// hands, and the alternative to that proof is a wrong answer.
+static inline void tsi_rc_share(int32_t *rc) {
+  int32_t n = __atomic_load_n(rc, __ATOMIC_RELAXED);
+  if (n <= 0) return;
+  __atomic_store_n(rc, -n, __ATOMIC_RELEASE);
+}
+
 // The `kind` word every counted object carries after its count. A block on the
 // free list is poisoned with 0xDD under `-DTS_RC_CHECK`, so a count that has
 // gone wrong shows up as a kind outside the range its type allows, at the drop

@@ -315,15 +315,15 @@ int64_t tsi_str_u16_at(TsString *s, int64_t byte) {
 __attribute__((noinline)) static void str_free(TsString *s);
 
 void ts_str_drop(TsString *s) {
-  if (!s || s->rc == TS_RC_PERSISTENT) return;
+  if (!s || tsi_rc_read(&s->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (s->rc < 0) rc_fail("drop of a string whose count is already negative", s);
   if (s->kind < TS_STR_FLAT || s->kind > TS_STR_BUILD)
     rc_fail("drop of a string with a corrupt kind, probably already freed", s);
 #endif
-  if (--s->rc > 0) return;
+  if (!tsi_rc_release(&s->rc)) return;
   // Handed back at one, because `str_free` takes it from one to zero the way
-  // every other entry into the walk does.
+  // every other entry into the walk does. A shared string reaches zero from
+  // below and is set to one here for the same reason.
   s->rc = 1;
   str_free(s);
 }
@@ -389,13 +389,12 @@ __attribute__((noinline)) static void str_free(TsString *s) {
 }
 
 void ts_str_dup(TsString *s) {
-  if (!s || s->rc == TS_RC_PERSISTENT) return;
+  if (!s || tsi_rc_read(&s->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (s->rc < 0) rc_fail("dup of a string whose count is already negative", s);
   if (s->kind < TS_STR_FLAT || s->kind > TS_STR_BUILD)
     rc_fail("dup of a string with a corrupt kind, probably already freed", s);
 #endif
-  s->rc++;
+  tsi_rc_dup(&s->rc);
 }
 
 // Every way a string is built records its UTF-16 length as it goes, a rope

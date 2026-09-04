@@ -94,6 +94,11 @@ function forked(): number {
   return a + b + n;
 }
 
+// Built rather than written out: a literal lives in read-only memory with a
+// count of zero and is never counted at all, so one would prove nothing.
+const words: string[] = [];
+for (let k = 0; k < 2; k++) words.push("w" + k + "-built");
+
 let sink = 0;
 for (let t = 0; t < TURNS; t++) {
   sink += inFunction(t % 3);
@@ -108,6 +113,15 @@ for (let t = 0; t < TURNS; t++) {
   sink += parAll(src, (x) => x > 0) ? 1 : 0;
   sink += parFindIndex(src, (x) => x > 8);
   sink += parFilter(src, (x) => x % 2 === 0).length;
+
+  // A counted binding handed to the threads. Sharing is one way, so the first
+  // turn does the store and every turn after it is a load and a branch; what
+  // would show here is a reference the shared path takes and does not give
+  // back, which is the half of the encoding that had never run.
+  parFor(0, N, (i) => {
+    out[i] = (words[i % 2] ?? "").length;
+  });
+  sink += out[1]!;
 
   const doubled = parMap(src, (x) => x * 2);
   sink += doubled[N - 1]!;

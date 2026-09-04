@@ -244,6 +244,10 @@ pub struct ParBody {
     pub file: crate::loader::FileId,
     pub span: Span,
     pub what: &'static str,
+    /// Module bindings the call site handed to the threads before it, whose
+    /// counts are the encoding's negative half from then on. The walk allows
+    /// these where it would otherwise refuse them.
+    pub shared: Vec<String>,
 }
 
 impl<'a> Builder<'a> {
@@ -344,14 +348,23 @@ impl<'a> Builder<'a> {
                     }
                     let Some(rv) = rv else { continue };
                     for g in read_globals(rv) {
+                        if root.shared.contains(&g) {
+                            continue;
+                        }
                         match globals.get(g.as_str()) {
                             Some((_, t)) if crossable(t) => {}
                             Some((n, t)) => {
+                                let advice = if shareable(t) {
+                                    "the call handing it over reads the body itself, which \
+                                     stops at a call, so read it in the body rather than \
+                                     through one"
+                                } else {
+                                    "read what the body needs out of it before the call"
+                                };
                                 return Some(format!(
                                     "`{what}`'s body reads `{n}`{}, a `{}`: using it takes a \
                                      reference, and the count is a plain increment, so two \
-                                     slices lose an update. Read what the body needs out of \
-                                     it before the call",
+                                     slices lose an update. {advice}",
                                     where_,
                                     self.a.show(t)
                                 ))
@@ -622,7 +635,14 @@ fn build<'a>(b: &mut Builder<'a>, cx: Cx<'a>, kind: Kind) -> R<(RValue, Ty, Repr
     // reaches a thread.
     // What the body touches is checked once every body in the program is
     // built, which is where a call into one can be followed. See `ParBody`.
-    b.par_bodies.push(ParBody { root: fname.clone(), file: b.file, span: cb_e.span(), what });
+    let shared = share_globals(b, &fname);
+    b.par_bodies.push(ParBody {
+        root: fname.clone(),
+        file: b.file,
+        span: cb_e.span(),
+        what,
+        shared,
+    });
     // The environment is alive for the whole call, so the body may read it
     // without a reference of its own. That promise is this lowering's to make
     // and nobody else's: the callback is written at the call, so the closure
@@ -1288,7 +1308,14 @@ fn half<'a>(
     sendable(b, &lam, cb_e.span(), what)?;
     let (crv, ct, cr) = b.expr(cb_e)?;
     let closure = b.materialise(crv, ct.clone(), cr);
-    b.par_bodies.push(ParBody { root: fname.clone(), file: b.file, span: cb_e.span(), what });
+    let shared = share_globals(b, &fname);
+    b.par_bodies.push(ParBody {
+        root: fname.clone(),
+        file: b.file,
+        span: cb_e.span(),
+        what,
+        shared,
+    });
     if let Some(lifted) = b.extra.iter_mut().find(|x| x.name.trim_start_matches('@') == fname) {
         lifted.env_borrowed = true;
     }
@@ -1635,11 +1662,13 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     sendable(b, &lam, cb_e.span(), "parFilter")?;
     let (crv, ct, cr) = b.expr(cb_e)?;
     let closure = b.materialise(crv, ct, cr);
+    let shared = share_globals(b, &fname);
     b.par_bodies.push(ParBody {
         root: fname.clone(),
         file: b.file,
         span: cb_e.span(),
         what: "parFilter",
+        shared,
     });
     if let Some(lifted) = b.extra.iter_mut().find(|x| x.name.trim_start_matches('@') == fname) {
         lifted.env_borrowed = true;
@@ -1871,4 +1900,67 @@ fn scatter_kernel<'a>(
     b.start(exit);
     b.terminate(Term::Return(None));
     Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+}
+
+/// Every module binding the body reads that the threads may be handed, handed
+/// over here and named so the walk allows it.
+///
+/// At the call and on the calling thread, which is the whole of why this is
+/// sound: sharing is one store, nothing else is running yet, and doing it from
+/// inside the body would be several slices racing to write the same word.
+/// Emitting it every time the call runs costs a load and a branch after the
+/// first, `tsi_rc_share` being a no-op on a count that is already shared.
+///
+/// The body itself and not what it calls. That walk needs the whole program
+/// and runs after every body is built, which is too late to emit anything.
+fn share_globals<'a>(b: &mut Builder<'a>, fname: &str) -> Vec<String> {
+    let Some(body) = b.extra.iter().find(|x| x.name.trim_start_matches('@') == fname) else {
+        return Vec::new();
+    };
+    let mut want: std::collections::BTreeSet<String> = Default::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let rv = match &st.kind {
+                StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+                _ => continue,
+            };
+            for g in read_globals(rv) {
+                want.insert(g);
+            }
+        }
+    }
+    let mine: Vec<(String, String, Ty, Repr)> = b
+        .globals
+        .values()
+        .filter(|(name, ty, _)| want.contains(name) && shareable(ty))
+        .map(|(name, ty, repr)| (name.clone(), name.clone(), ty.clone(), *repr))
+        .collect();
+    let mut done = Vec::new();
+    for (name, _, ty, repr) in mine {
+        let helper = match ty.inner() {
+            Ty::Str => "ts_share_str",
+            _ => "ts_share_array",
+        };
+        let v = b.into_temp(RValue::Load(Place::Global(name.clone())), ty, repr);
+        let call = b.rt_call(helper, vec![v], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(call));
+        done.push(name);
+    }
+    done
+}
+
+/// What may be handed to the threads: a value whose whole reach this can walk.
+///
+/// A string has nothing under it. An array's elements are reached through the
+/// same `eops->child` the cycle collector's traversal uses, so an array of
+/// strings shares its strings and an array of numbers has nothing to share. An
+/// array of anything deeper is refused where it is written rather than shared
+/// halfway, because what a half-shared value produces is the race this exists
+/// to remove.
+fn shareable(t: &Ty) -> bool {
+    match t.inner() {
+        Ty::Str => true,
+        Ty::Array(e) => matches!(e.inner(), Ty::Str | Ty::Num | Ty::Bool),
+        _ => false,
+    }
 }
