@@ -110,3 +110,18 @@ console.log("join  ", parts.map((p) => p.value).join(""));
 console.log("groups", parts.filter((p) => p.type === "group").length);
 console.log("print ", JSON.stringify(parts));
 console.log("print ", new Intl.ListFormat("en-US").formatToParts(["x", "y"]));
+
+// A part is named for the *style* that asked for it. ICU reports the `%` of a
+// percent unit under the same field a percent style writes, and node calls the
+// first `unit` and the second `percentSign`. So the two styles that produce
+// the same character produce two different part names, and the range members
+// answer the same way.
+for (const v of [0.5, 12.5, -3]) {
+  show("pctu  ", new Intl.NumberFormat("en-US", { style: "unit", unit: "percent" }).formatToParts(v));
+  show("pctu  ", new Intl.NumberFormat("de-DE", { style: "unit", unit: "percent", unitDisplay: "narrow" }).formatToParts(v));
+  show("pctu  ", new Intl.NumberFormat("en-US", { style: "unit", unit: "percent", unitDisplay: "long" }).formatToParts(v));
+  show("pcts  ", new Intl.NumberFormat("en-US", { style: "percent" }).formatToParts(v));
+  show("pcts  ", new Intl.NumberFormat("de-DE", { style: "percent" }).formatToParts(v));
+}
+console.log("rangeu", JSON.stringify(new Intl.NumberFormat("en-US", { style: "unit", unit: "percent" }).formatRangeToParts(1, 5)));
+console.log("ranges", JSON.stringify(new Intl.NumberFormat("en-US", { style: "percent" }).formatRangeToParts(0.01, 0.05)));

@@ -723,15 +723,23 @@ fn folded(v: usize) -> Operand {
 /// writes the boolean and not the string: `{ numeric: true }` is what the
 /// standard's examples say and `{ numeric: "true" }` is the locale keyword's
 /// spelling, which is a different option in a different place.
-fn flag<'a>(
+/// A boolean option whose written `false` is not the same as nothing written.
+///
+/// A collator's attributes are the locale's until something says otherwise:
+/// `th` ignores punctuation unasked, `da` puts uppercase first, and a `kn` or
+/// `kf` keyword on the tag sets one too. So the three states travel as -1, 0
+/// and 1, and the runtime turns the attribute *off* for a written `false`
+/// rather than leaving it where ICU had it. Folding the absence into `false`
+/// made `{ numeric: false }` on `de-u-kn-true` sort `a10` before `a9`.
+fn tristate<'a>(
     b: &mut Builder<'a>,
     opts: Option<&'a Expression<'a>>,
     key: &str,
     span: Span,
-) -> R<usize> {
+) -> R<f64> {
     match property(opts, key) {
-        None => Ok(0),
-        Some(Expression::BooleanLiteral(v)) => Ok(usize::from(v.value)),
+        None => Ok(-1.0),
+        Some(Expression::BooleanLiteral(v)) => Ok(f64::from(u8::from(v.value))),
         Some(_) => err(
             b.file,
             span,
@@ -757,23 +765,15 @@ pub fn collator_args<'a>(
     // for searching, and ICU's is `variant` either way, so writing it out is
     // what makes the two agree.
     let sensitivity = index(b, opts, "sensitivity", SENSITIVITY, 3, n.span)?;
-    // A written `false` is not the same as nothing written: `th` ignores
-    // punctuation without being asked, so the three states travel as -1, 0
-    // and 1 rather than as a boolean.
-    let ignore = match property(opts, "ignorePunctuation") {
+    // All three of these are the locale's own where the call wrote nothing, so
+    // the absence travels beside the values rather than folded into one of
+    // them.
+    let ignore = tristate(b, opts, "ignorePunctuation", n.span)?;
+    let numeric = tristate(b, opts, "numeric", n.span)?;
+    let case_first = match index_written(b, opts, "caseFirst", CASE_FIRST, n.span)? {
+        Some(at) => at as f64,
         None => -1.0,
-        Some(Expression::BooleanLiteral(v)) => f64::from(u8::from(v.value)),
-        Some(_) => {
-            return err(
-                b.file,
-                n.span,
-                "`ignorePunctuation` has to be written out as `true` or `false` at the \
-                 call here",
-            );
-        }
     };
-    let numeric = flag(b, opts, "numeric", n.span)?;
-    let case_first = index(b, opts, "caseFirst", CASE_FIRST, 0, n.span)?;
     let collation = match written(b, opts, "collation", n.span)? {
         Some(name) => Operand::Const(Const::Str(b.intern(&name))),
         None => Operand::Const(Const::Undef),
@@ -783,8 +783,8 @@ pub fn collator_args<'a>(
         folded(usage),
         folded(sensitivity),
         Operand::Const(Const::F64(ignore.to_bits())),
-        folded(numeric),
-        folded(case_first),
+        Operand::Const(Const::F64(numeric.to_bits())),
+        Operand::Const(Const::F64(case_first.to_bits())),
         collation,
     ])
 }
@@ -1564,9 +1564,22 @@ fn index<'a>(
     default: usize,
     span: Span,
 ) -> R<usize> {
-    let Some(text) = written(b, opts, key, span)? else { return Ok(default) };
+    Ok(index_written(b, opts, key, names, span)?.unwrap_or(default))
+}
+
+/// The same with the absence kept, for an option whose default is not one of
+/// the names: a collator's `caseFirst` is the locale's own until the call
+/// writes one, and `"false"` is a value it can write.
+fn index_written<'a>(
+    b: &mut Builder<'a>,
+    opts: Option<&'a Expression<'a>>,
+    key: &str,
+    names: &[&str],
+    span: Span,
+) -> R<Option<usize>> {
+    let Some(text) = written(b, opts, key, span)? else { return Ok(None) };
     match names.iter().position(|n| *n == text) {
-        Some(at) => Ok(at),
+        Some(at) => Ok(Some(at)),
         None => err(
             b.file,
             span,

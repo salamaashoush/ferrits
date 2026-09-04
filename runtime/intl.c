@@ -1513,7 +1513,7 @@ TsString *ts_intl_number_locale(TsNumberFormat *f, TsString *numbering) {
 /// which numbering system it uses, which calendar it prefers and which
 /// collation, and each is a resource walk or an enumeration. Node keeps the
 /// answers on the object; this keeps them per locale, which is the same work
-/// done once. Thirty-two entries per thread and none evicted.
+/// done once. Sixty-four entries per thread and none evicted.
 #define TSI_ANSWERS 64
 
 typedef struct {
@@ -1662,6 +1662,29 @@ static const char *tsi_number_field(int32_t field, double value) {
   }
 }
 
+/// The same where the style is `unit`, which renames one field.
+///
+/// `{ style: "unit", unit: "percent" }` writes the same `%` a percent style
+/// does and ICU reports it under the same field, but a part is named for the
+/// style that asked for it: node writes `unit` here and keeps `percentSign`
+/// for the style of that name. Nothing else moves, a measure unit already
+/// having a field of its own.
+static const char *tsi_number_field_unit(int32_t field, double value) {
+  if (field == UNUM_PERCENT_FIELD) return "unit";
+  return tsi_number_field(field, value);
+}
+
+/// Which of the two a format's parts are named by, which is the style the
+/// skeleton was built from. `unit/` is the stem that style writes and it is
+/// the first one, so this reads back what the compiler already decided rather
+/// than reading the option bag a second time.
+static const char *(*tsi_number_namer(TsNumberFormat *f))(int32_t, double) {
+  if (f->skeleton && strncmp(tsi_cstr(f->skeleton), "unit/", 5) == 0) {
+    return tsi_number_field_unit;
+  }
+  return tsi_number_field;
+}
+
 /// The range formatter, opened on the first `formatRange` and kept.
 ///
 /// ICU's own, over the same skeleton the plain formatter was built from: what
@@ -1807,7 +1830,7 @@ static void tsi_range_affixes(TsNumberFormat *f, const UFormattedValue *v,
       if (U_FAILURE(one)) break;
       if (a < at || b > at + width) continue;
       tsi_span(spans, begin + a - at, begin + b - at,
-               tsi_number_field(ucfpos_getField(inner, &one), side));
+               tsi_number_namer(f)(ucfpos_getField(inner, &one), side));
     }
     ucfpos_close(inner);
   }
@@ -1846,7 +1869,7 @@ TsArray *ts_intl_number_range_parts(TsNumberFormat *f, double from, double to,
     if (tsi_owner(&spans, begin) >= 0) continue;
     const char *side = tsi_range_source(v, begin);
     double which = strcmp(side, "endRange") == 0 ? to : from;
-    tsi_span(&spans, begin, end, tsi_number_field(ucfpos_getField(pos, &err), which));
+    tsi_span(&spans, begin, end, tsi_number_namer(f)(ucfpos_getField(pos, &err), which));
   }
   ucfpos_close(pos);
   TsiRangeSides sides;
@@ -1878,7 +1901,7 @@ TsArray *ts_intl_number_parts(TsNumberFormat *f, double value, const TsElemOps *
   unumf_formatDouble(f->fmt, value, f->result, &err);
   const UFormattedValue *v = unumf_resultAsValue(f->result, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
-  return tsi_value_parts(v, UFIELD_CATEGORY_NUMBER, tsi_number_field, value, ops);
+  return tsi_value_parts(v, UFIELD_CATEGORY_NUMBER, tsi_number_namer(f), value, ops);
 }
 
 /// `(1234.5).toLocaleString(locales, options)`, which is one construction and
@@ -2301,13 +2324,20 @@ TsCollator *ts_intl_collator_new(TsString *tag, double usage, double sensitivity
   }
   c->coll = ucol_open(id, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
-  if ((int)numeric) {
-    ucol_setAttribute(c->coll, UCOL_NUMERIC_COLLATION, UCOL_ON, &err);
+  // Written `false` is not the same as nothing written, here as below: a `kn`
+  // or `kf` keyword on the tag sets the attribute and `da` puts uppercase
+  // first without either, so an option that says otherwise has to turn it off
+  // rather than leave it alone. Both arrive as -1 for an option the call did
+  // not write.
+  if (numeric >= 0) {
+    ucol_setAttribute(c->coll, UCOL_NUMERIC_COLLATION,
+                      (int)numeric ? UCOL_ON : UCOL_OFF, &err);
   }
-  if ((int)case_first) {
-    ucol_setAttribute(c->coll, UCOL_CASE_FIRST,
-                      (int)case_first == 1 ? UCOL_UPPER_FIRST : UCOL_LOWER_FIRST,
-                      &err);
+  if (case_first >= 0) {
+    static const UColAttributeValue FIRST[3] = {
+      UCOL_OFF, UCOL_UPPER_FIRST, UCOL_LOWER_FIRST,
+    };
+    ucol_setAttribute(c->coll, UCOL_CASE_FIRST, FIRST[(int)case_first], &err);
   }
   // Sensitivity is ICU's strength, plus the one case the two libraries spell
   // differently: `case` is a tertiary comparison with the accents turned off,
@@ -2319,9 +2349,6 @@ TsCollator *ts_intl_collator_new(TsString *tag, double usage, double sensitivity
   if ((int)sensitivity == 2) {
     ucol_setAttribute(c->coll, UCOL_CASE_LEVEL, UCOL_ON, &err);
   }
-  // Written `false` is not the same as nothing written: `th` ignores
-  // punctuation without being asked, so a call that asked it not to has to
-  // turn the attribute off rather than leave it alone.
   if (ignore_punct >= 0) {
     ucol_setAttribute(c->coll, UCOL_ALTERNATE_HANDLING,
                       (int)ignore_punct ? UCOL_SHIFTED : UCOL_NON_IGNORABLE, &err);

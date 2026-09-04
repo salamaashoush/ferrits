@@ -1,3 +1,9 @@
+// tsc-diverges: TS2769 -- two option values `tsc` has not caught up with and
+// node takes. `{ collation: "bogus" }` is well-formed BCP-47 and no collation,
+// which the standard says to drop rather than refuse, and TypeScript types the
+// option as the set of names ICU has; and `roundingPriority` reaches
+// `PluralRules` in every engine, where `PluralRulesOptions` has no such key.
+//
 // `resolvedOptions`, the one member here whose *shape* the call decides.
 //
 // `{ style: "currency" }` answers three keys a decimal format does not have,
@@ -120,3 +126,31 @@ const opts = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD"
 console.log(opts.style, opts.currency, opts.maximumFractionDigits, opts.locale);
 console.log(Object.keys(opts).length);
 console.log(new Intl.Segmenter("en", { granularity: "sentence" }).resolvedOptions());
+
+// A written `false` is not the absence of an option. `da` puts uppercase first
+// without being asked and a `kn` or `kf` keyword on the tag sets the attribute
+// too, so a call that says otherwise has to turn it off rather than leave it
+// where ICU had it. It changes what `compare` answers and not only what is
+// reported, which is why both are printed. The receiver is a `const` bound to
+// the construction, a formatter arriving as a parameter having no options to
+// report.
+const knTag = new Intl.Collator("de-u-kn-true");
+console.log("kn tag ", knTag.resolvedOptions().numeric, knTag.compare("a10", "a9"));
+const knOff = new Intl.Collator("de-u-kn-true", { numeric: false });
+console.log("kn off ", knOff.resolvedOptions().numeric, knOff.compare("a10", "a9"));
+const knOn = new Intl.Collator("de-u-kn-false", { numeric: true });
+console.log("kn on  ", knOn.resolvedOptions().numeric, knOn.compare("a10", "a9"));
+const kfDa = new Intl.Collator("da-DK");
+console.log("kf da  ", kfDa.resolvedOptions().caseFirst, kfDa.compare("a", "A"));
+const kfOff = new Intl.Collator("da-DK", { caseFirst: "false" });
+console.log("kf off ", kfOff.resolvedOptions().caseFirst, kfOff.compare("a", "A"));
+const kfUp = new Intl.Collator("da-DK", { caseFirst: "upper" });
+console.log("kf up  ", kfUp.resolvedOptions().caseFirst, kfUp.compare("a", "A"));
+const kfLow = new Intl.Collator("da-DK", { caseFirst: "lower" });
+console.log("kf low ", kfLow.resolvedOptions().caseFirst, kfLow.compare("a", "A"));
+const kfTag = new Intl.Collator("de-u-kf-lower");
+console.log("kf tag ", kfTag.resolvedOptions().caseFirst, kfTag.compare("a", "A"));
+const kfBoth = new Intl.Collator("de-u-kf-lower", { caseFirst: "false" });
+console.log("kf both", kfBoth.resolvedOptions().caseFirst, kfBoth.compare("a", "A"));
+const kfUpTag = new Intl.Collator("da-u-kf-upper", { caseFirst: "false" });
+console.log("kf up t", kfUpTag.resolvedOptions().caseFirst, kfUpTag.compare("a", "A"));
