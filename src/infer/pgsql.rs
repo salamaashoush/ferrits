@@ -135,17 +135,16 @@ impl<'a> Infer<'a> {
         // Two keys and not one, because a schema is written in a dialect and
         // a `CREATE TABLE` in sqlite's fed to postgres's parser is a compile
         // error about a program that runs.
-        let file = self.graph.config.postgres_schema.clone();
-        let named = file.is_some();
-        if let Some(path) = file {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                // The whole file at once, so a statement is checked in the
-                // context of the ones before it and the offsets are the
-                // file's own. There is no source to map back to, so what a
-                // reader is shown is the path and postgres's own words.
-                if let Some(tree) = self.pg_parse_file(&path, &text) {
-                    self.pg_catalog.apply(&tree);
-                }
+        let files = self.graph.config.postgres_schema.clone();
+        let named = !files.is_empty();
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            // A whole file at once, so a statement is checked in the context
+            // of the ones before it and the offsets are that file's own. There
+            // is no program text to map back to, so what a reader is shown is
+            // the path and the line postgres pointed at.
+            if let Some(tree) = self.pg_parse_file(&path, &text) {
+                self.pg_catalog.apply(&tree);
             }
         }
         // Every statement parsed once, the syntax reported as it goes, and

@@ -138,12 +138,19 @@ impl<'a> Infer<'a> {
         // exists`, which this pass reports as the program's own error. That is
         // a compile error about a program that runs, which is what every
         // drop-out in this file exists to avoid.
-        let schema = self
+        // Every file the key named, in the order it named them, which for a
+        // directory is name order. Each is applied on its own so that a
+        // message points at the file it is about rather than at an offset
+        // into a concatenation.
+        let schema: Vec<(std::path::PathBuf, String)> = self
             .graph
             .config
             .sqlite_schema
             .clone()
-            .and_then(|p| std::fs::read_to_string(&p).ok().map(|text| (p, text)));
+            .into_iter()
+            .filter_map(|p| std::fs::read_to_string(&p).ok().map(|text| (p, text)))
+            .collect();
+        let schema = if schema.is_empty() { None } else { Some(schema) };
         for (sym, path) in &found.opened {
             if found.replaced.contains(sym) {
                 continue;
@@ -154,13 +161,19 @@ impl<'a> Infer<'a> {
                 // `CREATE TABLE` this pass cannot see cannot make the
                 // catalogue wrong when the catalogue is not built from the
                 // source.
-                Some((at, text)) => {
+                Some(files) => {
                     let Some(mut s) = sqlcheck::Session::open() else { continue };
-                    if let Err(e) = s.apply(text) {
-                        self.schema_file_error(&at.clone(), &e);
-                        continue;
+                    let mut ok = true;
+                    for (at, text) in files {
+                        if let Err(e) = s.apply(text) {
+                            self.schema_file_error(&at.clone(), &e);
+                            ok = false;
+                            break;
+                        }
                     }
-                    dbs.insert(*sym, s);
+                    if ok {
+                        dbs.insert(*sym, s);
+                    }
                 }
                 // The schema is the program's own only where the program makes
                 // the database. A file on disk may hold tables no `CREATE`

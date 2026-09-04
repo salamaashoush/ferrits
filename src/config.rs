@@ -34,16 +34,16 @@ use std::path::{Path, PathBuf};
 /// What a `tsllvm.toml` said.
 #[derive(Default, Clone, Debug)]
 pub struct Config {
-    /// The schema to check `node:sqlite` statements against, resolved against
-    /// the file that named it.
-    pub sqlite_schema: Option<PathBuf>,
+    /// The schema to check `node:sqlite` statements against, in the order it
+    /// is applied, resolved against the file that named it.
+    pub sqlite_schema: Vec<PathBuf>,
     /// The same for postgres.
     ///
     /// Two keys and not one, because a schema is written in a dialect: a
     /// `CREATE TABLE` in sqlite's fed to postgres's parser is a compile error
     /// about a program that runs, which is the one failure this whole area
     /// takes the most care to avoid.
-    pub postgres_schema: Option<PathBuf>,
+    pub postgres_schema: Vec<PathBuf>,
 }
 
 /// Every key this file may hold, by section, which is what makes a
@@ -101,28 +101,93 @@ impl Config {
                     ));
                     continue;
                 }
-                let Some(text) = value.as_str() else {
-                    errs.push(format!("{name}: `{section}.{key}` is a path, written as a string"));
-                    continue;
+                let written = match value.as_str() {
+                    Some(one) => vec![one.to_string()],
+                    None => match value.as_array() {
+                        Some(many) => {
+                            let mut list = Vec::with_capacity(many.len());
+                            for v in many {
+                                let Some(one) = v.as_str() else {
+                                    errs.push(format!(
+                                        "{name}: every entry of `{section}.{key}` is a path, \
+                                         written as a string"
+                                    ));
+                                    continue;
+                                };
+                                list.push(one.to_string());
+                            }
+                            list
+                        }
+                        None => {
+                            errs.push(format!(
+                                "{name}: `{section}.{key}` is a path, or a list of them in the \
+                                 order they are applied"
+                            ));
+                            continue;
+                        }
+                    },
                 };
-                // Relative to the file that named it, which is the only
-                // reading that survives the file moving.
-                let resolved = base.join(text);
-                if !resolved.is_file() {
+                let mut paths = Vec::new();
+                for one in &written {
+                    // Relative to the file that named it, which is the only
+                    // reading that survives the file moving.
+                    let resolved = base.join(one);
+                    if resolved.is_file() {
+                        paths.push(resolved);
+                        continue;
+                    }
+                    if resolved.is_dir() {
+                        match sql_in(&resolved) {
+                            Ok(files) if files.is_empty() => errs.push(format!(
+                                "{name}: `{section}.{key}` names `{one}`, a directory with no \
+                                 `.sql` file in it"
+                            )),
+                            Ok(files) => paths.extend(files),
+                            Err(e) => errs.push(format!(
+                                "{name}: `{section}.{key}` names `{one}`, which could not be \
+                                 read: {e}"
+                            )),
+                        }
+                        continue;
+                    }
                     errs.push(format!(
-                        "{name}: `{section}.{key}` names `{text}`, which is not a file"
+                        "{name}: `{section}.{key}` names `{one}`, which is neither a file nor \
+                         a directory"
                     ));
-                    continue;
                 }
                 match key.as_str() {
-                    "sqlite" => out.sqlite_schema = Some(resolved),
-                    "postgres" => out.postgres_schema = Some(resolved),
+                    "sqlite" => out.sqlite_schema = paths,
+                    "postgres" => out.postgres_schema = paths,
                     _ => {}
                 }
             }
         }
         (out, errs)
     }
+}
+
+/// Every `.sql` directly in a directory, in name order.
+///
+/// **In name order, and every one of them.** A directory of migrations is what
+/// this is for and it is the one place here that reads a convention rather
+/// than a path, so the convention is stated rather than guessed: the files are
+/// applied in the order their names sort in, and a `down` migration beside its
+/// `up` is a file this will apply. A project with reversible migrations names
+/// the `up` directory, or writes the list out, which is what the array form is
+/// for.
+///
+/// It does not recurse. A directory of directories is a layout this would be
+/// guessing at.
+fn sql_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let path = e?.path();
+        if path.is_file() && path.extension().and_then(|x| x.to_str()) == Some("sql") {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 fn known() -> String {

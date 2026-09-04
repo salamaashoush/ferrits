@@ -796,7 +796,9 @@ program is checked against.** `src/config.rs` is the reader,
 `examples/sql/refused/badconfig/` is what pins a misspelled key.
 
     [sql]
-    postgres = "./schema.sql"
+    postgres = "./schema.sql"                        # one file
+    postgres = ["./001.sql", "./002.sql"]            # several, in this order
+    postgres = "./migrations"                        # every `.sql` in it
 
 That is the line that matters most in this whole area, because a postgres
 program *normally* has no `CREATE TABLE` in it at all: the server is older than
@@ -836,6 +838,19 @@ being moved.
 **Every key is named in `KEYS`**, so a misspelling is an error naming it and
 what it takes instead. A config that decides whether a program's SQL is checked
 at all is the last place to accept a key and quietly ignore it.
+
+**A directory is every `.sql` directly in it, in name order**, which is what a
+migrations directory is, and it is the one place here that reads a convention
+rather than a path. So the convention is stated rather than guessed: the files
+go in as their names sort, it does not recurse, and **a `down` migration beside
+its `up` is a file this applies**. A project with reversible migrations names
+the `up` directory or writes the list out, which is what the array form is for.
+Each file is applied on its own, so a message points at the file it is about
+rather than at an offset into a concatenation.
+
+That is the whole of what this compiler knows about migrations, and it is the
+half worth having: nothing here runs one. Applying them is a package manager's
+job or a migration tool's, and reading them is what makes a query typed.
 
 ### Naming one makes it the schema, and the two are never merged
 
