@@ -2063,7 +2063,10 @@ impl<'a> Infer<'a> {
         // string: the static strings are the statement and the substitutions
         // are the values, so neither can be mistaken for the other and the
         // whole query is a constant the compiler has.
-        if self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner) == Some(&Ty::Sql) {
+        if matches!(
+            self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner),
+            Some(Ty::Sql | Ty::SqlConn)
+        ) {
             return self.tc_sql_template(t);
         }
         let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {
@@ -2140,6 +2143,35 @@ impl<'a> Infer<'a> {
             frags.push(self.tc_sql_frag(e, quasis.get(i).map_or("", String::as_str)));
         }
         let sql = crate::api::pg::template_sql(&quasis, &frags);
+        // Held against postgres's own parser here rather than in
+        // `src/infer/pgsql.rs`, and it has to be here: a query's text is
+        // `$1` where the program wrote `${x}` and `(a, b) VALUES ($1, $2)`
+        // where it wrote `${sql(o)}`, so the statement does not exist until
+        // the substitutions have been typed. What the reader is shown is the
+        // whole template, the mapping from postgres's cursor back into the
+        // source being one a substitution breaks.
+        // Each quasi's own source, so postgres's cursor lands on the word it
+        // is about rather than on the whole query: `$1` is not text the
+        // program wrote, so the statement maps back one piece at a time.
+        let offsets = crate::api::pg::template_offsets(&quasis, &frags);
+        let parts: Vec<(usize, u32)> = offsets
+            .into_iter()
+            .zip(t.quasi.quasis.iter().map(|q| q.span.start))
+            .collect();
+        let file = self.file;
+        // The binder runs here as well as in `src/infer/pgsql.rs`, because a
+        // query is the one statement whose text does not exist until its
+        // substitutions have been typed. The catalogue it resolves against was
+        // built before the typecheck, so it is the same one every `prepare`
+        // saw.
+        let bound = self
+            .pg_parse(file, &sql, t.span, &parts)
+            .and_then(|tree| self.pg_resolve(file, &tree, t.span, &parts));
+        if let Some(cols) = bound {
+            if let Some(row) = self.pg_row_of(&cols) {
+                return Ty::Array(Box::new(row));
+            }
+        }
         let cell = Ty::Sum(self.intern_sum(crate::api::pg::output_members()));
         let row = match crate::api::sqlite::result_columns(&sql) {
             Some(names) => {
@@ -2233,7 +2265,10 @@ impl<'a> Infer<'a> {
     ) -> Option<&'a Expression<'a>> {
         let Expression::CallExpression(c) = e.without_parentheses() else { return None };
         let Expression::Identifier(id) = &c.callee else { return None };
-        if self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner) != Some(&Ty::Sql) {
+        if !matches!(
+            self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner),
+            Some(Ty::Sql | Ty::SqlConn)
+        ) {
             return None;
         }
         c.arguments.first().and_then(|a| a.as_expression())
@@ -2781,7 +2816,12 @@ impl<'a> Infer<'a> {
         // sense that the table cannot have it: a name the table already has is
         // not registered as an extension at all.
         if let Some(key) = self.ext_property_for(&obj, prop, false) {
-            return self.a.fns.get(&key).map(|s| s.ret.clone()).unwrap_or(Ty::Error);
+            return self
+                .a
+                .fns
+                .get(&key)
+                .map(super::extend::accessor_result)
+                .unwrap_or(Ty::Error);
         }
         if let Some(m) = crate::api::property_on(obj.inner(), prop) {
             if let Some(why) = m.lower.unbuilt(m.surface, m.name) {

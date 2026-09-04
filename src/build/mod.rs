@@ -188,6 +188,27 @@ enum FmtPiece {
     Slot(FmtKind),
 }
 
+/// What the body carrying one worker's module top level is called.
+///
+/// By the file rather than by the `new Worker` that names it: two of them
+/// naming the same file start the same entry point, which is one function and
+/// not two.
+pub fn worker_body_name(entry: crate::loader::FileId) -> String {
+    format!("worker.{entry}")
+}
+
+/// The second body a worker gets: what its module bodies bound, let go.
+///
+/// Separate from the first because of *when* it runs. A worker's top level
+/// registers listeners and returns; the loop it leaves behind is what does the
+/// work, and a binding cleared at the end of the body would be freed under the
+/// first callback that read it. So `runtime/worker.c` calls this one after the
+/// loop has drained, which is the moment the thread is over and nothing on it
+/// can read a global again.
+pub fn worker_end_name(entry: crate::loader::FileId) -> String {
+    format!("worker.{entry}.end")
+}
+
 pub struct Builder<'a> {
     a: &'a Analysis,
     graph: &'a Graph<'a>,
@@ -315,6 +336,22 @@ pub struct Builder<'a> {
     taken_globals: HashSet<String>,
     /// Globals a static field lives in, named by the class that declared it.
     static_globals: std::collections::BTreeMap<String, &'static str>,
+    /// The module globals that belong to a worker's own files, and how each
+    /// one is held.
+    ///
+    /// Shared-nothing means each worker thread has its own copy of the
+    /// bindings its module bodies write, so these are emitted `thread_local`
+    /// and a second worker on the same file gets a second `count`. Only the
+    /// files nothing but a worker reaches are in here: one an `import` also
+    /// reaches is the program's and is refused where the worker names it.
+    ///
+    /// The type and the representation are what a worker body clears them with
+    /// as it ends. A module global is never released in `main`, the process
+    /// being over; a worker's thread ends while the process runs, so one it
+    /// left holding a value would be a leak that grows with the number of
+    /// workers started. A `BTreeMap` because the order that clearing is
+    /// emitted in has to be the same on every build.
+    worker_globals: std::collections::BTreeMap<String, (Ty, Repr)>,
     /// The `JSON.stringify` being lowered writes the compact form, so a
     /// property's separator is decided here rather than by the writer. Set
     /// only where the spacing argument is one the checker settled.

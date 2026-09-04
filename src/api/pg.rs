@@ -34,6 +34,12 @@ pub fn output_members() -> Vec<Ty> {
 
 /// The row a statement answers, given the column list its text carries.
 pub fn row_of(r: &mut dyn Ret, sql: Option<&str>) -> Ty {
+    // What the binder resolved, where it could: names for a `SELECT *` and a
+    // join, and a cell of one member rather than five for every column whose
+    // type the program's own schema declared.
+    if let Some(row) = r.pg_row() {
+        return row;
+    }
     let cell = r.intern_sum(output_members());
     let Some(names) = sql.and_then(crate::api::sqlite::result_columns) else {
         return Ty::Dict(Box::new(cell));
@@ -169,6 +175,80 @@ pub fn template_sql(quasis: &[String], frags: &[Frag]) -> String {
     out
 }
 
+/// Where in the statement each quasi's own text begins.
+///
+/// The same walk `template_sql` makes, answering offsets rather than text, so
+/// the two cannot disagree about where a quasi landed. What reads it is the
+/// syntax check: postgres points at a character of the statement it was given,
+/// and a statement with `$1` in it where the program wrote `${x}` has no
+/// mapping back to the source unless the quasi that holds the character is
+/// known.
+pub fn template_offsets(quasis: &[String], frags: &[Frag]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(quasis.len());
+    let mut at = 0usize;
+    let mut n = 0usize;
+    for (i, q) in quasis.iter().enumerate() {
+        if i > 0 {
+            let before = at;
+            let _ = before;
+            at += substitution_len(&frags[i - 1], &mut n, quasis, i);
+        }
+        out.push(at);
+        at += q.len();
+    }
+    out
+}
+
+/// How many characters one substitution puts into the statement, and what it
+/// takes back off the text before it.
+///
+/// `IN` and `NOT IN` are the one place a fragment edits what the program
+/// wrote, so the length it contributes is negative in exactly that amount;
+/// this answers the net change to the offset of everything after it.
+fn substitution_len(f: &Frag, n: &mut usize, quasis: &[String], i: usize) -> usize {
+    let digits = |k: usize| k.to_string().len();
+    match f {
+        Frag::Bind => {
+            *n += 1;
+            1 + digits(*n)
+        }
+        Frag::Values(keys) => {
+            let mut len = 1 + keys.join(", ").len() + ") VALUES (".len() + 1;
+            for k in 0..keys.len() {
+                if k > 0 {
+                    len += 2;
+                }
+                *n += 1;
+                len += 1 + digits(*n);
+            }
+            len
+        }
+        Frag::Assign(keys) => {
+            let mut len = 0;
+            for (k, key) in keys.iter().enumerate() {
+                if k > 0 {
+                    len += 2;
+                }
+                *n += 1;
+                len += key.len() + " = $".len() + digits(*n);
+            }
+            len
+        }
+        // The `IN` the program wrote is taken back off, and so is the
+        // whitespace `trim_end` removed with it, so what this contributes is
+        // measured against the text that was there.
+        Frag::Any | Frag::NotAny => {
+            let before = &quasis[i - 1];
+            let kept = before.trim_end();
+            let cut = if matches!(f, Frag::NotAny) { "NOT IN".len() } else { "IN".len() };
+            let removed = before.len() - (kept.len() - cut);
+            *n += 1;
+            let op = if matches!(f, Frag::NotAny) { "<> ALL($" } else { "= ANY($" };
+            (op.len() + digits(*n) + 1).wrapping_sub(removed)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +290,48 @@ mod tests {
         );
     }
 
+    /// The offsets have to agree with the text, because a disagreement is a
+    /// syntax error pointed at the wrong character of the program's own
+    /// source. So this checks them the one way that cannot drift: every quasi
+    /// is where the offset says it is in the statement `template_sql` built.
+    #[test]
+    fn where_each_quasi_lands_in_the_statement() {
+        let cases: Vec<(Vec<String>, Vec<Frag>)> = vec![
+            (q(&["SELECT * FROM t WHERE id = ", " AND n = ", ""]), vec![Frag::Bind, Frag::Bind]),
+            (
+                q(&["INSERT INTO t ", " RETURNING id"]),
+                vec![Frag::Values(vec!["a".into(), "bb".into()])],
+            ),
+            (
+                q(&["UPDATE t SET ", " WHERE id = ", ""]),
+                vec![Frag::Assign(vec!["a".into(), "bb".into()]), Frag::Bind],
+            ),
+            (q(&["SELECT * FROM t WHERE id IN ", " ORDER BY id"]), vec![Frag::Any]),
+            (q(&["SELECT * FROM t WHERE id NOT IN ", " ORDER BY id"]), vec![Frag::NotAny]),
+        ];
+        for (quasis, frags) in cases {
+            let sql = template_sql(&quasis, &frags);
+            let offs = template_offsets(&quasis, &frags);
+            for (i, q) in quasis.iter().enumerate() {
+                let at = offs[i];
+                // The one place a fragment edits what the program wrote is
+                // the `IN` before it, so the quasi that precedes one is held
+                // to what survives rather than to what was written.
+                let mut want = q.trim_end();
+                match frags.get(i) {
+                    Some(Frag::NotAny) => want = want[..want.len() - "NOT IN".len()].trim_end(),
+                    Some(Frag::Any) => want = want[..want.len() - "IN".len()].trim_end(),
+                    _ => {}
+                }
+                assert!(
+                    sql.get(at..at + want.len()) == Some(want),
+                    "quasi {i} of `{sql}` is not at {at}: {:?}",
+                    sql.get(at..)
+                );
+            }
+        }
+    }
+
     #[test]
     fn which_word_the_text_ended_on() {
         assert_eq!(tail_keyword("UPDATE t SET "), "SET");
@@ -232,6 +354,55 @@ fn one_row(r: &mut dyn Ret) -> Result<Ty, String> {
 
 fn many_rows(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Array(Box::new(row_ty(r.recv()))))
+}
+
+/// What `values` answers: each row as a tuple, in the order the statement
+/// names its columns.
+///
+/// A tuple and not an array, which is the whole of what this member is for: an
+/// array would be one element type over every column, so a `SELECT id, name`
+/// would read back as `(number | string)[]` and every use of it would need
+/// narrowing. A tuple says which position is which type, so `row[0] + 1` and
+/// `row[1].toUpperCase()` are both ordinary.
+///
+/// bun spells this as a *mode*, `setReturnArrays`, and that is what
+/// `NEXT-POSTGRES.md` rejected and still rejects: what a statement answers is
+/// its type here, settled where it was prepared, and a call cannot change one
+/// a program is already compiled against. A member with its own result type
+/// changes nothing about the statement.
+fn values_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let row = row_ty(r.recv());
+    let Ty::Shape(idx) = row.inner() else {
+        // Written as one piece rather than with continuations, because a
+        // trailing backslash in a Rust string does not survive being edited
+        // through a heredoc: `NEXT-POSTGRES.md` records `runMany`'s refusal
+        // printing forty spaces in the middle of itself for exactly this,
+        // and this line did it again before it was read back.
+        return Err(concat!(
+            "`values` answers each row as a tuple, so it needs the column list: ",
+            "this statement's could not be read, and what it answers is the hash ",
+            "table `all` gives. A `SELECT` with its columns written out has one, ",
+            "and so does any statement resolved against a schema"
+        )
+        .to_string());
+    };
+    let idx = *idx;
+    // The layout's *enumeration* order, which is the order the statement names
+    // its columns; the field order is alphabetical so two literals written
+    // differently share one set of offsets. A tuple is positional, so it is
+    // the first of the two that it has to follow.
+    let keys = r.keys_of(idx);
+    let fields = r.fields_of(idx);
+    let parts: Vec<Ty> = keys
+        .iter()
+        .map(|k| {
+            fields.iter().find(|f| &f.name == k).map_or(Ty::Unknown, |f| f.ty.clone())
+        })
+        .collect();
+    if parts.is_empty() {
+        return Err("`values` needs a statement that answers columns".to_string());
+    }
+    Ok(Ty::Array(Box::new(Ty::Tuple(parts))))
 }
 
 /// What `run` answers, which is the count postgres puts in its
@@ -265,10 +436,17 @@ members! {
         // simple-query path would take several statements at once; this is the
         // extended one, so it is one statement and one round trip.
         fn exec(Str) -> Void = Lower::Custom(crate::build::lower::pg::exec);
+        // A `.sql` file run as a statement, which is bun's `sql.file` and is
+        // read *while compiling* rather than at run time. `src/build/lower/pg.rs`
+        // says why, and the short version is that a schema read at run time is
+        // a file that has to be deployed beside the binary and is checked by
+        // nobody.
+        fn file(Str) -> Void = Lower::Custom(crate::build::lower::pg::file);
         // The body inside a transaction, committed where it returns and
         // rolled back where it throws, which is bun's own shape. The callback
-        // takes the connection because bun's takes one; there is no pool yet,
-        // so it is this connection.
+        // takes one of the pool's connections and holds it for the whole body,
+        // because a transaction is several statements that have to reach the
+        // same session; that is the whole reason there are two types here.
         //
         // It answers nothing where bun's answers what the body answered. What
         // stops that is `ret_rule_on`'s own rule: a callback whose declared
@@ -277,8 +455,28 @@ members! {
         // its result imposed on the body. A transaction wants both halves, and
         // the parameter is the half worth having: without it `tx` is a
         // parameter nothing can infer.
-        fn begin((Fn(Sql) -> Void)) -> Void =
+        fn begin((Fn(SqlConn) -> Void)) -> Void =
             Lower::Custom(crate::build::lower::pg::begin);
+        // One connection out of the pool, held until the program gives it
+        // back. `begin` is the scoped form of the same thing and is the one to
+        // reach for: a connection reserved and never released stays out of the
+        // pool until the pool closes, there being no finaliser here that runs
+        // at a scope's end.
+        fn reserve() -> SqlConn = Lower::Rt("ts_pg_reserve", &[Recv]);
+        // `LISTEN`, and the half of it a client has to do: postgres sends a
+        // `NotificationResponse` down a session that asked for one, at any
+        // time and outside any answer, so what receives it is the loop rather
+        // than a query. One connection out of the pool carries every channel,
+        // which is what a session is for, and it is never one a query runs on.
+        //
+        // `NOTIFY` is an `exec` and needs nothing here.
+        //
+        // The channel is a value and not a literal, where `copy`'s table name
+        // has to be a literal: quoting an identifier is a total escape, so
+        // there is nothing a name could carry that would leave it.
+        fn listen(Str, (Fn(Str) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::pg::listen);
+        fn unlisten(Str) -> Void = Lower::Custom(crate::build::lower::pg::unlisten);
         // `COPY t (a, b) FROM STDIN`: the rows straight into the table's
         // pages, with no `Bind`, no plan and no round trip a row. The table
         // and the columns are written out at the call, because a `COPY`
@@ -286,6 +484,30 @@ members! {
         // put into the text.
         rest copy() -> _ from copied = Lower::Custom(crate::build::lower::pg::copy);
         fn close() -> Void = Lower::Rt("ts_pg_close", &[Recv]);
+    }
+
+    // The same surface on one connection the program is holding, which is what
+    // `reserve` answers and what a transaction body is handed. Every member
+    // here is the pool's under the same name and without the borrow: a query
+    // written on a connection runs on that connection, which is what a
+    // transaction needs and what `begin` exists to give it.
+    "SQLConnection.prototype" {
+        fn prepare(Str) -> _ from prepared =
+            Lower::Custom(crate::build::lower::pg::prepare);
+        fn exec(Str) -> Void = Lower::Custom(crate::build::lower::pg::exec);
+        fn file(Str) -> Void = Lower::Custom(crate::build::lower::pg::file);
+        rest copy() -> _ from copied = Lower::Custom(crate::build::lower::pg::copy);
+        // Declared and not built. A `BEGIN` inside a transaction is not a
+        // second transaction in postgres; what bun answers for one is a
+        // `SAVEPOINT` and a `ROLLBACK TO`, which is a different lowering from
+        // the one above and not this session's. Declared so that a program
+        // that writes it is told which member is missing rather than that a
+        // connection has no `begin`.
+        fn begin((Fn(SqlConn) -> Void)) -> Void = Lower::Todo;
+        // Back to the pool. A connection inside a `begin` is released by the
+        // lowering on both ways out, so this is `reserve`'s other half and not
+        // a transaction's.
+        fn release() -> Void = Lower::Rt("ts_pg_release", &[Recv]);
     }
 
     "SQLStatement.prototype" {
@@ -303,6 +525,12 @@ members! {
             Lower::Custom(crate::build::lower::pg::run_many);
         rest get() -> _ from one_row = Lower::Custom(crate::build::lower::pg::get);
         rest all() -> _ from many_rows = Lower::Custom(crate::build::lower::pg::all);
+        // The same rows read positionally: a tuple per row rather than a
+        // record, so a program that wants the columns and not their names
+        // pays for neither. bun writes this as a mode and that is what this
+        // surface will not have; `values_ty` says why.
+        rest values() -> _ from values_ty =
+            Lower::Custom(crate::build::lower::pg::values);
         fn close() -> Void = Lower::Rt("ts_pg_stmt_close", &[Recv]);
     }
 }

@@ -138,6 +138,10 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         let (file, at) = self.at?;
         self.inf.sql_row_ty(file, at)
     }
+    fn pg_row(&mut self) -> Option<Ty> {
+        let (file, at) = self.at?;
+        self.inf.pg_row_ty(file, at)
+    }
 }
 use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON, UNDEFINED_JSON};
 
@@ -1170,6 +1174,42 @@ impl<'a> Infer<'a> {
     /// length computed from something is as ordinary as one written down, and
     /// what has to be at the call site is the object, so that the set of
     /// fields is known.
+    /// The same again, for options whose value is a type other than a number.
+    fn check_options(
+        &mut self,
+        e: &'a Expression<'a>,
+        allowed: &[&str],
+        what: &str,
+        want: &Ty,
+    ) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                format!("`{what}` options have to be written out here, as `{{ {} }}`", allowed[0]),
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), format!("`{what}` options take no spread"));
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), format!("`{what}` options take a plain name"));
+                continue;
+            };
+            if !allowed.contains(&name.as_ref()) {
+                self.err(
+                    e.span(),
+                    format!("`{what}` has no `{name}` option; it takes {}", allowed.join(" and ")),
+                );
+                continue;
+            }
+            let got = self.tc_expr(&p.value, Some(want));
+            self.check_assign(p.value.span(), &got, want);
+        }
+    }
+
     fn check_num_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
         let Expression::ObjectExpression(o) = e else {
             self.err(
@@ -1447,6 +1487,52 @@ impl<'a> Infer<'a> {
     }
 
     /// What `new WASI` accepts, which is node's option list and no more.
+    /// A module binding a worker would be sharing with the thread that started
+    /// it, named, or nothing where the worker's files are its own.
+    ///
+    /// The rule is about start-up rather than about the worker: a file only a
+    /// worker reaches runs its top level on the worker's thread and its
+    /// bindings are that thread's, which `Builder::worker_globals` is what
+    /// makes true. A file this program *also* imports ran at start-up, on the
+    /// main thread, and its bindings are one set of globals two threads would
+    /// then be reading and writing. That is the data race the whole-program
+    /// sharing analysis exists to find and it has to be a compile error, so a
+    /// worker reaching one is refused by the binding's own name.
+    ///
+    /// A shared file with no module binding at all is not one. Its functions
+    /// and classes are code, which both threads may run, and nothing about
+    /// running the same instructions twice is a race.
+    fn worker_reaches_shared(&self, entry: crate::loader::FileId) -> Option<String> {
+        let mut seen: std::collections::BTreeSet<crate::loader::FileId> = Default::default();
+        let mut stack = vec![entry];
+        seen.insert(entry);
+        while let Some(id) = stack.pop() {
+            if !self.graph.worker_only.contains(&id) && !self.graph.unit(id).declaration {
+                let body = &self.graph.unit(id).program.body;
+                for stmt in crate::loader::top_level(body) {
+                    let Some(Statement::VariableDeclaration(decl)) = stmt.as_stmt() else {
+                        continue;
+                    };
+                    let Some(d) = decl.declarations.first() else { continue };
+                    let BindingPattern::BindingIdentifier(name) = &d.id else { continue };
+                    return Some(format!(
+                        "this worker reads `{}`, which is imported by this program too, so \
+                         `{}` in it is one binding on two threads; a worker's files are \
+                         the ones nothing but `new Worker` reaches",
+                        self.graph.unit(id).display(),
+                        name.name
+                    ));
+                }
+            }
+            for (_, dep) in &self.graph.unit(id).deps {
+                let crate::loader::Dep::File(f) = dep else { continue };
+                if seen.insert(*f) {
+                    stack.push(*f);
+                }
+            }
+        }
+        None
+    }
     fn tc_wasi_options(&mut self, n: &'a NewExpression<'a>) {
         let Some(opts) = n.arguments.first().and_then(|a| a.as_expression()) else {
             return;
@@ -1620,6 +1706,35 @@ impl<'a> Infer<'a> {
             }
             return Ty::ArrayBuffer;
         }
+        // `new SharedArrayBuffer(n)`. Fixed length, so there is no options bag
+        // and `growable` is the one option node has: what it would need is a
+        // list of views two threads walk while a third appends, which is a
+        // lock `runtime/arraybuffer.c` does not have.
+        if cname == "SharedArrayBuffer" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Num));
+                    if got.inner() != &Ty::Num {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new SharedArrayBuffer` takes a length; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new SharedArrayBuffer` needs a length"),
+            }
+            if n.arguments.len() > 1 {
+                self.err(
+                    n.span,
+                    "`new SharedArrayBuffer` takes a length and nothing else: `growable` is \
+                     declared and not built, and a shared buffer here is fixed",
+                );
+            }
+            return Ty::SharedArrayBuffer;
+        }
         // `new Array<T>(n)`, which is how a program asks for a payload of a
         // length instead of growing one a push at a time. `Canvas` in
         // `lib/tui/` is what wanted it: a braille grid is one allocation whose
@@ -1757,6 +1872,56 @@ impl<'a> Infer<'a> {
                 None => self.err(n.span, "`new Promise` needs an executor"),
             }
             return Ty::Promise(Box::new(t));
+        }
+        // `new Worker("./work.ts")`, which names an entry point this binary
+        // already has rather than a file something goes and loads.
+        //
+        // The loader resolved the specifier while it was walking imports, and
+        // it refused a computed one there: what is left to check here is what
+        // the file turned out to be. A file this program's own start-up also
+        // reaches has already run its top level on the main thread, so running
+        // it again on a worker's would be a second initialisation of one set of
+        // bindings, and a worker reading them would be reading what another
+        // thread writes. Both are refused by name.
+        if cname == "Worker" {
+            // A specifier the loader could not read is already reported there,
+            // which is where it had to be a literal for the file to be
+            // compiled at all. Saying it twice would be two errors for one
+            // mistake.
+            if let Some((spec, span, _)) = crate::loader::worker_arg_of(n) {
+                match self.graph.worker_entry(self.file, n) {
+                    Some(f) if !self.graph.worker_only.contains(&f) => self.err(
+                        span,
+                        format!(
+                            "`{spec}` is imported by this program as well as run as a \
+                             worker, so its top level has already run on this thread and \
+                             its bindings are shared with it; a worker's file is reached \
+                             by `new Worker` and nothing else"
+                        ),
+                    ),
+                    Some(f) => {
+                        if let Some(msg) = self.worker_reaches_shared(f) {
+                            self.err(span, msg);
+                        }
+                    }
+                    None => self.err(span, format!("`{spec}` is not a file")),
+                }
+            }
+            // `workerData`, which is the one thing a worker may be handed at
+            // birth. A `SharedArrayBuffer` and nothing else: it is the one
+            // value that crosses a thread without being copied, its bytes
+            // being what both threads are meant to read.
+            if let Some(opts) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_options(opts, &["workerData"], "new Worker", &Ty::SharedArrayBuffer);
+            }
+            if n.arguments.len() > 2 {
+                self.err(
+                    n.span,
+                    "`new Worker` takes the file and its options: `env`, `stdio`, `name`, \
+                     `resourceLimits` and the rest of node's are declared and not built",
+                );
+            }
+            return Ty::Worker;
         }
         if cname == "AbortController" {
             if !n.arguments.is_empty() {
@@ -2598,11 +2763,24 @@ impl<'a> Infer<'a> {
                 }
                 None => self.err(n.span, "`new SQL` needs a connection string to open"),
             }
-            if n.arguments.len() > 1 {
+            // `{ max: n }`, written at the call and read there.
+            //
+            // How many connections there may be decides a struct's size and
+            // one word of every plan, so it is a constant the compiler folds
+            // rather than a value it reads: what reaches the runtime is a
+            // number and never an object. Absent, it is one, which is exactly
+            // what a program had before there was a pool.
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                match crate::build::lower::pg::max_of(e) {
+                    Ok(_) => {}
+                    Err(m) => self.err(e.span(), m),
+                }
+            }
+            if n.arguments.len() > 2 {
                 self.err(
                     n.span,
                     format!(
-                        "`new SQL` takes a connection string and was given {}",
+                        "`new SQL` takes a connection string and options, and was given {}",
                         n.arguments.len()
                     ),
                 );
@@ -2869,7 +3047,7 @@ impl<'a> Infer<'a> {
                 Some(e) => {
                     let got = self.tc_expr(e, None);
                     match got.inner() {
-                        Ty::ArrayBuffer => {
+                        Ty::ArrayBuffer | Ty::SharedArrayBuffer => {
                             // The offset and the length, each optional and
                             // each meaning something different when left off:
                             // no offset is zero and no length is a view that
@@ -2914,7 +3092,7 @@ impl<'a> Infer<'a> {
                         _ => self.err(
                             e.span(),
                             format!(
-                                "`new {}` takes a length, an `ArrayBuffer` or a `number[]`; this is a {got}",
+                                "`new {}` takes a length, an `ArrayBuffer`, a `SharedArrayBuffer` or a `number[]`; this is a {got}",
                                 p.name()
                             ),
                         ),

@@ -68,6 +68,18 @@ pub struct Body {
     /// argv, hands them to the runtime, drains the event loop before it
     /// returns, and returns a status rather than nothing.
     pub is_entry: bool,
+    /// One worker's module top level, which is an entry point of this program
+    /// and not *the* entry point.
+    ///
+    /// Separate from `is_entry` because what that flag carries is `main`'s
+    /// shape and `main`'s prologue: `argc` and `argv`, an `i32` result, the
+    /// wasm instantiations, the addon registrations and the layouts the
+    /// runtime is handed before the first statement. All of that is the
+    /// program's and happens once, on the thread that starts it. What a worker
+    /// shares with it is only that nothing in the module names it, the caller
+    /// being `ts_worker_start` through a pointer, so it has to be a root of the
+    /// dead-code walk.
+    pub is_worker: bool,
     /// Where a call that is not inside any `try` unwinds to: one block per
     /// body, holding nothing but a `Resume`, created the first time something
     /// needs it. Whether it earns a landing pad is not knowable until `rc.rs`
@@ -93,6 +105,7 @@ impl Body {
             env_shape: None,
             coroutine: None,
             is_entry: false,
+            is_worker: false,
             fallback_pad: None,
         }
     }
@@ -1351,6 +1364,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         // counted type, so widening that predicate is the whole of what
         // building one of these later costs. None can be constructed yet.
         | Ty::ArrayBuffer
+        | Ty::SharedArrayBuffer
         | Ty::DataView
         | Ty::BigInt
         | Ty::Class(_)
@@ -1401,6 +1415,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Zlib
         | Ty::Database
         | Ty::Sql
+        | Ty::SqlConn
         | Ty::Library
         | Ty::Session
         | Ty::Statement(_)
@@ -1431,6 +1446,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Blob
         | Ty::Timeout
         | Ty::Immediate
+        | Ty::Worker
+        | Ty::MessagePort
         | Ty::Channel(_)
         | Ty::TracingChannel(_)
         | Ty::ReadableStream(_)

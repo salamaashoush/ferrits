@@ -412,9 +412,12 @@ impl<'a> Builder<'a> {
             let (rv, _, _) =
                 self.convert(RValue::Use(o.clone()), base.clone(), _or, &base, Repr::F64);
             let recv = self.materialise(rv, base.clone(), Repr::F64);
-            let rv =
-                self.user_call(sig.ll_name.clone(), vec![recv], sig.ret.clone(), sig.ret_repr);
-            return Ok((rv, sig.ret.clone(), sig.ret_repr));
+            // What the read is worth rather than what the body answers: an
+            // `async` getter's body answers a `T` and reading it gives a
+            // `Promise<T>`. The checker reads it through the same function.
+            let out = crate::infer::extend::accessor_result(&sig);
+            let rv = self.user_call(sig.ll_name.clone(), vec![recv], out.clone(), sig.ret_repr);
+            return Ok((rv, out, sig.ret_repr));
         }
         if let Some(m) = crate::api::property_on(&base, prop) {
             let what = (m.surface, m.name);
@@ -429,6 +432,24 @@ impl<'a> Builder<'a> {
                     let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
                     let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
                     return Ok(self.convert(rv, out, out_repr, &ty, repr));
+                }
+                // A property whose answer is settled while compiling, which
+                // `SharedArrayBuffer.growable` is: nothing here can make a
+                // growable one, so the read is the value. The receiver has
+                // already been evaluated, so a side effect in it still
+                // happens; what is dropped is only the load.
+                crate::api::Lower::Const(l) => {
+                    let out = (m.ret)(&base);
+                    let got =
+                        if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
+                    let c = self.lit(l);
+                    return Ok(self.convert(
+                        RValue::Use(Operand::Const(c)),
+                        out,
+                        got,
+                        &ty,
+                        repr,
+                    ));
                 }
                 // A property the compiler builds rather than reads, which
                 // `MessageEvent.data` is: the value comes out from under one

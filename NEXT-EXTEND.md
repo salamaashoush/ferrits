@@ -772,17 +772,43 @@ A *stored* property is still impossible and always will be: the layout is
 fixed. Swift's rule in its own words is a computed property and never a stored
 one, and that is now exactly the line here.
 
+### The optional property and the coroutine accessor, built
+
+Both were refused here with a reason, and both reasons were wrong. They are
+written out because the *shape* of being wrong is the useful part: each argued
+from a mechanism this compiler has rather than from what the program means.
+
+**An optional computed property.** The refusal said "whether the getter answers
+is not something a layout records here", which is true and beside the point: a
+computed property has no slot, so nothing ever asks a layout. `p?: T` is a fact
+about the type and `tsc` means by it what it means everywhere, `T | undefined`,
+which is what the getter answers and what narrowing then takes apart.
+`merge_global_optional.ts` reads `xs.last` as a `number | undefined` and
+`empty.last` as `undefined`.
+
+**An accessor that is a coroutine.** The refusal said "a property read is not a
+call a program can await", which had it backwards: reading the property *is*
+the call that makes the promise, and `await x.p` is how a program waits for one.
+The declaration says `Promise<T>`, the body answers a `T`, and it is the same
+`unwrap_async` a method's body goes through. A generator body is the same shape
+and works too.
+
+**The write half stays refused, and that one is about what an assignment is.**
+`x.p = v` is a statement and answers nothing, so a promise a setter made would
+have nowhere to go and nothing could wait for it.
+`merge_global_async_setter.ts` pins it.
+
+What the read of one is worth is not what its signature says, an `async`
+getter's body answering a `T` where the read gives a `Promise<T>`, so
+`extend::accessor_result` is the one function that says which and both the
+checker and the builder read it. Two answers there would be a value read at the
+wrong type.
+
 ### What a program still cannot add
 
 An augmentation that **adds an export**, and a namespace carrying a value. Both
 are refused because node and bun refuse them too, which makes them
 compatibility answers rather than gaps.
-
-An **optional** computed property. A property that is computed is a call, and
-whether the getter answers is not something a layout records.
-
-An **accessor that is a coroutine**, because a property read is not a call a
-program can await.
 
 One laxness rather than a refusal, and it goes the other way: `tsc` types
 `this` on `Number` as the wrapper object and this compiler has no wrapper type,
@@ -810,20 +836,34 @@ interface that module does not declare, is refused naming which.
 
 ## What is left, for whoever picks this up
 
-**Item 1's second schema source is what is left of it.** The program's own
-`CREATE TABLE` is built and is the only source: a `.sql` file named in
-`tsconfig.json` is the second, for a database the program does not create, and
-a `.db` on disk is read only where that key names one. `src/loader.rs::tsconfig_types`
-already opens that file and walks its `extends` chain, so it is a key rather
-than a mechanism, and `src/infer/sql.rs::apply_sql` is where a session would
-take its statements from instead.
+**Item 1's second schema source is built, and it is not in `tsconfig.json`.**
+`tsllvm.toml`, the first one at or above the entry, names it:
 
-The objection this paragraph used to carry does not survive being tried. It
-said the key's name needed deciding because `tsc` reports an unknown top-level
-key; measured, `tsc` 7.0.2 takes a `tsconfig.json` with a `"tsllvm": {
-"sqlSchema": "./schema.sql" }` beside `compilerOptions` and says nothing at
-all, exit 0. A namespaced top-level key is free, so what is left here is the
-reading and not a decision.
+    [sql]
+    sqlite = "./schema.sql"
+
+`src/config.rs` is the reader and `src/infer/sql.rs::apply_sql` is where a
+session takes its statements from. Naming one makes it the schema: the
+program's own `CREATE TABLE` is then setup code and is read past, and the two
+are never merged, because a schema file usually mirrors the setup code and
+merging them is `table t already exists` reported as the program's own error.
+
+It also changes which databases are checked at all. Without a file the schema
+is the program's own, so only `new DatabaseSync(":memory:")` with a name that
+never escapes qualifies; with one the schema does not come from the source, so
+a `CREATE TABLE` the pass cannot see cannot make the catalogue wrong and a
+database on disk is checked like any other. `deserialize` and `loadExtension`
+still take one out, both being the program saying the database is something
+else.
+
+**The measurement this paragraph used to carry was right and answered the wrong
+question.** It said a `"tsllvm"` key beside `compilerOptions` is free because
+`tsc` 7.0.2 takes one and exits 0, which says the key is *possible*. It was
+never ours. `CLAUDE.md`'s rule for module names is the same question one level
+up and answers it the other way, and JSON has no comments for a key whose
+reason matters more than its value. The `toml` crate cost nothing when that was
+measured, `aube` already bringing it, and costs six crates of 121 now that
+`aube` has gone. `NEXT-POSTGRES.md` has the rest of the decision.
 
 **The three shapes item 1 declines are each a sentence and none is a gap.** A
 database the program did not create, a connection whose name leaves
@@ -831,10 +871,12 @@ database the program did not create, a connection whose name leaves
 what it had before, which is names from the token walk where it can read them
 and node's record where it cannot.
 
-**Item 2 is built and three things about it are deliberate refusals**, each
-named where a program hits it: an optional computed property, an accessor that
-is a coroutine, and an augmentation that adds an export. The first two are
-gaps somebody could close; the third is node's answer and should stay.
+**Item 2 is built and one thing about it is a deliberate refusal**: an
+augmentation that adds an export, which is node's own answer and should stay.
+The two that were gaps are closed, an optional computed property and a
+coroutine accessor, and the section above says why both reasons for refusing
+them were wrong. A coroutine *setter* is refused and is not a gap: an
+assignment is a statement and has nowhere to put a promise.
 
 **One laxness in item 2 goes the other way.** `tsc` types `this` on `Number` as
 the wrapper object and this compiler has no wrapper type, so `this * 2` inside

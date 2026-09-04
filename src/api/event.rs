@@ -101,6 +101,18 @@ events! {
         change(Stats, Stats) = "ts_statwatcher_on_change";
     }
 
+    // A worker, from the thread that started it, and the port the worker's own
+    // file reaches back through. Two surfaces because the two ends hear
+    // different things: only the parent can be told the worker has gone.
+    args "Worker.prototype" {
+        message(Num) = "ts_worker_on_message";
+        exit(Num) = "ts_worker_on_exit";
+    }
+
+    args "MessagePort.prototype" {
+        message(Num) = "ts_port_on_message";
+    }
+
     args "Interface.prototype" {
         line(Str) = "ts_readline_on_line";
         close() = "ts_readline_on_close";
@@ -334,6 +346,7 @@ pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event, recv: &Ty) -> Ty
         // The checker has run, so a statement's row is settled and nothing an
         // event listener takes is one.
         fn sql_row(&mut self) -> Option<Ty> { None }
+        fn pg_row(&mut self) -> Option<Ty> { None }
         fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32 {
             // Not an interning at all: the checker made this shape and the id
             // it gave it is the one the value carries.

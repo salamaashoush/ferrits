@@ -272,6 +272,14 @@ pub trait Ret {
     /// was not written out, and each of those is answered by the token walk
     /// below exactly as it was before.
     fn sql_row(&mut self) -> Option<Ty>;
+    /// The same question for postgres, whose answer comes from a different
+    /// place: sqlite *prepared* the statement, so what it says is a database's
+    /// own; postgres has no embeddable form, so this is a walk over postgres's
+    /// parse tree against the `CREATE TABLE` the program's source carries.
+    /// `None` is a program that does not create the tables it queries, a
+    /// statement this binder does not read, or a text that was not written
+    /// out, and each keeps what it had.
+    fn pg_row(&mut self) -> Option<Ty>;
     /// What a `true` from the function at argument `n` proves about its first
     /// parameter, where that function declares a type predicate.
     ///
@@ -526,6 +534,8 @@ macro_rules! t {
     ($r:expr, Timeout) => { Ty::Timeout };
     ($r:expr, Signal) => { Ty::Signal };
     ($r:expr, Immediate) => { Ty::Immediate };
+    ($r:expr, Worker) => { Ty::Worker };
+    ($r:expr, MessagePort) => { Ty::MessagePort };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
@@ -553,6 +563,7 @@ macro_rules! t {
     ($r:expr, Zlib) => { Ty::Zlib };
     ($r:expr, Database) => { Ty::Database };
     ($r:expr, Sql) => { Ty::Sql };
+    ($r:expr, SqlConn) => { Ty::SqlConn };
     ($r:expr, Library) => { Ty::Library };
     ($r:expr, Session) => { Ty::Session };
     // The five statement counters node exposes, which are the ones
@@ -631,6 +642,7 @@ macro_rules! t {
     // The bytes themselves, with nothing said about how to read them, and the
     // view that says so one access at a time.
     ($r:expr, ArrayBuffer) => { Ty::ArrayBuffer };
+    ($r:expr, SharedArrayBuffer) => { Ty::SharedArrayBuffer };
     ($r:expr, DataView) => { Ty::DataView };
     // Node's `Buffer`, which is a `Uint8Array` at run time and a surface of
     // its own to the type checker.
@@ -781,6 +793,7 @@ use Lit::Undef as U;
 mod array;
 mod atomics;
 mod arraybuffer;
+mod sharedarraybuffer;
 mod wasi;
 mod wasm;
 mod assert;
@@ -867,6 +880,7 @@ static TABLES: &[&[Member]] = &[
     array::MEMBERS,
     atomics::MEMBERS,
     arraybuffer::MEMBERS,
+    sharedarraybuffer::MEMBERS,
     wasi::MEMBERS,
     wasm::MEMBERS,
     assert::MEMBERS,
@@ -1119,7 +1133,7 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     // `Session` is node's third and this declares its surface without building
     // it, so the name binds and every member of it refuses by name.
     ("sqlite", &["DatabaseSync", "Session", "StatementSync"]),
-    ("tsllvm:sql", &["SQL", "SQLStatement"]),
+    ("tsllvm:sql", &["SQL", "SQLConnection", "SQLStatement"]),
     ("readline/promises", &["Interface"]),
     ("string_decoder", &["StringDecoder"]),
     ("tls", &["SecureContext", "Server", "TLSSocket"]),
@@ -1153,6 +1167,12 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
         ],
     ),
     ("util", &["TextDecoder", "TextEncoder"]),
+    // `Worker` is the one with a constructor, and `MessagePort` is what
+    // `parentPort` answers rather than something a program makes. `MessageChannel`
+    // and `BroadcastChannel` are node's other two and are not here: neither has
+    // a surface behind it, so importing one is refused as a class this compiler
+    // has not built rather than as a name node does not export.
+    ("worker_threads", &["MessagePort", "Worker"]),
     ("wasi", &["WASI"]),
     ("ws", &["WebSocket", "WebSocketServer"]),
 ];

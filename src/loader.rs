@@ -160,6 +160,26 @@ pub struct Unit<'a> {
     /// only when called. node and `tsc` accept both and this refused the
     /// second.
     pub body_deps: HashSet<String>,
+    /// Which of those a `new Worker(...)` named rather than an `import`, from
+    /// what the source wrote to what it resolves as.
+    ///
+    /// A worker's file is compiled like any other and its top level does not
+    /// run like any other: it is the second thread's first statement rather
+    /// than part of this program's start-up. So the specifier is in `deps` and
+    /// in `value_deps`, because the code half has to be loaded and its types
+    /// collected, and it is not in `body_deps`, because nothing in it runs
+    /// before the file that names it.
+    ///
+    /// Two keys because node has two rules and this compiler keeps both.
+    /// `new Worker("./w.ts")` is relative to the *working directory*, which is
+    /// node's documented rule and is why the value is an absolute path
+    /// computed where the specifier was read: there is no working directory
+    /// when the program runs, so the only place to apply node's rule is the
+    /// one the compiler is standing in.
+    /// `new Worker(new URL("./w.ts", import.meta.url))` is relative to the
+    /// file, which is node's other rule and the spelling its own documentation
+    /// recommends, and the value is then the literal unchanged.
+    pub worker_specs: HashMap<String, String>,
 }
 
 impl Unit<'_> {
@@ -211,12 +231,53 @@ pub struct Graph<'a> {
     pub wasm: Vec<crate::wasm::Instance>,
     /// Every `.node` addon it names, in the order their registration runs in.
     pub addons: Vec<Addon>,
+    /// The files whose top level is a *worker's* first statement rather than
+    /// this program's start-up.
+    ///
+    /// A file is one of these when nothing reaches it except a
+    /// `new Worker("...")`. Its module bindings are then per thread, because
+    /// the only threads that run them are the workers, and each of those wants
+    /// its own: shared-nothing is the whole shape, and a global two threads
+    /// write is exactly the data race a compile error is supposed to be.
+    ///
+    /// A file both an `import` and a `new Worker` reach is not one. It runs at
+    /// start-up like any other, its bindings are the program's, and a worker
+    /// reading them is refused where the worker names it.
+    pub worker_only: std::collections::BTreeSet<FileId>,
+    /// What `tsllvm.toml` said, if the program has one. Read here rather than
+    /// in `infer` because the loader is what has the entry's path, and the
+    /// file it names is one more thing a compilation depends on.
+    pub config: crate::config::Config,
     pub timing: Timing,
 }
 
 impl<'a> Graph<'a> {
     pub fn unit(&self, f: FileId) -> &Unit<'a> {
         &self.units[f as usize]
+    }
+
+    /// Every file a `new Worker(...)` names, once each and in a stable order.
+    pub fn worker_entries(&self) -> Vec<FileId> {
+        let mut out: std::collections::BTreeSet<FileId> = Default::default();
+        for u in &self.units {
+            for (spec, d) in &u.deps {
+                if let (true, Dep::File(f)) = (is_worker_key(u, spec), d) {
+                    out.insert(*f);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// The file the `new Worker(...)` written in `from` names.
+    pub fn worker_entry(&self, from: FileId, n: &NewExpression<'_>) -> Option<FileId> {
+        let u = self.unit(from);
+        let (lit, _, relative) = worker_arg_of(n)?;
+        let key = u.worker_specs.get(&worker_key(lit, relative))?;
+        u.deps.iter().find_map(|(s, d)| match d {
+            Dep::File(f) if s == key => Some(*f),
+            _ => None,
+        })
     }
 
     /// The source name of a symbol, found by whose numbering it falls in.
@@ -663,6 +724,59 @@ fn json_strings(o: &ObjectExpression<'_>, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// A package name rather than a path or a builtin, which is the only kind of
+/// specifier a package manager could do anything about.
+fn bare_specifier(spec: &str) -> bool {
+    !spec.starts_with('.')
+        && !spec.starts_with('/')
+        && !spec.contains(':')
+        && !spec.is_empty()
+}
+
+/// The nearest directory at or above this file with a `package.json`, which is
+/// the project a package manager would be run in.
+fn project_root(from: &Path) -> Option<PathBuf> {
+    let mut at = from.parent();
+    while let Some(d) = at {
+        if d.join("package.json").is_file() {
+            return Some(d.to_path_buf());
+        }
+        at = d.parent();
+    }
+    None
+}
+
+/// Which package manager made this `node_modules`, by the lockfile it left.
+///
+/// The lockfile rather than a preference, because a tree installed by one and
+/// topped up by another is a tree with two hoisting rules in it. With none,
+/// the first of them on `PATH`, which is what a project with no lockfile yet
+/// is about to have.
+fn package_manager(root: &Path) -> Option<(String, Option<&'static str>)> {
+    for (lock, pm) in [
+        ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("package-lock.json", "npm"),
+    ] {
+        if root.join(lock).is_file() {
+            return Some((pm.to_string(), Some(lock)));
+        }
+    }
+    for pm in ["bun", "pnpm", "npm"] {
+        if on_path(pm) {
+            return Some((pm.to_string(), None));
+        }
+    }
+    None
+}
+
+fn on_path(cmd: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|d| d.join(cmd).is_file())
+}
+
 /// The resolver, built once for a whole load.
 ///
 /// Once, because it carries a cache of what it has asked the filesystem, and a
@@ -799,19 +913,37 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         node_base: 1,
         sym_base: 0,
         timing: Timing::default(),
+        installed: false,
         resolver: code,
         dts,
         dts_roots: Vec::new(),
     };
 
     let entry = absolute(entry);
+    // What this compiler was told about the program, which is a file of this
+    // project's own rather than a key in `tsconfig.json`; `src/config.rs` says
+    // why. Read before the entry so that a config error is the first thing a
+    // program hears, and so that the graph carries it whichever way the load
+    // goes.
+    let (config, said) = crate::config::Config::find(&entry);
     // The global type packages before the entry, so that what they declare is
     // in scope for every file: `declare_types` files a global script's names
     // as it reads it, and the order a unit is added in is the order that runs.
     for t in tsconfig_types(&entry) {
         l.add(&t, None);
     }
-    if l.add(&entry, None).is_none() {
+    // Against the entry, at its first character, because a `tsllvm.toml` is not
+    // a unit and has no `FileId` of its own. The message carries the file and
+    // the key it is about, which is where a reader has to look anyway.
+    let entry_id = l.units.len() as FileId;
+    for msg in said {
+        l.errors.push(Error { file: entry_id, span: Span::new(0, 0), msg });
+    }
+    // The same file once it is a unit, which is where the walk for
+    // `worker_only` starts. `entry_id` above is what that id *will* be and is
+    // needed before the unit exists; this is the unit itself.
+    let entry_file = l.add(&entry, None);
+    if entry_file.is_none() {
         return (
             Graph {
                 units: l.units,
@@ -819,6 +951,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
+                worker_only: Default::default(),
+                config: crate::config::Config::default(),
                 timing: l.timing,
             },
             l.errors,
@@ -830,16 +964,18 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         let id = next as FileId;
         next += 1;
         let t = Instant::now();
-        let (mut specs, values, body) = {
+        let scan = {
             let u = &l.units[id as usize];
             specifiers(u.program, &u.semantic, id, &mut l.errors)
         };
+        let mut specs = scan.specs;
         {
             let u = &l.units[id as usize];
             specs.extend(references(u.program, u.source));
         }
-        l.units[id as usize].value_deps = values;
-        l.units[id as usize].body_deps = body;
+        l.units[id as usize].value_deps = scan.values;
+        l.units[id as usize].body_deps = scan.body;
+        l.units[id as usize].worker_specs = scan.workers;
         // The `lib/` modules this file reaches by naming a global rather than
         // by importing one. Each is added here rather than as a specifier
         // because it is not one: no program can write the key these are filed
@@ -879,7 +1015,22 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
             // `debug`'s under it, into a program that asked for two types.
             let type_only = l.units[id as usize].declaration
                 || !l.units[id as usize].value_deps.contains(&spec);
+            let worker = is_worker_key(&l.units[id as usize], &spec);
+            let before = l.errors.len();
             let dep = l.dep(&file, &spec, id, span, type_only);
+            // A bare `new Worker("./w.ts")` is relative to the working
+            // directory, which is node's rule, so compiling from a directory
+            // that is not the file's does not find it. Node fails the same way
+            // and at run time; this says which spelling does not care.
+            if worker && dep.is_none() && l.errors.len() > before {
+                if let Some(e) = l.errors.last_mut() {
+                    e.msg.push_str(
+                        ". A worker's file is relative to the working directory, which is \
+                         node's own rule; the `new URL(\"./w.ts\", import.meta.url)` \
+                         spelling is node's other one and is relative to the file"
+                    );
+                }
+            }
             if let Some(d) = dep {
                 l.units[id as usize].deps.push((spec, d));
             }
@@ -894,6 +1045,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
+                worker_only: Default::default(),
+                config: crate::config::Config::default(),
                 timing: l.timing,
             },
             l.errors,
@@ -902,14 +1055,17 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     let t = Instant::now();
     let sorted = order(&l.units);
     l.timing.order = t.elapsed();
+    let entry = entry_file.unwrap_or(0);
     match sorted {
         Ok((order, cycle)) => (
             Graph {
+                worker_only: worker_only(&l.units, entry),
                 units: l.units,
                 order,
                 cycle,
                 wasm: l.wasm,
                 addons: l.addons,
+                config,
                 timing: l.timing,
             },
             Vec::new(),
@@ -921,6 +1077,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
+                worker_only: Default::default(),
+                config,
                 timing: l.timing,
             },
             vec![e],
@@ -940,6 +1098,11 @@ struct Loader<'a> {
     node_base: usize,
     sym_base: usize,
     timing: Timing,
+    /// Whether the project's package manager has already been run for this
+    /// load. Once, whatever fails afterwards: a second install would answer
+    /// the same thing and a build that ran one per unresolved import would be
+    /// a build that ran twenty.
+    installed: bool,
     resolver: oxc_resolver::Resolver,
     /// The same resolver asking for the declaration half. See `dts_resolver`.
     dts: oxc_resolver::Resolver,
@@ -1029,6 +1192,20 @@ impl<'a> Loader<'a> {
         }
         self.timing.resolve += t.elapsed();
         self.timing.resolved += 1;
+        // A bare name that will not resolve is usually a dependency nobody
+        // has installed yet, which is a thing `cargo build` fixes for you and
+        // a compiler has no business making you do by hand. So the project's
+        // own package manager runs, once, and the resolution is asked again.
+        if resolved.is_err() && bare_specifier(spec) && self.install_once(file) {
+            let t = Instant::now();
+            resolved = self.resolver.resolve_file(file, spec);
+            if resolved.is_err() && declaration_file(file) {
+                if let Ok(r) = self.dts.resolve_dts(file, spec) {
+                    resolved = Ok(r);
+                }
+            }
+            self.timing.resolve += t.elapsed();
+        }
         let path = match resolved {
             Ok(r) => r.into_path_buf(),
             Err(e) => {
@@ -1505,6 +1682,7 @@ impl<'a> Loader<'a> {
             deps: Vec::new(),
             value_deps: HashSet::default(),
             body_deps: HashSet::default(),
+            worker_specs: HashMap::default(),
         });
         Some(id)
     }
@@ -1609,8 +1787,63 @@ impl<'a> Loader<'a> {
             deps: Vec::new(),
             value_deps: HashSet::default(),
             body_deps: HashSet::default(),
+            worker_specs: HashMap::default(),
         });
         Some(id)
+    }
+
+    /// The project's own package manager, run once, because a dependency the
+    /// program names and `node_modules` has not got is what one is for.
+    ///
+    /// **This installs nothing itself, and that is the whole design.**
+    /// Resolution, fetching, the store, the lockfile and the `node_modules`
+    /// layout are a package manager's job and there are good ones; a compiler
+    /// that grew its own would be a second one with a second lockfile. What is
+    /// here is the part `cargo build` does for you and this used to make you
+    /// do by hand: notice, run the thing, and carry on.
+    ///
+    /// It costs nothing when everything is installed, which is every build but
+    /// the first: it is reached only where a bare specifier has already failed
+    /// to resolve.
+    ///
+    /// Which manager is the project's own comes from its lockfile, because
+    /// that is the file that says which one made `node_modules` and mixing two
+    /// is how a tree ends up half-hoisted. With no lockfile, the first of them
+    /// on `PATH`.
+    fn install_once(&mut self, from: &Path) -> bool {
+        if self.installed {
+            return false;
+        }
+        self.installed = true;
+        let Some(root) = project_root(from) else { return false };
+        let Some((pm, lock)) = package_manager(&root) else { return false };
+        eprintln!(
+            "tsllvm: a dependency is not installed; running `{pm} install`{}",
+            match lock {
+                Some(l) => format!(" ({l} says this project is {pm}'s)"),
+                None => " (no lockfile, so this is the first on PATH)".to_string(),
+            }
+        );
+        let ran = std::process::Command::new(&pm)
+            .arg("install")
+            .current_dir(&root)
+            .status();
+        match ran {
+            Ok(st) if st.success() => {}
+            Ok(st) => {
+                eprintln!("tsllvm: `{pm} install` exited {}", st.code().unwrap_or(-1));
+                return false;
+            }
+            Err(e) => {
+                eprintln!("tsllvm: `{pm} install` could not be run: {e}");
+                return false;
+            }
+        }
+        // Both resolvers cached the tree as it was before the install, so a
+        // second question about the same path would answer the same absence.
+        self.resolver.clear_cache();
+        self.dts.clear_cache();
+        true
     }
 
     fn err(&mut self, file: FileId, span: Span, msg: String) {
@@ -1825,18 +2058,30 @@ fn globals_used(sem: &Semantic<'_>) -> Vec<&'static str> {
         .collect()
 }
 
+/// What one scan of a file found: every specifier it names, which of them it
+/// reaches for a value, which of them it reads while its own body runs, and
+/// which a `new Worker(...)` named.
+struct Scan {
+    specs: Vec<(String, Span)>,
+    values: HashSet<String>,
+    body: HashSet<String>,
+    workers: HashMap<String, String>,
+}
+
 fn specifiers<'a>(
     program: &'a Program<'a>,
     sem: &'a Semantic<'a>,
     file: FileId,
     errors: &mut Vec<Error>,
-) -> (Vec<(String, Span)>, HashSet<String>, HashSet<String>) {
+) -> Scan {
     let mut v = Specs {
         out: Vec::new(),
         values: HashSet::default(),
         eager: HashSet::default(),
         bound: Vec::new(),
         read: HashSet::default(),
+        workers: HashMap::default(),
+        worker_names: HashSet::default(),
         depth: 0,
         types: 0,
         sem,
@@ -1851,7 +2096,12 @@ fn specifiers<'a>(
         }
     }
     body.retain(|s| v.values.contains(s));
-    (v.out, v.values, body)
+    // A worker's file is not something this one waits for. Its top level is
+    // the other thread's first statement, so an ordering edge would be saying
+    // something that is not true, and a cycle through one is not a cycle.
+    let keys: HashSet<String> = v.workers.values().cloned().collect();
+    body.retain(|s| !keys.contains(s));
+    Scan { specs: v.out, values: v.values, body, workers: v.workers }
 }
 
 struct Specs<'a, 'e> {
@@ -1871,6 +2121,17 @@ struct Specs<'a, 'e> {
     bound: Vec<(String, Vec<String>)>,
     /// Every name read with no function between it and the module body.
     read: HashSet<String>,
+    /// The specifiers a `new Worker(...)` named, from what the source wrote to
+    /// what it resolves as. See `Unit::worker_specs`.
+    workers: HashMap<String, String>,
+    /// What this file calls the `Worker` it imported from
+    /// `node:worker_threads`, which is nearly always `Worker` and is whatever
+    /// an `as` renamed it to.
+    ///
+    /// Without this a program with a `Worker` class of its own would have the
+    /// argument of `new Worker("./x")` resolved and compiled as a second entry
+    /// point, which is a file loaded because a name collided.
+    worker_names: HashSet<String>,
     /// Functions between here and the top level. A name read inside one is
     /// read when that function is called, which is after every module body
     /// has run.
@@ -1963,8 +2224,39 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
                 }
             }
         }
+        // What this file calls the class whose constructor names a second
+        // entry point. `import { Worker as W }` binds it under `W`, and a
+        // program with a `Worker` of its own binds nothing here.
+        if matches!(spec.as_str(), "worker_threads" | "node:worker_threads") {
+            if let Some(specs) = &it.specifiers {
+                for s in specs {
+                    if let ImportDeclarationSpecifier::ImportSpecifier(s) = s {
+                        if s.imported.name() == "Worker" {
+                            self.worker_names.insert(s.local.name.to_string());
+                        }
+                    }
+                }
+            }
+        }
         self.out.push((spec, it.source.span));
     }
+
+    /// `new Worker("./work.ts")`, which names a file the way an import does.
+    ///
+    /// The specifier has to be a literal, and that is the same rule the rest
+    /// of this compiler follows: the file behind it is compiled into this
+    /// binary as an entry point of its own, so a name only the running program
+    /// knows has nothing to compile. A computed one is refused where it is
+    /// written.
+    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        if let Expression::Identifier(id) = &it.callee {
+            if self.worker_names.contains(id.name.as_str()) {
+                self.worker_arg(it);
+            }
+        }
+        walk::walk_new_expression(self, it);
+    }
+
 
     /// A name read with no function between it and the module body is read
     /// while that body runs. Everything else waits for a call, which is after
@@ -2068,6 +2360,58 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             }
         }
         walk::walk_call_expression(self, it);
+    }
+}
+
+impl<'a> Specs<'a, '_> {
+    /// The file `new Worker(...)` names, in either of the two spellings node
+    /// resolves.
+    ///
+    /// `new Worker("./w.ts")` is relative to the **working directory**, which
+    /// is node's documented rule for a bare specifier. There is no working
+    /// directory when the program runs, so node's rule is applied where the
+    /// compiler is standing instead: `tsllvm a/main.ts` and `node a/main.ts`
+    /// from the same shell resolve the same file, and so do the two run from
+    /// `a`. The oddity that two directories compile two programs is node's own
+    /// oddity, that two directories *run* two programs, moved to the only
+    /// place an ahead-of-time compiler has to put it.
+    ///
+    /// `new Worker(new URL("./w.ts", import.meta.url))` is relative to the
+    /// file, which is node's other rule and the spelling node's own
+    /// documentation recommends for a program that has to run from anywhere.
+    /// It is the one `examples/modules/worker` uses, and it is why that
+    /// example matches node and bun from any directory.
+    ///
+    /// Anything else is refused where it is written. The file behind the
+    /// specifier is compiled into this binary as an entry point of its own, so
+    /// a name only the running program knows has nothing to compile.
+    fn worker_arg(&mut self, it: &NewExpression<'a>) {
+        let Some((lit, span, relative)) = worker_arg_of(it) else {
+            let at = it.arguments.first().and_then(|a| a.as_expression());
+            self.errors.push(Error {
+                file: self.file,
+                span: at.map_or(it.span, |e| e.span()),
+                msg: "a worker's file is written as `\"./w.ts\"` or as \
+                      `new URL(\"./w.ts\", import.meta.url)`: it is compiled into this \
+                      binary as an entry point of its own, so a specifier the program \
+                      computes has nothing to compile"
+                    .into(),
+            });
+            return;
+        };
+        // Node's two rules, kept apart. The bare one is relative to the
+        // working directory, so it is resolved here, where the compiler's own
+        // is the only one there is; the `import.meta.url` one is relative to
+        // this file and is left as written, which is what every other
+        // specifier in this list already means.
+        let resolved = if relative {
+            lit.to_string()
+        } else {
+            absolute(Path::new(lit)).to_string_lossy().into_owned()
+        };
+        self.values.insert(resolved.clone());
+        self.workers.insert(worker_key(lit, relative), resolved.clone());
+        self.out.push((resolved, span));
     }
 }
 
@@ -2409,6 +2753,87 @@ fn walk_order(units: &[Unit<'_>], cut: &HashSet<(FileId, FileId)>) -> Result<Wal
 /// ordered by its code dependencies alone and lands before the declarations it
 /// names, which reads as `unknown type` on a package that is perfectly well
 /// typed.
+/// The files nothing reaches except a `new Worker(...)`.
+///
+/// Computed as the complement of what start-up can reach: a walk from the
+/// entry over every edge that is not a worker's leaves exactly the files whose
+/// top level runs on this program's own thread, and everything else is a
+/// worker's. Written this way round because the question is about what runs at
+/// start-up, and that is a property of the whole graph rather than of one
+/// edge: a file a worker names and an `import` also names runs at start-up
+/// like any other and is not in here.
+fn worker_only(units: &[Unit<'_>], entry: FileId) -> std::collections::BTreeSet<FileId> {
+    let mut seen: Vec<bool> = vec![false; units.len()];
+    let mut stack = vec![entry];
+    seen[entry as usize] = true;
+    while let Some(id) = stack.pop() {
+        for (spec, d) in &units[id as usize].deps {
+            if is_worker_key(&units[id as usize], spec) {
+                continue;
+            }
+            let (Dep::File(f) | Dep::Napi(_, f)) = d else { continue };
+            if !seen[*f as usize] {
+                seen[*f as usize] = true;
+                stack.push(*f);
+            }
+        }
+        if let Some(t) = units[id as usize].types {
+            if !seen[t as usize] {
+                seen[t as usize] = true;
+                stack.push(t);
+            }
+        }
+    }
+    (0..units.len() as FileId).filter(|f| !seen[*f as usize]).collect()
+}
+
+/// How `new Worker(...)` named its file: the literal, where the span is, and
+/// whether it is relative to this file rather than to the working directory.
+///
+/// One reader for the loader, the checker and the builder, so the three cannot
+/// disagree about which spelling this is or which file it resolved to.
+pub fn worker_arg_of<'a>(n: &'a NewExpression<'a>) -> Option<(&'a str, Span, bool)> {
+    match n.arguments.first().and_then(|a| a.as_expression())? {
+        Expression::StringLiteral(s) => Some((s.value.as_str(), s.span, false)),
+        Expression::NewExpression(u) if meta_url_relative(u) => {
+            let Some(Expression::StringLiteral(s)) = u.arguments.first().and_then(|a| a.as_expression())
+            else {
+                return None;
+            };
+            Some((s.value.as_str(), s.span, true))
+        }
+        _ => None,
+    }
+}
+
+/// What that pair is filed under in `Unit::worker_specs`.
+///
+/// The two spellings resolve differently, so one file writing both of the same
+/// string is two entries rather than one that has to pick. The separator is a
+/// NUL, which no specifier holds and nothing prints.
+pub fn worker_key(lit: &str, file_relative: bool) -> String {
+    if file_relative { format!("\0{lit}") } else { lit.to_string() }
+}
+
+/// Whether a `new URL(..., import.meta.url)` is what this expression is, which
+/// is node's spelling for a path relative to the file rather than to the
+/// working directory.
+fn meta_url_relative(u: &NewExpression<'_>) -> bool {
+    let Expression::Identifier(id) = &u.callee else { return false };
+    if id.name != "URL" || u.arguments.len() != 2 {
+        return false;
+    }
+    let Some(Expression::StaticMemberExpression(m)) = u.arguments[1].as_expression() else {
+        return false;
+    };
+    m.property.name == "url" && matches!(&m.object, Expression::ImportMeta(_))
+}
+
+/// Whether a resolved specifier of this file's is one a `new Worker` named.
+fn is_worker_key(u: &Unit<'_>, spec: &str) -> bool {
+    u.worker_specs.values().any(|k| k == spec)
+}
+
 fn deps_of(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {
     let u = &units[id as usize];
     let mut v: Vec<FileId> = Vec::new();

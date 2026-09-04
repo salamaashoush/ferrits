@@ -271,6 +271,45 @@ impl<'a> Builder<'a> {
         if self.a.classes.contains_key(&cname) {
             return self.new_class_expr(cname, n);
         }
+        // `new Worker("./work.ts")`, whose whole argument is resolved before
+        // the program runs: the specifier named a file, the file's module top
+        // level is a function this module already defines, and starting the
+        // worker is that function's address handed to a thread.
+        //
+        // There is no module resolution here, no parse and no bytecode, which
+        // is the entire reason a worker costs 0.036 ms rather than 15.3.
+        if cname == "Worker" {
+            let Some((lit, span, _)) = crate::loader::worker_arg_of(n) else {
+                return err(self.file, n.span, "`new Worker()` needs the file the worker runs");
+            };
+            let Some(entry) = self.graph.worker_entry(self.file, n) else {
+                return err(self.file, span, format!("`{lit}` is not a file"));
+            };
+            let name = crate::build::worker_body_name(entry);
+            let end = crate::build::worker_end_name(entry);
+            // `workerData`, or a null where the program sent nothing. The
+            // reference is handed over: `ts_worker_start` keeps it for the
+            // worker's life, so the buffer outlives the thread that reads it
+            // however the parent's own binding goes.
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let data = self
+                .option_as(opts, "workerData", &Ty::SharedArrayBuffer, Repr::F64, n.span)?
+                // A null pointer rather than this program's `null`, which is
+                // a singleton object: what the runtime asks is whether there
+                // is a buffer at all, and the singleton would answer yes.
+                .unwrap_or(Operand::Const(Const::Undef));
+            let rv = self.rt_call(
+                "ts_worker_start",
+                vec![
+                    Operand::Const(Const::FnRef(name)),
+                    Operand::Const(Const::FnRef(end)),
+                    data,
+                ],
+                Ty::Worker,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::Worker, Repr::F64));
+        }
         if cname == "AbortController" {
             let rv = self.rt_call_pure("ts_signal_new");
             self.used_rt.insert("ts_signal_new");
@@ -882,7 +921,18 @@ impl<'a> Builder<'a> {
                     return err(self.file, n.span, "`new SQL` needs a connection string to open")
                 }
             };
-            let rv = self.rt_call("ts_pg_connect", vec![url], Ty::Sql, Repr::F64);
+            // `{ max: n }`, folded to a constant here: how many connections
+            // there may be is what a program wrote and never what it computed,
+            // so the runtime is handed a number and no object at all.
+            let max = match n.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(e) => match crate::build::lower::pg::max_of(e) {
+                    Ok(v) => v,
+                    Err(m) => return err(self.file, e.span(), m),
+                },
+                None => 1.0,
+            };
+            let max = Operand::Const(Const::F64(max.to_bits()));
+            let rv = self.rt_call("ts_pg_pool_new", vec![url, max], Ty::Sql, Repr::F64);
             return Ok((rv, Ty::Sql, Repr::F64));
         }
         if cname == "DatabaseSync" {
@@ -1059,6 +1109,20 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, Ty::ArrayBuffer, Repr::F64));
         }
+        if cname == "SharedArrayBuffer" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "`new SharedArrayBuffer` needs a length");
+            };
+            let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+            let len = self.materialise(rv, t, r);
+            let rv = self.rt_call(
+                "ts_buffer_new_shared",
+                vec![len],
+                Ty::SharedArrayBuffer,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::SharedArrayBuffer, Repr::F64));
+        }
         // The same view a typed array is, with a one-byte element and no width
         // of its own: every access names one instead.
         if cname == "DataView" {
@@ -1107,7 +1171,8 @@ impl<'a> Builder<'a> {
             // Over a buffer it owns nothing and reads somebody else's bytes,
             // which is the other constructor entirely rather than a variation
             // on this one.
-            if self.node_ty_opt(e.node_id()).map(|t| t.inner().clone()) == Some(Ty::ArrayBuffer) {
+            let over = self.node_ty_opt(e.node_id()).map(|t| t.inner().clone());
+            if matches!(over, Some(Ty::ArrayBuffer) | Some(Ty::SharedArrayBuffer)) {
                 let (brv, bt, br) = self.expr(e)?;
                 let buf = self.materialise(brv, bt, br);
                 let zero = Operand::Const(Const::F64(0f64.to_bits()));

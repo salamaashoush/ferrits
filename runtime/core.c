@@ -69,6 +69,16 @@ void tsi_random_bytes(void *p, size_t n) {
 };
 
 #ifdef TS_STATS
+// Every counter is atomic, and relaxed is all any of them needs: each is a sum
+// nothing else is published alongside, and what is read is the total at exit
+// rather than a value some other write is ordered against.
+//
+// A worker allocates on its own thread through the same accounting, so a plain
+// increment here is a lost update and `live=` is then a number that means
+// nothing. It read 408 at five hundred turns and 344 at a thousand, which is
+// the leak check reporting a leak that runs backwards. Nothing outside
+// `--stats` pays for this: an ordinary build compiles the three below to
+// nothing at all.
 static struct {
   uint64_t allocs;
   uint64_t bytes;
@@ -80,15 +90,26 @@ static struct {
 } ts_stats;
 
 void tsi_stat_req_k(size_t n, enum TsAllocKind k) {
-  ts_stats.allocs++;
-  ts_stats.bytes += n;
-  ts_stats.live += n;
-  if (ts_stats.live > ts_stats.peak) ts_stats.peak = ts_stats.live;
-  ts_stats.k_allocs[k]++;
-  ts_stats.k_bytes[k] += n;
+  __atomic_fetch_add(&ts_stats.allocs, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&ts_stats.bytes, n, __ATOMIC_RELAXED);
+  uint64_t live = __atomic_add_fetch(&ts_stats.live, n, __ATOMIC_RELAXED);
+  // The high-water mark, which is the one counter a fetch-and-add cannot
+  // carry: it is a maximum rather than a sum, so it is a compare-exchange
+  // until this thread's reading is no longer the larger.
+  uint64_t peak = __atomic_load_n(&ts_stats.peak, __ATOMIC_RELAXED);
+  while (live > peak
+         && !__atomic_compare_exchange_n(&ts_stats.peak, &peak, live, 1,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+  }
+  __atomic_fetch_add(&ts_stats.k_allocs[k], 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&ts_stats.k_bytes[k], n, __ATOMIC_RELAXED);
 }
-void tsi_stat_reserve(size_t n) { ts_stats.reserved += n; }
-void tsi_stat_release(size_t n) { ts_stats.live -= n; }
+void tsi_stat_reserve(size_t n) {
+  __atomic_fetch_add(&ts_stats.reserved, n, __ATOMIC_RELAXED);
+}
+void tsi_stat_release(size_t n) {
+  __atomic_fetch_sub(&ts_stats.live, n, __ATOMIC_RELAXED);
+}
 
 static void ts_stats_dump(void) {
   fprintf(stderr,
@@ -157,8 +178,6 @@ void *tsi_xalloc_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
 // difference. Nothing here is touched until it is written, so the reservation
 // is address space rather than memory and the resident size is unchanged.
 #define TS_CHUNK (2u << 20)
-static char *bump_ptr = NULL;
-static size_t bump_left = 0;
 
 // One chunk from the OS, aligned so it can be a huge page.
 //
@@ -211,25 +230,98 @@ __attribute__((noinline, cold)) static char *bump_chunk(size_t bytes) {
 #else
 #define TS_SIZE_TAG 0
 #endif
-static void *ts_free_list[TS_NCLASS];
+
+// The chunk and the lists, per thread.
+//
+// A worker runs this program's own compiled code, so every `new` on a second
+// thread comes through here and two threads bumping one pointer is a torn
+// allocation with no lock to stop it.
+//
+// One struct rather than three thread-local variables, because what is per
+// thread is one thing: a thread's arena. The three fields are read together at
+// every allocation and retired together when the thread ends.
+//
+// What being per thread costs is the addressing mode. A `%fs:`-prefixed load
+// does not take the level-one cache's fast path, and `raw_alloc` does two or
+// three of them. Measured on `benchmarks/micro/await.ts` at twenty million
+// awaits, against the same binary with a file-scope arena and a file-scope
+// loop: 1,543 million cycles against 1,567, which is 1.6% for the pair, on
+// 1.2% *fewer* instructions. That is the price of there being a second thread
+// at all and it is charged to every program.
+//
+// `perf stat -e cycles` rather than a stopwatch, because three worktrees share
+// this machine: the cycle counts above span seven million across three runs
+// and the wall clock spans a fifth of the total.
+//
+// A block allocated on one thread and freed on another joins the freeing
+// thread's list, which is what a value moved across a port does. That is
+// correct because a chunk is never unmapped and the memory outlives every
+// thread in the process, and rare because the only values that cross are the
+// ones a `postMessage` hands over.
+typedef struct TsArena {
+  char *bump_ptr;
+  size_t bump_left;
+  void *free_list[TS_NCLASS];
+  // Only ever set while this arena is on the retired list below, which is to
+  // say while no thread is allocating from it.
+  struct TsArena *next;
+} TsArena;
+static _Thread_local TsArena arena;
+
+// Arenas whose thread has ended, waiting for one that has not started.
+//
+// A chunk cannot go back to the OS, so the only thing a finished worker's
+// arena can be is the next worker's. The list is short by construction, one
+// entry per thread that ended and has not been replaced, and it is touched
+// twice in a thread's life.
+static pthread_mutex_t retired_lock = PTHREAD_MUTEX_INITIALIZER;
+static TsArena *retired;
+
+void tsi_arena_retire(void) {
+  TsArena *a = &arena;
+  if (!a->bump_ptr) return;
+  TsArena *keep = malloc(sizeof *keep);
+  // Nothing is lost by giving up here: the chunk stays mapped and the blocks
+  // in it stay valid, which is the same state a thread that never retired
+  // would have left them in.
+  if (!keep) return;
+  *keep = *a;
+  memset(a, 0, sizeof *a);
+  pthread_mutex_lock(&retired_lock);
+  keep->next = retired;
+  retired = keep;
+  pthread_mutex_unlock(&retired_lock);
+}
+
+void tsi_arena_adopt(void) {
+  pthread_mutex_lock(&retired_lock);
+  TsArena *got = retired;
+  if (got) retired = got->next;
+  pthread_mutex_unlock(&retired_lock);
+  if (!got) return;
+  arena = *got;
+  arena.next = NULL;
+  free(got);
+}
 
 // The tail of a retired chunk would otherwise be stranded. Cutting it into
 // the free list for its own size class costs one push and reclaims what a
 // large allocation arriving at an awkward moment used to waste.
-static void bump_retire_tail(void) {
-  size_t left = bump_left & ~(size_t)(TS_GRAIN - 1);
+static void bump_retire_tail(TsArena *a) {
+  size_t left = a->bump_left & ~(size_t)(TS_GRAIN - 1);
   if (left < TS_GRAIN || left >= TS_SMALL_MAX) return;
   size_t c = left / TS_GRAIN;
-  ts_store_ptr(bump_ptr, ts_free_list[c]);
-  ts_free_list[c] = bump_ptr;
+  ts_store_ptr(a->bump_ptr, a->free_list[c]);
+  a->free_list[c] = a->bump_ptr;
 }
 
 static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
+  TsArena *a = &arena;
   size_t c = n / TS_GRAIN;
   if (c < TS_NCLASS) {
-    void *p = ts_free_list[c];
+    void *p = a->free_list[c];
     if (p) {
-      ts_free_list[c] = ts_load_ptr(p);
+      a->free_list[c] = ts_load_ptr(p);
       return p;
     }
   } else {
@@ -241,21 +333,21 @@ static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
     tsi_stat_reserve(n);
     return p;
   }
-  if (n > bump_left) {
-    bump_retire_tail();
+  if (n > a->bump_left) {
+    bump_retire_tail(a);
     size_t chunk = n > TS_CHUNK ? n : TS_CHUNK;
-    bump_ptr = bump_chunk(chunk);
-    if (!bump_ptr) {
+    a->bump_ptr = bump_chunk(chunk);
+    if (!a->bump_ptr) {
       fputs("tsllvm: out of memory\n", stderr);
       exit(1);
     }
     // What `bump_chunk` rounded up to, so the tail is not stranded.
-    bump_left = (chunk + (TS_CHUNK - 1)) & ~(size_t)(TS_CHUNK - 1);
-    tsi_stat_reserve(bump_left);
+    a->bump_left = (chunk + (TS_CHUNK - 1)) & ~(size_t)(TS_CHUNK - 1);
+    tsi_stat_reserve(a->bump_left);
   }
-  void *p = bump_ptr;
-  bump_ptr += n;
-  bump_left -= n;
+  void *p = a->bump_ptr;
+  a->bump_ptr += n;
+  a->bump_left -= n;
   return p;
 }
 
@@ -275,8 +367,9 @@ static void raw_free(void *p, size_t n) {
 #endif
   size_t c = n / TS_GRAIN;
   if (c < TS_NCLASS) {
-    ts_store_ptr(p, ts_free_list[c]);
-    ts_free_list[c] = p;
+    TsArena *a = &arena;
+    ts_store_ptr(p, a->free_list[c]);
+    a->free_list[c] = p;
     return;
   }
   free(p);

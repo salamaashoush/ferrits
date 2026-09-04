@@ -50,6 +50,18 @@ TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable) {
   b->vcap = 0;
   b->detached = 0;
   b->resizable = resizable != 0;
+  b->shared = 0;
+  return b;
+}
+
+// A `SharedArrayBuffer`. Fixed length, because every way a buffer's bytes move
+// is refused for a shared one and `growable` is the only one left: a growing
+// buffer with views on two threads is a list two threads walk while a third
+// appends, which is a lock this file does not have. `grow` and `growable` are
+// declared and not built, so a program asking for one is told which.
+TsBuffer *ts_buffer_new_shared(double len) {
+  TsBuffer *b = ts_buffer_new(len, len, 0);
+  b->shared = 1;
   return b;
 }
 
@@ -59,24 +71,7 @@ TsBuffer *tsi_buffer_of(const void *p, int64_t n) {
   return b;
 }
 
-void ts_buffer_dup(TsBuffer *b) {
-  if (!b || b->rc == TS_RC_PERSISTENT) return;
-#ifdef TS_RC_CHECK
-  if (b->rc < 0) rc_fail("dup of a buffer whose count is already negative", b);
-  if (b->kind != TS_OBJ_BUFFER)
-    rc_fail("dup of a buffer with a corrupt kind, probably already freed", b);
-#endif
-  b->rc++;
-}
-
-void ts_buffer_drop(TsBuffer *b) {
-  if (!b || b->rc == TS_RC_PERSISTENT) return;
-#ifdef TS_RC_CHECK
-  if (b->rc < 0) rc_fail("drop of a buffer whose count is already negative", b);
-  if (b->kind != TS_OBJ_BUFFER)
-    rc_fail("drop of a buffer with a corrupt kind, probably already freed", b);
-#endif
-  if (--b->rc > 0) return;
+static void buffer_free(TsBuffer *b) {
   // Every view held a reference, so reaching zero means the list is empty.
 #ifdef TS_RC_CHECK
   if (b->nviews != 0) rc_fail("a buffer was freed with views still on it", b);
@@ -96,7 +91,55 @@ void ts_buffer_drop(TsBuffer *b) {
   free(b);
 }
 
+// The count of a shared buffer is atomic and every other count in this runtime
+// is not.
+//
+// The encoding's negative half is what `rt.h` reserves for this, and it is
+// still reserved: a type with its own dup and drop pair never reaches the
+// generic path, so a flag says the same thing here and costs the same branch.
+// What the flag keeps that the sign would take away is `--rc-check`'s
+// invariant, which is that a negative count is a bug. With the sign carrying
+// two meanings an over-drop of a plain buffer would read as a shared one.
+//
+// Relaxed on the way up and acquire-release on the way down: whoever runs the
+// free has to see every write the other thread made through the buffer before
+// it let go.
+void ts_buffer_dup(TsBuffer *b) {
+  if (!b || b->rc == TS_RC_PERSISTENT) return;
+  if (b->shared) {
+    __atomic_fetch_add(&b->rc, 1, __ATOMIC_RELAXED);
+    return;
+  }
+#ifdef TS_RC_CHECK
+  if (b->rc < 0) rc_fail("dup of a buffer whose count is already negative", b);
+  if (b->kind != TS_OBJ_BUFFER)
+    rc_fail("dup of a buffer with a corrupt kind, probably already freed", b);
+#endif
+  b->rc++;
+}
+
+void ts_buffer_drop(TsBuffer *b) {
+  if (!b || b->rc == TS_RC_PERSISTENT) return;
+  if (b->shared) {
+    if (__atomic_fetch_sub(&b->rc, 1, __ATOMIC_ACQ_REL) != 1) return;
+    buffer_free(b);
+    return;
+  }
+#ifdef TS_RC_CHECK
+  if (b->rc < 0) rc_fail("drop of a buffer whose count is already negative", b);
+  if (b->kind != TS_OBJ_BUFFER)
+    rc_fail("drop of a buffer with a corrupt kind, probably already freed", b);
+#endif
+  if (--b->rc > 0) return;
+  buffer_free(b);
+}
+
+// The list exists so `resize` and `transfer` can rewrite what every view
+// cached. A shared buffer has neither, so its bytes never move and there is
+// nothing to rewrite; not keeping the list is also what stops two threads
+// appending to one array with no lock between them.
 static void views_add(TsBuffer *b, TsArray *a) {
+  if (b->shared) return;
   if (b->nviews == b->vcap) {
     int64_t cap = b->vcap ? b->vcap * 2 : 4;
     struct TsArray **next = realloc(b->views, (size_t)cap * sizeof(TsArray *));
@@ -108,6 +151,7 @@ static void views_add(TsBuffer *b, TsArray *a) {
 }
 
 static void views_remove(TsBuffer *b, TsArray *a) {
+  if (b->shared) return;
   for (int64_t i = 0; i < b->nviews; i++) {
     if (b->views[i] == a) {
       // Order does not matter, so the last one fills the hole and the removal
@@ -169,6 +213,14 @@ static int64_t byte_bound(double v, int64_t len) {
   return (int64_t)at;
 }
 
+// `SharedArrayBuffer.prototype.slice`, which answers a shared buffer: node's
+// does, so the copy is shareable even though nothing else holds it yet.
+TsBuffer *ts_buffer_slice_shared(TsBuffer *b, double from, double to) {
+  TsBuffer *out = ts_buffer_slice(b, from, to);
+  out->shared = 1;
+  return out;
+}
+
 TsBuffer *ts_buffer_slice(TsBuffer *b, double from, double to) {
   int64_t len = ts_buffer_byte_length(b);
   int64_t s = byte_bound(from, len);
@@ -180,6 +232,7 @@ TsBuffer *ts_buffer_slice(TsBuffer *b, double from, double to) {
 }
 
 void ts_buffer_resize(TsBuffer *b, double len) {
+  if (b->shared) tsi_throw_named("TypeError", "SharedArrayBuffer is not resizable");
   if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
   if (!b->resizable) tsi_throw_named("TypeError", "ArrayBuffer is not resizable");
   int64_t n = buffer_length_arg(len, "Invalid array buffer length");
@@ -192,6 +245,10 @@ void ts_buffer_resize(TsBuffer *b, double len) {
 }
 
 TsBuffer *ts_buffer_transfer(TsBuffer *b, double len, int32_t fixed, int32_t given) {
+  // Not a member of `SharedArrayBuffer` at all, so nothing a program writes
+  // reaches this. `node:buffer`'s own callers do, and a shared buffer is not
+  // something any of them may take away.
+  if (b->shared) tsi_throw_named("TypeError", "SharedArrayBuffer cannot be transferred");
   if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
   int64_t n = given ? buffer_length_arg(len, "Invalid array buffer length") : b->len;
   // The bytes move to a buffer of their own rather than being handed over,
@@ -281,6 +338,7 @@ TsBuffer *ts_bytes_buffer(TsArray *a) {
   b->vcap = 0;
   b->detached = 0;
   b->resizable = 0;
+  b->shared = 0;
 
   TsView *v = tsi_xalloc_uninit_k(sizeof(TsView), TS_K_MISC);
   v->buf = b;

@@ -51,6 +51,7 @@ impl<'a> Builder<'a> {
             param_patterns: Vec::new(),
             taken_globals: HashSet::default(),
             static_globals: std::collections::BTreeMap::new(),
+            worker_globals: std::collections::BTreeMap::new(),
             json_compact: false,
         }
     }
@@ -374,6 +375,46 @@ impl<'a> Builder<'a> {
             .copied()
             .filter(|f| !self.graph.unit(*f).declaration)
             .collect()
+    }
+
+    /// The files whose top level is this program's start-up, which is every
+    /// one with code in it that a worker's entry point is not.
+    ///
+    /// A worker's files are still compiled: their functions and classes are
+    /// this binary's like any other. What is different is when their top level
+    /// runs, which is on the thread the worker is rather than in `main`.
+    pub(in crate::build) fn main_files(&self) -> Vec<FileId> {
+        self.code_files()
+            .into_iter()
+            .filter(|f| !self.graph.worker_only.contains(f))
+            .collect()
+    }
+
+    /// Every file a `new Worker(...)` names.
+    pub(in crate::build) fn worker_entries(&self) -> Vec<FileId> {
+        self.graph.worker_entries()
+    }
+
+    /// The files one worker runs, in the order their bodies run in: its own
+    /// dependencies first and its entry point last.
+    ///
+    /// Only the files nothing but a worker reaches. One an `import` also
+    /// reaches has already run, at start-up, on the main thread, and running
+    /// it again here would be a second initialisation of one set of bindings.
+    /// That case is refused rather than reached: see `worker_entry`.
+    pub(in crate::build) fn worker_files(&self, entry: FileId) -> Vec<FileId> {
+        let mut want: std::collections::BTreeSet<FileId> = Default::default();
+        let mut stack = vec![entry];
+        want.insert(entry);
+        while let Some(id) = stack.pop() {
+            for (_, d) in &self.graph.unit(id).deps {
+                let crate::loader::Dep::File(f) = d else { continue };
+                if self.graph.worker_only.contains(f) && want.insert(*f) {
+                    stack.push(*f);
+                }
+            }
+        }
+        self.code_files().into_iter().filter(|f| want.contains(f)).collect()
     }
 
     /// Runs over every file with code in it, in dependency order, with `file`

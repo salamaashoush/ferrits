@@ -1,0 +1,35 @@
+libpg_query/ is pganalyze/libpg_query at 17-6.1.0, which is postgres 17's own
+parser extracted as a library, under the same 3-clause BSD licence postgres
+itself uses; the licence is beside the sources.
+
+**It is here and not in `runtime/vendor/` because nothing a program runs links
+it.** `build.rs` packs every `.c` and `.h` under `runtime/` into the compiler
+binary, that being what a program compiles against; this is what the *compiler*
+links, to check a program's SQL while it compiles. Nine and a half megabytes of
+postgres headers inside every binary and every unpacked runtime would be nine
+and a half megabytes nothing ever reads.
+
+It has to be postgres's own parser for the reason `sqlcheck` links the same
+sqlite a program links: an answer from a different parser is not an answer about
+the server the program will talk to. Postgres has no embeddable form, so this is
+the syntax half only. `pg_query_parse` resolves no name at all, `SELECT id FROM
+nosuch` parsing clean, and the binder that does is written here.
+
+What is taken is the parser and the JSON writer over its tree: 56 translation
+units, 102,031 lines of C and 94,682 of headers, 6 seconds at `-O2` serially
+and 1 with eight jobs, where sqlite's amalgamation is 14. Measured,
+`pg_query_parse` of a `SELECT` with a `WHERE` and an `ORDER BY` is 1.85
+microseconds and of a four-column `CREATE TABLE` 2.10.
+
+What is deliberately not taken is the protobuf half. `pg_query_parse.c` defines
+`pg_query_parse_protobuf` beside the entry point this uses, and that one symbol
+is what pulls in `src/pg_query_outfuncs_protobuf.c`, the generated
+`protobuf/pg_query.pb-c.c` and `vendor/protobuf-c/`: fourteen megabytes of C
+for a function nothing here calls. `pgcheck.c` answers it with a stub returning
+an empty buffer, which is four lines and is what keeps the vendored tree to the
+parser. `vendor/xxhash` goes with it, that being the fingerprinting, and so do
+the deparser, the normaliser, the scanner, the splitter and plpgsql.
+
+`src/include/*.c` is copied too and is not a translation unit: those are the
+generated tables `pg_query_outfuncs_json.c` includes into itself, which is why
+`pgcheck/build.rs` lists its units rather than globbing for them.

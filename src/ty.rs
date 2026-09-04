@@ -31,6 +31,16 @@ pub enum Ty {
     /// GEP, and it is why the buffer is a type of its own rather than a field
     /// on the arrays that share it.
     ArrayBuffer,
+    /// A `SharedArrayBuffer`: the same bytes, readable and writable from more
+    /// than one thread at once.
+    ///
+    /// The same `TsBuffer` underneath with one flag set, which is what decides
+    /// three things: the count is atomic, the views are not registered because
+    /// the bytes can never move, and `resize` and `transfer` refuse. A type of
+    /// its own here because the surface differs, because `postMessage` takes
+    /// this one and not the other, and because a program that means to share
+    /// memory should have to say so.
+    SharedArrayBuffer,
     /// A view that carries no width of its own: every read and write names one
     /// and names its byte order too.
     ///
@@ -308,12 +318,29 @@ pub enum Ty {
     /// built until they are asked for, so a `for...of` over one steps sqlite
     /// and a `break` leaves the rest unread.
     RowIter(Box<Ty>),
-    /// `SQL`: one postgres connection, over the protocol rather than over
-    /// libpq. What decides that is in `NEXT-POSTGRES.md` and it is not speed:
-    /// libpq reads a row for nothing, and it has no amalgamation, no send
-    /// queue of ours to pipeline with, and a `char *` a field where a column
-    /// whose type is known while compiling wants a slot.
+    /// `SQL`: the postgres connections a program's queries share, over the
+    /// protocol rather than over libpq. What decides that is in
+    /// `NEXT-POSTGRES.md` and it is not speed: libpq reads a row for nothing,
+    /// and it has no amalgamation, no send queue of ours to pipeline with, and
+    /// a `char *` a field where a column whose type is known while compiling
+    /// wants a slot.
+    ///
+    /// A pool rather than a connection, because one connection is one
+    /// conversation and that is the protocol's rule rather than this client's:
+    /// a second `Bind` while the first `Execute` is unanswered has nowhere for
+    /// its rows to go. `max` defaults to one, so `new SQL(url)` opens exactly
+    /// one socket and behaves as it did before there was a pool.
     Sql,
+    /// One of that pool's connections, held by the program rather than by a
+    /// query: what `reserve` answers and what a transaction body is handed.
+    ///
+    /// The second type is what makes `begin` possible at all. A transaction is
+    /// several statements that have to reach the same session, so it has to
+    /// pin a connection for its whole body while the pool keeps handing the
+    /// others out, and a type is how the compiler tells the two apart: a query
+    /// written on the pool borrows and gives back, and one written on a
+    /// connection uses the connection it was written on.
+    SqlConn,
     /// A postgres statement, carrying the type of the row it answers, which is
     /// what `Statement` is for sqlite and for the same reason.
     PgStatement(Box<Ty>),
@@ -525,6 +552,21 @@ pub enum Ty {
     /// nothing there. `tsc` refuses the pair too, `Immediate` being its own
     /// interface in `@types/node`.
     Immediate,
+    /// A worker: a thread of this program, running an entry point the binary
+    /// already has.
+    ///
+    /// Not a handle to something a run time went and made. The specifier
+    /// `new Worker("./w.ts")` names was resolved and compiled while this
+    /// program was, so what the object holds is a `pthread`, a loop and the
+    /// queue at each end of it. See `runtime/worker.c`.
+    Worker,
+    /// The other end of that conversation, which is what a worker's own file
+    /// reaches through `parentPort`.
+    ///
+    /// The same object as the `Worker` underneath, seen from the other side.
+    /// Node has two because it has two heaps; one struct with a listener list
+    /// at each end says the same thing and cannot get the pairing wrong.
+    MessagePort,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1344,6 +1386,7 @@ impl Ty {
             | Ty::Never
             | Ty::TypedArray(_)
             | Ty::ArrayBuffer
+            | Ty::SharedArrayBuffer
             | Ty::DataView
             | Ty::RawJson
             | Ty::Class(_)
@@ -1357,6 +1400,7 @@ impl Ty {
             | Ty::Sum(_)
             | Ty::Database
             | Ty::Sql
+            | Ty::SqlConn
             | Ty::Library
             | Ty::Session
             | Ty::Foreign(_)
@@ -1408,6 +1452,8 @@ impl Ty {
             | Ty::AsyncResource
             | Ty::Timeout
             | Ty::Immediate
+            | Ty::Worker
+            | Ty::MessagePort
             | Ty::Blob
             | Ty::WebSocket
             | Ty::ServerSentEvents
@@ -1617,6 +1663,8 @@ impl std::fmt::Display for Ty {
             Ty::Blob => f.write_str("Blob"),
             Ty::Timeout => f.write_str("Timeout"),
             Ty::Immediate => f.write_str("Immediate"),
+            Ty::Worker => f.write_str("Worker"),
+            Ty::MessagePort => f.write_str("MessagePort"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
@@ -1628,6 +1676,7 @@ impl std::fmt::Display for Ty {
             Ty::Unknown => f.write_str("unknown"),
             Ty::BigInt => f.write_str("bigint"),
             Ty::ArrayBuffer => f.write_str("ArrayBuffer"),
+            Ty::SharedArrayBuffer => f.write_str("SharedArrayBuffer"),
             Ty::DataView => f.write_str("DataView"),
             // The two are not one type and printing them as one made every
             // message about the first unfollowable: `const r = /a/` answered
@@ -1657,6 +1706,7 @@ impl std::fmt::Display for Ty {
             }
             Ty::Statement(_) => f.write_str("StatementSync"),
             Ty::Sql => f.write_str("SQL"),
+            Ty::SqlConn => f.write_str("SQLConnection"),
             Ty::PgStatement(_) => f.write_str("SQLStatement"),
             Ty::RowIter(e) => write!(f, "Iterator<{e}>"),
             Ty::ClientRequest => f.write_str("http.ClientRequest"),
@@ -1942,6 +1992,8 @@ pub static BUILTINS: &[Builtin] = &[
         ("ts_immediate_dup", "ts_immediate_drop"),
         "@ts_elem_immediate",
     ),
+    b(Ty::Worker, Some("Worker.prototype"), ("ts_worker_dup", "ts_worker_drop"), "@ts_elem_worker"),
+    b(Ty::MessagePort, Some("MessagePort.prototype"), ("ts_worker_dup", "ts_worker_drop"), "@ts_elem_worker"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
@@ -1975,6 +2027,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),
     b(Ty::BigInt, Some("BigInt.prototype"), ("ts_bigint_dup", "ts_bigint_drop"), "@ts_elem_bigint"),
     b(Ty::ArrayBuffer, Some("ArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),
+    b(Ty::SharedArrayBuffer, Some("SharedArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),
     // The same `TsArray` a typed array is, under a surface that has no width
     // of its own, so the counting pair is an array's.
     b(Ty::DataView, Some("DataView.prototype"), ("ts_array_dup", "ts_array_drop"), "@ts_elem_array"),
@@ -2002,7 +2055,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
     b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
     b(Ty::Database, Some("DatabaseSync.prototype"), ("ts_sqlite_db_dup", "ts_sqlite_db_drop"), "@ts_elem_sqlite_db"),
-    b(Ty::Sql, Some("SQL.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),
+    b(Ty::Sql, Some("SQL.prototype"), ("ts_pg_pool_dup", "ts_pg_pool_drop"), "@ts_elem_pg_pool"),
+    b(Ty::SqlConn, Some("SQLConnection.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),
     b(Ty::Library, Some("DynamicLibrary.prototype"), ("ts_ffi_dup", "ts_ffi_drop"), "@ts_elem_library"),
     b(Ty::Session, Some("Session.prototype"), ("ts_sqlite_session_dup", "ts_sqlite_session_drop"), "@ts_elem_sqlite_session"),
     b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),

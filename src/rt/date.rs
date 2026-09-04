@@ -30,4 +30,13 @@ pub(super) static MEMBERS: &[Rt] = &[
         Flag::NOUNWIND,
     ),
     rt("ts_date_iso", "ptr", &["ptr"], Flag::NONE),
+    // The same string for `console.log`, which prints an invalid date as two
+    // words where `toISOString` throws. Inspecting a value is not converting
+    // one, and node prints `Invalid Date`.
+    //
+    // `ts_` and not `tsi_`, which `abi-check` is what says: emitted code calls
+    // it, so it is part of the runtime's declared surface however internal to
+    // the formatter it looks. `tsi_pg_event` beside it is the other half of
+    // the same rule, called by the loop and named accordingly.
+    rt("ts_date_inspect", "ptr", &["ptr"], Flag::NOUNWIND),
 ];

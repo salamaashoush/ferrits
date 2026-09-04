@@ -300,10 +300,20 @@ impl<'a> Emitter<'a> {
 
     /// Define the module's globals. A pointer starts null and a number starts
     /// zero, which is what a binding reads before main assigns it.
-    pub fn globals_of(&mut self, defs: &[(String, &'static str)]) {
-        for (name, ll) in defs {
+    pub fn globals_of(&mut self, defs: &[(String, &'static str, bool)]) {
+        for (name, ll, per_thread) in defs {
             let init = if *ll == "double" { "0.0" } else { "zeroinitializer" };
-            let _ = writeln!(self.globals, "@{name} = internal global {ll} {init}");
+            // A worker's own module bindings are the thread's rather than the
+            // program's, which is the whole of shared-nothing at this level:
+            // two workers running one file get two of everything it binds and
+            // no write of one is visible to the other.
+            //
+            // `localexec` because the module being written is always an
+            // executable's: the variable is `internal` and lives in the main
+            // program's own TLS block, so the access is a `%fs:` displacement
+            // rather than a call into the dynamic loader.
+            let tls = if *per_thread { "thread_local(localexec) " } else { "" };
+            let _ = writeln!(self.globals, "@{name} = internal {tls}global {ll} {init}");
             self.global_ll.insert(name.clone(), ll);
         }
     }
@@ -6675,7 +6685,7 @@ pub const PRELUDE: &str = r#"
 ; surface of its own. Both are here rather than reached through a helper
 ; because a wasm load reads the length and the data pointer on every access,
 ; and a call for each would cost more than the access.
-%TsBuffer = type { i32, i32, i64, i64, ptr, ptr, i64, i64, i32, i32 }
+%TsBuffer = type { i32, i32, i64, i64, ptr, ptr, i64, i64, i32, i32, i32 }
 %TsWasmMemory = type { i32, i32, ptr, i64 }
 
 ; `undefined` is the null pointer and `null` is this singleton, so the two

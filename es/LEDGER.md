@@ -13,11 +13,11 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **531** built
-- **132** declared and refused by name
+- **547** built
+- **121** declared and refused by name
 - **20** refused, and not in the API table at all
-- **156** on a type that does not exist here
-- **51** known to the checker, no probe could call them
+- **150** on a type that does not exist here
+- **52** known to the checker, no probe could call them
 - 890 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -353,22 +353,10 @@ is not there yet, with the sentence the compiler answers with.
 - `move` no-type — `AsyncDisposableStack` is declared but not implemented yet
 - `use` no-type — `AsyncDisposableStack` is declared but not implemented yet
 
-### Atomics — 1 built, 13 declared, 0 undeclared, 0 no type, 1 unclear
+### Atomics — 13 built, 1 declared, 0 undeclared, 0 no type, 1 unclear
 
 - `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
-- `add` declared — `Atomics.add` is declared and not built yet
-- `and` declared — `Atomics.and` is declared and not built yet
-- `compareExchange` declared — `Atomics.compareExchange` is declared and not built yet
-- `exchange` declared — `Atomics.exchange` is declared and not built yet
-- `isLockFree` declared — `Atomics.isLockFree` is declared and not built yet
-- `load` declared — `Atomics.load` is declared and not built yet
-- `notify` declared — `Atomics.notify` is declared and not built yet
-- `or` declared — `Atomics.or` is declared and not built yet
-- `store` declared — `Atomics.store` is declared and not built yet
-- `sub` declared — `Atomics.sub` is declared and not built yet
-- `wait` declared — `Atomics.wait` is declared and not built yet
 - `waitAsync` declared — `Atomics.waitAsync` is declared and not built yet
-- `xor` declared — `Atomics.xor` is declared and not built yet
 
 ### BigInt — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -809,18 +797,14 @@ is not there yet, with the sentence the compiler answers with.
 - `symmetricDifference` unclear — `symmetricDifference` takes 1..1 argument(s), got 0
 - `union` unclear — `union` takes 1..1 argument(s), got 0
 
-### SharedArrayBuffer — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
+### SharedArrayBuffer — 0 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
 
-- `Symbol(Symbol.species)` no-type — `SharedArrayBuffer` is not defined
+- `Symbol(Symbol.species)` unclear — no probe could be written for this shape
 
-### SharedArrayBuffer.prototype — 0 built, 0 declared, 0 undeclared, 6 no type, 0 unclear
+### SharedArrayBuffer.prototype — 4 built, 1 declared, 0 undeclared, 1 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `SharedArrayBuffer`
-- `byteLength` no-type — unknown class `SharedArrayBuffer`
-- `grow` no-type — unknown class `SharedArrayBuffer`
-- `growable` no-type — unknown class `SharedArrayBuffer`
-- `maxByteLength` no-type — unknown class `SharedArrayBuffer`
-- `slice` no-type — unknown class `SharedArrayBuffer`
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `grow` declared — `SharedArrayBuffer.prototype.grow` is declared and not built yet
 
 ### String — 2 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
 

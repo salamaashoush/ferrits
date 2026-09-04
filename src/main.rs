@@ -1,6 +1,6 @@
 mod build;
+mod config;
 mod icu;
-mod install;
 mod coro;
 mod cycle;
 mod devirt;
@@ -138,15 +138,16 @@ fn main() {
             args.remove(0);
             Cmd::Check
         }
-        // Not a build at all: it asks the registry about what is installed and
-        // exits. `src/install.rs` says what it asks and why.
-        Some("install") => {
-            args.remove(0);
-            std::process::exit(install::run(&args));
-        }
-        Some("add") => {
-            args.remove(0);
-            std::process::exit(install::add(&args));
+        // Refused by name rather than absent, because somebody who typed one
+        // of these wants to be told that a build already does it.
+        Some(what @ ("install" | "add")) => {
+            eprintln!(
+                "tsllvm {what}: there is no install step. A build runs the project's own \
+                 package manager where a dependency is not installed, which is what \
+                 `cargo build` does and what this used to make you do by hand; adding one \
+                 is `bun add`, `npm install <pkg>` or whichever made the lockfile."
+            );
+            std::process::exit(1);
         }
         Some("emit") | Some("emit-llvm") => {
             args.remove(0);
@@ -1775,12 +1776,16 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 73] = [
+const RUNTIME_UNITS: [&str; 74] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c", "pty.c", "assert.c",
+    // `node:worker_threads`. A worker is a `pthread` running an entry point
+    // this binary already has, with a loop of its own and the completion queue
+    // that already existed between two loops as the port between them.
+    "worker.c",
     // `tsllvm:sql`, which is postgres over protocol version 3 on the socket
     // this project already has. `NEXT-POSTGRES.md` measures why it is not
     // libpq, and it is not that libpq is slow.
@@ -2922,19 +2927,6 @@ USAGE
     tsllvm test  [<path>...]            compile every test found into one
                                         binary and run it, in shards
     tsllvm test --watch                 the same, again on every change
-    tsllvm install [--write]            report whether what is installed can
-                                        be compiled: which packages ship no
-                                        declarations and whether the registry
-                                        has them, which ship a build no entry
-                                        field names, and which have source on
-                                        JSR. `--write` adds the missing type
-                                        packages to devDependencies
-    tsllvm add <pkg>[@range]...         add a dependency and the declarations
-                                        that describe it: where the package
-                                        ships none and DefinitelyTyped has
-                                        them, `@types/<pkg>` goes in beside it.
-                                        `-D` for devDependencies, `--no-types`
-                                        to add the package alone
     tsllvm wasm  <file.wasm>            print a module as text and stop
     tsllvm emit  <file.ts>              print LLVM IR to stdout
     tsllvm abi-check                    check the runtime's C surface against
@@ -3019,6 +3011,10 @@ fn build_via_mir(
     bodies.extend(b.build_classes()?);
     bodies.extend(b.build_spawners()?);
     bodies.push(b.build_main()?);
+    // One per worker entry point, each an entry of its own so the dead-code
+    // walk below keeps it: nothing in the module names them, the caller being
+    // `ts_worker_start` through a pointer.
+    bodies.extend(b.build_workers()?);
     // Lambdas are lifted out of the expressions that made them.
     bodies.extend(std::mem::take(&mut b.extra));
     // Before counting, because the spill of a live local into the frame is an
@@ -3092,7 +3088,7 @@ fn build_via_mir(
     let tp = std::time::Instant::now();
     let mut roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for body in &bodies {
-        if body.is_entry {
+        if body.is_entry || body.is_worker {
             roots.insert(body.name.trim_start_matches('@').to_string());
         }
     }
