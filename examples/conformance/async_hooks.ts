@@ -121,6 +121,18 @@ async function main(): Promise<void> {
   off.run({ id: 11, label: "eleventh" }, () => {
     console.log("after disable", off.getStore());
   });
+  // A storage held as `T | null`, which is a nullable pointer rather than a
+  // boxed one. A type that carries another type has no row in `ty::BUILTINS`
+  // and has to say so in `Ty::is_ptr` itself, and this one did not: the
+  // optional was laid out as a box holding a double and the store went in as
+  // a pointer, which is IR that does not verify.
+  const maybe: AsyncLocalStorage<Ctx> | null = new AsyncLocalStorage<Ctx>();
+  console.log("nullable", maybe === null ? "none" : "some");
+  if (maybe !== null) {
+    maybe.run({ id: 12, label: "twelfth" }, () => {
+      console.log("through nullable", maybe.getStore());
+    });
+  }
 }
 
 main();
