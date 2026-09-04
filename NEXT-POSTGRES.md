@@ -538,13 +538,14 @@ place and `max` at its default of one:
 
     engine      select all  point get     insert  pipelined       copy
                     ns/row     us/row     us/row     us/row     us/row
-    floor               94          -          -          -          -
-    libpq               96       17.9       13.5        2.0       0.29
-    tsllvm              94       17.1       12.9        1.8       0.28
-    bun                122       22.9       19.3        6.5          -
+    floor               90          -          -          -          -
+    libpq               94       17.8       12.5        1.9       0.28
+    tsllvm              90       15.8       11.8        1.7       0.24
+    bun                116       20.9       17.9        6.1          -
 
-Every column computes the same `check:` value. The read column is *at* the
-floor, so what the borrow added to a row is below what this can measure, which
+Taken again on the final state, with the pool, the binder, the pin carrying
+types, `values`, `LISTEN` and the `Date` decoding all in. Every column computes
+the same `check:` value. The read column is *at* the floor, so what the borrow added to a row is below what this can measure, which
 is what a bit test and a branch should be. `examples/sql/hello.ts` also
 produces byte-identical output under the binary before this change and the one
 after, which is the stronger statement: the default pool of one does exactly
@@ -767,7 +768,15 @@ inside the runtime's own cache rather than at a `prepare` the program wrote, so
 nothing held its prediction at all; it matters more than it did, the binder
 answering a `SELECT *` whose names come from the source. `runtime/pg.c` does
 the comparison once per statement however many times the emitted pin is
-reached, so a template in a loop pays a load and a compare.
+reached, so a template in a loop pays a load and a compare, plus the two small
+arrays the emitted code builds to carry the names and the tags.
+
+Measured, interleaved, minimum of three runs of two thousand point queries:
+**15.0 microseconds a query for the template loop and 15.0 for the same query
+through `prepare`**, against a round trip that is about fifteen on this
+machine. So the arrays cost nothing that can be measured against a round trip,
+which is the same answer this file already had for the template itself at 16.9
+against 16.9.
 
 ### The reader is not part of the row's key, and for sqlite it had to be
 
