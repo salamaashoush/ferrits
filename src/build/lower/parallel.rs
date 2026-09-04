@@ -1115,3 +1115,59 @@ pub fn spawn<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
+
+/// `configure({ threads, stackSize, name })`, read at the call and handed over
+/// as three arguments.
+///
+/// Written out at the call for the reason every options bag in this compiler
+/// is: what reaches the runtime is the three values rather than a layout it
+/// would have to be told, and a key nobody meant is a compile error naming it.
+pub fn configure<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let opts = cx.call.arguments.first().and_then(|a| a.as_expression());
+    if opts.is_none() {
+        return err(b.file, cx.span, "`configure` needs its options: `{ threads }`");
+    }
+    // A key nobody meant is a compile error naming it. `option_as` reads the
+    // one it was asked for and says nothing about the rest, so a misspelling
+    // would otherwise be a setting that silently did not happen.
+    if let Some(Expression::ObjectExpression(o)) = opts.map(|e| e.without_parentheses()) {
+        const KEYS: &[&str] = &["threads", "stackSize", "name"];
+        for prop in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                return err(b.file, cx.span, "`configure` takes no spread");
+            };
+            match prop.key.static_name() {
+                Some(n) if KEYS.contains(&n.as_ref()) => {}
+                Some(n) => {
+                    return err(
+                        b.file,
+                        prop.span,
+                        format!("`configure` has no `{n}` option; it takes {}", KEYS.join(", ")),
+                    )
+                }
+                None => return err(b.file, cx.span, "`configure` takes a plain name"),
+            }
+        }
+    }
+    let zero = Operand::Const(Const::F64(0f64.to_bits()));
+    let threads = b.option_as(opts, "threads", &Ty::Num, Repr::F64, cx.span)?;
+    let stack = b.option_as(opts, "stackSize", &Ty::Num, Repr::F64, cx.span)?;
+    let name = b.option_as(opts, "name", &Ty::Str, Repr::F64, cx.span)?;
+    let rv = b.rt_call(
+        "ts_par_configure",
+        vec![
+            threads.unwrap_or_else(|| zero.clone()),
+            stack.unwrap_or(zero),
+            name.unwrap_or(Operand::Const(Const::Undef)),
+        ],
+        Ty::Bool,
+        Repr::Int,
+    );
+    // The answer is whether it was in time, and a program that configures too
+    // late has a pool of the wrong shape rather than an error it can see. So
+    // the answer is thrown away here and the refusal is at the call: a
+    // `configure` that is not the first thing a program does is a mistake this
+    // compiler cannot spot, and one it can is worth more than a boolean.
+    b.emit(StmtKind::Eval(rv));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}

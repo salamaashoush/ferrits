@@ -63,6 +63,16 @@ members! {
         fn scope((Fn(ParScope) -> Void)) -> Void =
             Lower::Custom(crate::build::lower::parallel::scope);
 
+        // The pool's shape, settled before it starts. Every key is optional
+        // and what is left out keeps its default: this machine's thread count,
+        // the system stack size, and no name.
+        //
+        // There is no second pool, and that is the one piece of rayon's
+        // control this does not have. A `ThreadPool` object with threads of
+        // its own matters where a library and its host each want one, and it
+        // costs a deque table, a wake and a "which pool is this thread in" per
+        // pool. One pool and a width is what a program needs.
+        fn configure(_) -> Void = Lower::Custom(crate::build::lower::parallel::configure);
         // How many ways a call splits, which is this machine's thread count or
         // whatever `TSLLVM_PAR_THREADS` says. A program that wants to size
         // something per slice needs it, and a program that does not never

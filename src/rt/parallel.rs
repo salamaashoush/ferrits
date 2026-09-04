@@ -33,4 +33,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_par_scope_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_par_scope_spawn", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_par_scope_close", "void", &["ptr"], Flag::NONE),
+    // The pool's width, its stack size and its name, all three settled before
+    // the first parallel call. Answers whether it was in time.
+    rt("ts_par_configure", "i32", &["double", "double", "ptr"], Flag::NOUNWIND),
 ];

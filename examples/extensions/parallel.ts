@@ -18,7 +18,13 @@
 // `parFor` hands the body an index rather than an element, which is the only
 // one of the three that needs no array at all: what it writes into is whatever
 // it reached, and here that is two views over the same allocation.
-import { parMap, parFor, parReduce, join, scope, width } from "tsllvm:parallel";
+import { configure, parMap, parFor, parReduce, join, scope, width } from "tsllvm:parallel";
+
+// The pool's shape, settled before it starts. Three threads rather than this
+// machine's count, so the output does not depend on what it is run on, and a
+// name a profile can show. A `configure` after the first parallel call is too
+// late and does nothing: the threads read all three when they are created.
+configure({ threads: 3, name: "example" });
 
 const N = 4096;
 

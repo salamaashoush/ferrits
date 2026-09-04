@@ -23,13 +23,18 @@
 // uniform by construction, so slice `k` of `W` is arithmetic and there is no
 // deque, no stealing and no atomic per element.
 #include "except.h"
+#include "text.h"
 #include "parallel.h"
 #include "rt.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sched.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <unistd.h>
 
 // ------------------------------------------------------------- the deque
@@ -223,6 +228,33 @@ double ts_par_width(void) {
   return (double)par_width_cached;
 }
 
+// How large a thread's stack is and what it is called, both settled before the
+// pool starts. The stack matters because a `join` recurses as deep as the data
+// is large and every level is a frame; the name is for whoever is reading a
+// profile, `top` and `perf` both showing it.
+static size_t par_stack;
+static char par_name[16];
+
+// `configure`, which has to come before the first parallel call: the threads
+// read all three when they are created and nothing here restarts them. Answers
+// false where the pool is already running, which the caller reports.
+int32_t ts_par_configure(double threads, double stack, void *name) {
+  if (par_threads) return 0;
+  int32_t w = (int32_t)threads;
+  if (w >= 1 && w <= 1024) par_width_cached = w;
+  size_t st = (size_t)stack;
+  // Under a megabyte a recursive `join` runs out of stack before it runs out
+  // of data, which is a crash rather than an answer.
+  if (st >= (1u << 20)) par_stack = st;
+  if (name) {
+    const char *c = tsi_cstr((TsString *)name);
+    // `pthread_setname_np` takes fifteen characters and a terminator, and
+    // silently fails on a longer one rather than truncating.
+    snprintf(par_name, sizeof par_name, "%s", c ? c : "");
+  }
+  return 1;
+}
+
 static void run_slice(TsParJob *j, int32_t slot) {
   int64_t from = j->n * slot / j->width;
   int64_t to = j->n * (slot + 1) / j->width;
@@ -244,12 +276,30 @@ static void park(uint64_t *seen) {
   pthread_mutex_unlock(&par_lock);
 }
 
+// The name a profile shows, set by the thread on itself.
+//
+// From inside rather than from `pthread_create`, because the two platforms
+// spell the outside version differently and glibc's is behind `_GNU_SOURCE`,
+// which this runtime is deliberately compiled without: `os.c` and `fs.c` each
+// have a note about the same wall. `prctl` is not behind it and macOS's
+// one-argument form names the calling thread, so from inside there is one
+// shape that works on both.
+static void name_self(void) {
+  if (!par_name[0]) return;
+#if defined(__APPLE__)
+  pthread_setname_np(par_name);
+#elif defined(__linux__)
+  prctl(PR_SET_NAME, par_name, 0, 0, 0);
+#endif
+}
+
 static void *par_thread(void *arg) {
   int32_t id = (int32_t)(intptr_t)arg;
   // A finished worker's arena where one is going spare, and its own otherwise.
   // These threads allocate whatever the body they run allocates, and the bump
   // arena is per thread so there is no lock in it.
   tsi_arena_adopt();
+  name_self();
   par_inside = 1;
   // Registered before the first sleep, so a thief has somewhere to look and
   // so this thread's own `join` has somewhere to push.
@@ -290,9 +340,14 @@ static void *par_thread(void *arg) {
 static int32_t par_start_threads(void) {
   if (par_threads) return par_threads;
   int32_t w = (int32_t)ts_par_width();
+  pthread_attr_t attr;
+  pthread_attr_t *ap = NULL;
+  if (par_stack && pthread_attr_init(&attr) == 0) {
+    if (pthread_attr_setstacksize(&attr, par_stack) == 0) ap = &attr;
+  }
   for (int32_t i = 0; i < w - 1; i++) {
     pthread_t th;
-    if (pthread_create(&th, NULL, par_thread, (void *)(intptr_t)i) != 0) {
+    if (pthread_create(&th, ap, par_thread, (void *)(intptr_t)i) != 0) {
       // As many as were started, which is a correct schedule with fewer
       // slices rather than a failure: the width follows the threads.
       par_width_cached = i + 1;
@@ -301,6 +356,7 @@ static int32_t par_start_threads(void) {
     pthread_detach(th);
     par_threads = i + 1;
   }
+  if (ap) pthread_attr_destroy(ap);
   if (!par_threads) par_width_cached = 1;
   return par_threads;
 }
