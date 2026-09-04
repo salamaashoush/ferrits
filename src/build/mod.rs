@@ -286,6 +286,16 @@ pub struct Builder<'a> {
     pub frame_of: HashMap<String, u32>,
     /// Bodies lifted out of expressions, emitted alongside the rest.
     pub extra: Vec<Body>,
+    /// What `convert` could not build, reported once every body is.
+    ///
+    /// It answers a triple rather than an `R`, being called from several
+    /// hundred places, so a case it cannot lower has nowhere to say so. What
+    /// it used to do instead was hand the value through unchanged, which for a
+    /// union means untagged: the cell reads back as tag zero, the tag reserved
+    /// for the values that are not there, and the sum's drop has no arm for
+    /// it. That is a leak rather than a message, which is the one shape this
+    /// compiler is not allowed to produce.
+    pub refusals: Vec<crate::infer::Error>,
     /// Parameters that have to be moved into a cell once the entry block
     /// exists, because a closure captures and assigns them.
     param_cells: Vec<(LocalId, LocalId)>,

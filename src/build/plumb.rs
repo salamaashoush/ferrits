@@ -45,6 +45,7 @@ impl<'a> Builder<'a> {
             frames: Vec::new(),
             frame_of: HashMap::default(),
             extra: Vec::new(),
+            refusals: Vec::new(),
             param_cells: Vec::new(),
             param_boxes: Vec::new(),
             param_patterns: Vec::new(),
@@ -55,6 +56,18 @@ impl<'a> Builder<'a> {
         }
     }
 
+
+    /// Record what could not be built, for a place that cannot answer `Err`.
+    ///
+    /// `convert` is the one, and `Builder::refusals` says why. The span is
+    /// wherever the builder is standing, which is the statement being lowered.
+    pub(in crate::build) fn refuse(&mut self, msg: impl Into<String>) {
+        self.refusals.push(crate::infer::Error {
+            file: self.file,
+            span: self.span,
+            msg: msg.into(),
+        });
+    }
 
     pub(in crate::build) fn emit(&mut self, k: StmtKind) {
         // Nothing after a return, a break or a throw can run, so it is not

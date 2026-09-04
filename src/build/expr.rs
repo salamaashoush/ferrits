@@ -562,7 +562,21 @@ impl<'a> Builder<'a> {
                 // the tag in the low three bits, so an untagged pointer reads
                 // back as tag zero, which is the tag reserved for the values
                 // that are not there. That is how `const t: [string, number] |
-                // "x" = lit` answered `object` for a string.
+                // "x" = lit` answered `object` for a string, and how a
+                // `Buffer` widened into `string | Uint8Array` leaked
+                // sixty-seven bytes a turn: nothing released it, because
+                // nothing knew what it was.
+                //
+                // So it stops here. The checker took the assignment through
+                // some rule `tagged_member_for` does not have, and which rule
+                // that was is the bug; saying so names the two types rather
+                // than leaving a leak for `--sanitize` to find later.
+                let (g, w) = (self.a.show(&ty), self.a.show(want));
+                self.refuse(format!(
+                    "a `{g}` has no member to go under in `{w}`, so this compiler \
+                     cannot store it there; the two are assignable through a rule the \
+                     builder does not share with the checker"
+                ));
                 return (rv, ty, repr);
             }
             // Narrowing out of one. A tag test has already decided which member
@@ -588,6 +602,16 @@ impl<'a> Builder<'a> {
                 let got = self.tagged_member_read(&g, &m, o, mr);
                 return self.convert(RValue::Use(got), m, mr, want, wr);
             }
+            // The mirror of the widening above, and wrong in the other
+            // direction: what would go through here is the cell rather than
+            // what is in it, so the caller reads a tagged pointer as the type
+            // the narrowing named. A wrong value rather than a leak, and the
+            // same missing rule underneath.
+            let (g, w) = (self.a.show(&ty), self.a.show(want));
+            self.refuse(format!(
+                "a `{w}` cannot be read out of `{g}`: this compiler has no member \
+                 of it to take the value from"
+            ));
             return (rv, ty, repr);
         }
         // A value with the methods a structural type names becomes a witness:
@@ -855,6 +879,17 @@ impl<'a> Builder<'a> {
             .iter()
             .find(|m| *m == ty)
             .or_else(|| members.iter().find(|m| ty.assignable_to(m)))
+            // The subtyping the checker has and `assignable_to` does not,
+            // because it needs the program's class table: a `Buffer` under the
+            // `Uint8Array` a union declares, a `CustomEvent` under its `Event`,
+            // a subclass under its base. `crate::infer::check::sub_member` is
+            // the one definition of it, so the rule that let the assignment
+            // through is the rule that picks the slot. Without it the value
+            // went into the cell untagged, read back as tag zero, and the
+            // sum's drop had no arm for it.
+            .or_else(|| {
+                members.iter().find(|m| crate::infer::check::sub_member(self.a, ty, m))
+            })
             // A `boolean` goes into whichever literal member the sum names.
             // The two share one slot and the value picks the singleton, so
             // this is exact rather than a widening: `b && "s"` keeps `b` on

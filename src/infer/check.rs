@@ -603,6 +603,9 @@ impl<'a> Infer<'a> {
     /// Structural compatibility. Shapes match when their field lists match,
     /// which is decidable because field order is canonical.
     pub fn compatible(&self, got: &Ty, want: &Ty) -> bool {
+        if sub_member(&self.a, got, want) {
+            return true;
+        }
         if got.assignable_to(want) {
             return true;
         }
@@ -631,18 +634,6 @@ impl<'a> Infer<'a> {
             // exactly that value, so `resolve(undefined)` is what tsc accepts
             // beside `resolve()`, and only the second used to compile here.
             (Ty::Undef, Ty::Void) => true,
-            // A `Buffer` is a `Uint8Array`, which is what node's own
-            // declaration says and what makes `writeFile(p, buf)` compile.
-            // Nothing goes the other way: a `Uint8Array` has no `readUInt32BE`
-            // and answering one would be a member that is not there.
-            (Ty::TypedArray(crate::ty::Prim::U8B), Ty::TypedArray(crate::ty::Prim::U8)) => true,
-            // The four event surfaces are each an `Event`, which is what makes
-            // `dispatchEvent(new CustomEvent(...))` compile and what a
-            // listener's parameter is declared as. Nothing goes the other way:
-            // an `Event` has no `detail`, and `instanceof` is how a listener
-            // asks which one it was handed.
-            (g, Ty::Event) if crate::ty::event_subtype_test(g).is_some() => true,
-            (Ty::Class(a), Ty::Class(b)) => Self::derives_from(&self.a, a, b),
             // A member of a union is a value of it. Nothing goes the other
             // way: which member a union holds is not known until it narrows.
             // Every property of the literal has to be a value the record
@@ -2178,6 +2169,43 @@ fn has_break(s: &Statement<'_>) -> bool {
         Statement::IfStatement(i) => {
             has_break(&i.consequent) || i.alternate.as_ref().is_some_and(has_break)
         }
+        _ => false,
+    }
+}
+
+/// Whether a value of `got` *is* a value of `want`, with the same pointer and
+/// the same release.
+///
+/// The subtyping relations this compiler has where nothing is converted: the
+/// value that arrives is the value that is stored, and whoever releases the
+/// slot runs the same operation either way. Everything else `compatible` knows
+/// changes the value on the way through, by building a witness, by copying a
+/// layout into a map, or by putting it in a box.
+///
+/// It lives here rather than in `compatible_inner` because the builder needs
+/// the same answer and has no `Infer`. A union member is chosen by it: a value
+/// the checker accepted has to find the slot it goes in, and one that goes in
+/// untagged reads back as tag zero and is never released. That was a `Buffer`
+/// widened into `string | Uint8Array` leaking sixty-seven bytes a turn, with
+/// the checker taking the assignment through a rule the builder did not have.
+pub fn sub_member(a: &Analysis, got: &Ty, want: &Ty) -> bool {
+    match (got.inner(), want.inner()) {
+        // A `Buffer` is a `Uint8Array`, which is what node's own declaration
+        // says and what makes `writeFile(p, buf)` compile. Nothing goes the
+        // other way: a `Uint8Array` has no `readUInt32BE` and answering one
+        // would be a member that is not there.
+        (Ty::TypedArray(crate::ty::Prim::U8B), Ty::TypedArray(crate::ty::Prim::U8)) => true,
+        // The four event surfaces are each an `Event`, which is what makes
+        // `dispatchEvent(new CustomEvent(...))` compile and what a listener's
+        // parameter is declared as. One `TsEvent` carries all five, so which
+        // it is, is a field rather than a layout, and the release is one
+        // operation. Nothing goes the other way: an `Event` has no `detail`.
+        (g, Ty::Event) if crate::ty::event_subtype_test(g).is_some() => true,
+        // Fields are laid out base first, so a `Derived*` is a valid `Base*`.
+        // Subclassing is what makes a class polymorphic, so the base's release
+        // goes through the vtable and runs the derived one; `same_slot` says
+        // the same thing where a slot rather than a union is being filled.
+        (Ty::Class(x), Ty::Class(y)) => Infer::derives_from(a, x, y),
         _ => false,
     }
 }

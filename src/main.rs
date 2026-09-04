@@ -2693,6 +2693,14 @@ fn build_via_mir(
     bodies.extend(b.build_workers()?);
     // Lambdas are lifted out of the expressions that made them.
     bodies.extend(std::mem::take(&mut b.extra));
+    // What `convert` could not build. It answers a triple rather than an `R`,
+    // so a case it cannot lower is recorded rather than raised, and the first
+    // one is reported here: a value with nowhere to go in a union used to be
+    // handed through untagged, which reads back as tag zero and is never
+    // released.
+    if !b.refusals.is_empty() {
+        return Err(b.refusals.remove(0));
+    }
     // Before counting, because the spill of a live local into the frame is an
     // ordinary field store and the release pass has to see it as one. That is
     // what makes a dropped task release what it was holding.
