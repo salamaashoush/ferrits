@@ -93,6 +93,16 @@ BORINGSSL_ASM=$(sed -n '/^const BORINGSSL_ASM/,/^];/p' src/main.rs \
 VENDOR_CXX=$(sed -n '/^const VENDOR_CXX_UNITS/,/;$/p' src/main.rs \
              | grep -oE '"[a-z_/.0-9]*\.(cpp|cc)"' | tr -d '"' | tr '\n' ' ')
 [ -n "$VENDOR_CXX" ] || { echo "cannot read VENDOR_CXX_UNITS from src/main.rs" >&2; exit 1; }
+# ICU4C, read the same way. `intl.c` is ICU bound directly, so nothing here
+# links without it; the container compiles the vendored copy rather than
+# installing Debian's, because a second ICU is exactly what vendoring it was
+# for. The data unit comes with them: it is an `.incbin` of the package and
+# every resource lookup fails without it.
+ICU=$(sed -n '/^const ICU_UNITS/,/^];/p' src/main.rs \
+      | grep -oE '"[^"]+"' | tr -d '"' | tr '\n' ' ')
+[ -n "$ICU" ] || { echo "cannot read ICU_UNITS from src/main.rs" >&2; exit 1; }
+ICU_DATA=$(sed -n 's/^const ICU_DATA_UNIT: &str = "\(.*\)";/\1/p' src/main.rs | head -1)
+[ -n "$ICU_DATA" ] || { echo "cannot read ICU_DATA_UNIT from src/main.rs" >&2; exit 1; }
 
 docker build -q -t tsllvm-linux runtime/tests/linux >/dev/null || exit 1
 # `sys.c` names both of these and the container has neither file: only
@@ -111,7 +121,7 @@ NODE_VERSION=$(sed -n 's/^const NODE_COMPAT: &str = "\(.*\)";/\1/p' src/main.rs 
 
 docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s \
   "$CASES" "$UNITS" "$VENDOR" "$VENDOR_CXX" "$VERSION" "$NODE_VERSION" \
-  "$BORINGSSL" "$BORINGSSL_ASM" "$FEATURES" <<'SH'
+  "$BORINGSSL" "$BORINGSSL_ASM" "$FEATURES" "$ICU" "$ICU_DATA" <<'SH'
 set -u
 cases="$1"
 units="$2"
@@ -122,6 +132,8 @@ boringssl_asm="$8"
 version="$5"
 node_version="$6"
 features="$9"
+icu="${10}"
+icu_data="${11}"
 cp -r /src/runtime /work/runtime
 cd /work
 W="-Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion
@@ -146,7 +158,7 @@ fail=0
 # Somebody else's code first, with the warnings off. `-Werror` over a generated
 # parser reports things nobody here can act on.
 # The same set `vendor_include` passes; see the note in ../run.sh.
-INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl -Iruntime/vendor/zlib-ng -Iruntime/vendor/nghttp2 -Iruntime/vendor/nghttp2/includes -Iruntime/vendor/termbox2"
+INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl -Iruntime/vendor/zlib-ng -Iruntime/vendor/nghttp2 -Iruntime/vendor/nghttp2/includes -Iruntime/vendor/termbox2 -Iruntime/vendor/icu/common -Iruntime/vendor/icu/i18n -Iruntime/vendor/icu/data"
 # nghttp2 reads a `config.h` for the four things it asks the platform, and the
 # one beside its sources is written down rather than generated. `vendor_flags`
 # in `src/main.rs` passes the same define.
@@ -186,6 +198,33 @@ else
   echo "ok    BoringSSL builds here too ($(ls /tmp/bssl | wc -l) objects)"
 fi
 VOBJ="$VOBJ /tmp/bssl.a"
+
+# ICU4C, the same way and for the same reason: four hundred and fifty-six
+# translation units are not something to compile one after another, and the
+# archive is what the link takes a member at a time. The two defines say which
+# of ICU's libraries a unit is compiling into, and `-frtti` is not optional
+# there: `unifiedcache.h` compares `typeid` and `uniset_props.cpp` does a
+# `dynamic_cast`.
+mkdir -p /tmp/icu
+for f in $icu; do
+  o="/tmp/icu/$(echo "$f" | tr '/' '_').o"
+  case "$f" in
+    runtime/vendor/icu/common/*|vendor/icu/common/*) D=-DU_COMMON_IMPLEMENTATION=1 ;;
+    *) D=-DU_I18N_IMPLEMENTATION=1 ;;
+  esac
+  clang++ -std=c++17 -O2 -DNDEBUG -DU_STATIC_IMPLEMENTATION=1 "$D" \
+    -fno-exceptions -fvisibility=hidden -ffunction-sections -fdata-sections \
+    -w $INC -c "runtime/$f" -o "$o" 2>>/tmp/ie &
+  while [ "$(jobs -r | wc -l)" -ge "$BJOBS" ]; do wait -n; done
+done
+wait
+clang -O2 -c "runtime/$icu_data" -o /tmp/icu/icudata.o $INC 2>>/tmp/ie
+if ! ar rcs /tmp/icu.a /tmp/icu/*.o 2>/dev/null; then
+  echo "FAIL  ICU did not build"; head -4 /tmp/ie; fail=1
+else
+  echo "ok    ICU builds here too ($(ls /tmp/icu | wc -l) objects)"
+fi
+VOBJ="$VOBJ /tmp/icu.a"
 # The C++ one, with the standard swapped and the feature macros dropped, which
 # is what `src/main.rs` does with the same list.
 for f in $vendor_cxx; do
@@ -217,7 +256,7 @@ bash runtime/probes/readiness.sh >/tmp/probe 2>&1 \
 for t in poll pool utf8 encoding; do
   if clang $STD -O2 -DTS_STATS -DTS_RC_CHECK $W -Iruntime $INC \
      "runtime/tests/${t}_test.c" $UNITS $VOBJ -lm -lstdc++ \
-     -licui18n -licuuc -licudata -o "/tmp/$t" 2>/tmp/te; then
+     -o "/tmp/$t" 2>/tmp/te; then
     "/tmp/$t" >/tmp/to 2>&1 && echo "ok    the $t tests" \
       || { echo "FAIL  the $t tests"; cat /tmp/to; fail=1; }
   else
@@ -233,7 +272,7 @@ for c in $cases; do
   if ! clang -O3 $STD -Wno-override-module -fexceptions -fno-math-errno -flto \
        $INC \
        "$c.ll" $UNITS $VOBJ -lm -lstdc++ \
-       -licui18n -licuuc -licudata -o "/tmp/$c" 2>/tmp/le; then
+       -o "/tmp/$c" 2>/tmp/le; then
     echo "FAIL  $c did not link"; head -3 /tmp/le; fail=1; continue
   fi
   "/tmp/$c" > "/tmp/$c.out" 2>&1

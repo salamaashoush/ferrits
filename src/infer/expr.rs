@@ -1095,6 +1095,15 @@ impl<'a> Infer<'a> {
                             Ty::TypedArray(p) => p.elem_ty(),
                             Ty::Str => Ty::Str,
                             Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+                            // Segments spread as the records they hold, which
+                            // is the same walk `for...of` makes over one.
+                            Ty::Segments(word) => {
+                                let name = if *word { "WordSegment" } else { "Segment" };
+                                match crate::api::record::find(name) {
+                                    Some(rec) => Ty::Shape(self.intern_shape((rec.fields)())),
+                                    None => Ty::Error,
+                                }
+                            }
                             // A class of the program's own, spread by the same
                             // member `for...of` walks it with. There is no
                             // async half: a spread has nowhere to put an

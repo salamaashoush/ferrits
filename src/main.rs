@@ -1,5 +1,6 @@
 mod build;
 mod config;
+mod icu;
 mod coro;
 mod cycle;
 mod devirt;
@@ -262,6 +263,7 @@ fn main() {
     let mut opt: Option<String> = None;
     let mut lto: Option<bool> = None;
     let mut release = false;
+    let mut icu_slice = IcuSlice::Reached;
     let mut fast_math = false;
     let mut strict_f64 = false;
     let mut unchecked_index = false;
@@ -296,6 +298,19 @@ fn main() {
             "--fips-module" => fips_module = true,
             "--no-lto" => lto = Some(false),
             "--release" => release = true,
+            // Which locales the program carries data for. The default is what
+            // its calls write, which is what makes a formatting program small;
+            // a program whose tag arrives in a request says so here.
+            _ if a.starts_with("--icu=") => {
+                let rest = &a["--icu=".len()..];
+                icu_slice = if rest == "full" {
+                    IcuSlice::Full
+                } else {
+                    IcuSlice::Named(
+                        rest.split(',').filter(|t| !t.is_empty()).map(str::to_string).collect(),
+                    )
+                };
+            }
             "--emit-mir" => emit_mir = true,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = Some(a.clone()),
             "--target" => target = it.next().cloned(),
@@ -462,8 +477,8 @@ fn main() {
 
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let t1 = std::time::Instant::now();
-    let ir = match build_via_mir(&graph, &analysis, &module_name, fast_math, rc_check) {
-        Ok(ir) => ir,
+    let (ir, icu_needs) = match build_via_mir(&graph, &analysis, &module_name, fast_math, rc_check) {
+        Ok(pair) => pair,
         Err(e) => {
             report(&e);
             std::process::exit(1);
@@ -574,7 +589,7 @@ fn main() {
 
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.
-    let mut asm_flags: Vec<String> = vec![opt, "-Wno-override-module".into()];
+    let mut asm_flags: Vec<String> = vec![opt.clone(), "-Wno-override-module".into()];
     // A section per function and per constant, which is what lets
     // `--gc-sections` take the program's own object apart the way it already
     // takes the runtime archive apart.
@@ -596,7 +611,13 @@ fn main() {
     // the whole of it, so what is being divided is the backend's work and
     // nothing else; `src/shard.rs` carries why nothing is ever copied.
     let chunks = shard::split(&ir, shard_count(&ir));
-    let objects = program_objects(&dir, &chunks, &asm_flags, &tc);
+    let mut objects = program_objects(&dir, &chunks, &asm_flags, &tc);
+    // The locale data this program reaches, sliced to it and compiled beside
+    // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
+    // is the one worth 31.6 MB.
+    if let Some(o) = icu_data_object(&dir, &ir, &icu_needs, &icu_slice, &opt, &tc) {
+        objects.push(o);
+    }
 
     let mut cc = tc.command(false);
     cc.args(&asm_flags);
@@ -621,12 +642,6 @@ fn main() {
         // program with no `ts_gfx_` call in it therefore links exactly what it
         // did before this existed.
         .args(gl_libraries(&ir))
-        // ICU, for a program that reached `Intl`. Asked for by what the module
-        // emitted rather than by what it imported, as the display libraries
-        // above are: a program with no `ts_intl_` call in it links none of it,
-        // and `runtime/intl.c` is a translation unit of its own so the archive
-        // member is not taken either.
-        .args(icu_libraries(&ir, sanitize))
         // `ada` is the only thing left asking for this, and it asks for the
         // whole standard library rather than a corner of it: it is C++ and it
         // builds `std::string`. A program that never mentions a URL reaches no
@@ -1057,6 +1072,7 @@ fn runtime_objects(
     let vendored_cxx = locate_vendor_cxx();
     let boringssl = locate_boringssl();
     let boringssl_asm = locate_boringssl_asm();
+    let icu = locate_icu();
 
     // The vendored ones are compiled from the same flags with this project's
     // warnings taken back out, which is the only difference between them.
@@ -1148,6 +1164,51 @@ fn runtime_objects(
         "-Wa,--noexecstack".into(),
     ];
 
+    // ICU4C, which takes a set of its own for the reason BoringSSL does:
+    // almost none of the C set applies to it.
+    //
+    // `-frtti` is not optional and is why this is not `bssl_flags` with the
+    // standard swapped. `unifiedcache.h` compares `typeid(*this)` and
+    // `uniset_props.cpp` reaches for a `dynamic_cast`, so the library does not
+    // compile without it. Exceptions it genuinely does not need: ICU carries
+    // every failure in a `UErrorCode`, and `-fno-exceptions` compiles all 456
+    // units without one `try` in the way.
+    //
+    // `-ffunction-sections -fdata-sections` is worth here what it is there.
+    // ICU is one library whose members reach each other, so a program that
+    // formats a number takes 1,420,896 bytes of it with them and 5,614,576
+    // without, measured on the same program against the same data.
+    //
+    // `-flto` is deliberately absent, as it is for BoringSSL: 456 C++
+    // translation units through the link would be paid on every cold build
+    // for inlining across a library this project calls at seven entry points.
+    //
+    // Nor instrumented under `--sanitize`, which is what building this set
+    // from nothing rather than from `cflags` says: the sanitiser flags never
+    // reach it. The mechanism is BoringSSL's, one ASan module constructor per
+    // translation unit referenced from `.init_array` while its section is
+    // discarded, and so is the argument. What that gate is for is this
+    // project's own memory operations, and ICU is somebody else's code with
+    // its own; what is lost is coverage it never claimed.
+    let mut icu_flags: Vec<String> = vec![
+        // ICU 78 is a C++17 library. The rest of the C++ here is `-std=c++20`,
+        // which it also compiles under; the standard it documents is the one
+        // it gets, so an upgrade is not also a language change.
+        "-std=c++17".into(),
+        opt_level.into(),
+        "-DNDEBUG".into(),
+        // What tells the headers there is no shared library on the other side
+        // of them, so nothing is declared `__declspec(dllimport)` and the
+        // symbols resolve inside this link.
+        "-DU_STATIC_IMPLEMENTATION=1".into(),
+        "-fno-exceptions".into(),
+        "-fvisibility=hidden".into(),
+        // Somebody else's code, and this project's warning set is C's. ICU
+        // builds clean under its own and reports things nobody here can act on
+        // under ours.
+        "-w".into(),
+    ];
+
     // Per-function sections are what make a hashing program 30,944 bytes
     // rather than 1,551,120, and they are also what a FIPS build cannot have:
     // the module is validated as one contiguous image, so the linker must not
@@ -1165,6 +1226,8 @@ fn runtime_objects(
         bssl_flags.push("-fdata-sections".into());
         bssl_asm_flags.push("-ffunction-sections".into());
         bssl_asm_flags.push("-fdata-sections".into());
+        icu_flags.push("-ffunction-sections".into());
+        icu_flags.push("-fdata-sections".into());
     }
 
     // Every unit, with the flags it takes and the name its object gets.
@@ -1263,6 +1326,23 @@ fn runtime_objects(
     for (i, p) in boringssl_asm.iter().enumerate() {
         units.push(Unit::new(p, BORINGSSL_ASM[i], &bssl_asm_flags));
     }
+    // One define per library, which is the whole of what ICU's own build
+    // system contributes here. Each says which of the two a unit is compiling
+    // into, and the headers read it to decide what is exported; a `common`
+    // unit built as `i18n` links and then resolves the wrong visibility.
+    let icu_common: Vec<String> =
+        icu_flags.iter().cloned().chain(["-DU_COMMON_IMPLEMENTATION=1".to_string()]).collect();
+    let icu_i18n: Vec<String> =
+        icu_flags.iter().cloned().chain(["-DU_I18N_IMPLEMENTATION=1".to_string()]).collect();
+    for (i, p) in icu.iter().enumerate() {
+        let name = ICU_UNITS[i];
+        // The stub is the common library's symbol, so it takes that define.
+        let flags = if name.starts_with("vendor/icu/i18n/") { &icu_i18n } else { &icu_common };
+        units.push(Unit::new(p, name, flags));
+    }
+    // The data is not here. It is sliced to the program that asked for it, so
+    // it is compiled beside that program's own object rather than shared: the
+    // archive is one per machine and the package is one per program.
     // raylib reaches the window system's own headers, `X11/Xlib.h` on Linux
     // and Cocoa on macOS, and those belong to the machine rather than to any
     // compiler: zig bundles a libc for every target it knows and no target's
@@ -1741,9 +1821,10 @@ const RUNTIME_UNITS: [&str; 75] = [
     // this project already has. `NEXT-POSTGRES.md` measures why it is not
     // libpq, and it is not that libpq is slow.
     "pg.c",
-    // `Intl`'s locale data and nothing else: the formatting is `lib/intl/`.
-    // Its own unit because it is 41 KB of constants generated from node, and
-    // a program that never writes `Intl` should link none of them.
+    // `Intl`, which is ICU4C bound directly: `vendor/icu/` is the library and
+    // this is the binding over it. Its own unit because a program that never
+    // writes `Intl` should take neither the wrappers nor, through them, the
+    // 31.6 MB data package the archive holds beside them.
     "intl.c",
     // `node:sqlite`, over the amalgamation in `vendor/sqlite/`. What is here is
     // opening a connection, stepping a statement and reading one cell; a result
@@ -2159,6 +2240,251 @@ const BORINGSSL_ASM: [&str; 123] = [
     "vendor/boringssl/third_party/fiat/asm/fiat_p256_adx_sqr.S"
 ];
 
+/// ICU4C's two libraries, which are what `Intl` is.
+///
+/// The lists are `common/sources.txt` and `i18n/sources.txt` read in order,
+/// and both manifests are vendored beside the sources so the next upgrade
+/// regenerates this rather than curating it, exactly as BoringSSL's
+/// `gen/sources.json` does. Nothing here needs ICU's configure: `platform.h`
+/// is checked in rather than generated, so the only thing its build system
+/// contributes is one define per library, which `objects` passes.
+///
+/// Whole rather than pared down. What a program does not reach costs it
+/// nothing, the archive being taken a member at a time and `--gc-sections`
+/// taking the rest, and the five constructors still declared and not built are
+/// bindings over files that are already here. `NEXT-ICU.md` has the two axes
+/// `--icu` slices along, and neither of them is a shorter list than this.
+const ICU_UNITS: [&str; 457] = [
+    // ICU's own empty package, which is here for the archive's sake rather
+    // than for any program's. A program that reaches `Intl` carries its own
+    // sliced package and defines `icudt78_dat` before the archive is read, so
+    // this member is never taken; the runtime's C tests link every unit and
+    // define none, and without it they do not link at all.
+    "vendor/icu/stubdata/stubdata.cpp",
+    "vendor/icu/common/appendable.cpp", "vendor/icu/common/bmpset.cpp",
+    "vendor/icu/common/brkeng.cpp", "vendor/icu/common/brkiter.cpp",
+    "vendor/icu/common/bytesinkutil.cpp", "vendor/icu/common/bytestream.cpp",
+    "vendor/icu/common/bytestrie.cpp", "vendor/icu/common/bytestriebuilder.cpp",
+    "vendor/icu/common/bytestrieiterator.cpp", "vendor/icu/common/caniter.cpp",
+    "vendor/icu/common/characterproperties.cpp", "vendor/icu/common/chariter.cpp",
+    "vendor/icu/common/charstr.cpp", "vendor/icu/common/cmemory.cpp", "vendor/icu/common/cstr.cpp",
+    "vendor/icu/common/cstring.cpp", "vendor/icu/common/cwchar.cpp",
+    "vendor/icu/common/dictbe.cpp", "vendor/icu/common/dictionarydata.cpp",
+    "vendor/icu/common/dtintrv.cpp", "vendor/icu/common/edits.cpp",
+    "vendor/icu/common/emojiprops.cpp", "vendor/icu/common/errorcode.cpp",
+    "vendor/icu/common/filteredbrk.cpp", "vendor/icu/common/filterednormalizer2.cpp",
+    "vendor/icu/common/fixedstring.cpp", "vendor/icu/common/icudataver.cpp",
+    "vendor/icu/common/icuplug.cpp", "vendor/icu/common/loadednormalizer2impl.cpp",
+    "vendor/icu/common/localebuilder.cpp", "vendor/icu/common/localematcher.cpp",
+    "vendor/icu/common/localeprioritylist.cpp", "vendor/icu/common/locavailable.cpp",
+    "vendor/icu/common/locbased.cpp", "vendor/icu/common/locdispnames.cpp",
+    "vendor/icu/common/locdistance.cpp", "vendor/icu/common/locdspnm.cpp",
+    "vendor/icu/common/locid.cpp", "vendor/icu/common/loclikely.cpp",
+    "vendor/icu/common/loclikelysubtags.cpp", "vendor/icu/common/locmap.cpp",
+    "vendor/icu/common/locresdata.cpp", "vendor/icu/common/locutil.cpp",
+    "vendor/icu/common/lsr.cpp", "vendor/icu/common/lstmbe.cpp",
+    "vendor/icu/common/messagepattern.cpp", "vendor/icu/common/mlbe.cpp",
+    "vendor/icu/common/normalizer2.cpp", "vendor/icu/common/normalizer2impl.cpp",
+    "vendor/icu/common/normlzr.cpp", "vendor/icu/common/parsepos.cpp",
+    "vendor/icu/common/patternprops.cpp", "vendor/icu/common/pluralmap.cpp",
+    "vendor/icu/common/propname.cpp", "vendor/icu/common/propsvec.cpp",
+    "vendor/icu/common/punycode.cpp", "vendor/icu/common/putil.cpp", "vendor/icu/common/rbbi.cpp",
+    "vendor/icu/common/rbbi_cache.cpp", "vendor/icu/common/rbbidata.cpp",
+    "vendor/icu/common/rbbinode.cpp", "vendor/icu/common/rbbirb.cpp",
+    "vendor/icu/common/rbbiscan.cpp", "vendor/icu/common/rbbisetb.cpp",
+    "vendor/icu/common/rbbistbl.cpp", "vendor/icu/common/rbbitblb.cpp",
+    "vendor/icu/common/resbund.cpp", "vendor/icu/common/resbund_cnv.cpp",
+    "vendor/icu/common/resource.cpp", "vendor/icu/common/restrace.cpp",
+    "vendor/icu/common/ruleiter.cpp", "vendor/icu/common/schriter.cpp",
+    "vendor/icu/common/serv.cpp", "vendor/icu/common/servlk.cpp", "vendor/icu/common/servlkf.cpp",
+    "vendor/icu/common/servls.cpp", "vendor/icu/common/servnotf.cpp",
+    "vendor/icu/common/servrbf.cpp", "vendor/icu/common/servslkf.cpp",
+    "vendor/icu/common/sharedobject.cpp", "vendor/icu/common/simpleformatter.cpp",
+    "vendor/icu/common/static_unicode_sets.cpp", "vendor/icu/common/stringpiece.cpp",
+    "vendor/icu/common/stringtriebuilder.cpp", "vendor/icu/common/uarrsort.cpp",
+    "vendor/icu/common/ubidi.cpp", "vendor/icu/common/ubidi_props.cpp",
+    "vendor/icu/common/ubidiln.cpp", "vendor/icu/common/ubiditransform.cpp",
+    "vendor/icu/common/ubidiwrt.cpp", "vendor/icu/common/ubrk.cpp", "vendor/icu/common/ucase.cpp",
+    "vendor/icu/common/ucasemap.cpp", "vendor/icu/common/ucasemap_titlecase_brkiter.cpp",
+    "vendor/icu/common/ucat.cpp", "vendor/icu/common/uchar.cpp",
+    "vendor/icu/common/ucharstrie.cpp", "vendor/icu/common/ucharstriebuilder.cpp",
+    "vendor/icu/common/ucharstrieiterator.cpp", "vendor/icu/common/uchriter.cpp",
+    "vendor/icu/common/ucln_cmn.cpp", "vendor/icu/common/ucmndata.cpp",
+    "vendor/icu/common/ucnv.cpp", "vendor/icu/common/ucnv2022.cpp",
+    "vendor/icu/common/ucnv_bld.cpp", "vendor/icu/common/ucnv_cb.cpp",
+    "vendor/icu/common/ucnv_cnv.cpp", "vendor/icu/common/ucnv_ct.cpp",
+    "vendor/icu/common/ucnv_err.cpp", "vendor/icu/common/ucnv_ext.cpp",
+    "vendor/icu/common/ucnv_io.cpp", "vendor/icu/common/ucnv_lmb.cpp",
+    "vendor/icu/common/ucnv_set.cpp", "vendor/icu/common/ucnv_u16.cpp",
+    "vendor/icu/common/ucnv_u32.cpp", "vendor/icu/common/ucnv_u7.cpp",
+    "vendor/icu/common/ucnv_u8.cpp", "vendor/icu/common/ucnvbocu.cpp",
+    "vendor/icu/common/ucnvdisp.cpp", "vendor/icu/common/ucnvhz.cpp",
+    "vendor/icu/common/ucnvisci.cpp", "vendor/icu/common/ucnvlat1.cpp",
+    "vendor/icu/common/ucnvmbcs.cpp", "vendor/icu/common/ucnvscsu.cpp",
+    "vendor/icu/common/ucnvsel.cpp", "vendor/icu/common/ucol_swp.cpp",
+    "vendor/icu/common/ucptrie.cpp", "vendor/icu/common/ucurr.cpp", "vendor/icu/common/udata.cpp",
+    "vendor/icu/common/udatamem.cpp", "vendor/icu/common/udataswp.cpp",
+    "vendor/icu/common/uenum.cpp", "vendor/icu/common/uhash.cpp", "vendor/icu/common/uhash_us.cpp",
+    "vendor/icu/common/uidna.cpp", "vendor/icu/common/uinit.cpp", "vendor/icu/common/uinvchar.cpp",
+    "vendor/icu/common/uiter.cpp", "vendor/icu/common/ulist.cpp", "vendor/icu/common/uloc.cpp",
+    "vendor/icu/common/uloc_keytype.cpp", "vendor/icu/common/uloc_tag.cpp",
+    "vendor/icu/common/ulocale.cpp", "vendor/icu/common/ulocbuilder.cpp",
+    "vendor/icu/common/umapfile.cpp", "vendor/icu/common/umath.cpp",
+    "vendor/icu/common/umutablecptrie.cpp", "vendor/icu/common/umutex.cpp",
+    "vendor/icu/common/unames.cpp", "vendor/icu/common/unifiedcache.cpp",
+    "vendor/icu/common/unifilt.cpp", "vendor/icu/common/unifunct.cpp",
+    "vendor/icu/common/uniset.cpp", "vendor/icu/common/uniset_closure.cpp",
+    "vendor/icu/common/uniset_props.cpp", "vendor/icu/common/unisetspan.cpp",
+    "vendor/icu/common/unistr.cpp", "vendor/icu/common/unistr_case.cpp",
+    "vendor/icu/common/unistr_case_locale.cpp", "vendor/icu/common/unistr_cnv.cpp",
+    "vendor/icu/common/unistr_props.cpp", "vendor/icu/common/unistr_titlecase_brkiter.cpp",
+    "vendor/icu/common/unorm.cpp", "vendor/icu/common/unormcmp.cpp",
+    "vendor/icu/common/uobject.cpp", "vendor/icu/common/uprops.cpp",
+    "vendor/icu/common/ures_cnv.cpp", "vendor/icu/common/uresbund.cpp",
+    "vendor/icu/common/uresdata.cpp", "vendor/icu/common/usc_impl.cpp",
+    "vendor/icu/common/uscript.cpp", "vendor/icu/common/uscript_props.cpp",
+    "vendor/icu/common/uset.cpp", "vendor/icu/common/uset_props.cpp",
+    "vendor/icu/common/usetiter.cpp", "vendor/icu/common/ushape.cpp",
+    "vendor/icu/common/usprep.cpp", "vendor/icu/common/ustack.cpp",
+    "vendor/icu/common/ustr_cnv.cpp", "vendor/icu/common/ustr_titlecase_brkiter.cpp",
+    "vendor/icu/common/ustr_wcs.cpp", "vendor/icu/common/ustrcase.cpp",
+    "vendor/icu/common/ustrcase_locale.cpp", "vendor/icu/common/ustrenum.cpp",
+    "vendor/icu/common/ustrfmt.cpp", "vendor/icu/common/ustring.cpp",
+    "vendor/icu/common/ustrtrns.cpp", "vendor/icu/common/utext.cpp",
+    "vendor/icu/common/utf_impl.cpp", "vendor/icu/common/util.cpp",
+    "vendor/icu/common/util_props.cpp", "vendor/icu/common/utrace.cpp",
+    "vendor/icu/common/utrie.cpp", "vendor/icu/common/utrie2.cpp",
+    "vendor/icu/common/utrie2_builder.cpp", "vendor/icu/common/utrie_swap.cpp",
+    "vendor/icu/common/uts46.cpp", "vendor/icu/common/utypes.cpp", "vendor/icu/common/uvector.cpp",
+    "vendor/icu/common/uvectr32.cpp", "vendor/icu/common/uvectr64.cpp",
+    "vendor/icu/common/wintz.cpp", "vendor/icu/i18n/alphaindex.cpp",
+    "vendor/icu/i18n/anytrans.cpp", "vendor/icu/i18n/astro.cpp", "vendor/icu/i18n/basictz.cpp",
+    "vendor/icu/i18n/bocsu.cpp", "vendor/icu/i18n/brktrans.cpp", "vendor/icu/i18n/buddhcal.cpp",
+    "vendor/icu/i18n/calendar.cpp", "vendor/icu/i18n/casetrn.cpp", "vendor/icu/i18n/cecal.cpp",
+    "vendor/icu/i18n/chnsecal.cpp", "vendor/icu/i18n/choicfmt.cpp", "vendor/icu/i18n/coleitr.cpp",
+    "vendor/icu/i18n/coll.cpp", "vendor/icu/i18n/collation.cpp",
+    "vendor/icu/i18n/collationbuilder.cpp", "vendor/icu/i18n/collationcompare.cpp",
+    "vendor/icu/i18n/collationdata.cpp", "vendor/icu/i18n/collationdatabuilder.cpp",
+    "vendor/icu/i18n/collationdatareader.cpp", "vendor/icu/i18n/collationdatawriter.cpp",
+    "vendor/icu/i18n/collationfastlatin.cpp", "vendor/icu/i18n/collationfastlatinbuilder.cpp",
+    "vendor/icu/i18n/collationfcd.cpp", "vendor/icu/i18n/collationiterator.cpp",
+    "vendor/icu/i18n/collationkeys.cpp", "vendor/icu/i18n/collationroot.cpp",
+    "vendor/icu/i18n/collationrootelements.cpp", "vendor/icu/i18n/collationruleparser.cpp",
+    "vendor/icu/i18n/collationsets.cpp", "vendor/icu/i18n/collationsettings.cpp",
+    "vendor/icu/i18n/collationtailoring.cpp", "vendor/icu/i18n/collationweights.cpp",
+    "vendor/icu/i18n/compactdecimalformat.cpp", "vendor/icu/i18n/coptccal.cpp",
+    "vendor/icu/i18n/cpdtrans.cpp", "vendor/icu/i18n/csdetect.cpp", "vendor/icu/i18n/csmatch.cpp",
+    "vendor/icu/i18n/csr2022.cpp", "vendor/icu/i18n/csrecog.cpp", "vendor/icu/i18n/csrmbcs.cpp",
+    "vendor/icu/i18n/csrsbcs.cpp", "vendor/icu/i18n/csrucode.cpp", "vendor/icu/i18n/csrutf8.cpp",
+    "vendor/icu/i18n/curramt.cpp", "vendor/icu/i18n/currfmt.cpp", "vendor/icu/i18n/currpinf.cpp",
+    "vendor/icu/i18n/currunit.cpp", "vendor/icu/i18n/dangical.cpp", "vendor/icu/i18n/datefmt.cpp",
+    "vendor/icu/i18n/dayperiodrules.cpp", "vendor/icu/i18n/dcfmtsym.cpp",
+    "vendor/icu/i18n/decContext.cpp", "vendor/icu/i18n/decNumber.cpp",
+    "vendor/icu/i18n/decimfmt.cpp", "vendor/icu/i18n/displayoptions.cpp",
+    "vendor/icu/i18n/double-conversion-bignum-dtoa.cpp",
+    "vendor/icu/i18n/double-conversion-bignum.cpp",
+    "vendor/icu/i18n/double-conversion-cached-powers.cpp",
+    "vendor/icu/i18n/double-conversion-double-to-string.cpp",
+    "vendor/icu/i18n/double-conversion-fast-dtoa.cpp",
+    "vendor/icu/i18n/double-conversion-string-to-double.cpp",
+    "vendor/icu/i18n/double-conversion-strtod.cpp", "vendor/icu/i18n/dtfmtsym.cpp",
+    "vendor/icu/i18n/dtitvfmt.cpp", "vendor/icu/i18n/dtitvinf.cpp", "vendor/icu/i18n/dtptngen.cpp",
+    "vendor/icu/i18n/dtrule.cpp", "vendor/icu/i18n/erarules.cpp", "vendor/icu/i18n/esctrn.cpp",
+    "vendor/icu/i18n/ethpccal.cpp", "vendor/icu/i18n/fmtable.cpp",
+    "vendor/icu/i18n/fmtable_cnv.cpp", "vendor/icu/i18n/format.cpp",
+    "vendor/icu/i18n/formatted_string_builder.cpp", "vendor/icu/i18n/formattedval_iterimpl.cpp",
+    "vendor/icu/i18n/formattedval_sbimpl.cpp", "vendor/icu/i18n/formattedvalue.cpp",
+    "vendor/icu/i18n/fphdlimp.cpp", "vendor/icu/i18n/fpositer.cpp", "vendor/icu/i18n/funcrepl.cpp",
+    "vendor/icu/i18n/gender.cpp", "vendor/icu/i18n/gregocal.cpp", "vendor/icu/i18n/gregoimp.cpp",
+    "vendor/icu/i18n/hebrwcal.cpp", "vendor/icu/i18n/indiancal.cpp",
+    "vendor/icu/i18n/inputext.cpp", "vendor/icu/i18n/islamcal.cpp",
+    "vendor/icu/i18n/iso8601cal.cpp", "vendor/icu/i18n/japancal.cpp",
+    "vendor/icu/i18n/listformatter.cpp", "vendor/icu/i18n/measfmt.cpp",
+    "vendor/icu/i18n/measunit.cpp", "vendor/icu/i18n/measunit_extra.cpp",
+    "vendor/icu/i18n/measure.cpp", "vendor/icu/i18n/msgfmt.cpp",
+    "vendor/icu/i18n/messageformat2.cpp", "vendor/icu/i18n/messageformat2_arguments.cpp",
+    "vendor/icu/i18n/messageformat2_checker.cpp", "vendor/icu/i18n/messageformat2_data_model.cpp",
+    "vendor/icu/i18n/messageformat2_errors.cpp", "vendor/icu/i18n/messageformat2_evaluation.cpp",
+    "vendor/icu/i18n/messageformat2_formatter.cpp",
+    "vendor/icu/i18n/messageformat2_formattable.cpp",
+    "vendor/icu/i18n/messageformat2_function_registry.cpp",
+    "vendor/icu/i18n/messageformat2_parser.cpp", "vendor/icu/i18n/messageformat2_serializer.cpp",
+    "vendor/icu/i18n/name2uni.cpp", "vendor/icu/i18n/nfrs.cpp", "vendor/icu/i18n/nfrule.cpp",
+    "vendor/icu/i18n/nfsubs.cpp", "vendor/icu/i18n/nortrans.cpp", "vendor/icu/i18n/nultrans.cpp",
+    "vendor/icu/i18n/number_affixutils.cpp", "vendor/icu/i18n/number_asformat.cpp",
+    "vendor/icu/i18n/number_capi.cpp", "vendor/icu/i18n/number_compact.cpp",
+    "vendor/icu/i18n/number_currencysymbols.cpp", "vendor/icu/i18n/number_decimalquantity.cpp",
+    "vendor/icu/i18n/number_decimfmtprops.cpp", "vendor/icu/i18n/number_fluent.cpp",
+    "vendor/icu/i18n/number_formatimpl.cpp", "vendor/icu/i18n/number_grouping.cpp",
+    "vendor/icu/i18n/number_integerwidth.cpp", "vendor/icu/i18n/number_longnames.cpp",
+    "vendor/icu/i18n/number_mapper.cpp", "vendor/icu/i18n/number_modifiers.cpp",
+    "vendor/icu/i18n/number_multiplier.cpp", "vendor/icu/i18n/number_notation.cpp",
+    "vendor/icu/i18n/number_output.cpp", "vendor/icu/i18n/number_padding.cpp",
+    "vendor/icu/i18n/number_patternmodifier.cpp", "vendor/icu/i18n/number_patternstring.cpp",
+    "vendor/icu/i18n/number_rounding.cpp", "vendor/icu/i18n/number_scientific.cpp",
+    "vendor/icu/i18n/number_simple.cpp", "vendor/icu/i18n/number_skeletons.cpp",
+    "vendor/icu/i18n/number_symbolswrapper.cpp", "vendor/icu/i18n/number_usageprefs.cpp",
+    "vendor/icu/i18n/number_utils.cpp", "vendor/icu/i18n/numfmt.cpp",
+    "vendor/icu/i18n/numparse_affixes.cpp", "vendor/icu/i18n/numparse_compositions.cpp",
+    "vendor/icu/i18n/numparse_currency.cpp", "vendor/icu/i18n/numparse_decimal.cpp",
+    "vendor/icu/i18n/numparse_impl.cpp", "vendor/icu/i18n/numparse_parsednumber.cpp",
+    "vendor/icu/i18n/numparse_scientific.cpp", "vendor/icu/i18n/numparse_symbols.cpp",
+    "vendor/icu/i18n/numparse_validators.cpp", "vendor/icu/i18n/numrange_capi.cpp",
+    "vendor/icu/i18n/numrange_fluent.cpp", "vendor/icu/i18n/numrange_impl.cpp",
+    "vendor/icu/i18n/numsys.cpp", "vendor/icu/i18n/olsontz.cpp", "vendor/icu/i18n/persncal.cpp",
+    "vendor/icu/i18n/pluralranges.cpp", "vendor/icu/i18n/plurfmt.cpp",
+    "vendor/icu/i18n/plurrule.cpp", "vendor/icu/i18n/quant.cpp",
+    "vendor/icu/i18n/quantityformatter.cpp", "vendor/icu/i18n/rbnf.cpp", "vendor/icu/i18n/rbt.cpp",
+    "vendor/icu/i18n/rbt_data.cpp", "vendor/icu/i18n/rbt_pars.cpp", "vendor/icu/i18n/rbt_rule.cpp",
+    "vendor/icu/i18n/rbt_set.cpp", "vendor/icu/i18n/rbtz.cpp", "vendor/icu/i18n/regexcmp.cpp",
+    "vendor/icu/i18n/regeximp.cpp", "vendor/icu/i18n/regexst.cpp", "vendor/icu/i18n/regextxt.cpp",
+    "vendor/icu/i18n/region.cpp", "vendor/icu/i18n/reldatefmt.cpp", "vendor/icu/i18n/reldtfmt.cpp",
+    "vendor/icu/i18n/rematch.cpp", "vendor/icu/i18n/remtrans.cpp", "vendor/icu/i18n/repattrn.cpp",
+    "vendor/icu/i18n/rulebasedcollator.cpp", "vendor/icu/i18n/scientificnumberformatter.cpp",
+    "vendor/icu/i18n/scriptset.cpp", "vendor/icu/i18n/search.cpp", "vendor/icu/i18n/selfmt.cpp",
+    "vendor/icu/i18n/sharedbreakiterator.cpp", "vendor/icu/i18n/simpletz.cpp",
+    "vendor/icu/i18n/smpdtfmt.cpp", "vendor/icu/i18n/smpdtfst.cpp", "vendor/icu/i18n/sortkey.cpp",
+    "vendor/icu/i18n/standardplural.cpp", "vendor/icu/i18n/string_segment.cpp",
+    "vendor/icu/i18n/strmatch.cpp", "vendor/icu/i18n/strrepl.cpp", "vendor/icu/i18n/stsearch.cpp",
+    "vendor/icu/i18n/taiwncal.cpp", "vendor/icu/i18n/timezone.cpp", "vendor/icu/i18n/titletrn.cpp",
+    "vendor/icu/i18n/tmunit.cpp", "vendor/icu/i18n/tmutamt.cpp", "vendor/icu/i18n/tmutfmt.cpp",
+    "vendor/icu/i18n/tolowtrn.cpp", "vendor/icu/i18n/toupptrn.cpp", "vendor/icu/i18n/translit.cpp",
+    "vendor/icu/i18n/transreg.cpp", "vendor/icu/i18n/tridpars.cpp", "vendor/icu/i18n/tzfmt.cpp",
+    "vendor/icu/i18n/tzgnames.cpp", "vendor/icu/i18n/tznames.cpp",
+    "vendor/icu/i18n/tznames_impl.cpp", "vendor/icu/i18n/tzrule.cpp",
+    "vendor/icu/i18n/tztrans.cpp", "vendor/icu/i18n/ucal.cpp", "vendor/icu/i18n/ucln_in.cpp",
+    "vendor/icu/i18n/ucol.cpp", "vendor/icu/i18n/ucol_res.cpp", "vendor/icu/i18n/ucol_sit.cpp",
+    "vendor/icu/i18n/ucoleitr.cpp", "vendor/icu/i18n/ucsdet.cpp", "vendor/icu/i18n/udat.cpp",
+    "vendor/icu/i18n/udateintervalformat.cpp", "vendor/icu/i18n/udatpg.cpp",
+    "vendor/icu/i18n/ufieldpositer.cpp", "vendor/icu/i18n/uitercollationiterator.cpp",
+    "vendor/icu/i18n/ulistformatter.cpp", "vendor/icu/i18n/ulocdata.cpp",
+    "vendor/icu/i18n/umsg.cpp", "vendor/icu/i18n/unesctrn.cpp", "vendor/icu/i18n/uni2name.cpp",
+    "vendor/icu/i18n/units_data.cpp", "vendor/icu/i18n/units_complexconverter.cpp",
+    "vendor/icu/i18n/units_converter.cpp", "vendor/icu/i18n/units_router.cpp",
+    "vendor/icu/i18n/unum.cpp", "vendor/icu/i18n/unumsys.cpp", "vendor/icu/i18n/upluralrules.cpp",
+    "vendor/icu/i18n/uregex.cpp", "vendor/icu/i18n/uregexc.cpp", "vendor/icu/i18n/uregion.cpp",
+    "vendor/icu/i18n/usearch.cpp", "vendor/icu/i18n/uspoof.cpp",
+    "vendor/icu/i18n/uspoof_build.cpp", "vendor/icu/i18n/uspoof_conf.cpp",
+    "vendor/icu/i18n/uspoof_impl.cpp", "vendor/icu/i18n/utf16collationiterator.cpp",
+    "vendor/icu/i18n/utf8collationiterator.cpp", "vendor/icu/i18n/utmscale.cpp",
+    "vendor/icu/i18n/utrans.cpp", "vendor/icu/i18n/vtzone.cpp", "vendor/icu/i18n/vzone.cpp",
+    "vendor/icu/i18n/windtfmt.cpp", "vendor/icu/i18n/winnmfmt.cpp",
+    "vendor/icu/i18n/wintzimpl.cpp", "vendor/icu/i18n/zonemeta.cpp", "vendor/icu/i18n/zrule.cpp",
+    "vendor/icu/i18n/ztrans.cpp",
+];
+
+/// The data package, as the one object that is not compiled from anything.
+///
+/// `icudata.S` is an `.incbin` of `icudt78l.dat` under the name
+/// `U_ICUDATA_ENTRY_POINT` expands to, which is ICU's static data packaging.
+/// It is 31.6 MB against 1.4 MB for all the code a formatting program takes,
+/// so it is the whole of what `--icu` has to slice, and it is not per target:
+/// one little-endian package answers every LE machine where a Rust staticlib
+/// would have been rebuilt for each.
+/// The assembly that includes the package, compiled per program rather than
+/// into the archive: the code is the same everywhere and the data is not.
+const ICU_DATA_UNIT: &str = "vendor/icu/icudata.S";
+
 /// The C++ units, which are why the link line asks for the
 /// C++ standard library rather than for the unwinder alone.
 ///
@@ -2479,6 +2805,11 @@ fn locate_vendor() -> Vec<PathBuf> {
     VENDOR_UNITS.iter().map(|u| dir.join(u)).collect()
 }
 
+fn locate_icu() -> Vec<PathBuf> {
+    let dir = runtime_dir();
+    ICU_UNITS.iter().map(|u| dir.join(u)).collect()
+}
+
 fn locate_boringssl() -> Vec<PathBuf> {
     let dir = runtime_dir();
     BORINGSSL_UNITS.iter().map(|u| dir.join(u)).collect()
@@ -2555,29 +2886,6 @@ fn napi_link(graph: &loader::Graph<'_>) -> Vec<String> {
     out
 }
 
-/// What `Intl` links, which is the same ICU4C node bundles.
-///
-/// The version has to be node's for the output to be node's, and this build
-/// takes the machine's: ICU 78.3 here against node 26.8.1's ICU 78.3. That is
-/// a coincidence of an up-to-date box rather than a rule, and it is why the
-/// library is to be vendored rather than found. `NEXT-ICU.md` carries it.
-fn icu_libraries(ir: &str, sanitize: bool) -> Vec<String> {
-    // The counting tables pull `intl.o` in as surely as a call does, and a
-    // program that names one of the three types without ever formatting emits
-    // the table and not the call. The TUI golden build is where that showed
-    // up: `ts_elem_plural_rules_drop` with no `ts_intl_` anywhere in the
-    // module, and the linker blamed the archive.
-    // Under the sanitisers dead stripping is off, so the archive is taken
-    // whole and `intl.o` arrives whether the program reached it or not. That
-    // is what the TUI golden build found: `ts_elem_plural_rules_drop` undefined
-    // in a scene with no `Intl` in it at all.
-    let reaches = ["@ts_intl_", "@ts_elem_number_format", "@ts_elem_list_format",
-                   "@ts_elem_plural_rules"];
-    if !sanitize && !reaches.iter().any(|n| ir.contains(n)) {
-        return Vec::new();
-    }
-    ["-licui18n", "-licuuc", "-licudata"].iter().map(|s| (*s).to_string()).collect()
-}
 
 fn gl_libraries(ir: &str) -> Vec<String> {
     if !ir.contains("@ts_gfx_") {
@@ -2608,6 +2916,17 @@ fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/raylib/external/glfw/include").display()),
         format!("-I{}", dir.join("vendor/raygui").display()),
         format!("-I{}", dir.join("vendor/sqlite").display()),
+        // ICU's two libraries, ahead of the machine's headers rather than
+        // beside them: a box with `libicu-dev` on it has `unicode/uloc.h` on
+        // the default search path too, and `intl.c` compiled against those
+        // while linking these is a version skew nothing would report.
+        format!("-I{}", dir.join("vendor/icu/common").display()),
+        format!("-I{}", dir.join("vendor/icu/i18n").display()),
+        // Where `icudata.S` finds the package it includes. The assembler
+        // resolves `.incbin` against the include path, and the file keeps the
+        // name ICU gave it because `icupkg` derives an item's expected prefix
+        // from the filename and fails on every call otherwise.
+        format!("-I{}", dir.join("vendor/icu/data").display()),
     ]
 }
 
@@ -2697,6 +3016,11 @@ OPTIONS
                   `--sanitize`: the two shadow the same address space
     --sanitize    build with the address and undefined behaviour sanitisers,
                   and stop at the first thing either of them finds
+    --icu=<tags>  which locales `Intl` carries data for, as a comma-separated
+                  list, or `full` for every locale ICU has. The default is the
+                  tags the program writes, which is what makes a formatting
+                  program 2 MB rather than 33; a program that reads its tag
+                  out of a request header carries them all and says so here
     --emit-llvm   same as the `emit` command
     --run         same as the `run` command"
     );
@@ -2711,7 +3035,7 @@ fn build_via_mir(
     module_name: &str,
     fast_math: bool,
     rc_check: bool,
-) -> Result<String, infer::Error> {
+) -> Result<(String, icu::Needs), infer::Error> {
     let tp = std::time::Instant::now();
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let mut b = build::Builder::new(analysis, graph);
@@ -2940,10 +3264,109 @@ fn build_via_mir(
     if phase {
         eprintln!("  emit: {} ms ({} bytes)", te.elapsed().as_millis(), ir.len());
     }
-    Ok(ir)
+    Ok((ir, b.icu.clone()))
 }
 
 fn fail(msg: &str) -> ! {
     eprintln!("tsllvm: {msg}");
     std::process::exit(1);
+}
+
+/// The program's own copy of ICU's data, sliced to what it reaches.
+///
+/// `None` where the program reaches no `Intl` at all, which is nearly all of
+/// them: the object is 31.6 MB before slicing and nothing links it by
+/// accident, the archive member holding the binding not being taken either.
+///
+/// The slice is written into the program's build directory under the name ICU
+/// gave the package, because `icudata.S` includes it by that name and because
+/// ICU derives an item's expected prefix from it. The assembly is the vendored
+/// one, compiled here rather than in the shared archive: the code is the same
+/// for every program and the data is not.
+fn icu_data_object(
+    dir: &Path,
+    ir: &str,
+    needs: &icu::Needs,
+    asked: &IcuSlice,
+    opt_level: &str,
+    tc: &Toolchain,
+) -> Option<PathBuf> {
+    let surfaces = icu::Surfaces::of(ir);
+    if !surfaces.any() {
+        return None;
+    }
+    let source = runtime_dir().join("vendor/icu/data/icudt78l.dat");
+    let bytes = std::fs::read(&source)
+        .unwrap_or_else(|e| fail(&format!("reading {}: {e}", source.display())));
+    let package = icu::Package::read(&bytes).unwrap_or_else(|e| fail(&e));
+    let all: Vec<String> = package.items.iter().map(|i| i.name.clone()).collect();
+    // What the call sites asked for, widened by what `--icu` named.
+    let mut needs = needs.clone();
+    let mut every = false;
+    match asked {
+        IcuSlice::Reached => {}
+        // The world, which is what a program reading a tag out of a request
+        // header wants and is the package ICU ships.
+        IcuSlice::Full => every = true,
+        IcuSlice::Named(tags) => {
+            for t in tags {
+                needs.saw(t);
+            }
+        }
+    }
+    let keep = if every {
+        all.iter().cloned().collect()
+    } else {
+        package.closure(&icu::roots(&package, &needs, &surfaces, &all))
+    };
+    let sliced = package.write(&keep);
+    if std::env::var_os("TSLLVM_ICU").is_some() {
+        eprintln!(
+            "icu: {} of {} items, {:.2} MB of {:.2}",
+            keep.len(),
+            all.len(),
+            sliced.len() as f64 / 1_048_576.0,
+            bytes.len() as f64 / 1_048_576.0
+        );
+        if std::env::var_os("TSLLVM_ICU_LIST").is_some() {
+            for n in &keep {
+                eprintln!("  {n}");
+            }
+        }
+    }
+    let data = dir.join("icudt78l.dat");
+    if let Some(keep_at) = std::env::var_os("TSLLVM_ICU_SAVE") {
+        let _ = std::fs::write(PathBuf::from(keep_at), &sliced);
+    }
+    std::fs::write(&data, &sliced)
+        .unwrap_or_else(|e| fail(&format!("writing {}: {e}", data.display())));
+    let obj = dir.join("icudata.o");
+    let asm = runtime_dir().join(ICU_DATA_UNIT);
+    // The build directory first on the include path, so the `.incbin` finds
+    // this program's package rather than the whole one beside the assembly.
+    let status = tc
+        .command(false)
+        .arg(opt_level)
+        .arg(format!("-I{}", dir.display()))
+        .arg("-c")
+        .arg(&asm)
+        .arg("-o")
+        .arg(&obj)
+        .status();
+    match status {
+        Ok(s) if s.success() => Some(obj),
+        _ => fail("could not assemble the ICU data for this program"),
+    }
+}
+
+/// What `--icu` asked for.
+enum IcuSlice {
+    /// The locales the program writes, which is the default and is what makes
+    /// a formatting program small.
+    Reached,
+    /// A set named at the command line, for a program whose tag arrives in a
+    /// request rather than in its source.
+    Named(Vec<String>),
+    /// Every locale ICU carries.
+    Full,
 }

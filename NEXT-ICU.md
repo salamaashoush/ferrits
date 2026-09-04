@@ -15,6 +15,7 @@ Read off the binaries on this machine rather than remembered:
 node 26.8.1   143 MB   ICU 78.3, CLDR 48.0, Unicode 17.0, tz 2026c, full data
 bun 1.4.0      77 MB   JavaScriptCore, ICU4C, full data
 deno 2.9.5    104 MB   V8, ICU4C, *small* data: English only
+tsllvm       53.9 MB   ICU 78.3 vendored, sliced per program
 this machine           ICU 78.3, headers and the slicing tools installed
 ```
 
@@ -132,34 +133,68 @@ knows has to be rediscovered by a failing differential sweep. `data.h` reached
 It also cannot do `Collator` or `Segmenter` at all: node exposes no way to read
 collation weights out of itself.
 
-## What is left, and it is the slicing
+## The slicing, which is built
 
 Two independent axes, both confirmed on this machine, and the compiler is in a
 position node, bun and deno are not: the API table **is** the surface, so an
 `Intl.Collator` no program reaches is statically visible.
 
-**The data, which is 85% of the weight.** `libicudata.so.78.3` is 31.6 MB
-against `libicui18n` at 3.5 MB and `libicuuc` at 2.0. `icupkg` takes a package
-apart at exactly the granularity wanted; a full `icudtl.dat` listed 2,369
-items:
+**The data, which is 85% of the weight**, and `src/icu.rs` is the package read
+and written in Rust rather than by `icupkg`: shelling out to a tool that may
+not be installed would put the machine back in the answer, which is what
+vendoring took out of it. The rules are that tool's own, read out of
+`tools/toolutil/pkgitems.cpp`. `icudt78l.dat` holds 4,305 items:
 
 ```
-723 root bundles (one per locale)     261 unit/
-394 lang/                             100 coll/
-310 curr/                              33 brkitr/
-267 zone/                               3 translit/
-267 region/                             3 rbnf/
+982 root bundles (one per locale)     535 unit/    3.08 MB
+618 curr/                             211 supplemental
+545 zone/                             177 coll/    3.21 MB
+544 region/                           112 rbnf/
+542 lang/                              36 brkitr/  3.64 MB
 ```
 
-A program that writes `"de-DE"` keeps `root` + `de` + `de_DE` and drops the
-rest. Two traps: the slice is a **dependency closure**, not a filter
-(`brkitr/de.res` depends on `brkitr/root.res`, `coll/root.res` on
-`coll/ucadata.icu`, and `icupkg` reports the edges), and `icupkg` derives the
-expected item prefix from the **filename**, so the file has to be called
-`icudt78l.dat` or every call fails.
+A program that writes `"de-DE"` keeps 21 of them. What it costs is the whole
+of the point:
 
-**The code.** `unicode/uconfig.h` carries thirteen switches that compile whole
-subsystems out: `UCONFIG_NO_COLLATION`, `NO_BREAK_ITERATION`, `NO_FORMATTING`,
+```
+console.log("hello world")                    39,400 bytes, no ICU at all
+one NumberFormat, one locale               2,275 KB   21 items,  0.99 MB
+Collator, one locale                       2,727 KB   25 items,  1.93 MB
+DateTimeFormat, one locale                 3,887 KB   29 items,  1.36 MB
+Segmenter, Japanese                        5,759 KB   43 items,  4.62 MB
+all eight surfaces, one locale             8,875 KB   65 items,  6.18 MB
+a tag read at run time                     8,087 KB 1,601 items, 6.66 MB
+--icu=full                                33,595 KB 4,305 items, 31.57 MB
+```
+
+**It is a dependency closure and not a filter**, and every edge below was found
+by a sweep that formatted differently rather than by reading the format.
+
+- A bundle's parent is its name truncated at the last `_`, and `root` where
+  there is none.
+- An alias bundle is 96 bytes holding one `%%ALIAS`, and it is a
+  `URES_TABLE16`: skipping that type left `coll/nb.res` unresolved, so
+  Norwegian sorted as German while the program ran and said nothing.
+- `%%Parent` is a `URES_STRING_V2` and is usually *pooled*, so the pool bundle
+  has to be read to see it. `en_GB`'s parent is `en_001`; without it every
+  English date lost its month names and still formatted.
+- `curr/` is needed by **every** surface, not only by a currency: each ICU
+  formatter builds a number format inside itself. A decimal format without it
+  fails at `format` and `udat_open` fails outright.
+- `nfkc.nrm` is not compiled into the library the way NFC and NFD are, and the
+  dictionary break iterators normalise before they look a word up. Without it
+  Japanese was one segment rather than four.
+- `timezoneTypes.res` holds every BCP-47 keyword type alias whatever its name
+  suggests, `gregory` to `gregorian` and `phonebk` to `phonebook`. Without it
+  `uloc_toLegacyType` answers the tag back and the option quietly does nothing.
+- `res_index.res` is the list ICU reads to know which locales it has.
+
+And the fallback goes **up and never down**: `de` needs `root` and not
+`de_DE`. Taking every tag the written one is a prefix of kept 245 English
+currency bundles for a program that wrote `en`.
+
+**The code is the axis still open.** `unicode/uconfig.h` carries thirteen
+switches that compile whole subsystems out: `UCONFIG_NO_COLLATION`, `NO_BREAK_ITERATION`, `NO_FORMATTING`,
 `NO_REGULAR_EXPRESSIONS`, `NO_TRANSLITERATION`, `NO_NORMALIZATION`,
 `NO_CONVERSION`, `NO_IDNA`, `NO_MF2`, `NO_FILTERED_BREAK_ITERATION`,
 `NO_LEGACY_CONVERSION`, `NO_SERVICE`, `NO_FILE_IO`, and `UCONFIG_ONLY_COLLATION`
@@ -174,14 +209,22 @@ binary built where `LANG=de_DE` and run where `LANG=ja_JP` formats as the slice
 it carries. `--icu=de,fr,ja` names a set and `--icu=full` carries the world,
 which is what a program reading a locale out of a request header wants.
 
-**And ICU has to be vendored before any of that means anything.** Today the
-link is against the machine's ICU, which happens to be node's version exactly.
-That is a coincidence of an up-to-date box, and it makes a compiled program's
-output a function of the machine that compiled it, which is the failure
-`ROADMAP.md` exists to prevent. It goes beside BoringSSL, raylib and sqlite in
-`runtime/vendor/`. The data file is **not per target**: one little-endian
-`icudt78l.dat` serves every LE target, unlike a Rust staticlib, which is the
-answer to the cross-compilation objection ICU4X could not meet.
+**ICU is vendored, and that came first.** The link used to be against the
+machine's, which happened to be node's version exactly; that was a coincidence
+of an up-to-date box and it made a compiled program's output a function of the
+machine that compiled it, which is the failure `ROADMAP.md` exists to prevent.
+It is now `runtime/vendor/icu/`, beside BoringSSL, raylib and sqlite: 456
+translation units from ICU's own `common/sources.txt` and `i18n/sources.txt`,
+and `data/icudt78l.dat` reached through an `.incbin` under the name
+`U_ICUDATA_ENTRY_POINT` expands to, which is ICU's static data packaging.
+
+The data file is **not per target**: one little-endian `icudt78l.dat` serves
+every LE target, unlike a Rust staticlib, which is the answer to the
+cross-compilation objection ICU4X could not meet. What it costs is a compiler
+of 53.9 MB rather than 37.9, the package deflating to 12.16 MB and the sources
+to 3.64, and one cold build of 34 seconds that every later build reads out of
+the object cache. A program that reaches no `Intl` pays none of it: `hello.ts`
+is 72,304 bytes and links no ICU member at all.
 
 ## The traps, already paid for
 
@@ -221,14 +264,10 @@ string here is UTF-8 and cannot carry an unpaired surrogate:
 
 ## The order
 
-1. Vendor ICU4C 78.3, and pin it to node's version rather than the machine's.
-2. `--icu`, over both axes.
-3. `formatToParts` and `resolvedOptions` on the three built surfaces.
+1. The code axis of `--icu`: the `uconfig.h` switches, per configuration with
+   the object cache behind them. The data axis is built and is above.
+2. `formatToParts` and `resolvedOptions` on the built surfaces.
    `unumf_resultAsValue` plus `ufmtval_nextPosition` gives the parts with their
    field types, and `src/api/record.rs` is where a `{ type, value }` goes.
-4. The five constructors declared and not built: `DateTimeFormat`,
-   `RelativeTimeFormat`, `DisplayNames`, `Collator`, `Segmenter`. ICU has all
-   five behind `udat_*`, `ureldatefmt_*`, `uldn_*`, `ucol_*` and `ubrk_*`, so
-   each is a binding rather than a data problem.
-5. The `toLocaleString` members that wait on `DateTimeFormat`: `Date`'s three,
-   and one on each of the nine `Temporal` classes.
+3. The `toLocaleString` members that waited on `DateTimeFormat`: `Date`'s
+   three, and one on each of the nine `Temporal` classes.

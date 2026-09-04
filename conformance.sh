@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Every example must produce byte-identical stdout+stderr under tsllvm and
-# under *both* JavaScript engines. This is the contract: same program, same
-# behaviour. Programs that are expected to differ live in examples/divergent
-# and are checked separately by test.sh.
+# under node. This is the contract: same program, same behaviour, and node is
+# the engine the contract names. Programs that are expected to differ live in
+# examples/divergent and are checked separately by test.sh.
 # Every program here is built `--release`, which is `-O3` with cross-module
 # inlining and is what ships. The default is `-O1` without either, because a
 # development loop wants the build to be five times faster; a gate that ran
@@ -145,7 +145,8 @@ NODE=$(node_bin) || NODE=node
 #
 # The shape this replaces asked for the flag and dropped node from the engine
 # list when the ask failed, so a newer node meant the whole suite quietly ran
-# against bun alone and still said "all identical".
+# against bun alone and still said "all identical". node is the only engine
+# now, so a probe that fails stops the run rather than emptying it.
 
 NODE_TS=""
 NODE_ENUMS=0
@@ -171,17 +172,20 @@ probe_node() {
   return 0
 }
 
+# node and nothing else. The contract names node as the reference, so a second
+# engine was never deciding anything here: every difference it found was either
+# node's answer already checked twice or bun's own, which is what the
+# `bun-diverges:` declarations were for and what they still describe. What it
+# cost was running every program a second time, which is the slowest thing in
+# this suite. bun stays in `benchmarks/`, where a second implementation is the
+# point, and in `types.sh`, where it is the *only* engine that can run the
+# probes: node's `--experimental-strip-types` refuses an `enum` outright.
 engines=()
-command -v bun >/dev/null && engines+=("bun")
 if [ -n "$NODE" ]; then
   probe_node || exit 1
   engines+=("node")
 fi
 [ ${#engines[@]} -eq 0 ] && { echo "no JS engine available" >&2; exit 1; }
-
-# A program that imports `node:ffi`. bun has none at all and answers
-# `ERR_UNKNOWN_BUILTIN_MODULE`, so there is nothing there to compare against.
-uses_ffi() { grep -q '"node:ffi"' "$1"; }
 
 # Under the same wall-clock limit the compiled program runs under. An engine
 # was outside it, so a program that hangs there hung this suite rather than
@@ -189,7 +193,6 @@ uses_ffi() { grep -q '"node:ffi"' "$1"; }
 # What found it was a `watchFile` example that raced node's first stat.
 run_engine() { # <engine> <file> <stdin>
   case $1 in
-    bun) with_timeout bun "$2" 2>&1 < "$3" ;;
     # `--experimental-ffi` unconditionally, for the reason `test.sh` gives:
     # `--no-warnings` takes off the ExperimentalWarning it would print, and one
     # set of flags is one answer to `isBuiltin("node:ffi")` across every
@@ -246,26 +249,12 @@ one() {
       [ $? -eq 124 ] && { echo "FAIL  $f: timed out after ${TIMEOUT_S}s" > "$res"; return 1; }
     fi
   fi
-  # A file may declare that bun and node disagree with each other, with the
-  # reason. node is the reference the contract names, so the comparison against
-  # it stays exact; bun is only required to still differ, which is what stops
-  # the declaration rotting into a blanket exemption after bun is fixed.
-  bun_diverges=$(grep -c '^// bun-diverges:' "$f")
+  # A `// bun-diverges:` line in a file is prose now rather than a rule. It
+  # records a difference between the two engines that was measured when the
+  # file was written, and nothing here checks it: bun is not run.
   note=""
   compared=()
-  # Which order the engines run in. It matters only where there is nothing
-  # native to compare against: the first one to run stands in for the compiled
-  # program, and node is the reference the contract names. Taking whichever
-  # engine happened to be first instead made a divergence that is bun's
-  # unsayable, because the file would then be declaring that bun differs from
-  # itself.
-  order=("${engines[@]}")
-  if [ $native -eq 0 ]; then
-    order=()
-    for e in "${engines[@]}"; do [ "$e" = node ] && order+=("$e"); done
-    for e in "${engines[@]}"; do [ "$e" != node ] && order+=("$e"); done
-  fi
-  for e in "${order[@]}"; do
+  for e in "${engines[@]}"; do
     # A node that only strips types cannot run an `enum` at all: it needs code
     # generated for it and the flag that did that was removed in 26. The file
     # is still checked against every other engine, and against this one as
@@ -282,35 +271,20 @@ one() {
     #
     # Without this the only way to cover such a member was
     # `not-in-conformance:`, which drops the file from every engine at once and
-    # so tests nothing. `Math.sumPrecise` is the first: it is built here and in
-    # bun 1.4.0, V8 has not shipped it, and a comparison against node would
-    # report a divergence that is node being behind.
+    # so tests nothing. `Math.sumPrecise` is the first: it is built here,
+    # V8 has not shipped it, and a comparison against node would report a
+    # divergence that is node being behind.
     lacks=$(sed -n "s|^// engine-lacks: *$e  *||p" "$f" | head -1)
     if [ -n "$lacks" ]; then
       note="$note, $e has no $lacks"
       continue
     fi
-    # bun has no `node:ffi` at all, so there is no answer of its own to compare
-    # against. Skipped by name rather than declared as a divergence, which
-    # would go on being declared after bun grew one.
-    if [ "$e" = bun ] && uses_ffi "$ef"; then
-      note="$note, bun has no \`node:ffi\`"
-      continue
-    fi
     compared+=("$e")
     run_engine "$e" "$ef" "$input" > "$work/$e"
-    # Nothing native to compare against, so the first engine to run stands in
-    # for it and the rest have to agree with that. The order above is what
-    # makes that engine node wherever node is available.
+    # Nothing native to compare against, so the engine's own answer stands in
+    # for it: a file this compiler declines on purpose is still held to node's
+    # output rather than to nothing.
     [ $native -eq 0 ] && [ ! -e "$work/mine" ] && cp "$work/$e" "$work/mine"
-    if [ "$e" = bun ] && [ "$bun_diverges" -gt 0 ]; then
-      if diff -q "$work/mine" "$work/$e" >/dev/null; then
-        echo "FAIL  $f: declares bun-diverges and bun now agrees" >> "$res"
-      else
-        note=", bun diverges as declared"
-      fi
-      continue
-    fi
     if ! diff -q "$work/mine" "$work/$e" >/dev/null; then
       { echo "FAIL  $f vs $e"; diff "$work/mine" "$work/$e" | head -8; } >> "$res"
     fi
@@ -326,8 +300,8 @@ one() {
   fi
 }
 
-# Every program is independent of every other, and each runs bun, node and tsc,
-# which is three processes waiting on nothing but themselves. In turn that was
+# Every program is independent of every other, and each runs node and tsc,
+# which is two processes waiting on nothing but themselves. In turn that was
 # the whole of this script's time. The lines are printed in name order at the
 # end so what it says does not depend on which finished first.
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}

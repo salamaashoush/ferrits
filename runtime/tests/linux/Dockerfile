@@ -16,12 +16,12 @@ FROM debian:trixie-slim
 # current. clang is what compiles here and it reads those headers, which the
 # URL parser needs: it is the one vendored unit that is C++.
 #
-# `libicu-dev` is what `intl.c` is: `Intl` is ICU4C bound directly, so the
-# runtime does not link without it. The version here is Debian's rather than
-# node's, which is fine for a compile-and-run check and is not fine for output:
-# `NEXT-ICU.md` is why ICU is to be vendored.
+# No `libicu-dev`. `Intl` is ICU4C and the copy it is, is vendored, so this
+# compiles the same 456 units the compiler does rather than linking whichever
+# version Debian is on. That is the whole point of vendoring it: a program's
+# output stopped being a function of the machine that built it.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      clang lld ca-certificates g++ libicu-dev \
+      clang lld ca-certificates g++ \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /work

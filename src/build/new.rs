@@ -996,6 +996,34 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_intl_list_new", args, Ty::ListFormat, Repr::F64);
             return Ok((rv, Ty::ListFormat, Repr::F64));
         }
+        if cname == "Intl.Collator" {
+            let args = crate::build::lower::intl::collator_args(self, n)?;
+            let rv = self.rt_call("ts_intl_collator_new", args, Ty::Collator, Repr::F64);
+            return Ok((rv, Ty::Collator, Repr::F64));
+        }
+        if cname == "Intl.RelativeTimeFormat" {
+            let args = crate::build::lower::intl::relative_args(self, n)?;
+            let rv = self.rt_call("ts_intl_reltime_new", args, Ty::RelativeFormat, Repr::F64);
+            return Ok((rv, Ty::RelativeFormat, Repr::F64));
+        }
+        if cname == "Intl.DisplayNames" {
+            let args = crate::build::lower::intl::display_args(self, n)?;
+            let rv = self.rt_call("ts_intl_display_new", args, Ty::DisplayNames, Repr::F64);
+            return Ok((rv, Ty::DisplayNames, Repr::F64));
+        }
+        if cname == "Intl.Segmenter" {
+            let words = crate::build::lower::intl::segmenter_words(self, n)?;
+            let args = crate::build::lower::intl::segmenter_args(self, n)?;
+            let ty = Ty::Segmenter(words);
+            let rv = self.rt_call("ts_intl_segmenter_new", args, ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
+        if cname == "Intl.DateTimeFormat" {
+            let args = crate::build::lower::intl::datetime_args(self, n)?;
+            let rv =
+                self.rt_call("ts_intl_datetime_new", args, Ty::DateTimeFormat, Repr::F64);
+            return Ok((rv, Ty::DateTimeFormat, Repr::F64));
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };
             let most = if cname == "URL" { 2 } else { 1 };

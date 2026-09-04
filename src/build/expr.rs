@@ -483,17 +483,27 @@ impl<'a> Builder<'a> {
                 let arms: Vec<(u8, u8)> = match (from, to) {
                     (Some(f), Some(t)) => f
                         .iter()
-                        .filter_map(|(m, _, tag)| {
+                        .filter_map(|(m, ms, tag)| {
                             let by_shape = || {
                                 crate::ty::shape_tagged(&w, &t.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>())
                                     .then(|| crate::ty::unknown_member_for(m))
                                     .flatten()
+                            };
+                            // And a member the target names only wider: a
+                            // `Buffer` under its `Uint8Array`, a `"x"` under
+                            // its `string`. `member_widens` in the checker is
+                            // the same question, and the slot is what makes
+                            // both sound, so it is compared here too rather
+                            // than assumed from the assignability.
+                            let by_width = || {
+                                t.iter().find(|(n, s, _)| m.assignable_to(n) && s == ms)
                             };
                             t.iter()
                                 .find(|(n, _, _)| n == m)
                                 .or_else(|| {
                                     by_shape().and_then(|u| t.iter().find(|(n, _, _)| *n == u))
                                 })
+                                .or_else(by_width)
                                 .map(|(_, _, g2)| (*tag, *g2))
                         })
                         .filter(|(a, b)| a != b)

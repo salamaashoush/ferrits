@@ -55,14 +55,63 @@ impl<'a> Builder<'a> {
                 Some(Ty::Undef | Ty::Null)
             ) || matches!(sp, Expression::NumericLiteral(n) if n.value < 1.0),
         };
+        // A value that may be absent at the top answers `undefined` rather
+        // than a document, which is the one place the writer's own `null` is
+        // the wrong answer: it is a value position everywhere else and this is
+        // not one. The checker gives the call `string | undefined` for it, and
+        // the two sides meet in a slot.
+        let spacing = Spacing { num, text, compact };
+        let optional = matches!(&vty, Ty::Opt(_, n) if n.undef && !n.null);
+        if optional {
+            let out = Ty::Str.opt();
+            let slot = self.temp(out.clone(), Repr::F64);
+            let nullish = self.json_is_nullish(&v);
+            let (gone, here, after) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: nullish, then: gone, else_: here });
+            self.start(gone);
+            self.emit(StmtKind::Assign(
+                Place::Local(slot),
+                RValue::Use(Operand::Const(Const::Undef)),
+            ));
+            self.terminate(Term::Goto(after));
+            self.start(here);
+            let inner = match &vty {
+                Ty::Opt(inner, _) => (**inner).clone(),
+                _ => Ty::Str,
+            };
+            let held = if crate::ty::opt_boxed(&inner) {
+                self.into_temp(RValue::Unbox(v.clone(), inner.clone()), inner.clone(), Repr::F64)
+            } else {
+                v.clone()
+            };
+            let doc = self.json_document(held, &inner, Repr::F64, &spacing, span)?;
+            self.emit(StmtKind::Assign(Place::Local(slot), doc));
+            self.terminate(Term::Goto(after));
+            self.start(after);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(slot))), out, Repr::F64));
+        }
+        let out = self.json_document(v, &vty, vrepr, &spacing, span)?;
+        Ok((out, Ty::Str, Repr::F64))
+    }
+
+    /// The document one value writes, which is the whole of what
+    /// `JSON.stringify` was before an absent one had to answer nothing.
+    fn json_document(
+        &mut self,
+        v: Operand,
+        vty: &Ty,
+        vrepr: Repr,
+        spacing: &Spacing,
+        span: Span,
+    ) -> R<RValue> {
+        let Spacing { num, text, compact } = spacing.clone();
         let w = self.rt_call("ts_json_begin", vec![num, text], Ty::Undef, Repr::F64);
         let w = self.into_temp(w, Ty::Undef, Repr::F64);
         let outer = std::mem::replace(&mut self.json_compact, compact);
-        let written = self.json_write(&w, v, &vty, vrepr, span);
+        let written = self.json_write(&w, v, vty, vrepr, span);
         self.json_compact = outer;
         written?;
-        let out = self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64);
-        Ok((out, Ty::Str, Repr::F64))
+        Ok(self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64))
     }
 
     /// One value, in whatever shape its type says.
@@ -655,4 +704,16 @@ pub fn parse<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (rv, ty, repr) = b.expr(e)?;
     let text = b.materialise(rv, ty, repr);
     Ok((b.rt_call("ts_json_parse", vec![text], Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64))
+}
+
+/// What `JSON.stringify`'s third argument settled: the two the runtime takes
+/// and whether the walk may use the compact separators.
+///
+/// One value rather than three arguments because the writer is now called
+/// twice, once on each side of the branch an absent value takes.
+#[derive(Clone)]
+struct Spacing {
+    num: Operand,
+    text: Operand,
+    compact: bool,
 }

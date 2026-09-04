@@ -627,6 +627,27 @@ impl<'a> Infer<'a> {
         answer
     }
 
+    /// A member the target does not name, held under one that it does.
+    ///
+    /// `string | Buffer` into `string | Uint8Array` is the case: `tsc` takes
+    /// it, node's `Buffer` being a `Uint8Array`, and this used to refuse it
+    /// while accepting the same widening outside a union. What makes it sound
+    /// is the slot: two members that share one are the same word in the cell,
+    /// so the conversion is `SumRetag` renumbering a tag and never a move.
+    /// A member whose slot differs is refused here rather than retagged into
+    /// a cell that means something else.
+    fn member_widens(&self, got: &Ty, want: &Ty, m: &Ty, ys: &[Ty]) -> bool {
+        let (Some(f), Some(t)) = (self.a.tagged_slots(got), self.a.tagged_slots(want)) else {
+            return false;
+        };
+        let Some((_, ms, _)) = f.iter().find(|(n, _, _)| n == m) else {
+            return false;
+        };
+        ys.iter().any(|y| {
+            m.assignable_to(y) && t.iter().any(|(n, s, _)| n == y && s == ms)
+        })
+    }
+
     fn compatible_inner(&self, got: &Ty, want: &Ty) -> bool {
         match (got, want) {
             // `undefined` is assignable to `void` and not the other way round,
@@ -683,6 +704,7 @@ impl<'a> Infer<'a> {
                             || (*want == Ty::Unknown
                                 && crate::ty::unknown_member_for(m)
                                     .is_some_and(|u| ys.contains(&u)))
+                            || self.member_widens(got, want, m, &ys)
                     }),
                     _ => false,
                 }
@@ -1434,6 +1456,20 @@ impl<'a> Infer<'a> {
                     // The same pairs a `Map` walks, and for the same reason:
                     // a query is a list of name and value.
                     Ty::SearchParams => Ty::Tuple(vec![Ty::Str, Ty::Str]),
+                    // Segments walk as the records they hold. Which record it
+                    // is came from the granularity written at the call, which
+                    // is why the type carries it.
+                    Ty::Segments(word) => {
+                        let name = if *word { "WordSegment" } else { "Segment" };
+                        // Interned here rather than looked up: a program that
+                        // only walks its segments never reaches `containing`,
+                        // so nothing else would have made the shape and the
+                        // builder would find none.
+                        match crate::api::record::find(name) {
+                            Some(rec) => Ty::Shape(self.intern_shape((rec.fields)())),
+                            None => Ty::Error,
+                        }
+                    }
                     other => {
                         self.err(
                             s.right.span(),
@@ -2190,11 +2226,9 @@ fn has_break(s: &Statement<'_>) -> bool {
 /// the checker taking the assignment through a rule the builder did not have.
 pub fn sub_member(a: &Analysis, got: &Ty, want: &Ty) -> bool {
     match (got.inner(), want.inner()) {
-        // A `Buffer` is a `Uint8Array`, which is what node's own declaration
-        // says and what makes `writeFile(p, buf)` compile. Nothing goes the
-        // other way: a `Uint8Array` has no `readUInt32BE` and answering one
-        // would be a member that is not there.
-        (Ty::TypedArray(crate::ty::Prim::U8B), Ty::TypedArray(crate::ty::Prim::U8)) => true,
+        // A `Buffer` under a `Uint8Array` is not here: it is in
+        // `Ty::assignable_to`, which both readers of this ask first. One rule
+        // in one place, and this is the second half of it rather than a copy.
         // The four event surfaces are each an `Event`, which is what makes
         // `dispatchEvent(new CustomEvent(...))` compile and what a listener's
         // parameter is declared as. One `TsEvent` carries all five, so which

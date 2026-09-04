@@ -32,11 +32,44 @@
 //! and 1,317. A tag read out of a request header gets no slot and is opened
 //! per call, as node's is.
 //!
-//! The five other constructors are declared and not built. `DateTimeFormat`,
-//! `RelativeTimeFormat`, `DisplayNames`, `Collator` and `Segmenter` are all
-//! ICU surfaces this has not bound yet rather than data it does not have.
+//! `Collator`, `RelativeTimeFormat` and `DisplayNames` are bound the same way
+//! and for the same reason. `Collator` is the one that could not have existed
+//! under a table read out of node at all: `compare` answers an ordering and
+//! never a weight, so nothing can read the sort keys back out of the engine.
+//! `DateTimeFormat` is the one with two ways in, and the standard makes them
+//! exclusive: a `dateStyle` is CLDR's length pattern read whole and the field
+//! options are a skeleton, which is the same compile-time constant the number
+//! options become. `Segmenter` is `ubrk_*` and the second surface a table read
+//! out of node could not have reached: the boundaries are the rules, and node
+//! exposes only their answers.
 
 use super::*;
+
+/// What `segment(s)` answers, which carries the granularity the segmenter was
+/// built with because that decides the record's shape.
+fn segments_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.recv() {
+        Ty::Segmenter(word) => Ok(Ty::Segments(*word)),
+        other => Err(format!("`segment` is a member of `Intl.Segmenter`, not of {other}")),
+    }
+}
+
+/// One segment, or nothing where the index is outside the input.
+fn containing_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let word = match r.recv() {
+        Ty::Segments(word) => *word,
+        other => {
+            return Err(format!("`containing` is a member of `Segments`, not of {other}"));
+        }
+    };
+    Ok(crate::api::record::ty(r, if word { "WordSegment" } else { "Segment" })?.opt())
+}
+
+/// The element a walk over one yields, which is the same record without the
+/// absence: iterating cannot run off the end.
+pub fn segment_record(r: &mut dyn Ret, word: bool) -> Result<Ty, String> {
+    crate::api::record::ty(r, if word { "WordSegment" } else { "Segment" })
+}
 
 members! {
     "Intl" {
@@ -76,19 +109,32 @@ members! {
     // table has and answers for rather than a namespace the walk cannot
     // resolve. ICU has all five; what is missing is the binding.
     "Intl.DateTimeFormat" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::datetime_supported_locales);
     }
 
     "Intl.DateTimeFormat.prototype" {
-        fn format(Num) -> Str = Lower::Todo;
+        // A `Date` or the milliseconds one holds, which is node's own
+        // signature and is two shapes of one argument: the lowering reads the
+        // receiver's time where a `Date` arrives and passes the double either
+        // way, so nothing crosses the boundary but a number.
+        fn format(_) -> Str = Lower::Custom(crate::build::lower::intl::datetime_format);
+        fn formatToParts(_) -> _ = Lower::Todo;
+        fn formatRange(_, _) -> Str = Lower::Todo;
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.Collator" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::collator_supported_locales);
     }
 
     "Intl.Collator.prototype" {
-        fn compare(Str, Str) -> Num = Lower::Todo;
+        // -1, 0 or 1, which is node's answer and not ICU's: ICU names the
+        // three and the standard asks for the numbers.
+        fn compare(Str, Str) -> Num =
+            Lower::Rt("ts_intl_collator_compare", &[Recv, At(0), At(1)]);
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.PluralRules" {
@@ -121,26 +167,57 @@ members! {
     }
 
     "Intl.RelativeTimeFormat" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::relative_supported_locales);
     }
 
     "Intl.RelativeTimeFormat.prototype" {
-        fn format(Num, Str) -> Str = Lower::Todo;
+        // The unit is an argument rather than an option, so unlike everything
+        // else here it is not folded: a program reads it from wherever it read
+        // the number. An unknown one is a `RangeError` naming it, as node's.
+        fn format(Num, Str) -> Str =
+            Lower::Rt("ts_intl_reltime_format", &[Recv, At(0), At(1)]);
+        fn formatToParts(Num, Str) -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.DisplayNames" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::display_supported_locales);
     }
 
     "Intl.DisplayNames.prototype" {
-        fn of(Str) -> Str = Lower::Todo;
+        // `string | undefined`, because `fallback: "none"` answers nothing for
+        // a code the locale has no name for. The runtime hands back the empty
+        // string for that and the lowering reads it as the absent one, which
+        // keeps the boundary one pointer.
+        fn of(Str) -> (Opt<Str>) = Lower::Custom(crate::build::lower::intl::display_of);
+        fn resolvedOptions() -> _ = Lower::Todo;
     }
 
     "Intl.Segmenter" {
-        opt1 supportedLocalesOf(_, _) -> [Str] = Lower::Todo;
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::segmenter_supported_locales);
     }
 
     "Intl.Segmenter.prototype" {
-        fn segment(Str) -> _ = Lower::Todo;
+        // The granularity travels in the receiver's type, because it decides
+        // the shape of what comes back: a word segment carries `isWordLike`
+        // and the other two do not.
+        fn segment(Str) -> _ from segments_ty =
+            Lower::Rt("ts_intl_segmenter_segment", &[Recv, At(0)]);
+        fn resolvedOptions() -> _ = Lower::Todo;
+    }
+
+    // What `segment` answers, which is node's own object rather than an array:
+    // it is iterated, it answers `containing`, and a program that prints one
+    // sees an object. `for...of` and a spread both walk it as the array
+    // `ts_intl_segments_all` builds.
+    "Segments.prototype" {
+        // `containing` and the walk, which is the whole surface: node's
+        // `Segments` carries no `input` of its own, the segments it hands over
+        // carrying one each instead.
+        fn containing(Num) -> _ from containing_ty =
+            Lower::Custom(crate::build::lower::intl::segments_containing);
     }
 }

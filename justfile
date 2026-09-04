@@ -42,7 +42,7 @@ abi: build
 test:
     ./test.sh
 
-[doc("Every example against bun, node and tsc --strict")]
+[doc("Every example against node and tsc --strict")]
 conformance:
     ./conformance.sh
 

@@ -35,14 +35,38 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <unicode/ubrk.h>
+#include <unicode/ucal.h>
+#include <unicode/ucol.h>
+#include <unicode/udat.h>
+#include <unicode/udata.h>
+#include <unicode/udatpg.h>
+#include <unicode/uldnames.h>
 #include <unicode/ulistformatter.h>
 #include <unicode/ucurr.h>
 #include <unicode/uloc.h>
 #include <unicode/unumberformatter.h>
 #include <unicode/upluralrules.h>
+#include <unicode/ureldatefmt.h>
 #include <unicode/ures.h>
 #include <unicode/ustring.h>
 #include <unicode/utypes.h>
+
+// The two record shapes a segment takes, in layout order, which is
+// alphabetical and is not the order node enumerates them in. `abi-check`
+// holds both against the compiler's own layout.
+typedef struct {
+  double index;
+  TsString *input;
+  TsString *segment;
+} TsRecSegment;
+
+typedef struct {
+  double index;
+  TsString *input;
+  int64_t isWordLike;
+  TsString *segment;
+} TsRecWordSegment;
 
 #include "collections.h"
 #include "except.h"
@@ -61,11 +85,25 @@ enum {
   TSI_SURFACE_NUMBER = 0,
   TSI_SURFACE_LIST = 1,
   TSI_SURFACE_PLURAL = 2,
+  /// The four ICU packages that carry a set of their own. `coll/` and
+  /// `brkitr/` are separate packages rather than keys in a locale's bundle,
+  /// and the display names and the relative units are keys in it, so what
+  /// `tsi_available` asks differs per surface and each gets its own number.
+  TSI_SURFACE_COLLATOR = 3,
+  TSI_SURFACE_RELATIVE = 4,
+  TSI_SURFACE_DISPLAY = 5,
+  TSI_SURFACE_SEGMENTER = 6,
+  TSI_SURFACE_DATETIME = 7,
 };
 
 #define TSI_PATH_NUMBER TSI_SURFACE_NUMBER
 #define TSI_PATH_LIST TSI_SURFACE_LIST
 #define TSI_PATH_PLURAL TSI_SURFACE_PLURAL
+#define TSI_PATH_COLLATOR TSI_SURFACE_COLLATOR
+#define TSI_PATH_RELATIVE TSI_SURFACE_RELATIVE
+#define TSI_PATH_DISPLAY TSI_SURFACE_DISPLAY
+#define TSI_PATH_SEGMENTER TSI_SURFACE_SEGMENTER
+#define TSI_PATH_DATETIME TSI_SURFACE_DATETIME
 
 /// The locale a request settles on, as the identifier ICU takes.
 ///
@@ -192,6 +230,21 @@ static void tsi_canonical_tag(const char *in, char *out, int32_t cap) {
 /// `supportedLocalesOf` reports and is not the same question as what
 /// formatting it produces: a locale with no list data of its own still formats
 /// a list, by falling back, and is not in that surface's answer.
+/// Whether ICU carries data of this locale's own for this surface.
+///
+/// `ures_open` throughout and `ures_openDirect` nowhere, which is not a
+/// preference. The direct open puts an *unresolved* alias in ICU's bundle
+/// cache, and every later `ures_open` of the same locale finds that entry
+/// instead of walking it: asking about `nb` for one surface then made it
+/// answer `root` for the next, so it dropped out of whichever set happened to
+/// be asked second. One process, one cache, and the order the program calls
+/// in is not something this may depend on.
+///
+/// Two things then tell a locale of its own from a locale that borrowed: the
+/// warning, which is what a tag with no bundle anywhere gets when it lands on
+/// the default locale, and the actual locale behind the answer, which is
+/// `root` for a borrow and the alias's target for an alias. `nb` is the second
+/// case and `und` the first.
 static int tsi_available(const char *id, int surface) {
   UErrorCode err = U_ZERO_ERROR;
   if (surface == TSI_SURFACE_PLURAL) {
@@ -206,16 +259,48 @@ static int tsi_available(const char *id, int surface) {
     if (all) ures_close(all);
     return has;
   }
-  UResourceBundle *b = ures_openDirect(NULL, id, &err);
-  if (U_FAILURE(err)) {
-    if (b) ures_close(b);
-    return 0;
+  // `Intl.ListFormat` is the one that carries a key rather than a package:
+  // `agq` and `haw` have numbers of their own and borrow their lists, and node
+  // reports them under the one surface and not the other.
+  if (surface == TSI_SURFACE_LIST) {
+    UResourceBundle *b = ures_open(NULL, id, &err);
+    if (U_FAILURE(err) || err == U_USING_DEFAULT_WARNING) {
+      if (b) ures_close(b);
+      return 0;
+    }
+    UResourceBundle *k = ures_getByKey(b, "listPattern", NULL, &err);
+    int has = 0;
+    if (U_SUCCESS(err)) {
+      const char *from = ures_getLocaleByType(k, ULOC_ACTUAL_LOCALE, &err);
+      has = U_SUCCESS(err) && from && strcmp(from, "root") != 0;
+    }
+    if (k) ures_close(k);
+    ures_close(b);
+    return has;
   }
-  const char *key = surface == TSI_SURFACE_LIST ? "listPattern" : "NumberElements";
-  UResourceBundle *k = ures_getByKey(b, key, NULL, &err);
-  int has = U_SUCCESS(err);
-  if (k) ures_close(k);
-  ures_close(b);
+  // Two surfaces read a package of their own, and the locale being in it is
+  // the whole answer: ICU carries no `coll/` entry for one that borrows its
+  // collation, which is how `agq` is in every other set and not in that one.
+  //
+  // `Segmenter` is not one of them, though `brkitr/` is a package too: node
+  // lists `th` and `agq` under it and ICU has a break-iterator entry for
+  // neither, so what it reports is the general set. A dictionary-based break
+  // is data the root bundle carries rather than the locale's own.
+  const char *pkg = NULL;
+  switch (surface) {
+    case TSI_SURFACE_COLLATOR:
+      pkg = U_ICUDATA_NAME U_TREE_SEPARATOR_STRING "coll"; break;
+    case TSI_SURFACE_DISPLAY:
+      pkg = U_ICUDATA_NAME U_TREE_SEPARATOR_STRING "lang"; break;
+    default: break;
+  }
+  UResourceBundle *b = ures_open(pkg, id, &err);
+  int has = U_SUCCESS(err) && err != U_USING_DEFAULT_WARNING;
+  if (has) {
+    const char *from = ures_getLocaleByType(b, ULOC_ACTUAL_LOCALE, &err);
+    has = U_SUCCESS(err) && from && strcmp(from, "root") != 0;
+  }
+  if (b) ures_close(b);
   return has;
 }
 
@@ -424,6 +509,30 @@ TsArray *ts_intl_plural_supported_one(TsString *tag) {
 
 TsArray *ts_intl_plural_supported_many(TsArray *tags) {
   return tsi_supported_many(tags, TSI_PATH_PLURAL);
+}
+
+TsArray *ts_intl_collator_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, TSI_PATH_COLLATOR);
+}
+
+TsArray *ts_intl_collator_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, TSI_PATH_COLLATOR);
+}
+
+TsArray *ts_intl_reltime_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, TSI_PATH_RELATIVE);
+}
+
+TsArray *ts_intl_reltime_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, TSI_PATH_RELATIVE);
+}
+
+TsArray *ts_intl_display_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, TSI_PATH_DISPLAY);
+}
+
+TsArray *ts_intl_display_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, TSI_PATH_DISPLAY);
 }
 
 // ------------------------------------------------------------- number format
@@ -835,4 +944,896 @@ TsString *ts_intl_plural_select(TsPluralRules *p, double value) {
     kept[at]->rc = TS_RC_PERSISTENT;
   }
   return kept[at];
+}
+
+// ------------------------------------------------------------------ collator
+
+/// `Intl.Collator`, which is `ucol_*`.
+///
+/// This is the surface a table read out of node could not have reached at all:
+/// `Intl.Collator.prototype.compare` answers an ordering and never a weight,
+/// so the sort keys behind it cannot be read back from the engine. Binding the
+/// library is what makes it exist here.
+struct TsCollator {
+  int32_t rc;
+  int32_t kind;
+  UCollator *coll;
+  TsiLocale locale;
+};
+
+void ts_intl_collator_dup(void *v) {
+  TsCollator *c = v;
+  if (!c || c->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (c->rc < 0) rc_fail("dup of a Collator whose count is already negative", c);
+  if (c->kind != TS_OBJ_COLLATOR)
+    rc_fail("dup of a Collator with a corrupt kind, probably already freed", c);
+#endif
+  c->rc++;
+}
+
+void ts_intl_collator_drop(void *v) {
+  TsCollator *c = v;
+  if (!c || c->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (c->rc < 0) rc_fail("drop of a Collator whose count is already negative", c);
+  if (c->kind != TS_OBJ_COLLATOR)
+    rc_fail("drop of a Collator with a corrupt kind, probably already freed", c);
+#endif
+  if (--c->rc > 0) return;
+  if (c->coll) ucol_close(c->coll);
+  ts_free(c, (int64_t)sizeof(TsCollator));
+}
+
+TS_ELEM_OPS(ts_elem_collator, void, ts_intl_collator_dup, ts_intl_collator_drop);
+
+/// `new Intl.Collator(locales, options)`.
+///
+/// The three options ICU spells as locale keywords go on the identifier rather
+/// than through `ucol_setAttribute`, because that is where the standard puts
+/// them too: `de-DE-u-co-phonebk-kn-true` and `{ collation: "phonebk",
+/// numeric: true }` are the same request, and a program may write either.
+TsCollator *ts_intl_collator_new(TsString *tag, double usage, double sensitivity,
+                                 double ignore_punct, double numeric,
+                                 double case_first, TsString *collation) {
+  TsCollator *c = ts_alloc((int64_t)sizeof(TsCollator));
+  memset(c, 0, sizeof *c);
+  c->rc = 1;
+  c->kind = TS_OBJ_COLLATOR;
+  tsi_locale_of(tag, TSI_PATH_COLLATOR, &c->locale);
+  // Only `collation` goes on the identifier, because only it selects a
+  // different table: `de-DE-u-co-phonebk` is a collation ICU opens and
+  // `numeric` and `caseFirst` are attributes of whichever one it opened.
+  // `usage: "search"` is a collation of its own by the same rule, and a
+  // written `collation` wins over it as the standard's order does.
+  char id[ULOC_FULLNAME_CAPACITY * 2];
+  const char *co = NULL;
+  if (collation && ts_str_bytes(collation) > 0) {
+    // BCP-47's `phonebk` is ICU's `phonebook`, as its `gregory` is ICU's
+    // `gregorian`. An unconverted one is not an error: `ucol_open` takes the
+    // locale and quietly gives back its default collation, which reads as the
+    // option having done nothing.
+    const char *legacy = uloc_toLegacyType("collation", tsi_cstr(collation));
+    co = legacy ? legacy : tsi_cstr(collation);
+  } else if ((int)usage == 1) {
+    co = "search";
+  }
+  snprintf(id, sizeof id, "%s%s%s", c->locale.id,
+           co ? "@collation=" : "", co ? co : "");
+  UErrorCode err = U_ZERO_ERROR;
+  c->coll = ucol_open(id, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  if ((int)numeric) {
+    ucol_setAttribute(c->coll, UCOL_NUMERIC_COLLATION, UCOL_ON, &err);
+  }
+  if ((int)case_first) {
+    ucol_setAttribute(c->coll, UCOL_CASE_FIRST,
+                      (int)case_first == 1 ? UCOL_UPPER_FIRST : UCOL_LOWER_FIRST,
+                      &err);
+  }
+  // Sensitivity is ICU's strength, plus the one case the two libraries spell
+  // differently: `case` is a tertiary comparison with the accents turned off,
+  // which no single strength says.
+  static const UColAttributeValue STRENGTH[4] = {
+    UCOL_PRIMARY, UCOL_SECONDARY, UCOL_PRIMARY, UCOL_TERTIARY,
+  };
+  ucol_setStrength(c->coll, STRENGTH[(int)sensitivity]);
+  if ((int)sensitivity == 2) {
+    ucol_setAttribute(c->coll, UCOL_CASE_LEVEL, UCOL_ON, &err);
+  }
+  if ((int)ignore_punct) {
+    ucol_setAttribute(c->coll, UCOL_ALTERNATE_HANDLING, UCOL_SHIFTED, &err);
+  }
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return c;
+}
+
+TsString *ts_intl_collator_locale(TsCollator *c) {
+  return tsi_locale_tag(&c->locale);
+}
+
+/// `compare(a, b)`, which answers -1, 0 or 1 as node's does.
+///
+/// `ucol_strcollUTF8` rather than a conversion either side: a string here is
+/// already UTF-8 and ICU compares that form directly, so sorting an array of
+/// them allocates nothing at all.
+double ts_intl_collator_compare(TsCollator *c, TsString *a, TsString *b) {
+  UErrorCode err = U_ZERO_ERROR;
+  UCollationResult r = ucol_strcollUTF8(
+    c->coll, a ? tsi_cstr(a) : "", a ? (int32_t)ts_str_bytes(a) : 0,
+    b ? tsi_cstr(b) : "", b ? (int32_t)ts_str_bytes(b) : 0, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return r == UCOL_LESS ? -1 : (r == UCOL_GREATER ? 1 : 0);
+}
+
+// ------------------------------------------------------- relative time format
+
+/// `Intl.RelativeTimeFormat`, which is `ureldatefmt_*`.
+struct TsRelativeFormat {
+  int32_t rc;
+  int32_t kind;
+  URelativeDateTimeFormatter *fmt;
+  /// `numeric: "always"` is `ureldatefmt_formatNumeric` and `"auto"` is
+  /// `ureldatefmt_format`, which are two entry points rather than an option:
+  /// the second is what turns -1 day into `yesterday` where it has a word for
+  /// it and falls back to the first where it does not.
+  int32_t numeric;
+  TsiLocale locale;
+};
+
+void ts_intl_reltime_dup(void *v) {
+  TsRelativeFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("dup of a RelativeTimeFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_RELATIVE_FORMAT)
+    rc_fail("dup of a RelativeTimeFormat with a corrupt kind, probably already freed", f);
+#endif
+  f->rc++;
+}
+
+void ts_intl_reltime_drop(void *v) {
+  TsRelativeFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("drop of a RelativeTimeFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_RELATIVE_FORMAT)
+    rc_fail("drop of a RelativeTimeFormat with a corrupt kind, probably already freed", f);
+#endif
+  if (--f->rc > 0) return;
+  if (f->fmt) ureldatefmt_close(f->fmt);
+  ts_free(f, (int64_t)sizeof(TsRelativeFormat));
+}
+
+TS_ELEM_OPS(ts_elem_relative_format, void, ts_intl_reltime_dup, ts_intl_reltime_drop);
+
+TsRelativeFormat *ts_intl_reltime_new(TsString *tag, double numeric, double style) {
+  static const UDateRelativeDateTimeFormatterStyle STYLES[3] = {
+    UDAT_STYLE_LONG, UDAT_STYLE_SHORT, UDAT_STYLE_NARROW,
+  };
+  TsRelativeFormat *f = ts_alloc((int64_t)sizeof(TsRelativeFormat));
+  memset(f, 0, sizeof *f);
+  f->rc = 1;
+  f->kind = TS_OBJ_RELATIVE_FORMAT;
+  f->numeric = (int32_t)numeric;
+  tsi_locale_of(tag, TSI_PATH_RELATIVE, &f->locale);
+  UErrorCode err = U_ZERO_ERROR;
+  f->fmt = ureldatefmt_open(f->locale.id, NULL, STYLES[(int)style],
+                            UDISPCTX_CAPITALIZATION_NONE, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return f;
+}
+
+TsString *ts_intl_reltime_locale(TsRelativeFormat *f) {
+  return tsi_locale_tag(&f->locale);
+}
+
+/// The unit, which arrives as the string the call wrote.
+///
+/// Not folded while compiling as the option constants are, because this one is
+/// an argument rather than an option: a program reads it out of the same place
+/// it read the number. Singular and plural are the same unit, which is what
+/// the standard says, and anything else is a `RangeError` naming it, as node's
+/// is.
+static URelativeDateTimeUnit tsi_rel_unit(TsString *unit) {
+  static const struct { const char *name; URelativeDateTimeUnit unit; } UNITS[] = {
+    { "year", UDAT_REL_UNIT_YEAR },     { "quarter", UDAT_REL_UNIT_QUARTER },
+    { "month", UDAT_REL_UNIT_MONTH },   { "week", UDAT_REL_UNIT_WEEK },
+    { "day", UDAT_REL_UNIT_DAY },       { "hour", UDAT_REL_UNIT_HOUR },
+    { "minute", UDAT_REL_UNIT_MINUTE }, { "second", UDAT_REL_UNIT_SECOND },
+  };
+  const char *s = unit ? tsi_cstr(unit) : "";
+  size_t n = unit ? (size_t)ts_str_bytes(unit) : 0;
+  // A trailing `s` is the plural spelling of the same unit and nothing else,
+  // so it is taken off before the comparison rather than doubling the table.
+  if (n > 1 && s[n - 1] == 's') n--;
+  for (size_t i = 0; i < sizeof UNITS / sizeof UNITS[0]; i++) {
+    if (strlen(UNITS[i].name) == n && memcmp(UNITS[i].name, s, n) == 0) {
+      return UNITS[i].unit;
+    }
+  }
+  char msg[160];
+  snprintf(msg, sizeof msg, "Invalid unit argument for format() '%s'",
+           unit ? tsi_cstr(unit) : "undefined");
+  tsi_throw_named("RangeError", msg);
+}
+
+TsString *ts_intl_reltime_format(TsRelativeFormat *f, double value, TsString *unit) {
+  URelativeDateTimeUnit u = tsi_rel_unit(unit);
+  UErrorCode err = U_ZERO_ERROR;
+  UChar out[256];
+  int32_t n = f->numeric
+    ? ureldatefmt_formatNumeric(f->fmt, value, u, out, 256, &err)
+    : ureldatefmt_format(f->fmt, value, u, out, 256, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return tsi_from_utf16(out, n);
+}
+
+// -------------------------------------------------------------- display names
+
+/// `Intl.DisplayNames`, which is `uldn_*` for four of its six types and two
+/// other calls for the rest.
+struct TsDisplayNames {
+  int32_t rc;
+  int32_t kind;
+  ULocaleDisplayNames *ldn;
+  int32_t type;
+  int32_t fallback;
+  TsiLocale locale;
+};
+
+void ts_intl_display_dup(void *v) {
+  TsDisplayNames *d = v;
+  if (!d || d->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (d->rc < 0) rc_fail("dup of a DisplayNames whose count is already negative", d);
+  if (d->kind != TS_OBJ_DISPLAY_NAMES)
+    rc_fail("dup of a DisplayNames with a corrupt kind, probably already freed", d);
+#endif
+  d->rc++;
+}
+
+void ts_intl_display_drop(void *v) {
+  TsDisplayNames *d = v;
+  if (!d || d->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (d->rc < 0) rc_fail("drop of a DisplayNames whose count is already negative", d);
+  if (d->kind != TS_OBJ_DISPLAY_NAMES)
+    rc_fail("drop of a DisplayNames with a corrupt kind, probably already freed", d);
+#endif
+  if (--d->rc > 0) return;
+  if (d->ldn) uldn_close(d->ldn);
+  ts_free(d, (int64_t)sizeof(TsDisplayNames));
+}
+
+TS_ELEM_OPS(ts_elem_display_names, void, ts_intl_display_dup, ts_intl_display_drop);
+
+TsDisplayNames *ts_intl_display_new(TsString *tag, double type, double style,
+                                    double fallback, double language_display) {
+  static const UDisplayContext LENGTH[3] = {
+    UDISPCTX_LENGTH_FULL, UDISPCTX_LENGTH_SHORT, UDISPCTX_LENGTH_SHORT,
+  };
+  TsDisplayNames *d = ts_alloc((int64_t)sizeof(TsDisplayNames));
+  memset(d, 0, sizeof *d);
+  d->rc = 1;
+  d->kind = TS_OBJ_DISPLAY_NAMES;
+  d->type = (int32_t)type;
+  d->fallback = (int32_t)fallback;
+  tsi_locale_of(tag, TSI_PATH_DISPLAY, &d->locale);
+  // `languageDisplay` is ECMA-402's name for the choice between `en-GB` as
+  // "British English" and as "English (United Kingdom)", which ICU calls a
+  // dialect handling rather than a display length.
+  UDisplayContext ctx[3] = {
+    (int)language_display == 0 ? UDISPCTX_DIALECT_NAMES : UDISPCTX_STANDARD_NAMES,
+    LENGTH[(int)style],
+    UDISPCTX_CAPITALIZATION_NONE,
+  };
+  UErrorCode err = U_ZERO_ERROR;
+  d->ldn = uldn_openForContext(d->locale.id, ctx, 3, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return d;
+}
+
+TsString *ts_intl_display_locale(TsDisplayNames *d) {
+  return tsi_locale_tag(&d->locale);
+}
+
+/// `of(code)`, whose answer is the code itself where there is no name for it
+/// and `undefined` where `fallback: "none"` was written.
+///
+/// The empty string stands for that `undefined`: the member answers
+/// `string | undefined` and the emitter reads a zero-length result as the
+/// absent one, which keeps the boundary a `TsString *` rather than a tagged
+/// pair for a case a program almost never asks for.
+TsString *ts_intl_display_of(TsDisplayNames *d, TsString *code) {
+  UChar out[256];
+  int32_t n = 0;
+  UErrorCode err = U_ZERO_ERROR;
+  const char *s = code ? tsi_cstr(code) : "";
+  switch (d->type) {
+    case 0: {
+      char id[ULOC_FULLNAME_CAPACITY];
+      uloc_forLanguageTag(s, id, sizeof id, NULL, &err);
+      if (U_FAILURE(err)) break;
+      n = uldn_localeDisplayName(d->ldn, id, out, 256, &err);
+      break;
+    }
+    case 1: n = uldn_regionDisplayName(d->ldn, s, out, 256, &err); break;
+    case 2: n = uldn_scriptDisplayName(d->ldn, s, out, 256, &err); break;
+    case 3: {
+      // A currency's name is `ucurr_getName` rather than a display name, and
+      // it lends its buffer rather than filling one.
+      UChar iso[4] = { 0, 0, 0, 0 };
+      for (int i = 0; i < 3 && s[i]; i++) iso[i] = (UChar)s[i];
+      int32_t len = 0;
+      UBool none = false;
+      const UChar *name = ucurr_getName(iso, d->locale.id, UCURR_LONG_NAME,
+                                        &none, &len, &err);
+      if (U_SUCCESS(err) && name && !none) return tsi_from_utf16(name, len);
+      n = 0;
+      break;
+    }
+    case 4: {
+      // BCP-47 spells the Gregorian calendar `gregory` and ICU's resource key
+      // is `gregorian`, which is one of a handful of pairs `uloc_toLegacyType`
+      // knows and the only one a sweep of the six common calendars finds. The
+      // untranslated name came back as the code, which reads as a locale with
+      // no data rather than as a spelling this did not convert.
+      const char *legacy = uloc_toLegacyType("calendar", s);
+      n = uldn_keyValueDisplayName(d->ldn, "calendar", legacy ? legacy : s,
+                                   out, 256, &err);
+      break;
+    }
+    default: {
+      // `dateTimeField`, whose names belong to the pattern generator rather
+      // than to the locale display names.
+      static const struct { const char *name; UDateTimePatternField field; } FIELDS[] = {
+        { "era", UDATPG_ERA_FIELD },           { "year", UDATPG_YEAR_FIELD },
+        { "quarter", UDATPG_QUARTER_FIELD },   { "month", UDATPG_MONTH_FIELD },
+        { "weekOfYear", UDATPG_WEEK_OF_YEAR_FIELD },
+        { "weekday", UDATPG_WEEKDAY_FIELD },   { "day", UDATPG_DAY_FIELD },
+        { "dayPeriod", UDATPG_DAYPERIOD_FIELD }, { "hour", UDATPG_HOUR_FIELD },
+        { "minute", UDATPG_MINUTE_FIELD },     { "second", UDATPG_SECOND_FIELD },
+        { "timeZoneName", UDATPG_ZONE_FIELD },
+      };
+      UDateTimePatternGenerator *gen = udatpg_open(d->locale.id, &err);
+      if (U_FAILURE(err)) break;
+      for (size_t i = 0; i < sizeof FIELDS / sizeof FIELDS[0]; i++) {
+        if (strcmp(FIELDS[i].name, s) == 0) {
+          n = udatpg_getFieldDisplayName(gen, FIELDS[i].field,
+                                         UDATPG_WIDE, out, 256, &err);
+          break;
+        }
+      }
+      udatpg_close(gen);
+      break;
+    }
+  }
+  if (U_SUCCESS(err) && n > 0) return tsi_from_utf16(out, n);
+  // `fallback: "code"` answers the code back and `"none"` answers nothing,
+  // which the caller reads as `undefined`.
+  return d->fallback ? (code ? (ts_str_dup(code), code) : ts_str_new_lit(""))
+                     : ts_str_new_lit("");
+}
+
+// ----------------------------------------------------------- date and time
+
+/// `Intl.DateTimeFormat`, which is `udat_*` over a pattern.
+///
+/// Two ways in, and ECMA-402 makes them exclusive. `dateStyle` and `timeStyle`
+/// are CLDR's length patterns read whole, which is what `udat_open` takes as
+/// two lengths; everything else is a set of field options that becomes a
+/// *skeleton* while compiling, exactly as the number options do, and
+/// `udatpg_getBestPattern` turns that into the locale's own pattern.
+///
+/// The skeleton is what makes the second path a constant. `{ year: "numeric",
+/// month: "long", day: "numeric" }` is the four characters `yMMMd` before the
+/// program runs, so a formatter built from a written locale and a written
+/// option bag is the same one every time and lives in the object rather than
+/// being resolved per construction.
+struct TsDateTimeFormat {
+  int32_t rc;
+  int32_t kind;
+  UDateFormat *fmt;
+  TsiLocale locale;
+};
+
+void ts_intl_datetime_dup(void *v) {
+  TsDateTimeFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("dup of a DateTimeFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_DATE_TIME_FORMAT)
+    rc_fail("dup of a DateTimeFormat with a corrupt kind, probably already freed", f);
+#endif
+  f->rc++;
+}
+
+void ts_intl_datetime_drop(void *v) {
+  TsDateTimeFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("drop of a DateTimeFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_DATE_TIME_FORMAT)
+    rc_fail("drop of a DateTimeFormat with a corrupt kind, probably already freed", f);
+#endif
+  if (--f->rc > 0) return;
+  if (f->fmt) udat_close(f->fmt);
+  ts_free(f, (int64_t)sizeof(TsDateTimeFormat));
+}
+
+TS_ELEM_OPS(ts_elem_date_time_format, void, ts_intl_datetime_dup, ts_intl_datetime_drop);
+
+/// A time zone the call named, as the UTF-16 `udat_open` takes.
+///
+/// An unknown one is a `RangeError` naming it, which is what node answers and
+/// is not something the compiler can decide: the zone may be read out of a
+/// request. ICU has no "is this a zone" call that does not also open one, so
+/// the check is that the canonical id comes back.
+static int tsi_zone_of(TsString *tz, UChar *out, int32_t cap, int32_t *len) {
+  if (!tz || ts_str_bytes(tz) == 0) {
+    *len = 0;
+    return 1;
+  }
+  UErrorCode err = U_ZERO_ERROR;
+  UChar want[128];
+  int32_t n = tsi_to_utf16(tz, want, 128);
+  int32_t wrote = ucal_getCanonicalTimeZoneID(want, n, out, cap, NULL, &err);
+  if (U_FAILURE(err) || wrote <= 0) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "Invalid time zone specified: %s", tsi_cstr(tz));
+    tsi_throw_named("RangeError", msg);
+  }
+  *len = wrote;
+  return 1;
+}
+
+/// `hour12` as the cycle it means, which the locale decides and not this.
+///
+/// It is not a fixed pair, and it is not the locale's *default* cycle either:
+/// `de-DE` and `ja-JP` both default to h23 and `hour12: true` is h12 in the
+/// first and h11 in the second. What decides it is which twelve-hour form
+/// CLDR allows the region, and the pattern generator already answers that.
+/// Asking it for a twelve-hour skeleton gives `h:mm a` nearly everywhere and
+/// `aK:mm` for Japan, so the letter that comes back is the cycle.
+///
+/// `false` is h23 for every locale measured, twenty of them, and h24 is a
+/// cycle no region prefers.
+static const char *tsi_hour12_cycle(const char *id, int on) {
+  if (!on) return "hours=h23";
+  UErrorCode err = U_ZERO_ERROR;
+  UDateTimePatternGenerator *gen = udatpg_open(id, &err);
+  if (U_FAILURE(err)) {
+    if (gen) udatpg_close(gen);
+    return "hours=h12";
+  }
+  static const UChar TWELVE[2] = { 'h', 'm' };
+  UChar pattern[128];
+  int32_t n = udatpg_getBestPattern(gen, TWELVE, 2, pattern, 128, &err);
+  udatpg_close(gen);
+  if (U_FAILURE(err)) return "hours=h12";
+  for (int32_t i = 0; i < n; i++) {
+    if (pattern[i] == 'K') return "hours=h11";
+  }
+  return "hours=h12";
+}
+
+/// The hour run in a pattern, as its letter and where it sits.
+///
+/// Quoted text is skipped, because a literal `h` inside one is a letter and
+/// not a field: German writes `HH 'Uhr'`, and taking the `h` in `Uhr` for an
+/// hour rewrites the word.
+static int tsi_hour_run(const UChar *pattern, int32_t n, int32_t *at, int32_t *len) {
+  int quoted = 0;
+  for (int32_t i = 0; i < n; i++) {
+    if (pattern[i] == '\'') {
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted) continue;
+    UChar c = pattern[i];
+    if (c != 'h' && c != 'H' && c != 'K' && c != 'k') continue;
+    int32_t j = i;
+    while (j < n && pattern[j] == c) j++;
+    *at = i;
+    *len = j - i;
+    return 1;
+  }
+  return 0;
+}
+
+/// Rebuild a styled format whose hour cycle the call changed.
+///
+/// `dateStyle` and `timeStyle` are CLDR's length patterns read whole, and
+/// there is no skeleton for a letter to sit in, so the cycle has to be applied
+/// to the pattern itself. Handing the styles to a keyworded locale is not it:
+/// that answers with *that* locale's own length pattern, which disagrees about
+/// the hour's width in both directions and matches node in neither.
+///
+/// What does match, over thirty-five locales, is the walk node makes. Where
+/// the style's own cycle is already the one asked for, the pattern stands.
+/// Where it is not, the pattern becomes a skeleton, the day period and the
+/// hour come out of it, the wanted letter goes back in at the width the style
+/// wrote, and the generator answers with the locale's own pattern for that:
+/// `en-US` widens from `h:mm:ss a` to `HH:mm:ss` and `ko-KR` does not, because
+/// its own twenty-four hour format is `H시 m분 s초`.
+static void tsi_recycle_hour(TsDateTimeFormat *f, const char *plain, const char *keyword,
+                             const UChar *zone_at, int32_t zone_len,
+                             double date_style, double time_style) {
+  UErrorCode err = U_ZERO_ERROR;
+  UDateFormat *was = udat_open((UDateFormatStyle)(int)time_style,
+                               (UDateFormatStyle)(int)date_style,
+                               plain, zone_at, zone_len, NULL, 0, &err);
+  if (U_FAILURE(err)) {
+    if (was) udat_close(was);
+    return;
+  }
+  UChar before[256];
+  int32_t before_n = udat_toPattern(was, false, before, 256, &err);
+  udat_close(was);
+  if (U_FAILURE(err)) return;
+  int32_t at = 0, len = 0;
+  if (!tsi_hour_run(before, before_n, &at, &len)) return;
+  // The letter the keyword asks for. `hours=` is the only shape this is
+  // given, and the four values are the four cycles.
+  UChar want = 'H';
+  if (strstr(keyword, "h11")) want = 'K';
+  else if (strstr(keyword, "h12")) want = 'h';
+  else if (strstr(keyword, "h24")) want = 'k';
+  if (before[at] == want) return;
+  UDateTimePatternGenerator *gen = udatpg_open(plain, &err);
+  if (U_FAILURE(err)) {
+    if (gen) udatpg_close(gen);
+    return;
+  }
+  UChar skel[128];
+  int32_t skel_n = udatpg_getSkeleton(gen, before, before_n, skel, 128, &err);
+  udatpg_close(gen);
+  if (U_FAILURE(err)) return;
+  // Out with the hour and the day period, in with the one the call asked for
+  // at the width the style had. Which *kind* of marker the style used is kept,
+  // though: `zh-TW` writes the flexible day period rather than am and pm, so
+  // one o'clock is 凌晨1:00 and not 上午1:00, and dropping the `B` for the
+  // generator's own `a` lost that. The generator adds a marker of its own only
+  // where none is asked for, which is what makes taking the hour out safe.
+  UChar marker = 0;
+  UChar built[136];
+  int32_t k = 0;
+  for (int32_t i = 0; i < skel_n && k < 128; i++) {
+    UChar c = skel[i];
+    if (c == 'b' || c == 'B') marker = c;
+    if (c == 'a' || c == 'b' || c == 'B' || c == 'h' || c == 'H' || c == 'K' || c == 'k') {
+      continue;
+    }
+    built[k++] = c;
+  }
+  for (int32_t i = 0; i < len && k < 136; i++) built[k++] = want;
+  // Only beside a twelve-hour cycle: a flexible day period next to `H` is a
+  // marker for a format that has no use for one.
+  if (marker && (want == 'h' || want == 'K') && k < 136) built[k++] = marker;
+  // The plain locale's generator, not the keyworded one: the letter is already
+  // written into the skeleton, so asking a locale that also carries the cycle
+  // would apply it twice. `UDATPG_MATCH_HOUR_FIELD_LENGTH` is what makes the
+  // four cases agree with node, `en-GB` widening to `hh:mm:ss a` and `ko-KR`
+  // staying at `H:mm:ss`, which are its own formats for those cycles.
+  UDateTimePatternGenerator *with = udatpg_open(plain, &err);
+  if (U_FAILURE(err)) {
+    if (with) udatpg_close(with);
+    return;
+  }
+  UChar pattern[256];
+  int32_t pat_n = udatpg_getBestPatternWithOptions(
+    with, built, k, UDATPG_MATCH_HOUR_FIELD_LENGTH, pattern, 256, &err);
+  udatpg_close(with);
+  if (U_FAILURE(err)) return;
+  UDateFormat *fixed = udat_open(UDAT_PATTERN, UDAT_PATTERN, f->locale.id,
+                                 zone_at, zone_len, pattern, pat_n, &err);
+  if (U_FAILURE(err) || !fixed) {
+    if (fixed) udat_close(fixed);
+    return;
+  }
+  udat_close(f->fmt);
+  f->fmt = fixed;
+}
+
+TsDateTimeFormat *ts_intl_datetime_new(TsString *tag, TsString *skeleton, TsString *tz,
+                                       TsString *cycle, double hour12,
+                                       double date_style, double time_style) {
+  TsDateTimeFormat *f = ts_alloc((int64_t)sizeof(TsDateTimeFormat));
+  memset(f, 0, sizeof *f);
+  f->rc = 1;
+  f->kind = TS_OBJ_DATE_TIME_FORMAT;
+  tsi_locale_of(tag, TSI_PATH_DATETIME, &f->locale);
+  // The hour cycle is a keyword on the identifier rather than a letter in the
+  // skeleton, because the generator normalises `K` and `k` to whichever of
+  // `h` and `H` the locale prefers: `hourCycle: "h11"` came back as h12, so
+  // midnight read as 12 where node writes 0. It is also the only place that
+  // reaches both ways in, a `dateStyle` having no skeleton to put a letter in.
+  const char *keyword = NULL;
+  if (cycle && ts_str_bytes(cycle) > 0) {
+    keyword = tsi_cstr(cycle);
+  } else if (hour12 >= 0) {
+    keyword = tsi_hour12_cycle(f->locale.id, (int)hour12);
+  }
+  // The locale as it was, which the styled path needs to read the hour's own
+  // width out of.
+  char plain[ULOC_FULLNAME_CAPACITY];
+  snprintf(plain, sizeof plain, "%s", f->locale.id);
+  char id[ULOC_FULLNAME_CAPACITY * 2];
+  if (keyword) {
+    snprintf(id, sizeof id, "%s@%s", f->locale.id, keyword);
+    snprintf(f->locale.id, sizeof f->locale.id, "%s", id);
+  }
+  UChar zone[192];
+  int32_t zone_len = 0;
+  tsi_zone_of(tz, zone, 192, &zone_len);
+  const UChar *zone_at = zone_len > 0 ? zone : NULL;
+  UErrorCode err = U_ZERO_ERROR;
+  if (date_style >= 0 || time_style >= 0) {
+    // `UDAT_NONE` is -1 and is what a style the call left out becomes, which
+    // is how `{ timeStyle: "short" }` is a time and no date.
+    // On the locale as it was, not the keyworded one. Where the cycle asked
+    // for is the one the style already writes, that pattern is the answer and
+    // handing the styles to a keyworded locale would quietly lose what else
+    // it carries: `zh-TW` writes a flexible day period, so one o'clock is
+    // 凌晨1:00, and the keyworded open gave 上午1:00 for the same cycle.
+    f->fmt = udat_open((UDateFormatStyle)(int)time_style,
+                       (UDateFormatStyle)(int)date_style,
+                       plain, zone_at, zone_len, NULL, 0, &err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    if (keyword) {
+      tsi_recycle_hour(f, plain, keyword, zone_at, zone_len, date_style, time_style);
+    }
+    return f;
+  }
+  UChar want[128];
+  int32_t want_len = tsi_to_utf16(skeleton, want, 128);
+  UDateTimePatternGenerator *gen = udatpg_open(f->locale.id, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UChar pattern[256];
+  // `UDATPG_MATCH_HOUR_FIELD_LENGTH` is what keeps a written `hour: "2-digit"`
+  // two digits. Without it the generator takes the hour's length from the
+  // locale's own pattern and `hh` comes back as `h`, so `01:46 PM` was
+  // `1:46 PM`. V8 passes the same flag, and it is only the hour: the other
+  // fields keep the length the skeleton asked for either way.
+  int32_t pat_len = udatpg_getBestPatternWithOptions(
+    gen, want, want_len, UDATPG_MATCH_HOUR_FIELD_LENGTH, pattern, 256, &err);
+  udatpg_close(gen);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  f->fmt = udat_open(UDAT_PATTERN, UDAT_PATTERN, f->locale.id, zone_at, zone_len,
+                     pattern, pat_len, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return f;
+}
+
+TsString *ts_intl_datetime_locale(TsDateTimeFormat *f) {
+  return tsi_locale_tag(&f->locale);
+}
+
+/// `format(date)`, where the argument is the milliseconds a `Date` holds.
+///
+/// The narrow no-break space CLDR 42 put in front of `AM` does not reach the
+/// answer, because it does not reach node's: V8 writes U+0020 there and every
+/// date this surface produces has to agree with it byte for byte. It is a
+/// date-time behaviour and not a general one, `Intl.NumberFormat` keeping the
+/// same character in French group separators in both engines, which is why
+/// this is here rather than in `tsi_from_utf16`.
+TsString *ts_intl_datetime_format(TsDateTimeFormat *f, double ms) {
+  UErrorCode err = U_ZERO_ERROR;
+  UChar out[512];
+  int32_t n = udat_format(f->fmt, (UDate)ms, out, 512, NULL, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  for (int32_t i = 0; i < n; i++) {
+    if (out[i] == 0x202F) out[i] = 0x0020;
+  }
+  return tsi_from_utf16(out, n);
+}
+
+TsArray *ts_intl_datetime_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, TSI_PATH_DATETIME);
+}
+
+TsArray *ts_intl_datetime_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, TSI_PATH_DATETIME);
+}
+
+// ----------------------------------------------------------------- segmenter
+
+/// `Intl.Segmenter`, which is `ubrk_*`.
+///
+/// The second surface a table read out of node could not have reached: the
+/// boundaries are the rules and node exposes only their answers.
+struct TsSegmenter {
+  int32_t rc;
+  int32_t kind;
+  int32_t granularity;
+  TsiLocale locale;
+};
+
+/// What `segment(s)` answers, which is the input and the iterator over it.
+///
+/// The offsets are ICU's, and ICU counts UTF-16, so they are already the
+/// indices node reports: a string here is UTF-8 and the index in a segment is
+/// the one a program would use with `slice`, which this runtime counts in
+/// UTF-16 too. Converting once and keeping the buffer is what makes
+/// `containing` a lookup rather than a second conversion.
+struct TsSegments {
+  int32_t rc;
+  int32_t kind;
+  int32_t granularity;
+  TsString *input;
+  UChar *text;
+  int32_t text_len;
+  /// What was asked of the allocator, which is not `text_len`: the buffer is
+  /// sized at one unit per input byte, which is the most UTF-8 can become, and
+  /// the conversion writes fewer for anything outside ASCII. Freeing the
+  /// written length instead is a size the allocator never handed out, which is
+  /// what `--rc-check` traps on.
+  int32_t text_cap;
+  TsiLocale locale;
+};
+
+void ts_intl_segmenter_dup(void *v) {
+  TsSegmenter *s = v;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a Segmenter whose count is already negative", s);
+  if (s->kind != TS_OBJ_SEGMENTER)
+    rc_fail("dup of a Segmenter with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
+}
+
+void ts_intl_segmenter_drop(void *v) {
+  TsSegmenter *s = v;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("drop of a Segmenter whose count is already negative", s);
+  if (s->kind != TS_OBJ_SEGMENTER)
+    rc_fail("drop of a Segmenter with a corrupt kind, probably already freed", s);
+#endif
+  if (--s->rc > 0) return;
+  ts_free(s, (int64_t)sizeof(TsSegmenter));
+}
+
+TS_ELEM_OPS(ts_elem_segmenter, void, ts_intl_segmenter_dup, ts_intl_segmenter_drop);
+
+void ts_intl_segments_dup(void *v) {
+  TsSegments *s = v;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("dup of a Segments whose count is already negative", s);
+  if (s->kind != TS_OBJ_SEGMENTS)
+    rc_fail("dup of a Segments with a corrupt kind, probably already freed", s);
+#endif
+  s->rc++;
+}
+
+void ts_intl_segments_drop(void *v) {
+  TsSegments *s = v;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (s->rc < 0) rc_fail("drop of a Segments whose count is already negative", s);
+  if (s->kind != TS_OBJ_SEGMENTS)
+    rc_fail("drop of a Segments with a corrupt kind, probably already freed", s);
+#endif
+  if (--s->rc > 0) return;
+  if (s->input) ts_str_drop(s->input);
+  if (s->text) ts_free(s->text, (int64_t)sizeof(UChar) * s->text_cap);
+  ts_free(s, (int64_t)sizeof(TsSegments));
+}
+
+TS_ELEM_OPS(ts_elem_segments, void, ts_intl_segments_dup, ts_intl_segments_drop);
+
+TsSegmenter *ts_intl_segmenter_new(TsString *tag, double granularity) {
+  TsSegmenter *s = ts_alloc((int64_t)sizeof(TsSegmenter));
+  memset(s, 0, sizeof *s);
+  s->rc = 1;
+  s->kind = TS_OBJ_SEGMENTER;
+  s->granularity = (int32_t)granularity;
+  tsi_locale_of(tag, TSI_PATH_SEGMENTER, &s->locale);
+  return s;
+}
+
+TsString *ts_intl_segmenter_locale(TsSegmenter *s) {
+  return tsi_locale_tag(&s->locale);
+}
+
+TsSegments *ts_intl_segmenter_segment(TsSegmenter *s, TsString *input) {
+  TsSegments *out = ts_alloc((int64_t)sizeof(TsSegments));
+  memset(out, 0, sizeof *out);
+  out->rc = 1;
+  out->kind = TS_OBJ_SEGMENTS;
+  out->granularity = s->granularity;
+  out->locale = s->locale;
+  out->input = input;
+  if (input) ts_str_dup(input);
+  int64_t bytes = input ? ts_str_bytes(input) : 0;
+  // One UTF-16 unit per byte is the most any UTF-8 sequence becomes, so this
+  // is a bound rather than a guess and the buffer is sized once.
+  int32_t cap = (int32_t)bytes + 1;
+  out->text_cap = cap;
+  out->text = ts_alloc((int64_t)sizeof(UChar) * cap);
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t wrote = 0;
+  u_strFromUTF8(out->text, cap, &wrote, input ? tsi_cstr(input) : "", (int32_t)bytes, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  out->text_len = wrote;
+  out->text[wrote] = 0;
+  return out;
+}
+
+static UBreakIterator *tsi_break_open(const TsSegments *s) {
+  static const UBreakIteratorType KINDS[3] = {
+    UBRK_CHARACTER, UBRK_WORD, UBRK_SENTENCE,
+  };
+  UErrorCode err = U_ZERO_ERROR;
+  UBreakIterator *b = ubrk_open(KINDS[s->granularity], s->locale.id,
+                                s->text, s->text_len, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return b;
+}
+
+/// One segment as the record the compiler laid out.
+///
+/// Two shapes, because node's are two: `isWordLike` is a property of a word
+/// segment and is not there at all under the other two granularities, so a
+/// record carrying it always would print a key node does not have.
+static void *tsi_segment_record(const TsSegments *s, int32_t from, int32_t to,
+                                int32_t word_like) {
+  TsString *piece = tsi_from_utf16(s->text + from, to - from);
+  if (s->granularity == 1) {
+    TsRecWordSegment *r = ts_alloc((int64_t)sizeof(TsRecWordSegment));
+    r->index = (double)from;
+    r->input = s->input;
+    ts_str_dup(s->input);
+    r->isWordLike = word_like ? 1 : 0;
+    r->segment = piece;
+    return r;
+  }
+  TsRecSegment *r = ts_alloc((int64_t)sizeof(TsRecSegment));
+  r->index = (double)from;
+  r->input = s->input;
+  ts_str_dup(s->input);
+  r->segment = piece;
+  return r;
+}
+
+/// Every segment, which is what `for...of` and a spread both walk.
+TsArray *ts_intl_segments_all(TsSegments *s, const TsElemOps *ops) {
+  TsArray *out = ts_array_new(8, 0, ops);
+  UBreakIterator *b = tsi_break_open(s);
+  int32_t from = ubrk_first(b);
+  for (int32_t to = ubrk_next(b); to != UBRK_DONE; from = to, to = ubrk_next(b)) {
+    int32_t status = ubrk_getRuleStatus(b);
+    void *rec = tsi_segment_record(s, from, to, status != UBRK_WORD_NONE);
+    memcpy(ts_array_push_slot(out), &rec, 8);
+  }
+  ubrk_close(b);
+  return out;
+}
+
+/// The segment holding an index, or nothing where the index is outside it.
+void *ts_intl_segments_containing(TsSegments *s, double at) {
+  if (!(at >= 0) || at >= (double)s->text_len) return NULL;
+  int32_t want = (int32_t)at;
+  UBreakIterator *b = tsi_break_open(s);
+  int32_t to = ubrk_following(b, want);
+  if (to == UBRK_DONE) to = s->text_len;
+  int32_t from = ubrk_previous(b);
+  if (from == UBRK_DONE) from = 0;
+  // The status belongs to the boundary that ends the segment, so the iterator
+  // is put back on it before it is read.
+  ubrk_following(b, want);
+  int32_t status = ubrk_getRuleStatus(b);
+  ubrk_close(b);
+  return tsi_segment_record(s, from, to, status != UBRK_WORD_NONE);
+}
+
+TsArray *ts_intl_segmenter_supported_one(TsString *tag) {
+  return tsi_supported_one(tag, TSI_PATH_SEGMENTER);
+}
+
+TsArray *ts_intl_segmenter_supported_many(TsArray *tags) {
+  return tsi_supported_many(tags, TSI_PATH_SEGMENTER);
 }

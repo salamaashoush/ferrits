@@ -64,4 +64,79 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `supportedLocalesOf` reports each surface's own answer.
     rt("ts_intl_list_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_list_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.Collator(locales, options)`. Six folded constants and one
+    // string: `collation` is a keyword on the locale identifier rather than an
+    // attribute, which is where the standard puts it too, so it travels as the
+    // text the call wrote.
+    rt(
+        "ts_intl_collator_new",
+        "ptr",
+        &["ptr", "double", "double", "double", "double", "double", "ptr"],
+        Flag::NONE,
+    ),
+    rt("ts_intl_collator_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_collator_drop", "void", &["ptr"], Flag::NOUNWIND),
+    // `ucol_strcollUTF8` under it, so sorting an array of strings converts
+    // nothing: a string here is already the form ICU compares.
+    rt("ts_intl_collator_compare", "double", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_intl_collator_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_collator_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_collator_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.RelativeTimeFormat(locales, { numeric, style })`.
+    rt("ts_intl_reltime_new", "ptr", &["ptr", "double", "double"], Flag::NONE),
+    rt("ts_intl_reltime_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_reltime_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_reltime_format", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
+    rt("ts_intl_reltime_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_reltime_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_reltime_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.DisplayNames(locales, { type, style, fallback,
+    // languageDisplay })`, all four folded.
+    rt(
+        "ts_intl_display_new",
+        "ptr",
+        &["ptr", "double", "double", "double", "double"],
+        Flag::NONE,
+    ),
+    rt("ts_intl_display_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_display_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_display_of", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_intl_display_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_display_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_display_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.DateTimeFormat(locales, options)`: a locale, a skeleton, a
+    // zone and the two lengths. The skeleton is a constant string the way the
+    // number one is, and the two lengths are -1 where the call wrote neither,
+    // which is what puts it on the skeleton path.
+    rt(
+        "ts_intl_datetime_new",
+        "ptr",
+        &["ptr", "ptr", "ptr", "ptr", "double", "double", "double"],
+        Flag::NONE,
+    ),
+    rt("ts_intl_datetime_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_format", "ptr", &["ptr", "double"], Flag::NONE),
+    rt("ts_intl_datetime_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_datetime_supported_many", "ptr", &["ptr"], Flag::NONE),
+    // `new Intl.Segmenter(locales, { granularity })`, and the two halves of
+    // what it answers. `segment` converts the input to UTF-16 once and keeps
+    // it, which is what makes `containing` a lookup rather than a second
+    // conversion and what makes the indices node's: ICU counts UTF-16 and so
+    // does a string's own `length` here.
+    rt("ts_intl_segmenter_new", "ptr", &["ptr", "double"], Flag::NONE),
+    rt("ts_intl_segmenter_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_segmenter_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_segmenter_segment", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_intl_segmenter_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_segmenter_supported_one", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_segmenter_supported_many", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_segments_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_segments_drop", "void", &["ptr"], Flag::NOUNWIND),
+    // The element operations travel as an argument, because which record a
+    // segment is depends on the granularity and the shape's id is interning
+    // order rather than anything the runtime knows.
+    rt("ts_intl_segments_all", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_intl_segments_containing", "ptr", &["ptr", "double"], Flag::NONE),
 ];

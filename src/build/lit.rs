@@ -283,6 +283,18 @@ impl<'a> Builder<'a> {
                             Repr::F64,
                         );
                         self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
+                    } else if matches!(st.inner(), Ty::Segments(_)) {
+                        // Spreading segments builds the same array `for...of`
+                        // walks, and the record's counting operations travel
+                        // as an argument for the same reason they do there.
+                        let ops = crate::build::elem_ops_operand(&elem);
+                        let arr = self.rt_call(
+                            "ts_intl_segments_all",
+                            vec![src, ops],
+                            Ty::Array(elem.clone()),
+                            Repr::F64,
+                        );
+                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
                     } else if matches!(st.inner(), Ty::Map(..) | Ty::Set(_)) {
                         // Spreading a Set yields its elements and spreading a
                         // Map its entries; the runtime's dense snapshot is

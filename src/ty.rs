@@ -708,6 +708,45 @@ pub enum Ty {
     /// options that decide what `v` and `f` are: `(1).toLocaleString` with a
     /// minimum fraction digit is `other` in English where a bare 1 is `one`.
     PluralRules,
+    /// `Intl.Collator`, which is `ucol_*`.
+    ///
+    /// The surface a table generated out of node could not have reached at
+    /// all: `compare` answers an ordering and never a weight, so the sort keys
+    /// behind it cannot be read back from the engine. Its options are keywords
+    /// on the locale identifier, which is where the standard puts them too.
+    Collator,
+    /// `Intl.RelativeTimeFormat`, which is a locale and two constants.
+    ///
+    /// `numeric` is two ICU entry points rather than an option: `"auto"` is
+    /// what turns -1 day into `yesterday` where the locale has a word for it,
+    /// and falls back to the numeric spelling where it does not.
+    RelativeFormat,
+    /// `Intl.DisplayNames`, whose six types are four ICU calls: the locale
+    /// display names for three of them, `ucurr_getName` for a currency and the
+    /// pattern generator's own field names for `dateTimeField`.
+    DisplayNames,
+    /// `Intl.Segmenter`, which is `ubrk_*`, and the granularity it was built
+    /// with: `true` is words.
+    ///
+    /// The granularity is in the type because the answer's shape depends on
+    /// it. A word segment carries `isWordLike` and the other two do not, so
+    /// what `segment` returns is a different record, and that is settled while
+    /// compiling because the option is written at the call like every other.
+    Segmenter(bool),
+    /// What `segment(s)` answers: the input, and the boundaries over it.
+    ///
+    /// Its own type rather than an array, because node's is: it is iterated
+    /// and it answers `containing`, and a program that prints one sees an
+    /// object. The bool is the segmenter's, for the same reason.
+    Segments(bool),
+    /// `Intl.DateTimeFormat`, which is a pattern and a zone.
+    ///
+    /// Two ways in and the standard makes them exclusive: a `dateStyle` is
+    /// CLDR's length pattern read whole, which `udat_open` takes as a length,
+    /// and the field options are a skeleton `udatpg_getBestPattern` turns into
+    /// the locale's own. Both are settled while compiling, so the formatter in
+    /// here is built once rather than resolved per construction.
+    DateTimeFormat,
     /// What `JSON.rawJSON` answers: text `stringify` writes out verbatim,
     /// which is how a program round-trips a number too large for a double
     /// without losing digits.
@@ -1443,6 +1482,12 @@ impl Ty {
             | Ty::NumberFormat
             | Ty::ListFormat
             | Ty::PluralRules
+            | Ty::Collator
+            | Ty::RelativeFormat
+            | Ty::DisplayNames
+            | Ty::DateTimeFormat
+            | Ty::Segmenter(_)
+            | Ty::Segments(_)
             | Ty::Controller
             | Ty::Http2Session
             | Ty::Http2Server
@@ -1473,6 +1518,16 @@ impl Ty {
         match (self, want) {
             (Ty::Null, w) => w.nullish().is_some_and(|n| n.null),
             (Ty::Undef, w) => w.nullish().is_some_and(|n| n.undef),
+            // A `Buffer` is a `Uint8Array`, which `compatible_inner` in the
+            // checker already says. Both relations are read, and the builder
+            // reads this one: `tagged_member_for` asks it which member of a
+            // union a value belongs under, and a `Buffer` that found none was
+            // handed through untagged. A sum keeps its tag in the low three
+            // bits, so that pointer read back as tag zero, the tag reserved
+            // for the values that are not there, and
+            // `const c: string | Uint8Array = Buffer.from("hello world")`
+            // answered 0 for `c.length` and leaked the buffer.
+            (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8)) => true,
             // A literal string is a `string`, and one of a set of them.
             // Nothing goes the other way: widening `string` back to a literal
             // would accept every string where one value was meant.
@@ -1590,6 +1645,12 @@ impl std::fmt::Display for Ty {
             Ty::Url => f.write_str("URL"),
             Ty::NumberFormat => f.write_str("Intl.NumberFormat"),
             Ty::ListFormat => f.write_str("Intl.ListFormat"),
+            Ty::Collator => f.write_str("Intl.Collator"),
+            Ty::RelativeFormat => f.write_str("Intl.RelativeTimeFormat"),
+            Ty::DisplayNames => f.write_str("Intl.DisplayNames"),
+            Ty::DateTimeFormat => f.write_str("Intl.DateTimeFormat"),
+            Ty::Segmenter(_) => f.write_str("Intl.Segmenter"),
+            Ty::Segments(_) => f.write_str("Segments"),
             Ty::PluralRules => f.write_str("Intl.PluralRules"),
             Ty::RawJson => f.write_str("RawJSON"),
             Ty::SearchParams => f.write_str("URLSearchParams"),
@@ -1966,6 +2027,12 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::NumberFormat, Some("Intl.NumberFormat.prototype"), ("ts_intl_number_dup", "ts_intl_number_drop"), "@ts_elem_number_format"),
     b(Ty::ListFormat, Some("Intl.ListFormat.prototype"), ("ts_intl_list_dup", "ts_intl_list_drop"), "@ts_elem_list_format"),
     b(Ty::PluralRules, Some("Intl.PluralRules.prototype"), ("ts_intl_plural_dup", "ts_intl_plural_drop"), "@ts_elem_plural_rules"),
+    b(Ty::Collator, Some("Intl.Collator.prototype"), ("ts_intl_collator_dup", "ts_intl_collator_drop"), "@ts_elem_collator"),
+    b(Ty::RelativeFormat, Some("Intl.RelativeTimeFormat.prototype"), ("ts_intl_reltime_dup", "ts_intl_reltime_drop"), "@ts_elem_relative_format"),
+    b(Ty::DisplayNames, Some("Intl.DisplayNames.prototype"), ("ts_intl_display_dup", "ts_intl_display_drop"), "@ts_elem_display_names"),
+    b(Ty::DateTimeFormat, Some("Intl.DateTimeFormat.prototype"), ("ts_intl_datetime_dup", "ts_intl_datetime_drop"), "@ts_elem_date_time_format"),
+    b(Ty::Segmenter(false), Some("Intl.Segmenter.prototype"), ("ts_intl_segmenter_dup", "ts_intl_segmenter_drop"), "@ts_elem_segmenter"),
+    b(Ty::Segments(false), Some("Segments.prototype"), ("ts_intl_segments_dup", "ts_intl_segments_drop"), "@ts_elem_segments"),
     b(Ty::Controller, None, ("ts_signal_dup", "ts_signal_drop"), "@ts_elem_signal"),
     // The signal's surface is `src/api/signal.rs` and holds its listener and
     // nothing else: an event's listener signature is looked up by surface, so
