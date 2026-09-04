@@ -681,7 +681,8 @@ fn build_map<'a>(
     let (srv, sty, sr) = b.expr(src_e)?;
     if let Some(elem) = counted_elem(&sty) {
         let src = b.materialise(srv, sty, sr);
-        return map_counted(b, fname, closure, src, elem);
+        let min = split_min(b, &cx, 2)?;
+        return map_counted(b, fname, closure, src, elem, min);
     }
     let prim = width_of(b, &sty, src_e.span(), "parMap")?;
     let src = b.materialise(srv, sty, sr);
@@ -708,7 +709,8 @@ fn build_map<'a>(
     b.swap_in(saved);
     b.extra.push(built?);
 
-    run(b, &name, closure, Some(src), Some(dst.clone()), n, None);
+    let min = split_min(b, &cx, 2)?;
+    run(b, &name, closure, Some(src), Some(dst.clone()), n, None, min);
     Ok((RValue::Use(dst), out_ty, Repr::F64))
 }
 
@@ -732,6 +734,7 @@ fn map_counted<'a>(
     closure: Operand,
     src: Operand,
     elem: Ty,
+    min: Operand,
 ) -> R<(RValue, Ty, Repr)> {
     let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
     let arr_ty = Ty::Array(Box::new(elem.clone()));
@@ -761,7 +764,7 @@ fn map_counted<'a>(
     b.swap_in(saved);
     b.extra.push(built?);
 
-    run(b, &name, closure, Some(src), Some(dst.clone()), n, None);
+    run(b, &name, closure, Some(src), Some(dst.clone()), n, None, min);
     Ok((RValue::Use(dst), arr_ty, Repr::F64))
 }
 
@@ -873,7 +876,8 @@ fn build_for<'a>(
     b.swap_in(saved);
     b.extra.push(built?);
 
-    run(b, &name, closure, None, None, n, Some(from));
+    let min = split_min(b, &cx, 3)?;
+    run(b, &name, closure, None, None, n, Some(from), min);
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
@@ -926,7 +930,8 @@ fn build_reduce<'a>(
     b.swap_in(saved);
     b.extra.push(built?);
 
-    run(b, &name, closure.clone(), Some(src), Some(parts), n, None);
+    let min = split_min(b, &cx, 3)?;
+    run(b, &name, closure.clone(), Some(src), Some(parts), n, None, min);
 
     // The partials folded with the same step, on this thread. `W` is small and
     // the fold is the one place the answer stops being per slice.
@@ -1005,7 +1010,16 @@ fn build_fold<'a>(
     let built = fold_kernel(b, &name, f, prim, fname);
     b.swap_in(saved);
     b.extra.push(built?);
-    run(b, &name, closure, Some(src), Some(parts), n, None);
+    run(
+        b,
+        &name,
+        closure,
+        Some(src),
+        Some(parts),
+        n,
+        None,
+        Operand::Const(Const::F64(0f64.to_bits())),
+    );
 
     // The partials, folded here with the same step. `W` is small and this is
     // the one place the answer stops being per slice.
@@ -1231,6 +1245,58 @@ fn caught<'a>(b: &mut Builder<'a>, pad: BlockId) {
     b.terminate(Term::Return(None));
 }
 
+/// `{ minLen }`, read at the call the way `configure`'s options are.
+///
+/// The smallest slice worth making, which is what the pool's own `TS_PAR_MIN`
+/// is a default for: a body costing a microsecond an element wants a smaller
+/// one and a body costing a nanosecond wants a larger. Zero means the default.
+///
+/// `maxLen` is rayon's other half and is refused by name. The split here is
+/// static, so a slice is `n / width` and the width is the pool's: there is
+/// nothing left to bound it above, and an option that quietly did nothing
+/// would be worse than one that says so.
+fn split_min<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    at: usize,
+) -> R<Operand> {
+    let zero = Operand::Const(Const::F64(0f64.to_bits()));
+    let Some(opts) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
+        return Ok(zero);
+    };
+    if let Expression::ObjectExpression(o) = opts.without_parentheses() {
+        for prop in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                return err(b.file, cx.span, format!("`{}` takes no spread", cx.name()));
+            };
+            match prop.key.static_name().as_deref() {
+                Some("minLen") => {}
+                Some("maxLen") => {
+                    return err(
+                        b.file,
+                        prop.span,
+                        format!(
+                            "`{}` has no `maxLen`: the split is static, so a slice is the \
+                             range divided by the pool's width and there is nothing to \
+                             bound it above. `minLen` is the half that means something here",
+                            cx.name()
+                        ),
+                    )
+                }
+                Some(n) => {
+                    return err(
+                        b.file,
+                        prop.span,
+                        format!("`{}` has no `{n}` option; it takes minLen", cx.name()),
+                    )
+                }
+                None => return err(b.file, cx.span, format!("`{}` takes a plain name", cx.name())),
+            }
+        }
+    }
+    Ok(b.option_as(Some(opts), "minLen", &Ty::Num, Repr::F64, cx.span)?.unwrap_or(zero))
+}
+
 fn run<'a>(
     b: &mut Builder<'a>,
     name: &str,
@@ -1239,6 +1305,7 @@ fn run<'a>(
     dst: Option<Operand>,
     n: Operand,
     base: Option<Operand>,
+    min: Operand,
 ) {
     let count = b.coerce(n, Ty::Num, Repr::Int, Repr::F64);
     let base = match base {
@@ -1249,7 +1316,15 @@ fn run<'a>(
     let dst = dst.unwrap_or(Operand::Const(Const::Undef));
     let call = b.rt_call(
         "ts_par_run",
-        vec![Operand::Const(Const::FnRef(name.to_string())), closure, src, dst, count, base],
+        vec![
+            Operand::Const(Const::FnRef(name.to_string())),
+            closure,
+            src,
+            dst,
+            count,
+            base,
+            min,
+        ],
         Ty::Void,
         Repr::Int,
     );
@@ -1532,6 +1607,29 @@ fn half<'a>(
         Some(b.materialise(one, Ty::TypedArray(crate::ty::Prim::F64), Repr::F64))
     };
     Ok((closure, name, ret, slot))
+}
+
+/// `parSort(xs)`, in place and numeric.
+///
+/// A plain call: there is no body to lift and no closure to hand over, so what
+/// the runtime needs is the array and its width. The width is the same tag the
+/// sequential `sort` passes, and it is here for the same reason: a payload is
+/// uniform bytes and only this side knows what they mean.
+pub fn sort<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(src_e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`parSort` needs an array");
+    };
+    let (srv, sty, sr) = b.expr(src_e)?;
+    let prim = width_of(b, &sty, src_e.span(), "parSort")?;
+    let out_ty = Ty::TypedArray(prim);
+    let src = b.materialise(srv, sty, sr);
+    let rv = b.rt_call(
+        "ts_par_sort",
+        vec![src, Operand::Const(Const::F64((prim.tag() as f64).to_bits()))],
+        out_ty.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out_ty, Repr::F64))
 }
 
 pub fn join<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
@@ -1869,7 +1967,21 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let built = fold_kernel(b, &cname, Fold::Count, prim, Some(&fname));
     b.swap_in(saved);
     b.extra.push(built?);
-    run(b, &cname, closure.clone(), Some(src.clone()), Some(counts.clone()), n.clone(), None);
+    // The same minimum in both passes, which is what keeps the offsets the
+    // first one wrote true of the second: the width follows the minimum, and
+    // two passes that divided the range differently would have slice `k`
+    // writing where slice `k-1` did not stop.
+    let min = split_min(b, &cx, 2)?;
+    run(
+        b,
+        &cname,
+        closure.clone(),
+        Some(src.clone()),
+        Some(counts.clone()),
+        n.clone(),
+        None,
+        min.clone(),
+    );
 
     // The counts turned into offsets, in place, and the total left over.
     // Serial and over one number per slice, which is a handful of turns.
@@ -1902,7 +2014,7 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // second pass needs that the first did not: `src`, `dst` and the slice are
     // already there, and a fourth array would be a fourth allocation for one
     // number a slice.
-    run_scatter(b, &wname, closure, src, dst.clone(), counts, n);
+    run_scatter(b, &wname, closure, src, dst.clone(), counts, n, min);
     Ok((RValue::Use(dst), out_ty, Repr::F64))
 }
 
@@ -1966,6 +2078,7 @@ fn run_scatter<'a>(
     dst: Operand,
     offsets: Operand,
     n: Operand,
+    min: Operand,
 ) {
     let count = b.coerce(n, Ty::Num, Repr::Int, Repr::F64);
     let call = b.rt_call(
@@ -1977,6 +2090,7 @@ fn run_scatter<'a>(
             dst,
             offsets,
             count,
+            min,
         ],
         Ty::Void,
         Repr::Int,

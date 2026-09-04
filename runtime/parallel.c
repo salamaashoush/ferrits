@@ -22,6 +22,7 @@
 // because it cannot know the work is uniform; a `parMap` over a typed array is
 // uniform by construction, so slice `k` of `W` is arithmetic and there is no
 // deque, no stealing and no atomic per element.
+#include "collections.h"
 #include "except.h"
 #include "text.h"
 #include "parallel.h"
@@ -243,6 +244,11 @@ typedef struct TsParJob {
   void *offsets;
   int64_t n;
   int64_t base;
+  // The smallest slice worth making, which the call may set and which
+  // `TS_PAR_MIN` is the default for. It decides two things and they are the
+  // same thing twice: whether to wake the pool at all, and how many ways to
+  // divide once woken.
+  int64_t min;
   int32_t width;
   // Which of the two `fn` is. A flag rather than two job types, the rest of
   // the job being the same either way.
@@ -492,9 +498,10 @@ static int32_t par_start_threads(void) {
 
 static void par_dispatch(TsParJob *j) {
   if (j->n <= 0) return;
+  int64_t min = j->min > 0 ? j->min : TS_PAR_MIN;
   // One slice, on this thread, for a workload too small to divide and for a
   // body that is already inside one.
-  if (par_inside || j->n < TS_PAR_MIN) {
+  if (par_inside || j->n < min) {
     run_slice(j, 0);
     return;
   }
@@ -506,6 +513,10 @@ static void par_dispatch(TsParJob *j) {
   pthread_mutex_lock(&par_lock);
   int32_t threads = par_start_threads();
   j->width = threads + 1;
+  // Never so many ways that a slice is smaller than the call asked for. The
+  // two passes of a `parFilter` divide the same range with the same minimum,
+  // which is what keeps the offsets the first pass wrote true of the second.
+  if ((int64_t)j->width > j->n / min) j->width = (int32_t)(j->n / min);
   if (j->width <= 1) {
     pthread_mutex_unlock(&par_lock);
     pthread_mutex_unlock(&par_job_lock);
@@ -533,7 +544,7 @@ static void par_dispatch(TsParJob *j) {
 }
 
 void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
-                double base) {
+                double base, double min) {
   TsParJob j;
   memset(&j, 0, sizeof j);
   j.fn = fn;
@@ -542,6 +553,7 @@ void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
   j.dst = dst;
   j.n = (int64_t)n;
   j.base = (int64_t)base;
+  j.min = (int64_t)min;
   j.width = 1;
   par_dispatch(&j);
   // Every slice is in by here, which is what makes raising it now safe: the
@@ -553,7 +565,7 @@ void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
 // divided exactly as the count that produced its offsets was: that is what
 // makes slice `k`'s run start where slice `k-1`'s ended.
 void ts_par_scatter(void *fn, void *closure, void *src, void *dst, void *offsets,
-                    double n) {
+                    double n, double min) {
   TsParJob j;
   memset(&j, 0, sizeof j);
   j.fn = fn;
@@ -562,6 +574,7 @@ void ts_par_scatter(void *fn, void *closure, void *src, void *dst, void *offsets
   j.dst = dst;
   j.offsets = offsets;
   j.n = (int64_t)n;
+  j.min = (int64_t)min;
   j.width = 1;
   j.scatter = 1;
   par_dispatch(&j);
@@ -603,9 +616,11 @@ static void ensure_pool(void) {
 // this frame's stack so returning before it is done is not an option. Both
 // halves run, and the left one's error is the one raised, which is what
 // running them in order would have done.
-void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb) {
-  TsParThunk ra = (TsParThunk)fa;
-  TsParThunk rb = (TsParThunk)fb;
+// The runtime's own entry, with the thunks typed. `ts_par_join` below takes
+// them as `void *` because that is what the emitter hands over, and C has no
+// portable conversion between a function pointer and one.
+static void join_thunks(TsParThunk ra, void *ca, void *outa, TsParThunk rb,
+                        void *cb, void *outb) {
   ensure_pool();
   TsDeque *d = own_deque();
   TsParTask t = { rb, cb, outb, NULL, NULL, TS_TASK_OPEN };
@@ -654,6 +669,244 @@ void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb)
     err_ops = t.err_ops;
   }
   if (err) ts_throw(err, err_ops);
+}
+
+void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb) {
+  join_thunks((TsParThunk)fa, ca, outa, (TsParThunk)fb, cb, outb);
+}
+
+// ---------------------------------------------------------- the sort
+//
+// A parallel merge sort over a typed array, in place and numeric.
+//
+// The elements are lifted to doubles for the same reason the sequential sort
+// lifts them: every width a typed array can hold round-trips exactly through
+// one, so a single comparison serves thirteen and the recursion below moves
+// eight bytes whatever the array is.
+//
+// The shape is `join`'s and the merge is the only new code. Two halves are
+// sorted at once and merged into the buffer the caller wants the answer in,
+// and the two buffers swap at every level: an alternating merge sort copies
+// nothing back, which is what makes the merge the only pass over the data.
+// The invariant that makes the swap work is that both buffers hold the same
+// elements when a level begins, which the copy before the first call
+// establishes and every level preserves.
+
+// Below this a slice is sorted where it stands. The handshake a `join` costs
+// is 96 nanoseconds and sorting four thousand doubles is far more, so the
+// cutoff is about the recursion's own depth rather than the split's: past it
+// the deque holds more tasks than the pool can use and every one of them is a
+// lock.
+#define TS_SORT_MIN 4096
+
+typedef struct TsSortHalf {
+  double *from;
+  double *into;
+  int64_t lo, hi;
+} TsSortHalf;
+
+// Merging two sorted runs, in parallel.
+//
+// The merge at the top of the tree touches every element and a plain merge
+// sort does it on one thread, which is what its speed-up is bounded by: the
+// top merge, then two of half the size, then four, is half the data again
+// however many threads are running. So a merge worth splitting is split the
+// way rayon's is: halve the longer run, find where that element belongs in the
+// other by binary search, and the two pieces either side merge into disjoint
+// ranges of the output.
+//
+// The bound differs by which run was halved, and that is what keeps the order
+// stable: an element from the left run comes before an equal one from the
+// right, so halving the left looks for the first element *not less* than it
+// and halving the right looks for the first *greater*. Nothing here can see
+// the difference, `tsi_num_order` answering zero only for the same value, but
+// the two searches cost the same and one of them is right.
+#define TS_MERGE_MIN 32768
+
+typedef struct TsMergePart {
+  const double *v;
+  int64_t alo, ahi, blo, bhi;
+  double *out;
+  int64_t olo;
+} TsMergePart;
+
+static void merge_runs(const double *v, int64_t alo, int64_t ahi, int64_t blo,
+                       int64_t bhi, double *out, int64_t olo);
+
+static void merge_part(void *closure, void *out) {
+  (void)out;
+  TsMergePart *m = closure;
+  merge_runs(m->v, m->alo, m->ahi, m->blo, m->bhi, m->out, m->olo);
+}
+
+// The first index in `[lo, hi)` whose element is not less than `key`, and the
+// first that is greater.
+static int64_t lower_bound(const double *v, int64_t lo, int64_t hi, double key) {
+  while (lo < hi) {
+    int64_t mid = lo + (hi - lo) / 2;
+    if (tsi_num_order(v[mid], key) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+static int64_t upper_bound(const double *v, int64_t lo, int64_t hi, double key) {
+  while (lo < hi) {
+    int64_t mid = lo + (hi - lo) / 2;
+    if (tsi_num_order(v[mid], key) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+static void merge_runs(const double *v, int64_t alo, int64_t ahi, int64_t blo,
+                       int64_t bhi, double *out, int64_t olo) {
+  int64_t na = ahi - alo, nb = bhi - blo;
+  if (na + nb <= TS_MERGE_MIN || na == 0 || nb == 0) {
+    int64_t i = alo, j = blo, k = olo;
+    while (i < ahi && j < bhi) {
+      out[k++] = tsi_num_order(v[i], v[j]) <= 0 ? v[i++] : v[j++];
+    }
+    while (i < ahi) out[k++] = v[i++];
+    while (j < bhi) out[k++] = v[j++];
+    return;
+  }
+  int64_t am, bm;
+  if (na >= nb) {
+    am = alo + na / 2;
+    bm = lower_bound(v, blo, bhi, v[am]);
+  } else {
+    bm = blo + nb / 2;
+    am = upper_bound(v, alo, ahi, v[bm]);
+  }
+  int64_t split = olo + (am - alo) + (bm - blo);
+  TsMergePart left = { v, alo, am, blo, bm, out, olo };
+  TsMergePart right = { v, am, ahi, bm, bhi, out, split };
+  join_thunks(merge_part, &left, NULL, merge_part, &right, NULL);
+}
+
+static void sort_range(double *from, int64_t lo, int64_t hi, double *into);
+
+static void sort_half(void *closure, void *out) {
+  (void)out;
+  TsSortHalf *h = closure;
+  sort_range(h->from, h->lo, h->hi, h->into);
+}
+
+// `from[lo..hi)` and `into[lo..hi)` hold the same elements; this leaves
+// `into[lo..hi)` sorted and `from[lo..hi)` as scratch.
+static void sort_range(double *from, int64_t lo, int64_t hi, double *into) {
+  int64_t n = hi - lo;
+  if (n < 2) return;
+  if (n <= TS_SORT_MIN) {
+    // `from[lo..hi)` holds the same elements and nothing reads it after this,
+    // so the leaf's scratch is already in hand.
+    tsi_sort_f64(into + lo, from + lo, n);
+    return;
+  }
+  int64_t mid = lo + n / 2;
+  // The halves swap the two buffers, so they leave their answers in `from`
+  // and the merge below reads them there.
+  TsSortHalf a = { into, from, lo, mid };
+  TsSortHalf b = { into, from, mid, hi };
+  join_thunks(sort_half, &a, NULL, sort_half, &b, NULL);
+  merge_runs(from, lo, mid, mid, hi, into, lo);
+}
+
+void *ts_par_sort(void *arr, double width) {
+  TsArray *a = arr;
+  ts_array_dup(a);
+  if (a->len < 2) return a;
+  TsPrim p = (TsPrim)(int64_t)width;
+  size_t bytes = (size_t)a->len * sizeof(double);
+  // A `Float64Array`'s payload already *is* the doubles, so it is sorted where
+  // it stands. Every other width is lifted, and the lift is a loop per width
+  // rather than `tsi_prim_load` per element: that one switches on the width
+  // inside the loop, which on eight million elements is the sort's own cost
+  // again.
+  double *answer;
+  // A view may start at any byte of the buffer under it, so the payload is
+  // reached through `memcpy` here exactly as `tsi_prim_load` reaches it: the
+  // copy of eight bytes is a single load and the alignment is not this side's
+  // to assume.
+  int in_place = p == TS_P_F64 && (uintptr_t)a->data % sizeof(double) == 0;
+  int64_t sz = a->elem_size;
+  if (in_place) {
+    memcpy(&answer, &a->data, sizeof answer);
+  } else {
+    answer = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
+    const char *d = a->data;
+    // A loop per width rather than `tsi_prim_load` per element, which
+    // switches on the width inside the loop: on eight million elements that
+    // dispatch is the sort's own cost again.
+    switch (p) {
+      case TS_P_F64:
+        for (int64_t i = 0; i < a->len; i++) memcpy(&answer[i], d + i * 8, 8);
+        break;
+      case TS_P_I32:
+        for (int64_t i = 0; i < a->len; i++) {
+          int32_t v;
+          memcpy(&v, d + i * 4, 4);
+          answer[i] = v;
+        }
+        break;
+      case TS_P_U32:
+        for (int64_t i = 0; i < a->len; i++) {
+          uint32_t v;
+          memcpy(&v, d + i * 4, 4);
+          answer[i] = v;
+        }
+        break;
+      case TS_P_F32:
+        for (int64_t i = 0; i < a->len; i++) {
+          float v;
+          memcpy(&v, d + i * 4, 4);
+          answer[i] = (double)v;
+        }
+        break;
+      default:
+        for (int64_t i = 0; i < a->len; i++) {
+          answer[i] = tsi_prim_load(d + i * sz, p);
+        }
+    }
+  }
+  // Both buffers hold the same elements before the first level, which is the
+  // invariant every level after it preserves, and the small case wants the
+  // scratch anyway.
+  double *scratch = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
+  if (a->len <= TS_SORT_MIN) {
+    tsi_sort_f64(answer, scratch, a->len);
+  } else {
+    memcpy(scratch, answer, bytes);
+    ensure_pool();
+    sort_range(scratch, 0, a->len, answer);
+  }
+  tsi_stat_release(bytes);
+  free(scratch);
+  if (!in_place) {
+    char *d = a->data;
+    switch (p) {
+      case TS_P_F64:
+        for (int64_t i = 0; i < a->len; i++) memcpy(d + i * 8, &answer[i], 8);
+        break;
+      case TS_P_F32:
+        for (int64_t i = 0; i < a->len; i++) {
+          float v = (float)answer[i];
+          memcpy(d + i * 4, &v, 4);
+        }
+        break;
+      default:
+        // Every other width goes back through the store that knows its
+        // wrapping: a `Uint8Array` takes the low byte and a `Uint8ClampedArray`
+        // saturates, and neither falls out of a cast.
+        for (int64_t i = 0; i < a->len; i++) {
+          tsi_prim_store(d + i * sz, p, answer[i]);
+        }
+    }
+    tsi_stat_release(bytes);
+    free(answer);
+  }
+  return a;
 }
 
 // One task with nobody waiting on it, which is what a scope's `spawn` is.
