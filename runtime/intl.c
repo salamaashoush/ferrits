@@ -584,8 +584,7 @@ static int tsi_keyword_ok(const char *key, const char *value, const char *locale
 
 /// `ResolveLocale`: the best available locale for this surface, carrying the
 /// extension keywords the surface reads and the data offers.
-static void tsi_resolved_locale_less(const char *asked, int surface, const char *dropped,
-                                    TsiLocale *out) {
+static void tsi_resolve(const char *asked, int surface, TsiLocale *out) {
   UErrorCode err = U_ZERO_ERROR;
   char base[ULOC_FULLNAME_CAPACITY];
   uloc_getBaseName(asked, base, sizeof base, &err);
@@ -600,10 +599,6 @@ static void tsi_resolved_locale_less(const char *asked, int surface, const char 
     char value[ULOC_KEYWORDS_CAPACITY];
     int32_t n = uloc_getKeywordValue(asked, keys[i], value, sizeof value, &err);
     if (U_FAILURE(err) || n <= 0) continue;
-    // A value the option bag supplied is not part of the locale: node reports
-    // `th-TH` for `new Intl.NumberFormat("th-TH-u-nu-thai", { numberingSystem:
-    // "arab" })` rather than the tag it was given.
-    if (dropped && strcmp(dropped, keys[i]) == 0) continue;
     if (!tsi_keyword_ok(keys[i], value, best)) continue;
     err = U_ZERO_ERROR;
     char with[ULOC_FULLNAME_CAPACITY * 2];
@@ -727,10 +722,68 @@ static void tsi_asked_with(const TsiLocale *loc, char *out, int32_t cap) {
   snprintf(out, (size_t)cap, "%s", loc->id);
 }
 
-/// The same with nothing dropped, which is every caller but the two that
-/// report a locale beside an option that overrode part of it.
+/// The same, answered once per identifier and surface.
+///
+/// The walk above is bundle opens per level and `resolvedOptions` asks for it
+/// on every call, where node keeps the answer on the object: a
+/// `new Intl.ListFormat("de-DE").resolvedOptions()` in a loop was 94
+/// milliseconds against node's 14 for 200,000 of them. Sixteen entries per
+/// thread and none evicted, an identifier and a surface answering one locale
+/// for the life of the program.
+#define TSI_LOCALE_CACHE 16
+
+typedef struct {
+  int32_t surface;
+  char asked[ULOC_FULLNAME_CAPACITY * 2];
+  TsiLocale out;
+  /// The BCP-47 spelling of the answer, which is the whole of what
+  /// `resolvedOptions` wanted: `uloc_toLanguageTag` in its strict form is the
+  /// rest of the cost once the walk is gone.
+  char tag[96];
+} TsiLocaleEntry;
+
+static _Thread_local TsiLocaleEntry tsi_locale_cache[TSI_LOCALE_CACHE];
+static _Thread_local int32_t tsi_locale_cached;
+
+static TsiLocaleEntry *tsi_locale_entry(const char *asked, int surface) {
+  for (int32_t i = 0; i < tsi_locale_cached; i++) {
+    if (tsi_locale_cache[i].surface != surface) continue;
+    if (strcmp(tsi_locale_cache[i].asked, asked) != 0) continue;
+    return &tsi_locale_cache[i];
+  }
+  TsiLocale out;
+  tsi_resolve(asked, surface, &out);
+  if (tsi_locale_cached >= TSI_LOCALE_CACHE) return NULL;
+  TsiLocaleEntry *at = &tsi_locale_cache[tsi_locale_cached];
+  at->surface = surface;
+  snprintf(at->asked, sizeof at->asked, "%s", asked);
+  at->out = out;
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t n = uloc_toLanguageTag(out.id, at->tag, sizeof at->tag, true, &err);
+  if (U_FAILURE(err) || n <= 0) snprintf(at->tag, sizeof at->tag, "und");
+  tsi_locale_cached++;
+  return at;
+}
+
 static void tsi_resolved_locale(const char *asked, int surface, TsiLocale *out) {
-  tsi_resolved_locale_less(asked, surface, NULL, out);
+  TsiLocaleEntry *at = tsi_locale_entry(asked, surface);
+  if (at) {
+    *out = at->out;
+    return;
+  }
+  tsi_resolve(asked, surface, out);
+}
+
+static TsString *tsi_locale_tag(const TsiLocale *loc);
+
+/// The tag `resolvedOptions().locale` answers, which is one lookup and one
+/// string once the table has it.
+static TsString *tsi_resolved_tag(const char *asked, int surface) {
+  TsiLocaleEntry *at = tsi_locale_entry(asked, surface);
+  if (at) return ts_str_new_lit(at->tag);
+  TsiLocale out;
+  tsi_resolve(asked, surface, &out);
+  return tsi_locale_tag(&out);
 }
 
 /// The locale a formatter is opened on, where that is not the tag.
@@ -1365,11 +1418,56 @@ static UNumberFormatter *tsi_number_open(
 /// the options were written at the call, so the answer is the same object
 /// every time and the slot is where it lives. A tag read out of a request
 /// header gets no slot and is opened per call, as node's is.
+/// The number formatters a program opened on a locale the compiler could not
+/// see, which is the same table the date half keeps and for the same reason:
+/// a slot needs a written locale and a tag out of a request header has none.
+/// `unumf_openForSkeletonAndLocale` is 6 microseconds against 0.2 to format
+/// with the result.
+#define TSI_NUMBER_CACHE 8
+
+typedef struct {
+  char key[384];
+  UNumberFormatter *fmt;
+  TsiLocale loc;
+} TsiNumberEntry;
+
+static _Thread_local TsiNumberEntry tsi_number_cache[TSI_NUMBER_CACHE];
+static _Thread_local int32_t tsi_number_cached;
+
+static UNumberFormatter *tsi_number_kept(TsString *tag, TsString *skeleton,
+                                         TsString *keywords, double low, double high,
+                                         TsiLocale *loc, int *owned) {
+  *owned = 0;
+  TsiLocale asked;
+  tsi_locale_of(tag, TSI_PATH_NUMBER, &asked);
+  char key[384];
+  snprintf(key, sizeof key, "%s\x01%s\x01%s\x01%d\x01%d", asked.id,
+           skeleton ? tsi_cstr(skeleton) : "", keywords ? tsi_cstr(keywords) : "",
+           (int)low, (int)high);
+  for (int32_t i = 0; i < tsi_number_cached; i++) {
+    if (strcmp(tsi_number_cache[i].key, key) != 0) continue;
+    *loc = tsi_number_cache[i].loc;
+    return tsi_number_cache[i].fmt;
+  }
+  UNumberFormatter *fmt = tsi_number_open(tag, skeleton, keywords, low, high, loc);
+  if (tsi_number_cached >= TSI_NUMBER_CACHE) {
+    *owned = 1;
+    return fmt;
+  }
+  snprintf(tsi_number_cache[tsi_number_cached].key, sizeof tsi_number_cache[0].key,
+           "%s", key);
+  tsi_number_cache[tsi_number_cached].fmt = fmt;
+  tsi_number_cache[tsi_number_cached].loc = *loc;
+  tsi_number_cached++;
+  return fmt;
+}
+
 static UNumberFormatter *tsi_number_shared(
   UNumberFormatter **slot, TsString *tag, TsString *skeleton, TsString *keywords,
-  double low, double high, TsiLocale *loc
+  double low, double high, TsiLocale *loc, int *owned
 ) {
-  if (!slot) return tsi_number_open(tag, skeleton, keywords, low, high, loc);
+  *owned = 0;
+  if (!slot) return tsi_number_kept(tag, skeleton, keywords, low, high, loc, owned);
   if (*slot) {
     tsi_locale_of(tag, TSI_PATH_NUMBER, loc);
     return *slot;
@@ -1387,8 +1485,9 @@ TsNumberFormat *ts_intl_number_new(
   memset(f, 0, sizeof *f);
   f->rc = 1;
   f->kind = TS_OBJ_NUMBER_FORMAT;
-  f->owned = slot ? 0 : 1;
-  f->fmt = tsi_number_shared(slot, tag, skeleton, keywords, low, high, &f->locale);
+  int owned = 0;
+  f->fmt = tsi_number_shared(slot, tag, skeleton, keywords, low, high, &f->locale, &owned);
+  f->owned = owned;
   f->skeleton = skeleton;
   if (skeleton) ts_str_dup(skeleton);
   f->keywords = keywords;
@@ -1405,21 +1504,83 @@ TsString *ts_intl_number_locale(TsNumberFormat *f, TsString *numbering) {
   char id[ULOC_FULLNAME_CAPACITY * 2];
   tsi_asked_with(&f->locale, id, sizeof id);
   tsi_option_key(id, sizeof id, "numbers", numbering ? tsi_cstr(numbering) : NULL, 0);
-  TsiLocale out;
-  tsi_resolved_locale(id, TSI_SURFACE_NUMBER, &out);
-  return tsi_locale_tag(&out);
+  return tsi_resolved_tag(id, TSI_SURFACE_NUMBER);
+}
+
+/// The answers ICU gives about a locale that cannot change, kept.
+///
+/// `resolvedOptions` asks the same questions of the same locale on every call:
+/// which numbering system it uses, which calendar it prefers and which
+/// collation, and each is a resource walk or an enumeration. Node keeps the
+/// answers on the object; this keeps them per locale, which is the same work
+/// done once. Thirty-two entries per thread and none evicted.
+#define TSI_ANSWERS 64
+
+typedef struct {
+  char key[128];
+  char value[48];
+} TsiAnswer;
+
+static _Thread_local TsiAnswer tsi_answers[TSI_ANSWERS];
+static _Thread_local int32_t tsi_answered;
+
+static const char *tsi_recall(const char *key) {
+  for (int32_t i = 0; i < tsi_answered; i++) {
+    if (strcmp(tsi_answers[i].key, key) == 0) return tsi_answers[i].value;
+  }
+  return NULL;
+}
+
+static void tsi_remember(const char *key, const char *value) {
+  // A key too long to hold is not held, rather than held truncated: two
+  // identifiers that agree for the first hundred and twenty-eight bytes would
+  // otherwise answer each other's question.
+  if (tsi_answered >= TSI_ANSWERS) return;
+  if (strlen(key) >= sizeof tsi_answers[0].key) return;
+  if (strlen(value) >= sizeof tsi_answers[0].value) return;
+  snprintf(tsi_answers[tsi_answered].key, sizeof tsi_answers[0].key, "%s", key);
+  snprintf(tsi_answers[tsi_answered].value, sizeof tsi_answers[0].value, "%s", value);
+  tsi_answered++;
 }
 
 /// The numbering system a locale resolves to, which is the locale's own where
 /// nothing named one: `ar-EG` is `arab` and `en-US` is `latn`, and neither
 /// wrote a keyword.
 static TsString *tsi_numbering_of(const char *id) {
+  char key[192];
+  snprintf(key, sizeof key, "nu\x01%s", id);
+  const char *had = tsi_recall(key);
+  if (had) return ts_str_new_lit(had);
   UErrorCode err = U_ZERO_ERROR;
   UNumberingSystem *ns = unumsys_open(id, &err);
   const char *name = U_SUCCESS(err) && ns ? unumsys_getName(ns) : NULL;
-  TsString *out = ts_str_new_lit(name ? name : "latn");
+  const char *answer = name ? name : "latn";
+  tsi_remember(key, answer);
+  TsString *out = ts_str_new_lit(answer);
   if (ns) unumsys_close(ns);
   return out;
+}
+
+/// The calendar or the collation a locale prefers, which is the first value
+/// `ucal` or `ucol` lists for it. Written into the caller's buffer, because a
+/// table with no room left still has to answer.
+static void tsi_preferred(const char *key, const char *base, const char *fallback,
+                          char *out, int32_t cap) {
+  char at[128];
+  snprintf(at, sizeof at, "%s\x01%s", key, base);
+  const char *had = tsi_recall(at);
+  if (had) {
+    snprintf(out, (size_t)cap, "%s", had);
+    return;
+  }
+  UErrorCode err = U_ZERO_ERROR;
+  UEnumeration *values = strcmp(key, "calendar") == 0
+    ? ucal_getKeywordValuesForLocale("calendar", base, true, &err)
+    : ucol_getKeywordValuesForLocale("collation", base, true, &err);
+  const char *first = values ? uenum_next(values, NULL, &err) : NULL;
+  snprintf(out, (size_t)cap, "%s", U_SUCCESS(err) && first ? first : fallback);
+  if (values) uenum_close(values);
+  tsi_remember(at, out);
 }
 
 TsString *ts_intl_number_numbering(TsNumberFormat *f, TsString *written) {
@@ -1727,8 +1888,9 @@ TsString *ts_intl_number_once(
   TsString *keywords, double low, double high
 ) {
   TsiLocale loc;
+  int owned = 0;
   UNumberFormatter *fmt =
-    tsi_number_shared(slot, tag, skeleton, keywords, low, high, &loc);
+    tsi_number_shared(slot, tag, skeleton, keywords, low, high, &loc, &owned);
   // The result travels with the slot too, for the same reason: a
   // `toLocaleString` in a loop was a malloc and a free per iteration.
   static UFormattedNumber *shared;
@@ -1740,10 +1902,8 @@ TsString *ts_intl_number_once(
     if (slot) shared = r;
   }
   TsString *out = tsi_number_write(fmt, r, value);
-  if (!slot) {
-    unumf_closeResult(r);
-    unumf_close(fmt);
-  }
+  if (!slot) unumf_closeResult(r);
+  if (owned) unumf_close(fmt);
   return out;
 }
 
@@ -1808,9 +1968,7 @@ TsListFormat *ts_intl_list_new(TsString *tag, double type, double style) {
 }
 
 TsString *ts_intl_list_locale(TsListFormat *f) {
-  TsiLocale out;
-  tsi_resolved_locale(f->locale.id, TSI_SURFACE_LIST, &out);
-  return tsi_locale_tag(&out);
+  return tsi_resolved_tag(f->locale.id, TSI_SURFACE_LIST);
 }
 
 /// `format(["a", "b", "c"])`. An empty list is the empty string and a list of
@@ -1947,8 +2105,9 @@ TsPluralRules *ts_intl_plural_new(
   memset(p, 0, sizeof *p);
   p->rc = 1;
   p->kind = TS_OBJ_PLURAL_RULES;
-  p->owned = slot ? 0 : 1;
-  p->fmt = tsi_number_shared(slot, tag, skeleton, NULL, -1, -1, &p->locale);
+  int owned = 0;
+  p->fmt = tsi_number_shared(slot, tag, skeleton, NULL, -1, -1, &p->locale, &owned);
+  p->owned = owned;
   p->skeleton = skeleton;
   if (skeleton) ts_str_dup(skeleton);
   // The rules are the resolved locale's and the number format inside them is
@@ -1967,9 +2126,7 @@ TsPluralRules *ts_intl_plural_new(
 }
 
 TsString *ts_intl_plural_locale(TsPluralRules *p) {
-  TsiLocale out;
-  tsi_resolved_locale(p->locale.id, TSI_SURFACE_PLURAL, &out);
-  return tsi_locale_tag(&out);
+  return tsi_resolved_tag(p->locale.id, TSI_SURFACE_PLURAL);
 }
 
 /// `select(n)`, which is the category of the number *as this locale's rules
@@ -2189,9 +2346,7 @@ TsString *ts_intl_collator_locale(TsCollator *c, TsString *collation, TsString *
   tsi_option_key(id, sizeof id, "colnumeric", numeric ? tsi_cstr(numeric) : NULL, 0);
   tsi_option_key(id, sizeof id, "colcasefirst",
                  case_first ? tsi_cstr(case_first) : NULL, 0);
-  TsiLocale out;
-  tsi_resolved_locale(id, TSI_SURFACE_COLLATOR, &out);
-  return tsi_locale_tag(&out);
+  return tsi_resolved_tag(id, TSI_SURFACE_COLLATOR);
 }
 
 /// `compare(a, b)`, which answers -1, 0 or 1 as node's does.
@@ -2257,14 +2412,10 @@ TsString *ts_intl_collator_collation(TsCollator *c, TsString *written) {
   // always `standard`: `zh` sorts by pinyin and node reports that.
   // `commonlyUsed` puts the default first, and `standard` is the one node
   // spells `default`.
-  char kept[64];
+  char preferred[48];
   if (!legacy) {
-    err = U_ZERO_ERROR;
-    UEnumeration *values = ucol_getKeywordValuesForLocale("collation", base, true, &err);
-    const char *first = values ? uenum_next(values, NULL, &err) : NULL;
-    snprintf(kept, sizeof kept, "%s", U_SUCCESS(err) && first ? first : "standard");
-    if (values) uenum_close(values);
-    legacy = kept;
+    tsi_preferred("collation", base, "standard", preferred, sizeof preferred);
+    legacy = preferred;
   }
   if (strcmp(legacy, "standard") == 0) return ts_str_new_lit("default");
   const char *tag = uloc_toUnicodeLocaleType("collation", legacy);
@@ -2339,9 +2490,7 @@ TsRelativeFormat *ts_intl_reltime_new(TsString *tag, double numeric, double styl
 }
 
 TsString *ts_intl_reltime_locale(TsRelativeFormat *f) {
-  TsiLocale out;
-  tsi_resolved_locale(f->locale.id, TSI_SURFACE_RELATIVE, &out);
-  return tsi_locale_tag(&out);
+  return tsi_resolved_tag(f->locale.id, TSI_SURFACE_RELATIVE);
 }
 
 /// The unit, which arrives as the string the call wrote.
@@ -2455,9 +2604,7 @@ TsDisplayNames *ts_intl_display_new(TsString *tag, double type, double style,
 }
 
 TsString *ts_intl_display_locale(TsDisplayNames *d) {
-  TsiLocale out;
-  tsi_resolved_locale(d->locale.id, TSI_SURFACE_DISPLAY, &out);
-  return tsi_locale_tag(&out);
+  return tsi_resolved_tag(d->locale.id, TSI_SURFACE_DISPLAY);
 }
 
 /// `of(code)`, whose answer is the code itself where there is no name for it
@@ -2565,6 +2712,14 @@ struct TsDateTimeFormat {
   /// `resolvedOptions` reports `Asia/Calcutta` where the canonical id is
   /// `Asia/Kolkata`, so the text is kept rather than read back.
   TsString *zone;
+  /// The same with its case fixed, which is a walk over every zone the
+  /// database has and is kept rather than made per call.
+  TsString *zone_cased;
+  /// ICU's date interval format, opened on the first `formatRange`: it is a
+  /// second pattern generator and a second `udat_open`, and a loop over one
+  /// format paid both every turn.
+  UDateIntervalFormat *interval;
+  UFormattedDateInterval *interval_result;
   TsiLocale locale;
 };
 
@@ -2578,6 +2733,32 @@ typedef struct {
   UDateFormat *fmt;
   TsiLocale locale;
 } TsiDateShared;
+
+/// The pattern a format writes, read once for the run of questions that ask
+/// for it.
+///
+/// `resolvedOptions` asks eight times over: the cycle, the hour12 flag and one
+/// per field, each of them a `udat_toPattern`. One entry is the whole cache,
+/// because those eight are always the same format in a row; it is cleared when
+/// a format goes back, an address being reused once the allocator has it.
+static _Thread_local const UDateFormat *tsi_pattern_of;
+static _Thread_local UChar tsi_pattern_text[256];
+static _Thread_local int32_t tsi_pattern_len;
+
+static const UChar *tsi_pattern(TsDateTimeFormat *f, int32_t *len) {
+  if (tsi_pattern_of != f->fmt) {
+    UErrorCode err = U_ZERO_ERROR;
+    int32_t n = udat_toPattern(f->fmt, false, tsi_pattern_text, 256, &err);
+    if (U_FAILURE(err)) {
+      *len = 0;
+      return NULL;
+    }
+    tsi_pattern_len = n;
+    tsi_pattern_of = f->fmt;
+  }
+  *len = tsi_pattern_len;
+  return tsi_pattern_text;
+}
 
 void ts_intl_datetime_dup(void *v) {
   TsDateTimeFormat *f = v;
@@ -2600,6 +2781,12 @@ void ts_intl_datetime_drop(void *v) {
 #endif
   if (--f->rc > 0) return;
   if (f->zone) ts_str_drop(f->zone);
+  if (f->zone_cased) ts_str_drop(f->zone_cased);
+  if (f->interval_result) udtitvfmt_closeResult(f->interval_result);
+  if (f->interval) udtitvfmt_close(f->interval);
+  // The pattern cache holds this formatter's text by its address, and an
+  // address is reused once the allocator has it back.
+  if (tsi_pattern_of == f->fmt) tsi_pattern_of = NULL;
   if (f->owned && f->fmt) udat_close(f->fmt);
   ts_free(f, (int64_t)sizeof(TsDateTimeFormat));
 }
@@ -2930,14 +3117,78 @@ static UDateFormat *tsi_datetime_open(TsString *tag, TsString *skeleton, TsStrin
 /// one of those is the same work every time where the options were written at
 /// the call. A tag read out of a request header passes no slot and is opened
 /// per call, as node's is.
+/// The formatters a program opened on a locale the compiler could not see.
+///
+/// A slot is per call site and needs a written locale. A library method that
+/// takes one as a parameter has none, and `Temporal.PlainDate.prototype
+/// .toLocaleString` is exactly that shape: opening a `UDateFormat` costs 52
+/// microseconds against 0.3 to format with it, so a loop paid the whole of it
+/// every turn and node, which caches, was 2.8x faster. The number half needs
+/// none of this, `unumf_openForSkeletonAndLocale` being 6 microseconds.
+///
+/// Eight entries, never evicted, per thread. A formatter here outlives every
+/// object that names it exactly as a slot's does, so nothing has to decide
+/// when to close one; a program cycling through more locales than that opens
+/// the rest per call, as it did before.
+#define TSI_DATE_CACHE 8
+
+typedef struct {
+  char key[512];
+  UDateFormat *fmt;
+  TsiLocale loc;
+} TsiDateEntry;
+
+static _Thread_local TsiDateEntry tsi_date_cache[TSI_DATE_CACHE];
+static _Thread_local int32_t tsi_date_cached;
+
+static void tsi_date_key(char *out, int32_t cap, const char *locale, TsString *skeleton,
+                         TsString *tz, TsString *keywords, double hour12,
+                         double date_style, double time_style) {
+  snprintf(out, (size_t)cap, "%s\x01%s\x01%s\x01%s\x01%d\x01%d\x01%d", locale,
+           skeleton ? tsi_cstr(skeleton) : "", tz ? tsi_cstr(tz) : "",
+           keywords ? tsi_cstr(keywords) : "", (int)hour12, (int)date_style,
+           (int)time_style);
+}
+
+static UDateFormat *tsi_datetime_cached(TsString *tag, TsString *skeleton, TsString *tz,
+                                        TsString *keywords, double hour12,
+                                        double date_style, double time_style,
+                                        TsiLocale *loc, int *owned) {
+  *owned = 0;
+  TsiLocale asked;
+  tsi_locale_of(tag, TSI_PATH_DATETIME, &asked);
+  char key[512];
+  tsi_date_key(key, sizeof key, asked.id, skeleton, tz, keywords, hour12, date_style,
+               time_style);
+  for (int32_t i = 0; i < tsi_date_cached; i++) {
+    if (strcmp(tsi_date_cache[i].key, key) != 0) continue;
+    *loc = tsi_date_cache[i].loc;
+    return tsi_date_cache[i].fmt;
+  }
+  UDateFormat *fmt =
+    tsi_datetime_open(tag, skeleton, tz, keywords, hour12, date_style, time_style, loc);
+  if (tsi_date_cached < TSI_DATE_CACHE) {
+    snprintf(tsi_date_cache[tsi_date_cached].key,
+             sizeof tsi_date_cache[0].key, "%s", key);
+    tsi_date_cache[tsi_date_cached].fmt = fmt;
+    tsi_date_cache[tsi_date_cached].loc = *loc;
+    tsi_date_cached++;
+    return fmt;
+  }
+  // The table is full, so this one belongs to whoever asked for it.
+  *owned = 1;
+  return fmt;
+}
+
 static UDateFormat *tsi_datetime_shared(TsiDateShared **slot, TsString *tag,
                                         TsString *skeleton, TsString *tz,
                                         TsString *keywords, double hour12,
                                         double date_style, double time_style,
-                                        TsiLocale *loc) {
+                                        TsiLocale *loc, int *owned) {
+  *owned = 0;
   if (!slot) {
-    return tsi_datetime_open(tag, skeleton, tz, keywords, hour12, date_style,
-                             time_style, loc);
+    return tsi_datetime_cached(tag, skeleton, tz, keywords, hour12, date_style,
+                               time_style, loc, owned);
   }
   if (*slot) {
     *loc = (*slot)->locale;
@@ -2964,11 +3215,12 @@ TsDateTimeFormat *ts_intl_datetime_new(TsiDateShared **slot, TsString *tag,
   memset(f, 0, sizeof *f);
   f->rc = 1;
   f->kind = TS_OBJ_DATE_TIME_FORMAT;
-  f->owned = slot ? 0 : 1;
+  int owned = 0;
   f->zone = tz;
   if (tz) ts_str_dup(tz);
   f->fmt = tsi_datetime_shared(slot, tag, skeleton, tz, keywords, hour12, date_style,
-                               time_style, &f->locale);
+                               time_style, &f->locale, &owned);
+  f->owned = owned;
   return f;
 }
 
@@ -2991,9 +3243,7 @@ TsString *ts_intl_datetime_locale(TsDateTimeFormat *f, TsString *numbering,
   }
   tsi_option_key(id, sizeof id, "hours", hours, 0);
   if (resolved) ts_str_drop(resolved);
-  TsiLocale out;
-  tsi_resolved_locale(id, TSI_SURFACE_DATETIME, &out);
-  return tsi_locale_tag(&out);
+  return tsi_resolved_tag(id, TSI_SURFACE_DATETIME);
 }
 
 /// The calendar a format resolved to, under BCP-47's name for it.
@@ -3018,14 +3268,10 @@ TsString *ts_intl_datetime_calendar(TsDateTimeFormat *f, TsString *written) {
   const char *legacy = want ? uloc_toLegacyType("calendar", want) : NULL;
   if (!legacy) legacy = want;
   if (legacy && !tsi_keyword_ok("calendar", legacy, base)) legacy = NULL;
+  char preferred[48];
   if (!legacy) {
-    err = U_ZERO_ERROR;
-    UEnumeration *values = ucal_getKeywordValuesForLocale("calendar", base, true, &err);
-    const char *first = values ? uenum_next(values, NULL, &err) : NULL;
-    static char kept[64];
-    snprintf(kept, sizeof kept, "%s", U_SUCCESS(err) && first ? first : "gregorian");
-    if (values) uenum_close(values);
-    legacy = kept;
+    tsi_preferred("calendar", base, "gregorian", preferred, sizeof preferred);
+    legacy = preferred;
   }
   const char *tag = uloc_toUnicodeLocaleType("calendar", legacy);
   return ts_str_new_lit(tag ? tag : legacy);
@@ -3047,7 +3293,11 @@ TsString *ts_intl_datetime_numbering(TsDateTimeFormat *f, TsString *written) {
 /// database has. So the available zones are walked for a case-insensitive
 /// match, and the host's is what a call that named none gets.
 TsString *ts_intl_datetime_zone(TsDateTimeFormat *f) {
-  if (f->zone && ts_str_bytes(f->zone) > 0) return tsi_zone_cased(f->zone);
+  if (f->zone && ts_str_bytes(f->zone) > 0) {
+    if (!f->zone_cased) f->zone_cased = tsi_zone_cased(f->zone);
+    ts_str_dup(f->zone_cased);
+    return f->zone_cased;
+  }
   UErrorCode err = U_ZERO_ERROR;
   UChar id[192];
   int32_t n = ucal_getDefaultTimeZone(id, 192, &err);
@@ -3061,10 +3311,9 @@ TsString *ts_intl_datetime_zone(TsDateTimeFormat *f) {
 /// `hourCycle`, a written `hour12` the locale resolved, and neither, where the
 /// locale's own preference decides. The four letters are the four cycles.
 static UChar tsi_pattern_hour(TsDateTimeFormat *f) {
-  UErrorCode err = U_ZERO_ERROR;
-  UChar pattern[256];
-  int32_t n = udat_toPattern(f->fmt, false, pattern, 256, &err);
-  if (U_FAILURE(err)) return 0;
+  int32_t n = 0;
+  const UChar *pattern = tsi_pattern(f, &n);
+  if (!pattern) return 0;
   int32_t at = 0, len = 0;
   return tsi_hour_run(pattern, n, &at, &len) ? pattern[at] : 0;
 }
@@ -3089,10 +3338,9 @@ int32_t ts_intl_datetime_hour12(TsDateTimeFormat *f) {
 /// the generator answered is what the format writes.
 double ts_intl_datetime_digits(TsDateTimeFormat *f, TsString *field) {
   (void)field;
-  UErrorCode err = U_ZERO_ERROR;
-  UChar pattern[256];
-  int32_t n = udat_toPattern(f->fmt, false, pattern, 256, &err);
-  if (U_FAILURE(err)) return 0;
+  int32_t n = 0;
+  const UChar *pattern = tsi_pattern(f, &n);
+  if (!pattern) return 0;
   int quoted = 0;
   for (int32_t i = 0; i < n; i++) {
     if (pattern[i] == '\'') {
@@ -3125,11 +3373,10 @@ static int tsi_field_letter(const char *field, UChar c) {
 }
 
 TsString *ts_intl_datetime_field(TsDateTimeFormat *f, TsString *field) {
-  UErrorCode err = U_ZERO_ERROR;
-  UChar pattern[256];
-  int32_t n = udat_toPattern(f->fmt, false, pattern, 256, &err);
+  int32_t n = 0;
+  const UChar *pattern = tsi_pattern(f, &n);
   const char *want = tsi_cstr(field);
-  if (U_FAILURE(err)) return ts_str_new_lit("numeric");
+  if (!pattern) return ts_str_new_lit("numeric");
   int quoted = 0;
   for (int32_t i = 0; i < n; i++) {
     if (pattern[i] == '\'') {
@@ -3194,10 +3441,11 @@ TsString *ts_intl_datetime_once(TsiDateShared **slot, double ms, TsString *tag,
                                 TsString *skeleton, TsString *tz, TsString *keywords,
                                 double hour12, double date_style, double time_style) {
   TsiLocale loc;
+  int owned = 0;
   UDateFormat *fmt = tsi_datetime_shared(slot, tag, skeleton, tz, keywords, hour12,
-                                         date_style, time_style, &loc);
+                                         date_style, time_style, &loc, &owned);
   TsString *out = tsi_datetime_write(fmt, ms);
-  if (!slot) udat_close(fmt);
+  if (owned) udat_close(fmt);
   return out;
 }
 
@@ -3284,30 +3532,32 @@ TsArray *ts_intl_datetime_parts(TsDateTimeFormat *f, double ms, const TsElemOps 
 /// resolved to. `Sep 4 – 6, 2026` is what that buys over formatting twice.
 TsString *ts_intl_datetime_format_range(TsDateTimeFormat *f, double from, double to) {
   UErrorCode err = U_ZERO_ERROR;
-  UChar pattern[256];
-  int32_t pat = udat_toPattern(f->fmt, false, pattern, 256, &err);
-  if (U_FAILURE(err)) tsi_icu_failed(err);
-  UDateTimePatternGenerator *gen = udatpg_open(f->locale.id, &err);
-  if (U_FAILURE(err)) tsi_icu_failed(err);
-  UChar skel[128];
-  int32_t n = udatpg_getSkeleton(gen, pattern, pat, skel, 128, &err);
-  udatpg_close(gen);
-  if (U_FAILURE(err)) tsi_icu_failed(err);
-  UChar zone[192];
-  int32_t zone_len = udat_getCalendar(f->fmt)
-    ? ucal_getTimeZoneID(udat_getCalendar(f->fmt), zone, 192, &err)
-    : 0;
-  if (U_FAILURE(err)) {
-    err = U_ZERO_ERROR;
-    zone_len = 0;
+  if (!f->interval) {
+    int32_t pat = 0;
+    const UChar *pattern = tsi_pattern(f, &pat);
+    if (!pattern) tsi_icu_failed(U_INTERNAL_PROGRAM_ERROR);
+    UDateTimePatternGenerator *gen = udatpg_open(f->locale.id, &err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    UChar skel[128];
+    int32_t n = udatpg_getSkeleton(gen, pattern, pat, skel, 128, &err);
+    udatpg_close(gen);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    UChar zone[192];
+    int32_t zone_len = udat_getCalendar(f->fmt)
+      ? ucal_getTimeZoneID(udat_getCalendar(f->fmt), zone, 192, &err)
+      : 0;
+    if (U_FAILURE(err)) {
+      err = U_ZERO_ERROR;
+      zone_len = 0;
+    }
+    f->interval = udtitvfmt_open(f->locale.id, skel, n,
+                                 zone_len > 0 ? zone : NULL, zone_len, &err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    f->interval_result = udtitvfmt_openResult(&err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
   }
-  UDateIntervalFormat *fmt = udtitvfmt_open(f->locale.id, skel, n,
-                                            zone_len > 0 ? zone : NULL, zone_len, &err);
-  if (U_FAILURE(err)) tsi_icu_failed(err);
-  UFormattedDateInterval *out = udtitvfmt_openResult(&err);
-  if (U_FAILURE(err)) tsi_icu_failed(err);
-  udtitvfmt_formatToResult(fmt, (UDate)from, (UDate)to, out, &err);
-  const UFormattedValue *v = udtitvfmt_resultAsValue(out, &err);
+  udtitvfmt_formatToResult(f->interval, (UDate)from, (UDate)to, f->interval_result, &err);
+  const UFormattedValue *v = udtitvfmt_resultAsValue(f->interval_result, &err);
   // A range whose two ends fall in the same interval is one date, and the
   // standard says to write it the way `format` would. ICU writes it through
   // the interval format's own fallback pattern instead, which is not the same
@@ -3319,27 +3569,17 @@ TsString *ts_intl_datetime_format_range(TsDateTimeFormat *f, double from, double
   ucfpos_constrainCategory(spans, UFIELD_CATEGORY_DATE_INTERVAL_SPAN, &look);
   while (U_SUCCESS(look) && ufmtval_nextPosition(v, spans, &look)) halves++;
   if (spans) ucfpos_close(spans);
-  if (halves < 2) {
-    udtitvfmt_closeResult(out);
-    udtitvfmt_close(fmt);
-    return tsi_datetime_write(f->fmt, from);
-  }
+  if (halves < 2) return tsi_datetime_write(f->fmt, from);
   int32_t len = 0;
   const UChar *text = U_SUCCESS(err) ? ufmtval_getString(v, &len, &err) : NULL;
-  TsString *answer = NULL;
-  if (U_SUCCESS(err) && text) {
-    UChar fixed[512];
-    int32_t take = len < 512 ? len : 512;
-    memcpy(fixed, text, sizeof(UChar) * (size_t)take);
-    for (int32_t i = 0; i < take; i++) {
-      if (fixed[i] == 0x202F) fixed[i] = 0x0020;
-    }
-    answer = tsi_from_utf16(fixed, take);
+  if (!text) tsi_icu_failed(err);
+  UChar fixed[512];
+  int32_t take = len < 512 ? len : 512;
+  memcpy(fixed, text, sizeof(UChar) * (size_t)take);
+  for (int32_t i = 0; i < take; i++) {
+    if (fixed[i] == 0x202F) fixed[i] = 0x0020;
   }
-  udtitvfmt_closeResult(out);
-  udtitvfmt_close(fmt);
-  if (!answer) tsi_icu_failed(err);
-  return answer;
+  return tsi_from_utf16(fixed, take);
 }
 
 TsArray *ts_intl_datetime_supported_one(TsString *tag) {
@@ -3449,9 +3689,7 @@ TsSegmenter *ts_intl_segmenter_new(TsString *tag, double granularity) {
 }
 
 TsString *ts_intl_segmenter_locale(TsSegmenter *s) {
-  TsiLocale out;
-  tsi_resolved_locale(s->locale.id, TSI_SURFACE_SEGMENTER, &out);
-  return tsi_locale_tag(&out);
+  return tsi_resolved_tag(s->locale.id, TSI_SURFACE_SEGMENTER);
 }
 
 TsSegments *ts_intl_segmenter_segment(TsSegmenter *s, TsString *input) {
