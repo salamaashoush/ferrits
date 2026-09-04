@@ -1433,6 +1433,37 @@ impl<'a> Builder<'a> {
                 let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
                 (v, arr_ty)
             }
+            // A tuple is a fixed set of slots rather than a payload, so it is
+            // read out into an array and walked as one. The checker has
+            // already established that the positions agree about their type,
+            // which is what lets the loop bind one.
+            Ty::Tuple(items) => {
+                let elem = items.first().cloned().unwrap_or(Ty::Void);
+                let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                    return err(self.file, s.span, "this tuple type has no layout");
+                };
+                let Some(base) = subject.local() else {
+                    return err(self.file, s.span, "a tuple walked here has to be in a local");
+                };
+                // The array's own representation, which is not the tuple's:
+                // a tuple slot is eight bytes and a `number[]` payload may
+                // hold integers, so each field is converted on the way over.
+                let elem_repr = self.elem_r(&elem);
+                let mut held = Vec::new();
+                for (i, ty) in items.iter().enumerate() {
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: i as u32,
+                        owner: FieldOwner::Tuple(shape),
+                    });
+                    let (rv, t, r) = self.convert(load, ty.clone(), Repr::F64, &elem, elem_repr);
+                    held.push(self.materialise(rv, t, r));
+                }
+                let arr_ty = Ty::Array(Box::new(elem.clone()));
+                let rv = RValue::Array { elem, elem_repr, items: held };
+                let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (v, arr_ty)
+            }
             // Iterating a Set yields its elements and a Map its entries, which
             // is the same dense snapshot `values()` and `entries()` build.
             Ty::Set(e) => {

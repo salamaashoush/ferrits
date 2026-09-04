@@ -1408,6 +1408,17 @@ impl<'a> Infer<'a> {
                         Ty::Dirent
                     }
                     Ty::Str => Ty::Str,
+                    // A tuple, whose length is fixed and whose positions may
+                    // differ. `for...of` binds one type, so this walks the one
+                    // whose positions agree: `["long", "short"] as const` is a
+                    // tuple of two strings and a loop over it is a loop over
+                    // strings. Where they do not agree the loop is refused
+                    // naming the two, which is what TypeScript's own union
+                    // would have made unusable anyway.
+                    Ty::Tuple(items) => {
+                        let items = items.clone();
+                        self.tuple_walk(&items, s.right.span(), "`for...of`")
+                    }
                     // A class of the program's own, iterable because it wrote
                     // `[Symbol.iterator]`. What that member hands over is what
                     // the loop binds, and the loop drives the generator it

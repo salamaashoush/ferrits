@@ -295,6 +295,45 @@ impl<'a> Builder<'a> {
                             Repr::F64,
                         );
                         self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
+                    } else if let Ty::Tuple(items) = st.inner().clone() {
+                        // A tuple is a fixed set of slots rather than a
+                        // payload, so its positions are read out and appended
+                        // one at a time. The checker has already established
+                        // that they agree about their type.
+                        let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                            return err(self.file, sp.span, "this tuple type has no layout");
+                        };
+                        let Some(base) = src.local() else {
+                            return err(
+                                self.file,
+                                sp.span,
+                                "a tuple spread here has to be in a local",
+                            );
+                        };
+                        for (i, ty) in items.iter().enumerate() {
+                            let load = RValue::Load(Place::Field {
+                                base,
+                                index: i as u32,
+                                owner: FieldOwner::Tuple(shape),
+                            });
+                            let (rv, t, r) =
+                                self.convert(load, ty.clone(), Repr::F64, &elem, elem_repr);
+                            let v = self.materialise(rv, t, r);
+                            let slot = self.slot_temp(
+                                (*elem).clone(),
+                                elem_repr,
+                                &Operand::Copy(Place::Local(out)),
+                            );
+                            let call = self.rt_call(
+                                "ts_array_push_slot",
+                                vec![Operand::Copy(Place::Local(out))],
+                                (*elem).clone(),
+                                elem_repr,
+                            );
+                            self.emit(StmtKind::Assign(Place::Local(slot), call));
+                            self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                        }
+                        continue;
                     } else if matches!(st.inner(), Ty::Map(..) | Ty::Set(_)) {
                         // Spreading a Set yields its elements and spreading a
                         // Map its entries; the runtime's dense snapshot is

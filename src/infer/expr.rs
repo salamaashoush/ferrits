@@ -39,6 +39,35 @@ enum DeleteTarget {
 pub const MATH_INTEGRAL: &[&str] = &["floor", "ceil", "trunc", "round", "sign", "abs"];
 
 impl<'a> Infer<'a> {
+    /// What a tuple walks as, where something walks it one element at a time.
+    ///
+    /// `for...of` and a spread both bind one type and a tuple's positions may
+    /// hold different ones, so this is the type they all are: `["long",
+    /// "short"] as const` is two strings and a walk over it is a walk over
+    /// strings. Where the positions disagree the walk is refused naming two of
+    /// them, which is a message a reader can act on; TypeScript answers a
+    /// union there, and a union of unrelated types is not something the body
+    /// could have used without narrowing it back.
+    pub(super) fn tuple_walk(&mut self, items: &[Ty], at: Span, what: &str) -> Ty {
+        let walk = items.first().cloned().unwrap_or(Ty::Never);
+        for other in items.iter().skip(1) {
+            if other == &walk {
+                continue;
+            }
+            self.err(
+                at,
+                format!(
+                    "{what} binds one type and this tuple holds a `{}` and a `{}`; \
+                     index it or destructure it instead",
+                    self.a.show(&walk),
+                    self.a.show(other)
+                ),
+            );
+            return Ty::Error;
+        }
+        walk
+    }
+
 
     /// Whether a literal written here should keep its literal type.
     ///
@@ -1094,6 +1123,10 @@ impl<'a> Infer<'a> {
                             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
                             Ty::TypedArray(p) => p.elem_ty(),
                             Ty::Str => Ty::Str,
+                            Ty::Tuple(items) => {
+                                let items = items.clone();
+                                self.tuple_walk(&items, sp.span, "a spread")
+                            }
                             Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
                             // Segments spread as the records they hold, which
                             // is the same walk `for...of` makes over one.

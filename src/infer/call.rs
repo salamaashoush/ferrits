@@ -3613,13 +3613,22 @@ impl<'a> Infer<'a> {
             Ty::Fn(f) => f.ret != Ty::Void,
             _ => false,
         };
+        // An empty array literal is the other argument that needs the hint,
+        // and it is safe where a written-out one is not: there is no element
+        // to widen, so nothing a rule reads off the argument can change.
+        // `new Intl.ListFormat("en").formatToParts([])` is what wanted this.
+        let empty_list = |e: &Expression<'a>, t: &Ty| {
+            matches!(e, Expression::ArrayExpression(a) if a.elements.is_empty())
+                && matches!(t.inner(), Ty::Array(_))
+        };
         let args: Vec<Ty> = c
             .arguments
             .iter()
             .filter_map(|a| a.as_expression())
             .enumerate()
             .map(|(i, e)| {
-                let hint = want.get(i).filter(|t| hinted(t)).cloned();
+                let hint =
+                    want.get(i).filter(|t| hinted(t) || empty_list(e, t)).cloned();
                 self.tc_expr(e, hint.as_ref())
             })
             .collect();

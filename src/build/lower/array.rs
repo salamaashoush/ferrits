@@ -385,8 +385,8 @@ impl<'a> Builder<'a> {
                 Ok((rv, ty, repr))
             }
             "keys" => {
-                let idx_ty = Ty::Array(Box::new(Ty::Num));
                 let num_repr = self.elem_r(&Ty::Num);
+                let idx_ty = Ty::Array(Box::new(Ty::Num));
                 let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
                 let (size, _) = Ty::Num.layout(num_repr);
                 let seed = self.rt_call(
@@ -447,7 +447,6 @@ impl<'a> Builder<'a> {
                     return err(self.file, span, "`entries` here has no tuple layout");
                 };
                 let arr_ty = Ty::Array(Box::new(pair.clone()));
-                let num_repr = self.elem_r(&Ty::Num);
                 let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
                 let seed = self.rt_call(
                     "ts_array_new",
@@ -481,19 +480,29 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::If { cond: more, then: body_b, else_: exit });
                 self.start(body_b);
                 let at = || Box::new(Operand::Copy(Place::Local(i)));
+                // A tuple slot is eight bytes read back as a double, so both
+                // halves are converted to that here rather than to whatever
+                // the arrays hold. `number[]` may hold integers, and an `i64`
+                // stored into a slot a `double` is read out of is what made
+                // `for (const [i, x] of xs.entries())` answer index 0 for
+                // every step: a program with a `Map<string, number>` in it
+                // happened to hold numbers as doubles and worked.
                 let (n, _, _) = self.convert(
                     RValue::Use(Operand::Copy(Place::Local(i))),
                     Ty::Num,
                     Repr::Int,
                     &Ty::Num,
-                    num_repr,
+                    Repr::F64,
                 );
-                let n = self.into_temp(n, Ty::Num, num_repr);
-                let v = self.into_temp(
+                let n = self.into_temp(n, Ty::Num, Repr::F64);
+                let (v, _, _) = self.convert(
                     RValue::Load(Place::Index { base: rbase, index: at() }),
                     elem.clone(),
                     elem_repr,
+                    &elem,
+                    Repr::F64,
                 );
+                let v = self.into_temp(v, elem.clone(), Repr::F64);
                 let tup = self.into_temp(
                     RValue::Tuple { shape, items: vec![n, v] },
                     pair,
