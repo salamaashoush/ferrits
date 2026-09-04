@@ -284,10 +284,12 @@ table, all nine classes being built, so the fall-through is there for the next
 global rather than for this one. It is at the namespace level and does not
 reach an instance member, so a class the library exports carries its whole
 surface or the rest reads as undeclared: `toLocaleString` is the one that does,
-on every class. Five of the nine format through `Intl.DateTimeFormat`, a
-`PlainYearMonth` and a `PlainMonthDay` throw the `RangeError` node throws for
-them, and a `Duration` waits on `Intl.DurationFormat`, which no surface here
-has.
+on seven of the eight classes that have instances. Five format through
+`Intl.DateTimeFormat` and two throw the `RangeError` node throws for them; a
+`Duration` has no such member at all, `Intl.DurationFormat` being a surface
+this build has not, and so reads as undeclared rather than as a refusal naming
+it. That is the cost of a `lib/` surface and is why the fall-through above is
+at the namespace level.
 
 **A new builtin type** that carries no type of its own, which is most of them,
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its

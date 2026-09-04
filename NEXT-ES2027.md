@@ -58,15 +58,15 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 547  built
- 121  declared and refused by name
-  20  refused, and not in the API table at all
- 150  on a type that does not exist here
-  52  known to the checker, no probe could call them
+ 575  built
+ 106  declared and refused by name
+  13  refused, and not in the API table at all
+ 136  on a type that does not exist here
+  60  known to the checker, no probe could call them
  890  members in all
 
 ES2026    16 of 16 built
-ES2027   207 of 258 built
+ES2027   214 of 258 built
 ```
 
 **All seven ES2026 proposals are finished**: `Math.sumPrecise`,
@@ -75,11 +75,14 @@ ES2027   207 of 258 built
 
 **All four ES2027 proposals are built or nearly so**: `Atomics.pause`, which is
 the only member of that surface needing no threads, Explicit Resource
-Management, Joint Iteration, and Temporal, which is 163 of its 243 members.
-What is left of Temporal is `ZonedDateTime`, which is 51 of them and waits on
-the IANA time zone database, and the `toLocaleString` on each class, which
-waits on `Intl`. `NEXT-TEMPORAL.md` is the area file and says what the database
-would take.
+Management, Joint Iteration, and Temporal, which is 211 of its 243 members.
+`ZonedDateTime` is built and so is `toLocaleString` on seven of the eight
+classes that have instances: five format through `Intl.DateTimeFormat`, and a
+`PlainYearMonth` and a `PlainMonthDay` throw the `RangeError` node throws for
+them, their calendar being `iso8601` where every locale's is its own. A
+`Duration` is the one without the member, `Intl.DurationFormat` being a surface
+this build has not. `NEXT-TEMPORAL.md` is the area file and `NEXT-ICU.md` the
+other one.
 
 Temporal is a `lib/` module reached by the global rather than nine builtin
 types: `GLOBAL_LIBRARIES` in `src/api/mod.rs` lets a global resolve to a

@@ -13,11 +13,11 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **547** built
-- **121** declared and refused by name
-- **20** refused, and not in the API table at all
-- **150** on a type that does not exist here
-- **52** known to the checker, no probe could call them
+- **575** built
+- **106** declared and refused by name
+- **13** refused, and not in the API table at all
+- **136** on a type that does not exist here
+- **60** known to the checker, no probe could call them
 - 890 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -71,7 +71,7 @@ built for the first time needs an example beside it.
 - `WeakMap.prototype.getOrInsert` built
 - `WeakMap.prototype.getOrInsertComputed` built
 
-## ES2027 — 207 of 258 built
+## ES2027 — 214 of 258 built
 
 ### Atomics.pause — 1 of 1
 
@@ -100,9 +100,9 @@ built for the first time needs an example beside it.
 - `Iterator.zip` built
 - `Iterator.zipKeyed` built
 
-### Temporal — 204 of 243
+### Temporal — 211 of 243
 
-204 built, 23 unclear, 8 no-type, 8 undeclared.
+211 built, 23 unclear, 8 no-type, 1 undeclared.
 
 - `Temporal.Duration.compare` built
 - `Temporal.Duration.from` built
@@ -140,6 +140,7 @@ built for the first time needs an example beside it.
 - `Temporal.Instant.prototype.since` built
 - `Temporal.Instant.prototype.subtract` built
 - `Temporal.Instant.prototype.toJSON` built
+- `Temporal.Instant.prototype.toLocaleString` built
 - `Temporal.Instant.prototype.toString` built
 - `Temporal.Instant.prototype.toZonedDateTimeISO` built
 - `Temporal.Instant.prototype.until` built
@@ -170,6 +171,7 @@ built for the first time needs an example beside it.
 - `Temporal.PlainDate.prototype.since` built
 - `Temporal.PlainDate.prototype.subtract` built
 - `Temporal.PlainDate.prototype.toJSON` built
+- `Temporal.PlainDate.prototype.toLocaleString` built
 - `Temporal.PlainDate.prototype.toPlainDateTime` built
 - `Temporal.PlainDate.prototype.toPlainMonthDay` built
 - `Temporal.PlainDate.prototype.toPlainYearMonth` built
@@ -208,6 +210,7 @@ built for the first time needs an example beside it.
 - `Temporal.PlainDateTime.prototype.since` built
 - `Temporal.PlainDateTime.prototype.subtract` built
 - `Temporal.PlainDateTime.prototype.toJSON` built
+- `Temporal.PlainDateTime.prototype.toLocaleString` built
 - `Temporal.PlainDateTime.prototype.toPlainDate` built
 - `Temporal.PlainDateTime.prototype.toPlainTime` built
 - `Temporal.PlainDateTime.prototype.toString` built
@@ -226,6 +229,7 @@ built for the first time needs an example beside it.
 - `Temporal.PlainMonthDay.prototype.equals` built
 - `Temporal.PlainMonthDay.prototype.monthCode` built
 - `Temporal.PlainMonthDay.prototype.toJSON` built
+- `Temporal.PlainMonthDay.prototype.toLocaleString` built
 - `Temporal.PlainMonthDay.prototype.toPlainDate` built
 - `Temporal.PlainMonthDay.prototype.toString` built
 - `Temporal.PlainMonthDay.prototype.valueOf` built
@@ -244,6 +248,7 @@ built for the first time needs an example beside it.
 - `Temporal.PlainTime.prototype.since` built
 - `Temporal.PlainTime.prototype.subtract` built
 - `Temporal.PlainTime.prototype.toJSON` built
+- `Temporal.PlainTime.prototype.toLocaleString` built
 - `Temporal.PlainTime.prototype.toString` built
 - `Temporal.PlainTime.prototype.until` built
 - `Temporal.PlainTime.prototype.valueOf` built
@@ -264,6 +269,7 @@ built for the first time needs an example beside it.
 - `Temporal.PlainYearMonth.prototype.since` built
 - `Temporal.PlainYearMonth.prototype.subtract` built
 - `Temporal.PlainYearMonth.prototype.toJSON` built
+- `Temporal.PlainYearMonth.prototype.toLocaleString` built
 - `Temporal.PlainYearMonth.prototype.toPlainDate` built
 - `Temporal.PlainYearMonth.prototype.toString` built
 - `Temporal.PlainYearMonth.prototype.until` built
@@ -298,6 +304,7 @@ built for the first time needs an example beside it.
 - `Temporal.ZonedDateTime.prototype.timeZoneId` built
 - `Temporal.ZonedDateTime.prototype.toInstant` built
 - `Temporal.ZonedDateTime.prototype.toJSON` built
+- `Temporal.ZonedDateTime.prototype.toLocaleString` built
 - `Temporal.ZonedDateTime.prototype.toPlainDate` built
 - `Temporal.ZonedDateTime.prototype.toPlainDateTime` built
 - `Temporal.ZonedDateTime.prototype.toPlainTime` built
@@ -399,7 +406,7 @@ is not there yet, with the sentence the compiler answers with.
 
 - `parse` declared — `Date.parse` is declared and not built yet
 
-### Date.prototype — 21 built, 26 declared, 0 undeclared, 1 no type, 0 unclear
+### Date.prototype — 24 built, 23 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toPrimitive)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `getYear` declared — `Date.prototype.getYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
@@ -421,9 +428,6 @@ is not there yet, with the sentence the compiler answers with.
 - `setYear` declared — `Date.prototype.setYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
 - `toDateString` declared — `Date.prototype.toDateString` is declared and not built yet
 - `toGMTString` declared — `Date.prototype.toGMTString` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
-- `toLocaleDateString` declared — `Date.prototype.toLocaleDateString` is declared and not built: it takes a locale and a set of options, which is `Intl.DateTimeFormat` rather than `Date`, and that surface is not built yet; answering in one locale while claiming to honour the argument would be a divergence a program could not see
-- `toLocaleString` declared — `Date.prototype.toLocaleString` is declared and not built: it takes a locale and a set of options, which is `Intl.DateTimeFormat` rather than `Date`, and that surface is not built yet; answering in one locale while claiming to honour the argument would be a divergence a program could not see
-- `toLocaleTimeString` declared — `Date.prototype.toLocaleTimeString` is declared and not built: it takes a locale and a set of options, which is `Intl.DateTimeFormat` rather than `Date`, and that surface is not built yet; answering in one locale while claiming to honour the argument would be a divergence a program could not see
 - `toString` declared — `Date.prototype.toString` is declared and not built yet
 - `toTemporalInstant` declared — `Date.prototype.toTemporalInstant` is declared and not built yet
 - `toTimeString` declared — `Date.prototype.toTimeString` is declared and not built yet
@@ -505,7 +509,7 @@ is not there yet, with the sentence the compiler answers with.
 ### Int8Array.prototype — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Intl — 1 built, 1 declared, 10 undeclared, 0 no type, 1 unclear
+### Intl — 2 built, 0 declared, 10 undeclared, 0 no type, 1 unclear
 
 - `Collator` undeclared — `Intl.Collator` is not supported
 - `DateTimeFormat` undeclared — `Intl.DateTimeFormat` is not supported
@@ -518,40 +522,31 @@ is not there yet, with the sentence the compiler answers with.
 - `RelativeTimeFormat` undeclared — `Intl.RelativeTimeFormat` is not supported
 - `Segmenter` undeclared — `Intl.Segmenter` is not supported
 - `Symbol(Symbol.toStringTag)` unclear — no probe could be written for this shape
-- `supportedValuesOf` declared — `Intl.supportedValuesOf` is declared and not built yet
 
-### Intl.Collator — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### Intl.Collator — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `supportedLocalesOf` declared — `Intl.Collator.supportedLocalesOf` is declared and not built yet
 
-### Intl.Collator.prototype — 0 built, 0 declared, 0 undeclared, 3 no type, 0 unclear
+### Intl.Collator.prototype — 1 built, 0 declared, 0 undeclared, 1 no type, 1 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Intl.Collator` is declared but not implemented yet
-- `compare` no-type — `Intl.Collator` is declared but not implemented yet
-- `resolvedOptions` no-type — `Intl.Collator` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `resolvedOptions` unclear — `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 
-### Intl.DateTimeFormat — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### Intl.DateTimeFormat — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `supportedLocalesOf` declared — `Intl.DateTimeFormat.supportedLocalesOf` is declared and not built yet
 
-### Intl.DateTimeFormat.prototype — 0 built, 0 declared, 0 undeclared, 6 no type, 0 unclear
+### Intl.DateTimeFormat.prototype — 3 built, 1 declared, 0 undeclared, 1 no type, 1 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
-- `format` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
-- `formatRange` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
-- `formatRangeToParts` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
-- `formatToParts` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
-- `resolvedOptions` no-type — `Intl.DateTimeFormat` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `formatRangeToParts` declared — `Intl.DateTimeFormat.prototype.formatRangeToParts` is declared and not built yet
+- `resolvedOptions` unclear — `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 
-### Intl.DisplayNames — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### Intl.DisplayNames — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `supportedLocalesOf` declared — `Intl.DisplayNames.supportedLocalesOf` is declared and not built yet
 
-### Intl.DisplayNames.prototype — 0 built, 0 declared, 0 undeclared, 3 no type, 0 unclear
+### Intl.DisplayNames.prototype — 1 built, 0 declared, 0 undeclared, 1 no type, 1 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Intl.DisplayNames` is declared but not implemented yet
-- `of` no-type — `Intl.DisplayNames` is declared but not implemented yet
-- `resolvedOptions` no-type — `Intl.DisplayNames` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `resolvedOptions` unclear — `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 
 ### Intl.DurationFormat — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
@@ -559,86 +554,77 @@ is not there yet, with the sentence the compiler answers with.
 
 ### Intl.DurationFormat.prototype — 0 built, 0 declared, 0 undeclared, 4 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `Intl.DurationFormat`
-- `format` no-type — unknown class `Intl.DurationFormat`
-- `formatToParts` no-type — unknown class `Intl.DurationFormat`
-- `resolvedOptions` no-type — unknown class `Intl.DurationFormat`
+- `Symbol(Symbol.toStringTag)` no-type — `Intl.DurationFormat` is not built yet, which is what `Temporal.Duration.toLocaleString` waits on
+- `format` no-type — `Intl.DurationFormat` is not built yet, which is what `Temporal.Duration.toLocaleString` waits on
+- `formatToParts` no-type — `Intl.DurationFormat` is not built yet, which is what `Temporal.Duration.toLocaleString` waits on
+- `resolvedOptions` no-type — `Intl.DurationFormat` is not built yet, which is what `Temporal.Duration.toLocaleString` waits on
 
 ### Intl.ListFormat — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Intl.ListFormat.prototype — 1 built, 2 declared, 0 undeclared, 1 no type, 0 unclear
+### Intl.ListFormat.prototype — 2 built, 0 declared, 0 undeclared, 1 no type, 1 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `formatToParts` declared — `Intl.ListFormat.prototype.formatToParts` is declared and not built yet
-- `resolvedOptions` declared — `Intl.ListFormat.prototype.resolvedOptions` is declared and not built yet
+- `resolvedOptions` unclear — `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 
 ### Intl.Locale.prototype — 0 built, 0 declared, 0 undeclared, 23 no type, 0 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — unknown class `Intl.Locale`
-- `baseName` no-type — unknown class `Intl.Locale`
-- `calendar` no-type — unknown class `Intl.Locale`
-- `caseFirst` no-type — unknown class `Intl.Locale`
-- `collation` no-type — unknown class `Intl.Locale`
-- `firstDayOfWeek` no-type — unknown class `Intl.Locale`
-- `getCalendars` no-type — unknown class `Intl.Locale`
-- `getCollations` no-type — unknown class `Intl.Locale`
-- `getHourCycles` no-type — unknown class `Intl.Locale`
-- `getNumberingSystems` no-type — unknown class `Intl.Locale`
-- `getTextInfo` no-type — unknown class `Intl.Locale`
-- `getTimeZones` no-type — unknown class `Intl.Locale`
-- `getWeekInfo` no-type — unknown class `Intl.Locale`
-- `hourCycle` no-type — unknown class `Intl.Locale`
-- `language` no-type — unknown class `Intl.Locale`
-- `maximize` no-type — unknown class `Intl.Locale`
-- `minimize` no-type — unknown class `Intl.Locale`
-- `numberingSystem` no-type — unknown class `Intl.Locale`
-- `numeric` no-type — unknown class `Intl.Locale`
-- `region` no-type — unknown class `Intl.Locale`
-- `script` no-type — unknown class `Intl.Locale`
-- `toString` no-type — unknown class `Intl.Locale`
-- `variants` no-type — unknown class `Intl.Locale`
+- `Symbol(Symbol.toStringTag)` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `baseName` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `calendar` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `caseFirst` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `collation` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `firstDayOfWeek` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `getCalendars` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `getCollations` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `getHourCycles` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `getNumberingSystems` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `getTextInfo` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `getTimeZones` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `getWeekInfo` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `hourCycle` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `language` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `maximize` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `minimize` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `numberingSystem` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `numeric` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `region` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `script` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `toString` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
+- `variants` no-type — `Intl.Locale` is not built yet; every surface here takes its tag as a string
 
 ### Intl.NumberFormat — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Intl.NumberFormat.prototype — 1 built, 4 declared, 0 undeclared, 1 no type, 0 unclear
+### Intl.NumberFormat.prototype — 4 built, 0 declared, 0 undeclared, 1 no type, 1 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `formatRange` declared — `Intl.NumberFormat.prototype.formatRange` is declared and not built yet
-- `formatRangeToParts` declared — `Intl.NumberFormat.prototype.formatRangeToParts` is declared and not built yet
-- `formatToParts` declared — `Intl.NumberFormat.prototype.formatToParts` is declared and not built yet
-- `resolvedOptions` declared — `Intl.NumberFormat.prototype.resolvedOptions` is declared and not built yet
+- `resolvedOptions` unclear — `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 
 ### Intl.PluralRules — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Intl.PluralRules.prototype — 1 built, 2 declared, 0 undeclared, 1 no type, 0 unclear
+### Intl.PluralRules.prototype — 2 built, 0 declared, 0 undeclared, 1 no type, 1 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `resolvedOptions` declared — `Intl.PluralRules.prototype.resolvedOptions` is declared and not built yet
-- `selectRange` declared — `Intl.PluralRules.prototype.selectRange` is declared and not built yet
+- `resolvedOptions` unclear — `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 
-### Intl.RelativeTimeFormat — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### Intl.RelativeTimeFormat — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `supportedLocalesOf` declared — `Intl.RelativeTimeFormat.supportedLocalesOf` is declared and not built yet
 
-### Intl.RelativeTimeFormat.prototype — 0 built, 0 declared, 0 undeclared, 4 no type, 0 unclear
+### Intl.RelativeTimeFormat.prototype — 1 built, 1 declared, 0 undeclared, 1 no type, 1 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Intl.RelativeTimeFormat` is declared but not implemented yet
-- `format` no-type — `Intl.RelativeTimeFormat` is declared but not implemented yet
-- `formatToParts` no-type — `Intl.RelativeTimeFormat` is declared but not implemented yet
-- `resolvedOptions` no-type — `Intl.RelativeTimeFormat` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `formatToParts` declared — `Intl.RelativeTimeFormat.prototype.formatToParts` is declared and not built yet
+- `resolvedOptions` unclear — `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 
-### Intl.Segmenter — 0 built, 1 declared, 0 undeclared, 0 no type, 0 unclear
+### Intl.Segmenter — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `supportedLocalesOf` declared — `Intl.Segmenter.supportedLocalesOf` is declared and not built yet
 
-### Intl.Segmenter.prototype — 0 built, 0 declared, 0 undeclared, 3 no type, 0 unclear
+### Intl.Segmenter.prototype — 1 built, 0 declared, 0 undeclared, 1 no type, 1 unclear
 
-- `Symbol(Symbol.toStringTag)` no-type — `Intl.Segmenter` is declared but not implemented yet
-- `resolvedOptions` no-type — `Intl.Segmenter` is declared but not implemented yet
-- `segment` no-type — `Intl.Segmenter` is declared but not implemented yet
+- `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `resolvedOptions` unclear — `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 
 ### Iterator — 4 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
@@ -891,10 +877,9 @@ is not there yet, with the sentence the compiler answers with.
 ### Temporal.Instant — 4 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Temporal.Instant.prototype — 12 built, 0 declared, 1 undeclared, 1 no type, 0 unclear
+### Temporal.Instant.prototype — 13 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` undeclared — `Instant` has no method `toLocaleString`
 
 ### Temporal.Now — 6 built, 0 declared, 0 undeclared, 0 no type, 1 unclear
 
@@ -903,50 +888,45 @@ is not there yet, with the sentence the compiler answers with.
 ### Temporal.PlainDate — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Temporal.PlainDate.prototype — 29 built, 0 declared, 1 undeclared, 1 no type, 1 unclear
+### Temporal.PlainDate.prototype — 30 built, 0 declared, 0 undeclared, 1 no type, 1 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` undeclared — `PlainDate` has no method `toLocaleString`
 - `toZonedDateTime` unclear — `PlainDate.toZonedDateTime` expects at least 1 argument(s), got 0
 
 ### Temporal.PlainDateTime — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Temporal.PlainDateTime.prototype — 37 built, 0 declared, 1 undeclared, 1 no type, 0 unclear
+### Temporal.PlainDateTime.prototype — 38 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` undeclared — `PlainDateTime` has no method `toLocaleString`
 
 ### Temporal.PlainMonthDay — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Temporal.PlainMonthDay.prototype — 9 built, 0 declared, 1 undeclared, 1 no type, 0 unclear
+### Temporal.PlainMonthDay.prototype — 10 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` undeclared — `PlainMonthDay` has no method `toLocaleString`
 
 ### Temporal.PlainTime — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Temporal.PlainTime.prototype — 16 built, 0 declared, 1 undeclared, 1 no type, 0 unclear
+### Temporal.PlainTime.prototype — 17 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` undeclared — `PlainTime` has no method `toLocaleString`
 
 ### Temporal.PlainYearMonth — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Temporal.PlainYearMonth.prototype — 20 built, 0 declared, 1 undeclared, 1 no type, 0 unclear
+### Temporal.PlainYearMonth.prototype — 21 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toLocaleString` undeclared — `PlainYearMonth` has no method `toLocaleString`
 
 ### Temporal.ZonedDateTime — 0 built, 0 declared, 0 undeclared, 0 no type, 2 unclear
 
 - `compare` unclear — `ZonedDateTime.compare` takes 2..2 argument(s)
 - `from` unclear — `ZonedDateTime.from` takes 1..2 argument(s)
 
-### Temporal.ZonedDateTime.prototype — 38 built, 0 declared, 1 undeclared, 1 no type, 9 unclear
+### Temporal.ZonedDateTime.prototype — 39 built, 0 declared, 0 undeclared, 1 no type, 9 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `add` unclear — `ZonedDateTime.add` expects at least 1 argument(s), got 0
@@ -955,7 +935,6 @@ is not there yet, with the sentence the compiler answers with.
 - `round` unclear — `ZonedDateTime.round` expects at least 1 argument(s), got 0
 - `since` unclear — `ZonedDateTime.since` expects at least 1 argument(s), got 0
 - `subtract` unclear — `ZonedDateTime.subtract` expects at least 1 argument(s), got 0
-- `toLocaleString` undeclared — `ZonedDateTime` has no method `toLocaleString`
 - `until` unclear — `ZonedDateTime.until` expects at least 1 argument(s), got 0
 - `with` unclear — `ZonedDateTime.with` expects at least 1 argument(s), got 0
 - `withCalendar` unclear — `ZonedDateTime.withCalendar` expects at least 1 argument(s), got 0
