@@ -55,14 +55,64 @@ impl<'a> Builder<'a> {
                 Some(Ty::Undef | Ty::Null)
             ) || matches!(sp, Expression::NumericLiteral(n) if n.value < 1.0),
         };
+        // A value that may be absent at the top answers `undefined` rather
+        // than a document, which is the one place the writer's own `null` is
+        // the wrong answer: it is a value position everywhere else and this is
+        // not one. The checker gives the call `string | undefined` for it, and
+        // the two sides meet in a slot.
+        let optional = matches!(&vty, Ty::Opt(_, n) if n.undef && !n.null);
+        if optional {
+            let out = Ty::Str.opt();
+            let slot = self.temp(out.clone(), Repr::F64);
+            let nullish = self.json_is_nullish(&v);
+            let (gone, here, after) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: nullish, then: gone, else_: here });
+            self.start(gone);
+            self.emit(StmtKind::Assign(
+                Place::Local(slot),
+                RValue::Use(Operand::Const(Const::Undef)),
+            ));
+            self.terminate(Term::Goto(after));
+            self.start(here);
+            let inner = match &vty {
+                Ty::Opt(inner, _) => (**inner).clone(),
+                _ => Ty::Str,
+            };
+            let held = if crate::ty::opt_boxed(&inner) {
+                self.into_temp(RValue::Unbox(v.clone(), inner.clone()), inner.clone(), Repr::F64)
+            } else {
+                v.clone()
+            };
+            let doc = self.json_document(held, &inner, Repr::F64, num, text, compact, span)?;
+            self.emit(StmtKind::Assign(Place::Local(slot), doc));
+            self.terminate(Term::Goto(after));
+            self.start(after);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(slot))), out, Repr::F64));
+        }
+        let out = self.json_document(v, &vty, vrepr, num, text, compact, span)?;
+        Ok((out, Ty::Str, Repr::F64))
+    }
+
+    /// The document one value writes, which is the whole of what
+    /// `JSON.stringify` was before an absent one had to answer nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn json_document(
+        &mut self,
+        v: Operand,
+        vty: &Ty,
+        vrepr: Repr,
+        num: Operand,
+        text: Operand,
+        compact: bool,
+        span: Span,
+    ) -> R<RValue> {
         let w = self.rt_call("ts_json_begin", vec![num, text], Ty::Undef, Repr::F64);
         let w = self.into_temp(w, Ty::Undef, Repr::F64);
         let outer = std::mem::replace(&mut self.json_compact, compact);
-        let written = self.json_write(&w, v, &vty, vrepr, span);
+        let written = self.json_write(&w, v, vty, vrepr, span);
         self.json_compact = outer;
         written?;
-        let out = self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64);
-        Ok((out, Ty::Str, Repr::F64))
+        Ok(self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64))
     }
 
     /// One value, in whatever shape its type says.

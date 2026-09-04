@@ -686,6 +686,27 @@ impl<'a> Infer<'a> {
             return Ty::Str;
         };
         let got = self.tc_expr(e, None);
+        // A value that may be absent, at the top, where the answer is not a
+        // string. `JSON.stringify(undefined)` is `undefined` and this used to
+        // write `null`, which is a different document; the arm below never saw
+        // it, that one testing for a bare `undefined` and an optional not
+        // being one. Inside an object the same value is node's own behaviour
+        // and is left alone, the key being dropped.
+        //
+        // A type that may be either is refused instead. Both travel as the
+        // null pointer, so nothing at run time can say which arrived, and the
+        // two answers are `undefined` and `"null"`.
+        let absent = got.nullish().filter(|n| n.undef);
+        if absent.is_some_and(|n| n.null) {
+            self.err(
+                e.span(),
+                format!(
+                    "`JSON.stringify` of a `{}` cannot say which of the two arrived, and \
+                     they answer `undefined` and `\"null\"`; narrow it first",
+                    self.a.show(&got)
+                ),
+            );
+        }
         let mut seen = Vec::new();
         if let Some(why) = self.json_unwritable(&got, &mut seen) {
             self.err(e.span(), why);
@@ -710,7 +731,7 @@ impl<'a> Infer<'a> {
         if c.arguments.len() > 3 {
             self.err(span, "`JSON.stringify` takes a value, a replacer and a spacing");
         }
-        Ty::Str
+        if absent.is_some_and(|n| !n.null) { Ty::Str.opt() } else { Ty::Str }
     }
 
     /// Whether a type is built out of another, which is how a recursive one
@@ -2689,6 +2710,46 @@ impl<'a> Infer<'a> {
                 self.tc_expr(e, None);
             }
             return ty;
+        }
+        if cname == "Intl.Segmenter" {
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                let ok = matches!(got.inner(), Ty::Str)
+                    || matches!(got.inner(), Ty::Array(e) if **e == Ty::Str);
+                if !ok {
+                    self.err(
+                        e.span(),
+                        format!(
+                            "`new Intl.Segmenter` takes a locale tag or a list of them; \
+                             this is a {}",
+                            self.a.show(&got)
+                        ),
+                    );
+                }
+            }
+            // The granularity decides the record a segment is, so it is part
+            // of the type rather than only of the object.
+            let words = n
+                .arguments
+                .get(1)
+                .and_then(|a| a.as_expression())
+                .and_then(|e| match e {
+                    Expression::ObjectExpression(o) => Some(o),
+                    _ => None,
+                })
+                .is_some_and(|o| {
+                    o.properties.iter().any(|p| match p {
+                        oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) => {
+                            p.key.static_name().as_deref() == Some("granularity")
+                                && matches!(&p.value, Expression::StringLiteral(s) if s.value == "word")
+                        }
+                        _ => false,
+                    })
+                });
+            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.tc_expr(e, None);
+            }
+            return Ty::Segmenter(words);
         }
         if cname == "URL" || cname == "URLSearchParams" {
             let most = if cname == "URL" { 2 } else { 1 };
