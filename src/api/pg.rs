@@ -463,6 +463,20 @@ members! {
         // pool until the pool closes, there being no finaliser here that runs
         // at a scope's end.
         fn reserve() -> SqlConn = Lower::Rt("ts_pg_reserve", &[Recv]);
+        // `LISTEN`, and the half of it a client has to do: postgres sends a
+        // `NotificationResponse` down a session that asked for one, at any
+        // time and outside any answer, so what receives it is the loop rather
+        // than a query. One connection out of the pool carries every channel,
+        // which is what a session is for, and it is never one a query runs on.
+        //
+        // `NOTIFY` is an `exec` and needs nothing here.
+        //
+        // The channel is a value and not a literal, where `copy`'s table name
+        // has to be a literal: quoting an identifier is a total escape, so
+        // there is nothing a name could carry that would leave it.
+        fn listen(Str, (Fn(Str) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::pg::listen);
+        fn unlisten(Str) -> Void = Lower::Custom(crate::build::lower::pg::unlisten);
         // `COPY t (a, b) FROM STDIN`: the rows straight into the table's
         // pages, with no `Bind`, no plan and no round trip a row. The table
         // and the columns are written out at the call, because a `COPY`

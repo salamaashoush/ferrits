@@ -45,6 +45,15 @@ pub enum PgCell {
     Bool,
     Str,
     Bytes,
+    /// A `timestamptz`, a `timestamp` or a `date`, read as a `Date`.
+    ///
+    /// The one narrowing that changes what goes on the wire: the column is
+    /// asked for binary, so what arrives is a count of microseconds rather
+    /// than whatever `DateStyle` prints, and `ts_pg_pin_columns` is what sets
+    /// the format because it is already the place the compiler's prediction
+    /// crosses. A `numeric` deliberately stays a `string` beside it: the text
+    /// postgres printed is exact and a double is not.
+    Date,
 }
 
 /// One result column of a statement this resolved.
@@ -195,6 +204,10 @@ fn cell_of(ty: &Value) -> PgCell {
         Some("int2" | "int4" | "int8" | "oid" | "float4" | "float8") => PgCell::Num,
         Some("bool") => PgCell::Bool,
         Some("bytea") => PgCell::Bytes,
+        // `timestamptz` is an instant. `timestamp` and `date` carry no zone at
+        // all, and reading them as UTC is the only answer a `Date` can hold;
+        // it is written down rather than assumed.
+        Some("timestamptz" | "timestamp" | "date") => PgCell::Date,
         // A type with a name at all is one postgres will print for us. A
         // composite, a domain and an enum are all in here and all read as the
         // text postgres wrote, which is what they are.

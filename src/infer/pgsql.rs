@@ -329,6 +329,7 @@ impl<'a> Infer<'a> {
                     pgbind::PgCell::Bool => Ty::Bool,
                     pgbind::PgCell::Str => Ty::Str,
                     pgbind::PgCell::Bytes => Ty::TypedArray(crate::ty::Prim::U8),
+                    pgbind::PgCell::Date => Ty::Date,
                 };
                 // `Any` already holds `null`, so only a narrowed column has a
                 // choice to make about it.

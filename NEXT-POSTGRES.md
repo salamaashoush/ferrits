@@ -875,13 +875,86 @@ wrong, and a database on disk is checked like any other. `deserialize` and
 `loadExtension` still take one out, because both are the program saying the
 database is something else entirely.
 
+## `LISTEN`, which is the one thing no query answers
+
+**`pool.listen(channel, cb)` and `pool.unlisten(channel)`.** Postgres sends a
+`NotificationResponse` down a session that asked for one, at any time and
+outside any answer, so what receives it is the event loop and not a query.
+`NOTIFY` needs nothing of its own: it is an `exec`.
+
+**One connection carries every channel**, which is what a session is for:
+`LISTEN` is per session and postgres delivers every channel's notifications
+down the one it was asked on. It comes out of the pool for good, because the
+loop reads that descriptor and a query on it would be two readers of one
+socket, so `max` has to leave room for it. A pool of one that listens has none
+left for a query, and the refusal says so by name now that it can tell a
+listener from a query that never ended.
+
+The last `unlisten` takes the descriptor off the loop and gives the connection
+back. That is what lets a program that has stopped listening exit at all: a
+watched descriptor is work the loop counts.
+
+### The channel is a value where `copy`'s table name is a literal
+
+`write_ident` quotes it as postgres reads an identifier, doubling an embedded
+quote, and that is a *total* escape rather than a careful one: there is nothing
+a name could carry that would leave the identifier and reach the statement.
+Probed with `weird "name"; DROP TABLE people` as a channel, which is delivered
+and leaves the table alone. `copy` still wants literals because its columns
+have to line up with a tuple type, which is compile-time knowledge; a channel
+is a string key and nothing more.
+
+### A notification is captured where it is seen and delivered from the loop
+
+Those are two different places and both matter. `NotificationResponse` can turn
+up in the middle of any read, so `next_useful` takes it out of the stream
+wherever it appears, and it used to *skip* it along with the settings and the
+notices, which is what made `LISTEN` impossible. It is copied out of the read
+buffer immediately, because that buffer is compacted by `fill` and grown by the
+pool thread while a notification is still queued.
+
+And it is handed over only from the loop, because a callback that ran inside a
+query's read loop would be the program re-entered mid-statement. The queue is
+taken before it is walked, so a callback that listens or unlistens changes what
+happens next rather than what is happening now.
+
+### What is not exercised, which is the TLS half of it
+
+`conn_read_nb` has a record-layer branch and nothing here has run it: the
+probes talk to a postgres with no TLS, and this machine has no server with a
+certificate on it. What it does is answer "nothing yet" where `conn_read`
+would have spun, so the shape is right and the branch is one read call; the
+honest statement is that it is written and not measured. A `LISTEN` under
+`sslmode=require` is the first thing to try on a machine that has one.
+
+### The read the loop does is not the read a query does
+
+`conn_read` spins on the record layer's want-read, which is right for a
+blocking descriptor and wrong for a watched one: the loop said it was readable
+*once*, and a TLS record that is not finished is a wait for the next time it
+says so. So the listening connection's descriptor is non-blocking while it is
+watched, `conn_read_nb` answers "nothing yet" instead of spinning, and the
+framing walk keeps a partial message in the buffer until the next event.
+
+### Two ways to hang, and both were hit
+
+**Closing the pool while listening.** `ts_pg_close` closed the descriptors and
+left the registration, so the poller held one it would never hear from again,
+`poll.watched` never fell, and the program sat in `epoll_wait` with no work
+left. `/proc/<pid>/wchan` said `do_epoll_wait`, which is what that looks like
+from outside when `ptrace` is not available. The registration comes off first
+now, and the descriptor goes back to blocking before anything writes the
+`Terminate` to it.
+
+**Closing before the loop has run.** `pool.close()` on the line after a
+`NOTIFY` stops the listening before the notification arrives, because the loop
+runs when the body returns. That is not a bug and is what `examples/sql/hello.ts`
+shows by closing from inside the callback instead.
+
 ### What the slice does not have, in the order it is worth having
 
-**`LISTEN` and `NOTIFY`**, which is what is left of bun's `sql`. `NOTIFY` is
-an `exec` already; `LISTEN` is the one that needs the loop, a connection of its
-own and a callback the runtime calls.
-
-`.values()` and `db.file` are built. `.values()` answers each row as a *tuple*,
+`.values()`, `db.file` and `LISTEN` are built, which is the whole of what was
+left of bun's `sql`. `.values()` answers each row as a *tuple*,
 so position 0 is a number and position 1 a string and neither needs narrowing;
 it is a member with its own result type and not bun's `setReturnArrays` mode,
 for the reason that mode is still rejected below. A statement whose column list
@@ -899,13 +972,60 @@ name.
 own name: `prepare` takes a string built at run time and answers node's record
 for it, which is what `unsafe` means.
 
-**Richer decoding.** A `numeric`, a `timestamptz`, a `uuid`, a `json` and an
-array all arrive as the text postgres printed, which is exact and lossless, and
-`new Date(s)` or `JSON.parse(s)` is one call. bun converts them, and the reason
-this does not is that the cell is a union of five whose members `typeof` tells
-apart; adding a `Date` and a parsed object to it makes every row's cell wider
-for every program. What makes that worth doing is the compile-time schema,
-where the column's type is known and the cell is one member rather than five.
+**Arrays as arrays.** An `integer[]` is the text postgres printed, `{1,2,3}`,
+and the binder reads it as a `string` on purpose: the type mapping has to agree
+with the format `runtime/pg.c` asks for, and asking an array for binary means a
+decoder per element type. A `number[]` out of one is the next richer decoding
+and is the same shape as the `Date` above, a tag the pin understands and a
+reader beside it.
+
+## Richer decoding, built, and the binder is what made it possible
+
+**A `timestamptz`, a `timestamp` and a `date` are a `Date`.** The argument this
+file made for it was that it needs the schema, and that was right: the cell
+used to be a union of five whose members `typeof` tells apart, and adding a
+`Date` to it would have made every row's cell wider for every program. With the
+column's type known while compiling the cell is one member and the conversion
+is free.
+
+**It is the one narrowing that changes what goes on the wire.** The column is
+asked for *binary*, so what arrives is a count of microseconds since the
+millennium rather than whatever `DateStyle` would have printed: exact, no
+parser, and not something a `SET` can change out from under the program.
+`ts_pg_pin_columns` is what sets the format, because it is already where the
+compiler's prediction crosses into the runtime and it runs before the first
+`Bind`, which is where a result format is chosen. A column the pin is told is a
+timestamp and postgres says is not stops the program by name, exactly as a
+wrong `number` does.
+
+`timestamptz` is an instant and needs nothing said about it. **`timestamp` and
+`date` carry no zone at all, and reading them as UTC is the only answer a
+`Date` can hold**, which is written down here rather than assumed.
+
+**A `numeric` stays a `string`, and that is a decision.** The digits postgres
+printed are exact and a double is not, so converting one would lose precision
+on the column whose whole purpose is not to;
+`examples/sql/refused/numeric_is_text.ts` pins it. `uuid`, `json` and the rest
+stay strings for the plainer reason that `JSON.parse(s)` is one call and a
+parsed value has no static type to be.
+
+### `console.log` could not print a `Date`, or a `Map`, or a `Set`
+
+Two bugs the narrowing walked straight into, neither of them postgres's.
+
+A `Date` was refused outright by the formatter, and nothing reached that
+refusal until a `timestamptz` became one and `console.log(rows)` was the first
+thing anybody wrote. It prints as its ISO form now, bare rather than quoted,
+and an invalid one as `Invalid Date`: `toISOString` throws for that value
+because the specification says so, and inspecting a value is not converting one.
+
+The second is older and worse. **No program could print a `Map` or a `Set` at
+all.** The size a map answers is a double and the length an array answers is an
+`i64`, and one shared helper was told the wrong one of the two, so what it
+emitted was `sitofp i64` in front of a double and the assembler refused the
+module: `console.log(new Map([["k", 1]]))` did not build. It stayed invisible
+because the `Date` refusal fired first for the row that found it, and because
+nothing under `examples/conformance/` logged one. `inspect.ts` does now.
 
 ## What a first slice is, and what it has to answer
 

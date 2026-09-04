@@ -5,7 +5,7 @@
 //! the runtime is asked for is one field at a time and the loop that would have
 //! walked them does not exist.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // The pool. Everything about the connection is in the URL, which the
@@ -23,6 +23,17 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the way one goes back. `begin` releases on both ways out; `reserve`
     // leaves that to the program.
     rt("ts_pg_reserve", "ptr", &["ptr"], Flag::NONE),
+    // `LISTEN` and its other half. One connection out of the pool carries
+    // every channel a program listens on, because `LISTEN` is per session and
+    // postgres sends every channel's notifications down the one it was asked
+    // on; the loop reads it, so it is never a connection a query runs on.
+    //
+    // The channel crosses as a value rather than as a literal, which is where
+    // this differs from `copy`'s table name: quoting an identifier is total,
+    // so `write_ident` is a complete escape and there is nothing a name could
+    // carry that would reach the statement.
+    rt("ts_pg_listen", "void", &["ptr", "ptr", "ptr"], f(Flag::NONE, Flag::LOOP)),
+    rt("ts_pg_unlisten", "void", &["ptr", "ptr"], f(Flag::NONE, Flag::LOOP)),
     rt("ts_pg_release", "void", &["ptr"], Flag::NONE),
     rt("ts_pg_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_pg_drop", "void", &["ptr"], Flag::NOUNWIND),
@@ -126,6 +137,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_pg_col_num", "double", &["ptr", "double"], Flag::NONE),
     rt("ts_pg_col_bool", "i32", &["ptr", "double"], Flag::NONE),
     rt("ts_pg_col_text", "ptr", &["ptr", "double"], Flag::NONE),
+    // A timestamp as milliseconds since 1970, out of the binary form the pin
+    // asked postgres for. Text would have been whatever `DateStyle` says.
+    rt("ts_pg_col_date", "double", &["ptr", "double"], Flag::NONE),
     rt("ts_pg_col_bytes", "ptr", &["ptr", "double"], Flag::NONE),
     // Which of the five the cell is, for the row a statement whose text could
     // not be read answers: the type postgres declared and not the value.

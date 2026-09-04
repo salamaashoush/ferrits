@@ -20,6 +20,7 @@
 // a row.
 #include "rt.h"
 #include "async.h"
+#include "poll.h"
 #include "net.h"
 #include "collections.h"
 #include "except.h"
@@ -31,6 +32,8 @@
 #include <openssl/sha.h>
 
 #include <errno.h>
+#include <math.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -56,7 +59,18 @@ enum {
   OID_FLOAT4 = 700,
   OID_FLOAT8 = 701,
   OID_VARCHAR = 1043,
+  // The three a column narrowed to a `Date` may be. Asked for binary, and
+  // only where the compiler said so: the text form is whatever `DateStyle`
+  // says and the binary one is a fixed number of microseconds since the
+  // millennium, which is exact and needs no parser.
+  OID_DATE = 1082,
+  OID_TIMESTAMP = 1114,
+  OID_TIMESTAMPTZ = 1184,
 };
+
+// 2000-01-01T00:00:00Z as milliseconds since 1970, which is what postgres
+// counts its timestamps from and JavaScript does not.
+#define PG_EPOCH_MS 946684800000.0
 
 #define PG_MAX_PARAMS 64
 // One bit of a `uint64_t` per connection, which is what bounds the pool. bun
@@ -113,6 +127,11 @@ typedef struct TsPgConn {
   // How far the pool thread has walked the framing, and whether it is running.
   size_t scan;
   int32_t busy;
+  // What the loop watches this descriptor for, which the socket layer holds
+  // itself so the loop needs no table keyed on descriptors.
+  int32_t interest;
+  // Notifications seen and not yet handed to the program, oldest first.
+  struct PgNote *notes, *notes_tail;
   // The statements a tagged template prepared, by the interned literal that
   // wrote them. A `sql`...`` has its text before the program runs, so it is
   // one pointer per distinct query in the whole program and the scan is a
@@ -160,7 +179,36 @@ struct TsPgPool {
   // whoever stole it will release it, and that release settles the next head.
   TsPromise **waiting;
   int32_t nwait, waitcap;
+  // The connection `listen` dedicates, and what it is listening for.
+  //
+  // One connection for every channel rather than one each, which is what a
+  // session is for: `LISTEN` is per session and postgres delivers every
+  // channel's notifications down the one it was asked on. It is taken out of
+  // the pool for good, because the loop reads it and a query reading the same
+  // socket would take the bytes the loop was watching for.
+  TsPgConn *notify;
+  struct PgListener *listeners;
+  int32_t nlisten, listencap;
 };
+
+/// One channel and what a program wants done about it.
+struct PgListener {
+  char name[128];
+  TsClosureRef *cb;
+};
+
+// A notification that has arrived and has not been handed to the program yet.
+//
+// Copied out of the read buffer the moment it is seen rather than pointed
+// into it, because the buffer moves: `fill` compacts it and the pool thread
+// grows it. And handed over from the loop rather than from wherever it was
+// seen, because a callback that ran in the middle of a query's read loop would
+// be the program re-entered mid-statement.
+typedef struct PgNote {
+  struct PgNote *next;
+  char channel[128];
+  TsString *payload;
+} PgNote;
 
 struct TsPgStatement {
   int32_t rc;
@@ -231,6 +279,11 @@ static TsPgConn *pg_connect(TsString *url);
 static void give_back(TsPgConn *c);
 static void drain_quiet(TsPgConn *c);
 static int32_t ts_pg_col_type(TsPgStatement *s, int at);
+static void pg_capture_note(TsPgConn *c, const unsigned char *body, uint32_t len);
+void ts_pg_simple(void *pv, TsString *sql);
+static void pg_watch(TsPgConn *c, int32_t want);
+static void pg_free_notes(TsPgConn *c);
+static void pg_nonblocking(TsPgConn *c, int on);
 
 [[noreturn, gnu::format(printf, 1, 2)]] static void failf(const char *fmt, ...) {
   char msg[512];
@@ -471,7 +524,15 @@ static void abort_conversation(TsPgConn *c) {
 static int next_useful(TsPgConn *c, unsigned char *tag, const unsigned char **body, uint32_t *len) {
   for (;;) {
     if (!next(c, tag, body, len)) return 0;
-    if (*tag == 'S' || *tag == 'N' || *tag == 'A' || *tag == 'K') continue;
+    // `A` is a notification and belongs to nothing that was asked for, so it
+    // is taken out of the stream wherever it turns up and kept until the loop
+    // can hand it over. It used to be skipped with the settings and the
+    // notices, which is what made `LISTEN` impossible.
+    if (*tag == 'A') {
+      pg_capture_note(c, *body, *len);
+      continue;
+    }
+    if (*tag == 'S' || *tag == 'N' || *tag == 'K') continue;
     if (*tag == 'E') fail_error(c, *body, *len);
     return 1;
   }
@@ -825,13 +886,20 @@ static TsPgConn *acquire(TsPgPool *p) {
     p->busy |= 1ull << c->slot;
     return c;
   }
+  // A listening connection is the one kind that is busy for good, so it is
+  // worth saying so: `max` has to leave room for it and a program that only
+  // wanted to listen has nothing to tell it from a query that never ended.
+  const char *listening = p->notify ? " One of them is listening, which takes it out of the "
+                                      "pool until the last `unlisten`."
+                                    : "";
   if (p->max == 1)
-    fail("this pool's one connection is busy, and one connection is one conversation; "
-         "`new SQL(url, { max: n })` opens more, and an `async` body waits for a free one "
-         "where a script cannot");
+    failf("this pool's one connection is busy, and one connection is one conversation; "
+          "`new SQL(url, { max: n })` opens more, and an `async` body waits for a free one "
+          "where a script cannot.%s",
+          listening);
   failf("all %d of this pool's connections are busy; an `async` body waits for a free one "
-        "and a script cannot, so this needs a larger `max`",
-        p->max);
+        "and a script cannot, so this needs a larger `max`.%s",
+        p->max, listening);
 }
 
 // The connection back, and whoever has been waiting longest woken.
@@ -950,7 +1018,313 @@ void ts_pg_close(void *p) {
   TsPgPool *pool = p;
   if (!pool->open) return;
   pool->open = 0;
+  // The listening connection comes off the loop before its descriptor is
+  // closed, and its own descriptor goes back to blocking before anything
+  // writes the `Terminate` to it.
+  //
+  // Without the first, the poller kept a descriptor nothing would ever close
+  // the registration for: `poll.watched` never fell, `epoll_wait` had nothing
+  // to wake it, and a program that listened and then closed the pool hung with
+  // no work left to do. `/proc/<pid>/wchan` said `do_epoll_wait`, which is
+  // what that looks like from outside.
+  if (pool->notify) {
+    pg_watch(pool->notify, 0);
+    pg_nonblocking(pool->notify, 0);
+    pg_free_notes(pool->notify);
+    pool->notify = NULL;
+  }
+  for (int i = 0; i < pool->nlisten; i++) {
+    if (pool->listeners[i].cb) ts_closure_drop(pool->listeners[i].cb);
+  }
+  pool->nlisten = 0;
   for (int i = 0; i < pool->n; i++) conn_close(pool->conn[i]);
+}
+
+// ------------------------------------------------------------ LISTEN / NOTIFY
+
+// A notification, copied out of the read buffer the moment it is seen.
+//
+// `NotificationResponse` is the process id that sent it, the channel and the
+// payload, each NUL-terminated. Both strings are copied because the buffer
+// they point into is compacted by `fill` and grown by the pool thread, and a
+// notification may sit here across either.
+static void pg_capture_note(TsPgConn *c, const unsigned char *body, uint32_t len) {
+  if (!c->pool || !c->pool->nlisten || len < 5) return;
+  const char *chan = (const char *)body + 4;
+  size_t cn = strnlen(chan, len - 4);
+  if (4 + cn + 1 >= len) return;
+  const char *payload = chan + cn + 1;
+  size_t pn = strnlen(payload, len - 4 - cn - 1);
+  PgNote *n = calloc(1, sizeof *n);
+  if (!n) return;
+  snprintf(n->channel, sizeof n->channel, "%.*s", (int)cn, chan);
+  char *bytes = NULL;
+  n->payload = tsi_str_grow((int64_t)pn, &bytes);
+  memcpy(bytes, payload, pn);
+  n->payload->len = (int64_t)pn;
+  n->payload->u16len = u16_len_of(bytes, (int64_t)pn);
+  if (c->notes_tail) c->notes_tail->next = n;
+  else c->notes = n;
+  c->notes_tail = n;
+}
+
+// Everything captured, handed to whoever asked for that channel.
+//
+// The queue is taken first and walked after, so a callback that listens or
+// unlistens while it runs changes what happens next rather than what is
+// happening now.
+// What is queued and will never be handed over, thrown away rather than
+// leaked: a pool going while a notification is in the queue is a program that
+// has stopped listening.
+static void pg_free_notes(TsPgConn *c) {
+  PgNote *n = c->notes;
+  c->notes = NULL;
+  c->notes_tail = NULL;
+  while (n) {
+    PgNote *next = n->next;
+    ts_str_drop(n->payload);
+    free(n);
+    n = next;
+  }
+}
+
+static void pg_deliver_notes(TsPgConn *c) {
+  PgNote *n = c->notes;
+  c->notes = NULL;
+  c->notes_tail = NULL;
+  while (n) {
+    PgNote *next = n->next;
+    TsPgPool *p = c->pool;
+    TsClosureRef *cb = NULL;
+    if (p) {
+      for (int i = 0; i < p->nlisten; i++) {
+        if (!strcmp(p->listeners[i].name, n->channel)) {
+          cb = p->listeners[i].cb;
+          break;
+        }
+      }
+    }
+    if (cb) {
+      ts_obj_dup(cb);
+      ((void (*)(void *, TsString *))cb->code)(cb->env, n->payload);
+      ts_closure_drop(cb);
+    }
+    ts_str_drop(n->payload);
+    free(n);
+    n = next;
+  }
+}
+
+static void pg_nonblocking(TsPgConn *c, int on) {
+  int fl = fcntl(c->fd, F_GETFL, 0);
+  if (fl < 0) return;
+  fcntl(c->fd, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+}
+
+// One read that will not block, and whether the answer was "nothing yet".
+//
+// `conn_read` spins on the record layer's want-read, which is right for a
+// blocking descriptor and wrong here: the loop said this one was readable
+// once, and a record TLS has not finished is a wait for the next time it says
+// so.
+static ssize_t conn_read_nb(TsPgConn *c, void *buf, size_t n, int *again) {
+  *again = 0;
+  if (!c->tls) {
+    ssize_t got = read(c->fd, buf, n);
+    if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      *again = 1;
+      return 0;
+    }
+    return got;
+  }
+  int64_t got = 0;
+  const char *msg = NULL;
+  int r = c->tls_ops->read(c->tls, buf, (int64_t)n, &got, &msg);
+  if (r == TS_TLS_DONE) return (ssize_t)got;
+  if (r == TS_TLS_FAILED) return -1;
+  *again = 1;
+  return 0;
+}
+
+// Whole messages out of what has arrived, without waiting for more.
+//
+// The framing walk `next` does with the blocking read taken out: a message
+// that is not all here yet stays in the buffer until the descriptor is
+// readable again. Only `A` is acted on, everything else reaching a listening
+// connection being a setting or a notice that nobody asked for.
+static void pg_drain_notes(TsPgConn *c) {
+  for (;;) {
+    if (c->rhave - c->rat >= 5) {
+      uint32_t l = get32(c->rbuf + c->rat + 1);
+      if (l >= 4 && c->rhave - c->rat >= (size_t)l + 1) {
+        unsigned char tag = c->rbuf[c->rat];
+        const unsigned char *body = c->rbuf + c->rat + 5;
+        uint32_t len = l - 4;
+        c->rat += (size_t)l + 1;
+        if (tag == 'A') pg_capture_note(c, body, len);
+        continue;
+      }
+      // A message longer than the buffer, which a large payload is: grow now
+      // or the read below never has room to finish it.
+      while (c->rcap < (size_t)l + 1) {
+        unsigned char *p = realloc(c->rbuf, c->rcap * 2);
+        if (!p) return;
+        c->rbuf = p;
+        c->rcap *= 2;
+      }
+    }
+    if (c->rat > 0) {
+      memmove(c->rbuf, c->rbuf + c->rat, c->rhave - c->rat);
+      c->rhave -= c->rat;
+      c->rat = 0;
+    }
+    if (c->rhave == c->rcap) {
+      unsigned char *p = realloc(c->rbuf, c->rcap * 2);
+      if (!p) return;
+      c->rbuf = p;
+      c->rcap *= 2;
+    }
+    int again = 0;
+    ssize_t got = conn_read_nb(c, c->rbuf + c->rhave, c->rcap - c->rhave, &again);
+    if (again) return;
+    if (got <= 0) return;
+    c->rhave += (size_t)got;
+  }
+}
+
+// What the loop calls when the listening connection has something to say.
+//
+// `runtime/async.c` routes it here by the `kind` in the first eight bytes,
+// which is how every watched descriptor in this runtime is routed.
+void tsi_pg_event(void *cv, int32_t what, int32_t err) {
+  TsPgConn *c = cv;
+  (void)what;
+  (void)err;
+  pg_drain_notes(c);
+  pg_deliver_notes(c);
+}
+
+static void pg_watch(TsPgConn *c, int32_t want) {
+  if (c->interest == want) return;
+  if (!tsi_loop_watch(c->fd, c->interest, want, c)) return;
+  c->interest = want;
+}
+
+// An identifier as postgres reads one: double quotes, and a quote inside it
+// doubled.
+//
+// Complete rather than careful, and that is what lets a channel be a value
+// where `copy`'s table name has to be a literal. Quoting an identifier is
+// total, so there is nothing a name could carry that would leave the
+// identifier and reach the statement.
+static void write_ident(char *out, size_t cap, const char *name) {
+  size_t w = 0;
+  if (cap < 3) {
+    if (cap) out[0] = 0;
+    return;
+  }
+  out[w++] = '"';
+  for (const char *p = name; *p && w + 2 < cap; p++) {
+    if (*p == '"') {
+      if (w + 3 >= cap) break;
+      out[w++] = '"';
+    }
+    out[w++] = *p;
+  }
+  out[w++] = '"';
+  out[w] = 0;
+}
+
+// The connection every `LISTEN` in a program goes down, opened on the first.
+//
+// Taken out of the pool for good: the loop reads this descriptor, so a query
+// on it would be two readers of one socket. Leaving room for it is `max`'s
+// job, and a pool of one that listens has none left for a query, which is what
+// the refusal in `acquire` already says.
+static TsPgConn *notify_conn(TsPgPool *p) {
+  if (p->notify) return p->notify;
+  p->notify = acquire(p);
+  return p->notify;
+}
+
+void ts_pg_listen(void *pv, TsString *chan, TsClosureRef *cb) {
+  TsPgPool *p = pv;
+  if (!p->open) fail("the postgres pool is closed");
+  const char *name = ts_str_flatten(chan);
+  if (strlen(name) >= 120) fail("a channel name is at most 119 bytes here");
+  TsPgConn *c = notify_conn(p);
+  // Blocking for the exchange, because `ts_pg_simple` waits for the
+  // `ReadyForQuery` that ends it. Anything that arrives meanwhile is captured
+  // rather than skipped, and handed over at the end.
+  pg_watch(c, 0);
+  pg_nonblocking(c, 0);
+  // The listener goes in before the statement, so a notification arriving
+  // during it has somewhere to go.
+  if (p->nlisten == p->listencap) {
+    int32_t want = p->listencap ? p->listencap * 2 : 4;
+    struct PgListener *l = realloc(p->listeners, (size_t)want * sizeof *l);
+    if (!l) fail("out of memory listening on a postgres channel");
+    p->listeners = l;
+    p->listencap = want;
+  }
+  int at = -1;
+  for (int i = 0; i < p->nlisten; i++)
+    if (!strcmp(p->listeners[i].name, name)) at = i;
+  if (at < 0) {
+    at = p->nlisten++;
+    snprintf(p->listeners[at].name, sizeof p->listeners[at].name, "%s", name);
+    p->listeners[at].cb = NULL;
+  }
+  if (p->listeners[at].cb) ts_closure_drop(p->listeners[at].cb);
+  ts_obj_dup(cb);
+  p->listeners[at].cb = cb;
+
+  char quoted[264];
+  char sql[300];
+  write_ident(quoted, sizeof quoted, name);
+  snprintf(sql, sizeof sql, "LISTEN %s", quoted);
+  TsString *text = ts_str_new_lit(sql);
+  ts_pg_simple(c, text);
+  ts_str_drop(text);
+  pg_nonblocking(c, 1);
+  pg_watch(c, TS_POLL_READ);
+  pg_deliver_notes(c);
+}
+
+void ts_pg_unlisten(void *pv, TsString *chan) {
+  TsPgPool *p = pv;
+  if (!p->open || !p->notify) return;
+  const char *name = ts_str_flatten(chan);
+  int at = -1;
+  for (int i = 0; i < p->nlisten; i++)
+    if (!strcmp(p->listeners[i].name, name)) at = i;
+  if (at < 0) return;
+  TsPgConn *c = p->notify;
+  pg_watch(c, 0);
+  pg_nonblocking(c, 0);
+  char quoted[264];
+  char sql[300];
+  write_ident(quoted, sizeof quoted, name);
+  snprintf(sql, sizeof sql, "UNLISTEN %s", quoted);
+  TsString *text = ts_str_new_lit(sql);
+  ts_pg_simple(c, text);
+  ts_str_drop(text);
+  if (p->listeners[at].cb) ts_closure_drop(p->listeners[at].cb);
+  p->listeners[at] = p->listeners[--p->nlisten];
+  // The last one off takes the descriptor off the loop, which is what lets a
+  // program that has stopped listening exit: a watched descriptor is work the
+  // loop counts. And it gives the connection back, because what took it out of
+  // the pool was the listening and there is none left.
+  if (p->nlisten) {
+    pg_nonblocking(c, 1);
+    pg_watch(c, TS_POLL_READ);
+    pg_deliver_notes(c);
+    return;
+  }
+  pg_deliver_notes(c);
+  pg_free_notes(c);
+  p->notify = NULL;
+  give_back(c);
 }
 
 // ---------------------------------------------------------------- statements
@@ -1899,6 +2273,21 @@ void ts_pg_pin_columns(void *p, TsArray *names, TsArray *kinds) {
   for (int i = 0; i < s->ncols; i++) {
     int wanted = (int)tag[i];
     if (!wanted) continue;
+    // A `Date`, which is the one prediction that changes what goes on the
+    // wire: the column is asked for binary from here on, because the text a
+    // timestamp arrives as is whatever `DateStyle` says and the binary form is
+    // a count of microseconds. The format is a `Bind` field, and the first
+    // `Bind` has not happened yet.
+    if (wanted == 5) {
+      if (s->ctype[i] != OID_TIMESTAMPTZ && s->ctype[i] != OID_TIMESTAMP
+          && s->ctype[i] != OID_DATE)
+        failf("the schema this was compiled against says `%s` is a timestamp and postgres "
+              "says it is not: the table in front of this program is not the one its "
+              "`CREATE TABLE` describes",
+              s->cname[i]);
+      s->cformat[i] = 1;
+      continue;
+    }
     if (wanted != ts_pg_col_type(s, i))
       failf("the schema this was compiled against says `%s` holds something postgres does "
             "not: the table in front of this program is not the one its `CREATE TABLE` "
@@ -1969,6 +2358,35 @@ double ts_pg_col_num(void *p, double i) {
       return atof(buf);
     }
   }
+}
+
+// A timestamp as JavaScript counts one: milliseconds since 1970.
+//
+// Binary, which the pin asked for, so there is no text to parse and no
+// `DateStyle` to depend on. `timestamptz` is an instant and needs nothing said
+// about it; `timestamp` and `date` carry no zone at all, and reading them as
+// UTC is the only answer a `Date` can hold, which is what every client does
+// and is worth knowing rather than guessing at.
+//
+// Postgres spells an infinite timestamp as the extreme of the integer, and
+// JavaScript has no infinite `Date`: what that answers is an invalid one,
+// which is what `new Date(NaN)` is.
+double ts_pg_col_date(void *p, double i) {
+  TsPgStatement *s = p;
+  int at = (int)i;
+  int32_t len;
+  const unsigned char *f = field(s, at, &len);
+  if (!f || s->cformat[at] != 1) return (double)NAN;
+  if (s->ctype[at] == OID_DATE) {
+    if (len != 4) return (double)NAN;
+    int32_t days = (int32_t)get32(f);
+    if (days == INT32_MAX || days == INT32_MIN) return (double)NAN;
+    return (double)days * 86400000.0 + PG_EPOCH_MS;
+  }
+  if (len != 8) return (double)NAN;
+  int64_t us = (int64_t)(((uint64_t)get32(f) << 32) | (uint64_t)get32(f + 4));
+  if (us == INT64_MAX || us == INT64_MIN) return (double)NAN;
+  return (double)us / 1000.0 + PG_EPOCH_MS;
 }
 
 int32_t ts_pg_col_bool(void *p, double i) {
@@ -2184,6 +2602,21 @@ void ts_pg_pool_drop(void *p) {
 #endif
   if (--pool->rc > 0) return;
   pool->open = 0;
+  // The listening connection comes off the loop first, because a watched
+  // descriptor is a reference the poller holds and closing one it still has is
+  // an epoll entry nothing will ever hear from again.
+  if (pool->notify) {
+    pg_watch(pool->notify, 0);
+    pg_free_notes(pool->notify);
+  }
+  for (int i = 0; i < pool->nlisten; i++) {
+    if (pool->listeners[i].cb) ts_closure_drop(pool->listeners[i].cb);
+  }
+  free(pool->listeners);
+  pool->listeners = NULL;
+  pool->nlisten = 0;
+  pool->listencap = 0;
+  pool->notify = NULL;
   // The back-pointer goes before the count does. A connection a statement or
   // a `reserve` still holds outlives the pool, and one that read a freed
   // pool's slot count would be reading freed memory; with it null the

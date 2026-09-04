@@ -314,6 +314,17 @@ impl<'a> Builder<'a> {
             }
             // `/ab+c/gi`, which is one word rather than a list: node writes
             // the pattern back out at every depth and never expands it.
+            // Node prints a date as its ISO form, bare rather than quoted,
+            // and an invalid one as `Invalid Date`. It used to be refused
+            // outright, which nothing reached until a postgres `timestamptz`
+            // became a `Date` and `console.log(rows)` was the first thing
+            // anybody wrote.
+            Ty::Date => {
+                let s = self.rt_call("ts_date_inspect", vec![o], Ty::Str, Repr::F64);
+                let sv = self.materialise(s, Ty::Str, Repr::F64);
+                let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
             Ty::RegExp => {
                 let s = self.rt_call("ts_regexp_to_str", vec![o], Ty::Str, Repr::F64);
                 let sv = self.materialise(s, Ty::Str, Repr::F64);
@@ -376,7 +387,7 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(begin));
                 let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
                 if let Some(p) = prim {
-                    self.ins_named_base(p.name(), len.clone())?;
+                    self.ins_named_base(p.name(), len.clone(), Repr::Int)?;
                 }
                 // `maxArrayLength`, and the count of what was left out.
                 let cap = Operand::Const(Const::Int(self.ins_max_array));
@@ -792,16 +803,21 @@ impl<'a> Builder<'a> {
     fn ins_sized_base(&mut self, recv: Operand, name: &str) -> R<()> {
         let n = self.rt_call("ts_map_size", vec![recv], Ty::Num, Repr::F64);
         let no = self.materialise(n, Ty::Num, Repr::F64);
-        self.ins_named_base(name, no)
+        // A double, because that is what `ts_map_size` answers. An array's
+        // length is an `i64`, and telling `ins_named_base` the wrong one of
+        // the two put `sitofp i64` in front of a double: `console.log` of any
+        // `Map` or `Set` emitted IR the assembler refused, so no program could
+        // print one at all.
+        self.ins_named_base(name, no, Repr::F64)
     }
 
     /// The `Name(count)` a container writes before its brackets, where the
     /// count is already in hand. A map has to be asked for its size and an
     /// array's length is a field, so the two differ only in where the number
     /// comes from.
-    fn ins_named_base(&mut self, name: &str, len: Operand) -> R<()> {
+    fn ins_named_base(&mut self, name: &str, len: Operand, repr: Repr) -> R<()> {
         let i = self.intern(name);
-        let no = self.coerce(len, Ty::Num, Repr::Int, Repr::F64);
+        let no = self.coerce(len, Ty::Num, repr, Repr::F64);
         let rv = self.rt_call(
             "ts_ins_base",
             vec![Operand::Const(Const::Str(i)), no],

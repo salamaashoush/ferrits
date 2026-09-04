@@ -406,6 +406,45 @@ pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
 }
 
+/// `pool.listen(channel, cb)`.
+///
+/// The callback is a closure the runtime keeps and the loop calls, which is
+/// what every other event this runtime delivers is: a notification arrives
+/// outside any answer, so nothing a query returns could carry it.
+pub fn listen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(chan) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`listen` needs a channel to listen on");
+    };
+    let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`listen` needs something to do with a notification");
+    };
+    let (rv, t, r) = b.expr_as(chan, &Ty::Str, Repr::F64)?;
+    let name = b.materialise(rv, t, r);
+    let (crv, ct, cr) = b.expr(cbe)?;
+    let cb = b.materialise(crv, ct, cr);
+    // The connection it takes is out of the pool for good, so an `async` body
+    // waits for one here exactly as a query does.
+    wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &recv, cx.span)?;
+    let call = b.rt_call("ts_pg_listen", vec![recv, name, cb], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
+/// `pool.unlisten(channel)`, which is what lets a program that has stopped
+/// listening exit: a watched descriptor is work the loop counts.
+pub fn unlisten<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(chan) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`unlisten` needs a channel to stop listening on");
+    };
+    let (rv, t, r) = b.expr_as(chan, &Ty::Str, Repr::F64)?;
+    let name = b.materialise(rv, t, r);
+    let call = b.rt_call("ts_pg_unlisten", vec![recv, name], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
 /// `db.file(path)`: a `.sql` file, read while compiling and run as a statement.
 ///
 /// bun reads it at run time and this does not, which is a divergence worth
@@ -914,6 +953,12 @@ fn execute<'a>(b: &mut Builder<'a>, stmt: &Operand, span: Span) -> R<()> {
 /// what it takes; the shape it lands in is `read_cell` with the branch folded
 /// away, exactly as `lower::sqlite::read_narrow` is.
 fn read_field<'a>(b: &mut Builder<'a>, stmt: &Operand, at: Operand, want: &Ty) -> R<Operand> {
+    // A `Date` is two calls rather than one, which is why it is not in
+    // `reader_of`: the runtime answers the instant and the object is built
+    // here, out of the same `ts_date_new` a program's own `new Date(ms)` uses.
+    if matches!(want.inner(), Ty::Date) {
+        return read_date(b, stmt, at, want);
+    }
     let narrow = reader_of(want);
     // A column the binder narrowed and the schema declared `NOT NULL` is one
     // load and nothing else: no `ts_pg_col_is_null`, no `ts_pg_col_kind`, and
@@ -954,6 +999,50 @@ fn read_field<'a>(b: &mut Builder<'a>, stmt: &Operand, at: Operand, want: &Ty) -
     read_cell(b, stmt, at, want, out, join)
 }
 
+/// A timestamp column, as the `Date` the binder said it is.
+///
+/// Two calls: the milliseconds out of the binary form postgres was asked for,
+/// and the object a program would have built itself. A column that may be
+/// absent still costs the `null` test; one declared `NOT NULL` is the two
+/// calls and nothing else.
+fn read_date<'a>(
+    b: &mut Builder<'a>,
+    stmt: &Operand,
+    at: Operand,
+    want: &Ty,
+) -> R<Operand> {
+    let build = |b: &mut Builder<'a>, at: Operand| {
+        let ms = b.rt_call("ts_pg_col_date", vec![stmt.clone(), at], Ty::Num, Repr::F64);
+        let ms = b.into_temp(ms, Ty::Num, Repr::F64);
+        b.rt_call("ts_date_new", vec![ms], Ty::Date, Repr::F64)
+    };
+    if want.nullish().is_none() {
+        let rv = build(b, at);
+        let (rv, _, _) = b.convert(rv, Ty::Date, Repr::F64, want, Repr::F64);
+        return Ok(b.into_temp(rv, want.clone(), Repr::F64));
+    }
+    let out = b.temp(want.clone(), Repr::F64);
+    let join = b.fresh();
+    let null =
+        b.rt_call("ts_pg_col_is_null", vec![stmt.clone(), at.clone()], Ty::Bool, Repr::Int);
+    let null = b.into_temp(null, Ty::Bool, Repr::Int);
+    let absent = b.fresh();
+    let present = b.fresh();
+    b.terminate(Term::If { cond: null, then: absent, else_: present });
+    b.start(absent);
+    let (rv, _, _) =
+        b.convert(RValue::Use(Operand::Const(Const::Null)), Ty::Null, Repr::F64, want, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out), rv));
+    b.terminate(Term::Goto(join));
+    b.start(present);
+    let rv = build(b, at);
+    let (rv, _, _) = b.convert(rv, Ty::Date, Repr::F64, want, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out), rv));
+    b.terminate(Term::Goto(join));
+    b.start(join);
+    Ok(Operand::Copy(Place::Local(out)))
+}
+
 /// Which of the four readers a column takes, where the binder narrowed it.
 ///
 /// From the field's own type, with no side table and no interning key, because
@@ -985,6 +1074,10 @@ fn kind_tag(want: &Ty) -> i64 {
         Ty::Bool => 2,
         Ty::TypedArray(crate::ty::Prim::U8) => 3,
         Ty::Str => 4,
+        // The one tag that does more than hold a prediction: it tells the
+        // runtime to ask postgres for this column in binary, because a
+        // timestamp's text is whatever `DateStyle` says.
+        Ty::Date => 5,
         _ => 0,
     }
 }

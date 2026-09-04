@@ -37,7 +37,9 @@ db.exec(`
     id integer PRIMARY KEY,
     name text NOT NULL,
     score double precision NOT NULL,
-    note text
+    note text,
+    seen timestamptz NOT NULL DEFAULT now(),
+    exact numeric NOT NULL DEFAULT 0
   )
 `);
 
@@ -77,6 +79,12 @@ console.log(one.get(99));
 const star = db.prepare("SELECT * FROM people WHERE id = 1").get();
 if (star !== undefined) {
   console.log(star.id + 1, star.name.toUpperCase(), star.score * 2, star.note);
+  // A `timestamptz` is a `Date`, which is the one narrowing that changes what
+  // goes on the wire: the column is asked for binary, so what arrives is a
+  // count of microseconds rather than whatever `DateStyle` would have printed.
+  // A `numeric` deliberately stays a `string` beside it, because the digits
+  // postgres printed are exact and a double is not.
+  console.log(star.seen instanceof Date, typeof star.exact);
 }
 
 console.log(db.prepare("UPDATE people SET score = score + 1 WHERE id > $1").run(1));
@@ -229,4 +237,32 @@ const held = pool.reserve();
 console.log("reserved:", held`SELECT 2 AS n`);
 held.release();
 
-pool.close();
+// `LISTEN`, which is the one thing here that no query answers: postgres sends
+// a notification down a session that asked for one, at any time and outside
+// any answer, so what receives it is the event loop. One connection out of the
+// pool carries every channel a program listens on, which is what a session is
+// for, and it is never a connection a query runs on; `max` is what leaves room
+// for it. `NOTIFY` is an `exec` and needs nothing of its own.
+//
+// The channel is a value rather than a literal, unlike `copy`'s table name,
+// because quoting an identifier is a total escape: there is nothing a name
+// could carry that would leave it and reach the statement.
+let heard = 0;
+pool.listen("hello", (payload) => {
+  heard++;
+  console.log("heard:", payload, heard);
+  // The last `unlisten` takes the descriptor off the loop and gives the
+  // connection back, which is what lets a program that has stopped listening
+  // exit at all: a watched descriptor is work the loop counts.
+  //
+  // The pool closes here rather than at the end of the file, and that is the
+  // ordering being shown: a notification is delivered by the loop, and the
+  // loop runs after this body has returned. Closing below would have stopped
+  // listening before the first one arrived.
+  if (heard === 2) {
+    pool.unlisten("hello");
+    pool.close();
+  }
+});
+pool.exec("NOTIFY hello, 'first'");
+pool.exec("NOTIFY hello, 'second'");

@@ -348,6 +348,8 @@ static char *put3(char *o, int64_t v) {
   return put2(o + 1, v % 100);
 }
 
+static TsString *iso_of(TsDate *d);
+
 // `toISOString`. A year outside four digits is written with a sign and six,
 // which is the extended form the specification defines and the only place this
 // is not the obvious loop.
@@ -355,6 +357,18 @@ TsString *ts_date_iso(TsDate *d) {
   if (!d || isnan(d->ms)) {
     tsi_throw_message("Invalid time value");
   }
+  return iso_of(d);
+}
+
+// The same string for `console.log`, which prints a date as its ISO form and
+// an invalid one as two words rather than throwing. `toISOString` throws
+// because the specification says so; inspecting a value is not that.
+TsString *ts_date_inspect(TsDate *d) {
+  if (!d || isnan(d->ms)) return ts_str_new_lit("Invalid Date");
+  return iso_of(d);
+}
+
+static TsString *iso_of(TsDate *d) {
   int64_t ms = (int64_t)d->ms;
   int64_t days = floor_div(ms, 86400000);
   int64_t rest = floor_mod(ms, 86400000);

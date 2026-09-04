@@ -15,6 +15,7 @@
 #include "http.h"
 #include "net.h"
 #include "nodestream.h"
+#include "pg.h"
 #include "text.h"
 
 #include <stdatomic.h>
@@ -1576,6 +1577,10 @@ static void tag_dup(void *t) {
     case TS_OBJ_DNSQ: tsi_dnsq_dup(t); break;
     case TS_OBJ_READLINE: ts_readline_dup(t); break;
     case TS_OBJ_PIPE_SRC: tsi_pipe_source_dup(t); break;
+    // A postgres connection that is listening, which the loop reads for
+    // notifications nobody asked for. `runtime/pg.c` says why it is a
+    // connection of its own.
+    case TS_OBJ_PG: ts_pg_dup(t); break;
     default: ts_watch_dup(t); break;
   }
 }
@@ -1587,6 +1592,7 @@ static void tag_drop(void *t) {
     case TS_OBJ_DNSQ: tsi_dnsq_drop(t); break;
     case TS_OBJ_READLINE: ts_readline_drop(t); break;
     case TS_OBJ_PIPE_SRC: tsi_pipe_source_drop(t); break;
+    case TS_OBJ_PG: ts_pg_drop(t); break;
     default: ts_watch_drop(t); break;
   }
 }
@@ -1603,6 +1609,7 @@ static void deliver(TsPollEvent *evs, int n) {
       case TS_OBJ_DNSQ: tsi_dns_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
       case TS_OBJ_PIPE_SRC: tsi_pipe_source_ready(evs[i].tag, evs[i].what); break;
+      case TS_OBJ_PG: tsi_pg_event(evs[i].tag, evs[i].what, evs[i].err); break;
       // The reaper's tag is persistent, so `tag_dup` and `tag_drop` need no
       // case for it: both answer nothing for a persistent object before they
       // look at the kind. Do not add one thinking it was forgotten.
