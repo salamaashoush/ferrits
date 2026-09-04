@@ -163,16 +163,39 @@ static int steal_one(void) {
 typedef void (*TsParKernel)(void *closure, void *src, void *dst, int64_t from,
                             int64_t to, int64_t slot, int64_t base);
 
+// The second shape a kernel can have: `parFilter`'s scatter pass, which needs
+// a second array saying where each slice starts writing. A field on the job
+// rather than a global beside it, because two threads may each be running a
+// data-parallel call and a global would be one of them overwriting the other.
+typedef void (*TsParScatter)(void *closure, void *src, void *dst, void *offsets,
+                             int64_t from, int64_t to, int64_t slot);
+
 typedef struct TsParJob {
-  TsParKernel fn;
+  // A `void *` rather than either function type, because the two are not
+  // convertible: clang refuses a cast between function types that differ, and
+  // rightly, since calling through the wrong one is undefined. `scatter` is
+  // what says which one to put it back into.
+  void *fn;
   void *closure;
   void *src;
   void *dst;
+  // `parFilter`'s offsets, and null for every other call.
+  void *offsets;
   int64_t n;
   int64_t base;
   int32_t width;
+  // Which of the two `fn` is. A flag rather than two job types, the rest of
+  // the job being the same either way.
+  int32_t scatter;
 } TsParJob;
 
+// One data-parallel job in flight at a time. `par_job` is a pointer to the
+// caller's stack and the generation counter is one number, so a second thread
+// publishing while the first is waiting would leave both waiting on the wrong
+// job. Two `node:worker_threads` workers each writing `parMap` is the shape
+// that reaches it; a nested call does not, `par_inside` running that one where
+// it stands.
+static pthread_mutex_t par_job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t par_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t par_start = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t par_done = PTHREAD_COND_INITIALIZER;
@@ -258,7 +281,13 @@ int32_t ts_par_configure(double threads, double stack, void *name) {
 static void run_slice(TsParJob *j, int32_t slot) {
   int64_t from = j->n * slot / j->width;
   int64_t to = j->n * (slot + 1) / j->width;
-  j->fn(j->closure, j->src, j->dst, from, to, slot, j->base);
+  if (j->scatter) {
+    TsParScatter run = (TsParScatter)j->fn;
+    run(j->closure, j->src, j->dst, j->offsets, from, to, slot);
+    return;
+  }
+  TsParKernel run = (TsParKernel)j->fn;
+  run(j->closure, j->src, j->dst, from, to, slot, j->base);
 }
 
 // How many threads are looking for work rather than parked. A `join` that
@@ -366,34 +395,29 @@ static int32_t par_start_threads(void) {
 // each is where the parallel time stops falling.
 #define TS_PAR_MIN 4096
 
-void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
-                double base) {
-  TsParJob j;
-  j.fn = (TsParKernel)fn;
-  j.closure = closure;
-  j.src = src;
-  j.dst = dst;
-  j.n = (int64_t)n;
-  j.base = (int64_t)base;
-  j.width = 1;
-  if (j.n <= 0) return;
-
+static void par_dispatch(TsParJob *j) {
+  if (j->n <= 0) return;
   // One slice, on this thread, for a workload too small to divide and for a
   // body that is already inside one.
-  if (par_inside || j.n < TS_PAR_MIN) {
-    j.fn(closure, src, dst, 0, j.n, 0, j.base);
+  if (par_inside || j->n < TS_PAR_MIN) {
+    run_slice(j, 0);
     return;
   }
 
+  // One job in flight at a time. Taken before the pool is told about it and
+  // held until every slice is done, so `par_job` and the generation counter
+  // describe one job throughout.
+  pthread_mutex_lock(&par_job_lock);
   pthread_mutex_lock(&par_lock);
   int32_t threads = par_start_threads();
-  j.width = threads + 1;
-  if (j.width <= 1) {
+  j->width = threads + 1;
+  if (j->width <= 1) {
     pthread_mutex_unlock(&par_lock);
-    j.fn(closure, src, dst, 0, j.n, 0, j.base);
+    pthread_mutex_unlock(&par_job_lock);
+    run_slice(j, 0);
     return;
   }
-  par_job = &j;
+  par_job = j;
   par_finished = 0;
   par_gen++;
   __atomic_store_n(&par_gen_pub, par_gen, __ATOMIC_RELEASE);
@@ -403,13 +427,46 @@ void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
   // The last slice here, so the calling thread is one of the workers rather
   // than a thread asleep while the others run.
   par_inside = 1;
-  run_slice(&j, j.width - 1);
+  run_slice(j, j->width - 1);
   par_inside = 0;
 
   pthread_mutex_lock(&par_lock);
   while (par_finished < threads) pthread_cond_wait(&par_done, &par_lock);
   par_job = NULL;
   pthread_mutex_unlock(&par_lock);
+  pthread_mutex_unlock(&par_job_lock);
+}
+
+void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
+                double base) {
+  TsParJob j;
+  memset(&j, 0, sizeof j);
+  j.fn = fn;
+  j.closure = closure;
+  j.src = src;
+  j.dst = dst;
+  j.n = (int64_t)n;
+  j.base = (int64_t)base;
+  j.width = 1;
+  par_dispatch(&j);
+}
+
+// `parFilter`'s second pass. Through the same splitter, so a scatter is
+// divided exactly as the count that produced its offsets was: that is what
+// makes slice `k`'s run start where slice `k-1`'s ended.
+void ts_par_scatter(void *fn, void *closure, void *src, void *dst, void *offsets,
+                    double n) {
+  TsParJob j;
+  memset(&j, 0, sizeof j);
+  j.fn = fn;
+  j.closure = closure;
+  j.src = src;
+  j.dst = dst;
+  j.offsets = offsets;
+  j.n = (int64_t)n;
+  j.width = 1;
+  j.scatter = 1;
+  par_dispatch(&j);
 }
 
 // --------------------------------------------------------------- fork-join

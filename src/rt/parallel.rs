@@ -26,6 +26,14 @@ pub(super) static MEMBERS: &[Rt] = &[
         &["ptr", "ptr", "ptr", "ptr", "ptr", "ptr"],
         Flag::NONE,
     ),
+    // `parFilter`'s second pass, which needs a second array: where each slice
+    // starts writing. Through the same splitter as the count that filled it.
+    rt(
+        "ts_par_scatter",
+        "void",
+        &["ptr", "ptr", "ptr", "ptr", "ptr", "double"],
+        Flag::NONE,
+    ),
     // A scope, which is `join` for a number of tasks not known while
     // compiling. It owns them, because `spawn` returns before its task runs.
     rt("ts_par_scope_open", "ptr", &[], Flag::NONE),

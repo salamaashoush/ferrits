@@ -29,6 +29,87 @@ enum Kind {
     Map,
     For,
     Reduce,
+    /// A fold whose step is built in rather than written at the call, which is
+    /// what lets its kernel be arithmetic with no call per element.
+    Fold(Fold),
+}
+
+/// Which built-in step, and so what a slice's partial means.
+///
+/// Every one of these is `parReduce` with the step and the identity supplied,
+/// and the caller's fold over the partials is the same step again. What
+/// differs between them is one arm here and one arm in `combine`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    Sum,
+    Min,
+    Max,
+    /// How many elements the predicate holds at.
+    Count,
+    /// Whether it holds at one, and whether it holds at all of them. Both stop
+    /// as soon as the answer is settled, which they may because a boolean does
+    /// not depend on which slice settled it.
+    Any,
+    All,
+    /// The lowest index it holds at, or -1. `rayon::find_first` rather than
+    /// `find_any`: what a program prints has to be the same twice.
+    FindIndex,
+}
+
+impl Fold {
+    fn of(name: &str) -> Option<Fold> {
+        Some(match name {
+            "parSum" => Fold::Sum,
+            "parMin" => Fold::Min,
+            "parMax" => Fold::Max,
+            "parCount" => Fold::Count,
+            "parAny" => Fold::Any,
+            "parAll" => Fold::All,
+            "parFindIndex" => Fold::FindIndex,
+            _ => return None,
+        })
+    }
+
+    /// Whether the call carries a predicate over each element.
+    fn takes_predicate(self) -> bool {
+        !matches!(self, Fold::Sum | Fold::Min | Fold::Max)
+    }
+
+    /// What a slice that saw nothing contributes, which is also what the
+    /// caller's fold starts from. Every one of these is the step's identity,
+    /// which is what makes a slice that never ran cost nothing.
+    fn identity(self) -> f64 {
+        match self {
+            Fold::Sum | Fold::Count => 0.0,
+            Fold::Min => f64::INFINITY,
+            Fold::Max => f64::NEG_INFINITY,
+            Fold::Any => 0.0,
+            Fold::All => 1.0,
+            Fold::FindIndex => -1.0,
+        }
+    }
+
+    /// Whether the answer is a boolean rather than a number.
+    fn is_bool(self) -> bool {
+        matches!(self, Fold::Any | Fold::All)
+    }
+
+    /// While what holds of the accumulator does this slice have more to do.
+    ///
+    /// `parAny` is done at its first hit and `parAll` at its first miss, and
+    /// neither answer depends on which slice got there. `parFindIndex` stops
+    /// at its own first hit too, which is subtler and is still exact: a slice
+    /// walks its range upwards, so nothing after the first hit could be lower,
+    /// and the caller takes the least over the slices. That is what keeps
+    /// `find_first`'s answer while paying `find_any`'s price.
+    fn keep_going(self) -> Option<(BinOp, f64)> {
+        match self {
+            Fold::Any => Some((BinOp::Ne, 1.0)),
+            Fold::All => Some((BinOp::Ne, 0.0)),
+            Fold::FindIndex => Some((BinOp::Lt, 0.0)),
+            _ => None,
+        }
+    }
 }
 
 pub fn map<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
@@ -41,6 +122,16 @@ pub fn each<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
 pub fn reduce<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     build(b, cx, Kind::Reduce)
+}
+
+/// The seven whose step this compiler supplies. Which one is the member's own
+/// name, so one lowering serves them all and a name with no arm is a compile
+/// error here rather than a member that quietly did something else.
+pub fn fold<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(f) = Fold::of(cx.name()) else {
+        return err(b.file, cx.span, format!("`{}` has no fold behind it", cx.name()));
+    };
+    build(b, cx, Kind::Fold(f))
 }
 
 /// The lifted name of a callback written at the call, and the captures it made.
@@ -323,8 +414,8 @@ impl<'a> Builder<'a> {
             // exists for, and refusing one because the helper under it can
             // throw would refuse every recursive algorithm there is.
             Callee::Runtime(
-                "ts_par_join" | "ts_par_run" | "ts_par_scope_open" | "ts_par_scope_spawn"
-                | "ts_par_scope_close" | "ts_par_width",
+                "ts_par_join" | "ts_par_run" | "ts_par_scatter" | "ts_par_scope_open"
+                | "ts_par_scope_spawn" | "ts_par_scope_close" | "ts_par_width",
             ) => None,
             Callee::Runtime(n) => {
                 let ok = crate::rt::find(n).is_some_and(|r| {
@@ -503,7 +594,17 @@ fn width_of<'a>(b: &Builder<'a>, t: &Ty, span: Span, what: &str) -> R<crate::ty:
 
 fn build<'a>(b: &mut Builder<'a>, cx: Cx<'a>, kind: Kind) -> R<(RValue, Ty, Repr)> {
     let what = cx.name();
-    let cb_index = if kind == Kind::For { 2 } else { if kind == Kind::Reduce { 2 } else { 1 } };
+    // A fold with its step built in takes no body at all, so there is nothing
+    // to lift, nothing to check and no closure to hand over.
+    if let Kind::Fold(f) = kind {
+        if !f.takes_predicate() {
+            return build_fold(b, cx, f, None, Operand::Const(Const::Undef));
+        }
+    }
+    let cb_index = match kind {
+        Kind::For | Kind::Reduce => 2,
+        _ => 1,
+    };
     let Some(cb_e) = cx.call.arguments.get(cb_index).and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, format!("`{what}` needs a body"));
     };
@@ -537,6 +638,7 @@ fn build<'a>(b: &mut Builder<'a>, cx: Cx<'a>, kind: Kind) -> R<(RValue, Ty, Repr
         Kind::Map => build_map(b, cx, &fname, closure),
         Kind::For => build_for(b, cx, &fname, closure),
         Kind::Reduce => build_reduce(b, cx, &fname, ct, closure),
+        Kind::Fold(f) => build_fold(b, cx, f, Some(&fname), closure),
     }
 }
 
@@ -707,6 +809,198 @@ fn build_reduce<'a>(
     Ok((RValue::Use(Operand::Copy(Place::Local(acc))), Ty::Num, Repr::F64))
 }
 
+/// One of the seven built-in folds: partials seeded with the identity, one
+/// slice each, and the same step again over them here.
+///
+/// The same shape `parReduce` has, with two differences. The step is this
+/// compiler's rather than a lambda, so the kernel is arithmetic with no call
+/// per element; and `parAny` and `parAll` stop as soon as their answer is
+/// settled, which they may because a boolean does not say which slice settled
+/// it.
+fn build_fold<'a>(
+    b: &mut Builder<'a>,
+    cx: Cx<'a>,
+    f: Fold,
+    fname: Option<&str>,
+    closure: Operand,
+) -> R<(RValue, Ty, Repr)> {
+    let what = cx.name();
+    let Some(src_e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`{what}` needs an array"));
+    };
+    let (srv, sty, sr) = b.expr(src_e)?;
+    let prim = width_of(b, &sty, src_e.span(), what)?;
+    let src = b.materialise(srv, sty, sr);
+    let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+
+    let (parts, parts_l, wi) = partials(b, cx.span, f.identity(), what)?;
+    let name = kernel_name(b);
+    let saved = b.swap_out();
+    let built = fold_kernel(b, &name, f, prim, fname);
+    b.swap_in(saved);
+    b.extra.push(built?);
+    run(b, &name, closure, Some(src), Some(parts), n, None);
+
+    // The partials, folded here with the same step. `W` is small and this is
+    // the one place the answer stops being per slice.
+    let acc = b.temp(Ty::Num, Repr::F64);
+    let seed = Operand::Const(Const::F64(f.identity().to_bits()));
+    b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(seed)));
+    let i = b.temp(Ty::Num, Repr::Int);
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))));
+    let head = b.fresh();
+    let body = b.fresh();
+    let exit = b.fresh();
+    b.terminate(Term::Goto(head));
+    b.start(head);
+    let c = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), wi),
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: c, then: body, else_: exit });
+    b.start(body);
+    let e = b.into_temp(
+        RValue::Load(Place::Index {
+            base: parts_l,
+            index: Box::new(Operand::Copy(Place::Local(i))),
+        }),
+        Ty::Num,
+        Repr::F64,
+    );
+    let step = combine(b, f, Operand::Copy(Place::Local(acc)), e);
+    b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(step)));
+    let next = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        Ty::Num,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(next)));
+    b.terminate(Term::Goto(head));
+    b.start(exit);
+    let out = Operand::Copy(Place::Local(acc));
+    if f.is_bool() {
+        // The partials are one and zero, and the answer is whether the fold
+        // landed on one. A comparison rather than a truncation, an `i1` being
+        // what a `boolean` is here.
+        let rv = RValue::Binary(BinOp::Ne, out, Operand::Const(Const::F64(0f64.to_bits())));
+        return Ok((rv, Ty::Bool, Repr::Int));
+    }
+    Ok((RValue::Use(out), Ty::Num, Repr::F64))
+}
+
+/// One partial per slice, seeded with the identity, and how many there are.
+///
+/// A slice that never runs leaves its seed, and folding an identity in changes
+/// nothing, which is the whole of why every fold here has one.
+fn partials<'a>(
+    b: &mut Builder<'a>,
+    span: Span,
+    seed: f64,
+    what: &str,
+) -> R<(Operand, crate::mir::LocalId, Operand)> {
+    let w = b.rt_call("ts_par_width", vec![], Ty::Num, Repr::F64);
+    let w = b.materialise(w, Ty::Num, Repr::F64);
+    let wi = b.to_int(w);
+    let ty = Ty::TypedArray(crate::ty::Prim::F64);
+    let arr = b.rt_call(
+        "ts_array_new",
+        vec![
+            Operand::Const(Const::Int(crate::ty::Prim::F64.size())),
+            wi.clone(),
+            Operand::Const(Const::AnyOps(Ty::Num)),
+        ],
+        ty.clone(),
+        Repr::F64,
+    );
+    let arr = b.materialise(arr, ty, Repr::F64);
+    let Some(l) = arr.local() else {
+        return err(b.file, span, format!("`{what}`'s partials need a local"));
+    };
+    fill(b, l, wi.clone(), Operand::Const(Const::F64(seed.to_bits())));
+    Ok((arr, l, wi))
+}
+
+/// The step, over two values already in doubles.
+fn combine<'a>(b: &mut Builder<'a>, f: Fold, a: Operand, x: Operand) -> Operand {
+    match f {
+        Fold::Sum | Fold::Count => {
+            b.into_temp(RValue::Binary(BinOp::Add, a, x), Ty::Num, Repr::F64)
+        }
+        // A NaN wins, which is `Math.min`'s answer and is not what a bare
+        // `a < x ? a : x` gives: every comparison with a NaN is false, so that
+        // one answers whichever side the NaN is not on. One `x !== x` per
+        // element buys the agreement, and it folds into the comparison beside
+        // it.
+        Fold::Min => nan_first(b, BinOp::Lt, a, x),
+        Fold::Max => nan_first(b, BinOp::Gt, a, x),
+        // One is true and zero is false, so the maximum is `or` and the
+        // minimum is `and`. Neither can see a NaN, the values being this
+        // compiler's rather than the program's.
+        Fold::Any => pick(b, BinOp::Gt, a, x),
+        Fold::All => pick(b, BinOp::Lt, a, x),
+        // The lower of two indices, where -1 means that half found nothing.
+        // Both sides have to be tested for it: taking the minimum alone let a
+        // half with nothing in it beat a half with a hit, so a run whose only
+        // match was at 98 answered 9998, which is where the *last* slice found
+        // one.
+        Fold::FindIndex => {
+            let zero = Operand::Const(Const::F64(0f64.to_bits()));
+            let a_none = b.into_temp(
+                RValue::Binary(BinOp::Lt, a.clone(), zero.clone()),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let x_none =
+                b.into_temp(RValue::Binary(BinOp::Lt, x.clone(), zero), Ty::Bool, Repr::Int);
+            let lower = pick(b, BinOp::Lt, a.clone(), x.clone());
+            let keep_a = choose(b, x_none, a, lower);
+            choose(b, a_none, x, keep_a)
+        }
+    }
+}
+
+/// `op(a, x) ? a : x`.
+fn pick<'a>(b: &mut Builder<'a>, op: BinOp, a: Operand, x: Operand) -> Operand {
+    let c = b.into_temp(RValue::Binary(op, a.clone(), x.clone()), Ty::Bool, Repr::Int);
+    choose(b, c, a, x)
+}
+
+/// The same, with a NaN on either side winning.
+///
+/// Both sides, and testing only the incoming one was not enough: the
+/// accumulator is where a NaN lands, and the next element then compared
+/// against it, found every comparison false and took itself. A NaN five
+/// thousand elements in came back as the ordinary minimum.
+fn nan_first<'a>(b: &mut Builder<'a>, op: BinOp, a: Operand, x: Operand) -> Operand {
+    let unordered = |b: &mut Builder<'a>, v: &Operand| {
+        b.into_temp(RValue::Binary(BinOp::Ne, v.clone(), v.clone()), Ty::Bool, Repr::Int)
+    };
+    let a_nan = unordered(b, &a);
+    let x_nan = unordered(b, &x);
+    let bad = b.into_temp(RValue::Binary(BinOp::BitOr, a_nan, x_nan), Ty::Bool, Repr::Int);
+    let ordinary = pick(b, op, a, x);
+    choose(b, bad, Operand::Const(Const::F64(f64::NAN.to_bits())), ordinary)
+}
+
+/// `cond ? then : else`, as a diamond. The MIR has no conditional value, and
+/// LLVM turns this shape back into a `select` before it reaches a branch.
+fn choose<'a>(b: &mut Builder<'a>, cond: Operand, then: Operand, other: Operand) -> Operand {
+    let out = b.temp(Ty::Num, Repr::F64);
+    let yes = b.fresh();
+    let no = b.fresh();
+    let join = b.fresh();
+    b.terminate(Term::If { cond, then: yes, else_: no });
+    b.start(yes);
+    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(then)));
+    b.terminate(Term::Goto(join));
+    b.start(no);
+    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(other)));
+    b.terminate(Term::Goto(join));
+    b.start(join);
+    Operand::Copy(Place::Local(out))
+}
+
 /// `for (i = 0; i < n; i++) a[i] = v`, written out because the partials are
 /// not something the program named.
 fn fill<'a>(b: &mut Builder<'a>, arr: crate::mir::LocalId, n: Operand, v: Operand) {
@@ -792,7 +1086,8 @@ fn kernel<'a>(
         match kind {
             Kind::Reduce => Ty::TypedArray(crate::ty::Prim::F64),
             Kind::Map => elem,
-            Kind::For => Ty::Undef,
+            // A fold has `fold_kernel` of its own; this one never sees one.
+            Kind::For | Kind::Fold(_) => Ty::Undef,
         },
         Repr::F64,
         Some("dst".into()),
@@ -890,6 +1185,7 @@ fn kernel<'a>(
             let y = call_lam(b, vec![Operand::Copy(Place::Local(acc)), x]);
             b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(y)));
         }
+        Kind::Fold(_) => unreachable!("a fold has `fold_kernel` of its own"),
     }
     let next = b.into_temp(
         RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
@@ -1170,4 +1466,409 @@ pub fn configure<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // compiler cannot spot, and one it can is worth more than a boolean.
     b.emit(StmtKind::Eval(rv));
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+/// The kernel one built-in fold runs on a pool thread.
+///
+/// `parReduce`'s shape with the step supplied: read this slice's partial out
+/// of `dst[slot]`, fold the range into it, and write it back. What each
+/// element contributes is the fold's own question, and only the four that take
+/// a predicate call anything at all.
+fn fold_kernel<'a>(
+    b: &mut Builder<'a>,
+    name: &str,
+    f: Fold,
+    prim: crate::ty::Prim,
+    fname: Option<&str>,
+) -> R<Body> {
+    b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
+    b.vars.clear();
+    let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
+    let src = b.body.new_local(Ty::TypedArray(prim), Repr::F64, Some("src".into()));
+    let dst = b.body.new_local(
+        Ty::TypedArray(crate::ty::Prim::F64),
+        Repr::F64,
+        Some("dst".into()),
+    );
+    let from = b.body.new_local(Ty::Num, Repr::Int, Some("from".into()));
+    let to = b.body.new_local(Ty::Num, Repr::Int, Some("to".into()));
+    let slot = b.body.new_local(Ty::Num, Repr::Int, Some("slot".into()));
+    let base = b.body.new_local(Ty::Num, Repr::Int, Some("base".into()));
+    b.body.params = vec![clo, src, dst, from, to, slot, base];
+
+    let entry = b.fresh();
+    b.reachable.clear();
+    b.start_entry(entry);
+
+    let acc = b.body.new_local(Ty::Num, Repr::F64, Some("acc".into()));
+    b.emit(StmtKind::Assign(
+        Place::Local(acc),
+        RValue::Load(Place::Index {
+            base: dst,
+            index: Box::new(Operand::Copy(Place::Local(slot))),
+        }),
+    ));
+    let i = b.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Copy(Place::Local(from)))));
+    let head = b.fresh();
+    let body = b.fresh();
+    let exit = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let more = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), Operand::Copy(Place::Local(to))),
+        Ty::Bool,
+        Repr::Int,
+    );
+    // Three of the seven stop the moment this slice's own answer is settled.
+    // The test is against the accumulator rather than a flag another thread
+    // writes, so no slice waits on any other and the answer is the same either
+    // way. See `Fold::keep_going`.
+    let cond = match f.keep_going() {
+        None => more,
+        Some((op, v)) => {
+            let open = b.into_temp(
+                RValue::Binary(
+                    op,
+                    Operand::Copy(Place::Local(acc)),
+                    Operand::Const(Const::F64(v.to_bits())),
+                ),
+                Ty::Bool,
+                Repr::Int,
+            );
+            b.into_temp(RValue::Binary(BinOp::BitAnd, more, open), Ty::Bool, Repr::Int)
+        }
+    };
+    b.terminate(Term::If { cond, then: body, else_: exit });
+
+    b.start(body);
+    let raw = b.into_temp(
+        RValue::Load(Place::Index {
+            base: src,
+            index: Box::new(Operand::Copy(Place::Local(i))),
+        }),
+        Ty::Num,
+        prim.repr(),
+    );
+    let x = b.to_f64(raw);
+    // What this element contributes. The three arithmetic folds contribute the
+    // element; the four with a predicate contribute what the predicate says
+    // about it, which for `parFindIndex` is where it is rather than that it is.
+    let v = match (f, fname) {
+        (Fold::Sum | Fold::Min | Fold::Max, _) => x,
+        (_, Some(fname)) => {
+            let hit = b.into_temp(
+                RValue::Call {
+                    func: Callee::Lambda {
+                        func: fname.to_string(),
+                        closure: Operand::Copy(Place::Local(clo)),
+                    },
+                    args: vec![x],
+                },
+                Ty::Bool,
+                Repr::Int,
+            );
+            let one = Operand::Const(Const::F64(1f64.to_bits()));
+            let zero = Operand::Const(Const::F64(0f64.to_bits()));
+            match f {
+                Fold::FindIndex => {
+                    let here = b.coerce(
+                        Operand::Copy(Place::Local(i)),
+                        Ty::Num,
+                        Repr::Int,
+                        Repr::F64,
+                    );
+                    let none = Operand::Const(Const::F64((-1f64).to_bits()));
+                    choose(b, hit, here, none)
+                }
+                _ => choose(b, hit, one, zero),
+            }
+        }
+        (_, None) => {
+            let _ = &base;
+            return err(b.file, Span::default(), "a fold with a predicate needs its body");
+        }
+    };
+    let step = combine(b, f, Operand::Copy(Place::Local(acc)), v);
+    b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(step)));
+    let next = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        Ty::Num,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(next)));
+    b.terminate(Term::Goto(head));
+
+    b.start(exit);
+    b.emit(StmtKind::Assign(
+        Place::Index { base: dst, index: Box::new(Operand::Copy(Place::Local(slot))) },
+        RValue::Use(Operand::Copy(Place::Local(acc))),
+    ));
+    b.terminate(Term::Return(None));
+    Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+}
+
+/// `parFilter(xs, pred)`: the elements the predicate holds at, in order.
+///
+/// Two passes, because the order is what a program expects and a slice cannot
+/// know where its own output begins until every slice before it has counted.
+/// The first pass is `parCount` per slice, the caller turns the counts into
+/// offsets, and the second pass writes each slice's run at its own offset.
+/// rayon's `filter().collect()` is the same two passes for the same reason.
+///
+/// Nothing is written twice and no two slices write the same element, so the
+/// second pass needs no lock and no atomic.
+pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(src_e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`parFilter` needs an array");
+    };
+    let Some(cb_e) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`parFilter` needs a predicate");
+    };
+    let (srv, sty, sr) = b.expr(src_e)?;
+    let prim = width_of(b, &sty, src_e.span(), "parFilter")?;
+    let src = b.materialise(srv, sty, sr);
+    let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+
+    let (fname, lam) = lifted(b, cb_e, "parFilter")?;
+    sendable(b, &lam, cb_e.span(), "parFilter")?;
+    let (crv, ct, cr) = b.expr(cb_e)?;
+    let closure = b.materialise(crv, ct, cr);
+    b.par_bodies.push(ParBody {
+        root: fname.clone(),
+        file: b.file,
+        span: cb_e.span(),
+        what: "parFilter",
+    });
+    if let Some(lifted) = b.extra.iter_mut().find(|x| x.name.trim_start_matches('@') == fname) {
+        lifted.env_borrowed = true;
+    }
+
+    // Pass one: how many each slice keeps.
+    let (counts, counts_l, wi) = partials(b, cx.span, 0.0, "parFilter")?;
+    let cname = kernel_name(b);
+    let saved = b.swap_out();
+    let built = fold_kernel(b, &cname, Fold::Count, prim, Some(&fname));
+    b.swap_in(saved);
+    b.extra.push(built?);
+    run(b, &cname, closure.clone(), Some(src.clone()), Some(counts.clone()), n.clone(), None);
+
+    // The counts turned into offsets, in place, and the total left over.
+    // Serial and over one number per slice, which is a handful of turns.
+    let total = b.temp(Ty::Num, Repr::F64);
+    let zero = Operand::Const(Const::F64(0f64.to_bits()));
+    b.emit(StmtKind::Assign(Place::Local(total), RValue::Use(zero)));
+    prefix(b, counts_l, wi, total);
+
+    // Pass two: each slice writes its run at the offset the first pass left in
+    // its own slot.
+    let out_ty = Ty::TypedArray(prim);
+    let kept = b.to_int(Operand::Copy(Place::Local(total)));
+    let dst = b.rt_call(
+        "ts_array_new",
+        vec![
+            Operand::Const(Const::Int(prim.size())),
+            kept,
+            Operand::Const(Const::AnyOps(Ty::Num)),
+        ],
+        out_ty.clone(),
+        Repr::F64,
+    );
+    let dst = b.materialise(dst, out_ty.clone(), Repr::F64);
+    let wname = kernel_name(b);
+    let saved = b.swap_out();
+    let built = scatter_kernel(b, &wname, prim, &fname);
+    b.swap_in(saved);
+    b.extra.push(built?);
+    // The offsets ride in as the range's base, which is the one argument the
+    // second pass needs that the first did not: `src`, `dst` and the slice are
+    // already there, and a fourth array would be a fourth allocation for one
+    // number a slice.
+    run_scatter(b, &wname, closure, src, dst.clone(), counts, n);
+    Ok((RValue::Use(dst), out_ty, Repr::F64))
+}
+
+/// The counts in place, each replaced by the sum of the ones before it, and
+/// the whole left in `total`.
+fn prefix<'a>(
+    b: &mut Builder<'a>,
+    arr: crate::mir::LocalId,
+    n: Operand,
+    total: crate::mir::LocalId,
+) {
+    let i = b.temp(Ty::Num, Repr::Int);
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))));
+    let head = b.fresh();
+    let body = b.fresh();
+    let exit = b.fresh();
+    b.terminate(Term::Goto(head));
+    b.start(head);
+    let c = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), n),
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: c, then: body, else_: exit });
+    b.start(body);
+    let here = b.into_temp(
+        RValue::Load(Place::Index {
+            base: arr,
+            index: Box::new(Operand::Copy(Place::Local(i))),
+        }),
+        Ty::Num,
+        Repr::F64,
+    );
+    b.emit(StmtKind::Assign(
+        Place::Index { base: arr, index: Box::new(Operand::Copy(Place::Local(i))) },
+        RValue::Use(Operand::Copy(Place::Local(total))),
+    ));
+    let sum = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(total)), here),
+        Ty::Num,
+        Repr::F64,
+    );
+    b.emit(StmtKind::Assign(Place::Local(total), RValue::Use(sum)));
+    let next = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        Ty::Num,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(next)));
+    b.terminate(Term::Goto(head));
+    b.start(exit);
+}
+
+/// `ts_par_run` with the offsets array where the base would be, which is what
+/// `scatter_kernel` reads its own starting point out of.
+fn run_scatter<'a>(
+    b: &mut Builder<'a>,
+    name: &str,
+    closure: Operand,
+    src: Operand,
+    dst: Operand,
+    offsets: Operand,
+    n: Operand,
+) {
+    let count = b.coerce(n, Ty::Num, Repr::Int, Repr::F64);
+    let call = b.rt_call(
+        "ts_par_scatter",
+        vec![
+            Operand::Const(Const::FnRef(name.to_string())),
+            closure,
+            src,
+            dst,
+            offsets,
+            count,
+        ],
+        Ty::Void,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Eval(call));
+}
+
+/// The second pass of a `parFilter`: walk this slice, and write each element
+/// the predicate holds at into the output at this slice's own running offset.
+fn scatter_kernel<'a>(
+    b: &mut Builder<'a>,
+    name: &str,
+    prim: crate::ty::Prim,
+    fname: &str,
+) -> R<Body> {
+    b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
+    b.vars.clear();
+    let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
+    let src = b.body.new_local(Ty::TypedArray(prim), Repr::F64, Some("src".into()));
+    let dst = b.body.new_local(Ty::TypedArray(prim), Repr::F64, Some("dst".into()));
+    let offs = b.body.new_local(
+        Ty::TypedArray(crate::ty::Prim::F64),
+        Repr::F64,
+        Some("offsets".into()),
+    );
+    let from = b.body.new_local(Ty::Num, Repr::Int, Some("from".into()));
+    let to = b.body.new_local(Ty::Num, Repr::Int, Some("to".into()));
+    let slot = b.body.new_local(Ty::Num, Repr::Int, Some("slot".into()));
+    b.body.params = vec![clo, src, dst, offs, from, to, slot];
+
+    let entry = b.fresh();
+    b.reachable.clear();
+    b.start_entry(entry);
+
+    let at = b.body.new_local(Ty::Num, Repr::Int, Some("at".into()));
+    let start = b.into_temp(
+        RValue::Load(Place::Index {
+            base: offs,
+            index: Box::new(Operand::Copy(Place::Local(slot))),
+        }),
+        Ty::Num,
+        Repr::F64,
+    );
+    let start = b.to_int(start);
+    b.emit(StmtKind::Assign(Place::Local(at), RValue::Use(start)));
+    let i = b.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Copy(Place::Local(from)))));
+    let head = b.fresh();
+    let body = b.fresh();
+    let keep = b.fresh();
+    let step = b.fresh();
+    let exit = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let more = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), Operand::Copy(Place::Local(to))),
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: more, then: body, else_: exit });
+
+    b.start(body);
+    let raw = b.into_temp(
+        RValue::Load(Place::Index {
+            base: src,
+            index: Box::new(Operand::Copy(Place::Local(i))),
+        }),
+        Ty::Num,
+        prim.repr(),
+    );
+    let x = b.to_f64(raw);
+    let hit = b.into_temp(
+        RValue::Call {
+            func: Callee::Lambda {
+                func: fname.to_string(),
+                closure: Operand::Copy(Place::Local(clo)),
+            },
+            args: vec![x.clone()],
+        },
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: hit, then: keep, else_: step });
+
+    b.start(keep);
+    let stored = b.to_elem(prim, x);
+    b.emit(StmtKind::Assign(
+        Place::Index { base: dst, index: Box::new(Operand::Copy(Place::Local(at))) },
+        RValue::Use(stored),
+    ));
+    let moved = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(at)), Operand::Const(Const::Int(1))),
+        Ty::Num,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Assign(Place::Local(at), RValue::Use(moved)));
+    b.terminate(Term::Goto(step));
+
+    b.start(step);
+    let next = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        Ty::Num,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(next)));
+    b.terminate(Term::Goto(head));
+
+    b.start(exit);
+    b.terminate(Term::Return(None));
+    Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
 }

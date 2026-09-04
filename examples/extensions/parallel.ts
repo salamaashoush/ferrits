@@ -18,7 +18,23 @@
 // `parFor` hands the body an index rather than an element, which is the only
 // one of the three that needs no array at all: what it writes into is whatever
 // it reached, and here that is two views over the same allocation.
-import { configure, parMap, parFor, parReduce, join, scope, width } from "tsllvm:parallel";
+import {
+  configure,
+  parMap,
+  parFor,
+  parReduce,
+  parSum,
+  parMin,
+  parMax,
+  parCount,
+  parAny,
+  parAll,
+  parFindIndex,
+  parFilter,
+  join,
+  scope,
+  width,
+} from "tsllvm:parallel";
 
 // The pool's shape, settled before it starts. Three threads rather than this
 // machine's count, so the output does not depend on what it is run on, and a
@@ -96,6 +112,26 @@ function scaled(by: number): number {
   return sum;
 }
 console.log("captured " + scaled(3) + " " + scaled(0.5));
+
+// The folds, whose step this compiler supplies rather than the program. Each
+// is `parReduce` with an identity, so the kernel is arithmetic with no call
+// per element and a slice that never ran costs nothing.
+console.log("sum " + parSum(src) + " min " + parMin(src) + " max " + parMax(src));
+
+// The four with a predicate. `parAny` and `parAll` stop as soon as their own
+// answer is settled, which they may because a boolean does not say which slice
+// settled it; `parFindIndex` answers the *lowest* index rather than any of
+// them, so what it prints is the same twice.
+console.log("count " + parCount(src, (x) => x > 2048));
+console.log("any " + parAny(src, (x) => x === 4096) + " " + parAny(src, (x) => x > 9999));
+console.log("all " + parAll(src, (x) => x > 0) + " " + parAll(src, (x) => x > 1));
+console.log("find " + parFindIndex(src, (x) => x > 4090) + " " + parFindIndex(src, (x) => x < 0));
+
+// `parFilter` keeps the order, which is what makes it two passes: a slice
+// cannot know where its own output begins until every slice before it has
+// counted.
+const odds = parFilter(src, (x) => x % 2 === 1);
+console.log("filter " + odds.length + " " + odds[0] + " " + odds[1] + " " + odds[odds.length - 1]);
 
 // `join`, which is the fork-join primitive the three above could have been
 // written on. Its two bodies run at once and its answer is a pair of what they

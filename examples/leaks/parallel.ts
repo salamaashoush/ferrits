@@ -27,7 +27,21 @@
 // a call is worth splitting, so most turns run on the calling thread and the
 // pool's own threads are started once and reused; what is being measured is
 // the per-call allocation and not the per-thread one.
-import { parMap, parFor, parReduce, join, scope } from "tsllvm:parallel";
+import {
+  parMap,
+  parFor,
+  parReduce,
+  parSum,
+  parMin,
+  parMax,
+  parCount,
+  parAny,
+  parAll,
+  parFindIndex,
+  parFilter,
+  join,
+  scope,
+} from "tsllvm:parallel";
 
 const TURNS = Number(process.argv[2] ?? "500");
 
@@ -84,6 +98,16 @@ let sink = 0;
 for (let t = 0; t < TURNS; t++) {
   sink += inFunction(t % 3);
   sink += forked();
+
+  // The folds and the filter, whose partials and output array the lowering
+  // allocates and the program never sees. `parFilter` allocates three: the
+  // counts, the offsets it turns them into, and the array it writes.
+  sink += parSum(src) + parMin(src) + parMax(src);
+  sink += parCount(src, (x) => x > 8);
+  sink += parAny(src, (x) => x > 8) ? 1 : 0;
+  sink += parAll(src, (x) => x > 0) ? 1 : 0;
+  sink += parFindIndex(src, (x) => x > 8);
+  sink += parFilter(src, (x) => x % 2 === 0).length;
 
   const doubled = parMap(src, (x) => x * 2);
   sink += doubled[N - 1]!;

@@ -52,6 +52,43 @@ members! {
         // is different for exactly that reason.
         fn parReduce(_, Num, (Fn(Num, Num) -> Num)) -> Num =
             Lower::Custom(crate::build::lower::parallel::reduce);
+        // The folds. Each is `parReduce` with its step built in, which is
+        // what lets the kernel be arithmetic rather than a call per element:
+        // there is no closure to inline and no environment to read.
+        //
+        // A floating-point sum is not associative, so this answers what a
+        // pairwise sum answers rather than what a left fold does, and which
+        // pairs it made follows the pool's width. `parMin` and `parMax` have
+        // no such question, `min` and `max` being associative exactly.
+        fn parSum(_) -> Num = Lower::Custom(crate::build::lower::parallel::fold);
+        fn parMin(_) -> Num = Lower::Custom(crate::build::lower::parallel::fold);
+        fn parMax(_) -> Num = Lower::Custom(crate::build::lower::parallel::fold);
+
+        // The predicates. `parAny` and `parAll` stop the moment the answer is
+        // settled, which they may because a boolean does not depend on which
+        // slice settled it; `parCount` and `parFindIndex` cannot and do not.
+        //
+        // `parFindIndex` answers the *lowest* index the predicate holds at,
+        // which is rayon's `find_first` rather than its `find_any`: the second
+        // is faster and answers a schedule, and an index a program prints has
+        // to be the same twice.
+        fn parCount(_, (Fn(Num) -> Bool)) -> Num =
+            Lower::Custom(crate::build::lower::parallel::fold);
+        fn parAny(_, (Fn(Num) -> Bool)) -> Bool =
+            Lower::Custom(crate::build::lower::parallel::fold);
+        fn parAll(_, (Fn(Num) -> Bool)) -> Bool =
+            Lower::Custom(crate::build::lower::parallel::fold);
+        fn parFindIndex(_, (Fn(Num) -> Bool)) -> Num =
+            Lower::Custom(crate::build::lower::parallel::fold);
+
+        // The elements a predicate holds at, in the order they were in. That
+        // order is what makes it two passes rather than one: a slice cannot
+        // know where its own output begins until every slice before it has
+        // counted, so the first pass counts and the second writes. rayon's
+        // `filter().collect()` is the same two passes for the same reason.
+        fn parFilter(_, (Fn(Num) -> Bool)) -> _ from map_ty =
+            Lower::Custom(crate::build::lower::parallel::filter);
+
         // Two pieces of work at once, which is the fork-join primitive
         // everything else here could have been written on top of. Its answer
         // is a tuple of what the two bodies answer, which a signature cannot

@@ -58,4 +58,9 @@ typedef struct TsDeque {
 // How many ways a data-parallel call splits, which is the pool's width.
 double ts_par_width(void);
 
+// One kernel over `n` elements, divided between the pool and the caller.
+// Declared here as well as defined in `parallel.c` because `ts_par_scatter`
+// is written on top of it.
+void ts_par_run(void *fn, void *closure, void *src, void *dst, double n, double base);
+
 #endif

@@ -784,6 +784,43 @@ they now name the function they were reached through.
 though `ts_par_join` unwinds. It unwinds because the bodies it runs may, and
 those bodies are roots of the same walk in their own right.
 
+### The folds, the filter, and what the pool is told
+
+Landed 2026-09-04. Eight members whose step this compiler supplies rather than
+the program: `parSum`, `parMin`, `parMax`, `parCount`, `parAny`, `parAll`,
+`parFindIndex` and `parFilter`. Each is `parReduce` with the step and the
+identity built in, so its kernel is arithmetic with no call per element and no
+environment to read.
+
+Four decisions in them are worth keeping.
+
+**Three stop early and four cannot.** `parAny` is done at its first hit and
+`parAll` at its first miss, and neither answer says which slice got there, so
+stopping changes nothing a program can see. `parFindIndex` stops too, which is
+subtler: a slice walks its range upwards, so nothing after its first hit could
+be lower, and the caller takes the least over the slices. That keeps
+`rayon::find_first`'s answer at `find_any`'s price. `parSum` and `parCount`
+have to see everything.
+
+**A NaN wins a `parMin`**, which `a < x ? a : x` does not give: every
+comparison with a NaN is false, so that one answers whichever side the NaN is
+not on. Testing the incoming value alone was not enough either, the accumulator
+being where a NaN lands; a NaN five thousand elements in came back as the
+ordinary minimum. Both sides are tested now and it agrees with `Math.min`.
+
+**`parFilter` is two passes because the order is.** A slice cannot know where
+its own output begins until every slice before it has counted, so the first
+pass counts, the caller turns the counts into offsets, and the second writes
+each run at its own offset. rayon's `filter().collect()` is the same two passes
+for the same reason. Nothing is written twice and no two slices write one
+element, so the second pass needs no lock and no atomic.
+
+**One data-parallel job is in flight at a time.** `par_job` is a pointer to the
+caller's stack and the generation counter is one number, so a second thread
+publishing while the first waits would leave both waiting on the wrong job. Two
+`node:worker_threads` workers each writing `parMap` is the shape that reaches
+it. A nested call does not: `par_inside` runs that one where it stands.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:

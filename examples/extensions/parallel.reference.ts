@@ -62,6 +62,51 @@ function scaled(by: number): number {
 }
 console.log("captured " + scaled(3) + " " + scaled(0.5));
 
+let sumOf = 0;
+for (let i = 0; i < N; i++) sumOf += src[i]!;
+let minOf = Infinity;
+let maxOf = -Infinity;
+for (let i = 0; i < N; i++) {
+  minOf = Math.min(minOf, src[i]!);
+  maxOf = Math.max(maxOf, src[i]!);
+}
+console.log("sum " + sumOf + " min " + minOf + " max " + maxOf);
+
+let over = 0;
+for (let i = 0; i < N; i++) if (src[i]! > 2048) over++;
+console.log("count " + over);
+
+let anyEq = false;
+let anyBig = false;
+for (let i = 0; i < N; i++) {
+  if (src[i]! === 4096) anyEq = true;
+  if (src[i]! > 9999) anyBig = true;
+}
+console.log("any " + anyEq + " " + anyBig);
+
+let allPos = true;
+let allOver = true;
+for (let i = 0; i < N; i++) {
+  if (!(src[i]! > 0)) allPos = false;
+  if (!(src[i]! > 1)) allOver = false;
+}
+console.log("all " + allPos + " " + allOver);
+
+let firstBig = -1;
+let firstNeg = -1;
+for (let i = 0; i < N; i++) {
+  if (firstBig < 0 && src[i]! > 4090) firstBig = i;
+  if (firstNeg < 0 && src[i]! < 0) firstNeg = i;
+}
+console.log("find " + firstBig + " " + firstNeg);
+
+let kept = 0;
+for (let i = 0; i < N; i++) if (src[i]! % 2 === 1) kept++;
+const odds = new Float64Array(kept);
+let at = 0;
+for (let i = 0; i < N; i++) if (src[i]! % 2 === 1) odds[at++] = src[i]!;
+console.log("filter " + odds.length + " " + odds[0] + " " + odds[1] + " " + odds[odds.length - 1]);
+
 const left = new Float64Array(N);
 const right = new Float64Array(N);
 const ln = ((): number => {
