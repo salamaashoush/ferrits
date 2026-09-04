@@ -42,14 +42,17 @@
 #include <unicode/ucol.h>
 #include <unicode/udat.h>
 #include <unicode/udata.h>
+#include <unicode/udateintervalformat.h>
 #include <unicode/udatpg.h>
 #include <unicode/uldnames.h>
 #include <unicode/ulistformatter.h>
 #include <unicode/ucurr.h>
+#include <unicode/utypes.h>
 #include <unicode/ufieldpositer.h>
 #include <unicode/uformattedvalue.h>
 #include <unicode/uloc.h>
 #include <unicode/unumberformatter.h>
+#include <unicode/unumberrangeformatter.h>
 #include <unicode/unumsys.h>
 #include <unicode/upluralrules.h>
 #include <unicode/ureldatefmt.h>
@@ -81,6 +84,15 @@ typedef struct {
   TsString *type;
   TsString *value;
 } TsRecIntlPart;
+
+// The same with the third key a range carries: which half of it a piece came
+// from. In layout order, which is alphabetical and is not node's enumeration
+// order.
+typedef struct {
+  TsString *source;
+  TsString *type;
+  TsString *value;
+} TsRecIntlRangePart;
 
 #include "collections.h"
 #include "except.h"
@@ -826,6 +838,151 @@ static TsString *tsi_canonical_str(TsString *tag) {
 /// Every tag is checked before anything is allocated: an array half built when
 /// a later tag throws is unreachable and uncounted, and there is no unwinding
 /// cleanup here to give it back.
+// ------------------------------------------------------- supported values
+
+/// The units ECMA-402 sanctions, which is a closed list rather than anything
+/// ICU knows: `src/build/lower/intl.rs` refuses a `unit` outside it while
+/// compiling, and this is the same forty-five in the order the standard writes
+/// them, which is sorted.
+static const char *const TSI_UNITS[] = {
+  "acre", "bit", "byte", "celsius", "centimeter", "day", "degree", "fahrenheit",
+  "fluid-ounce", "foot", "gallon", "gigabit", "gigabyte", "gram", "hectare", "hour",
+  "inch", "kilobit", "kilobyte", "kilogram", "kilometer", "liter", "megabit",
+  "megabyte", "meter", "microsecond", "mile", "mile-scandinavian", "milliliter",
+  "millimeter", "millisecond", "minute", "month", "nanosecond", "ounce", "percent",
+  "petabyte", "pound", "second", "stone", "terabit", "terabyte", "week", "yard",
+  "year",
+};
+
+/// The currency codes `Intl.supportedValuesOf("currency")` answers, which is
+/// ISO 4217's own list and not a question ICU can be asked.
+///
+/// Five of ICU's own answers were measured against node's 162 and none is it:
+/// `UCURR_ALL` is 308, `COMMON` 270, `NON_DEPRECATED` 186, the two together
+/// 159, and `ALL` filtered by `ucurr_isAvailable` today is 167. What node
+/// answers is `SVC`, `XDR`, `XSU` and `ZWL` beyond the 159 and `VEF` short of
+/// it, which is a list rather than a rule, so it is a list here too.
+static const char *const TSI_CURRENCIES[] = {
+  "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG",
+  "AZN", "BAM", "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND",
+  "BOB", "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF",
+  "CHF", "CLP", "CNY", "COP", "CRC", "CUC", "CUP", "CVE", "CZK",
+  "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD",
+  "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD",
+  "HKD", "HNL", "HRK", "HTG", "HUF", "IDR", "ILS", "INR", "IQD",
+  "IRR", "ISK", "JMD", "JOD", "JPY", "KES", "KGS", "KHR", "KMF",
+  "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP", "LKR", "LRD",
+  "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP",
+  "MRU", "MUR", "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN",
+  "NIO", "NOK", "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP",
+  "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB", "RWF", "SAR",
+  "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SLL", "SOS",
+  "SRD", "SSP", "STN", "SVC", "SYP", "SZL", "THB", "TJS", "TMT",
+  "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD",
+  "UYU", "UZS", "VES", "VND", "VUV", "WST", "XAF", "XCD", "XCG",
+  "XDR", "XOF", "XPF", "XSU", "YER", "ZAR", "ZMW", "ZWG", "ZWL",
+};
+
+static int tsi_str_before(const void *a, const void *b) {
+  TsString *const *x = a;
+  TsString *const *y = b;
+  return strcmp(tsi_cstr(*x), tsi_cstr(*y));
+}
+
+/// One name onto the list, unless it is already the last one on it.
+///
+/// The enumerations ICU answers with are sorted and may repeat, and the
+/// standard's lists have each value once.
+static void tsi_push_name(TsArray *out, const char *name) {
+  TsString *s = ts_str_new_lit(name);
+  memcpy(ts_array_push_slot(out), &s, 8);
+}
+
+/// `Intl.supportedValuesOf(key)`, which is the one member here that answers
+/// about the package rather than about a formatter.
+///
+/// Six keys and six enumerations, each sorted and each under the name BCP-47
+/// gives it rather than ICU's: `gregorian` is `gregory` here as it is
+/// everywhere else. A key the standard does not have is a `RangeError` naming
+/// it, which is what node answers.
+TsArray *ts_intl_supported_values(TsString *key) {
+  const char *want = tsi_cstr(key);
+  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  UErrorCode err = U_ZERO_ERROR;
+  UEnumeration *values = NULL;
+  const char *legacy_key = NULL;
+  if (strcmp(want, "unit") == 0) {
+    for (size_t i = 0; i < sizeof TSI_UNITS / sizeof TSI_UNITS[0]; i++) {
+      tsi_push_name(out, TSI_UNITS[i]);
+    }
+    return out;
+  }
+  if (strcmp(want, "calendar") == 0) {
+    values = ucal_getKeywordValuesForLocale("calendar", "und", false, &err);
+    legacy_key = "calendar";
+  } else if (strcmp(want, "collation") == 0) {
+    values = ucol_getKeywordValues("collation", &err);
+    legacy_key = "collation";
+  } else if (strcmp(want, "currency") == 0) {
+    for (size_t i = 0; i < sizeof TSI_CURRENCIES / sizeof TSI_CURRENCIES[0]; i++) {
+      tsi_push_name(out, TSI_CURRENCIES[i]);
+    }
+    return out;
+  } else if (strcmp(want, "numberingSystem") == 0) {
+    values = unumsys_openAvailableNames(&err);
+  } else if (strcmp(want, "timeZone") == 0) {
+    // The zones with a place behind them, which is 418 and is node's list:
+    // `UCAL_ZONE_TYPE_CANONICAL` is 459 and carries the thirteen `SystemV/`
+    // names, which no engine reports.
+    values = ucal_openTimeZoneIDEnumeration(UCAL_ZONE_TYPE_CANONICAL_LOCATION, NULL, NULL,
+                                            &err);
+  } else {
+    char message[128];
+    snprintf(message, sizeof message, "Invalid key : %s", want);
+    tsi_throw_named("RangeError", message);
+  }
+  if (U_SUCCESS(err) && values) {
+    const char *one;
+    while ((one = uenum_next(values, NULL, &err)) != NULL && U_SUCCESS(err)) {
+      // `standard` and `search` are the two collations the standard reserves:
+      // one is what every locale has and the other is what `usage: "search"`
+      // selects, and neither is a value a program may ask for.
+      if (legacy_key && strcmp(legacy_key, "collation") == 0
+          && (strcmp(one, "standard") == 0 || strcmp(one, "search") == 0)) {
+        continue;
+      }
+      // A numbering system that spells numbers in words or letters rather than
+      // in digits, which ECMA-402 does not admit.
+      if (strcmp(want, "numberingSystem") == 0) {
+        UErrorCode look = U_ZERO_ERROR;
+        UNumberingSystem *ns = unumsys_openByName(one, &look);
+        int digits = U_SUCCESS(look) && ns && !unumsys_isAlgorithmic(ns);
+        if (ns) unumsys_close(ns);
+        if (!digits) continue;
+      }
+      const char *tag = legacy_key ? uloc_toUnicodeLocaleType(legacy_key, one) : NULL;
+      tsi_push_name(out, tag ? tag : one);
+    }
+  }
+  if (values) uenum_close(values);
+  if (out->len > 1) {
+    qsort(out->data, (size_t)out->len, 8, tsi_str_before);
+  }
+  // The enumerations may name a value twice, and the standard's lists hold
+  // each once.
+  int64_t kept = 0;
+  TsString **at = (TsString **)(void *)out->data;
+  for (int64_t i = 0; i < out->len; i++) {
+    if (kept > 0 && strcmp(tsi_cstr(at[kept - 1]), tsi_cstr(at[i])) == 0) {
+      ts_str_drop(at[i]);
+      continue;
+    }
+    at[kept++] = at[i];
+  }
+  out->len = kept;
+  return out;
+}
+
 TsArray *ts_intl_canonical_one(TsString *tag) {
   tsi_check_tag(tag);
   TsArray *out = ts_array_new(8, 0, &ts_elem_str);
@@ -1086,6 +1243,19 @@ struct TsNumberFormat {
   /// Reused rather than opened per call: `unumf_openResult` is a malloc and
   /// `unumf_closeResult` a free, and `format` is the loop body.
   UFormattedNumber *result;
+  /// The range formatter, opened on the first `formatRange` and not before:
+  /// most programs never write one, and it is a second `unumrf_open` over the
+  /// same skeleton.
+  UNumberRangeFormatter *range;
+  UFormattedNumberRange *range_result;
+  /// What the range formatter is opened from, which `unumf` has no way to
+  /// answer once it holds one. Two counted pointers rather than a copy of the
+  /// text, so a construction pays two increments for a member it may never
+  /// reach.
+  TsString *skeleton;
+  TsString *keywords;
+  double low;
+  double high;
   TsiLocale locale;
 };
 
@@ -1110,6 +1280,10 @@ void ts_intl_number_drop(void *v) {
 #endif
   if (--f->rc > 0) return;
   if (f->result) unumf_closeResult(f->result);
+  if (f->range_result) unumrf_closeResult(f->range_result);
+  if (f->range) unumrf_close(f->range);
+  if (f->skeleton) ts_str_drop(f->skeleton);
+  if (f->keywords) ts_str_drop(f->keywords);
   if (f->owned && f->fmt) unumf_close(f->fmt);
   ts_free(f, (int64_t)sizeof(TsNumberFormat));
 }
@@ -1215,6 +1389,12 @@ TsNumberFormat *ts_intl_number_new(
   f->kind = TS_OBJ_NUMBER_FORMAT;
   f->owned = slot ? 0 : 1;
   f->fmt = tsi_number_shared(slot, tag, skeleton, keywords, low, high, &f->locale);
+  f->skeleton = skeleton;
+  if (skeleton) ts_str_dup(skeleton);
+  f->keywords = keywords;
+  if (keywords) ts_str_dup(keywords);
+  f->low = low;
+  f->high = high;
   UErrorCode err = U_ZERO_ERROR;
   f->result = unumf_openResult(&err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
@@ -1319,6 +1499,217 @@ static const char *tsi_number_field(int32_t field, double value) {
     // program can write reaches it.
     default: return "literal";
   }
+}
+
+/// The range formatter, opened on the first `formatRange` and kept.
+///
+/// ICU's own, over the same skeleton the plain formatter was built from: what
+/// a range collapses and how it writes two numbers that turn out to be equal
+/// are rules with a hundred locales behind them, and `~5` for `formatRange(5,
+/// 5)` is one of them.
+static UNumberRangeFormatter *tsi_number_range(TsNumberFormat *f) {
+  if (f->range) return f->range;
+  UChar skel[288];
+  int32_t n = tsi_to_utf16(f->skeleton, skel, 256);
+  n += tsi_currency_precision(skel, n, f->low, f->high, skel + n, 288 - n);
+  char id[ULOC_FULLNAME_CAPACITY];
+  tsi_apply_keywords(id, sizeof id, f->locale.id, f->keywords);
+  UErrorCode err = U_ZERO_ERROR;
+  f->range = unumrf_openForSkeletonWithCollapseAndIdentityFallback(
+    skel, n, UNUM_RANGE_COLLAPSE_AUTO, UNUM_IDENTITY_FALLBACK_APPROXIMATELY, id, NULL,
+    &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  f->range_result = unumrf_openResult(&err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return f->range;
+}
+
+static const UFormattedValue *tsi_number_range_value(TsNumberFormat *f, double from,
+                                                     double to) {
+  UNumberRangeFormatter *range = tsi_number_range(f);
+  UErrorCode err = U_ZERO_ERROR;
+  unumrf_formatDoubleRange(range, from, to, f->range_result, &err);
+  const UFormattedValue *v = unumrf_resultAsValue(f->range_result, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return v;
+}
+
+TsString *ts_intl_number_format_range(TsNumberFormat *f, double from, double to) {
+  const UFormattedValue *v = tsi_number_range_value(f, from, to);
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t n = 0;
+  const UChar *out = ufmtval_getString(v, &n, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return tsi_from_utf16(out, n);
+}
+
+/// Which half of a range each of its two spans is, trimmed to the text that
+/// actually belongs to a number.
+///
+/// ICU's spans reach over the invisible marks a right-to-left locale writes
+/// around a number, and node's do not: `ar-EG` puts U+061C at the end of the
+/// first half and node reports it beside the separator, as `shared`. So the
+/// bounds are pulled in to the outermost position a field covers.
+typedef struct {
+  int32_t from[2];
+  int32_t to[2];
+} TsiRangeSides;
+
+static void tsi_range_sides(const UFormattedValue *v, const TsiSpans *spans,
+                            TsiRangeSides *out) {
+  for (int i = 0; i < 2; i++) {
+    out->from[i] = 0;
+    out->to[i] = 0;
+  }
+  UErrorCode err = U_ZERO_ERROR;
+  UConstrainedFieldPosition *pos = ucfpos_open(&err);
+  ucfpos_constrainCategory(pos, UFIELD_CATEGORY_NUMBER_RANGE_SPAN, &err);
+  while (U_SUCCESS(err) && ufmtval_nextPosition(v, pos, &err)) {
+    int32_t from = 0, to = 0;
+    ucfpos_getIndexes(pos, &from, &to, &err);
+    if (U_FAILURE(err)) break;
+    int which = ucfpos_getField(pos, &err) == 0 ? 0 : 1;
+    // Only the edge facing the separator. `ar-EG` opens the whole range with
+    // U+061C and node reports that one as the first half's, where the one
+    // between the two halves is `shared`.
+    if (which == 0) {
+      while (to > from && tsi_owner(spans, to - 1) < 0) to--;
+    } else {
+      while (from < to && tsi_owner(spans, from) < 0) from++;
+    }
+    out->from[which] = from;
+    out->to[which] = to;
+  }
+  if (pos) ucfpos_close(pos);
+}
+
+static const char *tsi_side_at(const TsiRangeSides *sides, int32_t at) {
+  if (at >= sides->from[0] && at < sides->to[0]) return "startRange";
+  if (at >= sides->from[1] && at < sides->to[1]) return "endRange";
+  return "shared";
+}
+
+/// The same question of ICU's raw spans, which is what the affix walk needs:
+/// it is matching text rather than deciding what a piece belongs to.
+static const char *tsi_range_source(const UFormattedValue *v, int32_t at) {
+  UErrorCode err = U_ZERO_ERROR;
+  UConstrainedFieldPosition *pos = ucfpos_open(&err);
+  ucfpos_constrainCategory(pos, UFIELD_CATEGORY_NUMBER_RANGE_SPAN, &err);
+  const char *out = "shared";
+  while (U_SUCCESS(err) && ufmtval_nextPosition(v, pos, &err)) {
+    int32_t from = 0, to = 0;
+    ucfpos_getIndexes(pos, &from, &to, &err);
+    if (U_FAILURE(err) || at < from || at >= to) continue;
+    out = ucfpos_getField(pos, &err) == 0 ? "startRange" : "endRange";
+    break;
+  }
+  if (pos) ucfpos_close(pos);
+  return out;
+}
+
+/// The fields of one half of a range, laid over the span it occupies.
+///
+/// The span's text is that half formatted on its own wherever the locale did
+/// not collapse the two affixes into one, and where it did there is nothing
+/// inside the span but the digits ICU already named.
+static void tsi_range_affixes(TsNumberFormat *f, const UFormattedValue *v,
+                              TsiSpans *spans, const UChar *text, double from,
+                              double to) {
+  UErrorCode err = U_ZERO_ERROR;
+  UConstrainedFieldPosition *pos = ucfpos_open(&err);
+  ucfpos_constrainCategory(pos, UFIELD_CATEGORY_NUMBER_RANGE_SPAN, &err);
+  while (U_SUCCESS(err) && ufmtval_nextPosition(v, pos, &err)) {
+    int32_t begin = 0, end = 0;
+    ucfpos_getIndexes(pos, &begin, &end, &err);
+    if (U_FAILURE(err)) break;
+    double side = ucfpos_getField(pos, &err) == 0 ? from : to;
+    UErrorCode one = U_ZERO_ERROR;
+    unumf_formatDouble(f->fmt, side, f->result, &one);
+    const UFormattedValue *alone = unumf_resultAsValue(f->result, &one);
+    int32_t len = 0;
+    const UChar *lone = U_SUCCESS(one) ? ufmtval_getString(alone, &len, &one) : NULL;
+    // Where the span's text sits inside the single format. The two are equal
+    // where the locale wrote both affixes, and the span is the shorter of the
+    // two where it wrote one: `摂氏 -1 ～ 1 度` writes the unit once and its
+    // start span is `-1`, which is at offset 3 of `摂氏 -1 度`.
+    int32_t width = end - begin;
+    int32_t at = -1;
+    for (int32_t k = 0; k + width <= len && at < 0; k++) {
+      if (u_strncmp(lone + k, text + begin, width) == 0) at = k;
+    }
+    if (at < 0) continue;
+    UConstrainedFieldPosition *inner = ucfpos_open(&one);
+    ucfpos_constrainCategory(inner, UFIELD_CATEGORY_NUMBER, &one);
+    while (U_SUCCESS(one) && ufmtval_nextPosition(alone, inner, &one)) {
+      int32_t a = 0, b = 0;
+      ucfpos_getIndexes(inner, &a, &b, &one);
+      if (U_FAILURE(one)) break;
+      if (a < at || b > at + width) continue;
+      tsi_span(spans, begin + a - at, begin + b - at,
+               tsi_number_field(ucfpos_getField(inner, &one), side));
+    }
+    ucfpos_close(inner);
+  }
+  if (pos) ucfpos_close(pos);
+}
+
+TsArray *ts_intl_number_range_parts(TsNumberFormat *f, double from, double to,
+                                    const TsElemOps *ops) {
+  const UFormattedValue *v = tsi_number_range_value(f, from, to);
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t len = 0;
+  const UChar *text = ufmtval_getString(v, &len, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  TsiSpans spans;
+  tsi_spans_open(&spans);
+  UConstrainedFieldPosition *pos = ucfpos_open(&err);
+  ucfpos_constrainCategory(pos, UFIELD_CATEGORY_NUMBER, &err);
+  if (U_FAILURE(err)) {
+    if (pos) ucfpos_close(pos);
+    tsi_spans_close(&spans);
+    tsi_icu_failed(err);
+  }
+  // What a range reports of the text *inside* a span is the digits and little
+  // else: `$3.00 – $5.00` names the `3`, the `.` and the `00` and not the
+  // `$`, no range names a sign at all, and `ja-JP` names the first half's
+  // currency and not the second's. So each half is formatted on its own
+  // first and its fields are laid over the span, and what ICU reports of the
+  // range fills in around them.
+  tsi_range_affixes(f, v, &spans, text, from, to);
+  // The value's own sign decides `minusSign` against `plusSign`, and a range
+  // has two: the piece is the start's where it sits in the start's span.
+  while (ufmtval_nextPosition(v, pos, &err) && U_SUCCESS(err)) {
+    int32_t begin = 0, end = 0;
+    ucfpos_getIndexes(pos, &begin, &end, &err);
+    if (U_FAILURE(err)) break;
+    if (tsi_owner(&spans, begin) >= 0) continue;
+    const char *side = tsi_range_source(v, begin);
+    double which = strcmp(side, "endRange") == 0 ? to : from;
+    tsi_span(&spans, begin, end, tsi_number_field(ucfpos_getField(pos, &err), which));
+  }
+  ucfpos_close(pos);
+  TsiRangeSides sides;
+  tsi_range_sides(v, &spans, &sides);
+  TsArray *out = ts_array_new(8, 0, ops);
+  int32_t at = 0;
+  while (at < len) {
+    int32_t owner = tsi_owner(&spans, at);
+    const char *side = tsi_side_at(&sides, at);
+    int32_t stop = at + 1;
+    while (stop < len && tsi_owner(&spans, stop) == owner
+           && strcmp(tsi_side_at(&sides, stop), side) == 0) {
+      stop++;
+    }
+    TsRecIntlRangePart *r = ts_alloc((int64_t)sizeof(TsRecIntlRangePart));
+    r->type = ts_str_new_lit(owner < 0 ? "literal" : spans.at[owner].type);
+    r->value = tsi_from_utf16(text + at, stop - at);
+    r->source = ts_str_new_lit(side);
+    void *p = r;
+    memcpy(ts_array_push_slot(out), &p, 8);
+    at = stop;
+  }
+  tsi_spans_close(&spans);
+  return out;
 }
 
 TsArray *ts_intl_number_parts(TsNumberFormat *f, double value, const TsElemOps *ops) {
@@ -1509,6 +1900,12 @@ struct TsPluralRules {
   /// number rather than as a double, which is what `uplrules_selectFormatted`
   /// is for, and is why the six operands never have to be computed here.
   UNumberFormatter *fmt;
+  /// The range formatter `selectRange` needs, opened on the first call: a
+  /// category over two numbers is CLDR's plural *ranges* table rather than
+  /// anything the two ends give.
+  UNumberRangeFormatter *range;
+  UFormattedNumberRange *range_result;
+  TsString *skeleton;
   TsiLocale locale;
 };
 
@@ -1533,6 +1930,9 @@ void ts_intl_plural_drop(void *v) {
 #endif
   if (--p->rc > 0) return;
   if (p->result) unumf_closeResult(p->result);
+  if (p->range_result) unumrf_closeResult(p->range_result);
+  if (p->range) unumrf_close(p->range);
+  if (p->skeleton) ts_str_drop(p->skeleton);
   if (p->rules) uplrules_close(p->rules);
   if (p->owned && p->fmt) unumf_close(p->fmt);
   ts_free(p, (int64_t)sizeof(TsPluralRules));
@@ -1549,6 +1949,8 @@ TsPluralRules *ts_intl_plural_new(
   p->kind = TS_OBJ_PLURAL_RULES;
   p->owned = slot ? 0 : 1;
   p->fmt = tsi_number_shared(slot, tag, skeleton, NULL, -1, -1, &p->locale);
+  p->skeleton = skeleton;
+  if (skeleton) ts_str_dup(skeleton);
   // The rules are the resolved locale's and the number format inside them is
   // the tag's, which is what node does: `agq` has no plural rules of its own,
   // so `new Intl.PluralRules("agq").select(1)` is `one` there and `other`
@@ -1600,6 +2002,30 @@ TsArray *ts_intl_plural_categories(TsPluralRules *p, const TsElemOps *ops) {
     memcpy(ts_array_push_slot(out), &name, 8);
   }
   return out;
+}
+
+/// `selectRange(a, b)`, whose answer is CLDR's plural *ranges* data: `1-2` is
+/// `other` in English and `few` in Russian, and neither follows from the two
+/// ends. ICU takes it as a formatted range, which is why the digit options
+/// reach it the way they reach `select`.
+TsString *ts_intl_plural_select_range(TsPluralRules *p, double from, double to) {
+  if (!p->range) {
+    UErrorCode open = U_ZERO_ERROR;
+    UChar skel[288];
+    int32_t n = tsi_to_utf16(p->skeleton, skel, 256);
+    p->range = unumrf_openForSkeletonWithCollapseAndIdentityFallback(
+      skel, n, UNUM_RANGE_COLLAPSE_AUTO, UNUM_IDENTITY_FALLBACK_APPROXIMATELY,
+      p->locale.id, NULL, &open);
+    if (U_FAILURE(open)) tsi_icu_failed(open);
+    p->range_result = unumrf_openResult(&open);
+    if (U_FAILURE(open)) tsi_icu_failed(open);
+  }
+  UErrorCode err = U_ZERO_ERROR;
+  unumrf_formatDoubleRange(p->range, from, to, p->range_result, &err);
+  UChar out[64];
+  int32_t n = uplrules_selectForRange(p->rules, p->range_result, out, 64, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return tsi_from_utf16(out, n);
 }
 
 TsString *ts_intl_plural_select(TsPluralRules *p, double value) {
@@ -2842,6 +3268,72 @@ TsArray *ts_intl_datetime_parts(TsDateTimeFormat *f, double ms, const TsElemOps 
   TsArray *out = tsi_flatten_parts(text, len, &spans, ops);
   tsi_spans_close(&spans);
   return out;
+}
+
+/// `formatRange(a, b)`, which is ICU's date interval format.
+///
+/// The skeleton it takes is read back out of the pattern this format already
+/// holds, which is what makes both ways in work: a `dateStyle` has no skeleton
+/// of its own, and `udatpg_getSkeleton` answers one for the length pattern it
+/// resolved to. `Sep 4 – 6, 2026` is what that buys over formatting twice.
+TsString *ts_intl_datetime_format_range(TsDateTimeFormat *f, double from, double to) {
+  UErrorCode err = U_ZERO_ERROR;
+  UChar pattern[256];
+  int32_t pat = udat_toPattern(f->fmt, false, pattern, 256, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UDateTimePatternGenerator *gen = udatpg_open(f->locale.id, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UChar skel[128];
+  int32_t n = udatpg_getSkeleton(gen, pattern, pat, skel, 128, &err);
+  udatpg_close(gen);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UChar zone[192];
+  int32_t zone_len = udat_getCalendar(f->fmt)
+    ? ucal_getTimeZoneID(udat_getCalendar(f->fmt), zone, 192, &err)
+    : 0;
+  if (U_FAILURE(err)) {
+    err = U_ZERO_ERROR;
+    zone_len = 0;
+  }
+  UDateIntervalFormat *fmt = udtitvfmt_open(f->locale.id, skel, n,
+                                            zone_len > 0 ? zone : NULL, zone_len, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UFormattedDateInterval *out = udtitvfmt_openResult(&err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  udtitvfmt_formatToResult(fmt, (UDate)from, (UDate)to, out, &err);
+  const UFormattedValue *v = udtitvfmt_resultAsValue(out, &err);
+  // A range whose two ends fall in the same interval is one date, and the
+  // standard says to write it the way `format` would. ICU writes it through
+  // the interval format's own fallback pattern instead, which is not the same
+  // pattern for every locale: `ja-JP` at `dateStyle: "full"` is `2026年9月4日`
+  // from one and `2026/9/4` from the other.
+  int32_t halves = 0;
+  UErrorCode look = U_ZERO_ERROR;
+  UConstrainedFieldPosition *spans = ucfpos_open(&look);
+  ucfpos_constrainCategory(spans, UFIELD_CATEGORY_DATE_INTERVAL_SPAN, &look);
+  while (U_SUCCESS(look) && ufmtval_nextPosition(v, spans, &look)) halves++;
+  if (spans) ucfpos_close(spans);
+  if (halves < 2) {
+    udtitvfmt_closeResult(out);
+    udtitvfmt_close(fmt);
+    return tsi_datetime_write(f->fmt, from);
+  }
+  int32_t len = 0;
+  const UChar *text = U_SUCCESS(err) ? ufmtval_getString(v, &len, &err) : NULL;
+  TsString *answer = NULL;
+  if (U_SUCCESS(err) && text) {
+    UChar fixed[512];
+    int32_t take = len < 512 ? len : 512;
+    memcpy(fixed, text, sizeof(UChar) * (size_t)take);
+    for (int32_t i = 0; i < take; i++) {
+      if (fixed[i] == 0x202F) fixed[i] = 0x0020;
+    }
+    answer = tsi_from_utf16(fixed, take);
+  }
+  udtitvfmt_closeResult(out);
+  udtitvfmt_close(fmt);
+  if (!answer) tsi_icu_failed(err);
+  return answer;
 }
 
 TsArray *ts_intl_datetime_supported_one(TsString *tag) {

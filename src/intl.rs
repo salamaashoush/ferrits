@@ -412,8 +412,12 @@ fn grouping(out: &mut Resolved, opts: Option<&Expression<'_>>, notation: &str) {
     let value = match flag(opts, "useGrouping") {
         Some(false) => Value::Bool(false),
         Some(true) => Value::Str("always".into()),
-        None => Value::Str(match text(opts, "useGrouping") {
-            Some(w) => w,
+        // `"true"` and `"false"` written as strings are the standard's legacy
+        // spelling and resolve to `auto`, which is not what either boolean
+        // does.
+        None => Value::Str(match text(opts, "useGrouping").as_deref() {
+            Some("true") | Some("false") => "auto".into(),
+            Some(w) => w.to_string(),
             None if notation == "compact" => "min2".into(),
             None => "auto".into(),
         }),

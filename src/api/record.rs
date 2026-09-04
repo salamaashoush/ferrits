@@ -96,6 +96,12 @@ records! {
     // layout sorting to the same.
     IntlPart { type: Str, value: Str }
 
+    // The same with the third key a range carries, which says which half of it
+    // a piece came from. Its own record because the two orders differ here:
+    // node enumerates `type, value, source` and the layout sorts `source`
+    // first, which is the mistake `abi-check` exists to catch.
+    IntlRangePart { type: Str, value: Str, source: Str }
+
     // What `setFromBase64` and `setFromHex` answer: how much of the input was
     // consumed and how many bytes reached the receiver. The two orders agree
     // here, node enumerating it as `read, written` and the layout sorting to

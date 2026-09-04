@@ -604,7 +604,10 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     if surfaces.number && needs.unit {
         dirs.push("unit/");
     }
-    if surfaces.collator {
+    // `supportedValuesOf("collation")` reads the collation package's own list
+    // whether or not the program builds a collator, which is the one place
+    // that member reaches past every surface it wrote.
+    if surfaces.collator || surfaces.supported {
         dirs.push("coll/");
     }
     if surfaces.segmenter {
@@ -765,12 +768,18 @@ impl Surfaces {
             display: has("@ts_intl_display") || has("@ts_elem_display_names"),
             datetime: has("@ts_intl_datetime") || has("@ts_elem_date_time_format"),
             segmenter: has("@ts_intl_segment") || has("@ts_elem_segment"),
-            supported: has("_supported_one") || has("_supported_many"),
+            // `supportedValuesOf` is the same question one rung up: it
+            // enumerates what the package has rather than what a formatter
+            // does, so a program that writes it carries the whole of it.
+            supported: has("_supported_one")
+                || has("_supported_many")
+                || has("@ts_intl_supported_values"),
         }
     }
 
     pub fn any(&self) -> bool {
-        self.number
+        self.supported
+            || self.number
             || self.list
             || self.plural
             || self.collator

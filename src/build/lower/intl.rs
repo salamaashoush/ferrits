@@ -28,7 +28,7 @@ const STYLE: &[&str] = &["decimal", "percent", "currency", "unit"];
 const NOTATION: &[&str] = &["standard", "scientific", "engineering", "compact"];
 const COMPACT_DISPLAY: &[&str] = &["short", "long"];
 const SIGN: &[&str] = &["auto", "never", "always", "exceptZero", "negative"];
-const GROUPING: &[&str] = &["auto", "always", "never", "min2"];
+const GROUPING: &[&str] = &["auto", "always", "min2"];
 const CURRENCY_DISPLAY: &[&str] = &["symbol", "narrowSymbol", "code", "name"];
 const CURRENCY_SIGN: &[&str] = &["standard", "accounting"];
 const UNIT_DISPLAY: &[&str] = &["short", "narrow", "long"];
@@ -621,7 +621,9 @@ fn grouping<'a>(
 ) -> R<Option<&'static str>> {
     let Some(value) = property(opts, "useGrouping") else { return Ok(None) };
     let text = match value {
-        Expression::BooleanLiteral(v) => if v.value { "always" } else { "never" }.to_string(),
+        Expression::BooleanLiteral(v) => {
+            if v.value { "always" } else { "never-boolean" }.to_string()
+        }
         Expression::StringLiteral(s) => s.value.to_string(),
         _ => {
             return err(
@@ -631,17 +633,23 @@ fn grouping<'a>(
             );
         }
     };
+    // `"true"` and `"false"` written as *strings* are neither of the booleans:
+    // the standard keeps them for the web and resolves both to `auto`, so
+    // `{ useGrouping: "false" }` groups and `{ useGrouping: false }` does not.
+    // `"never"` is a `RangeError` in node and is a compile error here, the
+    // value having been written at the call.
     Ok(Some(match text.as_str() {
-        "always" | "true" => "group-on-aligned",
-        "never" | "false" => "group-off",
+        "always" => "group-on-aligned",
+        "never-boolean" => "group-off",
         "min2" => "group-min2",
-        "auto" => "group-auto",
+        "auto" | "true" | "false" => "group-auto",
         other => {
             return err(
                 b.file,
                 span,
                 format!(
-                    "`{other}` is not a useGrouping this build has; it takes {}",
+                    "`{other}` is not a useGrouping this build has; it takes {}, or \
+                     `true` and `false` written as booleans",
                     GROUPING.join(", ")
                 ),
             );
@@ -1257,34 +1265,48 @@ pub fn datetime_parts<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
     Ok((rv, out, Repr::F64))
 }
 
+/// `formatRange(a, b)`, whose two arguments are read exactly as `format`'s one
+/// is: a `Date` or the milliseconds one holds.
+pub fn datetime_range<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.recv.clone().expect("a receiver, the member being on the prototype");
+    let from = datetime_value(b, &cx, 0)?;
+    let to = datetime_value(b, &cx, 1)?;
+    let rv = b.rt_call("ts_intl_datetime_format_range", vec![recv, from, to], Ty::Str, Repr::F64);
+    Ok((rv, Ty::Str, Repr::F64))
+}
+
 /// The formatter and the milliseconds, which `format` and `formatToParts` read
 /// the same way: node's own signature takes a `Date` or the number one holds,
 /// and a `Date` is a pointer to that number, so what crosses the boundary is a
 /// double whichever was written.
 fn datetime_receiver<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<(Operand, Operand)> {
     let recv = cx.recv.clone().expect("a receiver, the member being on the prototype");
-    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+    Ok((recv, datetime_value(b, cx, 0)?))
+}
+
+/// One date argument, as the double that crosses the boundary.
+fn datetime_value<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Operand> {
+    let Some(arg) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
         return err(b.file, cx.call.span, format!("`{}` takes the date to write", cx.name()));
     };
     let (rv, ty, repr) = b.expr(arg)?;
     let value = b.materialise(rv, ty.clone(), repr);
-    let ms = if ty.inner() == &Ty::Date {
+    if ty.inner() == &Ty::Date {
         let got = b.rt_call("ts_date_time", vec![value], Ty::Num, Repr::F64);
-        b.materialise(got, Ty::Num, Repr::F64)
-    } else if ty.inner().is_num() {
-        value
-    } else {
-        return err(
-            b.file,
-            cx.call.span,
-            format!(
-                "`{}` takes a `Date` or the milliseconds one holds; this is a {}",
-                cx.name(),
-                b.a.show(&ty)
-            ),
-        );
-    };
-    Ok((recv, ms))
+        return Ok(b.materialise(got, Ty::Num, Repr::F64));
+    }
+    if ty.inner().is_num() {
+        return Ok(value);
+    }
+    err(
+        b.file,
+        cx.call.span,
+        format!(
+            "`{}` takes a `Date` or the milliseconds one holds; this is a {}",
+            cx.name(),
+            b.a.show(&ty)
+        ),
+    )
 }
 
 impl<'a> Builder<'a> {

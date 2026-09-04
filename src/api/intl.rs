@@ -72,6 +72,13 @@ fn resolved_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     r.intl_resolved()
 }
 
+/// What `formatRangeToParts` answers, which is the `{ type, value }` every
+/// other one answers with a third key saying which half of the range the piece
+/// came from.
+fn range_parts_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Array(Box::new(crate::api::record::ty(r, "IntlRangePart")?)))
+}
+
 /// One segment, or nothing where the index is outside the input.
 fn containing_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let word = match r.recv() {
@@ -98,10 +105,13 @@ members! {
         // out of a request header.
         fn getCanonicalLocales(_) -> [Str] =
             Lower::Custom(crate::build::lower::intl::canonical_locales);
-        // What `Intl.supportedValuesOf` enumerates is calendars, collations,
-        // currencies, numbering systems, time zones and units. Five of the six
-        // are data no surface here reads yet.
-        fn supportedValuesOf(Str) -> [Str] = Lower::Todo;
+        // Calendars, collations, currencies, numbering systems, time zones
+        // and units: six of ICU's own enumerations, each sorted and each
+        // under the name BCP-47 gives it. The one member here that answers
+        // about the package rather than about a formatter, which is why a
+        // program that writes it carries the whole of it.
+        fn supportedValuesOf(Str) -> [Str] =
+            Lower::Rt("ts_intl_supported_values", &[At(0)]);
     }
 
     "Intl.NumberFormat" {
@@ -120,8 +130,15 @@ members! {
         // integer field is where `NaN` and `∞` land.
         fn formatToParts(Num) -> _ from parts_ty =
             Lower::Rt("ts_intl_number_parts", &[Recv, At(0), Ops]);
-        fn formatRange(Num, Num) -> Str = Lower::Todo;
-        fn formatRangeToParts(Num, Num) -> _ = Lower::Todo;
+        // A range, which is not two formats with a dash between them: what
+        // collapses is the locale's, and two numbers that turn out to be equal
+        // are written `~5` rather than `5–5`.
+        fn formatRange(Num, Num) -> Str =
+            Lower::Rt("ts_intl_number_format_range", &[Recv, At(0), At(1)]);
+        // The same in pieces, which carry a third key naming the half of the
+        // range each came from.
+        fn formatRangeToParts(Num, Num) -> _ from range_parts_ty =
+            Lower::Rt("ts_intl_number_range_parts", &[Recv, At(0), At(1), Ops]);
         fn resolvedOptions() -> _ from resolved_ty =
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }
@@ -145,7 +162,11 @@ members! {
         // pattern wrote and the literals between them.
         fn formatToParts(_) -> _ from parts_ty =
             Lower::Custom(crate::build::lower::intl::datetime_parts);
-        fn formatRange(_, _) -> Str = Lower::Todo;
+        // ICU's date interval format, whose skeleton is read back out of the
+        // pattern this format already holds: `Sep 4 – 6, 2026` is what that
+        // buys over formatting twice.
+        fn formatRange(_, _) -> Str =
+            Lower::Custom(crate::build::lower::intl::datetime_range);
         fn resolvedOptions() -> _ from resolved_ty =
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }
@@ -173,8 +194,10 @@ members! {
         fn select(Num) -> Str = Lower::Rt("ts_intl_plural_select", &[Recv, At(0)]);
         // A range's category is CLDR's plural *ranges* data, which is a table
         // of its own: `1-2` is `other` in English and `few` in Russian, and
-        // neither follows from the two ends.
-        fn selectRange(Num, Num) -> Str = Lower::Todo;
+        // neither follows from the two ends. ICU takes it as a formatted
+        // range, which is how the digit options reach it.
+        fn selectRange(Num, Num) -> Str =
+            Lower::Rt("ts_intl_plural_select_range", &[Recv, At(0), At(1)]);
         fn resolvedOptions() -> _ from resolved_ty =
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }

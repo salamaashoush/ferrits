@@ -39,6 +39,16 @@ pub(super) static MEMBERS: &[Rt] = &[
     // travels as an argument: a shape's id is interning order, so the runtime
     // is handed the table and never names the shape.
     rt("ts_intl_number_parts", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
+    // A range, which is ICU's own formatter over the same skeleton: what it
+    // collapses and how it writes two numbers that turn out to be equal are
+    // rules with a hundred locales behind them.
+    rt("ts_intl_number_format_range", "ptr", &["ptr", "double", "double"], Flag::NONE),
+    rt(
+        "ts_intl_number_range_parts",
+        "ptr",
+        &["ptr", "double", "double", "ptr"],
+        Flag::NONE,
+    ),
     rt("ts_intl_number_locale", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_intl_number_numbering", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // What `resolvedOptions` cannot fold: a currency's own fraction digits,
@@ -66,6 +76,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_plural_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_plural_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_plural_select", "ptr", &["ptr", "double"], Flag::NONE),
+    rt("ts_intl_plural_select_range", "ptr", &["ptr", "double", "double"], Flag::NONE),
     rt("ts_intl_plural_locale", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_plural_categories", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_intl_plural_supported_one", "ptr", &["ptr"], Flag::NONE),
@@ -74,6 +85,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // Both are about a locale rather than about a formatter, so neither takes
     // one: `Intl.getCanonicalLocales` is a static and answers for a tag no
     // constructor ever saw.
+    // The one member that answers about the package rather than about a
+    // formatter: six keys and six of ICU's own enumerations.
+    rt("ts_intl_supported_values", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_canonical_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_canonical_many", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_supported_one", "ptr", &["ptr"], Flag::NONE),
@@ -154,6 +168,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_datetime_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_format", "ptr", &["ptr", "double"], Flag::NONE),
     rt("ts_intl_datetime_parts", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
+    rt("ts_intl_datetime_format_range", "ptr", &["ptr", "double", "double"], Flag::NONE),
     rt("ts_intl_datetime_locale", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     // What a date-time format resolved to, most of it read back off the
     // pattern: the fields the generator kept are the ones node reports, at the
