@@ -85,7 +85,7 @@ void ts_str_drop(TsString *s);
 // half and every dup and drop of it from then on is atomic. One way only, and
 // sound for a string because a string here is immutable. `collections.c` has
 // it, beside the array walk that shares one element at a time.
-void ts_share_str(TsString *s);
+void ts_share_str(void *p);
 int32_t ts_str_eq(TsString *a, TsString *b);
 int32_t ts_str_cmp(TsString *a, TsString *b);
 int64_t tsi_clamp_index(double v, int64_t len);

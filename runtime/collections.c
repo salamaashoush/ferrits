@@ -81,11 +81,18 @@ void ts_array_drop(TsArray *a) {
 // shares its strings and an array of numbers has nothing to share. A value
 // this cannot walk is refused where the program wrote it, in
 // `lower::parallel`, rather than half-shared here.
-void ts_share_str(TsString *s) {
+// `void *` rather than the type each shares, and that is not cosmetic: both
+// are called through the one function pointer an emitted walk hands to
+// `ts_share_value` and to `ts_share_elems`, and calling a function through a
+// pointer of a different type is undefined behaviour whatever the ABI does.
+// `--sanitize` is what said so.
+void ts_share_str(void *p) {
+  TsString *s = p;
   if (s) tsi_rc_share(&s->rc);
 }
 
-void ts_share_array(TsArray *a) {
+void ts_share_array(void *p) {
+  TsArray *a = p;
   if (!a) return;
   tsi_rc_share(&a->rc);
   if (!a->eops || !a->eops->drop) return;
@@ -103,6 +110,22 @@ void ts_share_array(TsArray *a) {
     }
     TsCounted *c = tsi_child_of(e, a->eops->child);
     if (c) tsi_rc_share(&c->rc);
+  }
+}
+
+// An array whose elements are counted and reach further than one level.
+//
+// `ts_share_array` above walks its elements through `eops`, which is exact for
+// a string and blind past it: an array of records has to share what each
+// record holds, and only the emitter knows what that is. So the element's own
+// walk comes in as a function and this is the loop around it.
+void ts_share_elems(void *p, void (*f)(void *)) {
+  TsArray *a = p;
+  if (!a || ts_share_head(a)) return;
+  if (!f) return;
+  for (int64_t i = 0; i < a->len; i++) {
+    void *e = ts_load_ptr(a->data + i * a->elem_size);
+    if (e) f(e);
   }
 }
 

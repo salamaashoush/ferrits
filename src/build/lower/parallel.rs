@@ -356,7 +356,7 @@ impl<'a> Builder<'a> {
                         match globals.get(g.as_str()) {
                             Some((_, t)) if crossable(t) => {}
                             Some((n, t)) => {
-                                let advice = if shareable(t) {
+                                let advice = if shareable(self.a, t) {
                                     "the call handing it over reads the body itself, which \
                                      stops at a call, so read it in the body rather than \
                                      through one"
@@ -576,6 +576,101 @@ fn crossable(t: &Ty) -> bool {
 }
 
 /// The element type of the array a `parMap` or a `parReduce` was given.
+/// What a data-parallel call reads out of the array it was given.
+///
+/// A typed array's payload is bytes, so every element widens to a double on
+/// the way into the body and narrows back on the way out, which is what lets
+/// the kernel vectorise. An ordinary array's element is eight bytes the body
+/// takes as they are, and the counting either side is the reference-counting
+/// pass's rather than written here.
+///
+/// One type rather than two kernels each: what the two differ by is the load,
+/// the store and the two conversions between them, and everything above that
+/// is the same loop.
+#[derive(Clone, PartialEq)]
+enum Elems {
+    Width(crate::ty::Prim),
+    Held(Ty, Repr),
+}
+
+impl Elems {
+    /// The type of the array itself.
+    fn array(&self) -> Ty {
+        match self {
+            Elems::Width(p) => Ty::TypedArray(*p),
+            Elems::Held(t, _) => Ty::Array(Box::new(t.clone())),
+        }
+    }
+
+    /// What the body is handed and what it answers.
+    fn ty(&self) -> Ty {
+        match self {
+            Elems::Width(_) => Ty::Num,
+            Elems::Held(t, _) => t.clone(),
+        }
+    }
+
+    /// The representation the body works in, which for a width is the double
+    /// every one of them converts through.
+    fn repr(&self) -> Repr {
+        match self {
+            Elems::Width(_) => Repr::F64,
+            Elems::Held(_, r) => *r,
+        }
+    }
+
+    /// What one slot occupies.
+    fn size(&self) -> i64 {
+        match self {
+            Elems::Width(p) => p.size(),
+            Elems::Held(t, r) => t.layout(*r).0 as i64,
+        }
+    }
+
+    fn is_width(&self) -> bool {
+        matches!(self, Elems::Width(_))
+    }
+
+    /// The slot in the source array, read as the body wants it.
+    fn read<'a>(&self, b: &mut Builder<'a>, src: crate::mir::LocalId, i: crate::mir::LocalId) -> Operand {
+        let (t, r) = match self {
+            Elems::Width(p) => (Ty::Num, p.repr()),
+            Elems::Held(t, r) => (t.clone(), *r),
+        };
+        let raw = b.into_temp(
+            RValue::Load(Place::Index { base: src, index: Box::new(Operand::Copy(Place::Local(i))) }),
+            t,
+            r,
+        );
+        match self {
+            Elems::Width(_) => b.to_f64(raw),
+            Elems::Held(..) => raw,
+        }
+    }
+
+    /// The other direction: what goes into a slot.
+    fn write<'a>(&self, b: &mut Builder<'a>, v: Operand) -> Operand {
+        match self {
+            Elems::Width(p) => b.to_elem(*p, v),
+            Elems::Held(..) => v,
+        }
+    }
+}
+
+/// Which of the two an array is, or the refusal that says why it is neither.
+///
+/// An ordinary array whose element the emitter can write a share walk for goes
+/// the counted way; everything else asks `width_of`, whose refusals are the
+/// ones a program reads.
+fn elems_of<'a>(b: &Builder<'a>, t: &Ty, span: Span, what: &str) -> R<Elems> {
+    if let Ty::Array(e) = t.inner() {
+        if shareable(b.a, e) {
+            return Ok(Elems::Held((**e).clone(), b.a.elem_repr(e)));
+        }
+    }
+    Ok(Elems::Width(width_of(b, t, span, what)?))
+}
+
 fn width_of<'a>(b: &Builder<'a>, t: &Ty, span: Span, what: &str) -> R<crate::ty::Prim> {
     match t.inner() {
         Ty::TypedArray(p) if !matches!(p, crate::ty::Prim::I64 | crate::ty::Prim::U64) => Ok(*p),
@@ -584,11 +679,26 @@ fn width_of<'a>(b: &Builder<'a>, t: &Ty, span: Span, what: &str) -> R<crate::ty:
             span,
             format!("`{what}` over a `{}` needs a body over bigints, which this does not build yet", p.name()),
         ),
+        // An ordinary array whose element the emitter cannot write a share
+        // walk for. The refusal names the element rather than the array,
+        // because the element is what a program can change.
+        Ty::Array(e) => err(
+            b.file,
+            span,
+            format!(
+                "`{what}` cannot hand a `{}` to the threads, so an array of them cannot be \
+                 split: the value and everything under it has to be handed over before the \
+                 pool wakes, and a table's count is not the encoding's while a buffer's is \
+                 its own flag. Read what the body needs out of it into a record or a typed \
+                 array first",
+                b.a.show(e)
+            ),
+        ),
         other => err(
             b.file,
             span,
             format!(
-                "`{what}` needs a typed array, and this is a `{}`: the slices are ranges of \
+                "`{what}` needs an array, and this is a `{}`: the slices are ranges of \
                  one allocation, which is what lets several threads write it at once without \
                  a lock",
                 b.a.show(other)
@@ -654,17 +764,21 @@ fn build<'a>(b: &mut Builder<'a>, cx: Cx<'a>, kind: Kind) -> R<(RValue, Ty, Repr
     }
 }
 
-/// The element type of an ordinary `Array` a `parMap` may run over, where it
-/// has one.
+/// The element type of an ordinary `Array` a data-parallel call may run over,
+/// where it has one.
 ///
-/// A string and nothing else so far. Its elements are pointers rather than a
-/// width, so the kernel counts as it reads and writes rather than converting
-/// to a double and back; what makes that sound is the same thing that makes a
-/// string cross a port, which is that the count is shared before the pool is
-/// woken and atomic from then on.
-fn counted_elem(t: &Ty) -> Option<Ty> {
+/// Any element the emitter can write a share walk for, which is every element
+/// a record, a tuple, a class or an array of those is made of. Its elements
+/// are eight bytes rather than a width, so the kernel reads and writes them as
+/// they are rather than converting to a double and back, and the counting
+/// either side is the reference-counting pass's.
+///
+/// What makes that sound is the same thing that makes a string cross a port:
+/// the array and everything under it is shared before the pool is woken, and
+/// every count of it is atomic from then on.
+fn counted_elem(a: &crate::infer::Analysis, t: &Ty) -> Option<Ty> {
     match t.inner() {
-        Ty::Array(e) if matches!(e.inner(), Ty::Str) => Some((**e).clone()),
+        Ty::Array(e) if shareable(a, e) => Some((**e).clone()),
         _ => None,
     }
 }
@@ -679,10 +793,19 @@ fn build_map<'a>(
         return err(b.file, cx.span, "`parMap` needs an array");
     };
     let (srv, sty, sr) = b.expr(src_e)?;
-    if let Some(elem) = counted_elem(&sty) {
+    if let Some(elem) = counted_elem(b.a, &sty) {
+        // What comes out is what the *body* answers, which need not be what
+        // went in: `parMap` over a `Row[]` may answer a `string[]`. The
+        // checker settled it at this call, so it is read rather than worked
+        // out again.
+        let out = match cx.ty.inner() {
+            Ty::Array(e) => (**e).clone(),
+            _ => elem.clone(),
+        };
+        let arr = sty.inner().clone();
         let src = b.materialise(srv, sty, sr);
         let min = split_min(b, &cx, 2)?;
-        return map_counted(b, fname, closure, src, elem, min);
+        return map_counted(b, fname, closure, src, arr, elem, out, min);
     }
     let prim = width_of(b, &sty, src_e.span(), "parMap")?;
     let src = b.materialise(srv, sty, sr);
@@ -705,7 +828,7 @@ fn build_map<'a>(
 
     let name = kernel_name(b);
     let saved = b.swap_out();
-    let built = kernel(b, &name, Kind::Map, Some(prim), fname);
+    let built = kernel(b, &name, Kind::Map, Some(&Elems::Width(prim)), fname);
     b.swap_in(saved);
     b.extra.push(built?);
 
@@ -733,18 +856,22 @@ fn map_counted<'a>(
     fname: &str,
     closure: Operand,
     src: Operand,
+    arr: Ty,
     elem: Ty,
+    out: Ty,
     min: Operand,
 ) -> R<(RValue, Ty, Repr)> {
     let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
-    let arr_ty = Ty::Array(Box::new(elem.clone()));
+    let er = b.a.elem_repr(&elem);
+    let or = b.a.elem_repr(&out);
+    let (size, _) = out.layout(or);
+    let arr_ty = Ty::Array(Box::new(out.clone()));
     let dst = b.rt_call(
         "ts_array_new",
         vec![
-            // Every element is a pointer, so eight bytes.
-            Operand::Const(Const::Int(8)),
+            Operand::Const(Const::Int(size as i64)),
             n.clone(),
-            Operand::Const(Const::AnyOps(elem.clone())),
+            Operand::Const(Const::AnyOps(out.clone())),
         ],
         arr_ty.clone(),
         Repr::F64,
@@ -753,14 +880,20 @@ fn map_counted<'a>(
 
     // Before the pool is woken, and on this thread: sharing is one store and
     // doing it from inside the body would be the slices racing to write the
-    // same word. `ts_share_array` walks the elements too, which is what a
-    // `string[]` needs.
-    let share = b.rt_call("ts_share_array", vec![src.clone()], Ty::Void, Repr::Int);
+    // same word. The walk is the emitter's, so an array of records shares
+    // every string and every array those records hold rather than stopping at
+    // the element.
+    let share = b.rt_call(
+        "ts_share_value",
+        vec![src.clone(), Operand::Const(Const::ShareOf(arr))],
+        Ty::Void,
+        Repr::Int,
+    );
     b.emit(StmtKind::Eval(share));
 
     let name = kernel_name(b);
     let saved = b.swap_out();
-    let built = counted_kernel(b, &name, &elem, fname);
+    let built = counted_kernel(b, &name, (&elem, er), (&out, or), fname);
     b.swap_in(saved);
     b.extra.push(built?);
 
@@ -777,15 +910,15 @@ fn map_counted<'a>(
 fn counted_kernel<'a>(
     b: &mut Builder<'a>,
     name: &str,
-    elem: &Ty,
+    (elem, er): (&Ty, Repr),
+    (out, or): (&Ty, Repr),
     fname: &str,
 ) -> R<Body> {
-    let arr = Ty::Array(Box::new(elem.clone()));
     b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
     b.vars.clear();
     let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
-    let src = b.body.new_local(arr.clone(), Repr::F64, Some("src".into()));
-    let dst = b.body.new_local(arr, Repr::F64, Some("dst".into()));
+    let src = b.body.new_local(Ty::Array(Box::new(elem.clone())), Repr::F64, Some("src".into()));
+    let dst = b.body.new_local(Ty::Array(Box::new(out.clone())), Repr::F64, Some("dst".into()));
     let from = b.body.new_local(Ty::Num, Repr::Int, Some("from".into()));
     let to = b.body.new_local(Ty::Num, Repr::Int, Some("to".into()));
     let slot = b.body.new_local(Ty::Num, Repr::Int, Some("slot".into()));
@@ -819,7 +952,7 @@ fn counted_kernel<'a>(
             index: Box::new(Operand::Copy(Place::Local(i))),
         }),
         elem.clone(),
-        Repr::F64,
+        er,
     );
     let rv = b.call_with(
         Callee::Lambda {
@@ -827,10 +960,10 @@ fn counted_kernel<'a>(
             closure: Operand::Copy(Place::Local(clo)),
         },
         vec![x],
-        elem.clone(),
-        Repr::F64,
+        out.clone(),
+        or,
     );
-    let y = b.into_temp(rv, elem.clone(), Repr::F64);
+    let y = b.into_temp(rv, out.clone(), or);
     b.emit(StmtKind::Assign(
         Place::Index { base: dst, index: Box::new(Operand::Copy(Place::Local(i))) },
         RValue::Use(y),
@@ -895,38 +1028,22 @@ fn build_reduce<'a>(
         return err(b.file, cx.span, "`parReduce` needs the identity of its combining step");
     };
     let (srv, sty, sr) = b.expr(src_e)?;
-    let prim = width_of(b, &sty, src_e.span(), "parReduce")?;
+    let e = elems_of(b, &sty, src_e.span(), "parReduce")?;
+    let arr = sty.inner().clone();
     let src = b.materialise(srv, sty, sr);
     let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
-    let (irv, it, ir) = b.expr_as(init_e, &Ty::Num, Repr::F64)?;
+    share_elems(b, &e, &src, arr);
+    let (irv, it, ir) = b.expr_as(init_e, &e.ty(), e.repr())?;
     let init = b.materialise(irv, it, ir);
 
     // One partial per slice, seeded with the identity. A slice that never runs
     // leaves its seed there, and folding an identity in changes nothing, which
     // is the whole of why `init` has to be one.
-    let w = b.rt_call("ts_par_width", vec![], Ty::Num, Repr::F64);
-    let w = b.materialise(w, Ty::Num, Repr::F64);
-    let parts_ty = Ty::TypedArray(crate::ty::Prim::F64);
-    let wi = b.to_int(w);
-    let parts = b.rt_call(
-        "ts_array_new",
-        vec![
-            Operand::Const(Const::Int(crate::ty::Prim::F64.size())),
-            wi.clone(),
-            Operand::Const(Const::AnyOps(Ty::Num)),
-        ],
-        parts_ty.clone(),
-        Repr::F64,
-    );
-    let parts = b.materialise(parts, parts_ty, Repr::F64);
-    let Some(parts_l) = parts.local() else {
-        return err(b.file, cx.span, "`parReduce`'s partials need a local");
-    };
-    fill(b, parts_l, wi.clone(), init.clone());
+    let (parts, parts_l, wi) = partials_for(b, cx.span, &e, init.clone(), "parReduce")?;
 
     let name = kernel_name(b);
     let saved = b.swap_out();
-    let built = kernel(b, &name, Kind::Reduce, Some(prim), fname);
+    let built = kernel(b, &name, Kind::Reduce, Some(&e), fname);
     b.swap_in(saved);
     b.extra.push(built?);
 
@@ -935,7 +1052,12 @@ fn build_reduce<'a>(
 
     // The partials folded with the same step, on this thread. `W` is small and
     // the fold is the one place the answer stops being per slice.
-    let acc = b.temp(Ty::Num, Repr::F64);
+    // A local rather than a temporary, and that is the difference between
+    // this working and freeing the answer: a temporary is single-assignment by
+    // construction, which is what lets the release pass end its life at its
+    // last read, and this one is assigned once a turn. It never mattered while
+    // the accumulator was a `number`, which is not counted at all.
+    let acc = b.body.new_local(e.ty(), e.repr(), Some("acc".into()));
     b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(init)));
     let i = b.temp(Ty::Num, Repr::Int);
     b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))));
@@ -951,21 +1073,21 @@ fn build_reduce<'a>(
     );
     b.terminate(Term::If { cond: c, then: body, else_: exit });
     b.start(body);
-    let e = b.into_temp(
+    let part = b.into_temp(
         RValue::Load(Place::Index {
             base: parts_l,
             index: Box::new(Operand::Copy(Place::Local(i))),
         }),
-        Ty::Num,
-        Repr::F64,
+        e.ty(),
+        e.repr(),
     );
     let step = b.into_temp(
         RValue::Call {
             func: Callee::Closure(closure),
-            args: vec![Operand::Copy(Place::Local(acc)), e],
+            args: vec![Operand::Copy(Place::Local(acc)), part],
         },
-        Ty::Num,
-        Repr::F64,
+        e.ty(),
+        e.repr(),
     );
     b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(step)));
     let next = b.into_temp(
@@ -977,7 +1099,7 @@ fn build_reduce<'a>(
     b.terminate(Term::Goto(head));
     b.start(exit);
     let _ = cb_ty;
-    Ok((RValue::Use(Operand::Copy(Place::Local(acc))), Ty::Num, Repr::F64))
+    Ok((RValue::Use(Operand::Copy(Place::Local(acc))), e.ty(), e.repr()))
 }
 
 /// One of the seven built-in folds: partials seeded with the identity, one
@@ -1000,14 +1122,30 @@ fn build_fold<'a>(
         return err(b.file, cx.span, format!("`{what}` needs an array"));
     };
     let (srv, sty, sr) = b.expr(src_e)?;
-    let prim = width_of(b, &sty, src_e.span(), what)?;
+    let e = elems_of(b, &sty, src_e.span(), what)?;
+    // A sum, a minimum and a maximum are arithmetic, so the element has to be
+    // one. The four with a predicate contribute what the predicate says rather
+    // than the element, so they take any element the threads may be handed.
+    if !f.takes_predicate() && !matches!(e.ty(), Ty::Num | Ty::NumSet(_)) {
+        return err(
+            b.file,
+            src_e.span(),
+            format!(
+                "`{what}` is arithmetic, and a `{}` is not a number. Fold with `parReduce` \
+                 and a step of your own",
+                b.a.show(&e.ty())
+            ),
+        );
+    }
+    let arr = sty.inner().clone();
     let src = b.materialise(srv, sty, sr);
     let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+    share_elems(b, &e, &src, arr);
 
     let (parts, parts_l, wi) = partials(b, cx.span, f.identity(), what)?;
     let name = kernel_name(b);
     let saved = b.swap_out();
-    let built = fold_kernel(b, &name, f, prim, fname);
+    let built = fold_kernel(b, &name, f, &e, fname);
     b.swap_in(saved);
     b.extra.push(built?);
     run(
@@ -1079,25 +1217,44 @@ fn partials<'a>(
     seed: f64,
     what: &str,
 ) -> R<(Operand, crate::mir::LocalId, Operand)> {
+    let e = Elems::Width(crate::ty::Prim::F64);
+    let seed = Operand::Const(Const::F64(seed.to_bits()));
+    partials_for(b, span, &e, seed, what)
+}
+
+/// The same over an element the array holds as it is.
+///
+/// A `Float64Array` of `W` cannot hold a string, so a fold over a counted
+/// array needs an array of the element type instead, seeded the same way and
+/// with one extra step: the seed is a counted value the pool threads will
+/// release, so it is handed to them before they wake.
+fn partials_for<'a>(
+    b: &mut Builder<'a>,
+    span: Span,
+    e: &Elems,
+    seed: Operand,
+    what: &str,
+) -> R<(Operand, crate::mir::LocalId, Operand)> {
     let w = b.rt_call("ts_par_width", vec![], Ty::Num, Repr::F64);
     let w = b.materialise(w, Ty::Num, Repr::F64);
     let wi = b.to_int(w);
-    let ty = Ty::TypedArray(crate::ty::Prim::F64);
+    let ty = e.array();
     let arr = b.rt_call(
         "ts_array_new",
         vec![
-            Operand::Const(Const::Int(crate::ty::Prim::F64.size())),
+            Operand::Const(Const::Int(e.size())),
             wi.clone(),
-            Operand::Const(Const::AnyOps(Ty::Num)),
+            Operand::Const(Const::AnyOps(e.ty())),
         ],
         ty.clone(),
         Repr::F64,
     );
-    let arr = b.materialise(arr, ty, Repr::F64);
+    let arr = b.materialise(arr, ty.clone(), Repr::F64);
     let Some(l) = arr.local() else {
         return err(b.file, span, format!("`{what}`'s partials need a local"));
     };
-    fill(b, l, wi.clone(), Operand::Const(Const::F64(seed.to_bits())));
+    fill(b, l, wi.clone(), seed);
+    share_elems(b, e, &arr, ty);
     Ok((arr, l, wi))
 }
 
@@ -1340,22 +1497,24 @@ fn kernel<'a>(
     b: &mut Builder<'a>,
     name: &str,
     kind: Kind,
-    prim: Option<crate::ty::Prim>,
+    e: Option<&Elems>,
     fname: &str,
 ) -> R<Body> {
     // Both arrays are pointer-shaped whether this kind uses them or not: the
     // runtime's signature is fixed, and a `parFor` whose unused slots were
     // typed `number` would have put them in the floating-point registers and
     // read every argument after them out of the wrong place.
-    let elem = prim.map(Ty::TypedArray).unwrap_or(Ty::Undef);
+    let arr = e.map(Elems::array).unwrap_or(Ty::Undef);
     b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
     b.vars.clear();
     let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
-    let src = b.body.new_local(elem.clone(), Repr::F64, Some("src".into()));
+    let src = b.body.new_local(arr.clone(), Repr::F64, Some("src".into()));
     let dst = b.body.new_local(
         match kind {
-            Kind::Reduce => Ty::TypedArray(crate::ty::Prim::F64),
-            Kind::Map => elem,
+            // The partials, which hold the element type: a `Float64Array` of
+            // `W` cannot hold a string.
+            Kind::Reduce => arr,
+            Kind::Map => arr,
             // A fold has `fold_kernel` of its own; this one never sees one.
             Kind::For | Kind::Fold(_) => Ty::Undef,
         },
@@ -1373,7 +1532,11 @@ fn kernel<'a>(
     b.start_entry(entry);
     let handler = pad(b);
 
-    let acc = b.body.new_local(Ty::Num, Repr::F64, Some("acc".into()));
+    let (aty, arepr) = match e {
+        Some(e) => (e.ty(), e.repr()),
+        None => (Ty::Num, Repr::F64),
+    };
+    let acc = b.body.new_local(aty.clone(), arepr, Some("acc".into()));
     if kind == Kind::Reduce {
         b.emit(StmtKind::Assign(
             Place::Local(acc),
@@ -1415,18 +1578,13 @@ fn kernel<'a>(
     };
     match kind {
         Kind::Map => {
-            let raw = b.into_temp(
-                RValue::Load(Place::Index {
-                    base: src,
-                    index: Box::new(Operand::Copy(Place::Local(i))),
-                }),
-                Ty::Num,
-                prim.map(|p| p.repr()).unwrap_or(Repr::F64),
-            );
-            let x = b.to_f64(raw);
-            let rv = call_lam(b, vec![x], Ty::Num, Repr::F64);
-            let y = b.into_temp(rv, Ty::Num, Repr::F64);
-            let stored = b.to_elem(prim.expect("a map has a width"), y);
+            let Some(e) = e else {
+                return err(b.file, Span::default(), "a `parMap` kernel needs its element type");
+            };
+            let x = e.read(b, src, i);
+            let rv = call_lam(b, vec![x], aty.clone(), arepr);
+            let y = b.into_temp(rv, aty, arepr);
+            let stored = e.write(b, y);
             b.emit(StmtKind::Assign(
                 Place::Index { base: dst, index: Box::new(Operand::Copy(Place::Local(i))) },
                 RValue::Use(stored),
@@ -1450,17 +1608,17 @@ fn kernel<'a>(
             call_lam(b, vec![x], Ty::Void, Repr::Int);
         }
         Kind::Reduce => {
-            let raw = b.into_temp(
-                RValue::Load(Place::Index {
-                    base: src,
-                    index: Box::new(Operand::Copy(Place::Local(i))),
-                }),
-                Ty::Num,
-                prim.map(|p| p.repr()).unwrap_or(Repr::F64),
+            let x = match e {
+                Some(e) => e.read(b, src, i),
+                None => Operand::Const(Const::F64(0f64.to_bits())),
+            };
+            let rv = call_lam(
+                b,
+                vec![Operand::Copy(Place::Local(acc)), x],
+                aty.clone(),
+                arepr,
             );
-            let x = b.to_f64(raw);
-            let rv = call_lam(b, vec![Operand::Copy(Place::Local(acc)), x], Ty::Num, Repr::F64);
-            let y = b.into_temp(rv, Ty::Num, Repr::F64);
+            let y = b.into_temp(rv, aty, arepr);
             b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(y)));
         }
         Kind::Fold(_) => unreachable!("a fold has `fold_kernel` of its own"),
@@ -1790,13 +1948,13 @@ fn fold_kernel<'a>(
     b: &mut Builder<'a>,
     name: &str,
     f: Fold,
-    prim: crate::ty::Prim,
+    e: &Elems,
     fname: Option<&str>,
 ) -> R<Body> {
     b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
     b.vars.clear();
     let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
-    let src = b.body.new_local(Ty::TypedArray(prim), Repr::F64, Some("src".into()));
+    let src = b.body.new_local(e.array(), Repr::F64, Some("src".into()));
     let dst = b.body.new_local(
         Ty::TypedArray(crate::ty::Prim::F64),
         Repr::F64,
@@ -1856,19 +2014,14 @@ fn fold_kernel<'a>(
     b.terminate(Term::If { cond, then: body, else_: exit });
 
     b.start(body);
-    let raw = b.into_temp(
-        RValue::Load(Place::Index {
-            base: src,
-            index: Box::new(Operand::Copy(Place::Local(i))),
-        }),
-        Ty::Num,
-        prim.repr(),
-    );
-    let x = b.to_f64(raw);
+    let x = e.read(b, src, i);
     // What this element contributes. The three arithmetic folds contribute the
     // element; the four with a predicate contribute what the predicate says
     // about it, which for `parFindIndex` is where it is rather than that it is.
     let v = match (f, fname) {
+        // Only over numbers, and `build_fold` refuses anything else by name
+        // before this is written: what a sum of records would be is not a
+        // question with an answer.
         (Fold::Sum | Fold::Min | Fold::Max, _) => x,
         (_, Some(fname)) => {
             let rv = b.call_with(
@@ -1940,9 +2093,11 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         return err(b.file, cx.span, "`parFilter` needs a predicate");
     };
     let (srv, sty, sr) = b.expr(src_e)?;
-    let prim = width_of(b, &sty, src_e.span(), "parFilter")?;
+    let e = elems_of(b, &sty, src_e.span(), "parFilter")?;
+    let arr = sty.inner().clone();
     let src = b.materialise(srv, sty, sr);
     let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+    share_elems(b, &e, &src, arr);
 
     let (fname, lam) = lifted(b, cb_e, "parFilter")?;
     sendable(b, &lam, cb_e.span(), "parFilter")?;
@@ -1964,7 +2119,7 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (counts, counts_l, wi) = partials(b, cx.span, 0.0, "parFilter")?;
     let cname = kernel_name(b);
     let saved = b.swap_out();
-    let built = fold_kernel(b, &cname, Fold::Count, prim, Some(&fname));
+    let built = fold_kernel(b, &cname, Fold::Count, &e, Some(&fname));
     b.swap_in(saved);
     b.extra.push(built?);
     // The same minimum in both passes, which is what keeps the offsets the
@@ -1992,14 +2147,14 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
     // Pass two: each slice writes its run at the offset the first pass left in
     // its own slot.
-    let out_ty = Ty::TypedArray(prim);
+    let out_ty = e.array();
     let kept = b.to_int(Operand::Copy(Place::Local(total)));
     let dst = b.rt_call(
         "ts_array_new",
         vec![
-            Operand::Const(Const::Int(prim.size())),
+            Operand::Const(Const::Int(e.size())),
             kept,
-            Operand::Const(Const::AnyOps(Ty::Num)),
+            Operand::Const(Const::AnyOps(e.ty())),
         ],
         out_ty.clone(),
         Repr::F64,
@@ -2007,7 +2162,7 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let dst = b.materialise(dst, out_ty.clone(), Repr::F64);
     let wname = kernel_name(b);
     let saved = b.swap_out();
-    let built = scatter_kernel(b, &wname, prim, &fname);
+    let built = scatter_kernel(b, &wname, &e, &fname);
     b.swap_in(saved);
     b.extra.push(built?);
     // The offsets ride in as the range's base, which is the one argument the
@@ -2103,14 +2258,14 @@ fn run_scatter<'a>(
 fn scatter_kernel<'a>(
     b: &mut Builder<'a>,
     name: &str,
-    prim: crate::ty::Prim,
+    e: &Elems,
     fname: &str,
 ) -> R<Body> {
     b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
     b.vars.clear();
     let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
-    let src = b.body.new_local(Ty::TypedArray(prim), Repr::F64, Some("src".into()));
-    let dst = b.body.new_local(Ty::TypedArray(prim), Repr::F64, Some("dst".into()));
+    let src = b.body.new_local(e.array(), Repr::F64, Some("src".into()));
+    let dst = b.body.new_local(e.array(), Repr::F64, Some("dst".into()));
     let offs = b.body.new_local(
         Ty::TypedArray(crate::ty::Prim::F64),
         Repr::F64,
@@ -2155,15 +2310,7 @@ fn scatter_kernel<'a>(
     b.terminate(Term::If { cond: more, then: body, else_: exit });
 
     b.start(body);
-    let raw = b.into_temp(
-        RValue::Load(Place::Index {
-            base: src,
-            index: Box::new(Operand::Copy(Place::Local(i))),
-        }),
-        Ty::Num,
-        prim.repr(),
-    );
-    let x = b.to_f64(raw);
+    let x = e.read(b, src, i);
     let rv = b.call_with(
         Callee::Lambda {
             func: fname.to_string(),
@@ -2177,7 +2324,7 @@ fn scatter_kernel<'a>(
     b.terminate(Term::If { cond: hit, then: keep, else_: step });
 
     b.start(keep);
-    let stored = b.to_elem(prim, x);
+    let stored = e.write(b, x);
     b.emit(StmtKind::Assign(
         Place::Index { base: dst, index: Box::new(Operand::Copy(Place::Local(at))) },
         RValue::Use(stored),
@@ -2203,6 +2350,26 @@ fn scatter_kernel<'a>(
     b.terminate(Term::Return(None));
     caught(b, handler);
     Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+}
+
+/// The array and everything under it handed to the threads, where the elements
+/// are counted.
+///
+/// Before the pool is woken and on this thread, which is what makes it sound:
+/// sharing is one store, nothing else is running yet, and doing it from inside
+/// the body would be the slices racing to write the same word. A width holds
+/// no reference, so there is nothing to hand over and nothing is emitted.
+fn share_elems<'a>(b: &mut Builder<'a>, e: &Elems, src: &Operand, arr: Ty) {
+    if e.is_width() || !crate::rc::runtime_counts(&e.ty()) {
+        return;
+    }
+    let call = b.rt_call(
+        "ts_share_value",
+        vec![src.clone(), Operand::Const(Const::ShareOf(arr))],
+        Ty::Void,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Eval(call));
 }
 
 /// Every module binding the body reads that the threads may be handed, handed
@@ -2235,35 +2402,96 @@ fn share_globals<'a>(b: &mut Builder<'a>, fname: &str) -> Vec<String> {
     let mine: Vec<(String, String, Ty, Repr)> = b
         .globals
         .values()
-        .filter(|(name, ty, _)| want.contains(name) && shareable(ty))
+        // Counted and walkable. A number, a boolean and a typed array are
+        // shareable in the sense the refusal above means -- several threads
+        // may read one -- and there is no count on them to hand over, so
+        // emitting a call for one would pass a `double` where a pointer goes.
+        .filter(|(name, ty, _)| {
+            want.contains(name) && crate::rc::runtime_counts(ty) && shareable(b.a, ty)
+        })
         .map(|(name, ty, repr)| (name.clone(), name.clone(), ty.clone(), *repr))
         .collect();
     let mut done = Vec::new();
     for (name, _, ty, repr) in mine {
-        let helper = match ty.inner() {
-            Ty::Str => "ts_share_str",
-            _ => "ts_share_array",
-        };
-        let v = b.into_temp(RValue::Load(Place::Global(name.clone())), ty, repr);
-        let call = b.rt_call(helper, vec![v], Ty::Void, Repr::Int);
+        let v = b.into_temp(RValue::Load(Place::Global(name.clone())), ty.clone(), repr);
+        let call = b.rt_call(
+            "ts_share_value",
+            vec![v, Operand::Const(Const::ShareOf(ty.inner().clone()))],
+            Ty::Void,
+            Repr::Int,
+        );
         b.emit(StmtKind::Eval(call));
         done.push(name);
     }
     done
 }
 
-/// What may be handed to the threads: a value whose whole reach this can walk.
+/// What may be handed to the threads: a value whose whole reach the emitter
+/// can walk.
 ///
-/// A string has nothing under it. An array's elements are reached through the
-/// same `eops->child` the cycle collector's traversal uses, so an array of
-/// strings shares its strings and an array of numbers has nothing to share. An
-/// array of anything deeper is refused where it is written rather than shared
-/// halfway, because what a half-shared value produces is the race this exists
-/// to remove.
-fn shareable(t: &Ty) -> bool {
+/// It used to be a string and an array of three element types, because the
+/// walk was `ts_share_array` and that reaches an array's elements through the
+/// same `eops` the cycle collector's traversal uses: exact as far as a string
+/// and blind past one. The walk is the emitter's now, one function per layout
+/// beside the release and the structured clone it already writes, so the
+/// question here is the same one those ask: can a walk be written for this?
+///
+/// A value that cannot be walked is refused where it is written rather than
+/// shared halfway, because what a half-shared value produces is the race this
+/// exists to remove.
+fn shareable(a: &crate::infer::Analysis, t: &Ty) -> bool {
+    shareable_at(a, t, &mut Vec::new())
+}
+
+fn shareable_at(a: &crate::infer::Analysis, t: &Ty, seen: &mut Vec<u32>) -> bool {
     match t.inner() {
-        Ty::Str => true,
-        Ty::Array(e) => matches!(e.inner(), Ty::Str | Ty::Num | Ty::Bool),
+        // Nothing to hand over: the value is its own bytes.
+        Ty::Num
+        | Ty::NumSet(_)
+        | Ty::Bool
+        | Ty::BoolLit(_)
+        | Ty::Null
+        | Ty::Undef
+        | Ty::Str
+        | Ty::StrLit(_)
+        | Ty::StrSet(_)
+        | Ty::TypedArray(_) => true,
+        Ty::Array(e) => shareable_at(a, e, seen),
+        Ty::Tuple(items) => {
+            a.tuple_shape.contains_key(items) && items.iter().all(|i| shareable_at(a, i, seen))
+        }
+        Ty::Shape(i) => {
+            if seen.contains(i) {
+                return true;
+            }
+            let Some(sh) = a.shapes.get(*i as usize) else { return false };
+            // A set of methods is a witness rather than a layout, and there is
+            // nothing at a fixed offset in one to walk.
+            if sh.iface {
+                return false;
+            }
+            seen.push(*i);
+            let fields = sh.fields.clone();
+            let out = fields.iter().all(|f| shareable_at(a, &f.ty, seen));
+            seen.pop();
+            out
+        }
+        // A class is a layout like any other, with one condition: the walk is
+        // written from the fields the *static* type declares, so a value that
+        // may be a subclass has fields it would not reach. A hierarchy is
+        // refused for that rather than walked to the wrong depth.
+        Ty::Class(c) => {
+            if crate::infer::Infer::has_descendant(a, c) {
+                return false;
+            }
+            let Some(info) = a.classes.get(c) else { return false };
+            let fields = info.fields.clone();
+            fields.iter().all(|f| shareable_at(a, &f.ty, seen))
+        }
+        // A table's count is not the encoding's: `ts_map_dup` reads it as a
+        // plain one and `--rc-check` refuses a negative outright. A buffer's
+        // is its own `shared` flag rather than the sign. Both are refused by
+        // name rather than shared into a count nothing reads that way.
         _ => false,
     }
 }

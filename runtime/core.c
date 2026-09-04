@@ -819,6 +819,46 @@ int32_t ts_obj_release(void *p) {
   return tsi_rc_release(&h->rc);
 }
 
+// Hand a value to the threads, one layout at a time.
+//
+// The *walk* is the emitter's, for the reason the structured clone's is: it is
+// the fields of a layout and their types, and the compiler is the side that
+// knows them. What is here is the mark, and the mark is the count itself.
+//
+// That is what makes this need no memo where the clone needs one. Sharing is
+// one way and never undone, so a count that is already negative has been
+// walked: a value that reaches itself stops on its second visit, and a value
+// two fields hold is shared once. A persistent count answers the same and for
+// a stronger reason, what the emitter wrote into read-only memory holding
+// nothing that is not also there.
+//
+// Two spellings because the count lives in two places. A value the compiler
+// laid out carries it in the eight bytes before the pointer; one the runtime
+// laid out carries it as its first field.
+static int32_t share_rc(int32_t *rc) {
+  int32_t n = tsi_rc_read(rc);
+  if (n <= 0) return 1;
+  __atomic_store_n(rc, -n, __ATOMIC_RELEASE);
+  return 0;
+}
+
+int32_t ts_share_mark(void *p) {
+  if (!p) return 1;
+  return share_rc(&ts_header(p)->rc);
+}
+
+int32_t ts_share_head(void *p) {
+  if (!p) return 1;
+  return share_rc(&((TsCounted *)p)->rc);
+}
+
+// The one call a caller outside the emitted walks makes. A trampoline because
+// the walk is a symbol the emitter wrote and the MIR has no way to call one
+// through an address of its own.
+void ts_share_value(void *p, void (*f)(void *)) {
+  if (p && f) f(p);
+}
+
 void ts_free(void *p, int64_t size) {
   if (!p) return;
   tsi_bump_free((char *)p - TS_HDR, (size_t)size + TS_HDR);

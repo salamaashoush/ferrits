@@ -139,6 +139,9 @@ pub struct Emitter<'a> {
     /// fixed point beside the releases and for the same reason: cloning a
     /// record asks for the clone of every field it holds.
     clones: std::collections::BTreeMap<String, Ty>,
+    /// The same for the walk that hands a value to the threads, which differs
+    /// from the clone in what it does at each node and in nothing else.
+    shares: std::collections::BTreeMap<String, Ty>,
     /// The retains a tagged type needs written, by symbol.
     retains: std::collections::BTreeMap<String, Ty>,
     /// Whether the runtime this links against validates every count.
@@ -286,6 +289,7 @@ impl<'a> Emitter<'a> {
             finalizes: std::collections::BTreeMap::new(),
             cells: std::collections::BTreeMap::new(),
             clones: std::collections::BTreeMap::new(),
+            shares: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
             builds_unknown: false,
             builds_sql_cell: false,
@@ -756,8 +760,24 @@ impl<'a> Emitter<'a> {
                 .filter(|(k, _)| !written.contains(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            if pending.is_empty() && cells.is_empty() && fins.is_empty() && clones.is_empty() {
+            let shares: Vec<(String, Ty)> = self
+                .shares
+                .iter()
+                .filter(|(k, _)| !written.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if pending.is_empty()
+                && cells.is_empty()
+                && fins.is_empty()
+                && clones.is_empty()
+                && shares.is_empty()
+            {
                 break;
+            }
+            for (sym, ty) in shares {
+                written.insert(sym.clone());
+                let text = self.layout_share_body(&sym, &ty);
+                m.push_str(&text);
             }
             // Beside the releases and to the same fixed point: cloning a
             // record asks for the clone of every counted field it holds, and
@@ -3584,6 +3604,98 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The function that hands a value of this type, and everything under it,
+    /// to the threads.
+    ///
+    /// The mirror of `clone_symbol` and deliberately the same shape: what
+    /// differs between the two walks is what happens at each node and nothing
+    /// else. `null` where the type owns nothing, which is the answer for a
+    /// number and for an array of them.
+    fn share_symbol(&mut self, t: &Ty) -> String {
+        if !crate::rc::runtime_counts(t) {
+            return "null".into();
+        }
+        match t.inner() {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                self.rt_used("ts_share_str");
+                "@ts_share_str".into()
+            }
+            // A width holds no reference, so the array's own count is the
+            // whole of what there is to hand over.
+            Ty::TypedArray(_) => {
+                self.rt_used("ts_share_array");
+                "@ts_share_array".into()
+            }
+            // Its elements are reached through `eops`, which is exact as far
+            // as a string and no further, so this is the one-level walk that
+            // already existed.
+            Ty::Array(e) if !crate::rc::runtime_counts(e) || is_str(e) => {
+                self.rt_used("ts_share_array");
+                "@ts_share_array".into()
+            }
+            other => {
+                let sym = share_symbol_of(other);
+                self.shares.insert(sym.clone(), other.clone());
+                format!("@{sym}")
+            }
+        }
+    }
+
+    /// The walk for one type, written once every function is emitted.
+    ///
+    /// Two guards and then the mark, which is the count itself: sharing is one
+    /// way, so a count already negative says the walk under it is done. That
+    /// is what a memo would otherwise be for, and it is why this one needs
+    /// none where the clone beside it does.
+    fn layout_share_body(&mut self, sym: &str, ty: &Ty) -> String {
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let undef = self.t();
+        self.line(format!("{undef} = icmp eq ptr %p, null"));
+        self.line(format!("br i1 {undef}, label %done, label %notundef"));
+        self.body.push_str("notundef:\n");
+        let isnull = self.t();
+        self.line(format!("{isnull} = icmp eq ptr %p, {NULL_VALUE}"));
+        self.line(format!("br i1 {isnull}, label %done, label %live"));
+        self.body.push_str("live:\n");
+        match ty {
+            Ty::Array(e) => {
+                let f = self.share_symbol(e);
+                self.rt_used("ts_share_elems");
+                self.line(format!("call void @ts_share_elems(ptr %p, ptr {f})"));
+                self.line("br label %done");
+            }
+            other => match self.layout_of(other) {
+                Some(owner) => {
+                    let (fields, _) = self.layout_fields(&owner);
+                    self.rt_used("ts_share_mark");
+                    let was = self.t();
+                    self.line(format!("{was} = call i32 @ts_share_mark(ptr %p)"));
+                    let stop = self.t();
+                    self.line(format!("{stop} = icmp ne i32 {was}, 0"));
+                    self.line(format!("br i1 {stop}, label %done, label %fields"));
+                    self.body.push_str("fields:\n");
+                    for (i, fty, _) in fields {
+                        let f = self.share_symbol(&fty);
+                        if f == "null" {
+                            continue;
+                        }
+                        let fp = self.field_ptr("%p", i, &owner);
+                        let v = self.t();
+                        self.line(format!("{v} = load ptr, ptr {fp}"));
+                        self.line(format!("call void {f}(ptr {v})"));
+                    }
+                    self.line("br label %done");
+                }
+                // Refused by `lower::parallel::shareable` before it gets here.
+                None => self.line("br label %done"),
+            },
+        }
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}done:\n  ret void\n}}\n")
+    }
+
     /// The walk for a type that has one, or `null` for a value that is its own
     /// word.
     ///
@@ -5609,6 +5721,7 @@ impl<'a> Emitter<'a> {
             }
             Const::ElemOps(t) => self.elem_ops_symbol(t),
             Const::CloneOf(t) => self.clone_symbol(t),
+            Const::ShareOf(t) => self.share_symbol(t),
             Const::AnyOps(t) => self.any_ops_symbol(t),
             Const::BigIntSlot(i) => {
                 let sym = format!("@ts.bigint.{i}");
@@ -6522,6 +6635,19 @@ fn crelease_symbol(owner: &FieldOwner) -> String {
 /// By type rather than by layout, unlike a release: an array carries its
 /// element type and two arrays with the same runtime shape and different
 /// elements clone differently.
+fn share_symbol_of(ty: &Ty) -> String {
+    match ty {
+        Ty::Shape(i) => format!("ts.share.S.{i}"),
+        Ty::Class(c) => format!("ts.share.C.{c}"),
+        other => format!("ts.share.{}", sanitise_ty(&format!("{other}"))),
+    }
+}
+
+/// Whether this is one of the three spellings of a string type.
+fn is_str(t: &Ty) -> bool {
+    matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+}
+
 fn clone_symbol_of(ty: &Ty) -> String {
     match ty {
         Ty::Shape(i) => format!("ts.clone.S.{i}"),
@@ -6599,6 +6725,7 @@ fn const_ll(c: &Const) -> String {
         | Const::Global(_)
         | Const::ElemOps(_)
         | Const::CloneOf(_)
+        | Const::ShareOf(_)
         | Const::AnyOps(_)
         | Const::BigIntSlot(_)
         | Const::IntlSlot(_) => "ptr".into(),

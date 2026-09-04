@@ -56,6 +56,18 @@ pub(super) static MEMBERS: &[Rt] = &[
     // only, and only for the two shapes a parallel body may read.
     rt("ts_share_str", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_share_array", "void", &["ptr"], Flag::NOUNWIND),
+    // The deep half of the same question. `ts_share_array` reaches an array's
+    // elements through `eops` and no further, which is exact for a string and
+    // blind past one, so what a record holds is a walk the emitter writes and
+    // these three are what it is made of: the mark on a value the compiler
+    // laid out, the mark on one the runtime laid out, and the loop over an
+    // array's elements.
+    rt("ts_share_mark", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_share_head", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_share_elems", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    // The one call from outside a walk, which is a trampoline: the walk is a
+    // symbol the emitter wrote and the MIR cannot call one through an address.
+    rt("ts_share_value", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     // A parallel merge sort over a typed array, in place. The elements are
     // lifted to doubles for the same reason the sequential sort lifts them:
     // every width round-trips exactly through one, so a single comparison

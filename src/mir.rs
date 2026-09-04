@@ -966,6 +966,10 @@ pub enum Const {
     /// the walk is the layout's fields and their types, and it is the only
     /// side that knows them.
     CloneOf(Ty),
+    /// The address of the function that hands a value of this type and
+    /// everything under it to the threads, which the emitter writes for the
+    /// same reason it writes the clone beside it.
+    ShareOf(Ty),
     /// The table a container names for its slots.
     ///
     /// Separate from `ElemOps` because a container has a question nothing else
@@ -1608,6 +1612,7 @@ impl std::fmt::Display for Const {
             Const::Global(n) => write!(f, "@{n}"),
             Const::ElemOps(t) => write!(f, "@eops({t})"),
             Const::CloneOf(t) => write!(f, "@clone({t})"),
+            Const::ShareOf(t) => write!(f, "@share({t})"),
             Const::AnyOps(t) => write!(f, "@anyops({t})"),
             Const::BigIntSlot(i) => write!(f, "@bigint#{i}"),
             Const::IntlSlot(i) => write!(f, "@intl#{i}"),

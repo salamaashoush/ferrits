@@ -328,15 +328,26 @@ void ts_str_drop(TsString *s) {
   str_free(s);
 }
 
+// The walk down a rope or a view, one node at a time.
+//
+// Every count here goes through the encoding rather than through a plain
+// decrement, and that is not caution. A string handed to the threads carries
+// its count in the *negative* half, so `--rc` on one of those reads -2 as
+// "one left" and frees a value two threads are still holding. It was invisible
+// while the only shared string a program could reach was an element of a
+// `parMap`'s array, which is short and so is flattened where it is built;
+// `parReduce(words, "", (a, b) => a + b)` builds a rope whose right child is
+// one, and it freed the source array's elements out from under it.
 __attribute__((noinline)) static void str_free(TsString *s) {
   while (s) {
-    if (s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-    if (s->rc < 0) rc_fail("drop of a string whose count is already negative", s);
     if (s->kind < TS_STR_FLAT || s->kind > TS_STR_BUILD)
       rc_fail("drop of a string with a corrupt kind, probably already freed", s);
 #endif
-    if (--s->rc > 0) return;
+    // The caller hands the entry node over at one, so this takes it to zero.
+    // A child reached below arrives with the count it has, which is what makes
+    // one loop do both.
+    if (!tsi_rc_release(&s->rc)) return;
     TsString *next = NULL;
     size_t block = sizeof(TsString);
     switch (s->kind) {
@@ -351,7 +362,7 @@ __attribute__((noinline)) static void str_free(TsString *s) {
         // paying a call per node to do nothing: the drop was 40% of the
         // concatenation benchmark and most of it was that.
         TsString *r = s->right;
-        if (r->rc != TS_RC_PERSISTENT && --r->rc <= 0) {
+        if (tsi_rc_release(&r->rc)) {
           r->rc = 1;  // the recursive walk takes it from one to zero
           str_free(r);
         }

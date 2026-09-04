@@ -947,6 +947,17 @@ void *ts_alloc(int64_t size);
 void *ts_alloc_raw(int64_t size, int32_t kind);
 void ts_free(void *p, int64_t size);
 void ts_obj_dup(void *p);
+
+// Hand a value to the threads: its own count first, then whatever it holds.
+//
+// The mark is the count. Sharing is one way and never undone, so a count that
+// is already negative says the walk under it is done, which is what makes this
+// need no memo where the structured clone beside it does. Two spellings
+// because the count lives in two places: before the pointer for a value the
+// compiler laid out, and as the first field for one the runtime did.
+int32_t ts_share_mark(void *p);
+int32_t ts_share_head(void *p);
+void ts_share_value(void *p, void (*f)(void *));
 int32_t ts_obj_release(void *p);
 void *ts_closure_new(void *code, void *env);
 
