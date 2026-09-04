@@ -717,6 +717,10 @@ void tsi_promise_settle_num(TsPromise *p, double v) {
 
 TsPromise *tsi_promise_for(const TsElemOps *ops) { return ts_promise_new_of(ops); }
 
+void tsi_promise_handled(TsPromise *p) {
+  if (p) p->handled = 1;
+}
+
 // Handed over rather than lent, exactly as the string and array cases are.
 void tsi_promise_settle_ptr(TsPromise *p, void *v) {
   uint64_t bits = 0;
@@ -1548,6 +1552,17 @@ int tsi_loop_submit(TsWork *w) {
   if (!tsi_poll_ensure(&lp->poll)) return 0;
   lp->pool.wake = &lp->poll;
   return tsi_pool_submit(&lp->pool, w);
+}
+
+TsQueue *tsi_loop_queue(void) {
+  TsLoop *lp = cur_loop();
+  // The same two lines a submit does. A threadsafe function is posted to from
+  // a thread this loop does not own, so the poller it will be woken through
+  // has to exist before that thread is told about the queue.
+  if (!tsi_poll_ensure(&lp->poll)) return NULL;
+  if (!tsi_pool_arm(&lp->pool)) return NULL;
+  lp->pool.wake = &lp->poll;
+  return &lp->pool;
 }
 
 int tsi_loop_watch(int fd, int was, int mask, void *tag) {
@@ -2781,6 +2796,17 @@ struct TsSignal {
   // every other emitter here has, so `addEventListener("abort", f)` and
   // `signal.onabort = f` share one and run in the order they were registered.
   TsListener *on_abort;
+  // The object an addon was handed for this signal, and how to let go of it.
+  //
+  // Node-API is the only caller and `napi_async.c` writes both fields; this
+  // file only calls through them, so no symbol of that boundary is named here.
+  // An addon handed a signal is handed an object carrying it and hangs its own
+  // state on that object, so the object has to live exactly as long as the
+  // signal: made in a wrapper's scope it would die with the call, and the
+  // listener the addon registered would go with it before the abort it was
+  // waiting for.
+  void *view;
+  void (*view_drop)(void *);
   // `AbortSignal.any`, from both ends. `sources` is what this one derives
   // from and holds a reference to each; `dependents` is what derives from this
   // one and holds none, each of those taking itself off as it goes. One
@@ -2850,6 +2876,11 @@ void ts_signal_drop(TsSignal *s) {
       break;
     }
   }
+  // Before the watcher array goes, because letting go of the view is what
+  // takes its watcher off this signal.
+  if (s->view_drop) s->view_drop(s->view);
+  s->view = NULL;
+  s->view_drop = NULL;
   if (s->reason_ops && s->reason) s->reason_ops->drop(s->reason);
   s->reason = NULL;
   tsi_listeners_free(&s->on_abort);
@@ -2983,6 +3014,15 @@ void ts_signal_add_abort(void *s, void *cb, double mode, const TsElemOps *ops) {
 // suspension point; a request in flight has no task, so what it needs is to be
 // told. Answers whether it was already aborted, in which case nothing is
 // registered and the caller acts now.
+void *tsi_signal_view(TsSignal *s) { return s ? s->view : NULL; }
+
+void tsi_signal_set_view(TsSignal *s, void *view, void (*drop)(void *)) {
+  if (!s) return;
+  if (s->view_drop) s->view_drop(s->view);
+  s->view = view;
+  s->view_drop = drop;
+}
+
 int32_t tsi_signal_watch(TsSignal *s, void (*on_abort)(void *), void *ctx) {
   if (atomic_load_explicit(&s->aborted, memory_order_relaxed)) return 1;
   if (s->nwatch == s->wcap) {

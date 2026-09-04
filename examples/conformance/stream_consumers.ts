@@ -2,8 +2,15 @@
 // Six names over one drain, and both stream kinds go through it: a `Readable`
 // and a `ReadableStream` are the same pair from the loop's side, a promise per
 // step and a question about whether it was the last.
+//
+// A chunk is a string or bytes, which is node's own signature. `text` keeps a
+// string chunk as it is and decodes a byte one, which is why a stream of
+// strings and the same text as bytes drain to the same answer; the five
+// byte-shaped drains encode a string chunk as the UTF-8 `Buffer.from` makes
+// of it.
 import { text, json, bytes, buffer, arrayBuffer, blob } from "node:stream/consumers";
 import { text as bareText } from "stream/consumers";
+import { Readable } from "node:stream";
 import fs from "node:fs";
 import { builtinModules } from "node:module";
 
@@ -41,6 +48,19 @@ const empty = new ReadableStream<Uint8Array>({
   start(c): void { c.close(); },
 });
 console.log(JSON.stringify(await text(empty)));
+
+// A stream of strings, which node's six take as readily as one of bytes.
+console.log(await text(Readable.from(["st", "ri", "ngs"])));
+console.log((await bytes(Readable.from(["h\u00e9"]))).length);
+
+// And one holding both, where each chunk is whichever of the two it is.
+async function* both(): AsyncGenerator<string | Uint8Array> {
+  yield "a";
+  yield new TextEncoder().encode("b");
+  yield "c";
+}
+console.log(await text(both()));
+console.log((await buffer(both())).length);
 
 console.log(builtinModules.includes("stream/consumers"));
 

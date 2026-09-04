@@ -1,15 +1,24 @@
-// tsllvm-refuses: declares it extends `AsyncGenerator<Uint8Array>`
+// `node:stream/consumers` drains a stream of strings as well as one of bytes,
+// which is what node's six take. Two things in the type system make one body
+// serve both.
 //
-// `node:stream/consumers` drains a stream of bytes here and node's drains one
-// of strings too. One body cannot serve both: the arm for the chunk type an
-// instantiation is not is type-checked all the same, and `typeof c ===
-// "string"` does not narrow the other to the empty type, so the dead arm is
-// what fails rather than the live one.
+// The bound is covariant in the element: `S extends AsyncIterable<string |
+// Uint8Array>` is satisfied by an `AsyncIterable<string>`, which is unsound
+// for a slot and not for a bound, the body being compiled for the type that
+// arrives rather than reading through a reference.
 //
-// So the bound is bytes and a stream of strings is a compile error naming it,
-// which is the contract: the alternative to a divergence is stopping, and a
-// `Uint8Array` built out of something that was never bytes would be one.
-import { text } from "node:stream/consumers";
+// And the chunk is widened before it is asked about. Its own type is the
+// concrete one the instantiation brought, so `typeof chunk === "string"` over
+// it is a redundant test whose other arm is type-checked all the same; a
+// `string | Uint8Array` local is a real union and narrows to both.
+import { text, bytes } from "node:stream/consumers";
 import { Readable } from "node:stream";
 
 console.log(await text(Readable.from(["a", "b"])));
+console.log((await bytes(Readable.from(["hé"]))).length);
+
+async function* mixed(): AsyncGenerator<string | Uint8Array> {
+  yield "one ";
+  yield new TextEncoder().encode("two");
+}
+console.log(await text(mixed()));

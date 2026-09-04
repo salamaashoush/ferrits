@@ -688,13 +688,64 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       destructor. A bound has no slot, so `satisfies_bound` says yes where
       assignment says no, and both stream kinds go through the same six.
 
-      The chunk is bytes. Node's six take a stream of strings too, and one body
-      cannot serve both here: the arm for the chunk type an instantiation is
-      not is type-checked all the same, and `typeof c === "string"` does not
-      narrow the other one to the empty type. So a stream of strings is a
-      compile error naming the bound rather than a `Uint8Array` built out of
-      something that was never bytes, and
-      `examples/types/stream_consumers_strings.ts` counts that refusal
+      The chunk is a string or bytes, which is node's own signature and was a
+      refusal here for a while. One body could not serve both: the arm for the
+      chunk type an instantiation is not gets type-checked all the same, and
+      `typeof c === "string"` over the concrete type is a redundant test this
+      compiler will not narrow the other arm of to the empty type. So the chunk
+      is widened into a `string | Uint8Array` local before it is asked about,
+      which is a real union and narrows to both, and which costs a tag in the
+      pointer's low bits and no allocation. What lets a stream of either arrive
+      is `satisfies_bound` being covariant in an async iterable's element, for
+      the reason above: a bound has no slot. `text` concatenates a string chunk
+      rather than encoding and decoding it, which is node's own order and is
+      what keeps a lone surrogate one where `Buffer.from` answers U+FFFD;
+      `examples/types/stream_consumers_strings.ts` is the probe
+- [x] BT. A `yield` goes to what the generator declares it hands over, which it
+      did not. A `return` converts to `body.ret` and a `yield` converted to
+      nothing but a representation, so `yield "a"` in a `Generator<string |
+      Uint8Array>` handed the pointer over untagged and the low three bits a
+      sum keeps its member in read back as tag zero: every string arrived as
+      bytes. `body.yields` carries the declared element and both halves convert
+      to it, the `yield` itself and the `hand_over` the three `yield*`
+      delegation loops share. Found by the line above rather than by a test,
+      which is the argument for a library written in the language:
+      `examples/conformance/generators.ts` yields both members now and
+      delegates to an array of one
+- [x] BU. What else a frozen binding is worth, which is more than the counting.
+      `frozen_globals` proved the array cannot change in order to license the
+      borrow, and the same proof answers two questions the code was still
+      asking at run time: how long the array is, which the literal that made it
+      said, and whether an element is the null pointer, which the element type
+      said. The length becomes a constant, so a bounds check on a constant
+      index folds. The load carries `!nonnull`, so the test `a[i]!` compiles to
+      folds in LLVM rather than here, the local that test reads being the join
+      of the element and the `undefined` the out-of-range arm answers.
+
+      Neither is about the compare. LLVM will not hoist a load a branch guards,
+      so `draw.rect(RECTS[i], colour)` four times a turn reloaded the payload
+      pointer and all four elements every turn, each behind its own bounds
+      check and its own `!`. Fold both and the body is straight-line, LICM
+      lifts the lot, and over data the compiler cannot see through it is 220
+      million instructions retired against 90 million and 38 ms against 28,
+      which is to the instruction what the same frame costs with the four
+      elements hoisted into locals by hand. Folding the bounds check alone
+      reaches 170 million and no time at all, the null test still standing
+      between the second element and the loop header.
+
+      Over `benchmarks/micro/singleton.ts`'s own data it is not 28 ms either.
+      With the loads gone the body is loop invariant, so LLVM closes five
+      million turns of it into the sum they come to and the row reads 0 against
+      node's 17 and bun's 17. The file says so rather than being reshaped until
+      it measures something again: the checksum still has to agree with both
+      engines, and a regression anywhere in the chain puts the milliseconds
+      back, which makes it a better guard than a number.
+      `examples/conformance/frozen_arrays.ts` is where the behaviour is
+      pinned. Six of its shapes are ways of *not* being one: an element type
+      that admits the absence, a store past the end, `new Array(n)`, a literal
+      built from a spread, and an array shortened afterwards. The sixth is
+      numbers, whose slots have no spare bit pattern for an absence, so an
+      element load out of one can claim nothing either way
 - [x] BQ. `AbortSignal.abort` and `AbortSignal.any`, the two statics that
       answer a signal nothing owns a controller for. `any` is a list of sources
       each holding the other end: the derived signal holds a reference to every
@@ -792,6 +843,43 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `finished` asked after the fact answers what one asked before it would
       have: the promise is made only where something asks, and the outcome is
       recorded whether or not anything did
+- [x] BS. An element of a module-level array is borrowed too, which is the half
+      `confined` cannot answer. `mark_element_borrows` asks whether the
+      container is one this body made and never let out, and a global is not:
+      anything at all could pop it while the borrow is open, and `const r =
+      RECTS; r.pop()` does it through a name the binding never had. So the
+      question moves to the program. `frozen_globals` asks, of every local that
+      may name what a binding holds, whether it is only ever mentioned in one
+      of four shapes -- the load that names it, a copy of that name, an element
+      read, and its length -- and takes the binding out for anything else, a
+      call of any kind included. `pop` is a runtime helper, so the allowance
+      `confined` makes for one cannot be made here.
+
+      What that buys is not a wider region but no region at all. The array
+      holds the element until the program ends, so the borrow crosses calls,
+      joins and loops with nothing to follow it through them:
+      `mark_frozen_element_borrows` is `mark_global_borrows` one level in
+      rather than `mark_element_borrows` one level out, and the only other
+      thing it asks is that nothing in the group keeps the value. That is what
+      reaches through the diamond `a[i]!` compiles to, which a region walk
+      stops at: the arm answering `undefined` is a copy like the arm answering
+      the element, and a group holding one and not the other is a group the
+      join undoes.
+
+      What a body's assignments do not account for is the trap, and a
+      parameter is where it bites: what arrives in one is not an assignment, so
+      `function f(xs: T[]) { const a = xs[0]; xs = FROZEN; }` read every
+      definition of `xs` as the frozen binding and borrowed an element of the
+      caller's array. That is a free rather than a leak, and `--rc-check`
+      answered a poisoned word where the field should have been. A cell and an
+      interior pointer are the same gap by another route, so all four are
+      refused together.
+
+      `benchmarks/micro/singleton.ts` went from 20 counting operations to none,
+      530 million instructions retired to 235 million, and 13 ms to 12 against
+      node's and bun's 17. `examples/conformance/element_borrows.ts` carries
+      the seven shapes that have to keep their counting, and `just rc`
+      compiles it with the poison on
 
 **1d. The timers, and the handle that makes one cancellable.** `setTimeout`
 answered nothing, so a timer could be armed and never cleared and

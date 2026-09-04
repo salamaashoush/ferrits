@@ -21,14 +21,16 @@ and the answers there are not the answers here.
 ## What is built
 
 ```ts
-import { minifySync } from "@rspack/binding";
+import { minify, minifySync } from "@rspack/binding";
 console.log(minifySync("const x = 1 + 2; console.log(x);", "{}").code);
+console.log((await minify("const y = 2 * 3;", "{}")).code);
 ```
 
-That compiles and runs. `@rspack/binding` is a napi-rs loader, so the resolver
+Both compile and run. `@rspack/binding` is a napi-rs loader, so the resolver
 reads it for the platform package it would have opened, links that package's
-`.node` file into the program, and compiles the call against the declarations
-napi-rs generated beside the loader.
+`.node` file into the program, and compiles the calls against the declarations
+napi-rs generated beside the loader. The second is rspack's own tokio runtime
+answering from a thread this program never made.
 
 **What crosses**, in both directions and recursively:
 
@@ -37,34 +39,58 @@ napi-rs generated beside the loader.
 | `number`, `boolean`, `string` | by value |
 | an object whose fields carry | field by field, in the layout's order |
 | an array whose element carries | a loop the compiler emits |
+| a record, `{ [k: string]: T }` | a `Map<string, T>` here and keys there |
 | `Buffer`, a typed array, `ArrayBuffer` | without a copy, both ways |
 | an optional of any of those | all three encodings: a pointer, a box, the spare NaN |
+| a union of any of those | the tag it already carries going in, `typeof` coming back |
+| a `Date`, a `bigint` | the milliseconds inside one, the words of the other |
 | a class the addon declared | opaque and counted, its members its own accessors |
+| an `ExternalObject<T>` | a pointer the addon owns, with its finalizer |
+| a function of the program's | one `napi_callback` per signature, the closure in `data` |
+| an `AbortSignal` | an object carrying the program's own signal, with `onabort` |
+| a `Promise<T>` of any of those | settled on this loop, converted where it settles |
 
 A function may answer `void`. A class carries its constructor, its accessors
 and its methods. What an addon throws becomes a throw here, so a `try` around
-a call takes it and the message is the addon's.
+a call takes it and the message is the addon's; what it rejects becomes a
+rejection, and an `await` inside a `try` takes that.
 
-**What is refused, and where.** An addon with no declarations beside it, at the
-import. A signature carrying something else, at the import, naming the
-parameter and the rule. A Node-API function the runtime declares and has not
-built, at the call, naming the function. An addon with no Node-API entry point,
-at startup, saying that a V8-ABI build is the usual reason.
+**What is refused, and where.** An addon with no declarations beside it and
+none in its family package, at the import. A signature carrying something else,
+at the import, naming the parameter and the rule. A Node-API function the
+runtime declares and has not built, at the call, naming the function. An addon
+with no Node-API entry point, at startup, saying that a V8-ABI build is the
+usual reason. And an export the addon does not have, now at startup rather than
+at the call: `napi_fns` is the set the program names, so all of them are
+resolved once, where the program can be told about the one that is missing
+whether or not the branch naming it runs.
 
 **The four, unmodified and published:**
 
 | | here | node | |
 |-|------|------|-|
-| `swc.transformSync`, whole process | 1.0 ms | 11.2 ms | 11x |
-| `rspack.minifySync`, whole process | 2.1 ms | 14.7 ms | 6.9x |
+| `swc.transformSync`, whole process | 1.0 ms | 12.9 ms | 12.6x |
+| `swc.transform`, whole process, asynchronous | 1.2 ms | 13.0 ms | 11x |
+| `rspack.minifySync`, whole process | 2.4 ms | 15.5 ms | 6.5x |
+| `rspack.minify`, whole process, asynchronous | 8.6 ms | 15.1 ms | 1.75x |
 | `oxc.parseSync`, whole process | 1.2 ms | 11.7 ms | 9.7x |
-| a two-argument call, steady state | 11.8 ns | 17.8 ns | 1.5x |
-| a getter on an addon's object | 13.2 ns | 36.7 ns | 2.8x |
+| a two-argument call, steady state | 11.1 ns | 17.8 ns | 1.6x |
+| a getter on an addon's object | 12.5 ns | 36.7 ns | 2.9x |
 
-`benchmarks/napi/verify.sh` runs all three as whole programs and diffs against
-node's own output; `addon.ts` beside them covers every conversion under
-`--release`, `--rc-check` and `--sanitize`. `rolldown` is the fourth and ships
-no `.d.ts` for its binding package, so there is nothing to compile against.
+bun runs the `swc` program in 7.2 ms, between the two.
+
+The rspack row is the honest one and it is not this boundary's cost. rspack's
+asynchronous export starts its own tokio runtime, which is six milliseconds of
+thread creation the addon does; node pays it too and it disappears under
+twelve milliseconds of engine startup, while here it is the whole program.
+What the boundary adds to it is the two promises and one turn of the loop.
+
+`benchmarks/napi/verify.sh` runs all three as whole programs under `--release`,
+`--rc-check` and `--sanitize` and diffs each against node's own output;
+`addon.ts` beside them covers every conversion the same three ways. `rolldown`
+is the fourth and still does not run: its build bundles the napi-rs loader and
+strips the marker, so nothing it ships says which of its files describes the
+addon.
 
 ---
 
@@ -411,109 +437,108 @@ handle, which removes the worst of the three hard problems before it starts.
 
 ---
 
-## What is left, in the order it is worth doing
+## What is left
 
-Stages 1 and 2 are built. `runtime/napi.c` is what carries them, at 1,549
-lines against the 419 the C harness guessed: the difference is counting, which
-the harness had none of. `runtime/napi_todo.c` is the rest of the surface,
-generated, refusing by name.
+`runtime/napi.c` carries the value model at 1,900 lines and
+`runtime/napi_async.c` the half that needs the loop; 112 of the 161 functions
+node exports are built and 49 refuse by name. What follows is what a real
+package still reaches for and this does not have.
 
-### 1. The asynchronous half, which is most of what is left
+### 1. A namespace of exports
 
-`swc.transform`, `oxc.parse`, `rspack.minify` and every `rolldown` build are
-`Promise<T>`, and a signature that says so is refused at the import today.
-Three families:
+`@napi-rs/lzma` declares `export declare namespace lzma { export function
+compressSync(...) }`, and `declare_napi` reads a file's function exports rather
+than the functions inside a namespace it exports. Every `@napi-rs/*` package
+with more than one codec is that shape, so it is a resolution question worth
+about as much as the signal.
 
-- **`napi_create_promise` and the deferred pair**, which an addon resolves from
-  the thread it was called on. That one is a promise this scheduler already
-  knows how to make: `Ty::Promise(T)` with the conversion on the settle.
-- **`napi_create_async_work` and its four siblings**, which run a callback on a
-  pool thread and a completion on the loop's. This project has a pool and a
-  loop; what is missing is the join between them.
-- **`napi_call_threadsafe_function`**, which is a job posted from a thread the
-  program does not own. Creating one is built, because 12 of the 22
-  registrations ask for one whether or not a program uses it. A call through it
-  refuses by name.
+### 2. `rolldown`, and what its shape says about the rule
 
-Nothing here has bounded the cost of the third, and the second is where
-`NEXT-CONCURRENCY.md` has the answers.
+Its build bundles the napi-rs loader into `dist/shared/binding-*.mjs` and
+generates `binding-*.d.mts` beside it, and neither carries the
+`auto-generated by NAPI-RS` marker any more. The marker is what makes pairing
+an addon with a declaration file safe, and `@swc/core` is why: its
+`index.d.ts` is the library's surface and its `binding.d.ts` is the addon's.
+Dropping the marker requirement to reach rolldown would give every program
+that imports `@swc/core` a signature its implementation does not have.
 
-### 2. A function of the program's, passed to the addon
+What was added instead is the family: a `.node` in a platform package finds
+the declarations of the package that package is named after, so
+`@swc/core-linux-x64-gnu/swc.linux-x64-gnu.node` compiles against
+`@swc/core/binding.d.ts`. That is the general form of the question and rolldown
+is outside it because it publishes no such package here.
 
-`rolldown` and `rspack` are plugin hosts: every real use hands them JavaScript
-to call back. A `napi_value` for one is a thunk that runs a closure, which is
-the same problem `node:ffi`'s `registerCallback` solved and whose machinery is
-in `emit.rs::ffi_pool`. The difference is that Node-API has a `void *` for the
-environment, so there is no pool of thunks to write: one C function reading the
-closure out of the `data` pointer is the whole of it.
+### 3. A large published `.d.ts` is checked whole
 
-### 3. The types a signature can still name and this cannot carry
+Which is a checker question rather than a boundary one, and has a section of
+its own below.
 
-- **A union**, `Buffer | string`, which `@napi-rs/lzma` and `swc.parse` take.
-  The tag is on the value here and the conversion would switch on it.
-- **`ExternalObject<'T'>`**, which is `napi_create_external`: a pointer the
-  addon owns with a finalizer. The runtime has `TS_NV_EXTERNAL` and nothing
-  reaches it.
-- **`BigInt`** and **`Date`**, both of which have a type here already.
-- **A record**, `{ [k: string]: T }`, which `rspack` answers for its assets.
+### 4. A cancel this loop wins and node's loses
 
-### 4. What the declarations still cannot say
+`napi_cancel_async_work` takes work back out of the pool's queue, which is what
+the API is for and what node's `uv_cancel` does. A program that starts a
+transform and aborts it in the next statement is then a race, and the two
+engines settle it differently every time: node completes the transform in eight
+runs of eight and this cancels it in eight of eight, warm pool or cold.
 
-`rolldown` ships no `.d.ts` for its binding package: napi-rs generated one into
-the wrapper, which is a different package. Finding it across that boundary is a
-resolution question, and the rule today is `<stem>.d.ts` or `index.d.ts` beside
-the loader.
+Neither is wrong by Node-API, which documents the outcome as best effort. What
+separates them is that `c.abort()` here is a handful of instructions and under
+V8 it is a spec-shaped event dispatch, so the pool thread wins there and the
+main thread wins here. Matching node would mean matching V8's latency, which is
+not a thing to build; what this can do is say so.
 
-`oxc-parser`'s `ParseResult.program` says `Program` and the binding answers the
-JSON its JavaScript wrapper parses, so the two disagree about that one member.
-That is oxc's shape rather than a gap here, and what a program gets is a
-run-time refusal naming the type rather than a wrong answer.
+### 5. Where the room for optimisation is now
 
-### 5. Where the room for optimisation is, measured
+Three of the five places measured before were taken, and two were built,
+measured and taken back out. What is left is smaller than what was.
 
-A call is 11.8 ns against node's 17.8 and a getter 13.2 against 36.7, so what
-follows is worth doing and none of it is urgent.
-
-- **`cell(i)` walks the block list.** The handle arena is a chain of 1,024-cell
-  blocks and every handle access walks it from the head, which is O(n) in the
-  depth of the scope. A vector of block pointers makes it two loads. This is
-  the one that would show on an addon answering a large array.
-- **A property is a linked list.** `prop_of` is a walk, so an object with many
-  fields costs O(n) per read and O(n²) to convert. `rspack`'s exports object
-  has around a hundred entries and is resolved once, so nothing measured here
-  notices; a `#[napi(object)]` with fifty fields would.
-- **A wrapper resolves its export on the first call**, which is a load, a
-  compare and a branch every call after. Resolving at registration instead
-  would need the emitter to know which exports the program reaches, which it
-  does: `napi_fns` is that set.
-- **A member read opens and closes a scope.** Two calls around one. Consecutive
-  reads off the same object could share one, which is a peephole over the MIR
-  rather than a change to the boundary.
-- **A `napi_value` is 24 bytes** since the byte tag needed a width beside the
-  payload. It was 16. Packing the tag and the ownership bit into one word would
-  put it back, and the arena is the only thing that holds these.
+- **Consecutive member reads still open a scope each.** Sharing one was built
+  and is worth 0.75 ns a pair. It also leaked 96 bytes of `oxc-parser`'s own
+  memory that one read alone did not. Holding an addon's handles open across a
+  second call into that addon changes when its objects are finalized, and the
+  mechanism is worth understanding before the peephole is tried again; the
+  comment on `lower::napi::scope_open` is where it is written down.
+- **A property is still a linked list.** Two ways of making the walk cheaper
+  were tried and both cost more than they saved on everything measured here: a
+  hash per key, and a first-byte guard before the `strcmp`. The keys are short
+  property names and the objects are small, so the compare was never the cost.
+  A different structure above some number of properties is the honest fix, and
+  nothing measured yet asks for one.
+- **A `napi_value` at sixteen bytes is a trade rather than a win.** A getter is
+  7 per cent faster than at twenty-four and an array 4.6, while a layout
+  crossing field by field is 7.5 per cent slower. Two of three, so sixteen; the
+  third is the property record either side of a size class and would want
+  measuring against the allocator rather than against this file.
+- **A wasm-shaped conversion for a large array.** Both sides walk an array a
+  slot at a time and the arena is a bump, so an addon answering ten thousand
+  nodes takes ten thousand cells before the first is read. A scope per element
+  would bound it.
 
 ## Where this stands against the brief that started it
 
 The brief asked what it would cost to load an unmodified published `.node`
 addon, and whether it was worth it. The answer was 30 functions and about the
-size of `node:ffi`. What it took was 70 functions written, 91 refusing by name,
-and about 1,100 lines across the loader, the checker and the emitter, which is
-roughly twice the estimate and in the same order.
+size of `node:ffi`. What it took was 112 functions written, 49 refusing by
+name, and about 1,900 lines across the loader, the checker and the emitter,
+which is nearly four times the estimate. The synchronous half alone came in at
+twice it; the rest is the asynchronous one, which the brief costed at nothing
+because it did not see the threadsafe function coming.
 
 Each of the reasons this compiler was well placed for it held:
 
 - The link is a build-time question and this is a build-time compiler. Loading
-  `swc` and transforming one file is 1.0 ms against node's 11.2, and the gap is
-  process startup that never happens.
+  `swc` and transforming one file is 1.0 ms against node's 12.9 and bun's 7.2,
+  and the gap is process startup that never happens.
 - A handle scope is a bump arena because there is no tracing collector to hold
   values against. The apparatus bun spends `napi_handle_scope.h` on does not
   exist here, and a mark and a walk replaced it.
 - The `.d.ts` is a generated table, and this compiler is built around a table
   that cannot disagree with what it describes. Every conversion is decided
   while compiling and none is decided at run time.
-- `node:ffi` had the parts that are shared, and the one it will lend next is
-  the thunk pool, for a function of the program's passed to an addon.
+- `node:ffi` had the parts that are shared, and the one it was expected to lend
+  turned out not to be needed: a Node-API function carries a `void *`, so a
+  function of the program's is one callback per signature rather than a pool of
+  thunks per closure.
 
 Against it, stated as plainly: this is a permanent dependency on an ABI this
 project does not control, whose surface is 161 functions and grows, and whose
@@ -593,6 +618,66 @@ thing holding that promise.
   in JavaScript and `napi_define_class` puts the prototype's members on the
   class value. Sharing that storage with the callback pointer overwrote the
   constructor with its own first method, and the fault landed inside the addon.
+- **`LOOP` is a property of a unit, not of a helper.** Every `ts_` name a
+  loop-owning unit defines is marked, and a program calling any of them drains
+  the loop at the end of `main`, which is the call that roots the poller and
+  the pool. One promise helper beside the conversions would have marked them
+  all: `benchmarks/napi/addon.ts` is 105 KB without the loop and 409 with, so
+  the asynchronous half is `runtime/napi_async.c` and a unit of its own.
+- **A `dyn-symbols` addon pulls in no archive member.** It resolves the whole
+  table with `dlsym` against the running image, so it has no undefined `napi_*`
+  for the linker to satisfy, and a unit nothing else named is a name that
+  answers "has not been loaded" the first time the addon asks. Twelve of the
+  twenty-two registrations reach `napi_create_threadsafe_function`, so
+  `--undefined=napi_create_threadsafe_function` anchors that unit into every
+  program with an addon. It costs 8 KB and no loop.
+- **A cached export handle must not be a cell in the arena.** The wrapper's own
+  scope closes at the end of the call and the cell is reused by the next one,
+  so `ts_napi_export` answers `&p->value`, which is the property's own storage
+  and outlives every scope.
+- **A handle onto an object has to say what the object is.** `ts_napi_handle`
+  wrote `TS_NV_OBJECT` whatever it was given, so an addon's array handed back
+  to it read as an object with no elements and an external as one with no
+  pointer. The tag is on the object, written where the object is made.
+- **`napi_wrap`'s optional reference is not the object.** It answered the
+  `TsNapiObj` where a `Ref` was expected, so `napi_delete_reference` released a
+  property list as a value and freed 104 bytes as 40. It is also node's *weak*
+  reference and has to stay weak, because the addon is told to delete it from
+  the finalizer and a count holding the object up is a finalizer that never
+  runs.
+- **A conversion out of a handle is owned.** `RValue::NapiFrom` sat in
+  `rc::owns_result`'s borrowing arm under a comment saying the opposite, so
+  every member read off an addon's object leaked what it built. Only a member
+  read goes through the MIR here; what a wrapper answers is a `Call` and was
+  never affected, which is why `addon.ts` never saw it and `oxc-parser` under
+  `--sanitize` did.
+- **An addon's promise is handled by the boundary, not by the program.** The
+  program awaits the promise this side made, so the addon's own rejection is
+  taken by `ts_napi_promise` and has to be marked as such: without it a
+  rejection a `try` did catch was also reported as one nobody handled.
+- **What napi-rs wants from an `AbortSignal` is `onabort`, not
+  `addEventListener`.** `napi-3.12.1`'s `task.rs` is where that is written:
+  `napi_remove_wrap` to find a stack it may already have left there,
+  `napi_wrap` to leave its own, and `signal.onabort = fn`. Reading the crate
+  took ten minutes and guessing took an afternoon.
+- **`napi_unwrap` has to fail where nothing was wrapped.** It answered
+  `napi_ok` with a null pointer, and napi-rs takes an `ok` as permission to
+  `Box::from_raw` what came back. It also has to be the addon's own pointer:
+  the `AbortSignal` shim first kept its state in the same field and napi-rs
+  read that as its stack, which faulted inside the addon either way.
+- **The object an addon is handed for a signal belongs to the signal.** Made in
+  a wrapper's scope it dies with the call, and the addon's `onabort` and its
+  wrapped state go with it before the abort they were waiting for.
+  `tsi_signal_set_view` is where it lives instead, and one signal has one.
+- **A class inside a `Promise` is still a class until `addon_ty` says
+  otherwise.** That function rewrites what an addon declared into
+  `Ty::Addon`, and it walked an optional and an array and not a promise, so
+  `oxc.parse` answering `Promise<ParseResult>` was refused for a type the
+  synchronous half carries.
+- **Making a walk cheaper can cost more than the walk.** A hash per property
+  key and a first-byte guard before the `strcmp` were both tried on
+  `prop_of`, and both were slower on every case measured: the keys are short
+  and the objects small, so the compare was never where the time went.
 - **The two ends of the curve are different questions.** On a 9 byte parse the
   boundary is what separates 764 ns from node's 1040; on a 4000 byte parse the
   same difference is inside the noise around 20 microseconds. A benchmark that
@@ -600,7 +685,7 @@ thing holding that promise.
 
 ---
 
-## What actually blocks the remaining two, and it is not Node-API
+## What a large published `.d.ts` costs, and it is not Node-API
 
 `rspack` ships a 3,454 line generated `.d.ts` and a program that imports one
 export of it gets four errors from the other 3,450: `any`, a computed property
@@ -630,27 +715,27 @@ supported, and it is a change to when the checker resolves rather than to what
 it can resolve. It is worth measuring before it is designed: nothing here has
 established what fraction of a real package's declarations a program reaches.
 
-`rolldown` is a different miss and a smaller one: its binding package ships no
-`.d.ts` at all, so there is nothing to read. Its wrapper package has one, and
-finding a declaration file across a package boundary is a resolution question
-this does not answer yet. Today the rule is `<stem>.d.ts` or `index.d.ts`
-beside the addon, and anything else is refused naming both paths it tried.
-
----
-
 ## How to know it worked
 
-- `./benchmarks/napi/verify.sh` is the gate: `addon.ts` against node's own
-  answer under `--release`, `--rc-check` and `--sanitize`, plus the two
-  refusals. It builds the addon with plain clang and needs node's headers.
+- `./benchmarks/napi/verify.sh` is the gate: fifteen lines, all of which have
+  to say `ok`. `addon.ts` against node's own answer under `--release`,
+  `--rc-check` and `--sanitize`; `swc`, `oxc` and `rspack` as whole programs
+  under the first two; three refusals and the family lookup. Not the third for
+  those: LeakSanitizer over a published addon reports the addon's own
+  allocations, and `oxc-parser` leaks between two and seventeen objects of its
+  own depending on the run. It builds the addon
+  with plain clang and needs node's headers. A `skip` means the package is not
+  in the bun cache on this machine and is not a failure.
 - `./benchmarks/napi/run.sh` prints 5, which is the C harness rather than the
   compiler.
 - `./benchmarks/napi/run.sh <addon>` registers every addon in the table above
   and dumps an export tree that matches the package's own `.d.ts`.
 - `--census` reproduces 230, 169, 84, 85 and 8.
 
-`just abi` holds the helper table against `runtime/napi.c`; the 91 refusals and
-the `napi_*` surface are outside it by name, and the addon is what holds those
-instead. `just rc` and `just sanitize` are the ones that matter here, and both
-have already caught something: a handle owns a count, a scope releases a run of
-them, and neither is a question `cargo build` has an opinion about.
+`just abi` holds the helper table against the two runtime units; the 49
+refusals and the `napi_*` surface are outside it by name, and the addon is what
+holds those instead. `just rc` and `just sanitize` are the ones that matter
+here, and running the published programs under `--rc-check` rather than under
+`--release` alone is what found the two counting bugs above: a handle owns a
+count, a scope releases a run of them, and neither is a question `cargo build`
+has an opinion about.

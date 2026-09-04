@@ -64,6 +64,13 @@ TsBigInt *ts_bigint_from_i64(int64_t v);
 TsBigInt *ts_bigint_from_u64(int64_t v);
 // `BigInt(x)`, which refuses a number that is not an integer.
 TsBigInt *ts_bigint_from_f64(double v);
+// The Node-API pair, which states a magnitude as 64-bit words and the sign
+// beside them. `runtime/napi.c` is the only caller and the conversion is here
+// because the limbs are.
+TsBigInt *tsi_bigint_from_words(int32_t negative, int64_t nwords,
+                                const uint64_t *words);
+void tsi_bigint_words(const TsBigInt *b, int32_t *negative, int64_t *nwords,
+                      uint64_t *out);
 TsString *ts_bigint_to_str(TsBigInt *b);
 TsString *ts_bigint_inspect(TsBigInt *b);
 double ts_bigint_to_f64(TsBigInt *b);

@@ -216,7 +216,8 @@ bash runtime/probes/readiness.sh >/tmp/probe 2>&1 \
 # new test out of the Linux half without anything saying so.
 for t in poll pool utf8 encoding; do
   if clang $STD -O2 -DTS_STATS -DTS_RC_CHECK $W -Iruntime $INC \
-     "runtime/tests/${t}_test.c" $UNITS $VOBJ -lm -lstdc++ -o "/tmp/$t" 2>/tmp/te; then
+     "runtime/tests/${t}_test.c" $UNITS $VOBJ -lm -lstdc++ \
+     -licui18n -licuuc -licudata -o "/tmp/$t" 2>/tmp/te; then
     "/tmp/$t" >/tmp/to 2>&1 && echo "ok    the $t tests" \
       || { echo "FAIL  the $t tests"; cat /tmp/to; fail=1; }
   else
@@ -231,7 +232,8 @@ cp *.ll /work/; cd /work
 for c in $cases; do
   if ! clang -O3 $STD -Wno-override-module -fexceptions -fno-math-errno -flto \
        $INC \
-       "$c.ll" $UNITS $VOBJ -lm -lstdc++ -o "/tmp/$c" 2>/tmp/le; then
+       "$c.ll" $UNITS $VOBJ -lm -lstdc++ \
+       -licui18n -licuuc -licudata -o "/tmp/$c" 2>/tmp/le; then
     echo "FAIL  $c did not link"; head -3 /tmp/le; fail=1; continue
   fi
   "/tmp/$c" > "/tmp/$c.out" 2>&1

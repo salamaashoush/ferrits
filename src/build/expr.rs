@@ -275,6 +275,21 @@ impl<'a> Builder<'a> {
                         } else {
                             (o, t, r)
                         };
+                        // To what the generator declares it hands over, the
+                        // way a `return` goes to `body.ret`. Without it a
+                        // `yield "a"` in a `Generator<string | Uint8Array>`
+                        // handed the pointer over untagged, and the low three
+                        // bits a sum keeps its member in read back as the
+                        // wrong one.
+                        let (o, t, r) = match self.body.yields.clone() {
+                            Some(w) => {
+                                let (rv, t, r) =
+                                    self.convert(RValue::Use(o), t, r, &w, Repr::F64);
+                                let o = self.materialise(rv, t.clone(), r);
+                                (o, t, r)
+                            }
+                            None => (o, t, r),
+                        };
                         self.coerce(o, t, r, Repr::F64)
                     }
                     None => Operand::Const(Const::Undef),

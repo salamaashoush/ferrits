@@ -49,6 +49,11 @@ pub struct Body {
     /// The body is a generator: it suspends at `yield` and is driven by
     /// `next()` rather than by the scheduler.
     pub is_generator: bool,
+    /// What a generator declares it hands over, which is not `ret`: a
+    /// generator returns nothing and yields many times. A `yield` converts to
+    /// it the way a `return` converts to `ret`, so `yield "a"` in a
+    /// `Generator<string | Uint8Array>` arrives tagged as the member it is.
+    pub yields: Option<Ty>,
     /// Set for a method; `this` is then `locals[0]`.
     pub self_class: Option<String>,
     /// Set for a lifted lambda: the environment is `locals[0]` and holds the
@@ -83,6 +88,7 @@ impl Body {
             ret,
             is_async: false,
             is_generator: false,
+            yields: None,
             self_class: None,
             env_shape: None,
             coroutine: None,
@@ -102,6 +108,7 @@ impl Body {
             borrows: None,
             on_stack: false,
             borrowed: false,
+            nonnull_elems: false,
             cell: false,
         });
         id
@@ -121,6 +128,7 @@ impl Body {
             borrows: None,
             on_stack: false,
             borrowed: false,
+            nonnull_elems: false,
             cell: false,
         });
         id
@@ -757,6 +765,11 @@ pub struct LocalDecl {
     /// the whole call, so the callee needs none of its own: no increment on
     /// entry and no release at the last read.
     pub borrowed: bool,
+    /// The array this local names holds no null element and cannot come to,
+    /// which makes an element load out of it `!nonnull` and the test `a[i]!`
+    /// compiles to fold. Only `rc::apply_frozen_facts` sets it, and only for a
+    /// module-level binding whose contents the whole program cannot change.
+    pub nonnull_elems: bool,
     /// The local holds a heap cell: a variable a closure captured and something
     /// assigns to, so the frame and every closure share one location. `boxed`
     /// alone does not say this, because a slot a runtime helper handed back is
@@ -936,6 +949,19 @@ pub enum Const {
     /// in a loop was parsed on every iteration, which is an allocation and a
     /// free per digit.
     BigIntSlot(u32),
+    /// Where a formatter built from constants is kept, by the index of the
+    /// string its locale and skeleton interned to.
+    ///
+    /// The same idea as `BigIntSlot` one line up and for the same reason. A
+    /// `new Intl.NumberFormat("de-DE")` in a loop was an ICU open and close on
+    /// every iteration, which is 6.9 microseconds against 0.2 to format with
+    /// the result; the slot makes "built once" true for the program rather
+    /// than for the expression. Two call sites written the same way share it,
+    /// interning having already made the key one string.
+    ///
+    /// Only a locale the compiler can see is cached. A tag read out of a
+    /// request header passes no slot and is opened per call.
+    IntlSlot(u32),
     /// The size of a coroutine frame. Not a number when the spawner is built:
     /// the frame grows a slot per local that turns out to live across an
     /// `await`, and that is only known once `coro.rs` has split the body.
@@ -1536,6 +1562,7 @@ impl std::fmt::Display for Const {
             Const::ElemOps(t) => write!(f, "@eops({t})"),
             Const::AnyOps(t) => write!(f, "@anyops({t})"),
             Const::BigIntSlot(i) => write!(f, "@bigint#{i}"),
+            Const::IntlSlot(i) => write!(f, "@intl#{i}"),
             Const::FrameSize(i) => write!(f, "sizeof(frame {i})"),
         }
     }

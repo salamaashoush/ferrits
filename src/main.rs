@@ -439,6 +439,7 @@ fn main() {
                 }
                 let slots = rc::Slots::new(&analysis, &b.envs, &frames, &b.global_types(), &all);
                 for body in &mut all {
+                    rc::apply_frozen_facts(body, &slots);
                     rc::insert(body, &slots);
                     rc::finish_unwind_edges(body);
                 }
@@ -593,6 +594,12 @@ fn main() {
         // program with no `ts_gfx_` call in it therefore links exactly what it
         // did before this existed.
         .args(gl_libraries(&ir))
+        // ICU, for a program that reached `Intl`. Asked for by what the module
+        // emitted rather than by what it imported, as the display libraries
+        // above are: a program with no `ts_intl_` call in it links none of it,
+        // and `runtime/intl.c` is a translation unit of its own so the archive
+        // member is not taken either.
+        .args(icu_libraries(&ir, sanitize))
         // `ada` is the only thing left asking for this, and it asks for the
         // whole standard library rather than a corner of it: it is C++ and it
         // builds `std::string`. A program that never mentions a URL reaches no
@@ -1689,7 +1696,7 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-const RUNTIME_UNITS: [&str; 72] = [
+const RUNTIME_UNITS: [&str; 73] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
@@ -1721,6 +1728,12 @@ const RUNTIME_UNITS: [&str; 72] = [
     // addon that imports a symbol rather than resolving it with `dlsym` does
     // not link without one, and `swc` imports 45 while calling 6.
     "napi.c", "napi_todo.c",
+    // Node-API's asynchronous half, which is a unit of its own for one reason:
+    // `LOOP` is a property of the unit rather than of the helper, so a promise
+    // helper in `napi.c` would mark every conversion beside it and any program
+    // calling an addon would drain the loop. That is 105 KB against 409 on
+    // `benchmarks/napi/addon.ts`.
+    "napi_async.c",
     // `node:stream`'s own shape over the web streams, and the file that feeds
     // one. Its own unit because neither half belongs to the other two:
     // `stream.c` is the Streams Standard and knows nothing of listeners, and
@@ -2494,7 +2507,41 @@ fn napi_link(graph: &loader::Graph<'_>) -> Vec<String> {
     }
     out.push("-Wl,--export-dynamic-symbol=napi_*".to_string());
     out.push("-Wl,--export-dynamic-symbol=node_api_*".to_string());
+    // And `napi_async.c`, whether or not the program awaits anything. An
+    // archive member is taken only for a symbol already undefined, and a
+    // `dyn-symbols` addon has no undefined `napi_*` at all: it resolves the
+    // table with `dlsym` against the running image, so a unit nothing pulled
+    // in is a name that answers "has not been loaded" the first time the addon
+    // asks. Registration reaches `napi_create_threadsafe_function` in 12 of the
+    // 22 addons here, so this is not a corner. It costs 8 KB and no loop: what
+    // starts the loop is `ts_run_loop`, and whether that is called is
+    // `drains_loop`'s question rather than the linker's.
+    out.push("-Wl,--undefined=napi_create_threadsafe_function".to_string());
     out
+}
+
+/// What `Intl` links, which is the same ICU4C node bundles.
+///
+/// The version has to be node's for the output to be node's, and this build
+/// takes the machine's: ICU 78.3 here against node 26.8.1's ICU 78.3. That is
+/// a coincidence of an up-to-date box rather than a rule, and it is why the
+/// library is to be vendored rather than found. `NEXT-ICU.md` carries it.
+fn icu_libraries(ir: &str, sanitize: bool) -> Vec<String> {
+    // The counting tables pull `intl.o` in as surely as a call does, and a
+    // program that names one of the three types without ever formatting emits
+    // the table and not the call. The TUI golden build is where that showed
+    // up: `ts_elem_plural_rules_drop` with no `ts_intl_` anywhere in the
+    // module, and the linker blamed the archive.
+    // Under the sanitisers dead stripping is off, so the archive is taken
+    // whole and `intl.o` arrives whether the program reached it or not. That
+    // is what the TUI golden build found: `ts_elem_plural_rules_drop` undefined
+    // in a scene with no `Intl` in it at all.
+    let reaches = ["@ts_intl_", "@ts_elem_number_format", "@ts_elem_list_format",
+                   "@ts_elem_plural_rules"];
+    if !sanitize && !reaches.iter().any(|n| ir.contains(n)) {
+        return Vec::new();
+    }
+    ["-licui18n", "-licuuc", "-licudata"].iter().map(|s| (*s).to_string()).collect()
 }
 
 fn gl_libraries(ir: &str) -> Vec<String> {
@@ -2669,6 +2716,10 @@ fn build_via_mir(
         // Before counting, so a call that turns out to be direct is one the
         // release pass sees as direct too.
         let direct = devirt::run(body);
+        // The same order and for the same reason: a bounds check this folds
+        // away takes an arm with it, and the counting pass reads the graph
+        // that is left rather than one with a branch nothing reaches.
+        rc::apply_frozen_facts(body, &slots);
         let r = rc::insert(body, &slots);
         // Which unwind edges earned a landing pad is only answerable once the
         // releases are placed, so it is decided here rather than in the

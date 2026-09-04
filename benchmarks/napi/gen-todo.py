@@ -37,7 +37,11 @@ decl = re.compile(
     r"NAPI_CDECL\s+(?P<name>(?:napi|node_api)_[a-z0-9_]+)\s*\((?P<args>[^;]*?)\)\s*;",
     re.S,
 )
-built_src = open(os.path.join(root, "runtime", "napi.c")).read()
+# Both units on this side of the boundary. `napi_async.c` is the asynchronous
+# half and separate only so that a program linking an addon for its synchronous
+# exports does not link the loop; for this file the two are one surface.
+built_src = "".join(open(os.path.join(root, "runtime", u)).read()
+                    for u in ("napi.c", "napi_async.c"))
 built = set(re.findall(r"^napi_status ((?:napi|node_api)_\w+)\(", built_src, re.M))
 built |= set(re.findall(r"^void ((?:napi|node_api)_\w+)\(", built_src, re.M))
 

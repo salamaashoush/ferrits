@@ -550,6 +550,7 @@ impl<'a> Builder<'a> {
         self.body = Body::new(format!("{name}.body"), (sig.ret.clone(), sig.ret_repr));
         self.body.is_async = sig.is_async;
         self.body.is_generator = sig.is_generator;
+        self.body.yields = sig.is_generator.then(|| sig.yields.clone());
         self.body.self_class = self_class.map(|c| c.to_string());
         self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
         self.vars.clear();

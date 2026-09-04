@@ -79,6 +79,16 @@ typedef enum {
   napi_cannot_run_js,
 } napi_status;
 
+typedef enum {
+  napi_tsfn_release,
+  napi_tsfn_abort,
+} napi_threadsafe_function_release_mode;
+
+typedef enum {
+  napi_tsfn_nonblocking,
+  napi_tsfn_blocking,
+} napi_threadsafe_function_call_mode;
+
 typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
 typedef void (*napi_finalize)(napi_env, void *data, void *hint);
 typedef napi_value (*napi_addon_register_func)(napi_env, napi_value);
@@ -88,6 +98,12 @@ typedef void (*node_api_noenv_finalize)(void *data, void *hint);
 typedef void (*napi_async_execute_callback)(napi_env, void *data);
 typedef void (*napi_async_complete_callback)(napi_env, napi_status, void *data);
 typedef void (*napi_async_cleanup_hook)(napi_async_cleanup_hook_handle, void *);
+// What the loop runs for one call through a threadsafe function, on the loop's
+// own thread. `js_callback` is the function the addon registered and `data` is
+// what the calling thread handed over.
+typedef void (*napi_threadsafe_function_call_js)(napi_env env,
+                                                 napi_value js_callback,
+                                                 void *context, void *data);
 
 typedef struct {
   const char *utf8name;
@@ -201,15 +217,33 @@ enum {
   // so bytes cross this boundary without being copied in either direction.
   // Which of the three, and at what width, is `aux`.
   TS_NV_BYTES,
+  // A `Date`, which is the milliseconds in `num` and nothing counted: what a
+  // program holds is a `TsDate` and what crosses is the one number inside it.
+  TS_NV_DATE,
+  // A `bigint`, whose payload is a counted `TsBigInt`. Node-API states a
+  // magnitude as 64-bit words and this holds 32-bit limbs, so the conversion
+  // is in `bigint.c` where the limbs are.
+  TS_NV_BIGINT,
 };
 
 typedef struct TsNapiProp TsNapiProp;
 
+typedef struct Ref Ref;
+
 typedef struct TsNapiVal {
-  int32_t tag;
+  // Narrow, and that is the whole of what makes this sixteen bytes rather than
+  // twenty-four: three `int32_t` and a union aligned to eight is twelve bytes,
+  // four of padding and eight of payload. A tag is one of thirteen and `owns`
+  // is a bit, so neither needs a word.
+  //
+  // Measured both ways, and it is a trade rather than a win: a getter is 7 per
+  // cent faster at sixteen bytes and an array 4.6, while a layout crossing
+  // field by field is 7.5 per cent slower, which is the property record either
+  // side of a size class. Two of three and the arena is smaller, so sixteen.
+  int16_t tag;
   // Whether the payload is this scope's to release. A singleton and a value
   // read back out of an object are not.
-  int32_t owns;
+  int16_t owns;
   // Which shape of bytes, for `TS_NV_BYTES`: one of `napi_typedarray_type`,
   // or one of the two below. Nothing else reads it.
   int32_t aux;
@@ -222,6 +256,21 @@ typedef struct TsNapiVal {
   };
 } TsNapiVal;
 
+// What an addon holds a value by across scopes, which is a count and nothing
+// else: there is no collector here, so what a reference buys is that the value
+// outlives the scope it was made in.
+//
+// Except the one `napi_wrap` answers, which is node's weak reference. It stays
+// weak because the addon is told to delete it from the finalizer, and a count
+// holding the object up is a finalizer that never runs; it names its object
+// without one and the object names it back, so whichever goes first blanks the
+// other.
+struct Ref {
+  TsNapiVal v;
+  uint32_t count;
+  int32_t weak;
+};
+
 // An object on the addon's side of the boundary, which is a property list and
 // not one of this compiler's layouts.
 //
@@ -233,6 +282,13 @@ typedef struct TsNapiVal {
 typedef struct TsNapiObj {
   int32_t rc;
   int32_t kind;
+  // Which `TS_NV_*` a handle onto this object should carry.
+  //
+  // On the object rather than only on the handle, because a program holds the
+  // object across scopes and hands it back: `ts_napi_handle` used to write
+  // `TS_NV_OBJECT` whatever it was, so an addon's array came back with no
+  // elements and an external with no pointer.
+  int32_t tag;
   TsNapiProp *props;
   // An array's slots, which are a vector rather than more properties. An
   // addon reads an array back a slot at a time and so does the conversion the
@@ -246,11 +302,41 @@ typedef struct TsNapiObj {
   // constructor.
   napi_callback cb;
   void *cb_data;
+  // What only some objects have, behind one pointer rather than beside the
+  // rest: a wrap, an external's finalizer, a promise, a closure to let go of,
+  // a weak reference. Seven fields no ordinary object uses, and an ordinary
+  // object is what a conversion allocates one of per crossing.
+  struct TsNapiExtra *extra;
+} TsNapiObj;
+
+// The rare half of an object, allocated where one of these is first written.
+typedef struct TsNapiExtra {
+  // How to let go of `cb_data`, where it is a closure the program handed the
+  // addon rather than a pointer the addon owns. Null for an addon's own
+  // function, which is every one it made itself.
+  void (*cb_drop)(void *);
   // What `napi_wrap` attached, and the finalizer owed for it.
   void *wrapped;
   napi_finalize wrap_finalize;
   void *wrap_hint;
-} TsNapiObj;
+  // What the asynchronous half attached: the promise behind
+  // `napi_create_promise`, and how to let go of it.
+  //
+  // A pair of pointers rather than a tag of its own, so that releasing one
+  // names no symbol of the scheduler's from `napi.c`. `napi_async.c` writes
+  // both fields and that file only calls through them.
+  void *async;
+  void (*async_drop)(void *);
+  // The one weak reference an object can have, which is what `napi_wrap`
+  // optionally answers. Weak because the addon is told to delete it from the
+  // finalizer, and a reference holding the object up is a finalizer that never
+  // runs. Cleared from both ends: the object clears it on its way out, and
+  // deleting it clears the object's pointer back.
+  struct Ref *weak;
+} TsNapiExtra;
+
+// The rare half, made where it is not there yet.
+TsNapiExtra *tsi_napi_extra(TsNapiObj *o);
 
 struct TsNapiProp {
   char *key;
@@ -259,6 +345,11 @@ struct TsNapiProp {
   void *data;
   TsNapiProp *next;
 };
+
+// A handle and the cell it names, which are the same pointer. Both units on
+// this side of the boundary spell the cast this way.
+#define V(h) ((TsNapiVal *)(h))
+#define H(v) ((napi_value)(v))
 
 // The scope a wrapper opens around one call, which is a mark into the handle
 // arena. Closing it releases every handle taken since, in one walk.
@@ -285,6 +376,12 @@ void *ts_napi_from_number(double v);
 void *ts_napi_from_bool(int32_t v);
 void *ts_napi_from_string(void *s);
 void *ts_napi_undefined(void);
+// `null`, which is the other value that is not there and a member a union can
+// name in its own right.
+void *ts_napi_null(void);
+// A value the addon answered that is none of the types a union names. There
+// is no member to build, so this refuses and says what arrived.
+[[noreturn]] void ts_napi_no_member(void *h, int64_t mark);
 double ts_napi_to_number(void *h, int64_t mark);
 int32_t ts_napi_to_bool(void *h, int64_t mark);
 void *ts_napi_to_string(void *h, int64_t mark);
@@ -331,9 +428,104 @@ void ts_napi_obj_drop(void *obj);
 // and what it answers was allocated here in the first place.
 void *ts_napi_from_bytes(void *arr, int32_t kind);
 void *ts_napi_to_bytes(void *h, int32_t kind, int64_t mark);
+// A function of the program's, as one the addon can call.
+//
+// `thunk` is a `napi_callback` the emitter wrote for this signature, which is
+// where the conversions live, and `closure` is what it calls. Node-API's own
+// function carries a `void *` for exactly this, so what `node:ffi` needed a
+// pool of thunks for is one function here and the data beside it.
+//
+// The closure is held by a count for as long as the addon may call it, which
+// is as long as the handle's object lives: `ops` is how it is let go of.
+void *ts_napi_from_fn(void *thunk, void *closure, const void *ops);
+// What such a thunk reads back out of the call: the closure it was made with,
+// and one argument, which is `undefined` past the end the way node's is.
+void *ts_napi_cb_data(void *info);
+void *ts_napi_cb_arg(void *info, int64_t at);
+// A `Date` and a `bigint`, each of which has a type on this side already. A
+// date crosses as the milliseconds it holds, which is what node's own
+// `napi_create_date` takes; a bigint crosses by its count, the value being the
+// same object on both sides.
+void *ts_napi_from_date(void *d);
+void *ts_napi_to_date(void *h, int64_t mark);
+void *ts_napi_from_bigint(void *b);
+void *ts_napi_to_bigint(void *h, int64_t mark);
+
+// A record, `{ [k: string]: T }`, which is a `Map<string, T>` here and an
+// object with those keys there. The conversion is a loop the compiler emits,
+// exactly as an array's is, and these are the two ends it walks.
+void ts_napi_set_of(void *obj, void *key, void *value);
+double ts_napi_props(void *h, int64_t mark);
+void *ts_napi_prop_key(void *h, int64_t at, int64_t mark);
+void *ts_napi_prop_at(void *h, int64_t at, int64_t mark);
+// The map's own end of the same walk. By index because the table keeps
+// tombstones, so a dead slot answers no key and the emitted loop skips it.
+int64_t ts_napi_dict_len(void *map);
+void *ts_napi_dict_key(void *map, int64_t at);
+void *ts_napi_dict_val(void *map, int64_t at);
+
 // A class the addon defined, constructed: `new C(...)`.
 void *ts_napi_construct(void *cls, int64_t argc, void **argv, int64_t mark);
 // What a handle is, as this compiler's `typeof` would answer it.
 int32_t ts_napi_typeof(void *h);
+
+// ------------------------------------------------- the asynchronous half
+
+// `runtime/napi_async.c` is a unit of its own because `LOOP` is a property of
+// a unit and not of a helper: every `ts_` name a loop-owning unit defines is
+// marked, and a program calling any of them drains the loop at the end of
+// `main`, which roots the poller, the pool and every surface over them. A
+// program that links an addon and awaits nothing is 105 KB and one that awaits
+// its promise is 409, so the split is what lets the first not pay. The value
+// model stays here, the promise goes there, and these are the pieces of the
+// first the second reaches across for.
+TsNapiVal *tsi_napi_fresh(void);
+TsNapiObj *tsi_napi_obj_new(void);
+void tsi_napi_retain_into(TsNapiVal *dst, const TsNapiVal *src);
+void tsi_napi_release(TsNapiVal *v);
+// The message an addon's error carries, which is what a rejection out of this
+// boundary is built from and what a throw out of it already was.
+void tsi_napi_message(const TsNapiVal *v, char *out, size_t room);
+// A refusal of this side's own: closes the scope first, because the throw is
+// `_Unwind_RaiseException` and the wrapper's own close is on the path it no
+// longer takes.
+[[noreturn]] void tsi_napi_fail(int64_t mark, const char *msg);
+// A `TsNapiVal` on the heap, counted, which is what a promise carries between
+// the addon settling it and the conversion reading it. The handle it was made
+// from lives in a scope and the settle can be a turn of the loop later.
+typedef struct TsNapiHeld {
+  int32_t rc;
+  int32_t kind;
+  TsNapiVal v;
+} TsNapiHeld;
+// One accessor or one method on an object, which is what a shim built on this
+// side needs and `ts_napi_set` cannot say: a value carries no getter and no
+// callback. The same two fields `napi_define_properties` writes, without the
+// descriptor array a caller on this side has no reason to build.
+void tsi_napi_member(void *obj, const char *name, napi_callback getter,
+                     napi_callback method, void *data);
+TsNapiHeld *tsi_napi_hold(const TsNapiVal *src);
+void tsi_napi_held_dup(TsNapiHeld *h);
+void tsi_napi_held_drop(TsNapiHeld *h);
+
+// An `AbortSignal` the addon can watch.
+//
+// Built rather than converted: there is no `napi_value` for one to convert
+// from, because what a program holds is a `TsSignal` and what napi-rs reads
+// off a signal is `aborted` and `addEventListener`. So this makes an object
+// carrying the program's own signal with those on it.
+void *ts_napi_from_signal(void *sig);
+
+// The addon's promise, as the one the program holds.
+//
+// Two promises rather than one. What the addon settles with is a handle and
+// what the program awaits is whatever its declaration said, so the conversion
+// between them is the walk the compiler emitted and it can only run once the
+// addon has settled: the inner promise carries the handle, this answers the
+// outer, and the continuation between them is where the conversion goes.
+//
+// `conv` is that walk, entered in a scope of its own, and `ops` count what it
+// answers.
+void *ts_napi_promise(void *h, void *conv, const void *ops, int64_t mark);
 
 #endif

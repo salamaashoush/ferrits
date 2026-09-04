@@ -21,6 +21,8 @@
 // The arithmetic is Howard Hinnant's `days_from_civil`, which is exact for
 // every year the specification admits and needs no table at all.
 #include "except.h"
+#include "date.h"
+
 #include "rt.h"
 #include "text.h"
 
@@ -55,7 +57,7 @@ typedef struct TsBreak {
   int8_t mon, day, hour, min, sec, wday;
 } TsBreak;
 
-typedef struct TsDate {
+struct TsDate {
   int32_t rc;
   int32_t kind;
   double ms;
@@ -64,7 +66,7 @@ typedef struct TsDate {
   // both gets both, and one that asks for neither pays for neither.
   TsBreak part[2];
   int8_t have[2];
-} TsDate;
+};
 
 // The specification's `TimeClip`: outside this the instant is not a date at
 // all, and every operation on it answers NaN.

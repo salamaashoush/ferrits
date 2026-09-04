@@ -61,11 +61,15 @@ static int pool_start(void) {
   return 1;
 }
 
+int tsi_pool_arm(TsQueue *q) {
+  if (q->ready) return 1;
+  if (pthread_mutex_init(&q->lock, NULL) != 0) return 0;
+  q->ready = 1;
+  return 1;
+}
+
 int tsi_pool_submit(TsQueue *q, TsWork *w) {
-  if (!q->ready) {
-    if (pthread_mutex_init(&q->lock, NULL) != 0) return 0;
-    q->ready = 1;
-  }
+  if (!tsi_pool_arm(q)) return 0;
   pthread_mutex_lock(&pool_lock);
   if (!pool_start()) {
     pthread_mutex_unlock(&pool_lock);
@@ -90,6 +94,25 @@ int tsi_pool_submit(TsQueue *q, TsWork *w) {
   return 1;
 }
 
+void tsi_pool_post(TsQueue *q, TsWork *w) {
+  pthread_mutex_lock(&q->lock);
+  // In flight from here, exactly as a submit counts it: what takes it back out
+  // is the same `tsi_pool_take` the pool's own completions go through.
+  q->outstanding++;
+  w->next = NULL;
+  if (q->tail) q->tail->next = w;
+  else q->head = w;
+  q->tail = w;
+  pthread_mutex_unlock(&q->lock);
+  tsi_poll_wake(q->wake);
+}
+
+void tsi_pool_hold(TsQueue *q, int64_t delta) {
+  pthread_mutex_lock(&q->lock);
+  q->outstanding += delta;
+  pthread_mutex_unlock(&q->lock);
+}
+
 TsWork *tsi_pool_steal(TsQueue *q) {
   if (!q->ready) return NULL;
   pthread_mutex_lock(&pool_lock);
@@ -111,6 +134,31 @@ TsWork *tsi_pool_steal(TsQueue *q) {
   q->outstanding--;
   pthread_mutex_unlock(&q->lock);
   return w;
+}
+
+int tsi_pool_withdraw(TsQueue *q, TsWork *w) {
+  if (!q->ready) return 0;
+  pthread_mutex_lock(&pool_lock);
+  TsWork **at = &pool_head;
+  TsWork *prev = NULL;
+  while (*at && *at != w) {
+    prev = *at;
+    at = &(*at)->next;
+  }
+  if (!*at) {
+    pthread_mutex_unlock(&pool_lock);
+    return 0;
+  }
+  *at = w->next;
+  if (pool_tail == w) pool_tail = prev;
+  pthread_mutex_unlock(&pool_lock);
+  w->next = NULL;
+  // Out of flight here, exactly as `tsi_pool_steal` takes it out: the
+  // completion this work gets is the caller's own and never reaches the queue.
+  pthread_mutex_lock(&q->lock);
+  q->outstanding--;
+  pthread_mutex_unlock(&q->lock);
+  return 1;
 }
 
 TsWork *tsi_pool_take(TsQueue *q) {

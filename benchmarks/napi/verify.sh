@@ -49,14 +49,54 @@ else
   exit 1
 fi
 
-printf 'export declare function later(x: number): Promise<number>\n' > "$work/async.d.ts"
-cp "$work/addon.node" "$work/async.node"
-printf 'import { later } from "./async.node";\nconsole.log(later(1));\n' > "$work/async.ts"
-if ./target/release/tsllvm check "$work/async.ts" 2>&1 | grep -q "what crosses this boundary"; then
+# `unknown` rather than something on the way to being built: it is the one
+# type this boundary refuses by design rather than by arrears, because
+# `Ty::Unknown` is six shapes and a `napi_value` is every value there is.
+printf 'export declare function odd(x: unknown): number\n' > "$work/odd.d.ts"
+cp "$work/addon.node" "$work/odd.node"
+printf 'import { odd } from "./odd.node";\nconsole.log(odd(1));\n' > "$work/odd.ts"
+if ./target/release/tsllvm check "$work/odd.ts" 2>&1 | grep -q "what crosses this boundary"; then
   echo "ok    a signature this boundary cannot carry is refused at the import"
 else
   echo "FAIL  an uncarryable signature was not refused"
   exit 1
+fi
+
+# The same one turn of the loop later: a promise carries exactly what a value
+# does, so what it settles with is checked at the import too.
+printf 'export declare function later(x: number): Promise<unknown>\n' > "$work/async.d.ts"
+cp "$work/addon.node" "$work/async.node"
+printf 'import { later } from "./async.node";\nconsole.log(await later(1));\n' > "$work/async.ts"
+if ./target/release/tsllvm check "$work/async.ts" 2>&1 | grep -q "answers \`Promise<unknown>\`"; then
+  echo "ok    a promise of something this boundary cannot carry is refused too"
+else
+  echo "FAIL  an uncarryable promise was not refused"
+  exit 1
+fi
+
+# The declarations one package away. napi-rs publishes the binary alone in a
+# platform package and generates the `.d.ts` into the family beside the
+# loader, so a `.node` named by its own path has nothing next to it and its
+# surface is in `@swc/core`.
+cache=${BUN_INSTALL_CACHE:-$HOME/.cache/.bun/install/cache}
+fam=$work/family
+mkdir -p "$fam/node_modules/@swc"
+famok=1
+for p in "@swc/core" "@swc/core-linux-x64-gnu"; do
+  src=$(ls -d "$cache/$p"@*/ 2>/dev/null | head -1)
+  [ -n "$src" ] || famok=0
+  [ -n "$src" ] && cp -r "$src." "$fam/node_modules/$p"
+done
+if [ "$famok" = 1 ]; then
+  printf 'import { getTargetTriple } from "@swc/core-linux-x64-gnu/swc.linux-x64-gnu.node";\nconsole.log(getTargetTriple());\n' > "$fam/p.ts"
+  if ./target/release/tsllvm --release "$fam/p.ts" -o "$fam/exe" > "$fam/err" 2>&1 \
+     && [ "$("$fam/exe")" = "$(uname -m)-unknown-linux-gnu" ]; then
+    echo "ok    an addon in a platform package finds its family's declarations"
+  else
+    echo "FAIL  the family's declarations were not found"; sed -n 1,3p "$fam/err"; exit 1
+  fi
+else
+  echo "skip  the family's declarations (@swc/core not on this machine)"
 fi
 
 # And two published addons, unmodified, where this machine has them. Skipped
@@ -93,7 +133,6 @@ published() {
   fi
 }
 
-cache=${BUN_INSTALL_CACHE:-$HOME/.cache/.bun/install/cache}
 # `oxc-parser`'s declarations import `@oxc-project/types` for the AST, which is
 # a package of its own.
 types=$(ls -d "$cache"/@oxc-project/types@*/ 2>/dev/null | head -1)
@@ -130,16 +169,30 @@ program() {
   done
   cp "$ts" "$d/p.ts"
   cp "$mjs" "$d/p.mjs"
-  if ! ./target/release/tsllvm --release "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
-    echo "FAIL  $name did not compile"; sed -n 1,3p "$d/err"; return 1
-  fi
-  "$d/exe" > "$d/mine" 2>&1
   (cd "$d" && node p.mjs) > "$d/theirs" 2>&1
-  if diff -q "$d/mine" "$d/theirs" >/dev/null; then
-    echo "ok    $name is byte-identical to node"
-  else
-    echo "FAIL  $name"; diff "$d/mine" "$d/theirs" | head -10; return 1
-  fi
+  # `--rc-check` as well as `--release`, because a promise settled from a
+  # thread this program does not own is where a handle can be released twice
+  # and neither `cargo build` nor a release run has an opinion about that.
+  #
+  # Not `--sanitize`. LeakSanitizer over a published addon reports the addon's
+  # own allocations, which this project neither made nor can free:
+  # `oxc-parser` leaks between two and seventeen of its own objects depending
+  # on the run, entirely inside `parser.linux-x64-gnu.node`. `addon.ts` is
+  # where `--sanitize` earns its place, over an addon this repository builds,
+  # and `Rect.edges` is there so that the one path it used to miss, a member
+  # read answering an array, is covered.
+  local mode
+  for mode in "--release" "--rc-check"; do
+    if ! ./target/release/tsllvm $mode "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
+      echo "FAIL  $name did not compile $mode"; sed -n 1,3p "$d/err"; return 1
+    fi
+    "$d/exe" > "$d/mine" 2>&1
+    if diff -q "$d/mine" "$d/theirs" >/dev/null; then
+      echo "ok    $name $mode is byte-identical to node"
+    else
+      echo "FAIL  $name $mode"; diff "$d/mine" "$d/theirs" | head -10; return 1
+    fi
+  done
 }
 
 program swc benchmarks/napi/swc.ts benchmarks/napi/swc.mjs \

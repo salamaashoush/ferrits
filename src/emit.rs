@@ -155,6 +155,9 @@ pub struct Emitter<'a> {
     /// Which `bigint` literals already have a slot, so one is declared once
     /// however many times the literal is written.
     bigint_slots: std::collections::BTreeSet<u32>,
+    /// The same, for a formatter built from a locale and a skeleton the
+    /// compiler could see. `Const::IntlSlot` is why.
+    intl_slots: std::collections::BTreeSet<u32>,
     /// Which of the runtime's element-operation tables this module named.
     rt_eops_used: std::collections::BTreeSet<String>,
     /// Stack slots for objects the escape analysis kept out of the heap. They
@@ -206,6 +209,14 @@ pub struct Emitter<'a> {
     /// A constant per field name a conversion reads or writes, so a layout
     /// crossing twice names each of them once.
     napi_keys: HashMap<String, String>,
+    /// One conversion function per type a promise across this boundary
+    /// carries, because a settle happens in a turn of the loop and the
+    /// wrapper that made the promise has returned by then.
+    napi_settles: HashMap<String, usize>,
+    /// One `napi_callback` per signature a function of the program's crosses
+    /// under. Per signature and not per closure, because Node-API's function
+    /// carries a `void *` and what varies between two closures is that.
+    napi_callbacks: HashMap<String, usize>,
     /// The scope a conversion closes on the way out of a throw. `%mark` inside
     /// a wrapper, and whatever local a member read opened its own scope into.
     napi_mark: String,
@@ -246,6 +257,8 @@ impl<'a> Emitter<'a> {
             napi_inits: Vec::new(),
             napi_unwinding: Vec::new(),
             napi_keys: HashMap::default(),
+            napi_settles: HashMap::default(),
+            napi_callbacks: HashMap::default(),
             napi_mark: "%mark".to_string(),
             used_rt: BTreeSet::new(),
             drains_loop: true,
@@ -277,6 +290,7 @@ impl<'a> Emitter<'a> {
             pending_globals: Vec::new(),
             tbaa: HashMap::default(),
             bigint_slots: std::collections::BTreeSet::new(),
+            intl_slots: std::collections::BTreeSet::new(),
             rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
             eops: std::collections::BTreeMap::new(),
@@ -1876,6 +1890,16 @@ impl<'a> Emitter<'a> {
         }
         let mut out = String::new();
         let addons = self.a.napi_addons.clone();
+        // In the order the table hands them out, sorted so two builds of the
+        // same program emit the same module.
+        let mut exports: Vec<(String, u32, String)> = self
+            .a
+            .napi_fns
+            .iter()
+            .filter(|(k, _)| self.a.fns.contains_key(*k))
+            .map(|(k, (a, n))| (k.clone(), *a, n.clone()))
+            .collect();
+        exports.sort();
         for a in &addons {
             let id = a.id;
             let path = a.path.to_string_lossy().to_string();
@@ -1889,19 +1913,35 @@ impl<'a> Emitter<'a> {
                 "  %e = call ptr @ts_napi_register(ptr @ts.napi.{id}.path, ptr @ts.napi.{id}.name)"
             );
             let _ = writeln!(out, "  store ptr %e, ptr @ts.napi.{id}.exports");
+            // Every export this program names, resolved here rather than at
+            // the first call. `napi_fns` is exactly the set the program names,
+            // so nothing is resolved that nobody wrote; what it costs a call is
+            // the load, the compare and the branch that used to be on every one
+            // after the first.
+            //
+            // The mark is taken after the registration, so an export the addon
+            // does not have closes back to just past the exports object and
+            // stops the program there, naming it, rather than at a call that
+            // may be in a branch nothing takes.
+            if exports.iter().any(|(_, addon, _)| *addon == id) {
+                let _ = writeln!(out, "  %mark = call i64 @ts_napi_scope_open()");
+                self.rt_used("ts_napi_scope_open");
+                self.rt_used("ts_napi_export");
+            }
+            for (k, (_, _, name)) in
+                exports.iter().filter(|(_, addon, _)| *addon == id).enumerate()
+            {
+                let sym = format!("ts.napi.{id}.{name}");
+                let _ = writeln!(
+                    out,
+                    "  %h{k} = call ptr @ts_napi_export(ptr %e, ptr @{sym}.name, i64 %mark)"
+                );
+                let _ = writeln!(out, "  store ptr %h{k}, ptr @{sym}.handle");
+            }
             let _ = writeln!(out, "  ret void\n}}\n");
             self.rt_used("ts_napi_register");
             self.napi_inits.push(format!("ts.napi.init.{id}"));
         }
-        // In the order the table hands them out, sorted so two builds of the
-        // same program emit the same module.
-        let mut exports: Vec<(String, u32, String)> = self
-            .a
-            .napi_fns
-            .iter()
-            .map(|(k, (a, n))| (k.clone(), *a, n.clone()))
-            .collect();
-        exports.sort();
         for (key, addon, name) in exports {
             let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
             out.push_str(&self.napi_wrapper(addon, &name, &sig));
@@ -2090,6 +2130,177 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(o, "  br label %arr{k}h");
                 let _ = writeln!(o, "arr{k}e:");
                 arr
+            }
+            // A union, which is a pointer with the member's tag in its low
+            // three bits. The switch is on that tag and each arm converts what
+            // its member's slot holds, so a `Buffer | string` costs the test
+            // and nothing else.
+            Ty::Sum(idx) => {
+                let members = self.a.sums[*idx as usize].members.clone();
+                let slots = crate::ty::sum_slots(&members).unwrap_or_default();
+                self.rt_used("ts_napi_undefined");
+                let z = napi_tmp(o, t, format!("ptrtoint ptr {v} to i64"));
+                let tg = napi_tmp(o, t, format!("and i64 {z}, 7"));
+                *t += 1;
+                let k = *t;
+                let cases: Vec<String> = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(j, (_, _, tag))| format!("i64 {tag}, label %sum{k}m{j}"))
+                    .collect();
+                let _ = writeln!(
+                    o,
+                    "  switch i64 {tg}, label %sum{k}d [ {} ]",
+                    cases.join(" ")
+                );
+                let mut incoming: Vec<String> = Vec::new();
+                for (j, (mty, slot, _)) in slots.iter().enumerate() {
+                    let _ = writeln!(o, "sum{k}m{j}:");
+                    let h = match slot {
+                        crate::ty::SumSlot::Null => {
+                            self.rt_used("ts_napi_null");
+                            napi_tmp(o, t, "call ptr @ts_napi_null()".into())
+                        }
+                        crate::ty::SumSlot::Bool => {
+                            let m = napi_tmp(o, t, format!("and i64 {z}, -8"));
+                            let b = napi_tmp(
+                                o,
+                                t,
+                                format!(
+                                    "icmp eq i64 {m}, ptrtoint (ptr {TRUE_VALUE} to i64)"
+                                ),
+                            );
+                            self.napi_into(o, t, &b, mty, Repr::F64)
+                        }
+                        crate::ty::SumSlot::Ptr => {
+                            let m = napi_tmp(o, t, format!("and i64 {z}, -8"));
+                            let p = napi_tmp(o, t, format!("inttoptr i64 {m} to ptr"));
+                            self.napi_into(o, t, &p, mty, Repr::F64)
+                        }
+                        crate::ty::SumSlot::Box => {
+                            let m = napi_tmp(o, t, format!("and i64 {z}, -8"));
+                            let p = napi_tmp(o, t, format!("inttoptr i64 {m} to ptr"));
+                            let d = napi_tmp(o, t, format!("load double, ptr {p}"));
+                            self.napi_into(o, t, &d, mty, Repr::F64)
+                        }
+                        // Refused at the import: a described box carries a type
+                        // this side named and the addon has no name for it.
+                        crate::ty::SumSlot::Desc => {
+                            napi_tmp(o, t, "call ptr @ts_napi_undefined()".into())
+                        }
+                    };
+                    let _ = writeln!(
+                        o,
+                        "  br label %sum{k}x{j}\nsum{k}x{j}:\n  br label %sum{k}j"
+                    );
+                    incoming.push(format!("[ {h}, %sum{k}x{j} ]"));
+                }
+                let _ = writeln!(o, "sum{k}d:");
+                let u = napi_tmp(o, t, "call ptr @ts_napi_undefined()".into());
+                let _ = writeln!(o, "  br label %sum{k}j");
+                incoming.push(format!("[ {u}, %sum{k}d ]"));
+                let _ = writeln!(o, "sum{k}j:");
+                *t += 1;
+                let joined = format!("%t{t}");
+                let _ = writeln!(o, "  {joined} = phi ptr {}", incoming.join(", "));
+                joined
+            }
+            // An `AbortSignal` the addon can watch, which is an object built
+            // here rather than a value converted: there is no `napi_value` for
+            // one to convert from.
+            Ty::Signal => {
+                self.rt_used("ts_napi_from_signal");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_signal(ptr {v})"))
+            }
+            // A `Date`, which crosses as the milliseconds it holds: that is
+            // what node's own `napi_create_date` takes and what a `TsDate` has
+            // inside it.
+            Ty::Date => {
+                self.rt_used("ts_napi_from_date");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_date(ptr {v})"))
+            }
+            // A `bigint`, which crosses by its count: the same value on both
+            // sides and nothing copied.
+            Ty::BigInt => {
+                self.rt_used("ts_napi_from_bigint");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_bigint(ptr {v})"))
+            }
+            // A record, which is a `Map<string, T>` here and an object with
+            // those keys there. The walk is by slot because the table keeps
+            // tombstones, and a dead one answers no key.
+            Ty::Dict(val) => {
+                let val = (**val).clone();
+                let vr = self.a.elem_repr(&val);
+                let held = crate::rc::runtime_counts(&val);
+                self.rt_used("ts_napi_object");
+                self.rt_used("ts_napi_set_of");
+                self.rt_used("ts_napi_dict_len");
+                self.rt_used("ts_napi_dict_key");
+                self.rt_used("ts_napi_dict_val");
+                let obj = napi_tmp(o, t, "call ptr @ts_napi_object()".into());
+                let n = napi_tmp(o, t, format!("call i64 @ts_napi_dict_len(ptr {v})"));
+                *t += 1;
+                let k = *t;
+                let _ = writeln!(o, "  br label %rec{k}p\nrec{k}p:\n  br label %rec{k}h");
+                let _ = writeln!(o, "rec{k}h:");
+                let _ = writeln!(
+                    o,
+                    "  %rec{k}i = phi i64 [ 0, %rec{k}p ], [ %rec{k}n, %rec{k}t ]"
+                );
+                let _ = writeln!(o, "  %rec{k}c = icmp slt i64 %rec{k}i, {n}");
+                let _ = writeln!(o, "  br i1 %rec{k}c, label %rec{k}b, label %rec{k}e");
+                let _ = writeln!(o, "rec{k}b:");
+                let key = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_dict_key(ptr {v}, i64 %rec{k}i)"),
+                );
+                let live = napi_tmp(o, t, format!("icmp ne ptr {key}, null"));
+                let _ = writeln!(o, "  br i1 {live}, label %rec{k}l, label %rec{k}t");
+                let _ = writeln!(o, "rec{k}l:");
+                let word = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_dict_val(ptr {v}, i64 %rec{k}i)"),
+                );
+                // What a slot holds: the pointer itself where the value type
+                // is counted, and the bits of a double where it is not, which
+                // is what `map_store` writes.
+                let got = if held {
+                    word
+                } else {
+                    let bits = napi_tmp(o, t, format!("ptrtoint ptr {word} to i64"));
+                    match val.ll_repr(Repr::F64) {
+                        "double" => napi_tmp(o, t, format!("bitcast i64 {bits} to double")),
+                        "i1" => napi_tmp(o, t, format!("icmp ne i64 {bits}, 0")),
+                        _ => bits,
+                    }
+                };
+                let h = self.napi_into(o, t, &got, &val, vr);
+                let _ = writeln!(
+                    o,
+                    "  call void @ts_napi_set_of(ptr {obj}, ptr {key}, ptr {h})"
+                );
+                let _ = writeln!(o, "  br label %rec{k}t\nrec{k}t:");
+                let _ = writeln!(o, "  %rec{k}n = add i64 %rec{k}i, 1");
+                let _ = writeln!(o, "  br label %rec{k}h");
+                let _ = writeln!(o, "rec{k}e:");
+                obj
+            }
+            // A function of the program's, which is what a plugin host is
+            // handed. Node-API's own function carries a `void *`, so what
+            // crosses is the closure and a callback the emitter wrote for this
+            // signature: one function rather than `node:ffi`'s pool of thunks.
+            Ty::Fn(f) => {
+                let f = (**f).clone();
+                let thunk = self.napi_callback_fn(&f);
+                let ops = self.elem_ops_symbol(ty.inner());
+                self.rt_used("ts_napi_from_fn");
+                napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_napi_from_fn(ptr {thunk}, ptr {v}, ptr {ops})"),
+                )
             }
             Ty::Shape(shape) => {
                 let shape = *shape;
@@ -2314,11 +2525,350 @@ impl<'a> Emitter<'a> {
                 }
                 obj
             }
+            // The same union coming back, switched on what the value is
+            // rather than on a tag it carries: `ts_napi_typeof` is the answer
+            // and each member declares which of those it arrives as.
+            Ty::Sum(idx) => {
+                let idx = *idx;
+                let members = self.a.sums[idx as usize].members.clone();
+                let slots = crate::ty::sum_slots(&members).unwrap_or_default();
+                self.rt_used("ts_napi_typeof");
+                self.rt_used("ts_napi_no_member");
+                let tg = napi_tmp(o, t, format!("call i32 @ts_napi_typeof(ptr {v})"));
+                *t += 1;
+                let k = *t;
+                let cases: Vec<String> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, (mty, _, _))| {
+                        napi_value_tag(mty).map(|n| format!("i32 {n}, label %sun{k}m{j}"))
+                    })
+                    .collect();
+                let _ = writeln!(
+                    o,
+                    "  switch i32 {tg}, label %sun{k}d [ {} ]",
+                    cases.join(" ")
+                );
+                let mut incoming: Vec<String> = Vec::new();
+                for (j, (mty, slot, tag)) in slots.iter().enumerate() {
+                    if napi_value_tag(mty).is_none() {
+                        continue;
+                    }
+                    let _ = writeln!(o, "sun{k}m{j}:");
+                    // The member, then the same word `SumNew` builds: the
+                    // payload with the tag in its low three bits.
+                    let word = match slot {
+                        crate::ty::SumSlot::Null => "0".to_string(),
+                        crate::ty::SumSlot::Bool => {
+                            let b = self.napi_from(o, t, v, mty, Repr::F64);
+                            let p = napi_tmp(
+                                o,
+                                t,
+                                format!(
+                                    "select i1 {b}, ptr {TRUE_VALUE}, ptr {FALSE_VALUE}"
+                                ),
+                            );
+                            napi_tmp(o, t, format!("ptrtoint ptr {p} to i64"))
+                        }
+                        crate::ty::SumSlot::Ptr => {
+                            let p = self.napi_from(o, t, v, mty, Repr::F64);
+                            napi_tmp(o, t, format!("ptrtoint ptr {p} to i64"))
+                        }
+                        crate::ty::SumSlot::Box | crate::ty::SumSlot::Desc => {
+                            let d = self.napi_from(o, t, v, mty, Repr::F64);
+                            self.rt_used("ts_alloc_raw");
+                            let p = napi_tmp(
+                                o,
+                                t,
+                                format!("call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"),
+                            );
+                            let _ = writeln!(o, "  store double {d}, ptr {p}");
+                            napi_tmp(o, t, format!("ptrtoint ptr {p} to i64"))
+                        }
+                    };
+                    let tagged = napi_tmp(o, t, format!("or i64 {word}, {tag}"));
+                    let made = napi_tmp(o, t, format!("inttoptr i64 {tagged} to ptr"));
+                    let _ = writeln!(
+                        o,
+                        "  br label %sun{k}x{j}\nsun{k}x{j}:\n  br label %sun{k}j"
+                    );
+                    incoming.push(format!("[ {made}, %sun{k}x{j} ]"));
+                }
+                // Nothing the union names, which is a refusal rather than a
+                // member: the call never comes back from here, so the block is
+                // not a predecessor of the join.
+                let _ = writeln!(o, "sun{k}d:");
+                let _ = writeln!(
+                    o,
+                    "  call void @ts_napi_no_member(ptr {v}, i64 {mark})"
+                );
+                let _ = writeln!(o, "  unreachable");
+                let _ = writeln!(o, "sun{k}j:");
+                *t += 1;
+                let joined = format!("%t{t}");
+                let _ = writeln!(o, "  {joined} = phi ptr {}", incoming.join(", "));
+                joined
+            }
+            // A `Date` and a `bigint` coming back, each the mirror of the
+            // conversion in.
+            Ty::Date => {
+                self.rt_used("ts_napi_to_date");
+                napi_tmp(o, t, format!("call ptr @ts_napi_to_date(ptr {v}, i64 {mark})"))
+            }
+            Ty::BigInt => {
+                self.rt_used("ts_napi_to_bigint");
+                napi_tmp(o, t, format!("call ptr @ts_napi_to_bigint(ptr {v}, i64 {mark})"))
+            }
+            // A record, built key by key out of the addon's own object.
+            Ty::Dict(val) => {
+                let val = (**val).clone();
+                let held = crate::rc::runtime_counts(&val);
+                let vops = self.elem_ops_symbol(&val);
+                self.rt_used("ts_map_new");
+                self.rt_used("ts_map_insert");
+                self.rt_used("ts_napi_props");
+                self.rt_used("ts_napi_prop_key");
+                self.rt_used("ts_napi_prop_at");
+                self.rt_used("ts_str_drop");
+                let map = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_map_new(i32 1, ptr null, ptr {vops})"),
+                );
+                let d = napi_tmp(
+                    o,
+                    t,
+                    format!("call double @ts_napi_props(ptr {v}, i64 {mark})"),
+                );
+                let n = napi_tmp(o, t, format!("fptosi double {d} to i64"));
+                *t += 1;
+                let k = *t;
+                let _ = writeln!(o, "  br label %reo{k}p\nreo{k}p:\n  br label %reo{k}h");
+                let _ = writeln!(o, "reo{k}h:");
+                let _ = writeln!(
+                    o,
+                    "  %reo{k}i = phi i64 [ 0, %reo{k}p ], [ %reo{k}n, %reo{k}t ]"
+                );
+                let _ = writeln!(o, "  %reo{k}c = icmp slt i64 %reo{k}i, {n}");
+                let _ = writeln!(o, "  br i1 %reo{k}c, label %reo{k}b, label %reo{k}e");
+                let _ = writeln!(o, "reo{k}b:");
+                let key = napi_tmp(
+                    o,
+                    t,
+                    format!(
+                        "call ptr @ts_napi_prop_key(ptr {v}, i64 %reo{k}i, i64 {mark})"
+                    ),
+                );
+                let vh = napi_tmp(
+                    o,
+                    t,
+                    format!(
+                        "call ptr @ts_napi_prop_at(ptr {v}, i64 %reo{k}i, i64 {mark})"
+                    ),
+                );
+                let got = self.napi_from(o, t, &vh, &val, Repr::F64);
+                let slot = napi_tmp(
+                    o,
+                    t,
+                    format!("call ptr @ts_map_insert(ptr {map}, double 0.0, ptr {key})"),
+                );
+                if held {
+                    let _ = writeln!(o, "  store ptr {got}, ptr {slot}");
+                } else {
+                    let bits = match val.ll_repr(Repr::F64) {
+                        "double" => napi_tmp(o, t, format!("bitcast double {got} to i64")),
+                        "i1" => napi_tmp(o, t, format!("zext i1 {got} to i64")),
+                        _ => got,
+                    };
+                    let _ = writeln!(o, "  store i64 {bits}, ptr {slot}");
+                }
+                // The table takes a reference of its own on the key, and this
+                // one was made for the insert and nothing else.
+                let _ = writeln!(o, "  call void @ts_str_drop(ptr {key})");
+                let _ = writeln!(o, "  br label %reo{k}t\nreo{k}t:");
+                let _ = writeln!(o, "  %reo{k}n = add i64 %reo{k}i, 1");
+                let _ = writeln!(o, "  br label %reo{k}h");
+                let _ = writeln!(o, "reo{k}e:");
+                map
+            }
+            // The asynchronous half. What comes back is the addon's promise and
+            // what the program holds is one of this loop's, because the
+            // conversion between them cannot run until the addon has settled:
+            // `ts_napi_promise` joins the two and the walk goes in a function
+            // of its own.
+            Ty::Promise(inner) => {
+                let inner = (**inner).clone();
+                let conv = self.napi_settle(&inner);
+                let ops = self.elem_ops_symbol(&inner);
+                self.rt_used("ts_napi_promise");
+                napi_tmp(
+                    o,
+                    t,
+                    format!(
+                        "call ptr @ts_napi_promise(ptr {v}, ptr {conv}, ptr {ops}, i64 {mark})"
+                    ),
+                )
+            }
             _ => {
                 self.rt_used("ts_napi_to_string");
                 napi_tmp(o, t, format!("call ptr @ts_napi_to_string(ptr {v}, i64 {mark})"))
             }
         }
+    }
+
+    /// What a promise's value is converted by, as a function of its own.
+    ///
+    /// Everywhere else on this boundary the walk is written where the crossing
+    /// is, which is what makes it monomorphic. A promise is the one place that
+    /// cannot be done: the addon settles it in a turn of the loop and the
+    /// wrapper that made it returned turns ago, so there is no crossing left
+    /// to write the walk at. This is the walk, once per type, entered by
+    /// `ts_napi_promise` with a scope already open.
+    ///
+    /// It answers the value's bits, which is how a promise carries one either
+    /// way: `lower::promise` unpacks them with `FromBits` at every await.
+    fn napi_settle(&mut self, inner: &Ty) -> String {
+        use std::fmt::Write as _;
+        // Nothing to convert, and nothing for the promise to hold.
+        if matches!(inner.inner(), Ty::Void | Ty::Undef) {
+            return "null".to_string();
+        }
+        let key = format!("{inner:?}");
+        if let Some(n) = self.napi_settles.get(&key) {
+            return format!("@ts.napi.settle.{n}");
+        }
+        let n = self.napi_settles.len();
+        self.napi_settles.insert(key, n);
+        let sym = format!("ts.napi.settle.{n}");
+        let mut o = String::new();
+        // `#1` for the same reason a wrapper is: a conversion refuses by
+        // throwing, and claiming `nounwind` here would let LLVM delete the
+        // edge that carries it.
+        let _ = writeln!(o, "\ndefine internal i64 @{sym}(ptr %h, i64 %mark) #1 {{");
+        let _ = writeln!(o, "entry:");
+        let mut t = 0usize;
+        let outer = std::mem::replace(&mut self.napi_mark, "%mark".to_string());
+        let v = self.napi_from(&mut o, &mut t, "%h", inner, Repr::F64);
+        self.napi_mark = outer;
+        let bits = match inner.ll_repr(Repr::F64) {
+            "double" => napi_tmp(&mut o, &mut t, format!("bitcast double {v} to i64")),
+            "ptr" => napi_tmp(&mut o, &mut t, format!("ptrtoint ptr {v} to i64")),
+            "i1" => napi_tmp(&mut o, &mut t, format!("zext i1 {v} to i64")),
+            _ => v,
+        };
+        let _ = writeln!(o, "  ret i64 {bits}\n}}\n");
+        self.unwind_attr_used = true;
+        self.pending_globals.push(o);
+        format!("@{sym}")
+    }
+
+    /// A function of the program's, as the `napi_callback` an addon calls.
+    ///
+    /// One per signature rather than one per closure. `node:ffi` needed a pool
+    /// of thunks because a C function pointer carries nothing beside it;
+    /// Node-API's function carries a `void *`, so what varies between two
+    /// closures of one signature travels in that and what this holds is the
+    /// conversions, which the signature decides.
+    fn napi_callback_fn(&mut self, sig: &crate::ty::FnTy) -> String {
+        use std::fmt::Write as _;
+        let key = format!("{:?}->{:?}", sig.params, sig.ret);
+        if let Some(n) = self.napi_callbacks.get(&key) {
+            return format!("@ts.napi.cb.{n}");
+        }
+        let n = self.napi_callbacks.len();
+        self.napi_callbacks.insert(key, n);
+        let sym = format!("ts.napi.cb.{n}");
+        let mut o = String::new();
+        let _ = writeln!(o, "\ndefine internal ptr @{sym}(ptr %env, ptr %info) #1 {{");
+        let _ = writeln!(o, "entry:");
+        self.rt_used("ts_napi_scope_open");
+        self.rt_used("ts_napi_cb_data");
+        self.rt_used("ts_napi_cb_arg");
+        // The mark is the top of the arena and not a scope of its own. The
+        // handles this makes are the addon's, in the scope it called from, and
+        // closing here would release the answer along with them; what the mark
+        // is for is the other path, where a conversion that refuses closes
+        // back to it before it throws.
+        let _ = writeln!(o, "  %mark = call i64 @ts_napi_scope_open()");
+        let _ = writeln!(o, "  %clo = call ptr @ts_napi_cb_data(ptr %info)");
+        let _ = writeln!(o, "  %code = load ptr, ptr %clo");
+        let _ =
+            writeln!(o, "  %ep = getelementptr inbounds %TsClosure, ptr %clo, i32 0, i32 1");
+        let _ = writeln!(o, "  %cenv = load ptr, ptr %ep");
+        let outer = std::mem::replace(&mut self.napi_mark, "%mark".to_string());
+        let mut t = 0usize;
+        // A closure's ABI holds every number as a double, so the conversions
+        // ask for that and nothing is widened at the call.
+        let mut parts = vec!["ptr %cenv".to_string()];
+        let mut owned: Vec<(String, Ty)> = Vec::new();
+        for (i, p) in sig.params.iter().enumerate() {
+            let h = napi_tmp(
+                &mut o,
+                &mut t,
+                format!("call ptr @ts_napi_cb_arg(ptr %info, i64 {i})"),
+            );
+            let v = self.napi_from(&mut o, &mut t, &h, p, Repr::F64);
+            parts.push(format!("{} {v}", p.ll_repr(Repr::F64)));
+            owned.push((v, p.clone()));
+        }
+        let void = matches!(sig.ret.inner(), Ty::Void | Ty::Undef);
+        let ret_ll = if void {
+            "void"
+        } else if sig.ret.is_num() {
+            "double"
+        } else {
+            sig.ret.ll_ret()
+        };
+        let answer = if void {
+            let _ = writeln!(o, "  call void %code({})", parts.join(", "));
+            None
+        } else {
+            t += 1;
+            let r = format!("%t{t}");
+            let _ = writeln!(o, "  {r} = call {ret_ll} %code({})", parts.join(", "));
+            Some(r)
+        };
+        let out = match &answer {
+            Some(r) => self.napi_into(&mut o, &mut t, r, &sig.ret, Repr::F64),
+            None => {
+                self.rt_used("ts_napi_undefined");
+                napi_tmp(&mut o, &mut t, "call ptr @ts_napi_undefined()".into())
+            }
+        };
+        // What the conversions took, given back. A closure neither owns its
+        // arguments nor keeps its answer once the handle has taken its own
+        // count, which is `ffi_thunk`'s rule and for the same reason: without
+        // it a string argument leaked one reference per call.
+        if let Some(r) = &answer {
+            self.napi_thunk_release(&mut o, &mut t, r, &sig.ret);
+        }
+        for (v, ty) in &owned {
+            self.napi_thunk_release(&mut o, &mut t, v, ty);
+        }
+        self.napi_mark = outer;
+        let _ = writeln!(o, "  ret ptr {out}\n}}\n");
+        self.unwind_attr_used = true;
+        self.pending_globals.push(o);
+        format!("@{sym}")
+    }
+
+    /// One release, written into a buffer that is not the current body.
+    ///
+    /// `emit_release` is the only place that knows how to let go of a value of
+    /// any type, layouts and hierarchies included, and it writes into
+    /// `self.body`. A thunk has no body: it is IR the emitter wrote directly,
+    /// so the buffer and the temporary counter are lent to it and taken back.
+    fn napi_thunk_release(&mut self, o: &mut String, t: &mut usize, v: &str, ty: &Ty) {
+        let body = std::mem::take(&mut self.body);
+        let tmp = self.tmp;
+        let invoke = self.invoke.take();
+        self.tmp = *t as u32;
+        self.emit_release(v, ty);
+        *t = self.tmp as usize;
+        self.tmp = tmp;
+        self.invoke = invoke;
+        let written = std::mem::replace(&mut self.body, body);
+        o.push_str(&written);
     }
 
     /// A field name as the constant the runtime reads it from, once per name.
@@ -2335,9 +2885,11 @@ impl<'a> Emitter<'a> {
 
     /// One export, as the function this compiler's own call site goes to.
     ///
-    /// The handle is resolved on the first call and kept, rather than at
-    /// registration: an addon exports more than a program names, and resolving
-    /// one nothing calls would stop the program over a name it never wrote.
+    /// The handle is resolved at registration and loaded here. It used to be
+    /// resolved on the first call, which left a load, a compare and a branch on
+    /// every call after it; what made that necessary was the fear of resolving
+    /// an export nothing calls, and `Analysis::napi_fns` is exactly the set the
+    /// program does name.
     fn napi_wrapper(&mut self, addon: u32, name: &str, sig: &crate::infer::FnSig) -> String {
         use std::fmt::Write as _;
         let sym = format!("ts.napi.{addon}.{name}");
@@ -2366,19 +2918,7 @@ impl<'a> Emitter<'a> {
         }
         self.napi_mark = "%mark".to_string();
         let _ = writeln!(o, "  %mark = call i64 @ts_napi_scope_open()");
-        let _ = writeln!(o, "  %h0 = load ptr, ptr @{sym}.handle");
-        let _ = writeln!(o, "  %miss = icmp eq ptr %h0, null");
-        let _ = writeln!(o, "  br i1 %miss, label %resolve, label %go");
-        let _ = writeln!(o, "resolve:");
-        let _ = writeln!(o, "  %ex = load ptr, ptr @ts.napi.{addon}.exports");
-        let _ = writeln!(
-            o,
-            "  %h1 = call ptr @ts_napi_export(ptr %ex, ptr @{sym}.name, i64 %mark)"
-        );
-        let _ = writeln!(o, "  store ptr %h1, ptr @{sym}.handle");
-        let _ = writeln!(o, "  br label %go");
-        let _ = writeln!(o, "go:");
-        let _ = writeln!(o, "  %fn = phi ptr [ %h0, %entry ], [ %h1, %resolve ]");
+        let _ = writeln!(o, "  %fn = load ptr, ptr @{sym}.handle");
         self.rt_used("ts_napi_scope_open");
         self.rt_used("ts_napi_scope_close");
         self.rt_used("ts_napi_export");
@@ -4722,8 +5262,17 @@ impl<'a> Emitter<'a> {
                 let sll = self.elem_store_ll(b, *base);
                 let ep = self.elem_ptr(&arr, &idx, sll);
                 let tag = self.elem_tbaa(b, *base);
+                // A frozen binding's array holds what its literal put there,
+                // so an element out of one is never null and the test `a[i]!`
+                // compiles to folds. That is what lets the load leave the loop:
+                // LLVM will not hoist one that a branch guards.
+                let nn = if sll == "ptr" && b.locals[*base as usize].nonnull_elems {
+                    format!(", !nonnull !{MD_EMPTY}")
+                } else {
+                    String::new()
+                };
                 let t = self.t();
-                self.line(format!("{t} = load {sll}, ptr {ep}{tag}"));
+                self.line(format!("{t} = load {sll}, ptr {ep}{tag}{nn}"));
                 if sll == ll {
                     return (t, ll.into());
                 }
@@ -4840,6 +5389,13 @@ impl<'a> Emitter<'a> {
             Const::BigIntSlot(i) => {
                 let sym = format!("@ts.bigint.{i}");
                 if self.bigint_slots.insert(*i) {
+                    self.pending_globals.push(format!("{sym} = internal global ptr null\n"));
+                }
+                sym
+            }
+            Const::IntlSlot(i) => {
+                let sym = format!("@ts.intl.{i}");
+                if self.intl_slots.insert(*i) {
                     self.pending_globals.push(format!("{sym} = internal global ptr null\n"));
                 }
                 sym
@@ -5806,7 +6362,8 @@ fn const_ll(c: &Const) -> String {
         | Const::Global(_)
         | Const::ElemOps(_)
         | Const::AnyOps(_)
-        | Const::BigIntSlot(_) => "ptr".into(),
+        | Const::BigIntSlot(_)
+        | Const::IntlSlot(_) => "ptr".into(),
     }
 }
 
@@ -6055,6 +6612,29 @@ fn napi_field(o: &mut String, t: &mut usize, v: &str, at: u32) -> String {
 
 /// One numbered temporary in a wrapper, which is written out of a walk rather
 /// than out of the MIR and so has no register allocator of its own.
+/// Which `TS_NV_*` a value of this type arrives under, which is what a union
+/// switches on coming back.
+///
+/// `None` for a type this boundary has no tag for at all, and the reason a
+/// union naming one is refused at the import: two members answering the same
+/// tag would be a switch with two cases on one value, which is a wrong answer
+/// rather than a slow one.
+pub(crate) fn napi_value_tag(ty: &Ty) -> Option<i32> {
+    Some(match ty.inner() {
+        Ty::Null => 1,
+        Ty::Bool | Ty::BoolLit(_) => 2,
+        Ty::Num | Ty::NumSet(_) => 3,
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 4,
+        Ty::Shape(_) | Ty::Addon(_) | Ty::Dict(_) => 5,
+        Ty::Array(_) => 6,
+        Ty::Fn(_) => 7,
+        Ty::TypedArray(_) | Ty::ArrayBuffer => 10,
+        Ty::Date => 11,
+        Ty::BigInt => 12,
+        _ => return None,
+    })
+}
+
 fn napi_tmp(o: &mut String, t: &mut usize, line: String) -> String {
     use std::fmt::Write as _;
     *t += 1;

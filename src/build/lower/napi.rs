@@ -12,6 +12,27 @@
 
 use super::super::*;
 
+/// The handle scope one read or one call takes.
+///
+/// One per read, and consecutive reads off the same object do not share it.
+/// Sharing was built and measured: two calls around one is what a read costs
+/// and `console.log(r.errors.length, r.comments.length)` opened and closed
+/// twice for no reason, which removing the first close was worth 0.75 ns a
+/// pair. It also leaked what `oxc-parser`'s getter allocated, 96 bytes of the
+/// addon's own memory that `--sanitize` reported and one read alone did not:
+/// holding an addon's handles open across a second call into it is a change to
+/// when that addon's own objects are finalized, and 0.75 ns does not buy the
+/// right to make it.
+fn scope_open<'a>(b: &mut Builder<'a>) -> Operand {
+    let mark = b.rt_call("ts_napi_scope_open", vec![], Ty::Num, Repr::Int);
+    b.into_temp(mark, Ty::Num, Repr::Int)
+}
+
+fn scope_close<'a>(b: &mut Builder<'a>, mark: Operand) {
+    let close = b.rt_call("ts_napi_scope_close", vec![mark], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(close));
+}
+
 /// `obj.prop` where `obj` is an addon's object.
 ///
 /// A scope of its own, because this is not inside a wrapper: the handles the
@@ -36,8 +57,7 @@ pub fn member<'a>(
     let ty = crate::infer::decl::addon_ty(&declared, &own);
     let repr = if ty.is_num() { Repr::F64 } else { Repr::Int };
 
-    let mark = b.rt_call("ts_napi_scope_open", vec![], Ty::Num, Repr::Int);
-    let mark = b.into_temp(mark, Ty::Num, Repr::Int);
+    let mark = scope_open(b);
     // A handle is a pointer the scope owns and nothing here counts, which is
     // what `Ty::Undef` holds: `json.rs` carries its writer the same way.
     let handle = b.rt_call("ts_napi_handle", vec![obj], Ty::Undef, Repr::F64);
@@ -57,8 +77,7 @@ pub fn member<'a>(
         ty.clone(),
         repr,
     );
-    let close = b.rt_call("ts_napi_scope_close", vec![mark], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(close));
+    scope_close(b, mark);
     Ok((RValue::Use(value), ty, repr))
 }
 
@@ -85,8 +104,7 @@ pub fn method<'a>(
     }
     sig.ret = crate::infer::decl::addon_ty(&sig.ret, &own);
 
-    let mark = b.rt_call("ts_napi_scope_open", vec![], Ty::Num, Repr::Int);
-    let mark = b.into_temp(mark, Ty::Num, Repr::Int);
+    let mark = scope_open(b);
     let recv = b.rt_call("ts_napi_handle", vec![obj], Ty::Undef, Repr::F64);
     let recv = b.into_temp(recv, Ty::Undef, Repr::F64);
     let name = b.intern(prop);
@@ -136,8 +154,7 @@ pub fn method<'a>(
             repr,
         ))
     };
-    let close = b.rt_call("ts_napi_scope_close", vec![mark], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(close));
+    scope_close(b, mark);
     match value {
         Some(v) => Ok((RValue::Use(v), sig.ret, repr)),
         None => Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int)),
@@ -168,8 +185,7 @@ pub fn construct<'a>(
         .map(|p| crate::infer::decl::addon_ty(p, &own))
         .collect();
 
-    let mark = b.rt_call("ts_napi_scope_open", vec![], Ty::Num, Repr::Int);
-    let mark = b.into_temp(mark, Ty::Num, Repr::Int);
+    let mark = scope_open(b);
     let exports = b.into_temp(RValue::NapiExports(addon), Ty::Undef, Repr::F64);
     let name = b.intern(class);
     let cls = b.rt_call(
@@ -208,7 +224,6 @@ pub fn construct<'a>(
         ty.clone(),
         Repr::Int,
     );
-    let close = b.rt_call("ts_napi_scope_close", vec![mark], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(close));
+    scope_close(b, mark);
     Ok((RValue::Use(value), ty, Repr::Int))
 }

@@ -1349,9 +1349,19 @@ impl<'a> Builder<'a> {
     }
 
     /// One `yield` of an already-evaluated value, as the delegation loops need
-    /// it. The value widens to a double first, because that is how a generator
-    /// carries what it hands over.
+    /// it. To the type this generator declares it hands over first, an inner
+    /// one's element being its own and not necessarily the same: `yield* ["a"]`
+    /// in a `Generator<string | Uint8Array>` hands over a member of the sum.
+    /// Then to a double, because that is how a generator carries a value.
     fn hand_over(&mut self, v: Operand, ty: Ty, repr: Repr) {
+        let (v, ty, repr) = match self.body.yields.clone() {
+            Some(w) => {
+                let (rv, t, r) = self.convert(RValue::Use(v), ty, repr, &w, Repr::F64);
+                let o = self.materialise(rv, t.clone(), r);
+                (o, t, r)
+            }
+            None => (v, ty, repr),
+        };
         let value = self.coerce(v, ty, repr, Repr::F64);
         let next = self.fresh();
         self.terminate(Term::Yield { value, ret: next });

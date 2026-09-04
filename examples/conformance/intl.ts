@@ -201,22 +201,59 @@ console.log("host", (1234.5).toLocaleString().length >= 5);
     Intl.PluralRules.supportedLocalesOf(["de-DE", "agq", "ja", "zz"]).join(","));
 }
 
-// What the standard refuses, and each names itself.
-try {
-  new Intl.NumberFormat("en", { minimumFractionDigits: 5, maximumFractionDigits: 2 });
-} catch (e) {
-  console.log("rejected", e instanceof Error ? e.name : String(e));
+// `style: "currency"`, `style: "unit"` and `notation: "compact"`, which are
+// ICU's own to know. Every option becomes one skeleton at compile time, so
+// `{ style: "currency", currency: "EUR", currencySign: "accounting" }` is the
+// constant string `currency/EUR sign-accounting` before the program runs.
+for (const tag of ["en-US", "de-DE", "fr-FR", "ja-JP", "ar-EG", "en-IN", "hi-IN"]) {
+  console.log("currency", tag,
+    new Intl.NumberFormat(tag, { style: "currency", currency: "USD" }).format(1234.5),
+    new Intl.NumberFormat(tag, { style: "currency", currency: "JPY" }).format(1234.5),
+    new Intl.NumberFormat(tag, { style: "currency", currency: "BHD" }).format(1234.5678),
+    new Intl.NumberFormat(tag, { style: "currency", currency: "DEM" }).format(1));
+  // The four ways to name a currency. `name` is a plural form rather than a
+  // symbol, so it is the rules and the patterns together.
+  console.log("display", tag,
+    new Intl.NumberFormat(tag, { style: "currency", currency: "SEK" }).format(1),
+    new Intl.NumberFormat(tag, { style: "currency", currency: "SEK", currencyDisplay: "narrowSymbol" }).format(1),
+    new Intl.NumberFormat(tag, { style: "currency", currency: "SEK", currencyDisplay: "code" }).format(1),
+    new Intl.NumberFormat(tag, { style: "currency", currency: "USD", currencyDisplay: "name" }).format(2));
+  // The accounting pattern, which writes a negative in parentheses and in 18
+  // locales groups the integer differently from the standard one.
+  console.log("accounting", tag,
+    new Intl.NumberFormat(tag, { style: "currency", currency: "USD", currencySign: "accounting" }).format(-1234567890),
+    new Intl.NumberFormat(tag, { style: "currency", currency: "USD" }).format(-1234567890));
+  // Units, which are ECMA-402's sanctioned list and the `-per-` compounds of
+  // two of them. Anything else is refused by name while compiling.
+  console.log("unit", tag,
+    new Intl.NumberFormat(tag, { style: "unit", unit: "kilometer-per-hour" }).format(50),
+    new Intl.NumberFormat(tag, { style: "unit", unit: "meter", unitDisplay: "long" }).format(1),
+    new Intl.NumberFormat(tag, { style: "unit", unit: "meter", unitDisplay: "long" }).format(2),
+    new Intl.NumberFormat(tag, { style: "unit", unit: "byte", unitDisplay: "narrow" }).format(1024));
+  // Compact, whose pattern is per magnitude *and* per plural category: `fr`
+  // writes a thousand as `mille`, with no number in the pattern at all.
+  console.log("compact", tag,
+    new Intl.NumberFormat(tag, { notation: "compact" }).format(1234),
+    new Intl.NumberFormat(tag, { notation: "compact" }).format(999999),
+    new Intl.NumberFormat(tag, { notation: "compact", compactDisplay: "long" }).format(1000),
+    new Intl.NumberFormat(tag, { notation: "compact", compactDisplay: "long" }).format(2000000),
+    new Intl.NumberFormat(tag, { notation: "compact", style: "currency", currency: "USD" }).format(1234567));
 }
-try {
-  new Intl.NumberFormat("en", { minimumIntegerDigits: 0 });
-} catch (e) {
-  console.log("rejected", e instanceof Error ? e.name : String(e));
-}
-try {
-  new Intl.NumberFormat("en", { maximumFractionDigits: 2, roundingIncrement: 5 });
-} catch (e) {
-  console.log("rejected", e instanceof Error ? e.name : String(e));
-}
+// The digit options a currency does not decide, against the ones it does, and
+// the two rules `roundingPriority` chooses between.
+console.log("digits",
+  new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR", notation: "scientific" }).format(1234.5),
+  new Intl.NumberFormat("en-US", { style: "currency", currency: "BHD", maximumFractionDigits: 1 }).format(1234.5678),
+  new Intl.NumberFormat("en-US", { style: "currency", currency: "JPY", minimumFractionDigits: 3 }).format(1234.567),
+  new Intl.NumberFormat("en-US", { roundingPriority: "morePrecision", maximumFractionDigits: 2, maximumSignificantDigits: 3 }).format(1234),
+  new Intl.NumberFormat("en-US", { roundingPriority: "lessPrecision", maximumFractionDigits: 2, maximumSignificantDigits: 3 }).format(1234),
+  (1234.5).toLocaleString("en-US", { style: "currency", currency: "USD" }));
+
+// What the standard refuses about the digit options is refused here while
+// compiling rather than caught at run time, the options being written at the
+// call: `examples/types/intl_digits_*.ts` pin the three by their messages.
+// A tag is the other way round, because a program may build one out of a
+// request header, so those are below and throw.
 // A tag that is not structurally one: three letters after a region is a
 // language and not a variant, so `en-GB-oed` fits nothing and every engine
 // refuses it rather than reading it as `en-GB`.

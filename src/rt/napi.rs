@@ -27,6 +27,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_napi_from_bool", "ptr", &["i32"], Flag::NOUNWIND),
     rt("ts_napi_from_string", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_napi_undefined", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_napi_null", "ptr", &[], Flag::NOUNWIND),
+    // A value under none of a union's members, refused by what `typeof` calls
+    // it. It never returns, which is what lets the block it ends be
+    // `unreachable` rather than a predecessor of the join.
+    rt("ts_napi_no_member", "void", &["ptr", "i64"], Flag::NONE),
     rt("ts_napi_to_number", "double", &["ptr", "i64"], Flag::NONE),
     rt("ts_napi_to_bool", "i32", &["ptr", "i64"], Flag::NONE),
     rt("ts_napi_to_string", "ptr", &["ptr", "i64"], Flag::NONE),
@@ -63,4 +68,35 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_napi_obj_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_napi_from_bytes", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_napi_to_bytes", "ptr", &["ptr", "i32", "i64"], Flag::NONE),
+    // A `Date` and a `bigint`, each of which has a type here already: a date
+    // crosses as the milliseconds it holds and a bigint by its count.
+    rt("ts_napi_from_date", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_to_date", "ptr", &["ptr", "i64"], Flag::NONE),
+    rt("ts_napi_from_bigint", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_to_bigint", "ptr", &["ptr", "i64"], Flag::NONE),
+    // A record, which is a `Map<string, T>` here and an object with those keys
+    // there. Both ends are a walk the compiler emits, exactly as an array's
+    // is, so these are the slots rather than the conversion.
+    rt("ts_napi_set_of", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_napi_props", "double", &["ptr", "i64"], Flag::NONE),
+    rt("ts_napi_prop_key", "ptr", &["ptr", "i64", "i64"], Flag::NONE),
+    rt("ts_napi_prop_at", "ptr", &["ptr", "i64", "i64"], Flag::NONE),
+    rt("ts_napi_dict_len", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_dict_key", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_napi_dict_val", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    // A function of the program's, as one the addon can call. The thunk is
+    // written by the emitter and the closure travels in Node-API's own `data`
+    // pointer, so there is one of these rather than a pool.
+    rt("ts_napi_from_fn", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_napi_cb_data", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_napi_cb_arg", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    // The asynchronous half, which is `runtime/napi_async.c` and marked LOOP
+    // because that file owns the loop: a promise an addon settles is settled
+    // in a turn like any other. The conversion is a function the emitter
+    // wrote, passed here, because what the promise carries is decided by the
+    // declaration and cannot be decided by this side.
+    rt("ts_napi_promise", "ptr", &["ptr", "ptr", "ptr", "i64"], Flag::LOOP),
+    // An `AbortSignal` the addon can watch, which is `tsi_signal_watch` and so
+    // is the loop's business and this unit's.
+    rt("ts_napi_from_signal", "ptr", &["ptr"], Flag::LOOP),
 ];

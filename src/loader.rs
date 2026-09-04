@@ -574,6 +574,27 @@ fn napi_declarations(loader: &Path) -> Option<PathBuf> {
     tried.into_iter().find(|p| p.is_file() && napi_generated(p))
 }
 
+/// A package's own name, out of its manifest.
+fn package_name(pkg: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(pkg.join("package.json")).ok()?;
+    let alloc = Allocator::default();
+    let wrapped = format!("{JSON_PREFIX}{text}\n;\n");
+    let parsed = Parser::new(&alloc, &wrapped, SourceType::ts()).parse();
+    let obj = json_object(&parsed.program)?;
+    Some(json_field(obj, "name").and_then(json_as_str)?.to_string())
+}
+
+/// The family a platform package belongs to, which is its own name with the
+/// platform suffix taken off.
+///
+/// `@swc/core-linux-x64-gnu` is `@swc/core`. napi-rs publishes the binary
+/// alone in these, so a `.node` named by its path has nothing beside it and
+/// its surface is one package away.
+fn napi_family(pkg: &Path) -> Option<String> {
+    let name = package_name(pkg)?;
+    Some(name.strip_suffix(&format!("-{}", napi_suffix()))?.to_string())
+}
+
 /// A type package's declaration entry: what its manifest says, or `index.d.ts`.
 fn declaration_entry(pkg: &Path) -> Option<PathBuf> {
     let manifest = pkg.join("package.json");
@@ -1447,22 +1468,45 @@ impl<'a> Loader<'a> {
         // `index.d.ts` in the same directory is what a generated one does.
         let beside = dir.join(format!("{stem}.d.ts"));
         let index = dir.join("index.d.ts");
+        // The package this addon belongs to, where it is a platform package:
+        // napi-rs publishes the binary alone in one of those and generates the
+        // `.d.ts` into the family beside the loader, so `@swc/core-linux-x64-gnu`
+        // has nothing and `@swc/core` has `binding.d.ts`.
+        //
+        // The marker is still required there. It is what separates that file
+        // from `index.d.ts` in the same directory, which is the library's own
+        // surface and describes a different set of functions: pairing the
+        // addon with it would give a program a signature its implementation
+        // does not have.
+        let family = package_root(&path)
+            .and_then(|pkg| napi_family(&pkg))
+            .and_then(|name| {
+                let at = self.resolver.resolve_file(&path, &name).ok()?;
+                napi_declarations(&at.into_path_buf())
+            });
         let dts_path = if beside.exists() {
             beside
         } else if index.exists() {
             index
+        } else if let Some(at) = family {
+            at
         } else {
+            let family_said = package_root(&path)
+                .and_then(|pkg| napi_family(&pkg))
+                .map(|n| format!(", and `{n}` has no generated one either"))
+                .unwrap_or_default();
             self.err(
                 from,
                 span,
                 format!(
                     "{} is a Node-API addon and its declarations are not beside it: \
-                     neither {} nor {} exists. An addon says nothing about its own \
+                     neither {} nor {} exists{}. An addon says nothing about its own \
                      surface, so the declaration file its build generated is the only \
                      description of it there is",
                     shortest(&path),
                     shortest(&beside),
-                    shortest(&index)
+                    shortest(&index),
+                    family_said
                 ),
             );
             return None;

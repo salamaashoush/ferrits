@@ -46,6 +46,23 @@ struct TsWork {
 // from `q` here, so a caller cannot leave it unset.
 int tsi_pool_submit(TsQueue *q, TsWork *w);
 
+// The lock this queue is drained under, made ready. A submit does it on its
+// way past and a threadsafe function has no submit: the addon's own thread
+// posts straight to the completions, so the lock has to exist before that
+// thread does. Called on the loop thread, which is where one is created.
+int tsi_pool_arm(TsQueue *q);
+
+// A completion from a thread the pool does not own, which is what a call
+// through a threadsafe function is. `run` is never entered: the work happened
+// on somebody else's thread already and what is left is the half that has to
+// be on the loop's.
+void tsi_pool_post(TsQueue *q, TsWork *w);
+
+// A reason for this loop to stay awake that is not a piece of work in flight.
+// A referenced threadsafe function is one: node keeps the loop alive while a
+// thread may still call it, and what the deadlock check reads is this count.
+void tsi_pool_hold(TsQueue *q, int64_t delta);
+
 // The loop thread, at the top of a turn. Answers NULL when there is nothing,
 // and the caller runs `done` and frees the work itself.
 TsWork *tsi_pool_take(TsQueue *q);
@@ -64,6 +81,14 @@ TsWork *tsi_pool_take(TsQueue *q);
 // never reaches the completion queue. Answers NULL when the queue is empty or
 // its head belongs to another loop.
 TsWork *tsi_pool_steal(TsQueue *q);
+
+// Work taken back out of the pool's queue before any thread reached it.
+// Answers zero when one already has, which is the one thing a caller
+// cancelling work has to be told: `napi_cancel_async_work` promises the
+// completion will report `napi_cancelled`, and that can only be promised for
+// work that never ran. The caller owns `w` again where this answers non-zero,
+// completion included.
+int tsi_pool_withdraw(TsQueue *q, TsWork *w);
 
 int64_t tsi_pool_outstanding(TsQueue *q);
 

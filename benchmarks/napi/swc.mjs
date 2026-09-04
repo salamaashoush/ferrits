@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-const { transformSync, getTargetTriple } = createRequire(import.meta.url)(
+const { transform, transformSync, getTargetTriple } = createRequire(import.meta.url)(
   "@swc/core/binding.js",
 );
 
@@ -12,3 +12,7 @@ const options = Buffer.from(
   }),
 );
 console.log(transformSync("const x: number = 1 + 2;", false, options).code.trim());
+
+const signal = new AbortController().signal;
+console.log((await transform("const y: string = 'b';", false, options, signal)).code.trim());
+console.log((await transform("const z: boolean = true;", false, options)).code.trim());

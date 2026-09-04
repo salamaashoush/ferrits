@@ -1,5 +1,3 @@
-
-// 71 declared and not built.
 // The Node-API surface this compiler declares and has not built, each function
 // refusing by its own name.
 //
@@ -171,13 +169,6 @@ napi_status napi_get_prototype(napi_env env, napi_value object, napi_value* resu
   unbuilt("napi_get_prototype");
 }
 
-napi_status napi_get_property_names(napi_env env, napi_value object, napi_value* result) {
-  (void)env;
-  (void)object;
-  (void)result;
-  unbuilt("napi_get_property_names");
-}
-
 napi_status napi_delete_property(napi_env env, napi_value object, napi_value key, bool* result) {
   (void)env;
   (void)object;
@@ -200,22 +191,6 @@ napi_status napi_instanceof(napi_env env, napi_value object, napi_value construc
   (void)constructor;
   (void)result;
   unbuilt("napi_instanceof");
-}
-
-napi_status napi_create_external(napi_env env, void* data, node_api_basic_finalize finalize_cb, void* finalize_hint, napi_value* result) {
-  (void)env;
-  (void)data;
-  (void)finalize_cb;
-  (void)finalize_hint;
-  (void)result;
-  unbuilt("napi_create_external");
-}
-
-napi_status napi_get_value_external(napi_env env, napi_value value, void** result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_get_value_external");
 }
 
 napi_status node_api_throw_syntax_error(napi_env env, const char* code, const char* msg) {
@@ -276,34 +251,6 @@ napi_status node_api_create_sharedarraybuffer(napi_env env, size_t byte_length, 
   unbuilt("node_api_create_sharedarraybuffer");
 }
 
-napi_status napi_create_promise(napi_env env, napi_deferred* deferred, napi_value* promise) {
-  (void)env;
-  (void)deferred;
-  (void)promise;
-  unbuilt("napi_create_promise");
-}
-
-napi_status napi_resolve_deferred(napi_env env, napi_deferred deferred, napi_value resolution) {
-  (void)env;
-  (void)deferred;
-  (void)resolution;
-  unbuilt("napi_resolve_deferred");
-}
-
-napi_status napi_reject_deferred(napi_env env, napi_deferred deferred, napi_value rejection) {
-  (void)env;
-  (void)deferred;
-  (void)rejection;
-  unbuilt("napi_reject_deferred");
-}
-
-napi_status napi_is_promise(napi_env env, napi_value value, bool* is_promise) {
-  (void)env;
-  (void)value;
-  (void)is_promise;
-  unbuilt("napi_is_promise");
-}
-
 napi_status napi_run_script(napi_env env, napi_value script, napi_value* result) {
   (void)env;
   (void)script;
@@ -318,81 +265,12 @@ napi_status napi_adjust_external_memory(node_api_basic_env env, int64_t change_i
   unbuilt("napi_adjust_external_memory");
 }
 
-napi_status napi_create_date(napi_env env, double time, napi_value* result) {
-  (void)env;
-  (void)time;
-  (void)result;
-  unbuilt("napi_create_date");
-}
-
-napi_status napi_is_date(napi_env env, napi_value value, bool* is_date) {
-  (void)env;
-  (void)value;
-  (void)is_date;
-  unbuilt("napi_is_date");
-}
-
-napi_status napi_get_date_value(napi_env env, napi_value value, double* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_get_date_value");
-}
-
 napi_status node_api_post_finalizer(node_api_basic_env env, napi_finalize finalize_cb, void* finalize_data, void* finalize_hint) {
   (void)env;
   (void)finalize_cb;
   (void)finalize_data;
   (void)finalize_hint;
   unbuilt("node_api_post_finalizer");
-}
-
-napi_status napi_create_bigint_int64(napi_env env, int64_t value, napi_value* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_create_bigint_int64");
-}
-
-napi_status napi_create_bigint_uint64(napi_env env, uint64_t value, napi_value* result) {
-  (void)env;
-  (void)value;
-  (void)result;
-  unbuilt("napi_create_bigint_uint64");
-}
-
-napi_status napi_create_bigint_words(napi_env env, int sign_bit, size_t word_count, const uint64_t* words, napi_value* result) {
-  (void)env;
-  (void)sign_bit;
-  (void)word_count;
-  (void)words;
-  (void)result;
-  unbuilt("napi_create_bigint_words");
-}
-
-napi_status napi_get_value_bigint_int64(napi_env env, napi_value value, int64_t* result, bool* lossless) {
-  (void)env;
-  (void)value;
-  (void)result;
-  (void)lossless;
-  unbuilt("napi_get_value_bigint_int64");
-}
-
-napi_status napi_get_value_bigint_uint64(napi_env env, napi_value value, uint64_t* result, bool* lossless) {
-  (void)env;
-  (void)value;
-  (void)result;
-  (void)lossless;
-  unbuilt("napi_get_value_bigint_uint64");
-}
-
-napi_status napi_get_value_bigint_words(napi_env env, napi_value value, int* sign_bit, size_t* word_count, uint64_t* words) {
-  (void)env;
-  (void)value;
-  (void)sign_bit;
-  (void)word_count;
-  (void)words;
-  unbuilt("napi_get_value_bigint_words");
 }
 
 napi_status napi_get_all_property_names(napi_env env, napi_value object, napi_key_collection_mode key_mode, napi_key_filter key_filter, napi_key_conversion key_conversion, napi_value* result) {
@@ -467,20 +345,6 @@ NAPI_NO_RETURN void napi_fatal_error(const char* location, size_t location_len, 
   unbuilt("napi_fatal_error");
 }
 
-napi_status napi_async_init(napi_env env, napi_value async_resource, napi_value async_resource_name, napi_async_context* result) {
-  (void)env;
-  (void)async_resource;
-  (void)async_resource_name;
-  (void)result;
-  unbuilt("napi_async_init");
-}
-
-napi_status napi_async_destroy(napi_env env, napi_async_context async_context) {
-  (void)env;
-  (void)async_context;
-  unbuilt("napi_async_destroy");
-}
-
 napi_status napi_make_callback(napi_env env, napi_async_context async_context, napi_value recv, napi_value func, size_t argc, const napi_value* argv, napi_value* result) {
   (void)env;
   (void)async_context;
@@ -499,35 +363,6 @@ napi_status node_api_create_buffer_from_arraybuffer(napi_env env, napi_value arr
   (void)byte_length;
   (void)result;
   unbuilt("node_api_create_buffer_from_arraybuffer");
-}
-
-napi_status napi_create_async_work(napi_env env, napi_value async_resource, napi_value async_resource_name, napi_async_execute_callback execute, napi_async_complete_callback complete, void* data, napi_async_work* result) {
-  (void)env;
-  (void)async_resource;
-  (void)async_resource_name;
-  (void)execute;
-  (void)complete;
-  (void)data;
-  (void)result;
-  unbuilt("napi_create_async_work");
-}
-
-napi_status napi_delete_async_work(napi_env env, napi_async_work work) {
-  (void)env;
-  (void)work;
-  unbuilt("napi_delete_async_work");
-}
-
-napi_status napi_queue_async_work(node_api_basic_env env, napi_async_work work) {
-  (void)env;
-  (void)work;
-  unbuilt("napi_queue_async_work");
-}
-
-napi_status napi_cancel_async_work(node_api_basic_env env, napi_async_work work) {
-  (void)env;
-  (void)work;
-  unbuilt("napi_cancel_async_work");
 }
 
 napi_status napi_get_node_version(node_api_basic_env env, const napi_node_version** version) {
