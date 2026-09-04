@@ -80,6 +80,22 @@ pub struct Body {
     /// being `ts_worker_start` through a pointer, so it has to be a root of the
     /// dead-code walk.
     pub is_worker: bool,
+    /// The environment this body reads is alive for the whole call, so a value
+    /// taken out of it needs no reference of its own.
+    ///
+    /// True only of a lambda `tsllvm:parallel` lifted into a kernel, and the
+    /// proof is that lowering's rather than this pass's: the callback is
+    /// written at the call, so the closure has exactly one use, the lowering
+    /// holds it in a local across `ts_par_run`, and nothing the body can reach
+    /// names it. An ordinary lambda has none of that, JavaScript letting a
+    /// function drop the last reference to itself while it is running, which is
+    /// why this is a flag rather than the default.
+    ///
+    /// What it buys is the whole of what made a counted capture a data race:
+    /// binding an environment slot to a local took a reference, so every slice
+    /// ran the same non-atomic increment on one header, which is what `--tsan`
+    /// reported.
+    pub env_borrowed: bool,
     /// Where a call that is not inside any `try` unwinds to: one block per
     /// body, holding nothing but a `Resume`, created the first time something
     /// needs it. Whether it earns a landing pad is not knowable until `rc.rs`
@@ -106,6 +122,7 @@ impl Body {
             coroutine: None,
             is_entry: false,
             is_worker: false,
+            env_borrowed: false,
             fallback_pad: None,
         }
     }

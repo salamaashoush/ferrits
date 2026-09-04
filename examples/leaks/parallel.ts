@@ -36,8 +36,25 @@ const src = new Float64Array(N);
 const out = new Float64Array(N);
 for (let i = 0; i < N; i++) src[i] = i + 1;
 
+// A body over arrays declared inside a function, which the closure captures
+// rather than reaching as module bindings. Those reads are borrows, so the
+// counting pass emits neither a dup nor a drop for them; what would show here
+// is the escape test letting one out, which would be a reference nothing gives
+// back.
+function inFunction(by: number): number {
+  const from = new Float64Array(N);
+  const into = new Float64Array(N);
+  for (let i = 0; i < N; i++) from[i] = i;
+  parFor(0, N, (i) => {
+    into[i] = from[i]! * by;
+  });
+  return into[N - 1]!;
+}
+
 let sink = 0;
 for (let t = 0; t < TURNS; t++) {
+  sink += inFunction(t % 3);
+
   const doubled = parMap(src, (x) => x * 2);
   sink += doubled[N - 1]!;
 

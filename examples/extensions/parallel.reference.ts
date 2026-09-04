@@ -49,4 +49,17 @@ const fewOut = new Float64Array(3);
 for (let i = 0; i < 3; i++) fewOut[i] = few[i]! * 10;
 console.log("few " + fewOut.join(","));
 
+function scaled(by: number): number {
+  const local = new Float64Array(N);
+  const into = new Float64Array(N);
+  for (let i = 0; i < N; i++) local[i] = i;
+  for (let i = 0; i < N; i++) {
+    into[i] = local[i]! * by;
+  }
+  let sum = 0;
+  for (let i = 0; i < N; i++) sum += into[i]!;
+  return sum;
+}
+console.log("captured " + scaled(3) + " " + scaled(0.5));
+
 console.log("width " + true);

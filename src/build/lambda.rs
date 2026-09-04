@@ -364,7 +364,12 @@ impl<'a> Builder<'a> {
             let ty = self.var_ty(*sym);
             let repr = self.var_repr(*sym);
             let boxed = self.a.boxed.contains(sym);
-            let l = self.body.new_local(ty.clone(), repr, None);
+            // Under the name the program wrote, which the IR is easier to read
+            // for and which a message about a capture needs: without it
+            // `tsllvm:parallel` could say a slice was writing a shared cell and
+            // not which one.
+            let named = Some(self.graph.symbol_name(*sym).to_string());
+            let l = self.body.new_local(ty.clone(), repr, named);
             self.body.locals[l as usize].boxed = boxed;
             self.body.locals[l as usize].cell = boxed;
             let read = RValue::Load(Place::Field {

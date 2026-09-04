@@ -701,9 +701,28 @@ capture is *owned*: the body binds it to a local, which takes a reference, so
 every slice ran `ts_array_dup` on the same header at once. A module binding is
 not that, the body reading it where it stands, which is why
 `examples/extensions/parallel.ts` was clean and a body one scope down was not.
-`capturable` is now a second predicate beside `crossable` and refuses a counted
-capture by name. What would relax it is the environment being borrowed rather
-than owned, which is a change to the counting pass.
+The first answer was to refuse a counted capture by name, and it was too
+narrow: a captured *parameter* lives in a heap cell whether the body writes it
+or not, so `parFor(0, n, (i) => { out[i] = f * i })` inside a function was
+refused for `f` as well as for `out`.
+
+So the environment is borrowed instead. `Body::env_borrowed` and
+`rc::mark_env_borrows` are the whole of it, and they are `mark_global_borrows`
+one rung over: there a module binding holds its value for the whole run, here
+the closure holds the environment for the whole call. What makes that true is
+the lowering's rather than the counting pass's, which is why it is a flag and
+not the default: the callback is written at the call, so the closure has
+exactly one use, the lowering holds it across `ts_par_run`, and nothing the
+body can reach names it. JavaScript lets an ordinary function drop the last
+reference to itself while it is running, and none of that would hold for one.
+
+A cell is in the group where `mark_global_borrows` leaves it out, and that
+rests on the other half: `thread_safe` refuses a body that *writes* through
+one, a slice writing a shared cell being the race this is all about. What is
+left is the read.
+
+`capturable` is now the same question as `crossable` again, and a body may
+capture what it may read.
 
 `just tsan` finds its files by what they import rather than by a list, so a
 threaded example added later is covered without anyone remembering, and it is

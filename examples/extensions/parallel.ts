@@ -72,6 +72,25 @@ few[1] = 2;
 few[2] = 3;
 console.log("few " + parMap(few, (x) => x * 10).join(","));
 
+// A body inside a function, over arrays declared inside it. These are
+// captures rather than module bindings, so the closure's environment holds
+// them and the body reads them out of it. That read used to take a reference,
+// which several slices ran at once on one header, and `--tsan` is what
+// reported it; the environment is borrowed now, the closure being alive for as
+// long as the call runs.
+function scaled(by: number): number {
+  const local = new Float64Array(N);
+  const into = new Float64Array(N);
+  for (let i = 0; i < N; i++) local[i] = i;
+  parFor(0, N, (i) => {
+    into[i] = local[i]! * by;
+  });
+  let sum = 0;
+  for (let i = 0; i < N; i++) sum += into[i]!;
+  return sum;
+}
+console.log("captured " + scaled(3) + " " + scaled(0.5));
+
 // The pool's width is a number the program may ask for. What it is depends on
 // the machine, so what is printed is that it is one at least: the answer has
 // to be the same under node, where the reference computes it serially.

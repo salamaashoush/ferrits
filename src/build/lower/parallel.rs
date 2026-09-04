@@ -120,17 +120,6 @@ fn sendable<'a>(b: &Builder<'a>, lam: &crate::infer::Lambda, span: Span, what: &
     }
     for sym in &lam.captures {
         let name = b.graph.symbol_name(*sym).to_string();
-        if b.a.boxed.contains(sym) {
-            return err(
-                b.file,
-                span,
-                format!(
-                    "`{what}`'s body assigns `{name}`, which lives in a cell it shares with \
-                     the frame around it; every slice would be writing the same eight bytes. \
-                     Give each slice its own element of an array, or fold with `parReduce`"
-                ),
-            );
-        }
         let ty = b.var_ty(*sym);
         if !capturable(&ty) {
             return err(
@@ -216,13 +205,30 @@ fn thread_safe<'a>(b: &Builder<'a>, fname: &str, span: Span, what: &str) -> R<()
                 StmtKind::Eval(rv) => (None, Some(rv)),
                 _ => (None, None),
             };
-            if let Some(Place::Global(g)) = written {
-                note(format!(
+            match written {
+                Some(Place::Global(g)) => note(format!(
                     "`{what}`'s body assigns `{}`, which is one module binding every \
                      slice would be writing at once. Give each slice an element of its \
                      own, or fold with `parReduce`",
                     shown(g)
-                ));
+                )),
+                // A captured variable the body writes lives in a heap cell the
+                // frame around it shares, so every slice would be writing the
+                // same eight bytes. Reading one is a load and is fine, which is
+                // why this is about the write and not about the capture: a
+                // parameter a closure names is in a cell whether the body
+                // writes it or not.
+                Some(Place::Cell(l)) => {
+                    let n = body.locals[*l as usize].name.clone();
+                    note(format!(
+                        "`{what}`'s body assigns `{}`, which lives in a cell it shares \
+                         with the frame around it; every slice would be writing the same \
+                         eight bytes. Give each slice an element of its own, or fold with \
+                         `parReduce`",
+                        n.unwrap_or_else(|| "a captured variable".into())
+                    ));
+                }
+                _ => {}
             }
             if let Some(rv) = rv {
                 for g in read_globals(rv) {
@@ -331,19 +337,16 @@ fn callee_out(func: &Callee) -> Option<String> {
 /// and the read is a plain load, which is why the two questions have different
 /// answers and why this is a second predicate rather than the same one.
 ///
-/// A `SharedArrayBuffer` is the exception and is counted atomically, both
-/// threads holding one being the whole of what it is for.
+/// What a body may capture, which is now the same set it may read.
 ///
-/// What would relax this is the environment being borrowed rather than owned.
-/// The closure is alive for as long as the call runs, the caller holding it,
-/// so every value in it is; `LocalDecl::borrows` is the flag that already says
-/// so for an interior pointer, and marking a lifted body's env reads with it
-/// is a change to the counting pass rather than to this file.
+/// It was narrower. A capture is copied into the closure's environment and the
+/// body binds it to a local, and binding one used to take a reference:
+/// `--tsan` reported `ts_array_dup` from several slices at once on a `parFor`
+/// whose output array was a `const` inside a function. `Body::env_borrowed`
+/// and `rc::mark_env_borrows` are what removed the reference, so the question
+/// is the same one again and this stays as the place it is asked.
 fn capturable(t: &Ty) -> bool {
-    match t.inner() {
-        Ty::SharedArrayBuffer => true,
-        other => !crate::rc::runtime_counts(other) && crossable(other),
-    }
+    crossable(t)
 }
 
 /// What several threads may hold at once: a value with no count, or one whose
@@ -402,6 +405,16 @@ fn build<'a>(b: &mut Builder<'a>, cx: Cx<'a>, kind: Kind) -> R<(RValue, Ty, Repr
     // other half of the `Send` question: a capture is not the only way a value
     // reaches a thread.
     thread_safe(b, &fname, cb_e.span(), what)?;
+    // The environment is alive for the whole call, so the body may read it
+    // without a reference of its own. That promise is this lowering's to make
+    // and nobody else's: the callback is written at the call, so the closure
+    // has exactly one use, `closure` above holds it across `ts_par_run`, and
+    // nothing the body can reach names it. Without it a captured array's count
+    // was a non-atomic increment several slices ran at once, which is what
+    // `--tsan` reported and what `rc::mark_env_borrows` now removes.
+    if let Some(lifted) = b.extra.iter_mut().find(|x| x.name.trim_start_matches('@') == fname) {
+        lifted.env_borrowed = true;
+    }
 
     match kind {
         Kind::Map => build_map(b, cx, &fname, closure),

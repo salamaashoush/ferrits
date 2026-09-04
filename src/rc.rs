@@ -806,6 +806,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_frame_locals(body);
     mark_borrowed_params(body);
     mark_global_borrows(body, slots);
+    mark_env_borrows(body);
     mark_frozen_element_borrows(body, slots);
     mark_element_borrows(body);
     mark_retag_borrows(body);
@@ -2992,6 +2993,142 @@ fn mark_frozen_element_borrows(body: &mut Body, slots: &Slots) {
 /// count as keeping it, because that local is being borrowed too. The builder
 /// routes every global read through a temporary, so without that the group
 /// would be the temporary alone and the temporary is always copied.
+/// A value read out of the environment, held without a reference of its own.
+///
+/// The same shape as `mark_global_borrows` one rung over, and sound for the
+/// same reason: the container outlives every read. There a module binding holds
+/// its value for the whole run; here the closure holds the environment for the
+/// whole call, and `Body::env_borrowed` is the lowering's promise that nothing
+/// the body can reach names the closure. Only `lower::parallel` makes that
+/// promise, so only its kernels' callbacks are walked.
+///
+/// Without it a `parFor` capturing an array ran `ts_array_dup` on one header
+/// from every slice at once, which is the non-atomic increment the whole
+/// counting design rests on not being shared. `--tsan` is what found it and is
+/// what holds this.
+fn mark_env_borrows(body: &mut Body) {
+    if !body.env_borrowed {
+        return;
+    }
+    let n = body.locals.len();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Def {
+        /// One slot of one environment layout, which is the only definition
+        /// that may borrow: two slots are two values and a local that is
+        /// sometimes one and sometimes the other is neither.
+        Slot(u32, u32),
+        Copy(LocalId),
+        Undef,
+        Other,
+    }
+    let mut defs: Vec<Vec<Def>> = vec![Vec::new(); n];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            defs[*l as usize].push(match rv {
+                RValue::Load(Place::Field { index, owner: FieldOwner::Env(e), .. }) => {
+                    Def::Slot(*e, *index)
+                }
+                RValue::Use(Operand::Const(Const::Undef)) => Def::Undef,
+                RValue::Use(o) => match o.place() {
+                    Some(Place::Local(m)) => Def::Copy(*m),
+                    _ => Def::Other,
+                },
+                _ => Def::Other,
+            });
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } = &blk.term
+        {
+            defs[*l as usize].push(Def::Other);
+        }
+    }
+
+    // A cell is in, where `mark_global_borrows` leaves it out, and the reason
+    // is the promise `env_borrowed` carries. A cell is the location the frame
+    // and the closure share, so borrowing one is only safe while nothing
+    // writes through it, and `lower::parallel::thread_safe` refuses a body
+    // that does: a slice writing a shared cell is the race this is all about,
+    // and it is a compile error naming the variable. What is left is the read,
+    // and the closure holds the cell for as long as the call runs.
+    //
+    // Leaving it out was not an option. A captured *parameter* lives in a cell
+    // whether the body writes it or not, so `parFor(0, n, (i) => { out[i] = f
+    // * i })` inside a function counted `f`'s cell on every slice, which is
+    // the same non-atomic increment one rung along.
+    let eligible = |l: LocalId| -> bool {
+        let d = &body.locals[l as usize];
+        !d.borrowed && !d.on_stack && !body.params.contains(&l)
+    };
+
+    let mut group: HashSet<LocalId> = HashSet::default();
+    for l in 0..n as LocalId {
+        if !eligible(l) || defs[l as usize].is_empty() {
+            continue;
+        }
+        let mut slot: Option<(u32, u32)> = None;
+        let ok = defs[l as usize].iter().all(|d| match d {
+            Def::Undef => true,
+            Def::Slot(e, i) => match slot {
+                Some(seen) => seen == (*e, *i),
+                None => {
+                    slot = Some((*e, *i));
+                    true
+                }
+            },
+            _ => false,
+        });
+        if ok && slot.is_some() {
+            group.insert(l);
+        }
+    }
+    if group.is_empty() {
+        return;
+    }
+
+    // A local whose every definition is a copy of one already in the group is
+    // the same borrow under another name.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for l in 0..n as LocalId {
+            if group.contains(&l) || !eligible(l) || defs[l as usize].is_empty() {
+                continue;
+            }
+            let joins = defs[l as usize].iter().all(|d| match d {
+                Def::Undef => true,
+                Def::Copy(m) => group.contains(m),
+                _ => false,
+            });
+            if joins {
+                group.insert(l);
+                changed = true;
+            }
+        }
+    }
+
+    // Anything the body keeps rather than reads comes out, and takes with it
+    // whatever was only in because it was copied there. A borrow that outlives
+    // the call is the one thing this cannot allow.
+    loop {
+        let kept = retained_locals(body, &group);
+        let bad: Vec<LocalId> = group.iter().copied().filter(|l| kept.contains(l)).collect();
+        if bad.is_empty() {
+            break;
+        }
+        for l in bad {
+            group.remove(&l);
+        }
+        if group.is_empty() {
+            return;
+        }
+    }
+
+    for l in group {
+        body.locals[l as usize].borrowed = true;
+    }
+}
+
 fn mark_global_borrows(body: &mut Body, slots: &Slots) {
     let n = body.locals.len();
     // Every definition of each local, as either the global it reads, a copy of
