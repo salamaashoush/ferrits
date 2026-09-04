@@ -712,6 +712,40 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       which is the argument for a library written in the language:
       `examples/conformance/generators.ts` yields both members now and
       delegates to an array of one
+- [x] BU. What else a frozen binding is worth, which is more than the counting.
+      `frozen_globals` proved the array cannot change in order to license the
+      borrow, and the same proof answers two questions the code was still
+      asking at run time: how long the array is, which the literal that made it
+      said, and whether an element is the null pointer, which the element type
+      said. The length becomes a constant, so a bounds check on a constant
+      index folds. The load carries `!nonnull`, so the test `a[i]!` compiles to
+      folds in LLVM rather than here, the local that test reads being the join
+      of the element and the `undefined` the out-of-range arm answers.
+
+      Neither is about the compare. LLVM will not hoist a load a branch guards,
+      so `draw.rect(RECTS[i], colour)` four times a turn reloaded the payload
+      pointer and all four elements every turn, each behind its own bounds
+      check and its own `!`. Fold both and the body is straight-line, LICM
+      lifts the lot, and over data the compiler cannot see through it is 220
+      million instructions retired against 90 million and 38 ms against 28,
+      which is to the instruction what the same frame costs with the four
+      elements hoisted into locals by hand. Folding the bounds check alone
+      reaches 170 million and no time at all, the null test still standing
+      between the second element and the loop header.
+
+      Over `benchmarks/micro/singleton.ts`'s own data it is not 28 ms either.
+      With the loads gone the body is loop invariant, so LLVM closes five
+      million turns of it into the sum they come to and the row reads 0 against
+      node's 17 and bun's 17. The file says so rather than being reshaped until
+      it measures something again: the checksum still has to agree with both
+      engines, and a regression anywhere in the chain puts the milliseconds
+      back, which makes it a better guard than a number.
+      `examples/conformance/frozen_arrays.ts` is where the behaviour is
+      pinned. Six of its shapes are ways of *not* being one: an element type
+      that admits the absence, a store past the end, `new Array(n)`, a literal
+      built from a spread, and an array shortened afterwards. The sixth is
+      numbers, whose slots have no spare bit pattern for an absence, so an
+      element load out of one can claim nothing either way
 - [x] BQ. `AbortSignal.abort` and `AbortSignal.any`, the two statics that
       answer a signal nothing owns a controller for. `any` is a list of sources
       each holding the other end: the derived signal holds a reference to every

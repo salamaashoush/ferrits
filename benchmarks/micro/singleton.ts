@@ -2,13 +2,29 @@
 // array. `draw.rect(RECTS[i], colour)` is the shape, and it is what the
 // graphics sugar costs over the raw binding.
 //
-// Both of those are read out of a binding written once before the program
-// runs, so counting either buys nothing: the binding holds its reference for
-// the whole run and the value cannot go while the call is in it. The frame
-// below emitted 48 counting operations, then 20 once the singleton was
-// borrowed, and emits none now the rectangle out of the array is borrowed
-// too: 1.11 billion instructions retired, then 530 million, now 235 million,
-// and 27 ms, then 13, now 12.
+// Three things about it were pure cost and each is gone. The singleton and the
+// array are read out of bindings written once before the program runs, so
+// counting either buys nothing. The rectangle is read out of an array nothing
+// in the program can change, so counting that buys nothing either. And the
+// length of that array and the null test on each read are answers the compiler
+// already has. The frame emitted 48 counting operations, then 20, and emits
+// none.
+//
+// The last of those is worth more than the compare it removes. LLVM will not
+// hoist a load a branch guards, so with the bounds check and the `!` in place
+// the payload pointer and all four elements were reloaded every turn. Without
+// them the body is straight-line, LICM lifts the lot, and over data the
+// compiler cannot see through that is 220 million instructions retired against
+// 90 million and 38 ms against 28.
+//
+// Over the data below it is not 28 ms, it is nothing at all: with the loads
+// gone the whole body is loop invariant, so LLVM closes five million turns of
+// it into the sum it comes to and the program prints a zero. That is the row
+// this file is now, against node's 17 and bun's 17, and it is a real answer
+// rather than a missing one: the checksum below still has to agree with both
+// engines, and a regression anywhere in the chain above puts the milliseconds
+// back.
+
 class Rect {
   x: number;
   y: number;

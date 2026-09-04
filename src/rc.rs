@@ -653,8 +653,10 @@ pub struct Slots {
     stable: HashSet<String>,
     /// The same question one level in: the bindings whose array still holds
     /// every element it was given, which is what `mark_frozen_element_borrows`
-    /// reads one out of.
-    frozen: HashSet<String>,
+    /// reads one out of. The value is what the literal that wrote it said,
+    /// which is what `apply_frozen_facts` answers a `len` with and marks an
+    /// element load `!nonnull` from.
+    frozen: HashMap<String, Frozen>,
 }
 
 impl Slots {
@@ -700,7 +702,12 @@ impl Slots {
     /// Whether the array a module-level binding holds still holds every
     /// element it was given, for the whole of the run.
     fn frozen_global(&self, name: &str) -> bool {
-        self.frozen.contains(name)
+        self.frozen.contains_key(name)
+    }
+
+    /// What the literal that made one of those said about it.
+    fn frozen_facts(&self, name: &str) -> Frozen {
+        self.frozen.get(name).copied().unwrap_or_default()
     }
 
     /// What a store into this place overwrites, where that is a counted value
@@ -2486,8 +2493,44 @@ fn stable_globals(bodies: &[Body]) -> HashSet<String> {
 /// Getting this wrong frees a value the array still points at rather than
 /// leaking one, which is what `--rc-check` poisons a block to catch and what
 /// `rc-test.sh` runs every program under.
-fn frozen_globals(bodies: &[Body], stable: &HashSet<String>) -> HashSet<String> {
-    let mut out = stable.clone();
+fn frozen_globals(bodies: &[Body], stable: &HashSet<String>) -> HashMap<String, Frozen> {
+    // What the one write that made the array said about it. Nothing that could
+    // change either survives the walk below, so both hold for the whole run.
+    let mut made: HashMap<String, Option<Frozen>> = HashMap::default();
+    for body in bodies {
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
+                let f = match rv {
+                    RValue::Array { items, elem, .. } => Some(Frozen {
+                        len: Some(items.len() as u64),
+                        // Every slot holds a value of the element type, and one
+                        // that cannot be absent cannot be the null pointer.
+                        nonnull: elem.is_ptr()
+                            && !elem.is_opt()
+                            && !matches!(elem, Ty::Null | Ty::Undef | Ty::Void),
+                    }),
+                    _ => None,
+                };
+                // A second write says nothing rather than two things: the two
+                // may disagree, and `stable_globals` has refused the binding
+                // anyway.
+                match made.entry(g.clone()) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        e.insert(None);
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(f);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: HashMap<String, Frozen> = stable
+        .iter()
+        .map(|g| (g.clone(), made.get(g).copied().flatten().unwrap_or_default()))
+        .collect();
     for body in bodies {
         // Every local that may name what a binding holds, and which bindings
         // those are. A copy either way names the same value, because the
@@ -2529,7 +2572,7 @@ fn frozen_globals(bodies: &[Body], stable: &HashSet<String>) -> HashSet<String> 
         }
 
         let named = |l: LocalId| names.contains_key(&l);
-        let spoil = |l: LocalId, out: &mut HashSet<String>| {
+        let spoil = |l: LocalId, out: &mut HashMap<String, Frozen>| {
             for g in names.get(&l).into_iter().flatten() {
                 out.remove(g);
             }
@@ -2628,6 +2671,205 @@ fn blocks_on_a_cycle(body: &Body) -> HashSet<BlockId> {
     out
 }
 
+/// One definition of a local, as the little the two frozen passes ask about it.
+#[derive(Clone, Copy, PartialEq)]
+enum Def<'a> {
+    Global(&'a str),
+    Element(LocalId),
+    Copy(LocalId),
+    Undef,
+    Other,
+}
+
+/// Every definition of every local, as one of those five.
+fn frozen_defs(body: &Body) -> Vec<Vec<Def<'_>>> {
+    let mut defs: Vec<Vec<Def>> = vec![Vec::new(); body.locals.len()];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            defs[*l as usize].push(match rv {
+                RValue::Load(Place::Global(g)) => Def::Global(g.as_str()),
+                RValue::Load(Place::Index { base, .. }) => Def::Element(*base),
+                RValue::Use(Operand::Const(Const::Undef)) => Def::Undef,
+                RValue::Use(o) => match o.place() {
+                    Some(Place::Local(m)) => Def::Copy(*m),
+                    _ => Def::Other,
+                },
+                _ => Def::Other,
+            });
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } = &blk.term
+        {
+            defs[*l as usize].push(Def::Other);
+        }
+    }
+    defs
+}
+
+/// Whether the definitions above account for every value a local holds, which
+/// is the whole of what makes reading them an answer.
+///
+/// A parameter is the one that bites, and it is not tidiness. What arrives in
+/// one is not a definition this can see, so `function f(xs: T[]) { const a =
+/// xs[0]; xs = FROZEN; }` read every definition of `xs` as the frozen binding
+/// and borrowed an element of the caller's array, which the caller is free to
+/// pop. `confined` refuses a parameter for the same reason. A cell and an
+/// interior pointer are the same gap by another route: what the local holds is
+/// somewhere else, and a store through it is not an assignment to it.
+fn value_accounted_for(body: &Body, l: LocalId) -> bool {
+    let d = &body.locals[l as usize];
+    !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
+}
+
+/// The locals that name what a frozen binding holds, and which binding each
+/// names: every definition reads one and the same one, and then whatever names
+/// the same array by a copy.
+fn frozen_containers<'a>(
+    body: &Body,
+    defs: &[Vec<Def<'a>>],
+    slots: &Slots,
+) -> HashMap<LocalId, &'a str> {
+    let n = body.locals.len() as LocalId;
+    let mut out: HashMap<LocalId, &'a str> = HashMap::default();
+    for l in 0..n {
+        if defs[l as usize].is_empty() || !value_accounted_for(body, l) {
+            continue;
+        }
+        let mut names: Option<&'a str> = None;
+        let ok = defs[l as usize].iter().all(|d| match d {
+            Def::Undef => true,
+            Def::Global(g) => match names {
+                Some(seen) => seen == *g,
+                None => {
+                    names = Some(g);
+                    true
+                }
+            },
+            _ => false,
+        });
+        if let Some(g) = names.filter(|_| ok) {
+            if slots.frozen_global(g) {
+                out.insert(l, g);
+            }
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for l in 0..n {
+            if out.contains_key(&l) || defs[l as usize].is_empty() || !value_accounted_for(body, l)
+            {
+                continue;
+            }
+            let mut names: Option<&'a str> = None;
+            let joins = defs[l as usize].iter().all(|d| match d {
+                Def::Undef => true,
+                Def::Copy(m) => match (out.get(m), names) {
+                    (Some(g), None) => {
+                        names = Some(g);
+                        true
+                    }
+                    (Some(g), Some(seen)) => *g == seen,
+                    (None, _) => false,
+                },
+                _ => false,
+            });
+            if joins {
+                // A local every one of whose definitions is the null a counted
+                // local starts as names no binding, and joins as whichever one
+                // the copies into it did. It only ever holds null, so it can
+                // read as either without saying anything untrue.
+                let Some(g) = names else { continue };
+                out.insert(l, g);
+                changed = true;
+            }
+        }
+    }
+    out
+}
+
+/// What the literal that wrote a frozen binding said about the array it made.
+///
+/// Both hold for the whole run for the same reason the borrow above does:
+/// nothing in the program can push, pop, splice, truncate or store through an
+/// index of it, or `frozen_globals` would not have answered for it.
+#[derive(Clone, Copy, Default)]
+struct Frozen {
+    /// How many elements, where the write was an array literal.
+    len: Option<u64>,
+    /// Whether the element type admits the null pointer. `Rect[]` does not and
+    /// `(Rect | undefined)[]` does.
+    nonnull: bool,
+}
+
+/// The two things a frozen binding lets the code around it stop doing: check
+/// the length of the array, and test an element for null.
+///
+/// Both matter for one reason, and it is not the compare. LLVM will not hoist a
+/// load that a branch guards, so `draw.rect(RECTS[i], colour)` four times a
+/// turn reloaded the payload pointer and all four elements every turn, each
+/// behind its own bounds check and its own `a[i]!`. Fold both and the loads are
+/// unconditional, LICM lifts them out of the loop, and 220 million instructions
+/// retired become 90 million and 38 ms become 29. Folding the bounds check
+/// alone reaches 170 million and no time at all, the null test after it still
+/// standing between the second element and the loop header.
+///
+/// Neither is written into the MIR twice over: the length becomes a constant
+/// the arithmetic around it folds, and the null test folds in LLVM off a
+/// `!nonnull` on the load, because in this MIR the local the test reads is the
+/// join of the element and the `undefined` the out-of-range arm answers.
+///
+/// Before the binding is written it holds null, and a `len` of that segfaults
+/// where this answers a number. The loader is what makes that unreachable
+/// rather than this: a `const` initialised from another file is an ordering
+/// constraint it will not break, so nothing reads one of these before the
+/// initialiser that wrote it has run.
+pub fn apply_frozen_facts(body: &mut Body, slots: &Slots) -> usize {
+    let defs = frozen_defs(body);
+    let container = frozen_containers(body, &defs, slots);
+    if container.is_empty() {
+        return 0;
+    }
+    let facts: HashMap<LocalId, Frozen> =
+        container.iter().map(|(l, g)| (*l, slots.frozen_facts(g))).collect();
+
+    let mut done = 0;
+    for (l, f) in &facts {
+        if f.nonnull {
+            body.locals[*l as usize].nonnull_elems = true;
+            done += 1;
+        }
+    }
+    for b in 0..body.blocks.len() {
+        for i in 0..body.blocks[b].stmts.len() {
+            let StmtKind::Assign(Place::Local(d), RValue::Len(o)) = &body.blocks[b].stmts[i].kind
+            else {
+                continue;
+            };
+            let (d, Some(l)) = (*d, o.local()) else { continue };
+            let Some(n) = facts.get(&l).and_then(|f| f.len) else { continue };
+            let decl = &body.locals[d as usize];
+            if decl.ty != Ty::Num {
+                continue;
+            }
+            // A length is a whole number either way, and which of the two the
+            // slot holds is what representation selection decided.
+            let c = match decl.repr {
+                Repr::Int => Const::Int(n as i64),
+                Repr::F64 => Const::F64((n as f64).to_bits()),
+            };
+            body.blocks[b].stmts[i].kind =
+                StmtKind::Assign(Place::Local(d), RValue::Use(Operand::Const(c)));
+            done += 1;
+        }
+    }
+    done
+}
+
 /// A local that names an element of an array a module-level binding holds,
 /// without keeping it alive.
 ///
@@ -2653,99 +2895,14 @@ fn blocks_on_a_cycle(body: &Body) -> HashSet<BlockId> {
 /// join undoes.
 fn mark_frozen_element_borrows(body: &mut Body, slots: &Slots) {
     let n = body.locals.len();
-    // Every definition of each local, as the one thing about it this asks.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Def<'a> {
-        Global(&'a str),
-        Element(LocalId),
-        Copy(LocalId),
-        Undef,
-        Other,
-    }
-    let mut defs: Vec<Vec<Def>> = vec![Vec::new(); n];
-    for blk in &body.blocks {
-        for st in &blk.stmts {
-            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
-            defs[*l as usize].push(match rv {
-                RValue::Load(Place::Global(g)) => Def::Global(g.as_str()),
-                RValue::Load(Place::Index { base, .. }) => Def::Element(*base),
-                RValue::Use(Operand::Const(Const::Undef)) => Def::Undef,
-                RValue::Use(o) => match o.place() {
-                    Some(Place::Local(m)) => Def::Copy(*m),
-                    _ => Def::Other,
-                },
-                _ => Def::Other,
-            });
-        }
-        if let Term::Call { dest: Some(Place::Local(l)), .. }
-        | Term::Await { dest: Some(Place::Local(l)), .. } = &blk.term
-        {
-            defs[*l as usize].push(Def::Other);
-        }
-    }
-
-    // A local whose value the definitions above account for, which is the whole
-    // of what makes reading them an answer.
-    //
-    // A parameter is the one that bites, and it is not tidiness. What arrives
-    // in one is not a definition this can see, so `function f(xs: T[]) { const
-    // a = xs[0]; xs = FROZEN; }` read every definition of `xs` as the frozen
-    // binding and borrowed an element of the caller's array, which the caller
-    // is free to pop. `confined` refuses a parameter for the same reason. A
-    // cell and an interior pointer are the same gap by another route: what the
-    // local holds is somewhere else, and a store through it is not an
-    // assignment to it.
-    let accounted = |l: LocalId| -> bool {
-        let d = &body.locals[l as usize];
-        !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
-    };
-
-    // The containers: a local whose every definition reads one frozen binding,
-    // and then whatever names the same array by a copy.
-    let mut container: HashSet<LocalId> = HashSet::default();
-    for l in 0..n as LocalId {
-        if defs[l as usize].is_empty() || !accounted(l) {
-            continue;
-        }
-        let mut names: Option<&str> = None;
-        let ok = defs[l as usize].iter().all(|d| match d {
-            Def::Undef => true,
-            Def::Global(g) => match names {
-                Some(seen) => seen == *g,
-                None => {
-                    names = Some(g);
-                    true
-                }
-            },
-            _ => false,
-        });
-        if ok && names.is_some_and(|g| slots.frozen_global(g)) {
-            container.insert(l);
-        }
-    }
+    let defs = frozen_defs(body);
+    let container = frozen_containers(body, &defs, slots);
     if container.is_empty() {
         return;
     }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for l in 0..n as LocalId {
-            if container.contains(&l) || defs[l as usize].is_empty() || !accounted(l) {
-                continue;
-            }
-            let joins = defs[l as usize].iter().all(|d| match d {
-                Def::Undef => true,
-                Def::Copy(m) => container.contains(m),
-                _ => false,
-            });
-            if joins {
-                container.insert(l);
-                changed = true;
-            }
-        }
-    }
 
-    let eligible = |l: LocalId| -> bool { !body.locals[l as usize].borrowed && accounted(l) };
+    let eligible =
+        |l: LocalId| -> bool { !body.locals[l as usize].borrowed && value_accounted_for(body, l) };
 
     // The elements: a local whose every definition reads one out of a container
     // above, and at least one of them does.
@@ -2759,7 +2916,7 @@ fn mark_frozen_element_borrows(body: &mut Body, slots: &Slots) {
             Def::Undef => true,
             Def::Element(b) => {
                 read = true;
-                container.contains(b)
+                container.contains_key(b)
             }
             _ => false,
         });

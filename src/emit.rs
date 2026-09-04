@@ -4722,8 +4722,17 @@ impl<'a> Emitter<'a> {
                 let sll = self.elem_store_ll(b, *base);
                 let ep = self.elem_ptr(&arr, &idx, sll);
                 let tag = self.elem_tbaa(b, *base);
+                // A frozen binding's array holds what its literal put there,
+                // so an element out of one is never null and the test `a[i]!`
+                // compiles to folds. That is what lets the load leave the loop:
+                // LLVM will not hoist one that a branch guards.
+                let nn = if sll == "ptr" && b.locals[*base as usize].nonnull_elems {
+                    format!(", !nonnull !{MD_EMPTY}")
+                } else {
+                    String::new()
+                };
                 let t = self.t();
-                self.line(format!("{t} = load {sll}, ptr {ep}{tag}"));
+                self.line(format!("{t} = load {sll}, ptr {ep}{tag}{nn}"));
                 if sll == ll {
                     return (t, ll.into());
                 }

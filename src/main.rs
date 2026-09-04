@@ -438,6 +438,7 @@ fn main() {
                 }
                 let slots = rc::Slots::new(&analysis, &b.envs, &frames, &b.global_types(), &all);
                 for body in &mut all {
+                    rc::apply_frozen_facts(body, &slots);
                     rc::insert(body, &slots);
                     rc::finish_unwind_edges(body);
                 }
@@ -2681,6 +2682,10 @@ fn build_via_mir(
         // Before counting, so a call that turns out to be direct is one the
         // release pass sees as direct too.
         let direct = devirt::run(body);
+        // The same order and for the same reason: a bounds check this folds
+        // away takes an arm with it, and the counting pass reads the graph
+        // that is left rather than one with a branch nothing reaches.
+        rc::apply_frozen_facts(body, &slots);
         let r = rc::insert(body, &slots);
         // Which unwind edges earned a landing pad is only answerable once the
         // releases are placed, so it is decided here rather than in the

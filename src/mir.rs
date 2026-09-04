@@ -108,6 +108,7 @@ impl Body {
             borrows: None,
             on_stack: false,
             borrowed: false,
+            nonnull_elems: false,
             cell: false,
         });
         id
@@ -127,6 +128,7 @@ impl Body {
             borrows: None,
             on_stack: false,
             borrowed: false,
+            nonnull_elems: false,
             cell: false,
         });
         id
@@ -763,6 +765,11 @@ pub struct LocalDecl {
     /// the whole call, so the callee needs none of its own: no increment on
     /// entry and no release at the last read.
     pub borrowed: bool,
+    /// The array this local names holds no null element and cannot come to,
+    /// which makes an element load out of it `!nonnull` and the test `a[i]!`
+    /// compiles to fold. Only `rc::apply_frozen_facts` sets it, and only for a
+    /// module-level binding whose contents the whole program cannot change.
+    pub nonnull_elems: bool,
     /// The local holds a heap cell: a variable a closure captured and something
     /// assigns to, so the frame and every closure share one location. `boxed`
     /// alone does not say this, because a slot a runtime helper handed back is
