@@ -20,9 +20,12 @@ retaken every release. An option bag becomes an ICU *skeleton* while compiling
 and the formatter lives in a slot built once for the program, which is what a
 JIT cannot do and is worth 30x on construction. The library is **vendored**
 under `runtime/vendor/icu/`, sources and the 31.6 MB data package both, so a
-program's output stopped being a function of the machine that built it. What
-is left there is `--icu`, which slices that data per program at the
-granularity `icupkg` already has.
+program's output stopped being a function of the machine that built it, and
+`--icu` slices that package per program: `src/icu.rs` reads and writes ICU's
+own format rather than shelling out to `icupkg`, and a program that formats a
+number in one locale carries 21 of its 4,305 items. All eight constructors are
+built. What is left there is the second axis, `uconfig.h`'s switches, which
+compile subsystems out per configuration rather than per program.
 
 `NEXT-EXTEND.md` is two built areas that were one brief. What a program may add
 to a surface this compiler laid out, which is TypeScript's four
