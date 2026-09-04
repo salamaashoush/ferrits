@@ -482,17 +482,49 @@ pub struct Needs {
 
 impl Needs {
     /// A written tag, in the spelling ICU gives its bundles.
+    ///
+    /// Two things a tag carries that a bundle's name does not. The extensions,
+    /// which start at the first one-character subtag and are keywords rather
+    /// than part of the name: `th-TH-u-ca-buddhist` reads `th_TH.res` and
+    /// picks a calendar inside it, and taking the tag whole found no bundle at
+    /// all, so Thai formatted as English. And the case, which is the tag's to
+    /// vary and the bundle's to fix: `zh-hans-cn` is `zh_Hans_CN.res`, one
+    /// spelling however the call wrote it.
     pub fn saw(&mut self, tag: &str) {
-        let id = tag.replace('-', "_");
-        if !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-            self.locales.insert(id);
-        } else {
-            // A tag this cannot spell is one ICU may canonicalise into
-            // something else entirely, and guessing narrows the slice on a
-            // guess. It is the whole package instead.
-            self.dynamic = true;
+        let mut parts: Vec<String> = Vec::new();
+        for (i, p) in tag.split(['-', '_']).enumerate() {
+            if p.len() == 1 {
+                break;
+            }
+            if p.is_empty() || !p.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                // A tag this cannot spell is one ICU may canonicalise into
+                // something else entirely, and guessing narrows the slice on a
+                // guess. It is the whole package instead.
+                self.dynamic = true;
+                return;
+            }
+            parts.push(subtag_case(p, i));
         }
+        if parts.is_empty() {
+            self.dynamic = true;
+            return;
+        }
+        self.locales.insert(parts.join("_"));
     }
+}
+
+/// One subtag as a bundle name spells it: the language lowercase, a script
+/// with one capital, and a region or a variant in capitals.
+fn subtag_case(p: &str, at: usize) -> String {
+    if at == 0 {
+        return p.to_ascii_lowercase();
+    }
+    if p.len() == 4 && p.bytes().all(|c| c.is_ascii_alphabetic()) {
+        let mut out = p.to_ascii_lowercase();
+        out[..1].make_ascii_uppercase();
+        return out;
+    }
+    p.to_ascii_uppercase()
 }
 
 /// The items a program needs, which is the roots of the closure.
@@ -549,6 +581,14 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     }
     // Not only where a currency was written, for the reason `curr/` is not.
     want("currencyNumericCodes.res");
+    // The currency metadata, which is a bundle in the `curr/` tree rather than
+    // a locale in it and so is reached by neither of the rules below. It holds
+    // the fraction digits every currency amount is rounded to, so without it
+    // `ucurr_getDefaultFractionDigits` fails and every currency format failed
+    // at `format` with an error naming no resource. 3 KB.
+    if needs.currency {
+        want("curr/supplementalData.res");
+    }
     if surfaces.list {
         want("genderList.res");
     }
@@ -572,6 +612,11 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     }
     if surfaces.datetime {
         dirs.push("zone/");
+        // A generic zone name falls back to the region's own display name
+        // where the metazone has none: `timeZoneName: "shortGeneric"` for
+        // Europe/Berlin is `Germany Time` in node and was `DE Time` here,
+        // which is the code standing in for a name the slice did not carry.
+        dirs.push("region/");
     }
     if surfaces.display {
         dirs.push("lang/");
