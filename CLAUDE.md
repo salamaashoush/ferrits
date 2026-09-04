@@ -92,12 +92,13 @@ it, and the loop vectorises like one written out. That takes the parallel map
 to 21 ms against rayon's 20 where the worker program is 44, and a recursive
 `join` to 6 ms against rayon's 6.
 
-Sixteen members over two halves. The data-parallel one is `parMap`, `parFor`,
-`parReduce` and eight folds whose step this compiler supplies; the fork-join
-one is `join` and `scope`, over a work-stealing deque where the thread waiting
-for a stolen task steals on its behalf. `configure` settles the pool's width,
-stack and name before it starts. `runtime/parallel.c` is a unit of its own so
-that nothing in it carries `Flag::LOOP`.
+Seventeen members over two halves. The data-parallel one is `parMap`, `parFor`,
+`parReduce`, `parSort` and eight folds whose step this compiler supplies; the
+fork-join one is `join` and `scope`, over a work-stealing deque where the
+thread waiting for a stolen task steals on its behalf. `configure` settles the
+pool's width, stack and name before it starts, and the four that take a body
+take `{ minLen }`, the smallest slice worth making. `runtime/parallel.c` is a
+unit of its own so that nothing in it carries `Flag::LOOP`.
 
 What a parallel body may touch is **read off the bodies it reaches** rather
 than annotated, which is `Builder::check_parallel` and runs once every body in

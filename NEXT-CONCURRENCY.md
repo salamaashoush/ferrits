@@ -964,6 +964,69 @@ operations are only constant on one of its edges. A duplicated pad for the fast
 edge is what would fold again, and it is an emitter change of its own rather
 than part of this one.
 
+### `parSort`, and the merge that had to be parallel too
+
+Landed 2026-09-04, and it is item four of the third brief. rayon has `par_sort`
+and this had neither it nor anything like it.
+
+The shape is `join`'s and the recursion is `fork_join.ts`'s, exactly as the
+brief said, and the merge is the only new code. What the brief did not say is
+that the merge has to be parallel as well, and that is most of the answer.
+
+| threads | 1 | 2 | 4 | 8 | 16 | 32 | serial | rayon at 8 |
+|-|-|-|-|-|-|-|-|-|
+| 8M doubles | 599 ms | 302 | 154 | **83** | 49 | 35 | 633 | **65** |
+
+One thread is 599 against the sequential sort's 633, so the merge sort itself
+is no worse than what it replaces, and eight is 7.2x that. Near-linear all the
+way to thirty-two, which a sort bounded by memory has no right to be and is
+what the parallel merge bought.
+
+**Three things moved it, and the last is the one worth remembering.**
+
+*The leaf stopped calling `qsort`.* A comparator behind a function pointer is
+an indirect call per comparison and that is most of what sorting doubles costs.
+`tsi_sort_f64` is a bottom-up merge with runs of thirty-two built by insertion
+and the comparison inlined at every step, and it took the *sequential* sort
+from 981 ms to 636 -- past node's 655 and within reach of bun's 451. `sort()`
+on a typed array goes through it too, which is the same fix for free.
+
+*A `Float64Array` is sorted where it stands.* Every other width is lifted to a
+double, and the lift is a loop per width rather than `tsi_prim_load` per
+element: that one switches on the width inside the loop, which over eight
+million elements is the sort's own cost again.
+
+*The merge is split the way rayon's is,* and this is what took 137 ms to 82.
+The merge at the top of the tree touches every element, and a plain parallel
+merge sort does it on one thread: the top merge, then two of half the size,
+then four, is half the data again however many threads are running. So a merge
+worth splitting halves the longer run, binary-searches that element in the
+other, and the two pieces either side merge into disjoint ranges of the output.
+Which bound the search uses is what keeps the order stable, and nothing here
+can see the difference: `tsi_num_order` answers zero only for the same value.
+
+**The leaf size hardly matters and the split threshold does not either.** 4096
+against 262144 is 134 ms against 139, and the merge cutoff across sixteen times
+its range is two milliseconds. What the sort is bounded by is the memory the
+merges move, which is the same at every leaf size.
+
+`parSort` answers what a sequential sort answers, at every width and every
+shape: `sortcheck` runs eighteen sizes across all three cutoffs by four shapes,
+at one, two, three, eight and thirty-two threads, against `sort()` itself.
+
+**The split control beside it is `minLen` and only `minLen`.** rayon has
+`with_min_len` and `with_max_len`; the first is what the pool's own
+`TS_PAR_MIN` was a hardcoded 4096 of, and the four members that take a body
+take it as an option read at the call the way `configure`'s are. `maxLen` is
+refused by name: the split here is static, so a slice is the range divided by
+the pool's width and there is nothing left to bound above. An option that
+quietly did nothing would be worse than one that says so.
+
+The minimum decides two things and they are the same thing twice: whether to
+wake the pool at all, and how many ways to divide once woken. `parFilter`
+passes the same one to both of its passes, which is what keeps the offsets its
+first pass wrote true of its second.
+
 ### `parMap` over a `string[]`, and the hint that made it spellable
 
 Landed 2026-09-04, and it is item three of the third brief. `parFor` could read
@@ -1105,6 +1168,10 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   `tsi_exc_ops` went per thread, because LLVM no longer folds
   `ts_current_exc_unknown`'s switch through them. A pad duplicated for the fast
   edge is what would fold again. See the section above for the numbers.
+- **A sort with a comparator.** `parSort` orders numerically, which is what a
+  typed array's own `sort` does with no comparator and is the only order the
+  runtime has. One the program writes would be a parallel body per comparison,
+  which is the callback machinery `parMap` has and the sort does not.
 - **`Atomics.waitAsync`**, whose answer is
   `{ async: false, value: string } | { async: true, value: Promise<string> }`.
   A discriminated union of two records is a shape the table cannot spell as a
