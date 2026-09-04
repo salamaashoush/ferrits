@@ -15,6 +15,7 @@ Read off the binaries on this machine rather than remembered:
 node 26.8.1   143 MB   ICU 78.3, CLDR 48.0, Unicode 17.0, tz 2026c, full data
 bun 1.4.0      77 MB   JavaScriptCore, ICU4C, full data
 deno 2.9.5    104 MB   V8, ICU4C, *small* data: English only
+tsllvm       53.9 MB   ICU 78.3 vendored, full data, not yet sliced
 this machine           ICU 78.3, headers and the slicing tools installed
 ```
 
@@ -132,7 +133,7 @@ knows has to be rediscovered by a failing differential sweep. `data.h` reached
 It also cannot do `Collator` or `Segmenter` at all: node exposes no way to read
 collation weights out of itself.
 
-## What is left, and it is the slicing
+## What is left, and it is the slicing alone
 
 Two independent axes, both confirmed on this machine, and the compiler is in a
 position node, bun and deno are not: the API table **is** the surface, so an
@@ -174,14 +175,22 @@ binary built where `LANG=de_DE` and run where `LANG=ja_JP` formats as the slice
 it carries. `--icu=de,fr,ja` names a set and `--icu=full` carries the world,
 which is what a program reading a locale out of a request header wants.
 
-**And ICU has to be vendored before any of that means anything.** Today the
-link is against the machine's ICU, which happens to be node's version exactly.
-That is a coincidence of an up-to-date box, and it makes a compiled program's
-output a function of the machine that compiled it, which is the failure
-`ROADMAP.md` exists to prevent. It goes beside BoringSSL, raylib and sqlite in
-`runtime/vendor/`. The data file is **not per target**: one little-endian
-`icudt78l.dat` serves every LE target, unlike a Rust staticlib, which is the
-answer to the cross-compilation objection ICU4X could not meet.
+**ICU is vendored, and that came first.** The link used to be against the
+machine's, which happened to be node's version exactly; that was a coincidence
+of an up-to-date box and it made a compiled program's output a function of the
+machine that compiled it, which is the failure `ROADMAP.md` exists to prevent.
+It is now `runtime/vendor/icu/`, beside BoringSSL, raylib and sqlite: 456
+translation units from ICU's own `common/sources.txt` and `i18n/sources.txt`,
+and `data/icudt78l.dat` reached through an `.incbin` under the name
+`U_ICUDATA_ENTRY_POINT` expands to, which is ICU's static data packaging.
+
+The data file is **not per target**: one little-endian `icudt78l.dat` serves
+every LE target, unlike a Rust staticlib, which is the answer to the
+cross-compilation objection ICU4X could not meet. What it costs is a compiler
+of 53.9 MB rather than 37.9, the package deflating to 12.16 MB and the sources
+to 3.64, and one cold build of 34 seconds that every later build reads out of
+the object cache. A program that reaches no `Intl` pays none of it: `hello.ts`
+is 72,304 bytes and links no ICU member at all.
 
 ## The traps, already paid for
 
@@ -221,14 +230,13 @@ string here is UTF-8 and cannot carry an unpaired surrogate:
 
 ## The order
 
-1. Vendor ICU4C 78.3, and pin it to node's version rather than the machine's.
-2. `--icu`, over both axes.
-3. `formatToParts` and `resolvedOptions` on the three built surfaces.
+1. `--icu`, over both axes.
+2. `formatToParts` and `resolvedOptions` on the three built surfaces.
    `unumf_resultAsValue` plus `ufmtval_nextPosition` gives the parts with their
    field types, and `src/api/record.rs` is where a `{ type, value }` goes.
-4. The five constructors declared and not built: `DateTimeFormat`,
+3. The five constructors declared and not built: `DateTimeFormat`,
    `RelativeTimeFormat`, `DisplayNames`, `Collator`, `Segmenter`. ICU has all
    five behind `udat_*`, `ureldatefmt_*`, `uldn_*`, `ucol_*` and `ubrk_*`, so
    each is a binding rather than a data problem.
-5. The `toLocaleString` members that wait on `DateTimeFormat`: `Date`'s three,
+4. The `toLocaleString` members that wait on `DateTimeFormat`: `Date`'s three,
    and one on each of the nine `Temporal` classes.

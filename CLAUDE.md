@@ -18,9 +18,11 @@ a TZif reader rather than a dependency. `NEXT-ICU.md` is the locale half:
 bundle, so the answer is node's by construction rather than by a measurement
 retaken every release. An option bag becomes an ICU *skeleton* while compiling
 and the formatter lives in a slot built once for the program, which is what a
-JIT cannot do and is worth 30x on construction. What is left there is
-vendoring ICU rather than linking the machine's, and `--icu`, which slices its
-data per program at the granularity `icupkg` already has.
+JIT cannot do and is worth 30x on construction. The library is **vendored**
+under `runtime/vendor/icu/`, sources and the 31.6 MB data package both, so a
+program's output stopped being a function of the machine that built it. What
+is left there is `--icu`, which slices that data per program at the
+granularity `icupkg` already has.
 
 `NEXT-EXTEND.md` is two built areas that were one brief. What a program may add
 to a surface this compiler laid out, which is TypeScript's four
