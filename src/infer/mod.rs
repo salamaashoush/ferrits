@@ -836,6 +836,8 @@ pub struct Analysis {
     /// it stop growing. Keyed by the statement so the builder can split the
     /// loop in two, one copy with the growth check and one without.
     pub loop_guards: HashMap<NodeId, LoopGuard>,
+    /// The same for a loop whose range is computed. See [`SliceGuard`].
+    pub slice_guards: HashMap<NodeId, SliceGuard>,
     /// What a generic function's body means for one set of type arguments.
     ///
     /// Two instantiations are the same syntax, so they carry the same
@@ -966,6 +968,30 @@ pub struct Analysis {
     /// `new`: it is handed `Error`'s layout and vtable and fills one in
     /// itself, and a cancelled task raises a `CancellationError` the same way.
     pub instantiated: HashSet<String>,
+}
+
+/// What a loop over a computed range has to prove outside itself before the
+/// accesses inside it can stop checking.
+///
+/// `for (let i = from; i < to; i++) a[i]` is in range exactly when
+/// `from >= 0 && to <= a.length`, which is one test rather than one per
+/// element. That is the shape every parallel kernel's slice has, and it is
+/// worth 2x: a bounds branch in the body is on its own enough to stop the
+/// vectoriser.
+#[derive(Clone)]
+pub struct SliceGuard {
+    /// The names the loop runs between. Both are read again outside the loop,
+    /// which is safe because both are plain names rather than expressions.
+    pub from: SymbolId,
+    pub to: SymbolId,
+    /// The arrays the range has to be inside. Each is a typed array whose
+    /// length is under a name, which is the same fact section 2a of
+    /// `OPTIMIZATIONS.md` already proves.
+    pub arrays: Vec<SymbolId>,
+    /// The accesses the test makes safe. The fast copy reads them without a
+    /// check and the slow copy reads them exactly as it did, which is what
+    /// lets the *type* stay what the checker decided once.
+    pub accesses: Vec<NodeId>,
 }
 
 /// What a loop has to prove outside itself before the stores inside it can
@@ -1769,6 +1795,18 @@ struct LoopFact {
     bound_lens: Vec<SymbolId>,
     /// The induction variable starts at a provably non-negative value.
     nonneg: bool,
+    /// A loop whose range is computed rather than written: the name it starts
+    /// at and the name it stops at.
+    ///
+    /// Nothing about the range is provable here, so an access under one is
+    /// proved *conditionally*: `from >= 0 && to <= a.length` is one test the
+    /// builder emits outside the loop, and the loop is emitted twice. The
+    /// accesses go in `slice_guards` rather than in `unchecked`, which is what
+    /// keeps the slow copy the program as it was.
+    slice: Option<(SymbolId, SymbolId)>,
+    /// Which loop the guard belongs to, for the entry the accesses are filed
+    /// under.
+    at: Option<NodeId>,
 }
 
 /// What a loop body does to the names a loop fact depends on.

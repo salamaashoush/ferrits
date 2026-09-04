@@ -238,7 +238,89 @@ impl<'a> Infer<'a> {
                 .collect(),
         };
         guarded.sort();
-        Some(LoopFact { guarded, iv, bound_array: arr, bound_lens, nonneg: true })
+        Some(LoopFact {
+            guarded,
+            iv,
+            bound_array: arr,
+            bound_lens,
+            nonneg: true,
+            slice: None,
+            at: None,
+        })
+    }
+
+    /// Recognises `for (let i = from; i < to; i++)`, where both ends are plain
+    /// names rather than anything this pass can bound.
+    ///
+    /// Nothing about the range is provable here and one test outside the loop
+    /// settles all of it: `from >= 0 && to <= a.length` makes every `a[i]`
+    /// inside in range. So the accesses are recorded rather than marked, and
+    /// `for_stmt` emits the loop twice.
+    ///
+    /// Both ends are read again outside the loop, which is why they have to be
+    /// names: an expression evaluated twice is a second effect, and the guard
+    /// is not written in the program for anyone to see it happen.
+    fn slice_fact(&self, s: &'a ForStatement<'a>) -> Option<LoopFact> {
+        let Some(ForStatementInit::VariableDeclaration(d)) = &s.init else { return None };
+        if d.declarations.len() != 1 {
+            return None;
+        }
+        let decl = &d.declarations[0];
+        let BindingPattern::BindingIdentifier(id) = &decl.id else { return None };
+        let iv = self.binding_sym(id)?;
+        let Some(Expression::Identifier(start)) = &decl.init else { return None };
+        let from = self.sym_of(start)?;
+
+        let Some(Expression::BinaryExpression(test)) = &s.test else { return None };
+        if test.operator != BinaryOperator::LessThan {
+            return None;
+        }
+        let Expression::Identifier(lhs) = &test.left else { return None };
+        if self.sym_of(lhs) != Some(iv) {
+            return None;
+        }
+        let Expression::Identifier(rhs) = &test.right else { return None };
+        let to = self.sym_of(rhs)?;
+        if from == iv || to == iv {
+            return None;
+        }
+
+        let Some(Expression::UpdateExpression(u)) = &s.update else { return None };
+        let SimpleAssignmentTarget::AssignmentTargetIdentifier(uid) = &u.argument else {
+            return None;
+        };
+        if self.sym_of(uid) != Some(iv)
+            || u.operator != oxc_syntax::operator::UpdateOperator::Increment
+        {
+            return None;
+        }
+
+        // Nothing the guard rests on may move under it: neither end of the
+        // range, the induction variable, nor any array's length. A call this
+        // pass cannot see into could do any of them.
+        let mut eff = Effects { views: self.len_facts.keys().copied().collect(), ..Effects::default() };
+        self.collect_effects(&s.body, &mut eff);
+        if eff.opaque_call
+            || eff.assigned.contains(&iv)
+            || eff.assigned.contains(&from)
+            || eff.assigned.contains(&to)
+        {
+            return None;
+        }
+        for a in self.len_facts.keys() {
+            if eff.assigned.contains(a) || eff.resized.contains(a) {
+                return None;
+            }
+        }
+        Some(LoopFact {
+            guarded: Vec::new(),
+            iv,
+            bound_array: None,
+            bound_lens: Vec::new(),
+            nonneg: false,
+            slice: Some((from, to)),
+            at: Some(s.node_id()),
+        })
     }
 
     fn collect_effects(&self, s: &'a Statement<'a>, eff: &mut Effects) {
@@ -405,7 +487,10 @@ impl<'a> Infer<'a> {
     fn bce_stmt(&mut self, s: &'a Statement<'a>) {
         match s {
             Statement::ForStatement(f) => {
-                let fact = self.loop_fact(f);
+                // The bound the loop's own shape proves, or the range a test
+                // outside it would. Never both: the first is what the second
+                // is a fallback for.
+                let fact = self.loop_fact(f).or_else(|| self.slice_fact(f));
                 if let Some(t) = &f.test {
                     self.bce_expr(t);
                 }
@@ -418,11 +503,28 @@ impl<'a> Infer<'a> {
                             LoopGuard { bound, guarded: fact.guarded.clone() },
                         );
                     }
+                    // Empty until the body is walked, which is what fills it.
+                    if let Some((from, to)) = fact.slice {
+                        self.a.slice_guards.insert(
+                            f.node_id(),
+                            crate::infer::SliceGuard {
+                                from,
+                                to,
+                                arrays: Vec::new(),
+                                accesses: Vec::new(),
+                            },
+                        );
+                    }
                     self.loop_facts.push(fact);
                 }
                 self.bce_stmt(&f.body);
                 if pushed {
                     self.loop_facts.pop();
+                }
+                // A guard nothing turned out to need is not a loop worth
+                // emitting twice.
+                if self.a.slice_guards.get(&f.node_id()).is_some_and(|g| g.accesses.is_empty()) {
+                    self.a.slice_guards.remove(&f.node_id());
                 }
             }
             Statement::BlockStatement(b) => {
@@ -474,11 +576,42 @@ impl<'a> Infer<'a> {
         })
     }
 
+    /// The loop whose range test would make this access safe, and the array
+    /// that test has to name.
+    ///
+    /// A typed array whose length is under a name, which is the same fact the
+    /// bound above rests on: a view's length cannot change without its
+    /// buffer's doing so first, and `len_facts_of` is where that is decided.
+    fn under_slice(&self, m: &'a ComputedMemberExpression<'a>) -> Option<(NodeId, SymbolId)> {
+        let Expression::Identifier(arr) = &m.object else { return None };
+        let Expression::Identifier(idx) = &m.expression else { return None };
+        let (Some(a), Some(i)) = (self.sym_of(arr), self.sym_of(idx)) else { return None };
+        if !self.len_facts.contains_key(&a) {
+            return None;
+        }
+        // The innermost loop that has this variable, which is the one whose
+        // range the access is inside.
+        let f = self.loop_facts.iter().rev().find(|f| f.iv == i && f.slice.is_some())?;
+        Some((f.at?, a))
+    }
+
+    /// The access filed under the loop whose guard would make it safe.
+    fn note_slice(&mut self, m: &'a ComputedMemberExpression<'a>, node: NodeId) {
+        let Some((at, arr)) = self.under_slice(m) else { return };
+        let Some(g) = self.a.slice_guards.get_mut(&at) else { return };
+        if !g.arrays.contains(&arr) {
+            g.arrays.push(arr);
+        }
+        g.accesses.push(node);
+    }
+
     fn bce_expr(&mut self, e: &'a Expression<'a>) {
         match e {
             Expression::ComputedMemberExpression(m) => {
                 if self.in_bounds(m) {
                     self.a.unchecked.insert(e.node_id());
+                } else {
+                    self.note_slice(m, e.node_id());
                 }
                 self.bce_expr(&m.object);
                 self.bce_expr(&m.expression);
@@ -487,6 +620,8 @@ impl<'a> Infer<'a> {
                 if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
                     if self.in_bounds(m) {
                         self.a.unchecked.insert(a.left.node_id());
+                    } else {
+                        self.note_slice(m, a.left.node_id());
                     }
                     self.bce_expr(&m.expression);
                 }
