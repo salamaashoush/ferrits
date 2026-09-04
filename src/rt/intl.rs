@@ -39,8 +39,16 @@ pub(super) static MEMBERS: &[Rt] = &[
     // travels as an argument: a shape's id is interning order, so the runtime
     // is handed the table and never names the shape.
     rt("ts_intl_number_parts", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
-    rt("ts_intl_number_locale", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_intl_number_numbering", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_number_locale", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_intl_number_numbering", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // What `resolvedOptions` cannot fold: a currency's own fraction digits,
+    // finished the way the standard finishes them.
+    rt(
+        "ts_intl_fraction_digits",
+        "double",
+        &["ptr", "ptr", "double", "double", "double"],
+        Flag::NOUNWIND,
+    ),
     // `new Intl.ListFormat(locales, { type, style })`, which is the two
     // constants ICU's own list formatter takes and nothing else.
     rt("ts_intl_list_new", "ptr", &["ptr", "double", "double"], Flag::NONE),
@@ -59,6 +67,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_plural_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_plural_select", "ptr", &["ptr", "double"], Flag::NONE),
     rt("ts_intl_plural_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_plural_categories", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_intl_plural_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_plural_supported_many", "ptr", &["ptr"], Flag::NONE),
     // The canonical spelling of a tag, and whether there is data under it.
@@ -89,7 +98,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `ucol_strcollUTF8` under it, so sorting an array of strings converts
     // nothing: a string here is already the form ICU compares.
     rt("ts_intl_collator_compare", "double", &["ptr", "ptr", "ptr"], Flag::NONE),
-    rt("ts_intl_collator_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_collator_locale", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    // The three ICU keeps as attributes, read back off the collator: `th`
+    // ignores punctuation without being asked, and the locale's `kn` and `kf`
+    // keywords reach a collator as the options do.
+    rt("ts_intl_collator_shifted", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_collator_numeric", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_collator_case_first", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_collator_collation", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_intl_collator_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_collator_supported_many", "ptr", &["ptr"], Flag::NONE),
     // `new Intl.RelativeTimeFormat(locales, { numeric, style })`.
@@ -98,6 +114,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_reltime_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_format", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_intl_reltime_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_reltime_numbering", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_reltime_supported_many", "ptr", &["ptr"], Flag::NONE),
     // `new Intl.DisplayNames(locales, { type, style, fallback,
@@ -137,7 +154,17 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_datetime_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_format", "ptr", &["ptr", "double"], Flag::NONE),
     rt("ts_intl_datetime_parts", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
-    rt("ts_intl_datetime_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_locale", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    // What a date-time format resolved to, most of it read back off the
+    // pattern: the fields the generator kept are the ones node reports, at the
+    // widths it chose rather than the ones the call asked for.
+    rt("ts_intl_datetime_calendar", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_numbering", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_zone", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_cycle", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_hour12", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_field", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_digits", "double", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_datetime_supported_many", "ptr", &["ptr"], Flag::NONE),
     // `new Intl.Segmenter(locales, { granularity })`, and the two halves of

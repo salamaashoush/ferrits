@@ -2022,6 +2022,20 @@ impl<'a> Infer<'a> {
                 }
             }
             if let Some(s) = self.binding_sym(id) {
+                // A name bound to an `Intl` construction carries which one, so
+                // a `resolvedOptions()` reached on it finds the options that
+                // were written. Only a `const`: a name that can be reassigned
+                // is not one construction. Where it is not one, nothing is
+                // recorded and the member says so rather than the binding.
+                if decl.kind == VariableDeclarationKind::Const {
+                    if let Some(at) = d
+                        .init
+                        .as_ref()
+                        .and_then(|e| self.a.intl_at.get(&e.node_id()).copied())
+                    {
+                        self.a.intl_of.insert(s, at);
+                    }
+                }
                 // A pattern has no runtime value, so a name bound to one is
                 // the pattern rather than something holding it. Only a `const`:
                 // a name that can be reassigned is not one pattern.

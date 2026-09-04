@@ -60,6 +60,18 @@ fn parts_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Array(Box::new(crate::api::record::ty(r, "IntlPart")?)))
 }
 
+/// What `resolvedOptions` answers, which is a layout rather than a record.
+///
+/// The one member here whose *shape* the call decides: `{ style: "currency" }`
+/// answers three keys a decimal format does not have, and a `dateStyle`
+/// answers one where the field options answer six. So it is interned per
+/// construction, and `src/intl.rs` is the rule. A receiver the compiler cannot
+/// trace back to its construction is refused by name rather than answered
+/// approximately.
+fn resolved_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    r.intl_resolved()
+}
+
 /// One segment, or nothing where the index is outside the input.
 fn containing_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let word = match r.recv() {
@@ -110,7 +122,8 @@ members! {
             Lower::Rt("ts_intl_number_parts", &[Recv, At(0), Ops]);
         fn formatRange(Num, Num) -> Str = Lower::Todo;
         fn formatRangeToParts(Num, Num) -> _ = Lower::Todo;
-        fn resolvedOptions() -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ from resolved_ty =
+            Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
     // The five that are not bound yet. Each is declared as a surface as well
@@ -133,7 +146,8 @@ members! {
         fn formatToParts(_) -> _ from parts_ty =
             Lower::Custom(crate::build::lower::intl::datetime_parts);
         fn formatRange(_, _) -> Str = Lower::Todo;
-        fn resolvedOptions() -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ from resolved_ty =
+            Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
     "Intl.Collator" {
@@ -146,7 +160,8 @@ members! {
         // three and the standard asks for the numbers.
         fn compare(Str, Str) -> Num =
             Lower::Rt("ts_intl_collator_compare", &[Recv, At(0), At(1)]);
-        fn resolvedOptions() -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ from resolved_ty =
+            Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
     "Intl.PluralRules" {
@@ -160,7 +175,8 @@ members! {
         // of its own: `1-2` is `other` in English and `few` in Russian, and
         // neither follows from the two ends.
         fn selectRange(Num, Num) -> Str = Lower::Todo;
-        fn resolvedOptions() -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ from resolved_ty =
+            Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
     "Intl.ListFormat" {
@@ -175,7 +191,8 @@ members! {
         // The same, split into the items and the literals between them.
         fn formatToParts([Str]) -> _ from parts_ty =
             Lower::Rt("ts_intl_list_parts", &[Recv, At(0), Ops]);
-        fn resolvedOptions() -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ from resolved_ty =
+            Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
     "Intl.RelativeTimeFormat" {
@@ -197,7 +214,8 @@ members! {
         // none. The refusal is the contract: a divergence a program could not
         // see is worse than a member that says what it cannot do.
         fn formatToParts(Num, Str) -> _ = Lower::Todo;
-        fn resolvedOptions() -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ from resolved_ty =
+            Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
     "Intl.DisplayNames" {
@@ -211,7 +229,8 @@ members! {
         // string for that and the lowering reads it as the absent one, which
         // keeps the boundary one pointer.
         fn of(Str) -> (Opt<Str>) = Lower::Custom(crate::build::lower::intl::display_of);
-        fn resolvedOptions() -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ from resolved_ty =
+            Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
     "Intl.Segmenter" {
@@ -225,7 +244,8 @@ members! {
         // and the other two do not.
         fn segment(Str) -> _ from segments_ty =
             Lower::Rt("ts_intl_segmenter_segment", &[Recv, At(0)]);
-        fn resolvedOptions() -> _ = Lower::Todo;
+        fn resolvedOptions() -> _ from resolved_ty =
+            Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
     // What `segment` answers, which is node's own object rather than an array:

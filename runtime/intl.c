@@ -334,6 +334,45 @@ static void tsi_default_locale(TsiLocale *out) {
 /// nowhere else: `nb` is an alias ICU follows for a formatter and reports as
 /// its own bundle for a lookup, and walking it here formatted Norwegian as
 /// English.
+/// Whether a keyword value is one the resolved locale actually offers, which
+/// is defined below and needed here: an identifier is cleaned before ICU sees
+/// it and resolved again for `resolvedOptions`.
+static int tsi_keyword_ok(const char *key, const char *value, const char *locale);
+
+/// Keywords the data does not have, taken off an identifier.
+///
+/// `en-US-u-nu-bogus` is a well-formed tag naming a numbering system nothing
+/// has, and ICU refuses to open a format on it at all: `U_UNSUPPORTED_ERROR`,
+/// where node drops the keyword and formats in `latn`. So the drop happens
+/// before ICU sees the identifier, which is what `ResolveLocale` does with the
+/// same values.
+static void tsi_drop_unknown(char *id, int32_t cap) {
+  UErrorCode err = U_ZERO_ERROR;
+  char base[ULOC_FULLNAME_CAPACITY];
+  uloc_getBaseName(id, base, sizeof base, &err);
+  if (U_FAILURE(err)) return;
+  UEnumeration *keys = uloc_openKeywords(id, &err);
+  if (U_FAILURE(err) || !keys) {
+    if (keys) uenum_close(keys);
+    return;
+  }
+  char drop[8][32];
+  int n = 0;
+  const char *key;
+  while ((key = uenum_next(keys, NULL, &err)) != NULL && U_SUCCESS(err) && n < 8) {
+    char value[ULOC_KEYWORDS_CAPACITY];
+    UErrorCode one = U_ZERO_ERROR;
+    int32_t got = uloc_getKeywordValue(id, key, value, sizeof value, &one);
+    if (U_FAILURE(one) || got <= 0) continue;
+    if (!tsi_keyword_ok(key, value, base)) snprintf(drop[n++], sizeof drop[0], "%s", key);
+  }
+  uenum_close(keys);
+  for (int i = 0; i < n; i++) {
+    err = U_ZERO_ERROR;
+    uloc_setKeywordValue(drop[i], NULL, id, cap, &err);
+  }
+}
+
 static void tsi_locale_of(TsString *tag, int surface, TsiLocale *out) {
   (void)surface;
   if (!tag || ts_str_bytes(tag) == 0) {
@@ -342,7 +381,85 @@ static void tsi_locale_of(TsString *tag, int surface, TsiLocale *out) {
   }
   UErrorCode err = U_ZERO_ERROR;
   uloc_forLanguageTag(tsi_cstr(tag), out->id, sizeof out->id, NULL, &err);
-  if (U_FAILURE(err) || out->id[0] == 0) tsi_default_locale(out);
+  if (U_FAILURE(err) || out->id[0] == 0) {
+    tsi_default_locale(out);
+    return;
+  }
+  tsi_drop_unknown(out->id, (int32_t)sizeof out->id);
+}
+
+
+/// Whether a surface lists a locale as one of its own, which is not the same
+/// question `tsi_available` answers.
+///
+/// That one is `supportedLocalesOf`'s, and it says yes to `de-DE` under
+/// `Intl.Collator` because the tag a program asked about is the tag it gets
+/// back where any prefix of it has data. This one is `BestAvailableLocale`'s,
+/// and it has to say no there, because `new Intl.Collator("de-DE")` reports
+/// `de`: there is no `coll/de_DE`.
+///
+/// The set is the package's own list rather than a walk, so an alias counts as
+/// its own locale: `coll/nb.res` holds one `%%ALIAS` to `no` and node reports
+/// `nb` all the same. Two surfaces are not a package at all, `Intl.PluralRules`
+/// being a mapping in one supplemental bundle and `Intl.ListFormat` a key in
+/// each locale's, and for those the question `tsi_available` asks is already
+/// the exact one.
+static int tsi_listed(const char *id, int surface) {
+  if (surface == TSI_SURFACE_PLURAL || surface == TSI_SURFACE_LIST) {
+    return tsi_available(id, surface);
+  }
+  if (surface == TSI_SURFACE_COLLATOR) {
+    // The `coll/` package's own list, read once. It is not the same question
+    // as whether the bundle opens: `coll/yue.res` is there and the list leaves
+    // it out, and node reports `en-US` for `new Intl.Collator("yue-HK")`.
+    static char *names;
+    static int32_t len;
+    if (!names) {
+      UErrorCode err = U_ZERO_ERROR;
+      UEnumeration *all = ures_openAvailableLocales(
+        U_ICUDATA_NAME U_TREE_SEPARATOR_STRING "coll", &err);
+      int32_t cap = 8192;
+      names = malloc((size_t)cap);
+      len = 0;
+      if (names && U_SUCCESS(err) && all) {
+        const char *one;
+        while ((one = uenum_next(all, NULL, &err)) != NULL && U_SUCCESS(err)) {
+          int32_t n = (int32_t)strlen(one) + 1;
+          if (len + n + 1 > cap) break;
+          memcpy(names + len, one, (size_t)n);
+          len += n;
+        }
+      }
+      if (all) uenum_close(all);
+      if (names) names[len] = 0;
+    }
+    for (int32_t at = 0; at < len; at += (int32_t)strlen(names + at) + 1) {
+      if (strcmp(names + at, id) == 0) return 1;
+    }
+    // A bundle of its own that the list leaves out, which `coll/zh_CN.res` is
+    // and `coll/yue.res` is not: the first carries data and the second is 96
+    // bytes of `%%ALIAS`, and node reports `zh-CN` for the one and `en-US` for
+    // the other.
+    UErrorCode err = U_ZERO_ERROR;
+    UResourceBundle *b = ures_open(U_ICUDATA_NAME U_TREE_SEPARATOR_STRING "coll", id, &err);
+    int own = 0;
+    if (err == U_ZERO_ERROR && b) {
+      const char *from = ures_getLocaleByType(b, ULOC_ACTUAL_LOCALE, &err);
+      own = U_SUCCESS(err) && from && strcmp(from, id) == 0;
+    }
+    if (b) ures_close(b);
+    return own;
+  }
+  // Opened without a warning is the whole test for the rest. A locale the
+  // package has answers `U_ZERO_ERROR`, and one it reaches by falling back
+  // answers `U_USING_FALLBACK_WARNING`. An alias counts as its own locale,
+  // `zh_CN.res` being 96 bytes pointing at `zh_Hans_CN` and node reporting
+  // `zh-CN` for it.
+  UErrorCode err = U_ZERO_ERROR;
+  UResourceBundle *b = ures_open(NULL, id, &err);
+  int has = err == U_ZERO_ERROR;
+  if (b) ures_close(b);
+  return has;
 }
 
 /// `BestAvailableLocale`: the longest prefix of an identifier the surface has
@@ -358,20 +475,24 @@ static void tsi_locale_of(TsString *tag, int surface, TsiLocale *out) {
 static void tsi_best_available(const char *base, int surface, char *out, int32_t cap) {
   snprintf(out, (size_t)cap, "%s", base);
   while (out[0] != 0) {
-    if (tsi_available(out, surface)) return;
+    if (tsi_listed(out, surface)) return;
+    // The same locale with its script filled in, which is how `zh_CN` finds
+    // `zh_Hans_CN`: node reports `zh-CN` for `new Intl.Collator("zh-CN")` and
+    // `de` for `new Intl.Collator("de-DE")`, and what separates them is that
+    // `coll/` has a `zh_Hans_CN` and no `de_Latn_DE`. What is answered is the
+    // locale as asked rather than the one that matched.
+    UErrorCode err = U_ZERO_ERROR;
+    char likely[ULOC_FULLNAME_CAPACITY];
+    uloc_addLikelySubtags(out, likely, sizeof likely, &err);
+    if (U_SUCCESS(err) && strcmp(likely, out) != 0 && tsi_listed(likely, surface)) return;
     char *cut = strrchr(out, '_');
     if (!cut) break;
     *cut = 0;
   }
+  // The host's, as it stands. `ResolveLocale` does not walk this one: node
+  // reports `en-US` for `new Intl.PluralRules("agq")` and not the `en` a walk
+  // would have found.
   TsiLocale host;
-  tsi_default_locale(&host);
-  snprintf(out, (size_t)cap, "%s", host.id);
-  while (out[0] != 0) {
-    if (tsi_available(out, surface)) return;
-    char *cut = strrchr(out, '_');
-    if (!cut) break;
-    *cut = 0;
-  }
   tsi_default_locale(&host);
   snprintf(out, (size_t)cap, "%s", host.id);
 }
@@ -421,12 +542,14 @@ static int tsi_keyword_ok(const char *key, const char *value, const char *locale
     return strcmp(value, "upper") == 0 || strcmp(value, "lower") == 0
         || strcmp(value, "no") == 0;
   }
+  // A key with no rule here is one nothing in this file reads, so it is left
+  // alone rather than judged.
+  if (strcmp(key, "calendar") != 0 && strcmp(key, "collation") != 0) return 1;
   // A calendar or a collation, whose sets are the locale's own.
   UErrorCode err = U_ZERO_ERROR;
-  const char *icu_key = strcmp(key, "calendar") == 0 ? "calendar" : "collation";
   UEnumeration *values = strcmp(key, "calendar") == 0
-    ? ucal_getKeywordValuesForLocale(icu_key, locale, false, &err)
-    : ucol_getKeywordValuesForLocale(icu_key, locale, false, &err);
+    ? ucal_getKeywordValuesForLocale("calendar", locale, false, &err)
+    : ucol_getKeywordValuesForLocale("collation", locale, false, &err);
   int ok = 0;
   if (U_SUCCESS(err) && values) {
     const char *one;
@@ -449,7 +572,8 @@ static int tsi_keyword_ok(const char *key, const char *value, const char *locale
 
 /// `ResolveLocale`: the best available locale for this surface, carrying the
 /// extension keywords the surface reads and the data offers.
-static void tsi_resolved_locale(const char *asked, int surface, TsiLocale *out) {
+static void tsi_resolved_locale_less(const char *asked, int surface, const char *dropped,
+                                    TsiLocale *out) {
   UErrorCode err = U_ZERO_ERROR;
   char base[ULOC_FULLNAME_CAPACITY];
   uloc_getBaseName(asked, base, sizeof base, &err);
@@ -464,6 +588,10 @@ static void tsi_resolved_locale(const char *asked, int surface, TsiLocale *out) 
     char value[ULOC_KEYWORDS_CAPACITY];
     int32_t n = uloc_getKeywordValue(asked, keys[i], value, sizeof value, &err);
     if (U_FAILURE(err) || n <= 0) continue;
+    // A value the option bag supplied is not part of the locale: node reports
+    // `th-TH` for `new Intl.NumberFormat("th-TH-u-nu-thai", { numberingSystem:
+    // "arab" })` rather than the tag it was given.
+    if (dropped && strcmp(dropped, keys[i]) == 0) continue;
     if (!tsi_keyword_ok(keys[i], value, best)) continue;
     err = U_ZERO_ERROR;
     char with[ULOC_FULLNAME_CAPACITY * 2];
@@ -544,6 +672,69 @@ static const char *tsi_keyword_of(TsString *keywords, const char *key, char *out
     at = end ? end + 1 : NULL;
   }
   return NULL;
+}
+
+/// One relevant extension key, against the option that may have overridden it.
+///
+/// Three rules, all node's and all measured. An option the data does not have
+/// changes nothing, so `{ collation: "bogus" }` on `de-DE-u-co-phonebk` still
+/// reports `de-u-co-phonebk`. An option that says something else than the tag
+/// takes the key *off* rather than replacing it, so `th-TH-u-nu-thai` with
+/// `{ numberingSystem: "arab" }` reports `th-TH`. And an option where the tag
+/// said nothing is added for the collator's three keys and not for `nu`, `ca`
+/// or `hc`: `{ collation: "phonebk" }` reports `de-u-co-phonebk` and
+/// `{ numberingSystem: "arab" }` reports `en-US`.
+static void tsi_option_key(char *id, int32_t cap, const char *key, const char *value,
+                           int add) {
+  if (!value || !value[0]) return;
+  char base[ULOC_FULLNAME_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  uloc_getBaseName(id, base, sizeof base, &err);
+  if (U_FAILURE(err)) snprintf(base, sizeof base, "%s", id);
+  // `*` is what a `hour12` writes: it settles the cycle without naming one, so
+  // there is nothing to compare and the key comes off.
+  const char *legacy = strcmp(value, "*") == 0 ? NULL : uloc_toLegacyType(key, value);
+  if (!legacy && strcmp(value, "*") != 0) legacy = value;
+  if (legacy && !tsi_keyword_ok(key, legacy, base)) return;
+  char have[ULOC_KEYWORDS_CAPACITY];
+  err = U_ZERO_ERROR;
+  int32_t n = uloc_getKeywordValue(id, key, have, sizeof have, &err);
+  int there = U_SUCCESS(err) && n > 0;
+  err = U_ZERO_ERROR;
+  if (there) {
+    if (legacy && strcmp(have, legacy) == 0) return;
+    uloc_setKeywordValue(key, NULL, id, cap, &err);
+    return;
+  }
+  if (add && legacy) uloc_setKeywordValue(key, legacy, id, cap, &err);
+}
+
+/// The identifier `resolvedOptions().locale` is resolved from, which is the
+/// one the call asked for with the options' own answers folded in.
+static void tsi_asked_with(const TsiLocale *loc, char *out, int32_t cap) {
+  snprintf(out, (size_t)cap, "%s", loc->id);
+}
+
+/// The same with nothing dropped, which is every caller but the two that
+/// report a locale beside an option that overrode part of it.
+static void tsi_resolved_locale(const char *asked, int surface, TsiLocale *out) {
+  tsi_resolved_locale_less(asked, surface, NULL, out);
+}
+
+/// The locale a formatter is opened on, where that is not the tag.
+///
+/// Three surfaces carry a set narrower than the package: collation, the plural
+/// rules and the list patterns are each a locale's own or not there at all. So
+/// for those the tag is resolved before ICU sees it, which is what node does:
+/// `agq` has neither plural rules nor list patterns, and ICU's own fallback
+/// finds root's and answers `other` and `a, b` where node answers `one` and
+/// `a and b`. The other five agree either way, their available set being the
+/// whole package, and they hand ICU the tag as the trap in `NEXT-ICU.md` says
+/// to.
+static void tsi_open_locale(TsString *tag, int surface, TsiLocale *out) {
+  TsiLocale asked;
+  tsi_locale_of(tag, surface, &asked);
+  tsi_resolved_locale(asked.id, surface, out);
 }
 
 /// The BCP-47 tag `resolvedOptions().locale` answers.
@@ -1030,9 +1221,12 @@ TsNumberFormat *ts_intl_number_new(
   return f;
 }
 
-TsString *ts_intl_number_locale(TsNumberFormat *f) {
+TsString *ts_intl_number_locale(TsNumberFormat *f, TsString *numbering) {
+  char id[ULOC_FULLNAME_CAPACITY * 2];
+  tsi_asked_with(&f->locale, id, sizeof id);
+  tsi_option_key(id, sizeof id, "numbers", numbering ? tsi_cstr(numbering) : NULL, 0);
   TsiLocale out;
-  tsi_resolved_locale(f->locale.id, TSI_SURFACE_NUMBER, &out);
+  tsi_resolved_locale(id, TSI_SURFACE_NUMBER, &out);
   return tsi_locale_tag(&out);
 }
 
@@ -1048,8 +1242,32 @@ static TsString *tsi_numbering_of(const char *id) {
   return out;
 }
 
-TsString *ts_intl_number_numbering(TsNumberFormat *f) {
-  return tsi_numbering_of(f->locale.id);
+TsString *ts_intl_number_numbering(TsNumberFormat *f, TsString *written) {
+  char id[ULOC_FULLNAME_CAPACITY];
+  char kv[64];
+  snprintf(kv, sizeof kv, "numbers=%s", written ? tsi_cstr(written) : "");
+  tsi_apply_keywords(id, sizeof id, f->locale.id,
+                     written && ts_str_bytes(written) > 0 ? ts_str_new_lit(kv) : NULL);
+  return tsi_numbering_of(id);
+}
+
+/// A currency's own fraction digits, finished the way the standard finishes
+/// them: an unwritten maximum rises to meet the minimum and an unwritten
+/// minimum falls to meet the maximum, and the default either falls back to is
+/// the currency's, which yen writes as nought and dinar as three.
+double ts_intl_fraction_digits(void *unused, TsString *code, double low, double high,
+                               double want_max) {
+  (void)unused;
+  UErrorCode err = U_ZERO_ERROR;
+  UChar iso[8];
+  int32_t n = tsi_to_utf16(code, iso, 7);
+  iso[n] = 0;
+  int32_t digits = n > 0 ? ucurr_getDefaultFractionDigits(iso, &err) : 2;
+  if (U_FAILURE(err)) digits = 2;
+  double base = (double)digits;
+  double min = low >= 0 ? low : (high >= 0 && high < base ? high : base);
+  double max = high >= 0 ? high : (base > min ? base : min);
+  return want_max > 0 ? max : min;
 }
 
 /// One formatted number, read out of ICU's own buffer rather than copied into
@@ -1189,7 +1407,7 @@ TsListFormat *ts_intl_list_new(TsString *tag, double type, double style) {
   memset(f, 0, sizeof *f);
   f->rc = 1;
   f->kind = TS_OBJ_LIST_FORMAT;
-  tsi_locale_of(tag, TSI_PATH_LIST, &f->locale);
+  tsi_open_locale(tag, TSI_PATH_LIST, &f->locale);
   UErrorCode err = U_ZERO_ERROR;
   f->fmt = ulistfmt_openForType(f->locale.id, TYPES[(int)type], WIDTHS[(int)style], &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
@@ -1331,9 +1549,15 @@ TsPluralRules *ts_intl_plural_new(
   p->kind = TS_OBJ_PLURAL_RULES;
   p->owned = slot ? 0 : 1;
   p->fmt = tsi_number_shared(slot, tag, skeleton, NULL, -1, -1, &p->locale);
+  // The rules are the resolved locale's and the number format inside them is
+  // the tag's, which is what node does: `agq` has no plural rules of its own,
+  // so `new Intl.PluralRules("agq").select(1)` is `one` there and `other`
+  // under ICU's own fallback to root.
+  TsiLocale rules;
+  tsi_resolved_locale(p->locale.id, TSI_SURFACE_PLURAL, &rules);
   UErrorCode err = U_ZERO_ERROR;
   p->rules = uplrules_openForType(
-    p->locale.id, (int)ordinal ? UPLURAL_TYPE_ORDINAL : UPLURAL_TYPE_CARDINAL, &err);
+    rules.id, (int)ordinal ? UPLURAL_TYPE_ORDINAL : UPLURAL_TYPE_CARDINAL, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   p->result = unumf_openResult(&err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
@@ -1352,6 +1576,32 @@ TsString *ts_intl_plural_locale(TsPluralRules *p) {
 /// The answer is one of six words, so it is one of six strings rather than a
 /// fresh one per call: a `select` in a loop was an allocation and a free an
 /// iteration for a string the program almost always only compares.
+/// The plural categories a locale has, in CLDR's own order rather than
+/// alphabetical: `ar` is zero, one, two, few, many, other, and node reports
+/// that order. ICU's enumeration is not sorted, so the rank is here.
+TsArray *ts_intl_plural_categories(TsPluralRules *p, const TsElemOps *ops) {
+  static const char *const ORDER[6] = { "zero", "one", "two", "few", "many", "other" };
+  int have[6] = { 0, 0, 0, 0, 0, 0 };
+  UErrorCode err = U_ZERO_ERROR;
+  UEnumeration *keywords = uplrules_getKeywords(p->rules, &err);
+  if (U_SUCCESS(err) && keywords) {
+    const char *one;
+    while ((one = uenum_next(keywords, NULL, &err)) != NULL && U_SUCCESS(err)) {
+      for (int i = 0; i < 6; i++) {
+        if (strcmp(one, ORDER[i]) == 0) have[i] = 1;
+      }
+    }
+  }
+  if (keywords) uenum_close(keywords);
+  TsArray *out = ts_array_new(8, 0, ops);
+  for (int i = 0; i < 6; i++) {
+    if (!have[i]) continue;
+    TsString *name = ts_str_new_lit(ORDER[i]);
+    memcpy(ts_array_push_slot(out), &name, 8);
+  }
+  return out;
+}
+
 TsString *ts_intl_plural_select(TsPluralRules *p, double value) {
   static const char *const NAMES[6] = {
     "zero", "one", "two", "few", "many", "other",
@@ -1436,7 +1686,7 @@ TsCollator *ts_intl_collator_new(TsString *tag, double usage, double sensitivity
   memset(c, 0, sizeof *c);
   c->rc = 1;
   c->kind = TS_OBJ_COLLATOR;
-  tsi_locale_of(tag, TSI_PATH_COLLATOR, &c->locale);
+  tsi_open_locale(tag, TSI_PATH_COLLATOR, &c->locale);
   // Only `collation` goes on the identifier, because only it selects a
   // different table: `de-DE-u-co-phonebk` is a collation ICU opens and
   // `numeric` and `caseFirst` are attributes of whichever one it opened.
@@ -1454,9 +1704,18 @@ TsCollator *ts_intl_collator_new(TsString *tag, double usage, double sensitivity
   } else if ((int)usage == 1) {
     co = "search";
   }
-  snprintf(id, sizeof id, "%s%s%s", c->locale.id,
-           co ? "@collation=" : "", co ? co : "");
+  snprintf(id, sizeof id, "%s", c->locale.id);
   UErrorCode err = U_ZERO_ERROR;
+  // Set rather than appended: the locale may already carry a `@collation=`
+  // from its own tag, and `de@collation=phonebook@collation=search` is not an
+  // identifier ICU reads.
+  if (co) {
+    uloc_setKeywordValue("collation", co, id, sizeof id, &err);
+    if (U_FAILURE(err)) {
+      err = U_ZERO_ERROR;
+      snprintf(id, sizeof id, "%s", c->locale.id);
+    }
+  }
   c->coll = ucol_open(id, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   if ((int)numeric) {
@@ -1477,16 +1736,35 @@ TsCollator *ts_intl_collator_new(TsString *tag, double usage, double sensitivity
   if ((int)sensitivity == 2) {
     ucol_setAttribute(c->coll, UCOL_CASE_LEVEL, UCOL_ON, &err);
   }
-  if ((int)ignore_punct) {
-    ucol_setAttribute(c->coll, UCOL_ALTERNATE_HANDLING, UCOL_SHIFTED, &err);
+  // Written `false` is not the same as nothing written: `th` ignores
+  // punctuation without being asked, so a call that asked it not to has to
+  // turn the attribute off rather than leave it alone.
+  if (ignore_punct >= 0) {
+    ucol_setAttribute(c->coll, UCOL_ALTERNATE_HANDLING,
+                      (int)ignore_punct ? UCOL_SHIFTED : UCOL_NON_IGNORABLE, &err);
   }
   if (U_FAILURE(err)) tsi_icu_failed(err);
   return c;
 }
 
-TsString *ts_intl_collator_locale(TsCollator *c) {
+/// The locale a collator settled on, carrying the collation the call asked
+/// for: `new Intl.Collator("de-DE", { collation: "phonebk" })` is
+/// `de-u-co-phonebk` in node, because the standard resolves the option through
+/// the same `co` key a locale keyword would have written.
+TsString *ts_intl_collator_locale(TsCollator *c, TsString *collation, TsString *numeric,
+                                  TsString *case_first) {
+  char id[ULOC_FULLNAME_CAPACITY * 2];
+  tsi_asked_with(&c->locale, id, sizeof id);
+  // The collation is the one key an option may *add* to the locale:
+  // `new Intl.Collator("de", { collation: "phonebk" })` reports
+  // `de-u-co-phonebk`, where `{ numeric: true }` and `{ caseFirst: "upper" }`
+  // report the bare tag as a numbering system does.
+  tsi_option_key(id, sizeof id, "collation", collation ? tsi_cstr(collation) : NULL, 1);
+  tsi_option_key(id, sizeof id, "colnumeric", numeric ? tsi_cstr(numeric) : NULL, 0);
+  tsi_option_key(id, sizeof id, "colcasefirst",
+                 case_first ? tsi_cstr(case_first) : NULL, 0);
   TsiLocale out;
-  tsi_resolved_locale(c->locale.id, TSI_SURFACE_COLLATOR, &out);
+  tsi_resolved_locale(id, TSI_SURFACE_COLLATOR, &out);
   return tsi_locale_tag(&out);
 }
 
@@ -1495,6 +1773,78 @@ TsString *ts_intl_collator_locale(TsCollator *c) {
 /// `ucol_strcollUTF8` rather than a conversion either side: a string here is
 /// already UTF-8 and ICU compares that form directly, so sorting an array of
 /// them allocates nothing at all.
+/// The three ECMA-402 options ICU keeps as attributes, read back off the
+/// collator rather than folded: `th` ignores punctuation without being asked,
+/// and `numeric` and `caseFirst` reach a collator through the locale's `kn`
+/// and `kf` keywords as well as through the option bag.
+int32_t ts_intl_collator_shifted(TsCollator *c) {
+  UErrorCode err = U_ZERO_ERROR;
+  return ucol_getAttribute(c->coll, UCOL_ALTERNATE_HANDLING, &err) == UCOL_SHIFTED;
+}
+
+int32_t ts_intl_collator_numeric(TsCollator *c) {
+  UErrorCode err = U_ZERO_ERROR;
+  return ucol_getAttribute(c->coll, UCOL_NUMERIC_COLLATION, &err) == UCOL_ON;
+}
+
+TsString *ts_intl_collator_case_first(TsCollator *c) {
+  UErrorCode err = U_ZERO_ERROR;
+  switch (ucol_getAttribute(c->coll, UCOL_CASE_FIRST, &err)) {
+    case UCOL_UPPER_FIRST: return ts_str_new_lit("upper");
+    case UCOL_LOWER_FIRST: return ts_str_new_lit("lower");
+    default: return ts_str_new_lit("false");
+  }
+}
+
+/// Which collation a comparison uses, under BCP-47's name for it.
+///
+/// The option where the call wrote one the locale offers, then the locale's
+/// own `co` keyword, then `default`. A value neither has is dropped rather
+/// than reported, which is what node does with `en-u-co-bogus`.
+TsString *ts_intl_collator_collation(TsCollator *c, TsString *written) {
+  char base[ULOC_FULLNAME_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  uloc_getBaseName(c->locale.id, base, sizeof base, &err);
+  if (U_FAILURE(err)) snprintf(base, sizeof base, "%s", c->locale.id);
+  // The written option first, then the locale's own keyword, then the locale's
+  // default. A written value the data does not have is skipped rather than
+  // reported, and the tag's stands behind it: `de-DE-u-co-phonebk` with
+  // `{ collation: "bogus" }` is `phonebk` in node.
+  const char *legacy = NULL;
+  char keyword[ULOC_KEYWORDS_CAPACITY];
+  for (int pass = 0; pass < 2 && !legacy; pass++) {
+    const char *want = NULL;
+    if (pass == 0) {
+      want = written && ts_str_bytes(written) > 0 ? tsi_cstr(written) : NULL;
+    } else {
+      err = U_ZERO_ERROR;
+      int32_t n =
+        uloc_getKeywordValue(c->locale.id, "collation", keyword, sizeof keyword, &err);
+      if (U_SUCCESS(err) && n > 0) want = keyword;
+    }
+    if (!want) continue;
+    const char *one = uloc_toLegacyType("collation", want);
+    if (!one) one = want;
+    if (tsi_keyword_ok("collation", one, base)) legacy = one;
+  }
+  // The locale's own default where the call named none it has, which is not
+  // always `standard`: `zh` sorts by pinyin and node reports that.
+  // `commonlyUsed` puts the default first, and `standard` is the one node
+  // spells `default`.
+  char kept[64];
+  if (!legacy) {
+    err = U_ZERO_ERROR;
+    UEnumeration *values = ucol_getKeywordValuesForLocale("collation", base, true, &err);
+    const char *first = values ? uenum_next(values, NULL, &err) : NULL;
+    snprintf(kept, sizeof kept, "%s", U_SUCCESS(err) && first ? first : "standard");
+    if (values) uenum_close(values);
+    legacy = kept;
+  }
+  if (strcmp(legacy, "standard") == 0) return ts_str_new_lit("default");
+  const char *tag = uloc_toUnicodeLocaleType("collation", legacy);
+  return ts_str_new_lit(tag ? tag : legacy);
+}
+
 double ts_intl_collator_compare(TsCollator *c, TsString *a, TsString *b) {
   UErrorCode err = U_ZERO_ERROR;
   UCollationResult r = ucol_strcollUTF8(
@@ -1575,6 +1925,10 @@ TsString *ts_intl_reltime_locale(TsRelativeFormat *f) {
 /// it read the number. Singular and plural are the same unit, which is what
 /// the standard says, and anything else is a `RangeError` naming it, as node's
 /// is.
+TsString *ts_intl_reltime_numbering(TsRelativeFormat *f) {
+  return tsi_numbering_of(f->locale.id);
+}
+
 static URelativeDateTimeUnit tsi_rel_unit(TsString *unit) {
   static const struct { const char *name; URelativeDateTimeUnit unit; } UNITS[] = {
     { "year", UDAT_REL_UNIT_YEAR },     { "quarter", UDAT_REL_UNIT_QUARTER },
@@ -1821,6 +2175,43 @@ void ts_intl_datetime_drop(void *v) {
 
 TS_ELEM_OPS(ts_elem_date_time_format, void, ts_intl_datetime_dup, ts_intl_datetime_drop);
 
+/// Two ASCII identifiers compared without regard to case, which is what an
+/// IANA zone name is matched by.
+static int tsi_ascii_same(const char *a, const char *b) {
+  for (; *a && *b; a++, b++) {
+    char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+    char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+    if (x != y) return 0;
+  }
+  return *a == 0 && *b == 0;
+}
+
+/// A zone name as the database spells it, which is the identifier as given
+/// with its case fixed.
+///
+/// Not the canonical id: node keeps `Asia/Calcutta` where the canonical form
+/// is `Asia/Kolkata`, and fixes the case of `america/new_york`. So the
+/// available zones are walked for a case-insensitive match, and a name none of
+/// them matches is handed back as it came.
+static TsString *tsi_zone_cased(TsString *tz) {
+  UErrorCode err = U_ZERO_ERROR;
+  const char *want = tsi_cstr(tz);
+  UEnumeration *zones = ucal_openTimeZones(&err);
+  if (U_SUCCESS(err) && zones) {
+    const char *one;
+    while ((one = uenum_next(zones, NULL, &err)) != NULL && U_SUCCESS(err)) {
+      if (tsi_ascii_same(one, want)) {
+        TsString *out = ts_str_new_lit(one);
+        uenum_close(zones);
+        return out;
+      }
+    }
+  }
+  if (zones) uenum_close(zones);
+  ts_str_dup(tz);
+  return tz;
+}
+
 /// A time zone the call named, as the UTF-16 `udat_open` takes.
 ///
 /// An unknown one is a `RangeError` naming it, which is what node answers and
@@ -1836,6 +2227,19 @@ static int tsi_zone_of(TsString *tz, UChar *out, int32_t cap, int32_t *len) {
   UChar want[128];
   int32_t n = tsi_to_utf16(tz, want, 128);
   int32_t wrote = ucal_getCanonicalTimeZoneID(want, n, out, cap, NULL, &err);
+  if (U_SUCCESS(err) && wrote > 0) {
+    *len = wrote;
+    return 1;
+  }
+  // A zone name is case-insensitive in every engine and
+  // `ucal_getCanonicalTimeZoneID` is not, so `asia/calcutta` was a
+  // `RangeError` here and a format in Kolkata in node. The database's own
+  // spelling is what the walk finds.
+  TsString *cased = tsi_zone_cased(tz);
+  err = U_ZERO_ERROR;
+  n = tsi_to_utf16(cased, want, 128);
+  wrote = n > 0 ? ucal_getCanonicalTimeZoneID(want, n, out, cap, NULL, &err) : 0;
+  ts_str_drop(cased);
   if (U_FAILURE(err) || wrote <= 0) {
     char msg[160];
     snprintf(msg, sizeof msg, "Invalid time zone specified: %s", tsi_cstr(tz));
@@ -2135,8 +2539,193 @@ TsDateTimeFormat *ts_intl_datetime_new(TsiDateShared **slot, TsString *tag,
   return f;
 }
 
-TsString *ts_intl_datetime_locale(TsDateTimeFormat *f) {
-  return tsi_locale_tag(&f->locale);
+TsString *ts_intl_datetime_cycle(TsDateTimeFormat *f);
+
+TsString *ts_intl_datetime_locale(TsDateTimeFormat *f, TsString *numbering,
+                                  TsString *calendar, TsString *cycle) {
+  char id[ULOC_FULLNAME_CAPACITY * 2];
+  tsi_asked_with(&f->locale, id, sizeof id);
+  tsi_option_key(id, sizeof id, "numbers", numbering ? tsi_cstr(numbering) : NULL, 0);
+  tsi_option_key(id, sizeof id, "calendar", calendar ? tsi_cstr(calendar) : NULL, 0);
+  // `hour12` settles a cycle without naming one, so what it settled is read
+  // off the pattern and compared: `en-US-u-hc-h23` with `hour12: false` still
+  // reports the tag, and with `true` reports `en-US`.
+  const char *hours = cycle ? tsi_cstr(cycle) : NULL;
+  TsString *resolved = NULL;
+  if (hours && strcmp(hours, "*") == 0) {
+    resolved = ts_intl_datetime_cycle(f);
+    hours = tsi_cstr(resolved);
+  }
+  tsi_option_key(id, sizeof id, "hours", hours, 0);
+  if (resolved) ts_str_drop(resolved);
+  TsiLocale out;
+  tsi_resolved_locale(id, TSI_SURFACE_DATETIME, &out);
+  return tsi_locale_tag(&out);
+}
+
+/// The calendar a format resolved to, under BCP-47's name for it.
+///
+/// The option where the call wrote one the locale offers, then the locale's
+/// own `ca` keyword, then whatever the locale prefers, which
+/// `ucal_getKeywordValuesForLocale` puts first: `en-US` is `gregory` and
+/// `th-TH` is `buddhist`. A value the data does not have is dropped rather
+/// than reported.
+TsString *ts_intl_datetime_calendar(TsDateTimeFormat *f, TsString *written) {
+  char base[ULOC_FULLNAME_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  uloc_getBaseName(f->locale.id, base, sizeof base, &err);
+  if (U_FAILURE(err)) snprintf(base, sizeof base, "%s", f->locale.id);
+  const char *want = written && ts_str_bytes(written) > 0 ? tsi_cstr(written) : NULL;
+  char keyword[ULOC_KEYWORDS_CAPACITY];
+  if (!want) {
+    err = U_ZERO_ERROR;
+    int32_t n = uloc_getKeywordValue(f->locale.id, "calendar", keyword, sizeof keyword, &err);
+    if (U_SUCCESS(err) && n > 0) want = keyword;
+  }
+  const char *legacy = want ? uloc_toLegacyType("calendar", want) : NULL;
+  if (!legacy) legacy = want;
+  if (legacy && !tsi_keyword_ok("calendar", legacy, base)) legacy = NULL;
+  if (!legacy) {
+    err = U_ZERO_ERROR;
+    UEnumeration *values = ucal_getKeywordValuesForLocale("calendar", base, true, &err);
+    const char *first = values ? uenum_next(values, NULL, &err) : NULL;
+    static char kept[64];
+    snprintf(kept, sizeof kept, "%s", U_SUCCESS(err) && first ? first : "gregorian");
+    if (values) uenum_close(values);
+    legacy = kept;
+  }
+  const char *tag = uloc_toUnicodeLocaleType("calendar", legacy);
+  return ts_str_new_lit(tag ? tag : legacy);
+}
+
+TsString *ts_intl_datetime_numbering(TsDateTimeFormat *f, TsString *written) {
+  char id[ULOC_FULLNAME_CAPACITY];
+  char kv[64];
+  snprintf(kv, sizeof kv, "numbers=%s", written ? tsi_cstr(written) : "");
+  tsi_apply_keywords(id, sizeof id, f->locale.id,
+                     written && ts_str_bytes(written) > 0 ? ts_str_new_lit(kv) : NULL);
+  return tsi_numbering_of(id);
+}
+
+/// The zone a format writes in, as IANA spells it.
+///
+/// Not the canonical id: node keeps `Asia/Calcutta` and fixes the case of
+/// `america/new_york`, which is the identifier as given under the spelling the
+/// database has. So the available zones are walked for a case-insensitive
+/// match, and the host's is what a call that named none gets.
+TsString *ts_intl_datetime_zone(TsDateTimeFormat *f, TsString *written) {
+  (void)f;
+  if (written && ts_str_bytes(written) > 0) return tsi_zone_cased(written);
+  UErrorCode err = U_ZERO_ERROR;
+  UChar id[192];
+  int32_t n = ucal_getDefaultTimeZone(id, 192, &err);
+  if (U_FAILURE(err) || n <= 0) return ts_str_new_lit("UTC");
+  return tsi_from_utf16(id, n);
+}
+
+/// The hour cycle a format writes, read off its own pattern.
+///
+/// That covers the three ways a program reaches one at once: a written
+/// `hourCycle`, a written `hour12` the locale resolved, and neither, where the
+/// locale's own preference decides. The four letters are the four cycles.
+static UChar tsi_pattern_hour(TsDateTimeFormat *f) {
+  UErrorCode err = U_ZERO_ERROR;
+  UChar pattern[256];
+  int32_t n = udat_toPattern(f->fmt, false, pattern, 256, &err);
+  if (U_FAILURE(err)) return 0;
+  int32_t at = 0, len = 0;
+  return tsi_hour_run(pattern, n, &at, &len) ? pattern[at] : 0;
+}
+
+TsString *ts_intl_datetime_cycle(TsDateTimeFormat *f) {
+  switch (tsi_pattern_hour(f)) {
+    case 'h': return ts_str_new_lit("h12");
+    case 'K': return ts_str_new_lit("h11");
+    case 'k': return ts_str_new_lit("h24");
+    default: return ts_str_new_lit("h23");
+  }
+}
+
+int32_t ts_intl_datetime_hour12(TsDateTimeFormat *f) {
+  UChar h = tsi_pattern_hour(f);
+  return h == 'h' || h == 'K';
+}
+
+/// What a field option resolved to, which is the pattern's answer and not the
+/// call's: `{ minute: "2-digit" }` is `numeric` in `en-US` and
+/// `{ hour: "2-digit", minute: "numeric" }` is a 2-digit minute, because what
+/// the generator answered is what the format writes.
+double ts_intl_datetime_digits(TsDateTimeFormat *f, TsString *field) {
+  (void)field;
+  UErrorCode err = U_ZERO_ERROR;
+  UChar pattern[256];
+  int32_t n = udat_toPattern(f->fmt, false, pattern, 256, &err);
+  if (U_FAILURE(err)) return 0;
+  int quoted = 0;
+  for (int32_t i = 0; i < n; i++) {
+    if (pattern[i] == '\'') {
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted || pattern[i] != 'S') continue;
+    int32_t j = i;
+    while (j < n && pattern[j] == 'S') j++;
+    return (double)(j - i);
+  }
+  return 0;
+}
+
+/// Which pattern letters a field may be written with, since several of them
+/// have a standalone form and the hour has four cycles.
+static int tsi_field_letter(const char *field, UChar c) {
+  if (strcmp(field, "weekday") == 0) return c == 'E' || c == 'e' || c == 'c';
+  if (strcmp(field, "era") == 0) return c == 'G';
+  if (strcmp(field, "year") == 0) return c == 'y' || c == 'Y' || c == 'u' || c == 'U';
+  if (strcmp(field, "month") == 0) return c == 'M' || c == 'L';
+  if (strcmp(field, "day") == 0) return c == 'd';
+  if (strcmp(field, "hour") == 0) return c == 'h' || c == 'H' || c == 'K' || c == 'k';
+  if (strcmp(field, "minute") == 0) return c == 'm';
+  if (strcmp(field, "second") == 0) return c == 's';
+  if (strcmp(field, "dayPeriod") == 0) return c == 'B' || c == 'b';
+  if (strcmp(field, "timeZoneName") == 0) return c == 'z' || c == 'Z' || c == 'O'
+    || c == 'v' || c == 'V' || c == 'X' || c == 'x';
+  return 0;
+}
+
+TsString *ts_intl_datetime_field(TsDateTimeFormat *f, TsString *field) {
+  UErrorCode err = U_ZERO_ERROR;
+  UChar pattern[256];
+  int32_t n = udat_toPattern(f->fmt, false, pattern, 256, &err);
+  const char *want = tsi_cstr(field);
+  if (U_FAILURE(err)) return ts_str_new_lit("numeric");
+  int quoted = 0;
+  for (int32_t i = 0; i < n; i++) {
+    if (pattern[i] == '\'') {
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted || !tsi_field_letter(want, pattern[i])) continue;
+    UChar c = pattern[i];
+    int32_t j = i;
+    while (j < n && pattern[j] == c) j++;
+    int32_t width = j - i;
+    if (strcmp(want, "timeZoneName") == 0) {
+      if (c == 'O') return ts_str_new_lit(width >= 4 ? "longOffset" : "shortOffset");
+      if (c == 'v' || c == 'V') return ts_str_new_lit(width >= 4 ? "longGeneric" : "shortGeneric");
+      return ts_str_new_lit(width >= 4 ? "long" : "short");
+    }
+    if (strcmp(want, "dayPeriod") == 0) {
+      if (width >= 5) return ts_str_new_lit("narrow");
+      return ts_str_new_lit(width >= 4 ? "long" : "short");
+    }
+    if (strcmp(want, "weekday") == 0 || strcmp(want, "era") == 0
+        || (strcmp(want, "month") == 0 && width >= 3)) {
+      if (width >= 5) return ts_str_new_lit("narrow");
+      return ts_str_new_lit(width >= 4 ? "long" : "short");
+    }
+    return ts_str_new_lit(width >= 2 ? "2-digit" : "numeric");
+  }
+  return ts_str_new_lit("numeric");
 }
 
 /// `format(date)`, where the argument is the milliseconds a `Date` holds.

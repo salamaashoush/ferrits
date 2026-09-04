@@ -900,6 +900,17 @@ pub struct Analysis {
     pub regexes: Vec<crate::regex::Regex>,
     pub regex_at: HashMap<NodeId, u32>,
     pub regex_of: HashMap<SymbolId, u32>,
+    /// What each `Intl` construction resolved its options to, and which one a
+    /// `resolvedOptions()` belongs to.
+    ///
+    /// The same pair the patterns above use, and for the same reason: the
+    /// answer is decided where the options were written, so a member reached
+    /// on a value has to find the construction that made it. A `new`
+    /// expression is one, a `const` bound to one is one, and anything else is
+    /// refused by name.
+    pub intl_opts: Vec<crate::intl::Resolved>,
+    pub intl_at: HashMap<NodeId, u32>,
+    pub intl_of: HashMap<SymbolId, u32>,
     /// Which generic declaration and arguments produced each layout.
     ///
     /// It is the reverse of interning, and what reads it is inference: given a

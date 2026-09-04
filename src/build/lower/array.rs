@@ -499,7 +499,7 @@ impl<'a> Builder<'a> {
                     RValue::Load(Place::Index { base: rbase, index: at() }),
                     elem.clone(),
                     elem_repr,
-                    &elem,
+                    elem,
                     Repr::F64,
                 );
                 let v = self.into_temp(v, elem.clone(), Repr::F64);

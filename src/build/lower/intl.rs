@@ -749,7 +749,21 @@ pub fn collator_args<'a>(
     // for searching, and ICU's is `variant` either way, so writing it out is
     // what makes the two agree.
     let sensitivity = index(b, opts, "sensitivity", SENSITIVITY, 3, n.span)?;
-    let ignore = flag(b, opts, "ignorePunctuation", n.span)?;
+    // A written `false` is not the same as nothing written: `th` ignores
+    // punctuation without being asked, so the three states travel as -1, 0
+    // and 1 rather than as a boolean.
+    let ignore = match property(opts, "ignorePunctuation") {
+        None => -1.0,
+        Some(Expression::BooleanLiteral(v)) => f64::from(u8::from(v.value)),
+        Some(_) => {
+            return err(
+                b.file,
+                n.span,
+                "`ignorePunctuation` has to be written out as `true` or `false` at the \
+                 call here",
+            );
+        }
+    };
     let numeric = flag(b, opts, "numeric", n.span)?;
     let case_first = index(b, opts, "caseFirst", CASE_FIRST, 0, n.span)?;
     let collation = match written(b, opts, "collation", n.span)? {
@@ -760,7 +774,7 @@ pub fn collator_args<'a>(
         tag,
         folded(usage),
         folded(sensitivity),
-        folded(ignore),
+        Operand::Const(Const::F64(ignore.to_bits())),
         folded(numeric),
         folded(case_first),
         collation,
@@ -1271,6 +1285,97 @@ fn datetime_receiver<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<(Operand, Operan
         );
     };
     Ok((recv, ms))
+}
+
+impl<'a> Builder<'a> {
+    /// Which `Intl` construction a call's receiver came from, which is the
+    /// same walk the checker made: a `new` expression, or a `const` bound to
+    /// one.
+    pub(in crate::build) fn intl_of_callee(
+        &self,
+        callee: &Expression<'a>,
+    ) -> Option<u32> {
+        let Expression::StaticMemberExpression(m) = callee else { return None };
+        if let Some(i) = self.a.intl_at.get(&m.object.node_id()) {
+            return Some(*i);
+        }
+        let Expression::Identifier(id) = m.object.without_parentheses() else { return None };
+        self.a.intl_of.get(&self.sym_of_ref(id)?).copied()
+    }
+}
+
+/// `resolvedOptions()`, which is one object built from what the construction
+/// wrote and the handful of things ICU decides.
+///
+/// The layout is the checker's: it interned one for this construction, and the
+/// builder finds it rather than making a second, because a second would have a
+/// different id and so be a different type. What is stored into it is a
+/// constant per field, except for the locale and the few ICU resolves, which
+/// are one helper call each.
+pub fn resolved_options<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(at) = b.intl_of_callee(&cx.call.callee) else {
+        return err(
+            b.file,
+            cx.call.span,
+            "`resolvedOptions` needs the construction its options were written at",
+        );
+    };
+    let out = cx.ty.clone();
+    let Ty::Shape(idx) = out.inner().clone() else {
+        return err(b.file, cx.call.span, "`resolvedOptions` answers a layout");
+    };
+    let Some(shape) = b.a.shapes.get(idx as usize).cloned() else {
+        return err(b.file, cx.call.span, "unknown object layout");
+    };
+    let resolved = b.a.intl_opts[at as usize].clone();
+    // The layout is alphabetical and the entries are in node's enumeration
+    // order, so each is placed by name rather than by position.
+    let mut fields: Vec<Option<Operand>> = vec![None; shape.fields.len()];
+    for (name, value) in &resolved.entries {
+        let Some(slot) = shape.fields.iter().position(|f| f.name == *name) else {
+            return err(b.file, cx.call.span, format!("this layout has no field `{name}`"));
+        };
+        let repr = shape.fields[slot].repr;
+        fields[slot] = Some(match value {
+            crate::intl::Value::Str(text) => {
+                Operand::Const(Const::Str(b.intern(text)))
+            }
+            crate::intl::Value::Num(n) => match repr {
+                Repr::Int => Operand::Const(Const::Int(*n as i64)),
+                _ => Operand::Const(Const::F64(n.to_bits())),
+            },
+            crate::intl::Value::Bool(v) => Operand::Const(Const::Bool(*v)),
+            crate::intl::Value::Live(helper, args, kind) => {
+                let mut call = vec![recv.clone()];
+                for a in args {
+                    call.push(match a {
+                        crate::intl::Arg::Str(text) => {
+                            Operand::Const(Const::Str(b.intern(text)))
+                        }
+                        crate::intl::Arg::Num(n) => Operand::Const(Const::F64(n.to_bits())),
+                    });
+                }
+                // A list of strings carries the pair that releases one, which
+                // is what every runtime-built array takes.
+                if *kind == crate::intl::Kind::StrList {
+                    call.push(Operand::Const(Const::ElemOps(Ty::Str)));
+                }
+                let ty = value.ty();
+                let rv = b.rt_call(helper, call, ty.clone(), repr);
+                b.materialise(rv, ty, repr)
+            }
+        });
+    }
+    let mut items = Vec::new();
+    for (i, v) in fields.into_iter().enumerate() {
+        items.push(match v {
+            Some(o) => o,
+            None => crate::build::zero_of(&shape.fields[i].ty, shape.fields[i].repr),
+        });
+    }
+    let present = if shape.fields.len() >= 32 { u32::MAX } else { (1u32 << shape.fields.len()) - 1 };
+    Ok((RValue::Object { shape: idx, fields: items, present, spread: Vec::new() }, out, Repr::F64))
 }
 
 /// `new Intl.Segmenter(locales, { granularity })`.

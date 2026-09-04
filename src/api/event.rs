@@ -373,6 +373,7 @@ pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event, recv: &Ty) -> Ty
         // event listener takes is one.
         fn sql_row(&mut self) -> Option<Ty> { None }
         fn pg_row(&mut self) -> Option<Ty> { None }
+        fn intl_resolved(&mut self) -> Result<Ty, String> { Err(String::new()) }
         fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32 {
             // Not an interning at all: the checker made this shape and the id
             // it gave it is the one the value carries.

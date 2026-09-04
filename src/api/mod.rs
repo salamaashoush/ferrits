@@ -280,6 +280,15 @@ pub trait Ret {
     /// statement this binder does not read, or a text that was not written
     /// out, and each keeps what it had.
     fn pg_row(&mut self) -> Option<Ty>;
+    /// The layout `resolvedOptions` answers, which is decided where the
+    /// options were written rather than here.
+    ///
+    /// The one member whose *shape* the call site settles: `{ style:
+    /// "currency" }` answers three keys a decimal format does not have. So
+    /// there is no record for it, and this is the interned layout of whichever
+    /// construction the receiver came from. `None` is a receiver this cannot
+    /// see, and the member says so by name.
+    fn intl_resolved(&mut self) -> Result<Ty, String>;
     /// What a `true` from the function at argument `n` proves about its first
     /// parameter, where that function declares a type predicate.
     ///

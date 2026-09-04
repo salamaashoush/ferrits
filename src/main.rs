@@ -1,6 +1,7 @@
 mod build;
 mod config;
 mod icu;
+mod intl;
 mod coro;
 mod cycle;
 mod devirt;

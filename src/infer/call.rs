@@ -34,6 +34,11 @@ struct RetCtx<'x, 'a> {
     /// typecheck ran: a statement prepared while compiling is filed under the
     /// `prepare` that wrote it.
     at: Option<(crate::loader::FileId, Span)>,
+    /// Which `Intl` construction the receiver came from, where the receiver is
+    /// one this can see. `resolvedOptions` is the only rule that reads it: the
+    /// shape of the record it answers was decided by the options written at
+    /// the construction, so the member has to reach back to that node.
+    intl: Option<u32>,
 }
 
 /// The string an object literal writes at `key`, where it writes a literal one.
@@ -141,6 +146,33 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn pg_row(&mut self) -> Option<Ty> {
         let (file, at) = self.at?;
         self.inf.pg_row_ty(file, at)
+    }
+    fn intl_resolved(&mut self) -> Result<Ty, String> {
+        let Some(at) = self.intl else {
+            return Err("`resolvedOptions` answers the options that were written at the \
+                        construction, so the formatter has to be one this compiler can \
+                        see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` \
+                        bound to the constructor. One arriving as a parameter or out of an \
+                        array carries no options to report"
+                .to_string());
+        };
+        if let Some(why) = &self.inf.a.intl_opts[at as usize].refusal {
+            return Err(why.clone());
+        }
+        let fields = self.inf.a.intl_opts[at as usize]
+            .entries
+            .iter()
+            .map(|(name, v)| Field {
+                name: name.clone(),
+                ty: v.ty(),
+                // A record laid out by the emitter and written by it too, so
+                // every field is the eight bytes a `double` and a pointer both
+                // are. A boolean is the one that is not, and it takes the same
+                // representation `src/api/record.rs` pins for the same reason.
+                repr: if v.ty() == Ty::Bool { crate::ty::Repr::Int } else { crate::ty::Repr::F64 },
+            })
+            .collect();
+        Ok(Ty::Shape(self.inf.intern_shape(fields)))
     }
 }
 use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON, UNDEFINED_JSON};
@@ -1433,6 +1465,7 @@ impl<'a> Infer<'a> {
                     recv: recv.clone(),
                     proves: Vec::new(),
                     at: None,
+                    intl: None,
                 };
             crate::api::event::listener_ty(&mut cx, ev)
         };
@@ -2800,6 +2833,16 @@ impl<'a> Infer<'a> {
             }
             return Ty::Sql;
         }
+        // What this construction's `resolvedOptions` will answer, recorded on
+        // the way past: the shape of that record is decided by the options
+        // written here, so the member reached on the value has to find its way
+        // back to this node. `src/intl.rs` is the rule.
+        if let Some(surface) = crate::intl::Surface::of(&cname) {
+            let resolved = crate::intl::resolve(surface, n);
+            let at = self.a.intl_opts.len() as u32;
+            self.a.intl_opts.push(resolved);
+            self.a.intl_at.insert(n.node_id(), at);
+        }
         // `new Intl.NumberFormat(locales, options)`. The locale may be any
         // expression; the options have to be written at the call, which is
         // where they are read and folded. See `src/build/lower/intl.rs`.
@@ -3591,6 +3634,24 @@ impl<'a> Infer<'a> {
     /// The same, for a method, whose rule may need what it was called on.
     /// `filter` is the one: what it answers is the receiver's own type unless
     /// the callback proves something narrower.
+    /// Which `Intl` construction a call's receiver came from.
+    ///
+    /// A `new` expression is one and a `const` bound to one is one, which is
+    /// the same pair a pattern is found through and for the same reason: the
+    /// answer was decided where the options were written, so a member reached
+    /// on the value has to reach back to that node.
+    pub(super) fn intl_of_callee(&self, callee: &Expression<'a>) -> Option<u32> {
+        let object = match callee {
+            Expression::StaticMemberExpression(m) => &m.object,
+            _ => return None,
+        };
+        if let Some(i) = self.a.intl_at.get(&object.node_id()) {
+            return Some(*i);
+        }
+        let Expression::Identifier(id) = object.without_parentheses() else { return None };
+        self.a.intl_of.get(&self.sym_of(id)?).copied()
+    }
+
     pub(super) fn ret_rule_on(
         &mut self,
         m: &'static crate::api::Member,
@@ -3659,9 +3720,10 @@ impl<'a> Infer<'a> {
             })
             .collect();
         let at = Some((self.file, c.span));
+        let intl = self.intl_of_callee(&c.callee);
         let answer = {
             let mut cx =
-                RetCtx { inf: self, args, type_args, names, opts, recv: recv.clone(), proves, at };
+                RetCtx { inf: self, args, type_args, names, opts, recv: recv.clone(), proves, at, intl };
             rule(&mut cx)
         };
         Some(match answer {
@@ -3688,6 +3750,7 @@ impl<'a> Infer<'a> {
             recv: Ty::Void,
             proves: Vec::new(),
             at: None,
+            intl: None,
         };
         crate::api::record::ty(&mut cx, name).ok()
     }
@@ -3710,6 +3773,7 @@ impl<'a> Infer<'a> {
                 recv: Ty::Void,
                 proves: Vec::new(),
                 at: None,
+                intl: None,
             };
             rule(&mut cx)
         };
