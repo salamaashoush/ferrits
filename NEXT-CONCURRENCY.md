@@ -265,10 +265,24 @@ nothing measurable.
   thread-local beside it. Both had to be: a worker runs this program's own
   compiled code, so every `new` on the second thread goes through the same
   allocator and there is no lock in it. It costs 1.6% of
-  `benchmarks/micro/await.ts`, 1,540 million cycles against 1,565 at twenty
+  `benchmarks/micro/await.ts`, 1,543 million cycles against 1,567 at twenty
   million awaits, on 1.2% *fewer* instructions. The cost is not the
   instructions, it is that a `%fs:`-prefixed load does not take the level-one
   cache's fast path, and `raw_alloc` does two or three of them.
+
+  The tree as it stands is 1,611 million on that benchmark, which is 4.5% over
+  where it started. The extra 2.8% is not work: it runs the same instructions
+  as the step above to within a hundred out of eight billion, and disassembling
+  the two binaries with the addresses stripped leaves a handful of `nop`s and
+  the shared-buffer branch in a function this program never calls. It is where
+  the hot loops landed once `worker.c`, `atomics.c` and the shared-buffer
+  branches moved everything along, and the next unrelated change moves it
+  again. Worth knowing before anyone bisects it.
+
+  Every number here is `perf stat -e cycles` and not a stopwatch. Three
+  worktrees share this machine: the cycle counts span seven million across
+  three runs where the wall clock spans a fifth of the total, so on a loaded
+  box the stopwatch cannot see a 2% change at all.
 - **A thread that ends hands its arena to the next.** A chunk can never go
   back to the OS: a block moved across a port is freed by the thread that
   received it, and a block this thread allocated may still be alive elsewhere.

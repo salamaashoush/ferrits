@@ -245,9 +245,13 @@ __attribute__((noinline, cold)) static char *bump_chunk(size_t bytes) {
 // does not take the level-one cache's fast path, and `raw_alloc` does two or
 // three of them. Measured on `benchmarks/micro/await.ts` at twenty million
 // awaits, against the same binary with a file-scope arena and a file-scope
-// loop: 1,540 million cycles against 1,565, which is 1.6% for the pair, on
+// loop: 1,543 million cycles against 1,567, which is 1.6% for the pair, on
 // 1.2% *fewer* instructions. That is the price of there being a second thread
 // at all and it is charged to every program.
+//
+// `perf stat -e cycles` rather than a stopwatch, because three worktrees share
+// this machine: the cycle counts above span seven million across three runs
+// and the wall clock spans a fifth of the total.
 //
 // A block allocated on one thread and freed on another joins the freeing
 // thread's list, which is what a value moved across a port does. That is
