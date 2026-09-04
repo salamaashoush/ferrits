@@ -287,6 +287,9 @@ impl<'a> Builder<'a> {
             };
             let name = crate::build::worker_body_name(entry);
             let end = crate::build::worker_end_name(entry);
+            // The same pair the checker read, through the same helper: what
+            // crosses this worker's port each way.
+            let ty = self.a.worker_ty(entry);
             // `workerData`, or a null where the program sent nothing. The
             // reference is handed over: `ts_worker_start` keeps it for the
             // worker's life, so the buffer outlives the thread that reads it
@@ -305,10 +308,10 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::FnRef(end)),
                     data,
                 ],
-                crate::ty::Ty::worker(Ty::Num, Ty::Num),
+                ty.clone(),
                 Repr::F64,
             );
-            return Ok((rv, crate::ty::Ty::worker(Ty::Num, Ty::Num), Repr::F64));
+            return Ok((rv, ty, Repr::F64));
         }
         if cname == "AbortController" {
             let rv = self.rt_call_pure("ts_signal_new");

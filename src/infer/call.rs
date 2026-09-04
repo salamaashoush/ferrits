@@ -1930,6 +1930,12 @@ impl<'a> Infer<'a> {
         // bindings, and a worker reading them would be reading what another
         // thread writes. Both are refused by name.
         if cname == "Worker" {
+            // What crosses this worker's port, which `src/infer/ports.rs` read
+            // off the annotation on the `message` listener at each end.
+            let mut ty = Ty::worker(Ty::Num, Ty::Num);
+            if let Some(f) = self.graph.worker_entry(self.file, n) {
+                ty = self.a.worker_ty(f);
+            }
             // A specifier the loader could not read is already reported there,
             // which is where it had to be a literal for the file to be
             // compiled at all. Saying it twice would be two errors for one
@@ -1967,7 +1973,7 @@ impl<'a> Infer<'a> {
                      `resourceLimits` and the rest of node's are declared and not built",
                 );
             }
-            return Ty::worker(Ty::Num, Ty::Num);
+            return ty;
         }
         if cname == "AbortController" {
             if !n.arguments.is_empty() {

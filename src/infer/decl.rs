@@ -632,7 +632,9 @@ impl<'a> Infer<'a> {
     /// reaching through a namespace costs no more than importing by name.
     pub(super) fn module_member_ty(&mut self, dep: Dep, prop: &str, span: Span) -> Ty {
         match dep {
-            Dep::Builtin(m) => match crate::api::property(m, prop) {
+            Dep::Builtin(m) => match crate::infer::port_property(&self.a, self.file, m, prop)
+                .or_else(|| crate::api::property(m, prop))
+            {
                 Some(t) => t,
                 None => {
                     self.err(span, format!("`{m}.{prop}` is not supported"));
@@ -4123,6 +4125,11 @@ impl<'a> Infer<'a> {
                     if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
                         if let Some(sg) = crate::api::callable(&module, &member) {
                             return Ty::Fn(Box::new(crate::ty::FnTy::new(sg.params, sg.ret)));
+                        }
+                        if let Some(t) =
+                            crate::infer::port_property(&self.a, self.file, &module, &member)
+                        {
+                            return t;
                         }
                         if let Some(t) = crate::api::property(&module, &member) {
                             return t;

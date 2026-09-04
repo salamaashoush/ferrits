@@ -39,6 +39,7 @@ mod bce;
 mod escape;
 mod closure;
 mod pgbind;
+mod ports;
 mod pgsql;
 mod sql;
 pub mod extend;
@@ -48,6 +49,7 @@ use fill::Empty;
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
 pub use call::compression_format;
+pub use ports::port_property;
 pub use closure::LamBody;
 pub use call::{written_name, written_prop};
 pub use sql::{Cell, SqlColumn};
@@ -633,6 +635,25 @@ impl std::fmt::Display for Shown<'_> {
     }
 }
 
+impl Analysis {
+    /// A handle on a worker whose file is this one: what `postMessage` on it
+    /// takes, and what its `message` listener is handed.
+    ///
+    /// A side nothing annotated is `number`, which is what a `postMessage`
+    /// took before either end could say otherwise.
+    pub fn worker_ty(&self, f: FileId) -> Ty {
+        let (to, from) = self.ports.get(&f).cloned().unwrap_or((None, None));
+        Ty::worker(to.unwrap_or(Ty::Num), from.unwrap_or(Ty::Num))
+    }
+
+    /// The same pair from the worker's own side, which is the parent's
+    /// swapped: what the worker sends is what the parent's listener is handed.
+    pub fn parent_port_ty(&self, f: FileId) -> Ty {
+        let (to, from) = self.ports.get(&f).cloned().unwrap_or((None, None));
+        Ty::message_port(from.unwrap_or(Ty::Num), to.unwrap_or(Ty::Num))
+    }
+}
+
 #[derive(Default)]
 pub struct Analysis {
     pub ty: HashMap<NodeId, Ty>,
@@ -789,6 +810,12 @@ pub struct Analysis {
     /// `import * as fs from "node:fs"` and `import * as m from "./m"` bind a
     /// symbol to a whole module.
     pub namespaces: HashMap<SymbolId, Dep>,
+    /// What crosses a worker file's port, each way: what the thread that
+    /// started it sends, and what it sends back. `src/infer/ports.rs` reads
+    /// both off the annotation on the `message` listener at each end, and a
+    /// side nothing annotated is `number`, which is what a `postMessage` took
+    /// before any of this.
+    pub ports: HashMap<FileId, (Option<Ty>, Option<Ty>)>,
     /// An imported binding names the exporting file's binding. Resolving a
     /// reference through this is what makes the two one variable, so an
     /// exported `let` is not copied at the module boundary.
@@ -2079,6 +2106,13 @@ fn analyze_once<'a>(
     // resolves no name. `src/infer/pgsql.rs` says why a name is never an
     // error there.
     inf.check_pg();
+
+    // What crosses each worker file's port, read off the annotation on the
+    // `message` listener at each end. Before any body is typed, because the
+    // two ends constrain each other: the parent's `postMessage` is checked
+    // against what the worker's own listener declared, and that is a file the
+    // parent never reads.
+    inf.ports_pass();
 
     // Pass 0: prove which array accesses are in range. This is purely
     // syntactic, and it has to run first because whether `a[i]` has type `T`

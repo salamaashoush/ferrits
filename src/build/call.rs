@@ -2386,7 +2386,10 @@ impl<'a> Builder<'a> {
         let Some(m) = crate::api::find(module, name) else {
             return err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
         };
-        let ret = (m.ret)(&Ty::Void);
+        // The one property whose type is the asking file's rather than the
+        // table's, through the same helper the checker asks.
+        let ret = crate::infer::port_property(self.a, self.file, module, name)
+            .unwrap_or_else(|| (m.ret)(&Ty::Void));
         match m.lower {
             crate::api::Lower::Value(helper) => {
                 let rv = self.rt_call(helper, vec![], ret.clone(), Repr::F64);
