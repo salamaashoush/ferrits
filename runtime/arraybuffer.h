@@ -38,6 +38,17 @@ typedef struct TsBuffer {
   int64_t vcap;
   int32_t detached;
   int32_t resizable;
+  // A `SharedArrayBuffer`: bytes two threads may read and write at once.
+  //
+  // Three things follow from it and none of them is a variation on the
+  // ordinary buffer. The count is atomic, because both threads hold a
+  // reference; the views are not registered, because the bytes can never move
+  // and the list would be two threads appending to one array; and `resize`,
+  // `transfer` and `grow` refuse, because each of them is a byte that moves.
+  //
+  // Fixed by construction and never written after, so reading it is not a
+  // race and no lock stands behind it.
+  int32_t shared;
 } TsBuffer;
 
 struct TsView {
@@ -56,6 +67,10 @@ struct TsView {
 extern const TsElemOps ts_elem_buffer;
 
 TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable);
+// A `SharedArrayBuffer`, which is the same bytes with the three differences
+// the `shared` field above lists.
+TsBuffer *ts_buffer_new_shared(double len);
+TsBuffer *ts_buffer_slice_shared(TsBuffer *b, double from, double to);
 // A fixed-length buffer holding a copy of these bytes, which is what every
 // helper answering an `ArrayBuffer` needs: `crypto.subtle`'s operations and
 // `res.arrayBuffer()` both. It was written twice before it was written here.

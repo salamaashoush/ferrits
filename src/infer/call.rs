@@ -1149,6 +1149,42 @@ impl<'a> Infer<'a> {
     /// length computed from something is as ordinary as one written down, and
     /// what has to be at the call site is the object, so that the set of
     /// fields is known.
+    /// The same again, for options whose value is a type other than a number.
+    fn check_options(
+        &mut self,
+        e: &'a Expression<'a>,
+        allowed: &[&str],
+        what: &str,
+        want: &Ty,
+    ) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(
+                e.span(),
+                format!("`{what}` options have to be written out here, as `{{ {} }}`", allowed[0]),
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), format!("`{what}` options take no spread"));
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), format!("`{what}` options take a plain name"));
+                continue;
+            };
+            if !allowed.contains(&name.as_ref()) {
+                self.err(
+                    e.span(),
+                    format!("`{what}` has no `{name}` option; it takes {}", allowed.join(" and ")),
+                );
+                continue;
+            }
+            let got = self.tc_expr(&p.value, Some(want));
+            self.check_assign(p.value.span(), &got, want);
+        }
+    }
+
     fn check_num_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
         let Expression::ObjectExpression(o) = e else {
             self.err(
@@ -1645,6 +1681,35 @@ impl<'a> Infer<'a> {
             }
             return Ty::ArrayBuffer;
         }
+        // `new SharedArrayBuffer(n)`. Fixed length, so there is no options bag
+        // and `growable` is the one option node has: what it would need is a
+        // list of views two threads walk while a third appends, which is a
+        // lock `runtime/arraybuffer.c` does not have.
+        if cname == "SharedArrayBuffer" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Num));
+                    if got.inner() != &Ty::Num {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new SharedArrayBuffer` takes a length; this is a {}",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new SharedArrayBuffer` needs a length"),
+            }
+            if n.arguments.len() > 1 {
+                self.err(
+                    n.span,
+                    "`new SharedArrayBuffer` takes a length and nothing else: `growable` is \
+                     declared and not built, and a shared buffer here is fixed",
+                );
+            }
+            return Ty::SharedArrayBuffer;
+        }
         // `new Array<T>(n)`, which is how a program asks for a payload of a
         // length instead of growing one a push at a time. `Canvas` in
         // `lib/tui/` is what wanted it: a braille grid is one allocation whose
@@ -1817,12 +1882,18 @@ impl<'a> Infer<'a> {
                     None => self.err(span, format!("`{spec}` is not a file")),
                 }
             }
-            if n.arguments.len() > 1 {
+            // `workerData`, which is the one thing a worker may be handed at
+            // birth. A `SharedArrayBuffer` and nothing else: it is the one
+            // value that crosses a thread without being copied, its bytes
+            // being what both threads are meant to read.
+            if let Some(opts) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_options(opts, &["workerData"], "new Worker", &Ty::SharedArrayBuffer);
+            }
+            if n.arguments.len() > 2 {
                 self.err(
                     n.span,
-                    "`new Worker` takes the file and nothing else: `workerData`, `env`, \
-                     `stdio`, `resourceLimits` and the rest of node's options are declared \
-                     and not built",
+                    "`new Worker` takes the file and its options: `env`, `stdio`, `name`, \
+                     `resourceLimits` and the rest of node's are declared and not built",
                 );
             }
             return Ty::Worker;
@@ -2868,7 +2939,7 @@ impl<'a> Infer<'a> {
                 Some(e) => {
                     let got = self.tc_expr(e, None);
                     match got.inner() {
-                        Ty::ArrayBuffer => {
+                        Ty::ArrayBuffer | Ty::SharedArrayBuffer => {
                             // The offset and the length, each optional and
                             // each meaning something different when left off:
                             // no offset is zero and no length is a view that
@@ -2913,7 +2984,7 @@ impl<'a> Infer<'a> {
                         _ => self.err(
                             e.span(),
                             format!(
-                                "`new {}` takes a length, an `ArrayBuffer` or a `number[]`; this is a {got}",
+                                "`new {}` takes a length, an `ArrayBuffer`, a `SharedArrayBuffer` or a `number[]`; this is a {got}",
                                 p.name()
                             ),
                         ),

@@ -286,9 +286,20 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, format!("`{lit}` is not a file"));
             };
             let name = crate::build::worker_body_name(entry);
+            // `workerData`, or a null where the program sent nothing. The
+            // reference is handed over: `ts_worker_start` keeps it for the
+            // worker's life, so the buffer outlives the thread that reads it
+            // however the parent's own binding goes.
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let data = self
+                .option_as(opts, "workerData", &Ty::SharedArrayBuffer, Repr::F64, n.span)?
+                // A null pointer rather than this program's `null`, which is
+                // a singleton object: what the runtime asks is whether there
+                // is a buffer at all, and the singleton would answer yes.
+                .unwrap_or(Operand::Const(Const::Undef));
             let rv = self.rt_call(
                 "ts_worker_start",
-                vec![Operand::Const(Const::FnRef(name))],
+                vec![Operand::Const(Const::FnRef(name)), data],
                 Ty::Worker,
                 Repr::F64,
             );
@@ -1054,6 +1065,20 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, Ty::ArrayBuffer, Repr::F64));
         }
+        if cname == "SharedArrayBuffer" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "`new SharedArrayBuffer` needs a length");
+            };
+            let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+            let len = self.materialise(rv, t, r);
+            let rv = self.rt_call(
+                "ts_buffer_new_shared",
+                vec![len],
+                Ty::SharedArrayBuffer,
+                Repr::F64,
+            );
+            return Ok((rv, Ty::SharedArrayBuffer, Repr::F64));
+        }
         // The same view a typed array is, with a one-byte element and no width
         // of its own: every access names one instead.
         if cname == "DataView" {
@@ -1102,7 +1127,8 @@ impl<'a> Builder<'a> {
             // Over a buffer it owns nothing and reads somebody else's bytes,
             // which is the other constructor entirely rather than a variation
             // on this one.
-            if self.node_ty_opt(e.node_id()).map(|t| t.inner().clone()) == Some(Ty::ArrayBuffer) {
+            let over = self.node_ty_opt(e.node_id()).map(|t| t.inner().clone());
+            if matches!(over, Some(Ty::ArrayBuffer) | Some(Ty::SharedArrayBuffer)) {
                 let (brv, bt, br) = self.expr(e)?;
                 let buf = self.materialise(brv, bt, br);
                 let zero = Operand::Const(Const::F64(0f64.to_bits()));

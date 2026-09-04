@@ -16,10 +16,11 @@
 //! exists for.
 //!
 //! **A message is a `number`.** Nothing counted crosses a port yet, which is
-//! the second item of `NEXT-THREADS.md` and not this one: a value that would
-//! have to be moved rather than copied is a compile error naming its type,
-//! because the alternative to a divergence is stopping. What that buys is that
-//! the shape is proved without the sharing analysis being a prerequisite.
+//! what `NEXT-CONCURRENCY.md` has left rather than what it has: a value that
+//! would have to be moved rather than copied is a compile error naming its
+//! type, because the alternative to a divergence is stopping. What that buys
+//! is that the shape is proved without the sharing analysis being a
+//! prerequisite.
 
 use super::*;
 
@@ -40,10 +41,20 @@ members! {
         // conversation it is on without a flag of its own.
         prop parentPort() -> (Null<MessagePort>) =
             Lower::Rt("ts_worker_parent_port", &[]);
-        // What `new Worker(f, { workerData })` sent. Its type is `any`, which
-        // is not a type here, and the option that would carry it is not built:
-        // a first `postMessage` says the same thing with a type on it.
-        prop workerData() -> _ = Lower::Todo;
+        // What `new Worker(f, { workerData })` sent, which here is a
+        // `SharedArrayBuffer` or nothing.
+        //
+        // Node's is `any` and its own documentation shows a
+        // `SharedArrayBuffer` going through it, because that is the one value
+        // that may cross a thread without being copied: the bytes are what
+        // both threads are meant to read and the count is atomic for exactly
+        // this. Anything else is refused where the option is written, which
+        // makes the type here one rather than a union nothing could narrow.
+        //
+        // Null where nothing was sent and on the main thread, which is what
+        // node answers. A program reads it as `workerData!`, and so does the
+        // same program under `tsc --strict` against node's `any`.
+        prop workerData() -> (Null<SharedArrayBuffer>) = Lower::Rt("ts_worker_data", &[]);
 
         // The rest of the surface, each needing a second thread to mean
         // anything. `receiveMessageOnPort` and `postMessageToThread` name a
@@ -77,9 +88,9 @@ members! {
     // The parent's handle on a worker.
     "Worker.prototype" {
         // A number, and every other type is refused where it is written. See
-        // the module comment: what crosses a port is the second item of
-        // `NEXT-THREADS.md`, and a copy of eight bytes is the whole of what is
-        // decided today.
+        // the module comment: what else may cross a port is what
+        // `NEXT-CONCURRENCY.md` has left, and a copy of eight bytes is the
+        // whole of what is decided today.
         fn postMessage(Num) -> Void = Lower::Rt("ts_worker_post", &[Recv, At(0)]);
         // Node's answers a promise carrying the exit code, and so does this:
         // 1 for a worker its parent stopped, which is what node reports for

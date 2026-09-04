@@ -31,6 +31,16 @@ pub enum Ty {
     /// GEP, and it is why the buffer is a type of its own rather than a field
     /// on the arrays that share it.
     ArrayBuffer,
+    /// A `SharedArrayBuffer`: the same bytes, readable and writable from more
+    /// than one thread at once.
+    ///
+    /// The same `TsBuffer` underneath with one flag set, which is what decides
+    /// three things: the count is atomic, the views are not registered because
+    /// the bytes can never move, and `resize` and `transfer` refuse. A type of
+    /// its own here because the surface differs, because `postMessage` takes
+    /// this one and not the other, and because a program that means to share
+    /// memory should have to say so.
+    SharedArrayBuffer,
     /// A view that carries no width of its own: every read and write names one
     /// and names its byte order too.
     ///
@@ -1320,6 +1330,7 @@ impl Ty {
             | Ty::Never
             | Ty::TypedArray(_)
             | Ty::ArrayBuffer
+            | Ty::SharedArrayBuffer
             | Ty::DataView
             | Ty::RawJson
             | Ty::Class(_)
@@ -1586,6 +1597,7 @@ impl std::fmt::Display for Ty {
             Ty::Unknown => f.write_str("unknown"),
             Ty::BigInt => f.write_str("bigint"),
             Ty::ArrayBuffer => f.write_str("ArrayBuffer"),
+            Ty::SharedArrayBuffer => f.write_str("SharedArrayBuffer"),
             Ty::DataView => f.write_str("DataView"),
             // The two are not one type and printing them as one made every
             // message about the first unfollowable: `const r = /a/` answered
@@ -1929,6 +1941,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),
     b(Ty::BigInt, Some("BigInt.prototype"), ("ts_bigint_dup", "ts_bigint_drop"), "@ts_elem_bigint"),
     b(Ty::ArrayBuffer, Some("ArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),
+    b(Ty::SharedArrayBuffer, Some("SharedArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),
     // The same `TsArray` a typed array is, under a surface that has no width
     // of its own, so the counting pair is an array's.
     b(Ty::DataView, Some("DataView.prototype"), ("ts_array_dup", "ts_array_drop"), "@ts_elem_array"),

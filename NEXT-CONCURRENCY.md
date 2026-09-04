@@ -239,33 +239,217 @@ rather than against a golden file this repository wrote for itself.
   and a sibling that would have finished in the meantime did finish. The answer
   was the same and the side effects were not.
 
+### A worker is a thread, and it is 127 times cheaper than node's
+
+Landed 2026-09-04, and it is the first half of stage 7. `new Worker("./w.ts")`
+names a file, the loader resolves it while it walks imports, the file's module
+top level becomes a body of its own, and starting a worker is that body's
+address handed to a `pthread`. There is no module resolution at run time, no
+parse, no bytecode and no isolate, which is the whole of the gap:
+
+| | node 26.8.1 | here | |
+|-|------|------|-|
+| spawn, first round trip and terminate | 17.9 ms | 0.141 ms | 127x |
+| one message round trip | 4.9 us | 2.1 us | 2.3x |
+
+Both from `examples/modules/worker`'s shape, 200 spawns and 20,000 message
+pairs, on a machine whose load average was under two. The round trip is within
+five per cent of a bare condvar handshake carrying a `long`, which is the
+floor while a message is a handshake at all, so the message path itself costs
+nothing measurable.
+
+**What was built, and why each of it is the way it is.**
+
+- **The arena and the loop are per thread.** `TsArena` is one thread-local
+  struct holding the bump chunk and the segregated free lists, and `TsLoop` is
+  thread-local beside it. Both had to be: a worker runs this program's own
+  compiled code, so every `new` on the second thread goes through the same
+  allocator and there is no lock in it. It costs 1.6% of
+  `benchmarks/micro/await.ts`, 1,540 million cycles against 1,565 at twenty
+  million awaits, on 1.2% *fewer* instructions. The cost is not the
+  instructions, it is that a `%fs:`-prefixed load does not take the level-one
+  cache's fast path, and `raw_alloc` does two or three of them.
+- **A thread that ends hands its arena to the next.** A chunk can never go
+  back to the OS: a block moved across a port is freed by the thread that
+  received it, and a block this thread allocated may still be alive elsewhere.
+  So reuse is the only thing that can bound what a worker costs, and it bounds
+  it at the peak number of threads alive at once rather than at the number
+  ever started.
+- **A message is a completion on the receiving loop**, through the
+  `tsi_pool_post` a thread the pool does not own already used to reach one.
+  `napi_call_threadsafe_function` has gone through it since the addon work, so
+  this is the mechanism generalised rather than a second one. A message the
+  parent sends before the worker has a loop waits on the worker under its own
+  lock and is drained in order once it does, which is what makes
+  `new Worker(f); w.postMessage(1)` mean what it reads as.
+- **`MessagePort` and `Worker` are one struct.** Node has two objects because
+  it has two heaps; one struct with a listener list at each end says the same
+  thing and cannot get the pairing wrong. Its count is the one atomic count in
+  the runtime, because both threads hold a reference; a type with its own dup
+  and drop pair never reaches the generic path, so nothing else pays for it and
+  the encoding's negative half is still unused.
+- **`isMainThread` and `threadId` stopped being constants.** They are the two
+  members a worker answers differently from the thread that started it, and a
+  constant would have been wrong in exactly the file the feature exists for.
+
+**Shared-nothing, computed rather than annotated.** A file nothing but
+`new Worker` reaches has its module bindings emitted `thread_local(localexec)`,
+so two workers running one file get two of everything it binds. A file an
+`import` also reaches ran its top level at start-up, on the main thread, and
+its bindings are one set of globals two threads would then be writing: that is
+refused, by the binding's own name, because it is the data race `--rc-check`
+cannot find and a runtime trap would be too late. A shared file with no module
+binding at all is not refused, because its functions are code and running the
+same instructions twice is not a race.
+
+**A message is a `number`.** Anything else is a compile error naming the type.
+That is the next item below rather than this one, and keeping it out is what
+let the shape be proved without the whole-program sharing analysis being a
+prerequisite.
+
+**A worker's file is resolved node's way, twice over.** `new Worker("./w.ts")`
+is relative to the working directory, which is node's documented rule; there
+is no working directory when the program runs, so node's rule is applied where
+the compiler is standing, and `tsllvm a/main.ts` and `node a/main.ts` from one
+shell resolve one file. `new Worker(new URL("./w.ts", import.meta.url))` is
+relative to the file, which is node's other rule and the spelling its own
+documentation recommends. `examples/modules/worker` uses the second, which is
+why it matches node and bun from any directory. Both spellings are read by one
+function, `loader::worker_arg_of`, so the loader, the checker and the builder
+cannot disagree about which one this is.
+
+**A worker body is `is_worker`, not `is_entry`.** `is_entry` carries `main`'s
+shape and `main`'s prologue: `argc`, an `i32` result, the wasm instantiations,
+the addon registrations and the layouts the runtime is handed before the first
+statement. All of that is the program's and happens once. Emitting a worker
+under the same flag gave it `main`'s signature and a caller that passed no
+arguments, which segfaulted on the second thread's first instruction. What the
+two share is only that nothing in the module names them, so both are roots of
+the dead-code walk.
+
+### Shared memory, and the parallel map that answers whether it was worth it
+
+Landed 2026-09-04 beside the worker. `SharedArrayBuffer` and `Atomics` are the
+half of stage 7 that needs no sharing analysis at all: the bytes carry no
+counted value, so nothing about the reference count changes, and what two
+threads may do to them is what `Atomics` says.
+
+**The measurement, on a machine whose load average was under two.** Eight
+million doubles, twenty-four `Math.sqrt` steps each, eight threads.
+`benchmarks/threads/run.sh` is the whole of it and every column prints the same
+checksum, `sqrt` being correctly rounded everywhere:
+
+| | tsllvm | bun 1.4.0 | node 26.8.1 | rust + rayon |
+|-|------|------|------|------|
+| serial | 322 ms | 328 | 332 | 158 |
+| parallel, eight ways | 43 ms | 55 | 77 | 20 |
+| speedup over its own serial | 7.5x | 6.0x | 4.3x | 7.9x |
+
+Two things are in that table and they pull opposite ways.
+
+**The threading is as good as rayon's.** 7.5 of a possible 8 against rayon's
+7.9, on a workload where the only thing crossing a port is a slot number and
+the array is one `SharedArrayBuffer` nothing copies. Against the engines it is
+1.3x bun and 1.8x node, and the gap is what a worker costs to start: node pays
+17.9 ms for each of eight and this pays 0.14.
+
+**The scalar loop is half Rust's speed, and that is not a threading result.**
+Rust's serial pass is 158 ms against everyone else's 330 because LLVM
+vectorises it: `vsqrtpd` over four lanes of the *outer* loop, with the inner
+one unrolled per lane. Here the outer loop keeps a bounds check on the load and
+on the store, and reloads the view's data pointer through the header every
+iteration because a store might alias it, so the emitted body is `sqrtsd` and
+a branch. Whatever fixes that is worth 2x on every typed-array loop in the
+project and belongs in `OPTIMIZATIONS.md` rather than here; what it would do
+to this table is take the parallel column to rayon's 20.
+
+**What was decided about the shared buffer, and why.**
+
+- **The same `TsBuffer` with one flag.** A `SharedArrayBuffer` is a run of
+  malloc'd bytes and a counted header, which is what an `ArrayBuffer` already
+  is. The flag decides three things: the count is atomic, both threads holding
+  a reference; the views are not registered, because the bytes can never move
+  and the list would be two threads appending to one array; and `resize` and
+  `transfer` refuse.
+- **Fixed length.** `growable` is the one way a shared buffer's bytes move,
+  and a growing one with views on two threads is a list one thread walks while
+  another appends. `grow` is declared and refused by name.
+- **The rc encoding's negative half is still unused, deliberately.** It is what
+  `rt.h` reserves for a shared count, and a flag says the same thing here for
+  the same branch. What the flag keeps that the sign would take away is
+  `--rc-check`'s invariant, which is that a negative count is a bug: with the
+  sign carrying two meanings, an over-drop of a plain buffer would read as a
+  shared one. The sign is for the *generic* path, which no type with its own
+  dup and drop pair reaches.
+- **`Atomics` dispatches while compiling.** Every member is `Custom`: the
+  first argument's type says the width and the signedness, so the helper is
+  told a constant and there is no run-time check. A `Float64Array` or a
+  `Uint8ClampedArray` is a compile error naming the type where an engine
+  raises a `TypeError` at the call.
+- **`wait` and `notify` are a parking lot, not a futex.** A fixed table of
+  buckets, each a mutex and a condition variable, with the address kept per
+  waiter so a notify counts only its own. Two addresses in one bucket cost a
+  spurious wake and a re-check, never a wrong count, and one implementation
+  covers every platform rather than a futex here and a `__ulock_wait` there. It
+  is the slow path by definition: a program waits only when it has nothing else
+  to do.
+- **`Atomics.store` answers what it was given, not what it wrote.** The
+  specification's `ToIntegerOrInfinity` and no narrowing, so
+  `Atomics.store(u16, 0, -1)` writes 65535 and answers -1, and storing
+  `Infinity` writes 0 and answers `Infinity`. Both engines agree and this had
+  to be read off them.
+- **`workerData` carries the buffer, and it is the one value that crosses
+  without being copied.** `new Worker(f, { workerData: sab })` is node's own
+  idiom for handing a worker memory, and typing it `SharedArrayBuffer | null`
+  rather than `any` means one type rather than a union nothing could narrow. A
+  program passing anything else is refused where the option is written.
+- **`ts_worker_start` takes its own reference.** The argument is an ordinary
+  borrow at the call, so the parent releases its binding at what turns out to
+  be its last use, and for a program that never names the buffer again that is
+  `new Worker(...)` itself. Without the dup the worker read bytes the parent
+  had already freed, and it read them straight away rather than eventually,
+  which is the one mercy in it.
+
+`examples/conformance/atomics.ts` pins the arithmetic on one thread, at every
+width, against node and bun; `examples/modules/shared` is the same operations
+with a second thread behind them.
+
 ### What is not done
 
-Stage four, parallelism. It is the largest piece by a wide margin and starting
-it without finishing it would leave a compiler that can race, which is worse
-than one that cannot run in parallel at all. What it needs, in the order the
-pieces block each other:
+The rest of stage 7. What it needs, in the order the pieces block each other:
 
-- The rc encoding's negative half, which `runtime.c` already describes: a
-  shared count is atomic and a thread-local one is a plain increment, and the
-  positive path must stay a plain increment or every single-threaded program
-  pays for a facility it does not use.
+- **What crosses a port that is not a number.** A value the sender does not
+  keep can be moved: hand the pointer over and let the sender's local die.
+  That is the `Send` question restricted to what crosses a port, which is far
+  smaller than "which values are shared" and is answerable from the same
+  whole-program field graph. Anything else stays a compile error naming the
+  value. A `SharedArrayBuffer` already crosses, through `workerData`, and it is
+  the only thing that does.
 - Which values are shared, computed rather than annotated, over the same
-  whole-program field graph the cycle check in `NEXT.md` wants. A value that
-  crosses a thread and is not shared is a data race, the one class of bug
-  `--rc-check` cannot find, so it has to be a compile error naming the value
-  that crossed.
-- Per-thread bump chunks and a free list per thread. The allocator is one
-  global today.
+  whole-program field graph the cycle check in `NEXT.md` wants. What stands in
+  for it today is a rule about *files*: a module binding in a file both a
+  worker and start-up reach is refused by name, and one in a file only a worker
+  reaches is per thread. That is exact and it is coarse.
+- The rc encoding's negative half, for the generic path. See above for why
+  neither `TsWorker` nor `TsBuffer` used it.
 - A work-stealing scheduler, and the end of `pump_once` re-entrancy.
   `Promise.all`, `race`, `any` and `ts_group_join` all drive a nested loop
   today precisely because they can.
+- **A worker whose entry point throws.** Node fires an `error` event on the
+  parent and exits the worker with code 1; here the throw leaves
+  `worker_thread` and the process reports it uncaught. That is a divergence and
+  it is the next thing to close.
+- **`Atomics.waitAsync`**, whose answer is
+  `{ async: false, value: string } | { async: true, value: Promise<string> }`.
+  A discriminated union of two records is a shape the table cannot spell as a
+  return type, so it is declared and refused by name.
 
 One decision was made ahead of it, because deciding it twice is more expensive
 than deciding it now: the cancelled flag is `_Atomic int32_t` and is read with
 `memory_order_relaxed`. Relaxed is all it needs -- the flag is the whole
 message, nothing is published alongside it, and a task that misses one turn
-observes it at the next suspension point.
+observes it at the next suspension point. A worker's `stop` flag is the same
+decision for the same reason.
 
 ## What had landed before it
 

@@ -6685,7 +6685,7 @@ pub const PRELUDE: &str = r#"
 ; surface of its own. Both are here rather than reached through a helper
 ; because a wasm load reads the length and the data pointer on every access,
 ; and a call for each would cost more than the access.
-%TsBuffer = type { i32, i32, i64, i64, ptr, ptr, i64, i64, i32, i32 }
+%TsBuffer = type { i32, i32, i64, i64, ptr, ptr, i64, i64, i32, i32, i32 }
 %TsWasmMemory = type { i32, i32, ptr, i64 }
 
 ; `undefined` is the null pointer and `null` is this singleton, so the two

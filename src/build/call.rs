@@ -2308,7 +2308,7 @@ impl<'a> Builder<'a> {
         Ok(None)
     }
 
-    fn lit(&mut self, l: crate::api::Lit) -> Const {
+    pub(in crate::build) fn lit(&mut self, l: crate::api::Lit) -> Const {
         match l {
             crate::api::Lit::Int(i) => Const::Int(i),
             crate::api::Lit::F64(f) => Const::F64(f.to_bits()),

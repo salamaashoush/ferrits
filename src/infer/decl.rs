@@ -3625,7 +3625,16 @@ impl<'a> Infer<'a> {
                 // function taking what `subtle.digest` answers could not
                 // declare its parameter.
                 "ArrayBuffer" => return Ty::ArrayBuffer,
+                // The same bytes, shared. Spellable because a program that
+                // hands one to a worker names it in a parameter or a field,
+                // which is the shape every parallel program has.
+                "SharedArrayBuffer" => return Ty::SharedArrayBuffer,
                 "DataView" => return Ty::DataView,
+                // A worker and the port back to whoever started it. A program
+                // holding several workers keeps them in an array, and that
+                // array has to be spellable.
+                "Worker" => return Ty::Worker,
+                "MessagePort" => return Ty::MessagePort,
                 "CryptoKey" => return Ty::CryptoKey,
                 "KeyObject" => return Ty::KeyObject,
                 // The pair each key API answers, spellable so a program

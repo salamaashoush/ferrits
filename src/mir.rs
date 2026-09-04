@@ -1364,6 +1364,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         // counted type, so widening that predicate is the whole of what
         // building one of these later costs. None can be constructed yet.
         | Ty::ArrayBuffer
+        | Ty::SharedArrayBuffer
         | Ty::DataView
         | Ty::BigInt
         | Ty::Class(_)

@@ -628,6 +628,7 @@ macro_rules! t {
     // The bytes themselves, with nothing said about how to read them, and the
     // view that says so one access at a time.
     ($r:expr, ArrayBuffer) => { Ty::ArrayBuffer };
+    ($r:expr, SharedArrayBuffer) => { Ty::SharedArrayBuffer };
     ($r:expr, DataView) => { Ty::DataView };
     // Node's `Buffer`, which is a `Uint8Array` at run time and a surface of
     // its own to the type checker.
@@ -778,6 +779,7 @@ use Lit::Undef as U;
 mod array;
 mod atomics;
 mod arraybuffer;
+mod sharedarraybuffer;
 mod wasi;
 mod wasm;
 mod assert;
@@ -864,6 +866,7 @@ static TABLES: &[&[Member]] = &[
     array::MEMBERS,
     atomics::MEMBERS,
     arraybuffer::MEMBERS,
+    sharedarraybuffer::MEMBERS,
     wasi::MEMBERS,
     wasm::MEMBERS,
     assert::MEMBERS,

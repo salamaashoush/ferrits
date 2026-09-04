@@ -19,6 +19,7 @@
 // already uses to reach a loop, `napi_call_threadsafe_function` has gone
 // through it since the addon work, and a second mechanism for one invariant is
 // the one that ends up leaking.
+#include "arraybuffer.h"
 #include "async.h"
 #include "emitter.h"
 #include "except.h"
@@ -61,6 +62,16 @@ struct TsWorker {
   TsWorkerEntry entry;
   pthread_t thread;
   double id;
+  // What `new Worker(f, { workerData })` sent, which is a
+  // `SharedArrayBuffer` or nothing.
+  //
+  // It is the only value that crosses without being copied, and it is the one
+  // that may: a shared buffer's bytes are what both threads are meant to read,
+  // and its count is atomic for exactly this. Everything else a message
+  // carries is eight bytes. Held here rather than handed to the thread as an
+  // argument so the worker can ask for it whenever it likes, which is what
+  // node's `workerData` is.
+  TsBuffer *data;
 
   // What both threads touch, under one lock. It is taken once per message
   // until the worker is online and never again, plus once at each end of its
@@ -110,6 +121,7 @@ static void worker_dup(TsWorker *w) {
 }
 
 static void worker_free(TsWorker *w) {
+  if (w->data) ts_buffer_drop(w->data);
   tsi_listeners_free(&w->on_message);
   tsi_listeners_free(&w->on_exit);
   tsi_listeners_free(&w->port_on_message);
@@ -243,12 +255,21 @@ static void *worker_thread(void *arg) {
   return NULL;
 }
 
-void *ts_worker_start(TsWorkerEntry entry) {
+void *ts_worker_start(TsWorkerEntry entry, TsBuffer *data) {
   TsWorker *w = ts_alloc((int64_t)sizeof(TsWorker));
   memset(w, 0, sizeof *w);
   w->rc = 1;
   w->kind = TS_OBJ_WORKER;
   w->entry = entry;
+  // A reference of the worker's own, taken here rather than handed over: the
+  // argument is an ordinary borrow at the call, so the parent releases its
+  // binding at whatever turns out to be its last use, and that is
+  // `new Worker(...)` itself for a program that never names the buffer again.
+  // Without this the worker read bytes the parent had already freed, and it
+  // read them straight away rather than eventually, which is the one mercy in
+  // it.
+  w->data = data;
+  if (data) ts_buffer_dup(data);
   w->id = (double)__atomic_fetch_add(&next_thread_id, 1, __ATOMIC_RELAXED);
   pthread_mutex_init(&w->lock, NULL);
 
@@ -345,7 +366,9 @@ void ts_port_on_message(void *p, void *cb, double mode, const TsElemOps *ops) {
 // able to ask which end it is on.
 void *ts_worker_parent_port(void) {
   TsWorker *w = self;
-  if (!w) return NULL;
+  // `tsi_null` and not a null pointer: this program's `null` is a singleton
+  // the module emits, and a null pointer here is `undefined`.
+  if (!w) return tsi_null;
   worker_dup(w);
   return w;
 }
@@ -379,6 +402,16 @@ void *ts_worker_terminate(void *p) {
   ts_promise_dup(pr);
   w->terminating[w->nterminating++] = pr;
   return pr;
+}
+
+// `workerData`, which is null on the main thread and on a worker nothing was
+// sent. A reference of the caller's own, as every helper answering a counted
+// value hands one over.
+void *ts_worker_data(void) {
+  TsWorker *w = self;
+  if (!w || !w->data) return tsi_null;
+  ts_buffer_dup(w->data);
+  return w->data;
 }
 
 double ts_worker_thread_id(void *p) { return ((TsWorker *)p)->id; }

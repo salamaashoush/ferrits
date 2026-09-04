@@ -11,7 +11,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The thread, given the entry point the emitter compiled for it. A worker
     // resolves no module and parses nothing: the specifier was a literal, so
     // the file behind it is a function this binary already has.
-    rt("ts_worker_start", "ptr", &["ptr"], Flag::LOOP),
+    rt("ts_worker_start", "ptr", &["ptr", "ptr"], Flag::LOOP),
+    // `workerData`, which is the one value that crosses without being copied:
+    // a `SharedArrayBuffer`'s bytes are what both threads are meant to read
+    // and its count is atomic for exactly this.
+    rt("ts_worker_data", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     // A message, in each direction. The same struct at both ends, so the pair
     // differs only in which loop it posts to.
     rt("ts_worker_post", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),

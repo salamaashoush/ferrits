@@ -430,6 +430,24 @@ impl<'a> Builder<'a> {
                     let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
                     return Ok(self.convert(rv, out, out_repr, &ty, repr));
                 }
+                // A property whose answer is settled while compiling, which
+                // `SharedArrayBuffer.growable` is: nothing here can make a
+                // growable one, so the read is the value. The receiver has
+                // already been evaluated, so a side effect in it still
+                // happens; what is dropped is only the load.
+                crate::api::Lower::Const(l) => {
+                    let out = (m.ret)(&base);
+                    let got =
+                        if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
+                    let c = self.lit(l);
+                    return Ok(self.convert(
+                        RValue::Use(Operand::Const(c)),
+                        out,
+                        got,
+                        &ty,
+                        repr,
+                    ));
+                }
                 // A property the compiler builds rather than reads, which
                 // `MessageEvent.data` is: the value comes out from under one
                 // of three tags and choosing between them is control flow.
