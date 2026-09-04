@@ -29,8 +29,9 @@ mechanism and `examples/types/merge_*` the gate. And SQL checked while
 compiling, the way sqlx does it without the server or the cache: `src/infer/sql.rs`
 prepares every statement a program writes out against the schema the program's
 own `CREATE TABLE` carries, and `sqlcheck/` is the sqlite it prepares them
-with. What is left of it is the second schema source, a `.sql` file named in
-`tsconfig.json`.
+with. Its second schema source is built and is a `.sql` file named in
+`tsllvm.toml` rather than in `tsconfig.json`; the section below on what a
+program is told says why.
 
 `NEXT-POSTGRES.md` is postgres, and the measurements are the point of it: a
 client that builds nothing costs 90 nanoseconds a row where bun costs 122, so a
@@ -45,9 +46,14 @@ transaction with the rollback on a landing pad, and the three ways rows go in
 are 13.1, 1.9 and 0.27 microseconds a row: one at a time, `runMany` pipelined,
 and `copy`. A query in an `async` body goes to a pool thread and yields the
 loop; the same query in a script blocks, which is one expression in two shapes
-and no type change. What is left is a connection pool, one connection being one
-conversation, and the compile-time checking through `libpg_query` and a binder
-written here.
+and no type change. `Ty::Sql` is the connections a program shares and
+`Ty::SqlConn` is one of them, which is what lets `begin` pin one while the pool
+hands the others out; the borrow ends in `runtime/pg.c` rather than in a
+landing pad, because the release has to happen where a query throws too. And
+the checking is built: `pgcheck/` is postgres's own parser for the syntax and
+`src/infer/pgbind.rs` is the binder for the names and types, which takes a
+`SELECT *` from node's hash table at 180 nanoseconds a row to a laid-out record
+at 91.
 
 `NEXT-NAPI.md` is no longer a brief: a `.node` addon is linked into the program
 while compiling, its declaration file is the signature table, and a call is a
@@ -267,17 +273,63 @@ gates for this and not `cargo build`.
 A type that carries another type, `Map<K, V>` or a stream of something, is not
 in that table and still costs an arm in each of the five.
 
+## There is no install step, and no package manager in here
+
+A build that cannot resolve a bare specifier runs the project's own package
+manager, once, and asks again. That is `cargo build`'s shape and it is the
+whole of it: `src/loader.rs::install_once` is reached only where a resolution
+has already failed, so a build with everything installed pays nothing. Which
+manager is the project's own comes from its lockfile, `bun.lock` and the four
+others, because that is the file that says which one made `node_modules`; with
+none, the first of them on `PATH`.
+
+**Resolution, fetching, the store, the lockfile and the `node_modules` layout
+are a package manager's job.** This compiler had one embedded, `aube`, behind
+`tsllvm install` and `tsllvm add`, and removing it took the tree from 577
+crates to 121 and the binary from 41.1 MB to 20.5. Both subcommands are refused
+by name now and say that a build already does it. Adding a dependency is
+`bun add` or its equivalent; nothing here writes a manifest.
+
+## What a program is told, and where
+
+`tsllvm.toml`, the first one at or above the entry, is what this compiler is
+told about a program that the program's own source cannot say.
+`src/config.rs` is the reader, every key it may hold is named in `KEYS` there
+so a misspelling is an error naming it, and paths in it are relative to the
+file that named them. There is no `extends` chain: `tsconfig.json` has one
+because its ecosystem layers presets, and nothing layers this.
+
+**It is a file of this project's own and not a key in `tsconfig.json`**, which
+is the `tsllvm:` rule one level up. A surface this project invented goes under
+a name it owns; `tsc` does take a `"tsllvm"` key beside `compilerOptions` and
+exit 0, so the key was possible and was never ours. `tsconfig.json` stays
+TypeScript's and is still read for `types` and `typeRoots`, which are.
+
+Today it holds `[sql]`, whose two keys are the schema a program is checked
+against for a database it opens rather than creates: `sqlite` and `postgres`,
+two of them because a schema is written in a dialect. **Naming one makes it
+the schema**, so the program's own `CREATE TABLE` becomes setup code and is
+read past; the two are never merged, because a schema file usually mirrors the
+setup code and merging them declares every table twice.
+
 ## The compiler forbids `unsafe`, so C it calls is a crate
 
 `unsafe_code = "forbid"` in `Cargo.toml`, and a `forbid` cannot be lifted by an
 `allow`. Anything the *compiler* has to call through C is therefore a workspace
-member of its own rather than a block: `sqlcheck` is the first and so far the
-only one, holding the sqlite that prepares a program's statements while it
-compiles. Every pointer stays in its `.c`, so what crosses into Rust is a
-length, a small integer and bytes copied into a buffer the caller owns.
+member of its own rather than a block. `sqlcheck` holds the sqlite that
+prepares a program's statements while it compiles, and `pgcheck` holds
+postgres's own parser, extracted as `libpg_query`, which does the same for
+postgres as far as a parser can: it resolves no name, so the binder that reads
+names and types out of its tree is `src/infer/pgbind.rs`. Every pointer stays
+in each crate's `.c`, so what crosses into Rust is a length, a small integer
+and bytes copied into a buffer the caller owns.
 
 That is the compiler's own boundary and not the runtime's. `runtime/` is C the
-*program* links and has no Rust in it at all.
+*program* links and has no Rust in it at all, and `build.rs` packs every `.c`
+and `.h` under it into the binary. So what the *compiler* links lives beside
+the crate that links it, `pgcheck/vendor/`, and not under `runtime/vendor/`:
+nine megabytes of postgres headers inside every binary would be nine megabytes
+nothing reads.
 
 ## WebAssembly is compiled, not interpreted
 

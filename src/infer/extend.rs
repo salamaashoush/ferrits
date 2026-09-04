@@ -55,6 +55,11 @@ pub(super) struct ExtDecl<'a> {
     /// by a getter. A layout here has no slot to add, so what a program may
     /// add is a *computed* property, which is Swift's rule in its own words.
     pub prop: bool,
+    /// Declared `p?: T`, which for a computed property is a fact about the
+    /// *type* and never about a layout: there is no slot whose presence a bit
+    /// could record, so what `?` means here is what `tsc` means by it
+    /// everywhere, `T | undefined`, and the getter answers one or the other.
+    pub optional: bool,
     /// The other half of one, where the program wrote it.
     pub setter: Option<ExtBody<'a>>,
 }
@@ -545,6 +550,7 @@ impl<'a> Infer<'a> {
                         },
                         params: Some(&m.params),
                         ret: m.return_type.as_deref(),
+                        optional: false,
                         file: self.file,
                         span: m.span,
                         body: None,
@@ -586,16 +592,6 @@ impl<'a> Infer<'a> {
             );
             return;
         }
-        if optional {
-            self.err(
-                span,
-                format!(
-                    "`{iface}.{name}` is optional, and a computed property is a call: \
-                     whether the getter answers is not something a layout records here"
-                ),
-            );
-            return;
-        }
         let Some(ret) = ret else {
             self.err(span, format!("`{iface}.{name}` needs a type"));
             return;
@@ -611,6 +607,7 @@ impl<'a> Infer<'a> {
                 mtp: Vec::new(),
                 params: None,
                 ret: Some(ret),
+                optional,
                 file: self.file,
                 span,
                 body: None,
@@ -1100,10 +1097,10 @@ impl<'a> Infer<'a> {
         recv: &Ty,
         setter: bool,
     ) -> Option<String> {
-        let (surface, name, tp, ret, decl_file, span, body) = {
+        let (surface, name, tp, ret, optional, decl_file, span, body) = {
             let d = self.ext_decls.get(key)?;
             let body = if setter { d.setter? } else { d.body? };
-            (d.surface, d.name.clone(), d.tp.clone(), d.ret, d.file, d.span, body)
+            (d.surface, d.name.clone(), d.tp.clone(), d.ret, d.optional, d.file, d.span, body)
         };
         let half = if setter { format!("{name}=") } else { name.clone() };
         let ikey = (surface.to_string(), half.clone(), recv.clone(), Vec::new());
@@ -1132,31 +1129,67 @@ impl<'a> Infer<'a> {
             Some(a) => self.resolve(&a.type_annotation),
             None => Ty::Void,
         };
+        // `p?: T` on a computed property is `T | undefined` and nothing else.
+        // A stored property's `?` is a presence bit in a layout, which is why
+        // this used to be refused; a computed one has no slot, so the question
+        // never reaches a layout and the answer is the type `tsc` gives it.
+        let vty = if optional { vty.opt() } else { vty };
         self.type_params.pop();
         self.file = save;
 
-        if body.func.r#async || body.func.generator {
+        // A setter's body cannot be a coroutine, and that is the write half
+        // rather than a leftover: `x.p = v` is a statement, so a promise it
+        // answered would have nowhere to go and nothing could await it.
+        if setter && (body.func.r#async || body.func.generator) {
             let save = self.file;
             self.file = body.file;
             self.err(
                 body.func.span,
-                format!("`{surface}.{name}`'s accessor cannot be a coroutine: a property read \
-                         is not a call a program can await"),
+                format!(
+                    "`{surface}.{name}`'s setter cannot be a coroutine: an assignment is a \
+                     statement, so there is nowhere for the promise to go"
+                ),
             );
             self.file = save;
             return None;
         }
+        // A getter's can. The declaration says `Promise<T>` or `Generator<T>`
+        // and the body answers a `T`, exactly as a method's does, and reading
+        // the property is the call that makes one: `await x.p` is how a
+        // program waits for it, which is ordinary rather than exotic.
+        let is_async = body.func.r#async;
+        let is_generator = body.func.generator;
+        let yields = match (&vty, is_generator, is_async) {
+            (Ty::Gen(t), true, false) => (**t).clone(),
+            (Ty::AsyncGen(t), true, true) => (**t).clone(),
+            (_, true, _) => {
+                let save = self.file;
+                self.file = decl_file;
+                self.err(
+                    span,
+                    format!(
+                        "`{surface}.{name}` has a generator body, so reading it answers a \
+                         `Generator<T>`; the declaration says `{}`",
+                        self.a.show(&vty)
+                    ),
+                );
+                self.file = save;
+                Ty::Error
+            }
+            _ => Ty::Void,
+        };
+        let read = if is_generator { Ty::Void } else { super::decl::unwrap_async(vty, is_async) };
         let (params, rty) =
-            if setter { (vec![vty], Ty::Void) } else { (Vec::new(), vty) };
+            if setter { (vec![read], Ty::Void) } else { (Vec::new(), read) };
         let count = params.len();
         self.a.fns.insert(
             fkey.clone(),
             FnSig {
                 min_args: count,
                 rest: false,
-                is_async: false,
-                is_generator: false,
-                yields: Ty::Void,
+                is_async,
+                is_generator,
+                yields,
                 ll_name: format!("@ts.{fkey}"),
                 params,
                 ret: rty,
@@ -1222,5 +1255,22 @@ impl<'a> Infer<'a> {
             self.scope = save_scope;
             self.file = save;
         }
+    }
+}
+
+/// What reading a computed property answers, given the signature its getter
+/// was built with.
+///
+/// The signature carries what the *body* answers, which for a coroutine is not
+/// what the read is worth: an `async` getter's body answers a `T` and reading
+/// the property gives a `Promise<T>`, exactly as calling an `async` method
+/// does. One function because the checker and the builder both need the
+/// answer, and a disagreement between them is a value read at the wrong type.
+pub(crate) fn accessor_result(sig: &crate::infer::FnSig) -> Ty {
+    match (sig.is_generator, sig.is_async) {
+        (true, true) => Ty::AsyncGen(Box::new(sig.yields.clone())),
+        (true, false) => Ty::Gen(Box::new(sig.yields.clone())),
+        (false, true) => Ty::Promise(Box::new(sig.ret.clone())),
+        (false, false) => sig.ret.clone(),
     }
 }

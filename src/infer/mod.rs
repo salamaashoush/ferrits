@@ -38,6 +38,8 @@ mod repr;
 mod bce;
 mod escape;
 mod closure;
+mod pgbind;
+mod pgsql;
 mod sql;
 pub mod extend;
 mod fill;
@@ -713,6 +715,14 @@ pub struct Analysis {
     /// its row: the schema has to be whole before the first statement is
     /// typed, and the `exec` that creates a table is regularly in another file.
     pub sql_rows: HashMap<(FileId, u32), Vec<SqlColumn>>,
+    /// The row the binder resolved for the postgres statement written at this
+    /// call, by file and by the offset the call starts at.
+    ///
+    /// The same shape `sql_rows` is and for the same reason, and the answer is
+    /// a different thing: sqlite *prepared* the statement, so what it holds is
+    /// a database's own answer, where this is a walk over postgres's parse
+    /// tree against the `CREATE TABLE` the program's source carries.
+    pub pg_rows: HashMap<(FileId, u32), Vec<crate::infer::pgbind::PgColumn>>,
     /// Which reader each field of a row of a `SELECT` takes, in the layout's
     /// own field order.
     ///
@@ -1422,6 +1432,18 @@ pub struct Infer<'a> {
     /// errors held against each. See `Infer::deferring`.
     deferring_at: Option<(FileId, String)>,
     deferred_errs: HashMap<(FileId, String), Vec<Error>>,
+    /// postgres's own parser, opened on the first statement written for one
+    /// and kept for the rest of the compilation.
+    ///
+    /// Two layers of `Option` and both mean something: the outer is whether
+    /// this has been asked for at all, so a program with no postgres in it
+    /// never links a parser's worth of work into its compile, and the inner is
+    /// whether opening one answered.
+    pg: Option<Option<pgcheck::Parser>>,
+    /// The tables the program's own source creates, which is what the binder
+    /// resolves a statement against. Empty for a program whose database it did
+    /// not make, and there every statement keeps what it had.
+    pg_catalog: pgbind::PgCatalog,
     /// The pairs the assignability rule is already deciding.
     ///
     /// A layout that holds itself, which `CommandDef.subCommands` is, walks
@@ -1814,6 +1836,8 @@ fn analyze_once<'a>(
         lambda_n: 0,
         initializing: Vec::new(),
         a: Analysis::default(),
+        pg: None,
+        pg_catalog: pgbind::PgCatalog::default(),
         errors: Vec::new(),
         cur_fn: None,
         cur_class: None,
@@ -2011,6 +2035,11 @@ fn analyze_once<'a>(
     // so that a program whose imports do not bind is told that first.
     inf.a.sql_bigints = inf.reads_bigints();
     inf.check_sql();
+    // The same for postgres, which is the syntax half only: what is linked
+    // there is postgres's own parser rather than postgres, and a parser
+    // resolves no name. `src/infer/pgsql.rs` says why a name is never an
+    // error there.
+    inf.check_pg();
 
     // Pass 0: prove which array accesses are in range. This is purely
     // syntactic, and it has to run first because whether `a[i]` has type `T`

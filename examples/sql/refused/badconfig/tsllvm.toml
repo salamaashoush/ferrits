@@ -1,0 +1,4 @@
+[sql]
+# A misspelling, and a config that decides whether a program's SQL is checked
+# at all is the last place to accept a key and quietly ignore it.
+sqlight = "./schema.sql"

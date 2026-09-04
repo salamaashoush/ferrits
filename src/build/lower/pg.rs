@@ -29,6 +29,96 @@ fn stmt_of<'a>(b: &Builder<'a>, cx: &Cx<'a>) -> R<(Operand, Ty)> {
     Ok((recv, (**row).clone()))
 }
 
+/// How many connections `new SQL(url, { max: n })` asks for.
+///
+/// Written at the call and read there, which is the same rule
+/// `new DatabaseSync`'s five flags follow: what reaches the runtime is a
+/// number, so the pool's size is a constant and never a value the program
+/// computed. One where nothing says otherwise, so `new SQL(url)` opens one
+/// socket and behaves exactly as it did before there was a pool.
+///
+/// The checker and the builder both read it here, so they cannot disagree
+/// about how large a pool a program asked for.
+pub fn max_of(e: &Expression<'_>) -> Result<f64, String> {
+    let Expression::ObjectExpression(o) = e.without_parentheses() else {
+        return Err("`new SQL`'s options are an object written at the call".to_string());
+    };
+    let mut max = 1.0;
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else {
+            return Err("`new SQL`'s options are written out, and a spread is not".to_string());
+        };
+        let Some(name) = p.key.static_name() else {
+            return Err("`new SQL`'s options are named, and this key is computed".to_string());
+        };
+        if name != "max" {
+            return Err(format!("`new SQL` has no option `{name}`; `max` is the one it takes"));
+        }
+        let Expression::NumericLiteral(n) = p.value.without_parentheses() else {
+            return Err(
+                "`max` is a number written at the call, because it decides how large the \
+                 pool is before the program runs"
+                    .to_string(),
+            );
+        };
+        if n.value < 1.0 || n.value.fract() != 0.0 {
+            return Err(format!("`max` is a whole number of connections and this is {}", n.value));
+        }
+        max = n.value;
+    }
+    Ok(max)
+}
+
+/// The wait an `async` body does for a connection the pool has not got free.
+///
+/// Two calls rather than one, because the answer is almost always yes: the
+/// test is a load and a compare, and only a body that finds every connection
+/// in flight suspends. The loop is not belt and braces. A release settles the
+/// promise of whoever has waited longest, and between that settle and this
+/// body's own acquire a query that was never waiting may take the connection,
+/// so what a woken body does is ask again; the thief releases in its turn,
+/// which settles the next head, so no wake is lost.
+///
+/// A body that cannot suspend emits none of this and is told by name where the
+/// pool is full, which is the honest answer: a script has nothing to yield to.
+fn wait_for_conn<'a>(
+    b: &mut Builder<'a>,
+    ready: &'static str,
+    wait: &'static str,
+    on: &Operand,
+    span: Span,
+) -> R<()> {
+    if !b.body.is_async {
+        return Ok(());
+    }
+    let head = b.fresh();
+    let hold = b.fresh();
+    let go = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let ok = b.rt_call(ready, vec![on.clone()], Ty::Bool, Repr::Int);
+    let ok = b.into_temp(ok, Ty::Bool, Repr::Int);
+    b.terminate(Term::If { cond: ok, then: go, else_: hold });
+
+    b.start(hold);
+    let held = Ty::Promise(Box::new(Ty::Void));
+    let rv = b.rt_call(wait, vec![on.clone()], held.clone(), Repr::F64);
+    let p = b.into_temp(rv, held, Repr::F64);
+    b.await_one(p, &Ty::Void, Repr::F64, span)?;
+    b.terminate(Term::Goto(head));
+
+    b.start(go);
+    Ok(())
+}
+
+/// One connection back to the pool, which is what both ways out of a
+/// transaction end on.
+fn release(b: &mut Builder<'_>, conn: &Operand) {
+    let call = b.rt_call("ts_pg_release", vec![conn.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+}
+
 /// `db.prepare(sql)`.
 ///
 /// `Parse` and `Describe` in one round trip, and then, where the column list
@@ -45,24 +135,21 @@ pub fn prepare<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
     let sql = b.materialise(rv, t, r);
     let ty = cx.ty.clone();
-    let rv = b.rt_call("ts_pg_prepare", vec![recv, sql], ty.clone(), Repr::F64);
+    // A statement prepared on the pool is a plan: it borrows a connection for
+    // each query and is on none between them, which is what stops one from
+    // taking the only socket of a pool of one for the rest of the program. One
+    // prepared on a connection the program is holding stays there.
+    let pool = matches!(cx.recv_ty.inner(), Ty::Sql);
+    if pool {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &recv, cx.span)?;
+    }
+    let helper = if pool { "ts_pg_prepare" } else { "ts_pg_conn_prepare" };
+    let rv = b.rt_call(helper, vec![recv, sql], ty.clone(), Repr::F64);
 
     let Ty::PgStatement(row) = ty.inner() else { return Ok((rv, ty, Repr::F64)) };
-    let Ty::Shape(shape) = row.inner() else { return Ok((rv, ty, Repr::F64)) };
-    let names = b.a.shapes.get(*shape as usize).map(|s| s.keys.clone()).unwrap_or_default();
-    if names.is_empty() {
-        return Ok((rv, ty, Repr::F64));
-    }
+    let row = (**row).clone();
     let stmt = b.into_temp(rv, ty.clone(), Repr::F64);
-    let items: Vec<Operand> =
-        names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
-    let list = b.into_temp(
-        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
-        Ty::Array(Box::new(Ty::Str)),
-        Repr::F64,
-    );
-    let pin = b.rt_call("ts_pg_pin_columns", vec![stmt.clone(), list], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(pin));
+    pin_columns(b, &stmt, &row)?;
     Ok((RValue::Use(stmt), ty, Repr::F64))
 }
 
@@ -86,6 +173,11 @@ pub fn template<'a>(
         return err(b.file, t.span, "a query's tag has to be a connection");
     };
     let (conn, ct, cr) = b.expr(&t.tag)?;
+    // A query written on the pool borrows a connection and gives it back at
+    // the `ReadyForQuery` that ends it; one written on a connection the
+    // program is holding runs on that connection. Which of the two is the
+    // tag's type, which is the whole of what the second type buys.
+    let pool = matches!(ct.inner(), Ty::Sql);
     let conn = b.materialise(conn, ct, cr);
     let _ = id;
     let mut quasis = Vec::with_capacity(t.quasi.quasis.len());
@@ -110,8 +202,25 @@ pub fn template<'a>(
         return err(b.file, t.span, "a query answers rows");
     };
     let stmt_ty = Ty::PgStatement(Box::new((*row).clone()));
-    let stmt = b.rt_call("ts_pg_prepare_cached", vec![conn, text], stmt_ty.clone(), Repr::F64);
+    if pool {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &conn, t.span)?;
+    }
+    // The cache the statement comes out of is one connection's, so two
+    // coroutines running this same template hold two connections and find two
+    // cursors. A pool-wide cache would have handed both the same one and the
+    // second would have walked the first's rows.
+    let helper = if pool { "ts_pg_query" } else { "ts_pg_prepare_cached" };
+    // Read again at the end of the walk, so the connection outlives the
+    // statement the runtime handed back out of its own cache.
+    let conn_held = conn.clone();
+    let stmt = b.rt_call(helper, vec![conn, text], stmt_ty.clone(), Repr::F64);
     let stmt = b.into_temp(stmt, stmt_ty, Repr::F64);
+    // A query was the one shape whose prediction nothing held, because its
+    // statement is prepared inside the runtime's own cache rather than at a
+    // `prepare` the program wrote. It matters more here than there now that
+    // the binder answers a `SELECT *`: the names come from a `CREATE TABLE`
+    // in the source and the row is read positionally.
+    pin_columns(b, &stmt, &row)?;
 
     let reset = b.rt_call("ts_pg_bind_reset", vec![stmt.clone()], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(reset));
@@ -152,6 +261,22 @@ pub fn template<'a>(
     b.terminate(Term::Goto(head));
 
     b.start(done);
+    // The connection, still wanted here, and this line is what says so.
+    //
+    // A cached statement's count is persistent and it does not count the
+    // connection that prepared it, which is what breaks the ownership cycle
+    // and is written down in `runtime/pg.c`. The consequence is that nothing
+    // in the emitted code holds the connection across the query: liveness put
+    // its release straight after `ts_pg_query`, because that call was its last
+    // read, and every `ts_pg_bind_*`, `ts_pg_execute` and `ts_pg_step` after
+    // it reached through the statement into a freed socket. Any program whose
+    // last use of a connection is a query, which is most scripts, was a
+    // use-after-free; `hello.ts` was not, only because it goes on to use `db`.
+    //
+    // `done` post-dominates the walk, so a read here keeps the connection live
+    // through the whole of it, and Perceus makes it a move rather than a
+    // count. It emits nothing.
+    b.emit(StmtKind::Eval(RValue::Use(conn_held)));
     Ok((RValue::Use(rows), rows_ty, Repr::F64))
 }
 
@@ -175,7 +300,10 @@ fn frag_of<'a>(b: &mut Builder<'a>, e: &'a Expression<'a>, before: &str) -> crat
 fn fragment_arg<'a>(b: &Builder<'a>, e: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
     let Expression::CallExpression(c) = e.without_parentheses() else { return None };
     let Expression::Identifier(id) = &c.callee else { return None };
-    if b.sym_of_ref(id).map(|s| b.var_ty(s)).as_ref().map(Ty::inner) != Some(&Ty::Sql) {
+    if !matches!(
+        b.sym_of_ref(id).map(|s| b.var_ty(s)).as_ref().map(Ty::inner),
+        Some(&Ty::Sql | &Ty::SqlConn)
+    ) {
         return None;
     }
     c.arguments.first().and_then(|a| a.as_expression())
@@ -268,7 +396,98 @@ pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     };
     let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
     let sql = b.materialise(rv, t, r);
-    let call = b.rt_call("ts_pg_simple", vec![recv, sql], Ty::Void, Repr::Int);
+    let pool = matches!(cx.recv_ty.inner(), Ty::Sql);
+    if pool {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &recv, cx.span)?;
+    }
+    let helper = if pool { "ts_pg_pool_simple" } else { "ts_pg_simple" };
+    let call = b.rt_call(helper, vec![recv, sql], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
+/// `pool.listen(channel, cb)`.
+///
+/// The callback is a closure the runtime keeps and the loop calls, which is
+/// what every other event this runtime delivers is: a notification arrives
+/// outside any answer, so nothing a query returns could carry it.
+pub fn listen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(chan) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`listen` needs a channel to listen on");
+    };
+    let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`listen` needs something to do with a notification");
+    };
+    let (rv, t, r) = b.expr_as(chan, &Ty::Str, Repr::F64)?;
+    let name = b.materialise(rv, t, r);
+    let (crv, ct, cr) = b.expr(cbe)?;
+    let cb = b.materialise(crv, ct, cr);
+    // The connection it takes is out of the pool for good, so an `async` body
+    // waits for one here exactly as a query does.
+    wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &recv, cx.span)?;
+    let call = b.rt_call("ts_pg_listen", vec![recv, name, cb], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
+/// `pool.unlisten(channel)`, which is what lets a program that has stopped
+/// listening exit: a watched descriptor is work the loop counts.
+pub fn unlisten<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(chan) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`unlisten` needs a channel to stop listening on");
+    };
+    let (rv, t, r) = b.expr_as(chan, &Ty::Str, Repr::F64)?;
+    let name = b.materialise(rv, t, r);
+    let call = b.rt_call("ts_pg_unlisten", vec![recv, name], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
+/// `db.file(path)`: a `.sql` file, read while compiling and run as a statement.
+///
+/// bun reads it at run time and this does not, which is a divergence worth
+/// stating rather than hiding. `sql` is bun's name and not node's, so nothing
+/// obliges this to match it; what decides is that a statement read at run time
+/// is a file that has to be deployed beside the binary, is checked by nobody,
+/// and can differ from the one the program was compiled against. Read here it
+/// travels inside the executable, `src/infer/pgsql.rs` holds it against
+/// postgres's own parser, and a `CREATE TABLE` in it is a table the binder
+/// knows about.
+///
+/// So the path is written at the call, exactly as `copy`'s table name is, and
+/// it is resolved against the source file that wrote it rather than against
+/// wherever the program happens to run.
+pub fn file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`file` needs the path of a `.sql` file");
+    };
+    let path = written_literal(b, cx.call.arguments.first(), cx.span, "a path")?;
+    let _ = e;
+    let at = b.graph.unit(b.file).path.parent().map(|d| d.join(&path));
+    let Some(at) = at else {
+        return err(b.file, cx.span, format!("`{path}` has nowhere to be relative to"));
+    };
+    let text = match std::fs::read_to_string(&at) {
+        Ok(t) => t,
+        Err(e) => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`{path}` could not be read: {e}. It is read while compiling, so it \
+                         has to be there now rather than when the program runs"),
+            )
+        }
+    };
+    let sql = Operand::Const(Const::Str(b.intern(&text)));
+    let pool = matches!(cx.recv_ty.inner(), Ty::Sql);
+    if pool {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &recv, cx.span)?;
+    }
+    let helper = if pool { "ts_pg_pool_simple" } else { "ts_pg_simple" };
+    let call = b.rt_call(helper, vec![recv, sql], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
 }
@@ -329,8 +548,19 @@ pub fn copy<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(base) = rows.local() else {
         return err(b.file, cx.span, "`copy` needs the rows in a local");
     };
-    let start = b.rt_call("ts_pg_copy_begin", vec![conn.clone(), text], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(start));
+    // A load written on the pool borrows a connection and is handed it back,
+    // because the rows are written to that connection one at a time and the
+    // emitted code has to name it. The borrow ends where the load does, which
+    // is the `ReadyForQuery` after `CopyDone`.
+    let conn = if matches!(cx.recv_ty.inner(), Ty::Sql) {
+        wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &conn, cx.span)?;
+        let rv = b.rt_call("ts_pg_pool_copy_begin", vec![conn, text], Ty::SqlConn, Repr::F64);
+        b.into_temp(rv, Ty::SqlConn, Repr::F64)
+    } else {
+        let start = b.rt_call("ts_pg_copy_begin", vec![conn.clone(), text], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(start));
+        conn
+    };
 
     let len = b.into_temp(RValue::Len(rows), Ty::Num, Repr::Int);
     let i = b.temp(Ty::Num, Repr::Int);
@@ -517,6 +747,18 @@ pub fn begin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         );
     };
     let cb = b.materialise(crv, ct, cr);
+    // One of the pool's connections, pinned for the whole body. A transaction
+    // is several statements that have to reach the same session, so it cannot
+    // be a query that borrows and gives back per statement; that is what the
+    // second type is for and why the callback is handed a `SQLConnection`.
+    //
+    // The release is emitted here rather than left to `runtime/pg.c`, and that
+    // is the one place it has to be: what a conversation ends is in C because
+    // C knows where one ends, and a transaction ends where the program's own
+    // body does.
+    wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &conn, cx.span)?;
+    let held = b.rt_call("ts_pg_reserve", vec![conn], Ty::SqlConn, Repr::F64);
+    let conn = b.into_temp(held, Ty::SqlConn, Repr::F64);
     simple(b, &conn, "BEGIN");
     let pad = b.fresh();
     let join = b.fresh();
@@ -528,17 +770,20 @@ pub fn begin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // handler by the ordinary route.
     b.body.blocks[pad as usize].catches = true;
     b.unwind.push(pad);
-    // The connection is what bun's callback takes, and here it is the same
-    // one: there is no pool yet, so a transaction is this connection's.
+    // The connection is what bun's callback takes, and here it is the one this
+    // transaction pinned: every statement in the body reaches the session the
+    // `BEGIN` opened, which is what a transaction means.
     let args = if f.params.is_empty() { Vec::new() } else { vec![conn.clone()] };
     let call = b.indirect_call(Callee::Closure(cb), args, f.ret.clone(), Repr::F64);
     b.emit(StmtKind::Eval(call));
     b.unwind.pop();
     simple(b, &conn, "COMMIT");
+    release(b, &conn);
     b.terminate(Term::Goto(join));
 
     b.start(pad);
     simple(b, &conn, "ROLLBACK");
+    release(b, &conn);
     let exc = b.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
     let exc = b.into_temp(exc, Ty::Unknown, Repr::F64);
     let unwind = b.catch_target();
@@ -682,6 +927,11 @@ fn execute<'a>(b: &mut Builder<'a>, stmt: &Operand, span: Span) -> R<()> {
         b.emit(StmtKind::Eval(run));
         return Ok(());
     }
+    // Last thing before the write, so that nothing suspends between the test
+    // and the borrow and the connection this waited for cannot be taken in
+    // between. A statement that is a connection's own answers ready always,
+    // which is what a template does: it has already borrowed.
+    wait_for_conn(b, "ts_pg_stmt_ready", "ts_pg_stmt_wait", stmt, span)?;
     let held = Ty::Promise(Box::new(Ty::Void));
     let rv = b.rt_call("ts_pg_execute_async", vec![stmt.clone()], held.clone(), Repr::F64);
     let p = b.into_temp(rv, held, Repr::F64);
@@ -703,6 +953,25 @@ fn execute<'a>(b: &mut Builder<'a>, stmt: &Operand, span: Span) -> R<()> {
 /// what it takes; the shape it lands in is `read_cell` with the branch folded
 /// away, exactly as `lower::sqlite::read_narrow` is.
 fn read_field<'a>(b: &mut Builder<'a>, stmt: &Operand, at: Operand, want: &Ty) -> R<Operand> {
+    // A `Date` is two calls rather than one, which is why it is not in
+    // `reader_of`: the runtime answers the instant and the object is built
+    // here, out of the same `ts_date_new` a program's own `new Date(ms)` uses.
+    if matches!(want.inner(), Ty::Date) {
+        return read_date(b, stmt, at, want);
+    }
+    let narrow = reader_of(want);
+    // A column the binder narrowed and the schema declared `NOT NULL` is one
+    // load and nothing else: no `ts_pg_col_is_null`, no `ts_pg_col_kind`, and
+    // no box under the value. That is the whole of what reading the schema
+    // while compiling buys a row, and it is why this branch is first.
+    if let Some((helper, ty)) = narrow.clone() {
+        if want.nullish().is_none() {
+            let repr = if ty == Ty::Bool { Repr::Int } else { Repr::F64 };
+            let rv = b.rt_call(helper, vec![stmt.clone(), at], ty.clone(), repr);
+            let (rv, _, _) = b.convert(rv, ty, repr, want, Repr::F64);
+            return Ok(b.into_temp(rv, want.clone(), Repr::F64));
+        }
+    }
     let out = b.temp(want.clone(), Repr::F64);
     let join = b.fresh();
     let null =
@@ -717,7 +986,137 @@ fn read_field<'a>(b: &mut Builder<'a>, stmt: &Operand, at: Operand, want: &Ty) -
     b.emit(StmtKind::Assign(Place::Local(out), rv));
     b.terminate(Term::Goto(join));
     b.start(present);
+    // The same read, past the `null` the column may still hold.
+    if let Some((helper, ty)) = narrow {
+        let repr = if ty == Ty::Bool { Repr::Int } else { Repr::F64 };
+        let rv = b.rt_call(helper, vec![stmt.clone(), at], ty.clone(), repr);
+        let (rv, _, _) = b.convert(rv, ty, repr, want, Repr::F64);
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join));
+        b.start(join);
+        return Ok(Operand::Copy(Place::Local(out)));
+    }
     read_cell(b, stmt, at, want, out, join)
+}
+
+/// A timestamp column, as the `Date` the binder said it is.
+///
+/// Two calls: the milliseconds out of the binary form postgres was asked for,
+/// and the object a program would have built itself. A column that may be
+/// absent still costs the `null` test; one declared `NOT NULL` is the two
+/// calls and nothing else.
+fn read_date<'a>(
+    b: &mut Builder<'a>,
+    stmt: &Operand,
+    at: Operand,
+    want: &Ty,
+) -> R<Operand> {
+    let build = |b: &mut Builder<'a>, at: Operand| {
+        let ms = b.rt_call("ts_pg_col_date", vec![stmt.clone(), at], Ty::Num, Repr::F64);
+        let ms = b.into_temp(ms, Ty::Num, Repr::F64);
+        b.rt_call("ts_date_new", vec![ms], Ty::Date, Repr::F64)
+    };
+    if want.nullish().is_none() {
+        let rv = build(b, at);
+        let (rv, _, _) = b.convert(rv, Ty::Date, Repr::F64, want, Repr::F64);
+        return Ok(b.into_temp(rv, want.clone(), Repr::F64));
+    }
+    let out = b.temp(want.clone(), Repr::F64);
+    let join = b.fresh();
+    let null =
+        b.rt_call("ts_pg_col_is_null", vec![stmt.clone(), at.clone()], Ty::Bool, Repr::Int);
+    let null = b.into_temp(null, Ty::Bool, Repr::Int);
+    let absent = b.fresh();
+    let present = b.fresh();
+    b.terminate(Term::If { cond: null, then: absent, else_: present });
+    b.start(absent);
+    let (rv, _, _) =
+        b.convert(RValue::Use(Operand::Const(Const::Null)), Ty::Null, Repr::F64, want, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out), rv));
+    b.terminate(Term::Goto(join));
+    b.start(present);
+    let rv = build(b, at);
+    let (rv, _, _) = b.convert(rv, Ty::Date, Repr::F64, want, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out), rv));
+    b.terminate(Term::Goto(join));
+    b.start(join);
+    Ok(Operand::Copy(Place::Local(out)))
+}
+
+/// Which of the four readers a column takes, where the binder narrowed it.
+///
+/// From the field's own type, with no side table and no interning key, because
+/// for postgres the type settles it: `ts_pg_col_num` switches on what postgres
+/// declared and reads an `int4` and a `float8` correctly either way. sqlite
+/// needed the reader folded into the layout's key for exactly the case this
+/// does not have, a `STRICT INTEGER` and a `STRICT REAL` both being `number`
+/// and wanting different calls.
+///
+/// `None` is the five-member cell, which is what a column this could not
+/// narrow keeps.
+fn reader_of(want: &Ty) -> Option<(&'static str, Ty)> {
+    match want.inner() {
+        Ty::Num => Some(("ts_pg_col_num", Ty::Num)),
+        Ty::Bool => Some(("ts_pg_col_bool", Ty::Bool)),
+        Ty::Str => Some(("ts_pg_col_text", Ty::Str)),
+        Ty::TypedArray(crate::ty::Prim::U8) => {
+            Some(("ts_pg_col_bytes", Ty::TypedArray(crate::ty::Prim::U8)))
+        }
+        _ => None,
+    }
+}
+
+/// The tag `ts_pg_col_kind` answers for a narrowed column, which is what the
+/// pin holds postgres to. Zero asks nothing.
+fn kind_tag(want: &Ty) -> i64 {
+    match want.inner() {
+        Ty::Num => 1,
+        Ty::Bool => 2,
+        Ty::TypedArray(crate::ty::Prim::U8) => 3,
+        Ty::Str => 4,
+        // The one tag that does more than hold a prediction: it tells the
+        // runtime to ask postgres for this column in binary, because a
+        // timestamp's text is whatever `DateStyle` says.
+        Ty::Date => 5,
+        _ => 0,
+    }
+}
+
+/// What the compiler predicted about a statement, held against what postgres
+/// described.
+///
+/// Both halves of it. The names, because every read after this is positional
+/// and a column list read wrongly would answer one column's value under
+/// another's name; and the types, because a narrowed read is a load at a width
+/// this compiler chose out of a `CREATE TABLE` in the program's own source,
+/// which is a claim about a database the program did not make. `runtime/pg.c`
+/// does it once per statement however many times this is reached.
+fn pin_columns<'a>(b: &mut Builder<'a>, stmt: &Operand, row: &Ty) -> R<()> {
+    let Ty::Shape(shape) = row.inner() else { return Ok(()) };
+    let Some(sh) = b.a.shapes.get(*shape as usize).cloned() else { return Ok(()) };
+    if sh.keys.is_empty() {
+        return Ok(());
+    }
+    let mut names = Vec::with_capacity(sh.keys.len());
+    let mut kinds = Vec::with_capacity(sh.keys.len());
+    for name in &sh.keys {
+        names.push(Operand::Const(Const::Str(b.intern(name))));
+        let tag = sh.fields.iter().find(|f| &f.name == name).map_or(0, |f| kind_tag(&f.ty));
+        kinds.push(Operand::Const(Const::F64((tag as f64).to_bits())));
+    }
+    let names = b.into_temp(
+        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: names },
+        Ty::Array(Box::new(Ty::Str)),
+        Repr::F64,
+    );
+    let kinds = b.into_temp(
+        RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items: kinds },
+        Ty::Array(Box::new(Ty::Num)),
+        Repr::F64,
+    );
+    let pin = b.rt_call("ts_pg_pin_columns", vec![stmt.clone(), names, kinds], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(pin));
+    Ok(())
 }
 
 /// The union a column of an unreadable statement holds, by the kind postgres
@@ -917,6 +1316,9 @@ pub fn run_many<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         return err(b.file, cx.span, "`runMany` needs the rows in a local");
     };
 
+    // A pipeline is one conversation however many `Sync`es it takes, so the
+    // borrow is taken here and given back at `ts_pg_pipeline_end`.
+    wait_for_conn(b, "ts_pg_stmt_ready", "ts_pg_stmt_wait", &stmt, cx.span)?;
     let start = b.rt_call("ts_pg_pipeline_begin", vec![stmt.clone()], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(start));
     let len = b.into_temp(RValue::Len(rows), Ty::Num, Repr::Int);
@@ -1050,6 +1452,63 @@ pub fn get<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
     b.start(join);
     Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
+}
+
+/// `stmt.values()`: each row as a tuple, read positionally.
+///
+/// Simpler than `all` rather than harder, and the reason is worth a line. A
+/// record's fields are stored alphabetically so that two object literals
+/// written in different orders share one layout, so `read_row` has to map
+/// column *i* to the slot the sorted name list gives it. A tuple is positional
+/// by construction, so column *i* is position *i* and there is no map at all.
+pub fn values<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (stmt, _) = stmt_of(b, &cx)?;
+    let ty = cx.ty.clone();
+    let Ty::Array(elem) = ty.inner().clone() else {
+        return err(b.file, cx.span, "`values` answers rows");
+    };
+    let Ty::Tuple(parts) = elem.inner().clone() else {
+        return err(b.file, cx.span, "`values` answers a tuple per row");
+    };
+    let Some(&tshape) = b.a.tuple_shape.get(&parts) else {
+        return err(b.file, cx.span, "this tuple type has no layout");
+    };
+    let rows = b.into_temp(
+        RValue::Array { elem: (*elem).clone(), elem_repr: Repr::F64, items: Vec::new() },
+        ty.clone(),
+        Repr::F64,
+    );
+    bind_all(b, &cx, &stmt)?;
+
+    let head = b.fresh();
+    let body = b.fresh();
+    let done = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let cond = b.rt_call("ts_pg_step", vec![stmt.clone()], Ty::Bool, Repr::Int);
+    let cond = b.into_temp(cond, Ty::Bool, Repr::Int);
+    b.terminate(Term::If { cond, then: body, else_: done });
+
+    b.start(body);
+    let mut items = Vec::with_capacity(parts.len());
+    for (i, want) in parts.iter().enumerate() {
+        let at = Operand::Const(Const::F64((i as f64).to_bits()));
+        items.push(read_field(b, &stmt, at, want)?);
+    }
+    let value = b.into_temp(
+        RValue::Tuple { shape: tshape, items },
+        (*elem).clone(),
+        Repr::F64,
+    );
+    let slot = b.slot_temp((*elem).clone(), Repr::F64, &rows);
+    let call = b.rt_call("ts_array_push_slot", vec![rows.clone()], (*elem).clone(), Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(slot), call));
+    b.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
+    b.terminate(Term::Goto(head));
+
+    b.start(done);
+    Ok((RValue::Use(rows), ty, Repr::F64))
 }
 
 pub fn all<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

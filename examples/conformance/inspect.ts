@@ -85,3 +85,26 @@ console.log([pair, pair]);
 // Nesting that mixes the two, where the inner break decides the outer one.
 console.log({ list: [1, 2, 3], name: "x" });
 console.log({ rows: [{ a: 1 }, { a: 2 }] });
+
+// A `Map` and a `Set`, which nothing could print at all: the size a map
+// answers is a double and the length an array answers is an `i64`, and the
+// formatter told the coercion the wrong one of the two. What that emitted was
+// `sitofp i64` in front of a double, which the assembler refuses, so every
+// program that logged one failed to build rather than printing wrongly.
+const m = new Map([["k", 1]]);
+console.log(m);
+console.log(new Set([1, 2, 3]));
+console.log(new Map<string, number>());
+console.log(new Set<string>());
+const many = new Map<number, string>();
+for (let i = 0; i < 4; i++) many.set(i, "v" + i);
+console.log(many);
+
+// A `Date` prints as its ISO form, bare rather than quoted, and an invalid one
+// as two words. `toISOString` throws for that value because the specification
+// says so; inspecting a value is not converting one.
+console.log(new Date(0));
+console.log(new Date(NaN));
+console.log([new Date(0), new Date(NaN)]);
+console.log({ at: new Date(86400000) });
+console.log(new Map<string, Date>([["k", new Date(0)]]));

@@ -136,7 +136,8 @@ enum {
   TS_OBJ_PG = 0x8A,
   TS_OBJ_PG_STMT = 0x8B,
   TS_OBJ_NAPI_HELD = 0x8C,
-  TS_OBJ_WORKER = 0x8D,
+  TS_OBJ_PG_POOL = 0x8D,
+  TS_OBJ_WORKER = 0x8E,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

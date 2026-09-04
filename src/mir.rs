@@ -1415,6 +1415,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Zlib
         | Ty::Database
         | Ty::Sql
+        | Ty::SqlConn
         | Ty::Library
         | Ty::Session
         | Ty::Statement(_)

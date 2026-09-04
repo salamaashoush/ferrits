@@ -79,7 +79,17 @@ struct Found {
     /// way, and an `exec` inside that function would build a schema this
     /// cannot read: a table missing from it is a compile error about a program
     /// that runs, which is the one outcome worth any amount of conservatism.
+    ///
+    /// A schema file named in `tsllvm.toml` answers all of it. The schema then
+    /// does not come from the source at all, so a `CREATE TABLE` this pass
+    /// cannot see cannot make the catalogue wrong, and naming the file is the
+    /// assertion that it is the schema.
     escaped: HashSet<SymbolId>,
+    /// A binding whose database is not the one any schema describes:
+    /// `deserialize` makes it whatever the bytes hold and `loadExtension` may
+    /// bring tables of its own. A schema file answers neither, because both
+    /// are the program saying the database is something else.
+    replaced: HashSet<SymbolId>,
     calls: Vec<DbCall>,
 }
 
@@ -117,28 +127,78 @@ impl<'a> Infer<'a> {
     /// two schemas rather than one that contradicts itself.
     fn apply_sql(&mut self, found: Found) {
         let mut dbs: HashMap<SymbolId, sqlcheck::Session> = HashMap::default();
+        // The second schema source: a `.sql` file named in `tsllvm.toml`, for
+        // the database a program opens rather than creates.
+        //
+        // **Naming one makes it the schema.** The program's own `CREATE TABLE`
+        // is then setup code and is read past, exactly as an `INSERT` already
+        // is, and the two are not merged. Merging is the worse rule and it is
+        // worth saying why: a schema file usually mirrors the setup code, so
+        // the second `CREATE TABLE` of the same name would be `table t already
+        // exists`, which this pass reports as the program's own error. That is
+        // a compile error about a program that runs, which is what every
+        // drop-out in this file exists to avoid.
+        // Every file the key named, in the order it named them, which for a
+        // directory is name order. Each is applied on its own so that a
+        // message points at the file it is about rather than at an offset
+        // into a concatenation.
+        let schema: Vec<(std::path::PathBuf, String)> = self
+            .graph
+            .config
+            .sqlite_schema
+            .clone()
+            .into_iter()
+            .filter_map(|p| std::fs::read_to_string(&p).ok().map(|text| (p, text)))
+            .collect();
+        let schema = if schema.is_empty() { None } else { Some(schema) };
         for (sym, path) in &found.opened {
-            if found.escaped.contains(sym) {
+            if found.replaced.contains(sym) {
                 continue;
             }
-            // The schema is the program's own only where the program makes the
-            // database. A file on disk may hold tables no `CREATE` here
-            // mentions, and reporting `no such table` about one of those would
-            // be a compile error about a program that runs.
-            if path.as_deref() != Some(":memory:") {
-                continue;
-            }
-            if let Some(s) = sqlcheck::Session::open() {
-                dbs.insert(*sym, s);
+            match &schema {
+                // The file is the schema, so which database this is and
+                // whether the name escaped no longer decide anything: a
+                // `CREATE TABLE` this pass cannot see cannot make the
+                // catalogue wrong when the catalogue is not built from the
+                // source.
+                Some(files) => {
+                    let Some(mut s) = sqlcheck::Session::open() else { continue };
+                    let mut ok = true;
+                    for (at, text) in files {
+                        if let Err(e) = s.apply(text) {
+                            self.schema_file_error(&at.clone(), &e);
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        dbs.insert(*sym, s);
+                    }
+                }
+                // The schema is the program's own only where the program makes
+                // the database. A file on disk may hold tables no `CREATE`
+                // here mentions, and reporting `no such table` about one of
+                // those would be a compile error about a program that runs.
+                None => {
+                    if found.escaped.contains(sym) || path.as_deref() != Some(":memory:") {
+                        continue;
+                    }
+                    if let Some(s) = sqlcheck::Session::open() {
+                        dbs.insert(*sym, s);
+                    }
+                }
             }
         }
         // Every `exec` before any `prepare`, in dependency order, which is the
         // closest thing to the order the program runs them in that a compiler
         // has. A statement out of order fails to apply and takes its whole
         // database out of the set rather than answering wrongly about it.
+        let named = schema.is_some();
         for c in &found.calls {
             let Some(db) = dbs.get_mut(&c.db) else { continue };
             match (c.member.as_str(), c.text.as_deref()) {
+                // Read past where a schema file has said what the schema is.
+                ("exec", Some(_)) if named => {}
                 ("exec", Some(sql)) => {
                     if let Err(e) = db.apply(sql) {
                         self.sql_error(c, &e);
@@ -166,6 +226,20 @@ impl<'a> Infer<'a> {
                 Err(e) => self.sql_error(c, &e),
             }
         }
+    }
+
+    /// A schema file that will not apply, which is the person's own error
+    /// about the file they named.
+    ///
+    /// Against the entry rather than against the file, because a `.sql` is not
+    /// a unit and has no `FileId`: the message carries the path and sqlite's
+    /// own words, which is where a reader has to look anyway.
+    fn schema_file_error(&mut self, at: &std::path::Path, e: &sqlcheck::SqlError) {
+        let byte = match e.offset {
+            Some(off) => format!(" at byte {off}"),
+            None => String::new(),
+        };
+        self.err(Span::new(0, 0), format!("{}{byte}: sqlite: {}", at.display(), e.message));
     }
 
     /// sqlite's own message, against the statement it is about.
@@ -367,18 +441,16 @@ impl<'a> Visit<'a> for SqlWalk<'_, 'a> {
                     // schema built somewhere it cannot see is a table missing
                     // from the one here, and a missing table is an error about
                     // a program that runs.
-                    let opaque = match member {
-                        "exec" | "function" | "aggregate" => {
-                            arg.is_none_or(|e| written_sql(e).is_none())
-                        }
-                        // The database becomes whatever the bytes hold, and
-                        // an extension may bring functions and tables of its
-                        // own.
-                        "deserialize" | "loadExtension" => true,
-                        _ => false,
-                    };
-                    if opaque {
+                    if matches!(member, "exec" | "function" | "aggregate")
+                        && arg.is_none_or(|e| written_sql(e).is_none())
+                    {
                         self.out.escaped.insert(db);
+                    }
+                    // The database becomes whatever the bytes hold, and an
+                    // extension may bring functions and tables of its own.
+                    // Neither is answered by a schema file.
+                    if matches!(member, "deserialize" | "loadExtension") {
+                        self.out.replaced.insert(db);
                     }
                 }
             }

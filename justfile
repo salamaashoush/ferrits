@@ -140,6 +140,16 @@ values:
 napi: build
     ./benchmarks/napi/verify.sh
 
+# `tsc` cannot resolve `tsllvm:sql` and neither engine has the surface, so
+# neither `types.sh` nor `conformance.sh` can hold a postgres program to
+# anything. This is what does: every refusal pinned to its own message, and
+# every example under `examples/sql/` still compiling. It needs no server,
+# which is the whole reason it is in `ready` and `benchmarks/postgres/run.sh`
+# is not.
+[doc("What postgres refuses about a program, decided while compiling")]
+pg: build
+    ./benchmarks/postgres/check.sh
+
 # node has no `tsllvm:tui`, so `conformance.sh` cannot see this surface at all
 # and the gate has to be built. What it holds is the bytes: a renderer that
 # draws the right thing while emitting six times as many of them is a
@@ -268,7 +278,7 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 [doc("The gate: everything that must pass before a commit")]
-ready: clippy abi test conformance types testrunner reproducible rc runtime _linux verify values napi sanitize tui _gfx
+ready: clippy abi test conformance types pg testrunner reproducible rc runtime _linux verify values napi sanitize tui _gfx
     @echo "ready"
 
 [doc("Delete build output")]

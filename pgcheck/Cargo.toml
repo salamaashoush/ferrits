@@ -1,0 +1,24 @@
+[package]
+name = "pgcheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The second crate that may hold `unsafe`, and a crate for the same reason
+# `sqlcheck` is one. `unsafe_code` is forbidden in the compiler and a forbid
+# cannot be lifted by an `allow`; checking a program's postgres means calling
+# postgres's own parser, so the calls live behind this boundary and the
+# compiler links a library rather than opening a block.
+#
+# What crosses is a length, a small integer and bytes copied into a buffer the
+# caller owns: `pgcheck.c` walks every pointer, so nothing below dereferences
+# one.
+[lints.rust]
+absolute_paths_not_starting_with_crate = "deny"
+non_ascii_idents = "deny"
+unit_bindings = "deny"
+unused_unsafe = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
