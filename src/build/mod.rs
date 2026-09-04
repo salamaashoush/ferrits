@@ -233,6 +233,10 @@ pub struct Builder<'a> {
     /// whether it grows them, because the loop was split on a test that says
     /// they are already long enough. See `for_stmt`.
     no_grow: HashSet<SymbolId>,
+    /// The accesses a slice guard proved in range, in the fast copy of a loop
+    /// it split. Node ids rather than symbols, because what the guard proves is
+    /// `a[i]` for the loop's own variable and not every read of `a`.
+    no_check: HashSet<NodeId>,
     loops: Vec<LoopTargets>,
     labels: HashMap<String, LoopTargets>,
     pending_label: Option<String>,

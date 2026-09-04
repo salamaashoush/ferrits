@@ -107,7 +107,7 @@ impl<'a> Builder<'a> {
                 "this assignment target is not supported yet in the MIR builder",
             );
         };
-        if self.a.unchecked.contains(&m.node_id()) {
+        if self.proved_in_range(m.node_id()) {
             return Ok((base, idx, None));
         }
         let len = self.into_temp(RValue::Len(o), Ty::Num, Repr::Int);
