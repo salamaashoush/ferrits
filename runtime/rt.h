@@ -639,6 +639,39 @@ typedef enum TsPrim {
   TS_P_F16 = 12,
 } TsPrim;
 
+// One element either way, as the `number` an index would have answered.
+// `bytes.c` has both; `parallel.c` needs them because a parallel sort lifts
+// every width to a double for the same reason the sequential one does.
+double tsi_prim_load(const char *at, TsPrim p);
+void tsi_prim_store(char *at, TsPrim p, double v);
+// The order a typed array's `sort` puts its elements in, which is numeric
+// rather than the string order an ordinary array's uses. NaN sorts last and
+// -0 before +0, neither of which falls out of `<`.
+//
+// Two spellings of one order. The comparator is what `qsort` needs; the inline
+// pair below is what a sort written out uses, and a sort of doubles spends
+// most of its time in the indirect call the first one costs.
+static inline int tsi_num_order(double a, double b) {
+  if (a != a) return b != b ? 0 : 1;
+  if (b != b) return -1;
+  if (a < b) return -1;
+  if (a > b) return 1;
+  // Equal under `<` and `>`, so the only pair left that is not the same value
+  // is the two zeroes. `signbit` is what tells them apart, `-0.0 == 0.0`
+  // being true.
+  int sa = signbit(a) != 0, sb = signbit(b) != 0;
+  if (sa != sb) return sa ? -1 : 1;
+  return 0;
+}
+int tsi_cmp_num(const void *x, const void *y);
+
+// `a[0..n)` sorted with `tmp[0..n)` as scratch, the answer left in `a`.
+//
+// Bottom-up merge with runs of thirty-two built by insertion, and the
+// comparison inlined at every step. Stable, which costs nothing here and is
+// what `par_sort` wants of its leaves.
+void tsi_sort_f64(double *a, double *tmp, int64_t n);
+
 // One binary16 either way, which is the pair every width above gets from a
 // cast and this one cannot: `_Float16` is a C23 type the compiler may not
 // have, and `Math.f16round` already carries the fallback for the same reason.
