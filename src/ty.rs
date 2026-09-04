@@ -1418,6 +1418,16 @@ impl Ty {
         match (self, want) {
             (Ty::Null, w) => w.nullish().is_some_and(|n| n.null),
             (Ty::Undef, w) => w.nullish().is_some_and(|n| n.undef),
+            // A `Buffer` is a `Uint8Array`, which `compatible_inner` in the
+            // checker already says. Both relations are read, and the builder
+            // reads this one: `tagged_member_for` asks it which member of a
+            // union a value belongs under, and a `Buffer` that found none was
+            // handed through untagged. A sum keeps its tag in the low three
+            // bits, so that pointer read back as tag zero, the tag reserved
+            // for the values that are not there, and
+            // `const c: string | Uint8Array = Buffer.from("hello world")`
+            // answered 0 for `c.length` and leaked the buffer.
+            (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8)) => true,
             // A literal string is a `string`, and one of a set of them.
             // Nothing goes the other way: widening `string` back to a literal
             // would accept every string where one value was meant.
