@@ -24,10 +24,17 @@ const N = Number(process.argv[2] ?? "500");
 
 let made = 0;
 let sum = 0;
+let online = 0;
 
 function one(): void {
   const w = new Worker(new URL("./workers/echo.ts", import.meta.url), {
     workerData: new SharedArrayBuffer(8),
+  });
+  // A message of its own, posted from the worker thread before its body runs
+  // and freed by the delivery like any other, so a listener for it is a
+  // listener list and an allocation per turn.
+  w.on("online", () => {
+    online++;
   });
   w.on("message", (v: number) => {
     sum += v;
@@ -37,7 +44,7 @@ function one(): void {
   // thousand threads one after another rather than a thousand at once.
   w.on("exit", (_code: number) => {
     made++;
-    if (made === N) console.log("sum " + sum);
+    if (made === N) console.log("sum " + sum + " online " + online);
     else one();
   });
   w.postMessage(made);

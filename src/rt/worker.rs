@@ -26,6 +26,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_port_post", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_on_exit", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // `online`, which the worker posts through the same queue as a message
+    // just before its own body runs, so it cannot arrive after one.
+    rt("ts_worker_on_online", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `parentPort`, which is null on the main thread and is how a program asks
     // which end of the conversation it is on without a flag of its own.

@@ -1163,11 +1163,16 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ),
     ("util", &["TextDecoder", "TextEncoder"]),
     // `Worker` is the one with a constructor, and `MessagePort` is what
-    // `parentPort` answers rather than something a program makes. `MessageChannel`
-    // and `BroadcastChannel` are node's other two and are not here: neither has
-    // a surface behind it, so importing one is refused as a class this compiler
-    // has not built rather than as a name node does not export.
-    ("worker_threads", &["MessagePort", "Worker"]),
+    // `parentPort` answers rather than something a program makes.
+    // `MessageChannel` and `BroadcastChannel` are node's other two and have no
+    // surface behind them yet; they are here so that importing one is refused
+    // as a class this compiler has not built, which is true, rather than as a
+    // name `node:worker_threads` does not export, which is a claim about node
+    // and is false.
+    (
+        "worker_threads",
+        &["BroadcastChannel", "MessageChannel", "MessagePort", "Worker"],
+    ),
     ("wasi", &["WASI"]),
     ("ws", &["WebSocket", "WebSocketServer"]),
 ];

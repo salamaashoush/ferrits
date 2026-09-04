@@ -41,6 +41,16 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(ev) = crate::api::event::find(surface, &name, dom) else {
         return err(b.file, cx.span, format!("`{surface}` has no `{name}` event"));
     };
+    // Declared and not built. The checker has already said so, so reaching
+    // here is a lowering running on a program that did not type; saying it
+    // again beats emitting a call to the empty name.
+    if ev.set.is_empty() {
+        return err(
+            b.file,
+            cx.span,
+            format!("`{surface}`'s `{name}` event is declared and not built yet"),
+        );
+    }
     // The checker interned whatever records this listener takes, so the same
     // rule run here finds them rather than making a second shape with a
     // different id.

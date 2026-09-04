@@ -33,6 +33,8 @@
 typedef void (*TsWorkerEntry)(void);
 typedef struct TsWorker TsWorker;
 
+enum { TS_MSG_VALUE = 0, TS_MSG_EXIT = 1, TS_MSG_ONLINE = 2 };
+
 // One message, in the receiving loop's completion queue.
 //
 // `TsWork` first, so the pointer the queue hands back casts to this. `run` is
@@ -45,9 +47,11 @@ typedef struct TsMessage {
   // was in flight would otherwise be freed under the delivery.
   TsWorker *w;
   double value;
-  // Whether this is the message the worker sends once, as the last thing it
-  // does, whose value is then the exit code.
-  int32_t exit;
+  // Which of the three the worker sends. `TS_MSG_VALUE` is a `postMessage`;
+  // the other two are the bookends, sent once each by the thread itself, and
+  // they go through this queue rather than beside it so that `online` cannot
+  // arrive after the first message and `exit` cannot arrive before the last.
+  int32_t kind;
   struct TsMessage *qnext;
 } TsMessage;
 
@@ -97,6 +101,7 @@ struct TsWorker {
   TsQueue *parent;
   TsListener *on_message;
   TsListener *on_exit;
+  TsListener *on_online;
   TsPromise **terminating;
   int32_t nterminating, terminating_cap;
   int32_t exited;
@@ -128,6 +133,7 @@ static void worker_free(TsWorker *w) {
   if (w->data) ts_buffer_drop(w->data);
   tsi_listeners_free(&w->on_message);
   tsi_listeners_free(&w->on_exit);
+  tsi_listeners_free(&w->on_online);
   tsi_listeners_free(&w->port_on_message);
   free(w->terminating);
   pthread_mutex_destroy(&w->lock);
@@ -193,17 +199,22 @@ static void worker_exited(TsWorker *w, double code) {
   // captured the worker it is registered on is a cycle no count can break.
   tsi_listeners_free(&w->on_message);
   tsi_listeners_free(&w->on_exit);
+  tsi_listeners_free(&w->on_online);
 }
 
 static void deliver_to_parent(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
   TsWorker *w = m->w;
   double v = m->value;
-  int32_t exit = m->exit;
+  int32_t kind = m->kind;
   worker_dup(w);
   free_message(m);
-  if (exit) worker_exited(w, v);
-  else tsi_emit_num(&w->on_message, v);
+  switch (kind) {
+    case TS_MSG_EXIT: worker_exited(w, v); break;
+    // No value, so an empty emit: node's `online` listener takes none either.
+    case TS_MSG_ONLINE: tsi_emit0(&w->on_online); break;
+    default: tsi_emit_num(&w->on_message, v); break;
+  }
   worker_release(w);
 }
 
@@ -248,6 +259,12 @@ static void *worker_thread(void *arg) {
   }
 
   if (q && !__atomic_load_n(&w->stop, __ATOMIC_RELAXED)) {
+    // Before the body and after the queued messages are on this loop, which
+    // is the order node has: `online` says the thread is running its own code,
+    // and anything the parent sent before that is already waiting for it.
+    TsMessage *hello = message_new(w, 0, deliver_to_parent);
+    hello->kind = TS_MSG_ONLINE;
+    tsi_pool_post(w->parent, &hello->work);
     w->entry();
     while (!__atomic_load_n(&w->stop, __ATOMIC_RELAXED) && tsi_loop_alive()) tsi_loop_turn();
     // After the loop and not at the end of the body: the body registers
@@ -266,7 +283,7 @@ static void *worker_thread(void *arg) {
 
   TsQueue *parent = w->parent;
   TsMessage *m = message_new(w, code, deliver_to_parent);
-  m->exit = 1;
+  m->kind = TS_MSG_EXIT;
   self = NULL;
   // This thread's own reference, before the message goes: from the post on,
   // the parent may run the delivery and drop the last one, and `w` is then
@@ -349,6 +366,14 @@ void ts_port_post(void *p, double v) {
 void ts_worker_on_message(void *p, void *cb, double mode, const TsElemOps *ops) {
   (void)ops;
   tsi_listen(&((TsWorker *)p)->on_message, cb, (int32_t)mode);
+}
+
+// `online`, which the worker posts just before its own body runs. A listener
+// registered after that never fires, which is node's answer to the same
+// question and the one `on_exit` already gives.
+void ts_worker_on_online(void *p, void *cb, double mode, const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen(&((TsWorker *)p)->on_online, cb, (int32_t)mode);
 }
 
 void ts_worker_on_exit(void *p, void *cb, double mode, const TsElemOps *ops) {

@@ -45,6 +45,13 @@ pub struct Event {
     pub params: fn(&mut dyn Ret) -> Vec<Ty>,
     /// The helper that stores it: the emitter, the closure, and which of
     /// `on`, `once` and `off` the call was.
+    ///
+    /// Empty is this table's `Lower::Todo`: an event node's surface has and
+    /// this compiler does not store. It has to be a row rather than an absence
+    /// because the two refusals read differently and only one of them is true.
+    /// A name that is not here at all reads as "`Worker` has no `error`
+    /// event", which is a claim about node; a row with no helper reads as
+    /// declared and not built, which is a claim about this compiler.
     pub set: &'static str,
 }
 
@@ -107,10 +114,29 @@ events! {
     args "Worker.prototype" {
         message(Num) = "ts_worker_on_message";
         exit(Num) = "ts_worker_on_exit";
+        // The thread has reached its first statement. Node fires it when the
+        // worker begins executing JavaScript and so does this, from the worker
+        // thread just before its module body runs: it goes through the same
+        // queue every message does, so it cannot arrive after one.
+        online() = "ts_worker_on_online";
+        // The two that need a value crossing a port that is not a number, an
+        // `Error` being one. What a worker that throws does today is what node
+        // does with no `error` listener on it, which was read off node rather
+        // than assumed: the message goes to standard error and the process
+        // exits 1. `messageerror` is node's for a message that would not
+        // deserialise, and nothing here is serialised, so what it wants is
+        // not a mechanism but a decision about what a moved value that cannot
+        // be moved does.
+        error(Error) = "";
+        messageerror(Error) = "";
     }
 
     args "MessagePort.prototype" {
         message(Num) = "ts_port_on_message";
+        // `close` fires when the other end goes, which needs `port.close()`,
+        // and that is declared and not built too.
+        messageerror(Error) = "";
+        close() = "";
     }
 
     args "Interface.prototype" {
@@ -402,6 +428,11 @@ pub fn count() -> usize {
 pub fn check() -> Vec<String> {
     let mut out = Vec::new();
     for e in EVENTS {
+        // Declared and not built, which has no helper to hold against the
+        // runtime. See `Event::set`.
+        if e.set.is_empty() {
+            continue;
+        }
         let Some(rt) = crate::rt::find(e.set) else {
             out.push(format!(
                 "`{}` on `{}` stores through `{}`, which the runtime has no declaration for",

@@ -1384,6 +1384,19 @@ impl<'a> Infer<'a> {
             );
             return recv.clone();
         };
+        // An event node has and this compiler does not store. The row exists
+        // so that this reads as a gap here rather than as a claim that node's
+        // surface has no such event.
+        if ev.set.is_empty() {
+            self.err(
+                name_expr.span(),
+                format!(
+                    "`{}`'s `{name}` event is declared and not built yet",
+                    self.a.show(recv)
+                ),
+            );
+            return recv.clone();
+        }
         // The same context a member's `from` rule gets, because one of these
         // parameters is a record and a record is interned rather than named.
         let want = {

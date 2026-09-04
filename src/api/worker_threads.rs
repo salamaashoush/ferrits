@@ -110,7 +110,12 @@ members! {
         // have yet. `ref` and `unref` are whether a worker keeps its parent's
         // loop up, which it always does here; `stdin`, `stdout` and `stderr`
         // are the `stdio: true` option; `resourceLimits` and
-        // `performance` are a worker's own accounting.
+        // `performance` are a worker's own accounting; `threadName` is what
+        // `new Worker(..., { name })` gave it and there is no `name` option
+        // yet; `cpuUsage` is this thread's share of the process's, which is
+        // `pthread_getcpuclockid` and a record to put it in.
+        prop threadName() -> Str = Lower::Todo;
+        fn cpuUsage() -> _ = Lower::Todo;
         fn ref() -> Self = Lower::Todo;
         fn unref() -> Self = Lower::Todo;
         fn getHeapSnapshot() -> _ = Lower::Todo;
