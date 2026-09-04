@@ -548,6 +548,10 @@ macro_rules! t {
     ($r:expr, Worker) => { Ty::worker(Ty::Num, Ty::Num) };
     ($r:expr, ParScope) => { Ty::ParScope };
     ($r:expr, MessagePort) => { Ty::message_port(Ty::Num, Ty::Num) };
+    // What crosses this end of a port, which is the receiver's own and is why
+    // both ends carry the pair rather than taking two type arguments.
+    ($r:expr, Sends) => { crate::api::sends_of($r) };
+    ($r:expr, Sent) => { crate::api::sent_to($r) };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
@@ -1419,6 +1423,27 @@ fn prototype_surface(t: &Ty) -> Option<&'static str> {
         Ty::Fn(_) => Some("Function.prototype"),
         Ty::Bool | Ty::BoolLit(_) => Some("Boolean.prototype"),
         _ => surface_of(t),
+    }
+}
+
+/// What `postMessage` on this end of a port takes.
+///
+/// Both ends carry the pair, so a member's signature can read it: a
+/// signature is `(self.params)(recv)` and this is the receiver's own half.
+/// A receiver that is neither is a `number`, which is what a `postMessage`
+/// took before either end could say otherwise.
+pub fn sends_of(recv: &Ty) -> Ty {
+    match recv.inner() {
+        Ty::Worker(to, _) | Ty::MessagePort(to, _) => (**to).clone(),
+        _ => Ty::Num,
+    }
+}
+
+/// The other half: what this end's `message` listener is handed.
+pub fn sent_to(recv: &Ty) -> Ty {
+    match recv.inner() {
+        Ty::Worker(_, from) | Ty::MessagePort(_, from) => (**from).clone(),
+        _ => Ty::Num,
     }
 }
 

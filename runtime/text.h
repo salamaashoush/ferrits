@@ -81,6 +81,11 @@ static inline const char *tsi_bytes(TsString *s) {
 const char *tsi_cstr(TsString *s);
 void ts_str_dup(TsString *s);
 void ts_str_drop(TsString *s);
+// Hands a string to the threads: its count moves into the encoding's negative
+// half and every dup and drop of it from then on is atomic. One way only, and
+// sound for a string because a string here is immutable. `collections.c` has
+// it, beside the array walk that shares one element at a time.
+void ts_share_str(TsString *s);
 int32_t ts_str_eq(TsString *a, TsString *b);
 int32_t ts_str_cmp(TsString *a, TsString *b);
 int64_t tsi_clamp_index(double v, int64_t len);

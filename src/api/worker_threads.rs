@@ -15,12 +15,20 @@
 //! it, and a constant would have been wrong in exactly the file the feature
 //! exists for.
 //!
-//! **A message is a `number`.** Nothing counted crosses a port yet, which is
-//! what `NEXT-CONCURRENCY.md` has left rather than what it has: a value that
-//! would have to be moved rather than copied is a compile error naming its
-//! type, because the alternative to a divergence is stopping. What that buys
-//! is that the shape is proved without the sharing analysis being a
-//! prerequisite.
+//! **What crosses is in the type.** A member's signature is `(self.params)(recv)`,
+//! a function of its receiver and of nothing else, so `postMessage`'s parameter
+//! can only come from the type it is called on: `Ty::Worker` and
+//! `Ty::MessagePort` carry what this end sends and what its `message` listener
+//! is handed, and `src/infer/ports.rs` fills the pair from the annotation on
+//! that listener at each end.
+//!
+//! A `number` crosses as a word and a `string` crosses by being *shared*: it is
+//! immutable, so the second one node's structured clone would have made is one
+//! no program can tell from this, and `ts_share_str` moves its count into the
+//! encoding's negative half. An array or an object would have to be copied
+//! through a function the emitter does not write, so it is a compile error
+//! naming the annotation that asked for it: the alternative to a divergence is
+//! stopping.
 
 use super::*;
 
@@ -87,11 +95,12 @@ members! {
 
     // The parent's handle on a worker.
     "Worker.prototype" {
-        // A number, and every other type is refused where it is written. See
-        // the module comment: what else may cross a port is what
-        // `NEXT-CONCURRENCY.md` has left, and a copy of eight bytes is the
-        // whole of what is decided today.
-        fn postMessage(Num) -> Void = Lower::Rt("ts_worker_post", &[Recv, At(0)]);
+        // What this end sends, which the type carries: a member's signature is
+        // a function of its receiver, so the pair has to be in the type rather
+        // than in two type arguments `tsc --strict` would refuse.
+        // `src/infer/ports.rs` is what fills it, off the annotation on the
+        // `message` listener at each end.
+        fn postMessage(Sends) -> Void = Lower::Custom(crate::build::lower::worker::post);
         // Node's answers a promise carrying the exit code, and so does this:
         // 1 for a worker its parent stopped, which is what node reports for
         // the same call.
@@ -133,7 +142,7 @@ members! {
     // Node has two because it has two heaps; one struct with a listener list
     // at each end says the same thing and cannot get the pairing wrong.
     "MessagePort.prototype" {
-        fn postMessage(Num) -> Void = Lower::Rt("ts_port_post", &[Recv, At(0)]);
+        fn postMessage(Sends) -> Void = Lower::Custom(crate::build::lower::worker::post);
 
         fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);

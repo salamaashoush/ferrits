@@ -24,6 +24,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // differs only in which loop it posts to.
     rt("ts_worker_post", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_post", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The same two for a string, which is the one counted value that crosses.
+    // It is shared rather than copied: a string here is immutable, so what a
+    // structured clone would have made is a second one nothing can tell from
+    // this, and `ts_share_str` at the send is what makes every later count of
+    // it atomic.
+    rt("ts_worker_post_str", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_post_str", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_on_exit", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `online`, which the worker posts through the same queue as a message

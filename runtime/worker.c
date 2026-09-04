@@ -26,6 +26,7 @@
 #include "poll.h"
 #include "pool.h"
 #include "rt.h"
+#include "text.h"
 
 #include <pthread.h>
 #include <string.h>
@@ -33,7 +34,7 @@
 typedef void (*TsWorkerEntry)(void);
 typedef struct TsWorker TsWorker;
 
-enum { TS_MSG_VALUE = 0, TS_MSG_EXIT = 1, TS_MSG_ONLINE = 2 };
+enum { TS_MSG_VALUE = 0, TS_MSG_EXIT = 1, TS_MSG_ONLINE = 2, TS_MSG_STR = 3 };
 
 // One message, in the receiving loop's completion queue.
 //
@@ -47,6 +48,16 @@ typedef struct TsMessage {
   // was in flight would otherwise be freed under the delivery.
   TsWorker *w;
   double value;
+  // A string message, which is the one counted value that crosses a port.
+  //
+  // It is shared rather than copied, and that is sound because a string here
+  // is immutable: `ts_share_str` moves its count into the encoding's negative
+  // half, so every dup and drop of it from either thread is atomic, and what
+  // node's structured clone would have produced is a second string nothing
+  // can tell from this one. The message owns a reference and the delivery
+  // gives it back, the listener borrowing exactly as every other emit's
+  // pointer argument is borrowed.
+  void *str;
   // Which of the three the worker sends. `TS_MSG_VALUE` is a `postMessage`;
   // the other two are the bookends, sent once each by the thread itself, and
   // they go through this queue rather than beside it so that `online` cannot
@@ -167,6 +178,20 @@ static void free_message(TsMessage *m) {
   worker_release(w);
 }
 
+// The one value a delivery has to hand over and then let go of. Every emitter
+// here passes a pointer argument borrowed, so the reference the message took
+// is the message's to give back.
+static void emit_message(TsListener **head, TsMessage *m, int32_t kind, double v,
+                         void *str) {
+  if (kind == TS_MSG_STR) {
+    tsi_emit1(head, str);
+    ts_str_drop(str);
+    return;
+  }
+  (void)m;
+  tsi_emit_num(head, v);
+}
+
 // On the receiving thread, from the queue. The two ends run the same shape and
 // differ only in whose listener list they reach, which is why one function
 // would have had to ask which thread it was on.
@@ -183,9 +208,11 @@ static void deliver_to_child(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
   TsWorker *w = m->w;
   double v = m->value;
+  void *str = m->str;
+  int32_t kind = m->kind;
   worker_dup(w);
   free_message(m);
-  tsi_emit_num(&w->port_on_message, v);
+  emit_message(&w->port_on_message, NULL, kind, v, str);
   worker_release(w);
 }
 
@@ -213,6 +240,7 @@ static void deliver_to_parent(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
   TsWorker *w = m->w;
   double v = m->value;
+  void *str = m->str;
   int32_t kind = m->kind;
   worker_dup(w);
   free_message(m);
@@ -220,7 +248,7 @@ static void deliver_to_parent(TsWork *work) {
     case TS_MSG_EXIT: worker_exited(w, v); break;
     // No value, so an empty emit: node's `online` listener takes none either.
     case TS_MSG_ONLINE: tsi_emit0(&w->on_online); break;
-    default: tsi_emit_num(&w->on_message, v); break;
+    default: emit_message(&w->on_message, NULL, kind, v, str); break;
   }
   worker_release(w);
 }
@@ -346,10 +374,11 @@ void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data) {
 // Parent to worker. Where the thread has not reached its first statement the
 // message waits on the worker rather than being dropped, which is what makes
 // `new Worker(f); w.postMessage(1)` mean what it reads as.
-void ts_worker_post(void *p, double v) {
-  TsWorker *w = p;
-  if (w->exited) return;
-  TsMessage *m = message_new(w, v, deliver_to_child);
+// The two ways in, which differ only in what the message carries. A string is
+// shared before it is queued and the reference the message takes is atomic
+// from then on; sharing is one way and belongs here, at the send, because the
+// receiving thread cannot be the one to publish it.
+static void post_to_child(TsWorker *w, TsMessage *m) {
   pthread_mutex_lock(&w->lock);
   TsQueue *q = w->child;
   if (!q) {
@@ -363,11 +392,38 @@ void ts_worker_post(void *p, double v) {
   if (q) tsi_pool_post(q, &m->work);
 }
 
+void ts_worker_post(void *p, double v) {
+  TsWorker *w = p;
+  if (w->exited) return;
+  post_to_child(w, message_new(w, v, deliver_to_child));
+}
+
+void ts_worker_post_str(void *p, void *s) {
+  TsWorker *w = p;
+  if (w->exited) return;
+  ts_share_str(s);
+  ts_str_dup(s);
+  TsMessage *m = message_new(w, 0, deliver_to_child);
+  m->kind = TS_MSG_STR;
+  m->str = s;
+  post_to_child(w, m);
+}
+
 // Worker to parent. No handshake at all: the parent's queue was armed before
 // this thread existed.
 void ts_port_post(void *p, double v) {
   TsWorker *w = p;
   tsi_pool_post(w->parent, &message_new(w, v, deliver_to_parent)->work);
+}
+
+void ts_port_post_str(void *p, void *s) {
+  TsWorker *w = p;
+  ts_share_str(s);
+  ts_str_dup(s);
+  TsMessage *m = message_new(w, 0, deliver_to_parent);
+  m->kind = TS_MSG_STR;
+  m->str = s;
+  tsi_pool_post(w->parent, &m->work);
 }
 
 void ts_worker_on_message(void *p, void *cb, double mode, const TsElemOps *ops) {
