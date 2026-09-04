@@ -3086,14 +3086,21 @@ impl<'a> Infer<'a> {
     /// only place the pair is looked up, so a module that grows a type gets
     /// this for free and one that does not is an error naming the pair.
     fn qualified_builtin(&mut self, ns: &IdentifierReference<'a>, name: &str) -> Option<Ty> {
+        let module = self.builtin_namespace(ns)?;
+        crate::api::builtin_type(&module, name)
+    }
+
+    /// The module a namespace names, where it names a builtin one.
+    ///
+    /// `import net from "node:net"` and `import * as net from "node:net"` both
+    /// land here: a builtin has no default export, so the first is CommonJS
+    /// interop naming the module itself and both bind a namespace.
+    fn builtin_namespace(&mut self, ns: &IdentifierReference<'a>) -> Option<String> {
         let sym = self.sym_of(ns)?;
-        // `import net from "node:net"` and `import * as net from "node:net"`
-        // both land here: a builtin has no default export, so the first is
-        // CommonJS interop naming the module itself and both bind a namespace.
-        let Some(Dep::Builtin(module)) = self.a.namespaces.get(&sym).cloned() else {
-            return None;
-        };
-        crate::api::builtin_type(module, name)
+        match self.a.namespaces.get(&sym).cloned() {
+            Some(Dep::Builtin(module)) => Some(module.to_string()),
+            _ => None,
+        }
     }
 
     pub(super) fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
@@ -4046,6 +4053,26 @@ impl<'a> Infer<'a> {
                     };
                     if let Some(t) = self.qualified_builtin(ns, &q.right.name) {
                         return t;
+                    }
+                    // A builtin whose surface is a bare name is the same type
+                    // written either way, and a type that carries another type
+                    // has no row in `ty::BUILTINS` for the qualified lookup
+                    // above to find: `dc.Channel<Msg>` and
+                    // `wt.MessagePort` were refused as "names no module this
+                    // file imported as a namespace" while the bare spelling of
+                    // each resolved. The program's own declaration wins where
+                    // it has one, which is what keeps this from claiming a
+                    // name it does not own.
+                    if self.builtin_namespace(ns).is_some()
+                        && !self.knows_type(q.right.name.as_str(), self.file)
+                    {
+                        let here = self.file;
+                        return self.type_ref(
+                            r.span,
+                            r.type_arguments.as_deref(),
+                            q.right.name.as_str(),
+                            here,
+                        );
                     }
                     let Some(f) = self.namespace_file(ns) else {
                         self.err(

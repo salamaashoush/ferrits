@@ -130,6 +130,15 @@ console.log("now:", watched.hasSubscribers);
 // did not, and the optional was laid out as a box holding a double while the
 // channel went in as a pointer.
 const spare: Channel<Msg> | null = dc.channel<Msg>("example.spare");
+// The same type written through the namespace, which is how a program that
+// imports the module as one writes it. A type carrying another type has no row
+// in `ty::BUILTINS`, which is the only place the qualified lookup used to
+// look, so `dc.Channel<Msg>` read as "names no module this file imported as a
+// namespace" while the bare spelling above resolved.
+const qualified: dc.Channel<Msg> | null = spare;
+console.log("qualified:", qualified === null ? "none" : "some");
+const qualifiedPhases: dc.TracingChannel<Msg> | null = watched;
+console.log("qualified tracing:", qualifiedPhases === null ? "none" : qualifiedPhases.hasSubscribers);
 console.log("nullable channel:", spare === null ? "none" : "some");
 if (spare !== null) console.log("published:", spare.publish({ id: 11, what: "spare" }));
 export {};
