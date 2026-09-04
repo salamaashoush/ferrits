@@ -121,6 +121,18 @@ console.log("shared " + widths + " " + words.join(",") + " " + mark);
 
 const left = new Float64Array(N);
 const right = new Float64Array(N);
+const jumbled = new Float64Array(N);
+for (let i = 0; i < N; i++) jumbled[i] = (i * 7919) % N;
+const inOrder = jumbled.sort();
+console.log("sort " + inOrder[0] + " " + inOrder[1] + " " + inOrder[N - 1] + " " + (inOrder === jumbled));
+
+const tiny = new Float64Array(64);
+for (let i = 0; i < 64; i++) tiny[i] = i;
+let tinySum = 0;
+for (let i = 0; i < 64; i++) tinySum += tiny[i]!;
+console.log("split " + tinySum);
+console.log("whole " + tinySum);
+
 const shouted = words.map((w) => w.toUpperCase() + "!");
 console.log("shout " + shouted.length + " " + shouted[0] + " " + shouted[3]);
 console.log("same " + words.map((w) => w).join(","));

@@ -39,6 +39,7 @@ import {
   parAll,
   parFindIndex,
   parFilter,
+  parSort,
   join,
   scope,
 } from "tsllvm:parallel";
@@ -199,6 +200,10 @@ for (let t = 0; t < TURNS; t++) {
   // body that answers its own input is the fourth, which takes a reference to
   // a shared value and gives it back on another thread.
   sink += parMap(words, (w) => w + "!").length;
+  // A sort, whose two scratch buffers are allocations the program never sees,
+  // and a call whose minimum keeps it on this thread.
+  sink += parSort(src)[0]!;
+  sink += parReduce(src, 0, (a, b) => a + b, { minLen: 1000000 });
   sink += parMap(words, (w) => w)[0]!.length;
 
   parFor(0, N, (i) => {

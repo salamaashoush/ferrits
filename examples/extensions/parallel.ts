@@ -31,6 +31,7 @@ import {
   parAll,
   parFindIndex,
   parFilter,
+  parSort,
   join,
   scope,
   width,
@@ -153,6 +154,25 @@ parFor(0, N, (i) => {
 let widths = 0;
 for (let i = 0; i < N; i++) widths += lens[i]!;
 console.log("shared " + widths + " " + words.join(",") + " " + mark);
+
+// A sort, which is rayon's `par_sort` and is the one member here whose answer
+// does not depend on the pool's width at all: a sort has one answer. It is a
+// merge sort whose halves are a `join` and whose merges are themselves split,
+// because the merge at the top of the tree touches every element and doing it
+// on one thread is what a plain parallel merge sort is bounded by.
+const jumbled = new Float64Array(N);
+for (let i = 0; i < N; i++) jumbled[i] = (i * 7919) % N;
+const inOrder = parSort(jumbled);
+console.log("sort " + inOrder[0] + " " + inOrder[1] + " " + inOrder[N - 1] + " " + (inOrder === jumbled));
+
+// The smallest slice worth making, which the call may say and the pool has a
+// default for. A body costing a microsecond an element wants a smaller one; a
+// body costing a nanosecond wants a larger, and one large enough keeps the
+// call on the thread that made it.
+const tiny = new Float64Array(64);
+for (let i = 0; i < 64; i++) tiny[i] = i;
+console.log("split " + parReduce(tiny, 0, (a, b) => a + b, { minLen: 8 }));
+console.log("whole " + parReduce(tiny, 0, (a, b) => a + b, { minLen: 1000000 }));
 
 // A map over an array whose elements are counted, which is the other half of
 // what the encoding's negative half unlocked: `parFor` could *read* a shared
