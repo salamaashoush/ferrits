@@ -210,6 +210,9 @@ pub fn template<'a>(
     // cursors. A pool-wide cache would have handed both the same one and the
     // second would have walked the first's rows.
     let helper = if pool { "ts_pg_query" } else { "ts_pg_prepare_cached" };
+    // Read again at the end of the walk, so the connection outlives the
+    // statement the runtime handed back out of its own cache.
+    let conn_held = conn.clone();
     let stmt = b.rt_call(helper, vec![conn, text], stmt_ty.clone(), Repr::F64);
     let stmt = b.into_temp(stmt, stmt_ty, Repr::F64);
     // A query was the one shape whose prediction nothing held, because its
@@ -258,6 +261,22 @@ pub fn template<'a>(
     b.terminate(Term::Goto(head));
 
     b.start(done);
+    // The connection, still wanted here, and this line is what says so.
+    //
+    // A cached statement's count is persistent and it does not count the
+    // connection that prepared it, which is what breaks the ownership cycle
+    // and is written down in `runtime/pg.c`. The consequence is that nothing
+    // in the emitted code holds the connection across the query: liveness put
+    // its release straight after `ts_pg_query`, because that call was its last
+    // read, and every `ts_pg_bind_*`, `ts_pg_execute` and `ts_pg_step` after
+    // it reached through the statement into a freed socket. Any program whose
+    // last use of a connection is a query, which is most scripts, was a
+    // use-after-free; `hello.ts` was not, only because it goes on to use `db`.
+    //
+    // `done` post-dominates the walk, so a read here keeps the connection live
+    // through the whole of it, and Perceus makes it a move rather than a
+    // count. It emits nothing.
+    b.emit(StmtKind::Eval(RValue::Use(conn_held)));
     Ok((RValue::Use(rows), rows_ty, Repr::F64))
 }
 
