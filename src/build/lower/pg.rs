@@ -147,21 +147,9 @@ pub fn prepare<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let rv = b.rt_call(helper, vec![recv, sql], ty.clone(), Repr::F64);
 
     let Ty::PgStatement(row) = ty.inner() else { return Ok((rv, ty, Repr::F64)) };
-    let Ty::Shape(shape) = row.inner() else { return Ok((rv, ty, Repr::F64)) };
-    let names = b.a.shapes.get(*shape as usize).map(|s| s.keys.clone()).unwrap_or_default();
-    if names.is_empty() {
-        return Ok((rv, ty, Repr::F64));
-    }
+    let row = (**row).clone();
     let stmt = b.into_temp(rv, ty.clone(), Repr::F64);
-    let items: Vec<Operand> =
-        names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
-    let list = b.into_temp(
-        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
-        Ty::Array(Box::new(Ty::Str)),
-        Repr::F64,
-    );
-    let pin = b.rt_call("ts_pg_pin_columns", vec![stmt.clone(), list], Ty::Void, Repr::Int);
-    b.emit(StmtKind::Eval(pin));
+    pin_columns(b, &stmt, &row)?;
     Ok((RValue::Use(stmt), ty, Repr::F64))
 }
 
@@ -224,6 +212,12 @@ pub fn template<'a>(
     let helper = if pool { "ts_pg_query" } else { "ts_pg_prepare_cached" };
     let stmt = b.rt_call(helper, vec![conn, text], stmt_ty.clone(), Repr::F64);
     let stmt = b.into_temp(stmt, stmt_ty, Repr::F64);
+    // A query was the one shape whose prediction nothing held, because its
+    // statement is prepared inside the runtime's own cache rather than at a
+    // `prepare` the program wrote. It matters more here than there now that
+    // the binder answers a `SELECT *`: the names come from a `CREATE TABLE`
+    // in the source and the row is read positionally.
+    pin_columns(b, &stmt, &row)?;
 
     let reset = b.rt_call("ts_pg_bind_reset", vec![stmt.clone()], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(reset));
@@ -854,6 +848,19 @@ fn execute<'a>(b: &mut Builder<'a>, stmt: &Operand, span: Span) -> R<()> {
 /// what it takes; the shape it lands in is `read_cell` with the branch folded
 /// away, exactly as `lower::sqlite::read_narrow` is.
 fn read_field<'a>(b: &mut Builder<'a>, stmt: &Operand, at: Operand, want: &Ty) -> R<Operand> {
+    let narrow = reader_of(want);
+    // A column the binder narrowed and the schema declared `NOT NULL` is one
+    // load and nothing else: no `ts_pg_col_is_null`, no `ts_pg_col_kind`, and
+    // no box under the value. That is the whole of what reading the schema
+    // while compiling buys a row, and it is why this branch is first.
+    if let Some((helper, ty)) = narrow.clone() {
+        if want.nullish().is_none() {
+            let repr = if ty == Ty::Bool { Repr::Int } else { Repr::F64 };
+            let rv = b.rt_call(helper, vec![stmt.clone(), at], ty.clone(), repr);
+            let (rv, _, _) = b.convert(rv, ty, repr, want, Repr::F64);
+            return Ok(b.into_temp(rv, want.clone(), Repr::F64));
+        }
+    }
     let out = b.temp(want.clone(), Repr::F64);
     let join = b.fresh();
     let null =
@@ -868,7 +875,89 @@ fn read_field<'a>(b: &mut Builder<'a>, stmt: &Operand, at: Operand, want: &Ty) -
     b.emit(StmtKind::Assign(Place::Local(out), rv));
     b.terminate(Term::Goto(join));
     b.start(present);
+    // The same read, past the `null` the column may still hold.
+    if let Some((helper, ty)) = narrow {
+        let repr = if ty == Ty::Bool { Repr::Int } else { Repr::F64 };
+        let rv = b.rt_call(helper, vec![stmt.clone(), at], ty.clone(), repr);
+        let (rv, _, _) = b.convert(rv, ty, repr, want, Repr::F64);
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join));
+        b.start(join);
+        return Ok(Operand::Copy(Place::Local(out)));
+    }
     read_cell(b, stmt, at, want, out, join)
+}
+
+/// Which of the four readers a column takes, where the binder narrowed it.
+///
+/// From the field's own type, with no side table and no interning key, because
+/// for postgres the type settles it: `ts_pg_col_num` switches on what postgres
+/// declared and reads an `int4` and a `float8` correctly either way. sqlite
+/// needed the reader folded into the layout's key for exactly the case this
+/// does not have, a `STRICT INTEGER` and a `STRICT REAL` both being `number`
+/// and wanting different calls.
+///
+/// `None` is the five-member cell, which is what a column this could not
+/// narrow keeps.
+fn reader_of(want: &Ty) -> Option<(&'static str, Ty)> {
+    match want.inner() {
+        Ty::Num => Some(("ts_pg_col_num", Ty::Num)),
+        Ty::Bool => Some(("ts_pg_col_bool", Ty::Bool)),
+        Ty::Str => Some(("ts_pg_col_text", Ty::Str)),
+        Ty::TypedArray(crate::ty::Prim::U8) => {
+            Some(("ts_pg_col_bytes", Ty::TypedArray(crate::ty::Prim::U8)))
+        }
+        _ => None,
+    }
+}
+
+/// The tag `ts_pg_col_kind` answers for a narrowed column, which is what the
+/// pin holds postgres to. Zero asks nothing.
+fn kind_tag(want: &Ty) -> i64 {
+    match want.inner() {
+        Ty::Num => 1,
+        Ty::Bool => 2,
+        Ty::TypedArray(crate::ty::Prim::U8) => 3,
+        Ty::Str => 4,
+        _ => 0,
+    }
+}
+
+/// What the compiler predicted about a statement, held against what postgres
+/// described.
+///
+/// Both halves of it. The names, because every read after this is positional
+/// and a column list read wrongly would answer one column's value under
+/// another's name; and the types, because a narrowed read is a load at a width
+/// this compiler chose out of a `CREATE TABLE` in the program's own source,
+/// which is a claim about a database the program did not make. `runtime/pg.c`
+/// does it once per statement however many times this is reached.
+fn pin_columns<'a>(b: &mut Builder<'a>, stmt: &Operand, row: &Ty) -> R<()> {
+    let Ty::Shape(shape) = row.inner() else { return Ok(()) };
+    let Some(sh) = b.a.shapes.get(*shape as usize).cloned() else { return Ok(()) };
+    if sh.keys.is_empty() {
+        return Ok(());
+    }
+    let mut names = Vec::with_capacity(sh.keys.len());
+    let mut kinds = Vec::with_capacity(sh.keys.len());
+    for name in &sh.keys {
+        names.push(Operand::Const(Const::Str(b.intern(name))));
+        let tag = sh.fields.iter().find(|f| &f.name == name).map_or(0, |f| kind_tag(&f.ty));
+        kinds.push(Operand::Const(Const::F64((tag as f64).to_bits())));
+    }
+    let names = b.into_temp(
+        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: names },
+        Ty::Array(Box::new(Ty::Str)),
+        Repr::F64,
+    );
+    let kinds = b.into_temp(
+        RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items: kinds },
+        Ty::Array(Box::new(Ty::Num)),
+        Repr::F64,
+    );
+    let pin = b.rt_call("ts_pg_pin_columns", vec![stmt.clone(), names, kinds], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(pin));
+    Ok(())
 }
 
 /// The union a column of an unreadable statement holds, by the kind postgres

@@ -198,6 +198,10 @@ struct TsPgStatement {
   // cached statement does not count its connection, and the connection
   // finalises what it cached when it goes.
   int32_t cached;
+  // Whether the compiler's prediction has already been held against what
+  // postgres described. A template's statement is prepared once and queried
+  // forever, so the pin the emitted code runs every time is a compare.
+  int32_t pinned;
   double affected;
   // What the next execute will bind.
   unsigned char *pbuf;
@@ -226,6 +230,7 @@ static TsPgStatement *prepare_on(TsPgConn *c, TsString *sql);
 static TsPgConn *pg_connect(TsString *url);
 static void give_back(TsPgConn *c);
 static void drain_quiet(TsPgConn *c);
+static int32_t ts_pg_col_type(TsPgStatement *s, int at);
 
 [[noreturn, gnu::format(printf, 1, 2)]] static void failf(const char *fmt, ...) {
   char msg[512];
@@ -1867,14 +1872,38 @@ TsString *ts_pg_column_name(void *p, double i) {
 // The prediction held against the server's own, once per statement rather than
 // once per row. Every read after it is positional, so a column list this
 // compiler read wrongly would answer one column's value under another's name.
-void ts_pg_pin_columns(void *p, TsArray *names) {
+//
+// The types are held too, and that is what makes a narrowed column sound. What
+// the compiler read is the program's own `CREATE TABLE`, which is a claim
+// about a database it did not make; if the table in front of the program has
+// drifted, a `float8` read out of a `text` column is bytes read as a double
+// and no error at all. Held here, it is a refusal naming the column. A zero
+// asks nothing, which is every column this could not narrow.
+//
+// Once per statement rather than once per query. A template's statement is
+// prepared once for the whole program and used forever after, so the emitted
+// pin runs on every query and is a load and a compare after the first.
+void ts_pg_pin_columns(void *p, TsArray *names, TsArray *kinds) {
   TsPgStatement *s = p;
+  if (s->pinned) return;
+  s->pinned = 1;
   if ((int64_t)s->ncols != names->len)
     fail("the statement answers a different number of columns than its text said");
   TsString **want = (TsString **)(void *)names->data;
   for (int i = 0; i < s->ncols; i++) {
     if (strcmp(s->cname[i], ts_str_flatten(want[i])) != 0)
       fail("the statement names a column its text did not");
+  }
+  if (kinds->len != names->len) return;
+  const double *tag = (const double *)(const void *)kinds->data;
+  for (int i = 0; i < s->ncols; i++) {
+    int wanted = (int)tag[i];
+    if (!wanted) continue;
+    if (wanted != ts_pg_col_type(s, i))
+      failf("the schema this was compiled against says `%s` holds something postgres does "
+            "not: the table in front of this program is not the one its `CREATE TABLE` "
+            "describes",
+            s->cname[i]);
   }
 }
 
@@ -1987,6 +2016,28 @@ TsArray *ts_pg_col_bytes(void *p, double i) {
 // What a column is, for the row a statement whose text this could not read
 // answers: the same five shapes `node:sqlite` names, decided by the type
 // postgres declared rather than by the value.
+// Which of the four readers a column takes, from the type postgres declared
+// for it rather than from the bytes of any row. `ts_pg_col_kind` is the same
+// question asked of the current row, where a null answers before the type
+// does; `ts_pg_pin_columns` asks it of the statement.
+static int32_t ts_pg_col_type(TsPgStatement *s, int at) {
+  switch (s->ctype[at]) {
+    case OID_INT2:
+    case OID_INT4:
+    case OID_INT8:
+    case OID_OID:
+    case OID_FLOAT4:
+    case OID_FLOAT8:
+      return 1;                                     // number
+    case OID_BOOL:
+      return 2;                                     // boolean
+    case OID_BYTEA:
+      return 3;                                     // bytes
+    default:
+      return 4;                                     // string
+  }
+}
+
 int32_t ts_pg_col_kind(void *p, double i) {
   TsPgStatement *s = p;
   int at = (int)i;

@@ -115,7 +115,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // What the compiler predicted the result columns are, held against what
     // postgres said once per `prepare`, for the reason
     // `ts_sqlite_pin_columns` exists: every read after it is positional.
-    rt("ts_pg_pin_columns", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_pg_pin_columns", "void", &["ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_pg_column_count", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_pg_column_name", "ptr", &["ptr", "double"], Flag::NONE),
 

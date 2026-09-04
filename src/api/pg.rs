@@ -34,6 +34,12 @@ pub fn output_members() -> Vec<Ty> {
 
 /// The row a statement answers, given the column list its text carries.
 pub fn row_of(r: &mut dyn Ret, sql: Option<&str>) -> Ty {
+    // What the binder resolved, where it could: names for a `SELECT *` and a
+    // join, and a cell of one member rather than five for every column whose
+    // type the program's own schema declared.
+    if let Some(row) = r.pg_row() {
+        return row;
+    }
     let cell = r.intern_sum(output_members());
     let Some(names) = sql.and_then(crate::api::sqlite::result_columns) else {
         return Ty::Dict(Box::new(cell));

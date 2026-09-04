@@ -138,6 +138,10 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         let (file, at) = self.at?;
         self.inf.sql_row_ty(file, at)
     }
+    fn pg_row(&mut self) -> Option<Ty> {
+        let (file, at) = self.at?;
+        self.inf.pg_row_ty(file, at)
+    }
 }
 use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON, UNDEFINED_JSON};
 

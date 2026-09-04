@@ -26,13 +26,25 @@
 use oxc_ast_visit::{walk, Visit};
 
 use super::*;
+use super::pgbind;
 
 /// A statement a program wrote out on a postgres connection.
 struct PgCall {
     file: FileId,
+    /// `exec`, whose text builds the catalogue, or `prepare`, whose text is
+    /// resolved against it.
+    member: String,
     text: String,
+    /// Whether it was written inside a `try`, which takes a `CREATE TABLE` out
+    /// of the catalogue for the reason `IF NOT EXISTS` is out of it: both are
+    /// how a program says the table may already be there and may not be the
+    /// one this line describes. The statement is still parsed; only what it
+    /// claims about the schema is dropped.
+    guarded: bool,
     /// The argument it was written in, for the position postgres points at.
     at: Span,
+    /// The call itself, which is what the row is filed under.
+    call: Span,
 }
 
 /// Every `SQL` a file opens, every connection one of them handed out, and
@@ -102,12 +114,19 @@ impl<'a> Infer<'a> {
                 sem: &unit.semantic,
                 direct,
                 namespaces,
+                guarded: 0,
                 out: &mut found,
             };
             for st in &unit.program.body {
                 w.visit_statement(st);
             }
         }
+        // Every statement parsed once, the syntax reported as it goes, and
+        // every `CREATE TABLE` applied. The catalogue has to be whole before
+        // the first `prepare` is resolved, for the reason `check_sql` runs
+        // before the typecheck: the `exec` that makes a table is regularly in
+        // another file, or below the query in the same one.
+        let mut prepares = Vec::new();
         for c in std::mem::take(&mut found.calls) {
             // One part: the whole statement, wherever the argument's own
             // source says it is. A string with an escape in it is shorter
@@ -119,7 +138,44 @@ impl<'a> Infer<'a> {
                 Some(off) => vec![(0usize, c.at.start + u32::try_from(off).unwrap_or(0))],
                 None => Vec::new(),
             };
-            self.pg_syntax(c.file, &c.text, c.at, &parts);
+            let Some(tree) = self.pg_parse(c.file, &c.text, c.at, &parts) else { continue };
+            match c.member.as_str() {
+                "exec" if !c.guarded => self.pg_catalog.apply(&tree),
+                "exec" => {}
+                _ => prepares.push((c, parts, tree)),
+            }
+        }
+        if self.pg_catalog.is_empty() {
+            return;
+        }
+        for (c, parts, tree) in prepares {
+            let cols = self.pg_resolve(c.file, &tree, c.at, &parts);
+            if let Some(cols) = cols {
+                self.a.pg_rows.insert((c.file, c.call.start), cols);
+            }
+        }
+    }
+
+    /// The statement resolved against the catalogue, and what the binder
+    /// refused reported where the tree points.
+    pub(super) fn pg_resolve(
+        &mut self,
+        file: FileId,
+        tree: &serde_json::Value,
+        at: Span,
+        parts: &[(usize, u32)],
+    ) -> Option<Vec<pgbind::PgColumn>> {
+        match pgbind::resolve(&self.pg_catalog, tree) {
+            pgbind::Resolved::Columns(cols) => Some(cols),
+            pgbind::Resolved::Error { message, at: byte } => {
+                let span = self.pg_span(file, byte, parts).unwrap_or(at);
+                let was = self.file;
+                self.file = file;
+                self.err(span, format!("postgres: {message}"));
+                self.file = was;
+                None
+            }
+            pgbind::Resolved::Unknown => None,
         }
     }
 
@@ -133,17 +189,85 @@ impl<'a> Infer<'a> {
     /// program's text: `${x}` is `$1` and `${sql(o)}` is a column list, so
     /// what maps is each quasi on its own. A statement written out is one
     /// part covering the whole of it.
-    pub(super) fn pg_syntax(&mut self, file: FileId, sql: &str, at: Span, parts: &[(usize, u32)]) {
+    pub(super) fn pg_parse(
+        &mut self,
+        file: FileId,
+        sql: &str,
+        at: Span,
+        parts: &[(usize, u32)],
+    ) -> Option<serde_json::Value> {
         if self.pg.is_none() {
             self.pg = Some(pgcheck::Parser::open());
         }
-        let Some(Some(p)) = self.pg.as_mut() else { return };
-        let Err(e) = p.parse(sql) else { return };
-        let span = self.pg_span(file, sql, e.cursor, parts).unwrap_or(at);
-        let was = self.file;
-        self.file = file;
-        self.err(span, format!("postgres: {}", e.message));
-        self.file = was;
+        let Some(Some(p)) = self.pg.as_mut() else { return None };
+        let tree = match p.parse(sql) {
+            Ok(t) => t,
+            Err(e) => {
+                // Postgres counts characters and one-based; everything below
+                // this line counts bytes and from zero.
+                let byte = sql
+                    .char_indices()
+                    .nth(e.cursor.saturating_sub(1))
+                    .map_or(sql.len(), |(i, _)| i);
+                let span = e
+                    .cursor
+                    .checked_sub(1)
+                    .and_then(|_| self.pg_span(file, byte, parts))
+                    .unwrap_or(at);
+                let was = self.file;
+                self.file = file;
+                self.err(span, format!("postgres: {}", e.message));
+                self.file = was;
+                return None;
+            }
+        };
+        serde_json::from_str(&tree).ok()
+    }
+
+    /// The row a resolved statement answers, laid out.
+    ///
+    /// A column the binder could not narrow keeps the five-member cell, which
+    /// is what every column had before, so a row is narrowed one column at a
+    /// time rather than all or nothing.
+    pub(super) fn pg_row_of(&mut self, cols: &[pgbind::PgColumn]) -> Option<Ty> {
+        if cols.is_empty() {
+            return None;
+        }
+        // Two columns under one name is a shape that cannot hold both, and it
+        // is what `SELECT * FROM t JOIN s` is where both have an `id`. Node's
+        // record holds the last of them under the one key, so node's record is
+        // what this answers: a layout would have to invent which.
+        if (1..cols.len()).any(|i| cols[..i].iter().any(|c| c.name == cols[i].name)) {
+            return None;
+        }
+        let cell = Ty::Sum(self.intern_sum(crate::api::pg::output_members()));
+        let fields = cols
+            .iter()
+            .map(|c| {
+                let ty = match c.cell {
+                    pgbind::PgCell::Any => cell.clone(),
+                    pgbind::PgCell::Num => Ty::Num,
+                    pgbind::PgCell::Bool => Ty::Bool,
+                    pgbind::PgCell::Str => Ty::Str,
+                    pgbind::PgCell::Bytes => Ty::TypedArray(crate::ty::Prim::U8),
+                };
+                // `Any` already holds `null`, so only a narrowed column has a
+                // choice to make about it.
+                let ty = if c.nullable && c.cell != pgbind::PgCell::Any {
+                    ty.opt_with(Nullish::NULL)
+                } else {
+                    ty
+                };
+                Field { name: c.name.clone(), ty, repr: Repr::F64 }
+            })
+            .collect();
+        Some(Ty::Shape(self.intern_row(fields)))
+    }
+
+    /// The row the binder resolved for the `prepare` written at this call.
+    pub(super) fn pg_row_ty(&mut self, file: FileId, at: Span) -> Option<Ty> {
+        let cols = self.a.pg_rows.get(&(file, at.start))?.clone();
+        self.pg_row_of(&cols)
     }
 
     /// Where in the source postgres's cursor points.
@@ -158,28 +282,20 @@ impl<'a> Infer<'a> {
     /// escape in it is shorter cooked than written, so the offset inside it
     /// would be wrong by however many characters the escape saved, and the
     /// test is that the source really does say what the statement says there.
-    fn pg_span(
-        &self,
-        file: FileId,
-        sql: &str,
-        cursor: usize,
-        parts: &[(usize, u32)],
-    ) -> Option<Span> {
-        let byte = sql.char_indices().nth(cursor.checked_sub(1)?).map(|(i, _)| i)?;
-        // The last part that begins at or before the character, which is the
-        // piece of source that holds it.
+    fn pg_span(&self, file: FileId, byte: usize, parts: &[(usize, u32)]) -> Option<Span> {
+        // The last part that begins at or before the byte, which is the piece
+        // of source that holds it.
         let (from, source_at) = *parts.iter().rev().find(|(o, _)| *o <= byte)?;
         let source = self.graph.unit(file).source;
         let start = source_at as usize + (byte - from);
-        // What the statement says from here, up to the end of the word.
-        let word = sql.get(byte..)?;
-        let len = word
+        // The word the source says is there, which is also the check that the
+        // mapping holds: a quasi with an escape in it is shorter cooked than
+        // written, and there the whole statement is what the reader is shown.
+        let rest = source.get(start..)?;
+        let len = rest
             .find(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '$' && ch != '*')
-            .unwrap_or(word.len())
+            .unwrap_or(rest.len())
             .max(1);
-        if source.get(start..start + len) != word.get(..len) {
-            return None;
-        }
         Some(Span::new(u32::try_from(start).ok()?, u32::try_from(start + len).ok()?))
     }
 }
@@ -192,6 +308,8 @@ struct PgWalk<'x, 'a> {
     /// What this file imported `SQL` as, and what it imported the module as.
     direct: Vec<String>,
     namespaces: Vec<String>,
+    /// How many `try` blocks this is inside.
+    guarded: u32,
     out: &'x mut PgFound,
 }
 
@@ -208,6 +326,16 @@ impl<'a> PgWalk<'_, 'a> {
 }
 
 impl<'a> Visit<'a> for PgWalk<'_, 'a> {
+    /// `try { db.exec("CREATE TABLE t (...)") } catch {}` is a program saying
+    /// the table may already exist, and one that already exists is one this
+    /// line does not describe. It is `IF NOT EXISTS` written the other way,
+    /// and a schema this compiler reads wrongly is worse than none.
+    fn visit_try_statement(&mut self, t: &TryStatement<'a>) {
+        self.guarded += 1;
+        walk::walk_try_statement(self, t);
+        self.guarded -= 1;
+    }
+
     fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
         if let (Some(init), BindingPattern::BindingIdentifier(name)) = (&d.init, &d.id) {
             let holds = match init.without_parentheses() {
@@ -241,7 +369,14 @@ impl<'a> Visit<'a> for PgWalk<'_, 'a> {
                 if known && matches!(m.property.name.as_str(), "exec" | "prepare") {
                     let arg = c.arguments.first().and_then(|a| a.as_expression());
                     if let Some((text, at)) = arg.and_then(written_pg) {
-                        self.out.calls.push(PgCall { file: self.file, text, at });
+                        self.out.calls.push(PgCall {
+                            file: self.file,
+                            member: m.property.name.as_str().to_string(),
+                            text,
+                            guarded: self.guarded > 0,
+                            at,
+                            call: c.span,
+                        });
                     }
                 }
             }

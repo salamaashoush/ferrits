@@ -272,6 +272,14 @@ pub trait Ret {
     /// was not written out, and each of those is answered by the token walk
     /// below exactly as it was before.
     fn sql_row(&mut self) -> Option<Ty>;
+    /// The same question for postgres, whose answer comes from a different
+    /// place: sqlite *prepared* the statement, so what it says is a database's
+    /// own; postgres has no embeddable form, so this is a walk over postgres's
+    /// parse tree against the `CREATE TABLE` the program's source carries.
+    /// `None` is a program that does not create the tables it queries, a
+    /// statement this binder does not read, or a text that was not written
+    /// out, and each keeps what it had.
+    fn pg_row(&mut self) -> Option<Ty>;
     /// What a `true` from the function at argument `n` proves about its first
     /// parameter, where that function declares a type predicate.
     ///

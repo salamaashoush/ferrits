@@ -679,13 +679,122 @@ under `examples/sql/` still compiling, which is the half that would catch a
 checker that refused everything. `just pg` runs it and `just ready` includes
 it, where `benchmarks/postgres/run.sh` cannot be.
 
+## The binder, built, and the names are the prize again
+
+**A statement resolved against the `CREATE TABLE` the program's own source
+carries: its result column names, `SELECT *` and a join included, and a cell of
+one member rather than five for every column whose type that schema declares.**
+`src/infer/pgbind.rs` is the walk, `examples/sql/refused/bind_*.ts` are its
+refusals, and `examples/sql/hello.ts` is what it answers.
+
+### What it is worth, which is the same answer sqlite gave
+
+Nine runs of twenty passes over a hundred thousand rows, minimum, ns per row,
+against a floor of 90:
+
+    SELECT *, node's hash table                180
+    SELECT *, the record the binder laid out    91
+
+    SELECT id, name, v, five-member cell         96
+    SELECT id, name, v, narrowed                 92
+
+**So a `SELECT *` is half what it was and the narrowing is four nanoseconds.**
+That is the shape `NEXT-EXTEND.md` already measured for sqlite, where a
+narrowed cell was worth 3.0 nanoseconds against a prediction of 11.5 and the
+names took the statement everyone writes first from 237 to 70. The names are
+the prize here too, and this time they are a bigger one: postgres names its
+columns in the `RowDescription`, so what was missing was never the *names* at
+run time but the arity and the layout before the program ran.
+
+The `select all` column of `benchmarks/postgres/run.sh` is unchanged at 92
+against a floor of 90, because that table is made by `psql` and no `CREATE
+TABLE` in the program's source describes it. Which is the honest summary of
+this feature: it pays a program that creates what it queries and costs nothing
+to one that does not.
+
+### It says nothing rather than guessing, and that is most of the file
+
+A table the catalogue has not got, a `FROM` this does not read, a set
+operation, a `WITH`, a subquery, a target that is an expression with no `AS` of
+its own: each answers nothing, and the row stays the hash table with the
+five-member cell that every postgres client answers for every statement.
+
+The target-list rule is worth stating on its own. A `ResTarget` this resolves
+is a plain column reference, a `*`, or anything at all with an `AS`. **An
+expression without one is refused for the whole statement**, because its name
+is postgres's to decide and this will not guess: `?column?` for some, the
+function's own name for others, and a rule that got it wrong would read one
+column's value under another column's name. `SELECT count(*) AS n` is fine and
+its cell is the five-member union, which is the answer it had before.
+
+### Two guards, and the second is not the obvious one
+
+A table is in the catalogue only where the program's source creates it
+outright. **`CREATE TABLE IF NOT EXISTS` contributes nothing**, because the
+table it names may be older than the source and shaped differently, where a
+plain `CREATE TABLE` against an existing one is a program that stops at its
+first statement.
+
+**And neither does a `CREATE TABLE` inside a `try`.** That is the same
+statement written the other way, and it is the one every program that manages
+its own schema actually writes:
+
+    try { db.exec("CREATE TABLE t (...)") } catch {}
+
+Measured directly: with the `try` the row is the five-member cell and
+`typeof rows[0].v` answers `"string"` against a table whose `v` really is
+`text`, where the same `exec` written outright claims a `double precision` the
+database has not got.
+
+### The prediction is held against postgres, types as well as names
+
+`ts_pg_pin_columns` took the names and takes the types too, and that is what
+makes a narrowed read sound rather than hopeful. What the compiler read is a
+claim about a database it did not make, and a `float8` read out of a `text`
+column is bytes read as a double and no error at all. Held, it is a refusal
+naming the column:
+
+    the schema this was compiled against says `v` holds something postgres does
+    not: the table in front of this program is not the one its `CREATE TABLE`
+    describes
+
+That fires, and it was reached with the shape it exists for: a `CREATE TABLE`
+in a branch that runs on the first deployment and not afterwards. A zero in the
+list asks nothing, which is every column the binder could not narrow.
+
+**A query is pinned now too**, which it was not. Its statement is prepared
+inside the runtime's own cache rather than at a `prepare` the program wrote, so
+nothing held its prediction at all; it matters more than it did, the binder
+answering a `SELECT *` whose names come from the source. `runtime/pg.c` does
+the comparison once per statement however many times the emitted pin is
+reached, so a template in a loop pays a load and a compare.
+
+### The reader is not part of the row's key, and for sqlite it had to be
+
+`NEXT-EXTEND.md` records that a `STRICT INTEGER` and a `STRICT REAL` are both
+`number` in sqlite and want different `sqlite3_column_*` calls, so the reader
+had to be folded into the layout's interning key. Postgres needs none of that:
+`ts_pg_col_num` switches on the type postgres declared and reads an `int4` and
+a `float8` correctly either way, so the field's own type settles which of the
+four readers it takes and `reader_of` is a `match` on it.
+
+The type mapping is from the *name* postgres normalised the declaration to, and
+it has to agree with `runtime/pg.c`'s mapping from the OID: that file asks for
+binary on seven types and text on everything else. So `int2`, `int4`, `int8`,
+`oid`, `float4`, `float8` are a `number`, `bool` a `boolean`, `bytea` a
+`Uint8Array`, and **everything else is a `string`**, which is an answer rather
+than a fallback: a `numeric`, a `timestamptz` and a `uuid` really do arrive as
+the digits postgres printed. An array of anything is a `string` too, and that
+one is load-bearing: reading `integer[]` as a number is the one way this
+mapping could have gone wrong.
+
 ### What the slice does not have, in the order it is worth having
 
-**The binder**, which is names and types out of the tree above against the
-schema the program's own source carries. Until it exists a column is the
-five-member union and `typeof` is what narrows it, which is what
-`benchmarks/postgres/bench.ts` writes, and a `SELECT *` answers node's hash
-table where a laid-out row was possible.
+**The second schema source**, which is a `.sql` file named in `tsconfig.json`.
+The binder is the whole of the machinery and the catalogue is the one input it
+has; a program pointed at a database it did not create gets nothing today and
+would get everything from one line of configuration. `NEXT-EXTEND.md`'s
+"What is left" has the same item for sqlite and it is one reader for both.
 
 **The rest of bun's `sql`**: `.values()` for rows as arrays, `sql.file`, and
 `LISTEN`/`NOTIFY`. `sql.unsafe(text, params)` is `db.prepare(text)` and is

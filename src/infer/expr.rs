@@ -2149,7 +2149,20 @@ impl<'a> Infer<'a> {
             .into_iter()
             .zip(t.quasi.quasis.iter().map(|q| q.span.start))
             .collect();
-        self.pg_syntax(self.file, &sql, t.span, &parts);
+        let file = self.file;
+        // The binder runs here as well as in `src/infer/pgsql.rs`, because a
+        // query is the one statement whose text does not exist until its
+        // substitutions have been typed. The catalogue it resolves against was
+        // built before the typecheck, so it is the same one every `prepare`
+        // saw.
+        let bound = self
+            .pg_parse(file, &sql, t.span, &parts)
+            .and_then(|tree| self.pg_resolve(file, &tree, t.span, &parts));
+        if let Some(cols) = bound {
+            if let Some(row) = self.pg_row_of(&cols) {
+                return Ty::Array(Box::new(row));
+            }
+        }
         let cell = Ty::Sum(self.intern_sum(crate::api::pg::output_members()));
         let row = match crate::api::sqlite::result_columns(&sql) {
             Some(names) => {

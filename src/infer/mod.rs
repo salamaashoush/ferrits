@@ -38,6 +38,7 @@ mod repr;
 mod bce;
 mod escape;
 mod closure;
+mod pgbind;
 mod pgsql;
 mod sql;
 pub mod extend;
@@ -714,6 +715,14 @@ pub struct Analysis {
     /// its row: the schema has to be whole before the first statement is
     /// typed, and the `exec` that creates a table is regularly in another file.
     pub sql_rows: HashMap<(FileId, u32), Vec<SqlColumn>>,
+    /// The row the binder resolved for the postgres statement written at this
+    /// call, by file and by the offset the call starts at.
+    ///
+    /// The same shape `sql_rows` is and for the same reason, and the answer is
+    /// a different thing: sqlite *prepared* the statement, so what it holds is
+    /// a database's own answer, where this is a walk over postgres's parse
+    /// tree against the `CREATE TABLE` the program's source carries.
+    pub pg_rows: HashMap<(FileId, u32), Vec<crate::infer::pgbind::PgColumn>>,
     /// Which reader each field of a row of a `SELECT` takes, in the layout's
     /// own field order.
     ///
@@ -1431,6 +1440,10 @@ pub struct Infer<'a> {
     /// never links a parser's worth of work into its compile, and the inner is
     /// whether opening one answered.
     pg: Option<Option<pgcheck::Parser>>,
+    /// The tables the program's own source creates, which is what the binder
+    /// resolves a statement against. Empty for a program whose database it did
+    /// not make, and there every statement keeps what it had.
+    pg_catalog: pgbind::PgCatalog,
     /// The pairs the assignability rule is already deciding.
     ///
     /// A layout that holds itself, which `CommandDef.subCommands` is, walks
@@ -1824,6 +1837,7 @@ fn analyze_once<'a>(
         initializing: Vec::new(),
         a: Analysis::default(),
         pg: None,
+        pg_catalog: pgbind::PgCatalog::default(),
         errors: Vec::new(),
         cur_fn: None,
         cur_class: None,
