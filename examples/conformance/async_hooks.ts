@@ -126,6 +126,21 @@ async function main(): Promise<void> {
   // and has to say so in `Ty::is_ptr` itself, and this one did not: the
   // optional was laid out as a box holding a double and the store went in as
   // a pointer, which is IR that does not verify.
+  // A store that is a `number` rather than a pointer. Its bits go straight
+  // into the frame's value slot with no operations beside them, which is why
+  // the read is a helper of its own: a stored `0` and no frame at all are the
+  // same word, so only the walk can say which it found.
+  const ids = new AsyncLocalStorage<number>();
+  console.log("number outside", ids.getStore());
+  ids.run(7, () => {
+    console.log("number inside", ids.getStore());
+    ids.run(0, () => {
+      console.log("number zero", ids.getStore());
+    });
+    console.log("number back", ids.getStore());
+  });
+  console.log("number after", ids.getStore());
+
   const maybe: AsyncLocalStorage<Ctx> | null = new AsyncLocalStorage<Ctx>();
   console.log("nullable", maybe === null ? "none" : "some");
   if (maybe !== null) {

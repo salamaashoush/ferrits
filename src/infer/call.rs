@@ -2038,11 +2038,14 @@ impl<'a> Infer<'a> {
                 },
             };
             // A context frame holds its value through the counting operations
-            // for its type, and a bare number has none: it is eight bytes of
-            // double rather than a pointer. Saying so is the honest answer;
-            // storing one as a boxed double would answer a different value
-            // from the one that went in.
-            if !store.is_ptr() && store != Ty::Void {
+            // for its type, and a `number` has none: it is eight bytes of
+            // double rather than a pointer. That is not a reason to refuse
+            // one, the bits fitting the slot exactly and nothing there ever
+            // dereferencing a value, so a `number` store has three helpers of
+            // its own. What is left is the types that are neither, a
+            // `boolean` among them: those are narrower than the word and
+            // would need the box an optional over one already is.
+            if !store.is_ptr() && store != Ty::Void && store.inner() != &Ty::Num {
                 self.err(
                     n.span,
                     format!(
