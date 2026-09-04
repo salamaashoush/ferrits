@@ -2252,9 +2252,9 @@ const BORINGSSL_ASM: [&str; 123] = [
 ///
 /// Whole rather than pared down. What a program does not reach costs it
 /// nothing, the archive being taken a member at a time and `--gc-sections`
-/// taking the rest, and the five constructors still declared and not built are
-/// bindings over files that are already here. `NEXT-ICU.md` has the two axes
-/// `--icu` slices along, and neither of them is a shorter list than this.
+/// taking the rest. `NEXT-ICU.md` has the two axes `--icu` slices along, and
+/// neither of them is a shorter list than this: the code axis was measured at
+/// 4,136 bytes of 2,374,912 and declined.
 const ICU_UNITS: [&str; 457] = [
     // ICU's own empty package, which is here for the archive's sake rather
     // than for any program's. A program that reaches `Intl` carries its own

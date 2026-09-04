@@ -992,6 +992,29 @@ These are compile errors with a specific message, never silent divergence:
   array and the generic path; the other seventy-five each have a dup and drop
   of their own and none of them is a value that can cross. A socket, a timer
   and a database handle are refused where they are written
+- `Intl.DurationFormat` and `Intl.Locale`, the two ECMA-402 surfaces node has
+  and this does not. Each is a compile error naming it, and the first says what
+  it holds up: `Temporal.Duration.toLocaleString` is the one member of the nine
+  `Temporal` classes that has nowhere to go. A tag is a string everywhere here,
+  which is what the second would have wrapped
+- `Intl.RelativeTimeFormat.prototype.formatToParts`, because node's array holds
+  two object shapes: a numeric part carries a third key naming the unit and a
+  literal part does not, and an array here holds one type. A record with an
+  optional `unit` would print the key on the literals, where node has none.
+  `Intl.DateTimeFormat.prototype.formatRangeToParts` is the other one declared
+  and not built, and is the walk rather than the shape: `formatRange` already
+  opens the `UFormattedDateInterval` it needs
+- `Intl.Segmenter` and `Segments` in a *type* position. Both carry the
+  granularity in the type, a word segment having an `isWordLike` the other two
+  do not, so neither name stands for one type; the construction gives a value
+  its type instead. The other seven `Intl` surfaces do resolve in an annotation
+- the `iso8601` calendar, whether written as `-u-ca-iso8601` or as an option.
+  CLDR gives it patterns and almost none of the names they ask for, and node
+  fills those in itself rather than through ICU: its wide months are the
+  Gregorian ones where ICU has none, its day of the month for a date before the
+  era is the Gregorian one, and its narrow era is `B` where its long one is
+  empty. bun formats it as ICU does, which is what this would, so the answer is
+  to stop and say so
 - a wasm module whose bytes are not known when the program is compiled.
   `WebAssembly.compile` and `WebAssembly.instantiate` over a buffer have no
   type section to read and no code to call, so they are refused by name;
@@ -2666,6 +2689,13 @@ that nobody wrote down is the failure mode, not the approximation.
   it against 0.21 to format with the result, and reading the options where they
   are written makes all three compile-time work. The locale itself is an
   ordinary expression, a tag being something a program reads out of a header.
+- **`resolvedOptions().hour` is the pattern's where node reports the request.**
+  `{ hour: "numeric", hourCycle: "h24" }` in `de-DE` and `fr-FR` formats `05` in
+  both engines, because the pattern the hour cycle selects is `HH`; node
+  reports `numeric` all the same and this reports `2-digit`. It takes an hour
+  written with no minute beside it, the locale's own pattern for the pair being
+  two digits either way. Every other combination of the two agrees, over the
+  22,050 option bags `NEXT-ICU.md` counts.
 - **`Intl.NumberFormat` writes an astral-digit exponent that node cannot.**
   Chakma and Adlam number in code points outside the Basic Multilingual Plane,
   and node writes the exponent's digits as interleaved surrogate halves: two

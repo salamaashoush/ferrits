@@ -5,7 +5,13 @@ thing this compiler can do with it that node, bun and deno cannot.
 
 **`Intl` is ICU4C, bound directly.** `runtime/intl.c` is the binding,
 `src/build/lower/intl.rs` turns an option bag into an ICU skeleton while
-compiling, and there is no locale table in this repository at all.
+compiling, `src/intl.rs` is what a construction resolved its options to, and
+there is no locale table in this repository at all.
+
+**All eight surfaces are built.** Thirty-six members over eighteen surfaces in
+`src/api/intl.rs`, two of them declared and not built and named below. The
+`toLocaleString` members that waited on this are built too: `Date`'s three, and
+five of `Temporal`'s nine classes.
 
 ## What every engine actually does
 
@@ -15,7 +21,7 @@ Read off the binaries on this machine rather than remembered:
 node 26.8.1   143 MB   ICU 78.3, CLDR 48.0, Unicode 17.0, tz 2026c, full data
 bun 1.4.0      77 MB   JavaScriptCore, ICU4C, full data
 deno 2.9.5    104 MB   V8, ICU4C, *small* data: English only
-tsllvm       53.9 MB   ICU 78.3 vendored, sliced per program
+tsllvm         36 MB   ICU 78.3 vendored, sliced per program
 this machine           ICU 78.3, headers and the slicing tools installed
 ```
 
@@ -57,6 +63,13 @@ into every skeleton. ICU leaves a plain number unrounded where ECMA-402 stops
 at three fraction digits, and ICU rounds half to even where ECMA-402 rounds
 half away from zero.
 
+A date is the same mechanism with one fork in it, and the standard makes the
+two exclusive: a `dateStyle` is CLDR's length pattern read whole, and the field
+options are a skeleton `udatpg` turns into a pattern. `ToDateTimeOptions` is
+what separates `toLocaleString` from its two halves, and it takes two
+questions rather than one: which fields, if written, mean the call has already
+said what it wants, and which are added when it has not.
+
 ## The thing a JIT cannot do
 
 Any string can reach `new Intl.NumberFormat(x)` in node, so node negotiates the
@@ -65,36 +78,148 @@ Here the locale and the options were written at the call, so the answer is the
 same formatter every time and it lives in a slot the emitter declares, exactly
 as a `bigint` literal's value does. `Const::IntlSlot` is that slot.
 
-200,000 iterations, quiet machine:
+200,000 iterations, milliseconds, ours against node's. Every member is faster:
 
-| | tsllvm | node | bun |
-|---|---|---|---|
-| construct a `NumberFormat` and format | **61 ms** | 1,874 | 1,362 |
-| `toLocaleString` | **68 ms** | 1,181 | 1,317 |
-| `format`, formatter hoisted | **28 ms** | 53 | 32 |
-| `ListFormat.format` | **29 ms** | 66 | 39 |
-| `PluralRules.select` | **38 ms** | 44 | 35 |
+```
+co.compare              1 / 5        nf.format                24 / 42
+co.resolvedOptions     30 / 179      nf.formatRange           38 / 3721
+date.toLocaleString    88 / 5625     nf.formatRangeToParts   125 / 3847
+df.format              54 / 102      nf.formatToParts         60 / 211
+df.formatRange        133 / 1568     nf.resolvedOptions       15 / 241
+df.formatToParts      108 / 226      nfc.resolvedOptions      64 / 288
+df.resolvedOptions     73 / 219      num.toLocaleString       75 / 1120
+dn.of                 119 / 148      pr.resolvedOptions       21 / 249
+dn.resolvedOptions      2 / 67       pr.select                14 / 22
+lf.format              20 / 731      pr.selectRange           48 / 2421
+lf.formatToParts       53 / 152      rf.format                27 / 40
+lf.resolvedOptions      3 / 14       rf.resolvedOptions        6 / 18
+new nf+format          84 / 1786     sg.resolvedOptions        3 / 10
+new df+format          57 / 3671
+new nf dynamic tag    103 / 1771
+new df dynamic tag    144 / 4680
+```
 
 A tag read out of a request header gets no slot and is opened per call, as
-node's is. The per-call path also reuses one `UFormattedNumber` rather than
-opening one an iteration, reads ICU's own buffer rather than copying out of it,
-and takes an ASCII fast path instead of the converter.
+node's is, and the two `dynamic tag` rows are that path. It reuses one
+`UFormattedNumber` rather than opening one an iteration, reads ICU's own buffer
+rather than copying out of it, and takes an ASCII fast path instead of the
+converter.
+
+**Four thread-local tables hold what every call was re-deriving.** A format
+re-opened its formatter, re-ran `ResolveLocale` and re-asked ICU for the
+numbering system, the preferred calendar and the preferred collation, all of
+which are answers about a locale rather than about a call.
+`TSI_NUMBER_CACHE`, `TSI_DATE_CACHE` and `TSI_LOCALE_CACHE` hold the first two
+and `TSI_ANSWERS` the rest, and the `resolvedOptions` rows above are what that
+is worth. Who owns a formatter changes with it: one built from a locale the
+compiler could see is shared through a slot and outlives every value that names
+it, so `TsNumberFormat`, `TsDateTimeFormat` and `TsPluralRules` each carry an
+`owned` flag and close nothing they borrowed. `--rc-check` and the sanitisers
+over `examples/conformance/intl*.ts` are what hold that, neither sweep being
+able to see it.
 
 ## What it is measured against
 
 Generated sweeps, not committed: a program of written-out calls run under this
 compiler and under node and diffed. A committed random sweep is a test nobody
-can read the failure of.
+can read the failure of. Six axes, 127,616 cases, and one difference left in
+all of them:
 
 ```
-numbers,  20 option sets x every locale     399,740 values   0 differences
-currency, every code x every locale       1,849,056 values   0 differences
-compact,  every magnitude x every style   5,802,313 values   0 differences
+date    Date's three toLocale* over locales x options x stamps    58,656 cases
+dtf     Intl.DateTimeFormat option bags                           22,050
+parts   formatToParts on the three surfaces that have one         18,120
+range   formatRange, formatRangeToParts, selectRange              12,200
+keys    -u-ca-, -u-nu-, -u-co-, -u-kn-, -u-kf-                    10,392
+ro      resolvedOptions on all eight                               6,750
 ```
 
-`examples/conformance/intl.ts` is the committed half and is byte-identical to
-node with currency, unit, compact, `currencyDisplay: "name"` and
-`roundingPriority` in it.
+`ro` is the one that is not zero: 122 of its cases write `nb-NO`, and every one
+of those is the locale-resolution item below. The other five are zero outright.
+
+Three bugs came out of the last run of them, all older than the run.
+`{ style: "unit", unit: "percent" }` named the percent sign `percentSign`
+where node names a part for the style that asked for it and writes `unit`, 480
+rows of the parts sweep. And two of the collator's options were read as
+absent when written as `false`: `{ numeric: false }` on `de-u-kn-true` sorted
+`a10` before `a9`, and `{ caseFirst: "false" }` did nothing at all in `da`,
+which puts uppercase first unasked. Both changed what `compare` answered and
+not only what `resolvedOptions` reported.
+
+`examples/conformance/intl*.ts` is the committed half, nine files, each
+byte-identical to node.
+
+## The named divergences
+
+- **`{ hour: "numeric", hourCycle: "h24" }` in `de-DE` and `fr-FR`.** Both
+  engines write `05`, and `resolvedOptions().hour` is `2-digit` here and
+  `numeric` in node. What the pattern uses is `HH`, so node is reporting the
+  request where this reports the pattern. It needs the hour written without a
+  minute beside it, which is why the sweeps above do not carry it.
+- **`Intl.NumberFormat` writes an astral-digit exponent that node cannot.**
+  Chakma and Adlam number outside the Basic Multilingual Plane and node writes
+  the exponent's digits as interleaved surrogate halves. `ROADMAP.md` has it
+  and `examples/divergent/intl_astral_exponent.ts` holds both.
+- **An option bag has to be written at the call.** That is what makes the
+  skeleton a constant, and it is a named divergence in `ROADMAP.md`. A test
+  cannot loop over option values in a variable; generate the source instead.
+  The locale is an ordinary expression, a tag being something a program reads
+  out of a header, and so is a `timeZone`, which reaches no skeleton.
+
+And four refusals, which are not divergences because a refusal is a compile
+error naming what it found:
+
+- **`iso8601`** as a calendar. node fills its wide months, its day before the
+  era and its narrow era itself rather than through ICU; bun formats it as ICU
+  does, which is what this would. `no_iso8601` in `src/build/lower/intl.rs`
+  says so at the call.
+- **`Intl.DurationFormat`**, which `Temporal.Duration.toLocaleString` waits on.
+  Both are refused by name.
+- **`Intl.Locale`**, whose tag every surface here takes as a string.
+- **`Intl.Segmenter` and `Segments` in a type position.** Both carry the
+  granularity in the type, a word segment having an `isWordLike` the other two
+  do not, so neither name stands for one type. The other seven resolve in a
+  type annotation to what `new` answers with, `intl_type` being the mapping.
+
+The two `Todo`s are `Intl.RelativeTimeFormat.prototype.formatToParts`, where
+node's array holds two object shapes and an array here holds one type, and
+`Intl.DateTimeFormat.prototype.formatRangeToParts`, whose
+`UFormattedDateInterval` `formatRange` already opens.
+
+## What is left, measured
+
+Two sweeps beyond the six, both of which find something. Neither reaches a
+formatted string: the first is `resolvedOptions().locale` and the second is the
+`source` key of a range's parts.
+
+**Locale resolution, 43 cases of 7,248.** Every locale ICU lists, 906 of them,
+through all eight surfaces. Five groups:
+
+```
+nb-NO, nb-SJ        ours keeps the region, node answers nb    10  five surfaces
+ListFormat + script uz-Cyrl, pa-Arab, sd-Deva, az-Cyrl        10
+ListFormat + ff     ours answers the host, node answers ff    14
+NumberFormat        lag, lkt, mgo, za: node answers the host   8
+en-US-u-va-posix    PluralRules: ours en, node en-u-va-posix   1
+```
+
+What sits under it is that ECMA-402's default `localeMatcher` is `best fit`,
+which in V8 is ICU's own `LocaleMatcher` rather than the `BestAvailableLocale`
+walk `lookup` is, and that V8 asks a different available-locale set per
+service. `tsi_best_available` is the walk and `tsi_listed` the set. ICU's C
+enumerations are not the discriminator: `unum`, `udat` and `ubrk` each answer
+the same 906 that `ures_openAvailableLocales(NULL)` does, and only `ucol` is
+its own 145, so reproducing this is reproducing the matcher rather than
+picking a better enumeration.
+
+**A range's parts for a currency with three fraction digits, 280 rows of
+3,328.** `formatRangeToParts` in `en-US` with `BHD` gives the last fraction
+digit `source: "shared"` where node gives the whole fraction `shared` and the
+separator `endRange`. `tsi_range_sides` pulls each span's bounds in to the
+outermost position a field covers, which is what puts `ar-EG`'s U+061C beside
+the separator rather than inside a half; node does not trim at all and reports
+ICU's spans as they come. The two agree everywhere the trimming changes
+nothing, which is every currency with two fraction digits or none.
 
 ## Why not ICU4X
 
@@ -135,15 +260,17 @@ collation weights out of itself.
 
 ## The slicing, which is built
 
-Two independent axes, both confirmed on this machine, and the compiler is in a
-position node, bun and deno are not: the API table **is** the surface, so an
-`Intl.Collator` no program reaches is statically visible.
+Two independent axes. One is built and is the whole weight; the other was
+measured and declined. The compiler is in a position node, bun and deno are
+not: the API table **is** the surface, so an `Intl.Collator` no program reaches
+is statically visible.
 
 **The data, which is 85% of the weight**, and `src/icu.rs` is the package read
 and written in Rust rather than by `icupkg`: shelling out to a tool that may
 not be installed would put the machine back in the answer, which is what
 vendoring took out of it. The rules are that tool's own, read out of
-`tools/toolutil/pkgitems.cpp`. `icudt78l.dat` holds 4,305 items:
+`tools/toolutil/pkgitems.cpp`. `icudt78l.dat` is 33,107,232 bytes and holds
+4,305 items:
 
 ```
 982 root bundles (one per locale)     535 unit/    3.08 MB
@@ -153,25 +280,29 @@ vendoring took out of it. The rules are that tool's own, read out of
 542 lang/                              36 brkitr/  3.64 MB
 ```
 
-A program that writes `"de-DE"` keeps 21 of them. What it costs is the whole
-of the point:
+A program that writes `"de-DE"` keeps 21 of them. What it costs, `--release`
+and measured on this build:
 
 ```
-console.log("hello world")                    39,400 bytes, no ICU at all
-one NumberFormat, one locale               2,275 KB   21 items,  0.99 MB
-Collator, one locale                       2,727 KB   25 items,  1.93 MB
-DateTimeFormat, one locale                 3,887 KB   29 items,  1.36 MB
-Segmenter, Japanese                        5,759 KB   43 items,  4.62 MB
-all eight surfaces, one locale             8,875 KB   65 items,  6.18 MB
-a tag read at run time                     8,087 KB 1,601 items, 6.66 MB
---icu=full                                33,595 KB 4,305 items, 31.57 MB
+console.log("hello world")             39,472 bytes    no ICU at all
+one NumberFormat, one locale        2,346,240             21 items
+Collator, one locale                2,792,656             27
+DateTimeFormat, one locale          4,124,256             36
+Segmenter, Japanese                 5,913,824             45
+all eight surfaces, one locale      9,129,576             70
+a tag read at run time              8,293,632          1,601
+--icu=full                         34,417,920          4,305
 ```
+
+A program that reaches no `Intl` carries none of it, which the first row is:
+the package's own `CmnD` header is not in that binary at all.
 
 **It is a dependency closure and not a filter**, and every edge below was found
 by a sweep that formatted differently rather than by reading the format.
 
 - A bundle's parent is its name truncated at the last `_`, and `root` where
-  there is none.
+  there is none. A variant bundle has parents too, so `ja_JP_TRADITIONAL.res`
+  is in the closure rather than beside it.
 - An alias bundle is 96 bytes holding one `%%ALIAS`, and it is a
   `URES_TABLE16`: skipping that type left `coll/nb.res` unresolved, so
   Norwegian sorted as German while the program ran and said nothing.
@@ -181,6 +312,8 @@ by a sweep that formatted differently rather than by reading the format.
 - `curr/` is needed by **every** surface, not only by a currency: each ICU
   formatter builds a number format inside itself. A decimal format without it
   fails at `format` and `udat_open` fails outright.
+- `rbnf/` is what writes `ja`'s first year of an era as 元年, and `udat_open`
+  failed outright without it.
 - `nfkc.nrm` is not compiled into the library the way NFC and NFD are, and the
   dictionary break iterators normalise before they look a word up. Without it
   Japanese was one segment rather than four.
@@ -193,14 +326,15 @@ And the fallback goes **up and never down**: `de` needs `root` and not
 `de_DE`. Taking every tag the written one is a prefix of kept 245 English
 currency bundles for a program that wrote `en`.
 
-**The code is the axis still open.** `unicode/uconfig.h` carries thirteen
-switches that compile whole subsystems out: `UCONFIG_NO_COLLATION`, `NO_BREAK_ITERATION`, `NO_FORMATTING`,
-`NO_REGULAR_EXPRESSIONS`, `NO_TRANSLITERATION`, `NO_NORMALIZATION`,
-`NO_CONVERSION`, `NO_IDNA`, `NO_MF2`, `NO_FILTERED_BREAK_ITERATION`,
-`NO_LEGACY_CONVERSION`, `NO_SERVICE`, `NO_FILE_IO`, and `UCONFIG_ONLY_COLLATION`
-beside them. These are build-time, so per program is not viable and per
-configuration with a cache is; the runtime is already cached by hash under
-`~/.cache/tsllvm/runtime/<hash>/`.
+**The code axis was measured and declined.** `unicode/uconfig.h` carries
+thirteen switches that compile whole subsystems out. Nine of them link and are
+worth **4,136 bytes of 2,374,912, which is 0.17%**, on a `NumberFormat`
+program. Three do not link at all: `UCONFIG_NO_COLLATION`, because the shared
+locale path calls `ucol_getKeywordValuesForLocale`, and
+`NO_FILTERED_BREAK_ITERATION` and `NO_FILE_IO` for a program that reaches every
+surface. They are build-time, so per program is not viable and per
+configuration with the object cache behind them is; what that would buy is the
+0.17%. Do not rebuild this without a number that contradicts it.
 
 **The tiers, which are what `--icu` spells.** A locale written at the call, or
 a `const` bound to one, carries that locale and its BCP-47 fallback chain and
@@ -221,10 +355,8 @@ and `data/icudt78l.dat` reached through an `.incbin` under the name
 The data file is **not per target**: one little-endian `icudt78l.dat` serves
 every LE target, unlike a Rust staticlib, which is the answer to the
 cross-compilation objection ICU4X could not meet. What it costs is a compiler
-of 53.9 MB rather than 37.9, the package deflating to 12.16 MB and the sources
-to 3.64, and one cold build of 34 seconds that every later build reads out of
-the object cache. A program that reaches no `Intl` pays none of it: `hello.ts`
-is 72,304 bytes and links no ICU member at all.
+of 36 MB, whose packed `runtime/` is 25.9 MB of that, and one cold build of the
+library that every later build reads out of the object cache.
 
 ## The traps, already paid for
 
@@ -237,13 +369,21 @@ walks the grammar and is why. Do not replace it with an ICU call.
 alias that `ures_openDirect` reports as its own bundle, so a walk of our own
 accepts it and the formatter then answered English. The tag goes to ICU as ICU
 spells it and ICU's own fallback finds the data, which is what V8 does. The
-walk belongs to `supportedLocalesOf` and nowhere else.
+walk belongs to `supportedLocalesOf` and to `resolvedOptions().locale`, and
+nowhere else.
+
+**`ures_openDirect` poisons the bundle cache.** The direct open leaves an
+*unresolved* alias in it, and every later `ures_open` of the same locale finds
+that entry instead of walking it: asking about `nb` for one surface then made
+it answer `root` for the next. One process, one cache, and what a program asks
+first is not something the answer may depend on.
 
 **`supportedLocalesOf` is per surface and the signal is a resource key.** `agq`
 has `NumberElements` and no `listPattern`, and the plural rules are a mapping
 in the supplemental `plurals` bundle rather than a key in each locale's own.
 One answer for all three is wrong for every locale that has numbers of its own
-and borrows the rest.
+and borrows the rest. It is also not the question `resolvedOptions().locale`
+asks, which is why `tsi_available` and `tsi_listed` are two functions.
 
 **A currency's fraction digits are ICU's to know.** Where a call writes one
 fraction bound and not the other, the skeleton leaves the stem off and
@@ -251,9 +391,26 @@ fraction bound and not the other, the skeleton leaves the stem off and
 `ucurr_getDefaultFractionDigits`, once, behind the slot. Both written, or
 neither, is settled while compiling.
 
-**An option bag has to be written at the call.** That is what makes the
-skeleton a constant, and it is a named divergence in `ROADMAP.md`. A test
-cannot loop over option values in a variable; generate the source instead.
+**A written `false` is not the absence of an option.** `th` ignores punctuation
+unasked, `da` puts uppercase first, and a `kn` or `kf` keyword on the tag sets
+an attribute too, so `{ numeric: false }` and `{ caseFirst: "false" }` have to
+turn the attribute off rather than leave it where ICU had it. All three travel
+as -1 for absent and 0 or 1 for written, which is what `tristate` in
+`src/build/lower/intl.rs` is for. Folding the absence into `false` is a bug
+`resolvedOptions` reports and `compare` acts on.
+
+**A part is named for the style that asked for it.** ICU reports the `%` of
+`{ style: "unit", unit: "percent" }` under the same field a percent style
+writes, and node calls the first `unit` and the second `percentSign`.
+`tsi_number_namer` reads the style back off the skeleton, which is the
+compiler's own answer rather than a second reading of the option bag.
+
+**`tsi_remember` refuses an over-long key or value** rather than truncating,
+and `tsi_preferred` writes into the caller's buffer. That shape is the fix for
+a bug that cost 282 sweep rows: an earlier version stored and then read its own
+table back, so once the table filled every later locale got the fallback, and
+`zh-CN` reported `default` and `th-TH` reported `gregory`. Do not simplify it
+back.
 
 **The astral exponent is no longer this surface's divergence.** Node writes the
 exponent of a scientific format in Chakma and Adlam as unpaired surrogates, ICU
@@ -264,10 +421,10 @@ string here is UTF-8 and cannot carry an unpaired surrogate:
 
 ## The order
 
-1. The code axis of `--icu`: the `uconfig.h` switches, per configuration with
-   the object cache behind them. The data axis is built and is above.
-2. `formatToParts` and `resolvedOptions` on the built surfaces.
-   `unumf_resultAsValue` plus `ufmtval_nextPosition` gives the parts with their
-   field types, and `src/api/record.rs` is where a `{ type, value }` goes.
-3. The `toLocaleString` members that waited on `DateTimeFormat`: `Date`'s
-   three, and one on each of the nine `Temporal` classes.
+1. Locale resolution, which is the larger of the two open sweeps above and is
+   ICU's `LocaleMatcher` rather than a walk. 43 cases of 7,248.
+2. A range's parts for a three-fraction-digit currency, 280 of 3,328.
+3. The two `Todo`s: `RelativeTimeFormat.formatToParts`, which wants an array
+   that can hold two record shapes, and `DateTimeFormat.formatRangeToParts`,
+   which wants the walk the number half already has.
+4. `Intl.DurationFormat`, and `Temporal.Duration.toLocaleString` behind it.
