@@ -154,6 +154,20 @@ let widths = 0;
 for (let i = 0; i < N; i++) widths += lens[i]!;
 console.log("shared " + widths + " " + words.join(",") + " " + mark);
 
+// A map over an array whose elements are counted, which is the other half of
+// what the encoding's negative half unlocked: `parFor` could *read* a shared
+// string and this *writes* them. The array is handed to the threads before the
+// pool is woken, so every count of an element is atomic from then on; the
+// output is fresh and each slice writes its own range, so the store into a
+// slot releases the zero that was there.
+//
+// A body that answers one of its own inputs hands a shared string straight
+// back out, and one that builds a string makes it on a pool thread and leaves
+// the calling thread to release it.
+const shouted = parMap(words, (w) => w.toUpperCase() + "!");
+console.log("shout " + shouted.length + " " + shouted[0] + " " + shouted[3]);
+console.log("same " + parMap(words, (w) => w).join(","));
+
 // `join`, which is the fork-join primitive the three above could have been
 // written on. Its two bodies run at once and its answer is a pair of what they
 // answer, which a signature cannot spell and a rule over the arguments can.

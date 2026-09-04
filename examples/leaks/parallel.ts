@@ -193,6 +193,14 @@ for (let t = 0; t < TURNS; t++) {
   const doubled = parMap(src, (x) => x * 2);
   sink += doubled[N - 1]!;
 
+  // The same over counted elements, whose kernel reads and writes pointers.
+  // Three references a turn: the array handed to the threads, the element the
+  // body is given, and the string it makes and the calling thread releases. A
+  // body that answers its own input is the fourth, which takes a reference to
+  // a shared value and gives it back on another thread.
+  sink += parMap(words, (w) => w + "!").length;
+  sink += parMap(words, (w) => w)[0]!.length;
+
   parFor(0, N, (i) => {
     out[i] = src[i]! + 1;
   });

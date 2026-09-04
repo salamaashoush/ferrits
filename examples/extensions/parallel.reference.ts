@@ -121,6 +121,10 @@ console.log("shared " + widths + " " + words.join(",") + " " + mark);
 
 const left = new Float64Array(N);
 const right = new Float64Array(N);
+const shouted = words.map((w) => w.toUpperCase() + "!");
+console.log("shout " + shouted.length + " " + shouted[0] + " " + shouted[3]);
+console.log("same " + words.map((w) => w).join(","));
+
 const ln = ((): number => {
   for (let i = 0; i < N; i++) left[i] = i * 2;
   return N;
