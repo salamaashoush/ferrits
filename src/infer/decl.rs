@@ -7201,6 +7201,12 @@ pub fn addon_ty(t: &Ty, own: &HashMap<String, u32>) -> Ty {
     match t {
         Ty::Opt(inner, n) => Ty::Opt(Box::new(addon_ty(inner, own)), *n),
         Ty::Array(e) => Ty::Array(Box::new(addon_ty(e, own))),
+        // A promise and a record carry one the same way an array does, and the
+        // first is why `oxc.parse` was refused: it answers
+        // `Promise<ParseResult>`, and without this the class inside it stayed a
+        // layout this side had never laid out.
+        Ty::Promise(e) => Ty::Promise(Box::new(addon_ty(e, own))),
+        Ty::Dict(e) => Ty::Dict(Box::new(addon_ty(e, own))),
         Ty::Class(k) if own.contains_key(k) => Ty::Addon(k.clone()),
         _ => t.clone(),
     }
@@ -7258,6 +7264,10 @@ fn napi_unbuildable(
             // the first crosses as the milliseconds it holds and the second by
             // its count.
             Ty::Date | Ty::BigInt => true,
+            // An `AbortSignal`, which crosses inward only: what the addon is
+            // handed is an object carrying the program's own signal, and there
+            // is nothing on this side to build out of one an addon answers.
+            Ty::Signal => fn_ok,
             // A union, which is a pointer with the member's tag in its low
             // three bits going in and a switch on what arrived coming back.
             // Two members answering one `typeof` would make that second switch

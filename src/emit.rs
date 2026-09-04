@@ -2201,6 +2201,13 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(o, "  {joined} = phi ptr {}", incoming.join(", "));
                 joined
             }
+            // An `AbortSignal` the addon can watch, which is an object built
+            // here rather than a value converted: there is no `napi_value` for
+            // one to convert from.
+            Ty::Signal => {
+                self.rt_used("ts_napi_from_signal");
+                napi_tmp(o, t, format!("call ptr @ts_napi_from_signal(ptr {v})"))
+            }
             // A `Date`, which crosses as the milliseconds it holds: that is
             // what node's own `napi_create_date` takes and what a `TsDate` has
             // inside it.

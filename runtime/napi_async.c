@@ -14,6 +14,7 @@
 #include "async.h"
 #include "pool.h"
 #include "rt.h"
+#include "text.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -550,4 +551,83 @@ napi_status napi_call_threadsafe_function(
   pthread_mutex_unlock(&t->lock);
   tsfn_post(t, data, 0);
   return napi_ok;
+}
+
+// ------------------------------------------------ an AbortSignal to watch
+
+// What napi-rs does with one, read out of `napi-3.12.1`'s `task.rs` rather
+// than guessed: `napi_remove_wrap` to find a stack it may already have put
+// there, `napi_wrap` to put its own on, and `signal.onabort = fn`. It never
+// calls `addEventListener`, so what this builds is an object with `aborted` on
+// it and room for the addon to hang the rest.
+//
+// The object belongs to the signal rather than to the call. An addon wraps its
+// own state on it and waits for an abort that comes turns later, so one made
+// in a wrapper's scope would take that state with it when the scope closed;
+// `tsi_signal_set_view` is where it lives instead, and one signal has one.
+//
+// Built rather than converted, because there is nothing to convert from: a
+// program holds a `TsSignal`. It is in this unit because watching one is the
+// loop's business, and `tsi_signal_watch` is the same call an HTTP request in
+// flight makes.
+typedef struct SignalShim {
+  // Borrowed, both ways round: the signal owns this shim through its view and
+  // the shim dies first, so neither takes a count on the other.
+  TsSignal *signal;
+  TsNapiObj *object;
+  int32_t watching;
+} SignalShim;
+
+static void shim_drop(void *p) {
+  SignalShim *w = p;
+  if (!w) return;
+  if (w->watching) tsi_signal_unwatch(w->signal, w);
+  // The count the view held. Everything else on the object is the addon's and
+  // goes with it, its own finalizer included.
+  ts_napi_obj_drop(w->object);
+  ts_free(w, (int64_t)sizeof *w);
+}
+
+// The abort, on the loop's thread and in a scope of its own: whatever the
+// addon put on `onabort`, called with the signal's own object as `this`, which
+// is what napi-rs reads its state back out of.
+static void shim_fired(void *ctx) {
+  SignalShim *w = ctx;
+  w->watching = 0;
+  int64_t mark = ts_napi_scope_open();
+  void *self = ts_napi_handle(w->object);
+  void *fn = ts_napi_get(self, "onabort", mark);
+  if (ts_napi_typeof(fn) == TS_NV_FUNCTION) {
+    ts_napi_call_on(fn, self, 0, NULL, mark);
+  }
+  ts_napi_scope_close(mark);
+}
+
+static napi_value shim_aborted(napi_env e, napi_callback_info info) {
+  (void)e;
+  SignalShim *w = ts_napi_cb_data(info);
+  TsNapiVal *out = tsi_napi_fresh();
+  out->tag = TS_NV_BOOL;
+  out->num = ts_signal_aborted(w->signal) ? 1 : 0;
+  return H(out);
+}
+
+void *ts_napi_from_signal(void *sig) {
+  TsSignal *s = sig;
+  TsNapiObj *held = tsi_signal_view(s);
+  if (held) return ts_napi_handle(held);
+
+  napi_value obj = ts_napi_object();
+  SignalShim *w = ts_alloc((int64_t)sizeof *w);
+  memset(w, 0, sizeof *w);
+  w->signal = s;
+  w->object = V(obj)->p;
+  ts_napi_obj_dup(w->object);
+  tsi_napi_member(obj, "aborted", shim_aborted, NULL, w);
+  // Registered once, here, so an abort reaches whatever `onabort` holds at the
+  // time rather than what it held when the addon was called. Answers whether
+  // it had already been aborted, in which case nothing was registered.
+  if (!tsi_signal_watch(s, shim_fired, w)) w->watching = 1;
+  tsi_signal_set_view(s, w, shim_drop);
+  return obj;
 }

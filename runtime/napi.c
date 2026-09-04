@@ -1427,7 +1427,13 @@ napi_status napi_unwrap(napi_env e, napi_value o, void **r) {
   (void)e;
   if (!is_obj(V(o)->tag)) return napi_object_expected;
   TsNapiExtra *x = ((TsNapiObj *)V(o)->p)->extra;
-  *r = x ? x->wrapped : NULL;
+  // A failure where nothing was wrapped, which is node's answer and what an
+  // addon reads to tell its own pointer from somebody else's. napi-rs asks
+  // `napi_remove_wrap` of every `AbortSignal` it is handed and takes an `ok`
+  // as permission to `Box::from_raw` what came back; answering `ok` with null
+  // faulted inside the addon.
+  if (!x || !x->wrapped) return napi_invalid_arg;
+  *r = x->wrapped;
   return napi_ok;
 }
 
@@ -1903,6 +1909,20 @@ void tsi_napi_release(TsNapiVal *v) { val_release(v); }
 // opened it, while an addon settles a promise whenever it likes. So what the
 // promise carries between the two is this: the value, with its payload's own
 // count taken, released when the promise is.
+void tsi_napi_member(void *obj, const char *name, napi_callback getter,
+                     napi_callback method, void *data) {
+  TsNapiProp *p = prop_set(V(obj)->p, name);
+  if (p->value.owns) val_release(&p->value);
+  memset(&p->value, 0, sizeof p->value);
+  p->getter = getter;
+  p->data = data;
+  if (method) {
+    napi_value m;
+    napi_create_function(NULL, name, NAPI_AUTO_LENGTH, method, data, &m);
+    val_retain_into(&p->value, V(m));
+  }
+}
+
 TsNapiHeld *tsi_napi_hold(const TsNapiVal *src) {
   TsNapiHeld *h = ts_alloc((int64_t)sizeof *h);
   h->rc = 1;

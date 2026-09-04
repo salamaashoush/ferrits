@@ -47,6 +47,7 @@ answering from a thread this program never made.
 | a class the addon declared | opaque and counted, its members its own accessors |
 | an `ExternalObject<T>` | a pointer the addon owns, with its finalizer |
 | a function of the program's | one `napi_callback` per signature, the closure in `data` |
+| an `AbortSignal` | an object carrying the program's own signal, with `onabort` |
 | a `Promise<T>` of any of those | settled on this loop, converted where it settles |
 
 A function may answer `void`. A class carries its constructor, its accessors
@@ -69,6 +70,7 @@ whether or not the branch naming it runs.
 | | here | node | |
 |-|------|------|-|
 | `swc.transformSync`, whole process | 1.0 ms | 12.9 ms | 12.6x |
+| `swc.transform`, whole process, asynchronous | 1.2 ms | 13.0 ms | 11x |
 | `rspack.minifySync`, whole process | 2.4 ms | 15.5 ms | 6.5x |
 | `rspack.minify`, whole process, asynchronous | 8.6 ms | 15.1 ms | 1.75x |
 | `oxc.parseSync`, whole process | 1.2 ms | 11.7 ms | 9.7x |
@@ -77,7 +79,7 @@ whether or not the branch naming it runs.
 
 bun runs the `swc` program in 7.2 ms, between the two.
 
-That third row is the honest one and it is not this boundary's cost. rspack's
+The rspack row is the honest one and it is not this boundary's cost. rspack's
 asynchronous export starts its own tokio runtime, which is six milliseconds of
 thread creation the addon does; node pays it too and it disappears under
 twelve milliseconds of engine startup, while here it is the whole program.
@@ -442,22 +444,7 @@ handle, which removes the worst of the three hard problems before it starts.
 node exports are built and 49 refuse by name. What follows is what a real
 package still reaches for and this does not have.
 
-### 1. An `AbortSignal` an addon can watch
-
-The one that blocks the most. `swc.transform`, `swc.parse` and every
-`@napi-rs/*` asynchronous export take `signal?: AbortSignal | undefined | null`
-and are refused at the import for that parameter alone, the promise half around
-them being built.
-
-What napi-rs does with one is read `signal.aborted` and call
-`addEventListener("abort", cb)`, so what it needs is an object on the addon's
-side of the boundary carrying a property and a method over this runtime's own
-`TsSignal`. Both halves exist: `tsi_signal_watch` is what the HTTP client
-waits on one with, and a function of the program's already crosses. What is
-missing is the shim that joins them, which is a `napi_value` this side builds
-rather than a conversion of a value the program wrote.
-
-### 2. A namespace of exports
+### 1. A namespace of exports
 
 `@napi-rs/lzma` declares `export declare namespace lzma { export function
 compressSync(...) }`, and `declare_napi` reads a file's function exports rather
@@ -465,7 +452,7 @@ than the functions inside a namespace it exports. Every `@napi-rs/*` package
 with more than one codec is that shape, so it is a resolution question worth
 about as much as the signal.
 
-### 3. `rolldown`, and what its shape says about the rule
+### 2. `rolldown`, and what its shape says about the rule
 
 Its build bundles the napi-rs loader into `dist/shared/binding-*.mjs` and
 generates `binding-*.d.mts` beside it, and neither carries the
@@ -481,10 +468,24 @@ the declarations of the package that package is named after, so
 `@swc/core/binding.d.ts`. That is the general form of the question and rolldown
 is outside it because it publishes no such package here.
 
-### 4. A large published `.d.ts` is checked whole
+### 3. A large published `.d.ts` is checked whole
 
 Which is a checker question rather than a boundary one, and has a section of
 its own below.
+
+### 4. A cancel this loop wins and node's loses
+
+`napi_cancel_async_work` takes work back out of the pool's queue, which is what
+the API is for and what node's `uv_cancel` does. A program that starts a
+transform and aborts it in the next statement is then a race, and the two
+engines settle it differently every time: node completes the transform in eight
+runs of eight and this cancels it in eight of eight, warm pool or cold.
+
+Neither is wrong by Node-API, which documents the outcome as best effort. What
+separates them is that `c.abort()` here is a handful of instructions and under
+V8 it is a spec-shaped event dispatch, so the pool thread wins there and the
+main thread wins here. Matching node would mean matching V8's latency, which is
+not a thing to build; what this can do is say so.
 
 ### 5. Where the room for optimisation is now
 
@@ -654,6 +655,25 @@ thing holding that promise.
   program awaits the promise this side made, so the addon's own rejection is
   taken by `ts_napi_promise` and has to be marked as such: without it a
   rejection a `try` did catch was also reported as one nobody handled.
+- **What napi-rs wants from an `AbortSignal` is `onabort`, not
+  `addEventListener`.** `napi-3.12.1`'s `task.rs` is where that is written:
+  `napi_remove_wrap` to find a stack it may already have left there,
+  `napi_wrap` to leave its own, and `signal.onabort = fn`. Reading the crate
+  took ten minutes and guessing took an afternoon.
+- **`napi_unwrap` has to fail where nothing was wrapped.** It answered
+  `napi_ok` with a null pointer, and napi-rs takes an `ok` as permission to
+  `Box::from_raw` what came back. It also has to be the addon's own pointer:
+  the `AbortSignal` shim first kept its state in the same field and napi-rs
+  read that as its stack, which faulted inside the addon either way.
+- **The object an addon is handed for a signal belongs to the signal.** Made in
+  a wrapper's scope it dies with the call, and the addon's `onabort` and its
+  wrapped state go with it before the abort they were waiting for.
+  `tsi_signal_set_view` is where it lives instead, and one signal has one.
+- **A class inside a `Promise` is still a class until `addon_ty` says
+  otherwise.** That function rewrites what an addon declared into
+  `Ty::Addon`, and it walked an optional and an array and not a promise, so
+  `oxc.parse` answering `Promise<ParseResult>` was refused for a type the
+  synchronous half carries.
 - **Making a walk cheaper can cost more than the walk.** A hash per property
   key and a first-byte guard before the `strcmp` were both tried on
   `prop_of`, and both were slower on every case measured: the keys are short

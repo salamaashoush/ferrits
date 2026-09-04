@@ -39,6 +39,12 @@ typedef struct TsSignal TsSignal;
 //
 // The reason is the signal's own, read with `ts_signal_reason`: `abort()` here
 // requires one, because node's default and bun's differ.
+// The object something outside this runtime holds for a signal, and how to let
+// go of it. Node-API is the only caller: an addon handed a signal gets an
+// object carrying it, and that object has to live as long as the signal does.
+void *tsi_signal_view(TsSignal *s);
+void tsi_signal_set_view(TsSignal *s, void *view, void (*drop)(void *));
+
 int32_t tsi_signal_watch(TsSignal *s, void (*on_abort)(void *), void *ctx);
 void tsi_signal_unwatch(TsSignal *s, void *ctx);
 int32_t ts_signal_aborted(TsSignal *s);

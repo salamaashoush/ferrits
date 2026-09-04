@@ -498,9 +498,23 @@ typedef struct TsNapiHeld {
   int32_t kind;
   TsNapiVal v;
 } TsNapiHeld;
+// One accessor or one method on an object, which is what a shim built on this
+// side needs and `ts_napi_set` cannot say: a value carries no getter and no
+// callback. The same two fields `napi_define_properties` writes, without the
+// descriptor array a caller on this side has no reason to build.
+void tsi_napi_member(void *obj, const char *name, napi_callback getter,
+                     napi_callback method, void *data);
 TsNapiHeld *tsi_napi_hold(const TsNapiVal *src);
 void tsi_napi_held_dup(TsNapiHeld *h);
 void tsi_napi_held_drop(TsNapiHeld *h);
+
+// An `AbortSignal` the addon can watch.
+//
+// Built rather than converted: there is no `napi_value` for one to convert
+// from, because what a program holds is a `TsSignal` and what napi-rs reads
+// off a signal is `aborted` and `addEventListener`. So this makes an object
+// carrying the program's own signal with those on it.
+void *ts_napi_from_signal(void *sig);
 
 // The addon's promise, as the one the program holds.
 //

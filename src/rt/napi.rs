@@ -96,4 +96,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // wrote, passed here, because what the promise carries is decided by the
     // declaration and cannot be decided by this side.
     rt("ts_napi_promise", "ptr", &["ptr", "ptr", "ptr", "i64"], Flag::LOOP),
+    // An `AbortSignal` the addon can watch, which is `tsi_signal_watch` and so
+    // is the loop's business and this unit's.
+    rt("ts_napi_from_signal", "ptr", &["ptr"], Flag::LOOP),
 ];

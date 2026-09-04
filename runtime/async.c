@@ -2789,6 +2789,17 @@ struct TsSignal {
   // every other emitter here has, so `addEventListener("abort", f)` and
   // `signal.onabort = f` share one and run in the order they were registered.
   TsListener *on_abort;
+  // The object an addon was handed for this signal, and how to let go of it.
+  //
+  // Node-API is the only caller and `napi_async.c` writes both fields; this
+  // file only calls through them, so no symbol of that boundary is named here.
+  // An addon handed a signal is handed an object carrying it and hangs its own
+  // state on that object, so the object has to live exactly as long as the
+  // signal: made in a wrapper's scope it would die with the call, and the
+  // listener the addon registered would go with it before the abort it was
+  // waiting for.
+  void *view;
+  void (*view_drop)(void *);
   // `AbortSignal.any`, from both ends. `sources` is what this one derives
   // from and holds a reference to each; `dependents` is what derives from this
   // one and holds none, each of those taking itself off as it goes. One
@@ -2858,6 +2869,11 @@ void ts_signal_drop(TsSignal *s) {
       break;
     }
   }
+  // Before the watcher array goes, because letting go of the view is what
+  // takes its watcher off this signal.
+  if (s->view_drop) s->view_drop(s->view);
+  s->view = NULL;
+  s->view_drop = NULL;
   if (s->reason_ops && s->reason) s->reason_ops->drop(s->reason);
   s->reason = NULL;
   tsi_listeners_free(&s->on_abort);
@@ -2991,6 +3007,15 @@ void ts_signal_add_abort(void *s, void *cb, double mode, const TsElemOps *ops) {
 // suspension point; a request in flight has no task, so what it needs is to be
 // told. Answers whether it was already aborted, in which case nothing is
 // registered and the caller acts now.
+void *tsi_signal_view(TsSignal *s) { return s ? s->view : NULL; }
+
+void tsi_signal_set_view(TsSignal *s, void *view, void (*drop)(void *)) {
+  if (!s) return;
+  if (s->view_drop) s->view_drop(s->view);
+  s->view = view;
+  s->view_drop = drop;
+}
+
 int32_t tsi_signal_watch(TsSignal *s, void (*on_abort)(void *), void *ctx) {
   if (atomic_load_explicit(&s->aborted, memory_order_relaxed)) return 1;
   if (s->nwatch == s->wcap) {
