@@ -375,6 +375,24 @@ export class PlainDate {
     return padYear(this.year) + "-" + pad(this.month, 2) + "-" + pad(this.day, 2) + suffix(options);
   }
 
+  /// The date in the locale's own order, which is `Intl.DateTimeFormat` over
+  /// the fields this type carries: a numeric year, month and day.
+  ///
+  /// The zone is UTC and the instant is midnight there, which is what makes
+  /// the three fields come out the way they went in. A plain date has no zone
+  /// of its own and no instant either; going through one is the mechanism and
+  /// not the meaning.
+  ///
+  /// It takes no options. An option bag has to be written at the call for the
+  /// skeleton to be a constant, and a method handed one has nowhere to write
+  /// it; `new Intl.DateTimeFormat(...)` is where a program says something
+  /// else.
+  toLocaleString(locales?: string): string {
+    return new Intl.DateTimeFormat(locales, {
+      year: "numeric", month: "numeric", day: "numeric", timeZone: "UTC",
+    }).format(this.epochDay * 86400000);
+  }
+
   toJSON(): string {
     return this.toString();
   }
@@ -459,6 +477,16 @@ export class PlainTime {
   toString(): string {
     return pad(this.hour, 2) + ":" + pad(this.minute, 2) + ":" + pad(this.second, 2)
       + fraction(this.millisecond, this.microsecond, this.nanosecond);
+  }
+
+  /// The time of day the locale writes, which is the hour, the minute and the
+  /// second at whichever cycle the locale prefers. The date behind it is the
+  /// epoch and the zone is UTC, neither of which reaches the answer.
+  toLocaleString(locales?: string): string {
+    const ms = ((this.hour * 60 + this.minute) * 60 + this.second) * 1000 + this.millisecond;
+    return new Intl.DateTimeFormat(locales, {
+      hour: "numeric", minute: "numeric", second: "numeric", timeZone: "UTC",
+    }).format(ms);
   }
 
   toJSON(): string {
@@ -654,6 +682,17 @@ export class PlainDateTime {
     return this.toPlainDate().toString() + "T" + this.toPlainTime().toString() + suffix(options);
   }
 
+  /// Both halves, which is the six numeric fields: a date and a time in one
+  /// format rather than two.
+  toLocaleString(locales?: string): string {
+    const day = epochDayOf(this.year, this.month, this.day) * 86400000;
+    const time = ((this.hour * 60 + this.minute) * 60 + this.second) * 1000 + this.millisecond;
+    return new Intl.DateTimeFormat(locales, {
+      year: "numeric", month: "numeric", day: "numeric",
+      hour: "numeric", minute: "numeric", second: "numeric", timeZone: "UTC",
+    }).format(day + time);
+  }
+
   toJSON(): string {
     return this.toString();
   }
@@ -772,6 +811,19 @@ export class PlainYearMonth {
     return padYear(this.year) + "-" + pad(this.month, 2) + suffix(options);
   }
 
+  /// Always a `RangeError`, which is node's answer and the standard's rule
+  /// rather than a gap here.
+  ///
+  /// A year-month is formatted only where the format's calendar is the value's
+  /// own, and this value's is `iso8601` while every locale's is its own:
+  /// `en-US` resolves to `gregory` and `th-TH` to `buddhist`, so the two never
+  /// match. `{ calendar: "iso8601" }` is what makes it work in node and is the
+  /// one calendar this build declines, for reasons `NEXT-ICU.md` has.
+  toLocaleString(locales?: string): string {
+    void locales;
+    throw rangeError("Mismatched calendars.");
+  }
+
   toJSON(): string {
     return this.toString();
   }
@@ -846,6 +898,19 @@ export class PlainMonthDay {
 
   toString(options?: ShowCalendar): string {
     return pad(this.month, 2) + "-" + pad(this.day, 2) + suffix(options);
+  }
+
+  /// Always a `RangeError`, which is node's answer and the standard's rule
+  /// rather than a gap here.
+  ///
+  /// A month-day is formatted only where the format's calendar is the value's
+  /// own, and this value's is `iso8601` while every locale's is its own:
+  /// `en-US` resolves to `gregory` and `th-TH` to `buddhist`, so the two never
+  /// match. `{ calendar: "iso8601" }` is what makes it work in node and is the
+  /// one calendar this build declines, for reasons `NEXT-ICU.md` has.
+  toLocaleString(locales?: string): string {
+    void locales;
+    throw rangeError("Mismatched calendars.");
   }
 
   toJSON(): string {

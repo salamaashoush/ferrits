@@ -2561,6 +2561,10 @@ struct TsDateTimeFormat {
   /// outlives every object that names it.
   int32_t owned;
   UDateFormat *fmt;
+  /// The zone as the call named it, which is not the one the formatter holds:
+  /// `resolvedOptions` reports `Asia/Calcutta` where the canonical id is
+  /// `Asia/Kolkata`, so the text is kept rather than read back.
+  TsString *zone;
   TsiLocale locale;
 };
 
@@ -2595,6 +2599,7 @@ void ts_intl_datetime_drop(void *v) {
     rc_fail("drop of a DateTimeFormat with a corrupt kind, probably already freed", f);
 #endif
   if (--f->rc > 0) return;
+  if (f->zone) ts_str_drop(f->zone);
   if (f->owned && f->fmt) udat_close(f->fmt);
   ts_free(f, (int64_t)sizeof(TsDateTimeFormat));
 }
@@ -2960,6 +2965,8 @@ TsDateTimeFormat *ts_intl_datetime_new(TsiDateShared **slot, TsString *tag,
   f->rc = 1;
   f->kind = TS_OBJ_DATE_TIME_FORMAT;
   f->owned = slot ? 0 : 1;
+  f->zone = tz;
+  if (tz) ts_str_dup(tz);
   f->fmt = tsi_datetime_shared(slot, tag, skeleton, tz, keywords, hour12, date_style,
                                time_style, &f->locale);
   return f;
@@ -3039,9 +3046,8 @@ TsString *ts_intl_datetime_numbering(TsDateTimeFormat *f, TsString *written) {
 /// `america/new_york`, which is the identifier as given under the spelling the
 /// database has. So the available zones are walked for a case-insensitive
 /// match, and the host's is what a call that named none gets.
-TsString *ts_intl_datetime_zone(TsDateTimeFormat *f, TsString *written) {
-  (void)f;
-  if (written && ts_str_bytes(written) > 0) return tsi_zone_cased(written);
+TsString *ts_intl_datetime_zone(TsDateTimeFormat *f) {
+  if (f->zone && ts_str_bytes(f->zone) > 0) return tsi_zone_cased(f->zone);
   UErrorCode err = U_ZERO_ERROR;
   UChar id[192];
   int32_t n = ucal_getDefaultTimeZone(id, 192, &err);

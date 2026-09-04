@@ -126,4 +126,47 @@ try {
   console.log("rejected", e instanceof Error ? e.name : String(e));
 }
 
+// `toLocaleString`, which is `Intl.DateTimeFormat` over whichever fields the
+// class carries: three for a date, three for a time, six for both. A plain
+// value has no zone of its own, so the instant it goes through is UTC and the
+// fields come out the way they went in; an `Instant` has no wall clock either
+// and takes the host's, which is what node writes with no zone named.
+//
+// A zoned value is the one that names its zone at run time, which
+// `Intl.DateTimeFormat` takes as an expression: a formatter carries the zone
+// it was opened with, so a zone the compiler cannot see costs the slot and
+// nothing else.
+//
+// None of them takes an option bag. One has to be written at the call for the
+// skeleton to be a constant, and a method handed one has nowhere to write it.
+const when = Temporal.ZonedDateTime.from("2026-09-04T13:45:07+02:00[Europe/Berlin]");
+const point = Temporal.Instant.from("2026-09-04T13:45:07Z");
+const day = Temporal.PlainDate.from("2026-09-04");
+const clock = Temporal.PlainTime.from("13:45:07.123");
+const both = Temporal.PlainDateTime.from("2026-09-04T13:45:07");
+for (const tag of ["en-US", "en-GB", "de-DE", "fr-FR", "ja-JP", "ko-KR", "ar-EG", "hi-IN", "th-TH"]) {
+  console.log("date  ", day.toLocaleString(tag));
+  console.log("time  ", clock.toLocaleString(tag));
+  console.log("both  ", both.toLocaleString(tag));
+  console.log("zoned ", when.toLocaleString(tag));
+}
+console.log("zoned ", Temporal.ZonedDateTime.from("2026-09-04T13:45:07-04:00[America/New_York]").toLocaleString("en-US"));
+console.log("zoned ", Temporal.ZonedDateTime.from("2026-01-15T08:00:00+09:00[Asia/Tokyo]").toLocaleString("ja-JP"));
+console.log("point ", point.epochMilliseconds);
+
+// A year-month and a month-day are formatted only where the format's calendar
+// is the value's own, and this value's is `iso8601` while every locale's is
+// its own. So both are a `RangeError` in node too, and this is that error
+// rather than a gap here.
+try {
+  console.log(Temporal.PlainYearMonth.from("2026-09").toLocaleString("en-US"));
+} catch (e) {
+  console.log("rejected", e instanceof Error ? e.name : String(e), e instanceof Error ? e.message : "");
+}
+try {
+  console.log(Temporal.PlainMonthDay.from("--09-04").toLocaleString("en-US"));
+} catch (e) {
+  console.log("rejected", e instanceof Error ? e.name : String(e), e instanceof Error ? e.message : "");
+}
+
 export {};

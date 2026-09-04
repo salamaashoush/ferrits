@@ -985,9 +985,20 @@ fn datetime_operands<'a>(
         None => -1.0,
     };
     let text = if styled { String::new() } else { skeleton };
-    let zone = match written(b, opts, "timeZone", span)? {
-        Some(z) => Operand::Const(Const::Str(b.intern(&z))),
+    // The zone may be an expression, which is the one option here that may:
+    // a program reads it out of a profile or a request the way it reads a
+    // locale, and the runtime takes it as a string either way. What it costs
+    // is the slot, a formatter carrying the zone it was opened with.
+    let zone = match property(opts, "timeZone") {
         None => Operand::Const(Const::Undef),
+        Some(Expression::StringLiteral(z)) => {
+            Operand::Const(Const::Str(b.intern(z.value.as_str())))
+        }
+        Some(e) => {
+            let (rv, ty, repr) = b.expr(e)?;
+            let (rv, _, _) = b.convert(rv, ty, repr, &Ty::Str, Repr::F64);
+            b.materialise(rv, Ty::Str, Repr::F64)
+        }
     };
     // The hour cycle as a keyword on the locale, which is where ICU takes it
     // and is the only place it reaches both ways in: a `dateStyle` has no
@@ -1011,12 +1022,22 @@ fn datetime_operands<'a>(
     let keywords = keys.join(";");
     // The zone goes in the key: two call sites written the same way share one
     // formatter, and a `UDateFormat` carries the zone it was opened with.
-    let zone_key = written(b, opts, "timeZone", span)?.unwrap_or_default();
-    let slot = formatter_slot(
-        b,
-        locales,
-        &format!("date {text} {zone_key} {keywords} {hour12} {date_style} {time_style}"),
-    );
+    let zone_key = match property(opts, "timeZone") {
+        None => String::new(),
+        Some(Expression::StringLiteral(z)) => z.value.to_string(),
+        // Nothing the compiler can key a slot on, so there is no slot: the
+        // marker is a character no zone name carries.
+        Some(_) => "\u{1}".to_string(),
+    };
+    let slot = if zone_key == "\u{1}" {
+        Operand::Const(Const::Undef)
+    } else {
+        formatter_slot(
+            b,
+            locales,
+            &format!("date {text} {zone_key} {keywords} {hour12} {date_style} {time_style}"),
+        )
+    };
     let tag = locale_operand(b, locales)?;
     Ok(vec![
         slot,

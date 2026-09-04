@@ -116,6 +116,16 @@ export class Instant {
       + subsecond(dt.millisecond * 1000000 + dt.microsecond * 1000 + dt.nanosecond) + "Z";
   }
 
+  /// The instant as the host's own clock reads it, which is what node writes
+  /// with no zone named: an instant is a point on the line and the wall clock
+  /// that shows it is the machine's.
+  toLocaleString(locales?: string): string {
+    return new Intl.DateTimeFormat(locales, {
+      year: "numeric", month: "numeric", day: "numeric",
+      hour: "numeric", minute: "numeric", second: "numeric",
+    }).format(this.epochMilliseconds);
+  }
+
   toJSON(): string {
     return this.toString();
   }

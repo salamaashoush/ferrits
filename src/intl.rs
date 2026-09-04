@@ -485,12 +485,9 @@ fn datetime(out: &mut Resolved, opts: Option<&Expression<'_>>) {
         vec![Arg::Str(text(opts, "numberingSystem").unwrap_or_default())],
         Kind::Str,
     );
-    out.live(
-        "timeZone",
-        "ts_intl_datetime_zone",
-        vec![Arg::Str(text(opts, "timeZone").unwrap_or_default())],
-        Kind::Str,
-    );
+    // The zone the format was opened with rather than the option, because the
+    // option may be an expression: this is the one of them that may.
+    out.live("timeZone", "ts_intl_datetime_zone", vec![], Kind::Str);
     let styled = text(opts, "dateStyle").is_some() || text(opts, "timeStyle").is_some();
     let implied = date_defaults(opts, styled);
     let has_hour = text(opts, "timeStyle").is_some()

@@ -401,6 +401,22 @@ export class ZonedDateTime {
       + name + suffix;
   }
 
+  /// The wall clock in this value's own zone, with the zone's short name
+  /// after it: `2026-09-04T13:45:07+02:00[Europe/Berlin]` is
+  /// `9/4/2026, 1:45:07 PM GMT+2` in `en-US`.
+  ///
+  /// The zone is an expression rather than a written string, which is the one
+  /// option `Intl.DateTimeFormat` takes that way: a formatter carries the zone
+  /// it was opened with, so a zone the compiler cannot see costs the slot and
+  /// nothing else.
+  toLocaleString(locales?: string): string {
+    return new Intl.DateTimeFormat(locales, {
+      year: "numeric", month: "numeric", day: "numeric",
+      hour: "numeric", minute: "numeric", second: "numeric",
+      timeZoneName: "short", timeZone: this.timeZoneId,
+    }).format(this.epochMilliseconds);
+  }
+
   toJSON(): string {
     return this.toString();
   }

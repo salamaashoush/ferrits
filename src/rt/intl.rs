@@ -175,7 +175,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // widths it chose rather than the ones the call asked for.
     rt("ts_intl_datetime_calendar", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_numbering", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_intl_datetime_zone", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_intl_datetime_zone", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_cycle", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_hour12", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_field", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
