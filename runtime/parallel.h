@@ -26,6 +26,11 @@ typedef struct TsParTask {
   TsParThunk run;
   void *closure;
   void *out;
+  // What the body raised, if it did. Written before `state` below and read
+  // after it, so the release and acquire on that word are what hand the error
+  // over: it crosses as a move and needs no count either thread can touch.
+  void *err;
+  const TsElemOps *err_ops;
   // Plain rather than `_Atomic`, and reached through the `__atomic_*`
   // builtins, which is the convention the rest of the runtime already has:
   // `TsWorker::rc` and `TsWorker::stop` are the same shape.
@@ -57,6 +62,15 @@ typedef struct TsDeque {
 
 // How many ways a data-parallel call splits, which is the pool's width.
 double ts_par_width(void);
+
+// The landing pad the compiler writes into every kernel and every thunk.
+//
+// An exception raised on a pool thread has no handler above it, so without
+// this it would leave the thread rather than the call. This takes it out of
+// the raise's two globals and leaves it where whoever ran the body looks;
+// `ts_par_run`, `ts_par_join` and `ts_par_scope_close` raise it again on the
+// thread that started the call, once every slice is in.
+void ts_par_caught(void);
 
 // One kernel over `n` elements, divided between the pool and the caller.
 // Declared here as well as defined in `parallel.c` because `ts_par_scatter`

@@ -41,6 +41,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_par_scope_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_par_scope_spawn", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_par_scope_close", "void", &["ptr"], Flag::NONE),
+    // The landing pad the compiler writes into every kernel and every thunk.
+    // An exception raised on a pool thread has no handler above it, so this is
+    // the handler: it takes the error out of the raise's two globals, and the
+    // three helpers above raise it again on the thread that started the call.
+    rt("ts_par_caught", "void", &[], Flag::NOUNWIND),
     // What hands a value to the threads: its count becomes the encoding's
     // negative half and every later dup and drop of it is atomic. One way
     // only, and only for the two shapes a parallel body may read.

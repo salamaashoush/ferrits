@@ -127,8 +127,68 @@ static TsParTask *deque_steal(TsDeque *d) {
   return t;
 }
 
+// ------------------------------------------------------------- the error
+//
+// A body that throws used to be refused, because an exception raised on a pool
+// thread has no handler above it and would leave the thread rather than the
+// call. The compiler writes a landing pad into every kernel and every thunk
+// now, and the pad calls `ts_par_caught`: the error stops here, whoever ran
+// the body takes it away, and the thread that started the call raises it again
+// once every slice is in.
+//
+// **It crosses as a move and needs no atomic count.** One thread made it,
+// nobody else touches it, and the wait at the end of the call is a
+// happens-before. That is the first value to cross a thread boundary here that
+// is not a number.
+static _Thread_local void *par_err;
+static _Thread_local const TsElemOps *par_err_ops;
+
+void ts_par_caught(void) {
+  void *e = tsi_exc;
+  const TsElemOps *ops = tsi_exc_ops;
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  // A body raises once and returns, and whoever ran it takes the error away
+  // before running another, so there is never a second one to keep.
+  if (par_err) {
+    if (e && ops && ops->drop) ops->drop(e);
+    return;
+  }
+  par_err = e;
+  par_err_ops = ops;
+}
+
+static void drop_err(void *e, const TsElemOps *ops) {
+  if (e && ops && ops->drop) ops->drop(e);
+}
+
+// This thread's error, moved into a slot that outlives the body that raised it.
+static void take_err(void **e, const TsElemOps **ops) {
+  *e = par_err;
+  *ops = par_err_ops;
+  par_err = NULL;
+  par_err_ops = NULL;
+}
+
+// The same, keeping whichever came first. `join` runs its left half before its
+// right, so a pair where both throw raises what running them in order would
+// have raised.
+static void keep_err(void **e, const TsElemOps **ops) {
+  void *n = NULL;
+  const TsElemOps *n_ops = NULL;
+  take_err(&n, &n_ops);
+  if (!n) return;
+  if (*e) {
+    drop_err(n, n_ops);
+    return;
+  }
+  *e = n;
+  *ops = n_ops;
+}
+
 static void run_task(TsParTask *t) {
   t->run(t->closure, t->out);
+  take_err(&t->err, &t->err_ops);
   __atomic_store_n(&t->state, TS_TASK_DONE, __ATOMIC_RELEASE);
 }
 
@@ -187,6 +247,13 @@ typedef struct TsParJob {
   // Which of the two `fn` is. A flag rather than two job types, the rest of
   // the job being the same either way.
   int32_t scatter;
+  // What the lowest slice to throw raised, and which slice that was. Under
+  // `par_lock`, which is free here: a throw ends the call, so the lock is
+  // taken once rather than per element, and a pair of atomics would need two
+  // words kept in step anyway.
+  void *err;
+  const TsElemOps *err_ops;
+  int32_t err_slot;
 } TsParJob;
 
 // One data-parallel job in flight at a time. `par_job` is a pointer to the
@@ -278,16 +345,44 @@ int32_t ts_par_configure(double threads, double stack, void *name) {
   return 1;
 }
 
+// The error this slice raised, kept if this is the lowest slice to have raised
+// one.
+//
+// Lowest rather than first to arrive. A slice walks its own range upwards and
+// the slices divide the range in order, so the lowest slice holding an error
+// is the element a serial loop would have stopped at: which error a `parMap`
+// throws is the program's rather than the schedule's, and the same at one
+// thread and at thirty-two.
+static void publish_err(TsParJob *j, int32_t slot) {
+  void *e = NULL;
+  const TsElemOps *ops = NULL;
+  take_err(&e, &ops);
+  if (!e) return;
+  pthread_mutex_lock(&par_lock);
+  if (!j->err || slot < j->err_slot) {
+    void *old = j->err;
+    const TsElemOps *old_ops = j->err_ops;
+    j->err = e;
+    j->err_ops = ops;
+    j->err_slot = slot;
+    e = old;
+    ops = old_ops;
+  }
+  pthread_mutex_unlock(&par_lock);
+  drop_err(e, ops);
+}
+
 static void run_slice(TsParJob *j, int32_t slot) {
   int64_t from = j->n * slot / j->width;
   int64_t to = j->n * (slot + 1) / j->width;
   if (j->scatter) {
     TsParScatter run = (TsParScatter)j->fn;
     run(j->closure, j->src, j->dst, j->offsets, from, to, slot);
-    return;
+  } else {
+    TsParKernel run = (TsParKernel)j->fn;
+    run(j->closure, j->src, j->dst, from, to, slot, j->base);
   }
-  TsParKernel run = (TsParKernel)j->fn;
-  run(j->closure, j->src, j->dst, from, to, slot, j->base);
+  publish_err(j, slot);
 }
 
 // How many threads are looking for work rather than parked. A `join` that
@@ -449,6 +544,9 @@ void ts_par_run(void *fn, void *closure, void *src, void *dst, double n,
   j.base = (int64_t)base;
   j.width = 1;
   par_dispatch(&j);
+  // Every slice is in by here, which is what makes raising it now safe: the
+  // wait above is the happens-before, and nothing else holds the value.
+  if (j.err) ts_throw(j.err, j.err_ops);
 }
 
 // `parFilter`'s second pass. Through the same splitter, so a scatter is
@@ -467,6 +565,7 @@ void ts_par_scatter(void *fn, void *closure, void *src, void *dst, void *offsets
   j.width = 1;
   j.scatter = 1;
   par_dispatch(&j);
+  if (j.err) ts_throw(j.err, j.err_ops);
 }
 
 // --------------------------------------------------------------- fork-join
@@ -499,21 +598,32 @@ static void ensure_pool(void) {
   pthread_mutex_unlock(&par_lock);
 }
 
+// A half that threw does not stop the other one, and it cannot: by the time
+// this thread knows, a thief may already be running it, and the task lives on
+// this frame's stack so returning before it is done is not an option. Both
+// halves run, and the left one's error is the one raised, which is what
+// running them in order would have done.
 void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb) {
   TsParThunk ra = (TsParThunk)fa;
   TsParThunk rb = (TsParThunk)fb;
   ensure_pool();
   TsDeque *d = own_deque();
-  TsParTask t = { rb, cb, outb, TS_TASK_OPEN };
+  TsParTask t = { rb, cb, outb, NULL, NULL, TS_TASK_OPEN };
+  void *err = NULL;
+  const TsElemOps *err_ops = NULL;
   // No deque and nowhere to push: run them in order, which is what a `join`
   // means when there is nobody to help.
   if (!d || !deque_push(d, &t)) {
     ra(ca, outa);
+    take_err(&err, &err_ops);
     rb(cb, outb);
+    keep_err(&err, &err_ops);
+    if (err) ts_throw(err, err_ops);
     return;
   }
   wake_pool();
   ra(ca, outa);
+  take_err(&err, &err_ops);
 
   // What is on our own end, newest first. Anything the first half left behind
   // is ours to finish before the task we are waiting for.
@@ -522,7 +632,9 @@ void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb)
     if (!p) break;
     if (p == &t) {
       rb(cb, outb);
+      keep_err(&err, &err_ops);
       __atomic_store_n(&t.state, TS_TASK_DONE, __ATOMIC_RELEASE);
+      if (err) ts_throw(err, err_ops);
       return;
     }
     run_task(p);
@@ -533,6 +645,15 @@ void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb)
   while (__atomic_load_n(&t.state, __ATOMIC_ACQUIRE) != TS_TASK_DONE) {
     if (!steal_one()) sched_yield();
   }
+  // The acquire above is what makes these two safe to read: whoever ran the
+  // task wrote them before the release that ended the wait.
+  if (err) {
+    drop_err(t.err, t.err_ops);
+  } else {
+    err = t.err;
+    err_ops = t.err_ops;
+  }
+  if (err) ts_throw(err, err_ops);
 }
 
 // One task with nobody waiting on it, which is what a scope's `spawn` is.
@@ -549,7 +670,64 @@ typedef struct TsParScope {
   int32_t kind;
   TsParTask **tasks;
   int32_t n, cap;
+  // What the earliest-spawned task to throw raised, and which task that was.
+  // The tasks are waited for newest first, so the index is what keeps the
+  // answer the program's rather than the order they happened to finish in.
+  void *err;
+  const TsElemOps *err_ops;
+  int32_t err_at;
 } TsParScope;
+
+static void scope_err(TsParScope *sc, int32_t at, void *e, const TsElemOps *ops) {
+  if (!e) return;
+  if (sc->err && at > sc->err_at) {
+    drop_err(e, ops);
+    return;
+  }
+  drop_err(sc->err, sc->err_ops);
+  sc->err = e;
+  sc->err_ops = ops;
+  sc->err_at = at;
+}
+
+// Every task waited for and freed, with the earliest error left on the scope.
+//
+// Both ways out of a scope come here. `close` is the ordinary one and raises
+// what this leaves; `drop` is the one an exception took, and a task still
+// holds a pointer into the frame that spawned it either way, so the waiting is
+// not optional.
+static void scope_drain(TsParScope *sc) {
+  // What an exception already in flight is carrying. A task run from here may
+  // raise one of its own, and a raise writes these two before it looks for a
+  // handler, so without this the handler already on its way would read the
+  // wrong value. `drop` reaches here on exactly that path.
+  void *held = tsi_exc;
+  const TsElemOps *held_ops = tsi_exc_ops;
+  // Newest first, which is the order they would have come off our own deque.
+  for (int32_t i = sc->n - 1; i >= 0; i--) {
+    TsParTask *t = sc->tasks[i];
+    while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != TS_TASK_DONE) {
+      // Ours if it is still on our deque, and otherwise somebody has it and
+      // the best thing to do is take a piece of whatever else is going.
+      TsDeque *d = my_deque;
+      TsParTask *p = d ? deque_pop(d) : NULL;
+      if (p) {
+        run_task(p);
+        continue;
+      }
+      if (!steal_one()) sched_yield();
+    }
+    scope_err(sc, i, t->err, t->err_ops);
+    ts_closure_drop(t->closure);
+    free(t);
+  }
+  free(sc->tasks);
+  sc->tasks = NULL;
+  sc->n = 0;
+  sc->cap = 0;
+  tsi_exc = held;
+  tsi_exc_ops = held_ops;
+}
 
 void *ts_par_scope_open(void) {
   TsParScope *sc = ts_alloc((int64_t)sizeof(TsParScope));
@@ -570,10 +748,12 @@ void ts_par_scope_drop(void *p) {
   TsParScope *sc = p;
   if (!sc || sc->rc == TS_RC_PERSISTENT) return;
   if (--sc->rc > 0) return;
-  // `close` already waited and freed the tasks. A scope reaching zero without
-  // having been closed is one the body never left, which cannot happen: the
-  // lowering emits the close on the way out.
-  free(sc->tasks);
+  // Usually `close` has already waited and left nothing to do. A scope
+  // reaching zero with tasks still on it is one whose body threw, so the close
+  // never ran and this is the last chance to wait for them; their own errors
+  // go with the one already in flight.
+  scope_drain(sc);
+  drop_err(sc->err, sc->err_ops);
   ts_free(sc, (int64_t)sizeof(TsParScope));
 }
 
@@ -587,7 +767,11 @@ void ts_par_scope_spawn(void *scope, void *fn, void *closure, void *out) {
     if (!grown) {
       // Run it here rather than lose it. Fewer threads is a schedule; a task
       // that never ran is a wrong answer.
+      void *e = NULL;
+      const TsElemOps *ops = NULL;
       ((TsParThunk)fn)(closure, out);
+      take_err(&e, &ops);
+      scope_err(sc, sc->n, e, ops);
       return;
     }
     sc->tasks = grown;
@@ -597,7 +781,11 @@ void ts_par_scope_spawn(void *scope, void *fn, void *closure, void *out) {
   if (!t) {
     // Run it here rather than lose it, and take no reference: the call is over
     // before this returns, so the caller's own is enough.
+    void *e = NULL;
+    const TsElemOps *ops = NULL;
     ((TsParThunk)fn)(closure, out);
+    take_err(&e, &ops);
+    scope_err(sc, sc->n, e, ops);
     return;
   }
   t->run = (TsParThunk)fn;
@@ -624,25 +812,10 @@ void ts_par_scope_spawn(void *scope, void *fn, void *closure, void *out) {
 
 void ts_par_scope_close(void *scope) {
   TsParScope *sc = scope;
-  // Newest first, which is the order they would have come off our own deque.
-  for (int32_t i = sc->n - 1; i >= 0; i--) {
-    TsParTask *t = sc->tasks[i];
-    while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != TS_TASK_DONE) {
-      // Ours if it is still on our deque, and otherwise somebody has it and
-      // the best thing to do is take a piece of whatever else is going.
-      TsDeque *d = my_deque;
-      TsParTask *p = d ? deque_pop(d) : NULL;
-      if (p) {
-        run_task(p);
-        continue;
-      }
-      if (!steal_one()) sched_yield();
-    }
-    ts_closure_drop(t->closure);
-    free(t);
-  }
-  free(sc->tasks);
-  sc->tasks = NULL;
-  sc->n = 0;
-  sc->cap = 0;
+  scope_drain(sc);
+  void *e = sc->err;
+  const TsElemOps *ops = sc->err_ops;
+  sc->err = NULL;
+  sc->err_ops = NULL;
+  if (e) ts_throw(e, ops);
 }
