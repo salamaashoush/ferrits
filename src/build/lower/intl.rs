@@ -271,6 +271,15 @@ fn locale_operand<'a>(
     b: &mut Builder<'a>,
     locales: Option<&'a Argument<'a>>,
 ) -> R<Operand> {
+    // Which tags this program can reach, recorded on the way past. It is what
+    // the data is sliced to, so a tag it cannot read has to widen the slice to
+    // everything rather than be left out: `--icu` is how a program that builds
+    // its tag says which locales it means.
+    match locales.and_then(|a| a.as_expression()) {
+        Some(Expression::StringLiteral(s)) => b.icu.saw(&s.value),
+        Some(_) => b.icu.dynamic = true,
+        None => b.icu.saw(&crate::icu::host_locale()),
+    }
     match locales.and_then(|a| a.as_expression()) {
         Some(e) => {
             let (rv, ty, repr) = b.expr(e)?;
@@ -1022,6 +1031,7 @@ fn currency_code<'a>(
     let Some(code) = written(b, opts, "currency", span)? else {
         return err(b.file, span, "`style: \"currency\"` needs a `currency` written beside it");
     };
+    b.icu.currency = true;
     if code.len() != 3 || !code.bytes().all(|c| c.is_ascii_alphabetic()) {
         return err(b.file, span, format!("`{code}` is not a currency code; a code is three letters"));
     }
@@ -1038,6 +1048,7 @@ fn unit_name<'a>(
     let Some(unit) = written(b, opts, "unit", span)? else {
         return err(b.file, span, "`style: \"unit\"` needs a `unit` written beside it");
     };
+    b.icu.unit = true;
     let parts: Vec<&str> = unit.split("-per-").collect();
     let ok = parts.len() <= 2 && parts.iter().all(|p| UNITS.contains(p));
     if !ok {

@@ -191,6 +191,10 @@ enum FmtPiece {
 pub struct Builder<'a> {
     a: &'a Analysis,
     graph: &'a Graph<'a>,
+    /// What the program asks of ICU's locale data, gathered as `Intl` is
+    /// lowered. Every option is written at the call, so the set is known
+    /// before the program runs and the data can be sliced to it.
+    pub icu: crate::icu::Needs,
     /// The file whose statements are being lowered. Symbol resolution and the
     /// name-keyed scopes both read it.
     file: FileId,

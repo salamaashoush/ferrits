@@ -60,6 +60,7 @@ impl<'a> Builder<'a> {
         // the wrong answer: it is a value position everywhere else and this is
         // not one. The checker gives the call `string | undefined` for it, and
         // the two sides meet in a slot.
+        let spacing = Spacing { num, text, compact };
         let optional = matches!(&vty, Ty::Opt(_, n) if n.undef && !n.null);
         if optional {
             let out = Ty::Str.opt();
@@ -83,29 +84,27 @@ impl<'a> Builder<'a> {
             } else {
                 v.clone()
             };
-            let doc = self.json_document(held, &inner, Repr::F64, num, text, compact, span)?;
+            let doc = self.json_document(held, &inner, Repr::F64, &spacing, span)?;
             self.emit(StmtKind::Assign(Place::Local(slot), doc));
             self.terminate(Term::Goto(after));
             self.start(after);
             return Ok((RValue::Use(Operand::Copy(Place::Local(slot))), out, Repr::F64));
         }
-        let out = self.json_document(v, &vty, vrepr, num, text, compact, span)?;
+        let out = self.json_document(v, &vty, vrepr, &spacing, span)?;
         Ok((out, Ty::Str, Repr::F64))
     }
 
     /// The document one value writes, which is the whole of what
     /// `JSON.stringify` was before an absent one had to answer nothing.
-    #[allow(clippy::too_many_arguments)]
     fn json_document(
         &mut self,
         v: Operand,
         vty: &Ty,
         vrepr: Repr,
-        num: Operand,
-        text: Operand,
-        compact: bool,
+        spacing: &Spacing,
         span: Span,
     ) -> R<RValue> {
+        let Spacing { num, text, compact } = spacing.clone();
         let w = self.rt_call("ts_json_begin", vec![num, text], Ty::Undef, Repr::F64);
         let w = self.into_temp(w, Ty::Undef, Repr::F64);
         let outer = std::mem::replace(&mut self.json_compact, compact);
@@ -705,4 +704,16 @@ pub fn parse<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (rv, ty, repr) = b.expr(e)?;
     let text = b.materialise(rv, ty, repr);
     Ok((b.rt_call("ts_json_parse", vec![text], Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64))
+}
+
+/// What `JSON.stringify`'s third argument settled: the two the runtime takes
+/// and whether the walk may use the compact separators.
+///
+/// One value rather than three arguments because the writer is now called
+/// twice, once on each side of the branch an absent value takes.
+#[derive(Clone)]
+struct Spacing {
+    num: Operand,
+    text: Operand,
+    compact: bool,
 }

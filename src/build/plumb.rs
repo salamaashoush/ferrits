@@ -6,6 +6,7 @@ use super::*;
 impl<'a> Builder<'a> {
     pub fn new(a: &'a Analysis, graph: &'a Graph<'a>) -> Builder<'a> {
         Builder {
+            icu: crate::icu::Needs::default(),
             argc: None,
             scope: 0,
             a,

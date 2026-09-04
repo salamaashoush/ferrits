@@ -1,4 +1,5 @@
 mod build;
+mod icu;
 mod install;
 mod coro;
 mod cycle;
@@ -261,6 +262,7 @@ fn main() {
     let mut opt: Option<String> = None;
     let mut lto: Option<bool> = None;
     let mut release = false;
+    let mut icu_slice = IcuSlice::Reached;
     let mut fast_math = false;
     let mut strict_f64 = false;
     let mut unchecked_index = false;
@@ -293,6 +295,19 @@ fn main() {
             "--fips-module" => fips_module = true,
             "--no-lto" => lto = Some(false),
             "--release" => release = true,
+            // Which locales the program carries data for. The default is what
+            // its calls write, which is what makes a formatting program small;
+            // a program whose tag arrives in a request says so here.
+            _ if a.starts_with("--icu=") => {
+                let rest = &a["--icu=".len()..];
+                icu_slice = if rest == "full" {
+                    IcuSlice::Full
+                } else {
+                    IcuSlice::Named(
+                        rest.split(',').filter(|t| !t.is_empty()).map(str::to_string).collect(),
+                    )
+                };
+            }
             "--emit-mir" => emit_mir = true,
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" => opt = Some(a.clone()),
             "--target" => target = it.next().cloned(),
@@ -459,8 +474,8 @@ fn main() {
 
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let t1 = std::time::Instant::now();
-    let ir = match build_via_mir(&graph, &analysis, &module_name, fast_math, rc_check) {
-        Ok(ir) => ir,
+    let (ir, icu_needs) = match build_via_mir(&graph, &analysis, &module_name, fast_math, rc_check) {
+        Ok(pair) => pair,
         Err(e) => {
             report(&e);
             std::process::exit(1);
@@ -546,7 +561,7 @@ fn main() {
 
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.
-    let mut asm_flags: Vec<String> = vec![opt, "-Wno-override-module".into()];
+    let mut asm_flags: Vec<String> = vec![opt.clone(), "-Wno-override-module".into()];
     // A section per function and per constant, which is what lets
     // `--gc-sections` take the program's own object apart the way it already
     // takes the runtime archive apart.
@@ -568,7 +583,13 @@ fn main() {
     // the whole of it, so what is being divided is the backend's work and
     // nothing else; `src/shard.rs` carries why nothing is ever copied.
     let chunks = shard::split(&ir, shard_count(&ir));
-    let objects = program_objects(&dir, &chunks, &asm_flags, &tc);
+    let mut objects = program_objects(&dir, &chunks, &asm_flags, &tc);
+    // The locale data this program reaches, sliced to it and compiled beside
+    // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
+    // is the one worth 31.6 MB.
+    if let Some(o) = icu_data_object(&dir, &ir, &icu_needs, &icu_slice, &opt, &tc) {
+        objects.push(o);
+    }
 
     let mut cc = tc.command(false);
     cc.args(&asm_flags);
@@ -1024,7 +1045,6 @@ fn runtime_objects(
     let boringssl = locate_boringssl();
     let boringssl_asm = locate_boringssl_asm();
     let icu = locate_icu();
-    let icu_data = locate_icu_data();
 
     // The vendored ones are compiled from the same flags with this project's
     // warnings taken back out, which is the only difference between them.
@@ -1288,16 +1308,13 @@ fn runtime_objects(
         icu_flags.iter().cloned().chain(["-DU_I18N_IMPLEMENTATION=1".to_string()]).collect();
     for (i, p) in icu.iter().enumerate() {
         let name = ICU_UNITS[i];
-        let flags =
-            if name.starts_with("vendor/icu/common/") { &icu_common } else { &icu_i18n };
+        // The stub is the common library's symbol, so it takes that define.
+        let flags = if name.starts_with("vendor/icu/i18n/") { &icu_i18n } else { &icu_common };
         units.push(Unit::new(p, name, flags));
     }
-    // The data, which is an `.incbin` and so takes neither standard nor
-    // warning set. Not instrumented either: it is 31.6 MB of read-only bytes
-    // with no code in it, and ASan has redzones to add around every one of
-    // them.
-    let icu_data_flags: Vec<String> = vec![opt_level.into()];
-    units.push(Unit::new(&icu_data, ICU_DATA_UNIT, &icu_data_flags));
+    // The data is not here. It is sliced to the program that asked for it, so
+    // it is compiled beside that program's own object rather than shared: the
+    // archive is one per machine and the package is one per program.
     // raylib reaches the window system's own headers, `X11/Xlib.h` on Linux
     // and Cocoa on macOS, and those belong to the machine rather than to any
     // compiler: zig bundles a libc for every target it knows and no target's
@@ -2201,7 +2218,13 @@ const BORINGSSL_ASM: [&str; 123] = [
 /// taking the rest, and the five constructors still declared and not built are
 /// bindings over files that are already here. `NEXT-ICU.md` has the two axes
 /// `--icu` slices along, and neither of them is a shorter list than this.
-const ICU_UNITS: [&str; 456] = [
+const ICU_UNITS: [&str; 457] = [
+    // ICU's own empty package, which is here for the archive's sake rather
+    // than for any program's. A program that reaches `Intl` carries its own
+    // sliced package and defines `icudt78_dat` before the archive is read, so
+    // this member is never taken; the runtime's C tests link every unit and
+    // define none, and without it they do not link at all.
+    "vendor/icu/stubdata/stubdata.cpp",
     "vendor/icu/common/appendable.cpp", "vendor/icu/common/bmpset.cpp",
     "vendor/icu/common/brkeng.cpp", "vendor/icu/common/brkiter.cpp",
     "vendor/icu/common/bytesinkutil.cpp", "vendor/icu/common/bytestream.cpp",
@@ -2422,6 +2445,8 @@ const ICU_UNITS: [&str; 456] = [
 /// so it is the whole of what `--icu` has to slice, and it is not per target:
 /// one little-endian package answers every LE machine where a Rust staticlib
 /// would have been rebuilt for each.
+/// The assembly that includes the package, compiled per program rather than
+/// into the archive: the code is the same everywhere and the data is not.
 const ICU_DATA_UNIT: &str = "vendor/icu/icudata.S";
 
 /// The C++ units, which are why the link line asks for the
@@ -2749,10 +2774,6 @@ fn locate_icu() -> Vec<PathBuf> {
     ICU_UNITS.iter().map(|u| dir.join(u)).collect()
 }
 
-fn locate_icu_data() -> PathBuf {
-    runtime_dir().join(ICU_DATA_UNIT)
-}
-
 fn locate_boringssl() -> Vec<PathBuf> {
     let dir = runtime_dir();
     BORINGSSL_UNITS.iter().map(|u| dir.join(u)).collect()
@@ -2969,6 +2990,11 @@ OPTIONS
     --rc-check    trap on a reference counting mistake instead of carrying on
     --sanitize    build with the address and undefined behaviour sanitisers,
                   and stop at the first thing either of them finds
+    --icu=<tags>  which locales `Intl` carries data for, as a comma-separated
+                  list, or `full` for every locale ICU has. The default is the
+                  tags the program writes, which is what makes a formatting
+                  program 2 MB rather than 33; a program that reads its tag
+                  out of a request header carries them all and says so here
     --emit-llvm   same as the `emit` command
     --run         same as the `run` command"
     );
@@ -2983,7 +3009,7 @@ fn build_via_mir(
     module_name: &str,
     fast_math: bool,
     rc_check: bool,
-) -> Result<String, infer::Error> {
+) -> Result<(String, icu::Needs), infer::Error> {
     let tp = std::time::Instant::now();
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let mut b = build::Builder::new(analysis, graph);
@@ -3192,10 +3218,109 @@ fn build_via_mir(
     if phase {
         eprintln!("  emit: {} ms ({} bytes)", te.elapsed().as_millis(), ir.len());
     }
-    Ok(ir)
+    Ok((ir, b.icu.clone()))
 }
 
 fn fail(msg: &str) -> ! {
     eprintln!("tsllvm: {msg}");
     std::process::exit(1);
+}
+
+/// The program's own copy of ICU's data, sliced to what it reaches.
+///
+/// `None` where the program reaches no `Intl` at all, which is nearly all of
+/// them: the object is 31.6 MB before slicing and nothing links it by
+/// accident, the archive member holding the binding not being taken either.
+///
+/// The slice is written into the program's build directory under the name ICU
+/// gave the package, because `icudata.S` includes it by that name and because
+/// ICU derives an item's expected prefix from it. The assembly is the vendored
+/// one, compiled here rather than in the shared archive: the code is the same
+/// for every program and the data is not.
+fn icu_data_object(
+    dir: &Path,
+    ir: &str,
+    needs: &icu::Needs,
+    asked: &IcuSlice,
+    opt_level: &str,
+    tc: &Toolchain,
+) -> Option<PathBuf> {
+    let surfaces = icu::Surfaces::of(ir);
+    if !surfaces.any() {
+        return None;
+    }
+    let source = runtime_dir().join("vendor/icu/data/icudt78l.dat");
+    let bytes = std::fs::read(&source)
+        .unwrap_or_else(|e| fail(&format!("reading {}: {e}", source.display())));
+    let package = icu::Package::read(&bytes).unwrap_or_else(|e| fail(&e));
+    let all: Vec<String> = package.items.iter().map(|i| i.name.clone()).collect();
+    // What the call sites asked for, widened by what `--icu` named.
+    let mut needs = needs.clone();
+    let mut every = false;
+    match asked {
+        IcuSlice::Reached => {}
+        // The world, which is what a program reading a tag out of a request
+        // header wants and is the package ICU ships.
+        IcuSlice::Full => every = true,
+        IcuSlice::Named(tags) => {
+            for t in tags {
+                needs.saw(t);
+            }
+        }
+    }
+    let keep = if every {
+        all.iter().cloned().collect()
+    } else {
+        package.closure(&icu::roots(&package, &needs, &surfaces, &all))
+    };
+    let sliced = package.write(&keep);
+    if std::env::var_os("TSLLVM_ICU").is_some() {
+        eprintln!(
+            "icu: {} of {} items, {:.2} MB of {:.2}",
+            keep.len(),
+            all.len(),
+            sliced.len() as f64 / 1_048_576.0,
+            bytes.len() as f64 / 1_048_576.0
+        );
+        if std::env::var_os("TSLLVM_ICU_LIST").is_some() {
+            for n in &keep {
+                eprintln!("  {n}");
+            }
+        }
+    }
+    let data = dir.join("icudt78l.dat");
+    if let Some(keep_at) = std::env::var_os("TSLLVM_ICU_SAVE") {
+        let _ = std::fs::write(PathBuf::from(keep_at), &sliced);
+    }
+    std::fs::write(&data, &sliced)
+        .unwrap_or_else(|e| fail(&format!("writing {}: {e}", data.display())));
+    let obj = dir.join("icudata.o");
+    let asm = runtime_dir().join(ICU_DATA_UNIT);
+    // The build directory first on the include path, so the `.incbin` finds
+    // this program's package rather than the whole one beside the assembly.
+    let status = tc
+        .command(false)
+        .arg(opt_level)
+        .arg(format!("-I{}", dir.display()))
+        .arg("-c")
+        .arg(&asm)
+        .arg("-o")
+        .arg(&obj)
+        .status();
+    match status {
+        Ok(s) if s.success() => Some(obj),
+        _ => fail("could not assemble the ICU data for this program"),
+    }
+}
+
+/// What `--icu` asked for.
+enum IcuSlice {
+    /// The locales the program writes, which is the default and is what makes
+    /// a formatting program small.
+    Reached,
+    /// A set named at the command line, for a program whose tag arrives in a
+    /// request rather than in its source.
+    Named(Vec<String>),
+    /// Every locale ICU carries.
+    Full,
 }
