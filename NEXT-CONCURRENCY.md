@@ -964,6 +964,33 @@ operations are only constant on one of its edges. A duplicated pad for the fast
 edge is what would fold again, and it is an emitter change of its own rather
 than part of this one.
 
+### A thread's name, and what keeps a loop up
+
+Landed 2026-09-04, and it is the first two of item five's list. Twenty-six of
+`node:worker_threads` were declared and not built; five of them are built now.
+
+**`new Worker(f, { name })` names the thread and both ends read it back.**
+`threadName` inside and `w.threadName` outside, which is node's own shape and
+was two `Todo`s and an option refused in an error message. The name is the
+parent's string *shared* rather than copied, for the reason a message that is
+one is: a string here is immutable. It is also the name the operating system
+knows the thread by, through the same `prctl` the pool's threads use and for
+the same reason: `_GNU_SOURCE` is off, so the name is set from inside.
+
+**`ref` and `unref` are two different mechanisms under one pair of names, and
+the difference is the whole of what makes them right.** A worker holds its
+parent's loop from `new Worker` until it exits, so `w.unref()` is that one hold
+given back and `w.ref()` is it taken again. A *port* holds its own loop for as
+long as it has a `message` listener, which is what stops a worker whose whole
+body is `parentPort.on("message", ...)` running out of work before the first
+message arrives. So `port.unref()` is an **override** rather than a hold given
+back: without the flag a listener registered after it would take the hold
+again, which is neither what the program wrote nor what node does.
+
+Both are the shape a program can see. `examples/modules/named/main.ts` exits 0
+where the same program without the `unref` waits for a message nobody is going
+to send, and node does both.
+
 ### `parSort`, and the merge that had to be parallel too
 
 Landed 2026-09-04, and it is item four of the third brief. rayon has `par_sort`
@@ -1142,6 +1169,12 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   `structuredClone` would share. A *move* where the sender does not keep the
   value is the optimisation over that rather than the way in, and it needs the
   whole-program field graph.
+- **The rest of `node:worker_threads`, which is twenty-one lines rather than
+  twenty-six.** `MessageChannel` as a real class, `receiveMessageOnPort`, and
+  `setEnvironmentData`/`getEnvironmentData` are what a program next reaches
+  for. `port.close()` is the one with a decision in it: node disconnects both
+  ends and both hear a `close` event, which is a message from one thread to the
+  other of a kind this queue does not carry.
 - **The message types read off the senders as well as the listeners.**
   `w.postMessage(x)` and `parentPort.postMessage(y)` are the other two of the
   four constraints, and both need the checker, so taking them wants a second
