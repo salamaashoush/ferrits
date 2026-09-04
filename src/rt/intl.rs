@@ -18,13 +18,18 @@ pub(super) static MEMBERS: &[Rt] = &[
     // cannot do: node rebuilds one on every construction because any string
     // can reach it at run time. A locale the compiler cannot see passes a null
     // slot and is opened per call, as node's is.
-    rt("ts_intl_number_new", "ptr", &["ptr", "ptr", "ptr", "double", "double"], Flag::NONE),
+    rt(
+        "ts_intl_number_new",
+        "ptr",
+        &["ptr", "ptr", "ptr", "ptr", "double", "double"],
+        Flag::NONE,
+    ),
     // The same without an object: `toLocaleString` builds one formatter,
     // formats once and throws it away, so this holds it on the stack.
     rt(
         "ts_intl_number_once",
         "ptr",
-        &["ptr", "double", "ptr", "ptr", "double", "double"],
+        &["ptr", "double", "ptr", "ptr", "ptr", "double", "double"],
         Flag::NONE,
     ),
     rt("ts_intl_number_dup", "void", &["ptr"], Flag::NOUNWIND),

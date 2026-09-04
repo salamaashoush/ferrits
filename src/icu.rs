@@ -612,6 +612,11 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     }
     if surfaces.datetime {
         dirs.push("zone/");
+        // The rule-based number formats, which a date reaches through a
+        // pattern rather than through a number: `ja`'s Japanese calendar
+        // writes the first year of an era as 元年, which is a spellout rule in
+        // `rbnf/ja.res`, and `udat_open` fails outright without it.
+        dirs.push("rbnf/");
         // A generic zone name falls back to the region's own display name
         // where the metazone has none: `timeZoneName: "shortGeneric"` for
         // Europe/Berlin is `Germany Time` in node and was `DE Time` here,
@@ -639,7 +644,15 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
                     // `de_DE`, and the closure adds the parents: taking every
                     // tag the written one is a prefix of kept 245 English
                     // currency bundles for a program that wrote `en`.
-                    i.strip_suffix(".res").is_some_and(|stem| needs.locales.contains(stem))
+                    //
+                    // A variant bundle is the one exception and is in the
+                    // closure rather than beside it, because it has parents of
+                    // its own: `ja_JP@calendar=japanese` reads
+                    // `ja_JP_TRADITIONAL.res`, which is nothing without them.
+                    i.strip_suffix(".res").is_some_and(|stem| {
+                        needs.locales.contains(stem)
+                            || variant_bases(stem).any(|b| needs.locales.contains(b))
+                    })
                 })
                 .cloned()
                 .collect();
@@ -683,11 +696,38 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
             out.insert(item.clone());
             continue;
         }
-        if stems.contains(stem) {
+        if stems.contains(stem) || variant_bases(stem).any(|b| stems.contains(b)) {
             out.insert(item.clone());
         }
     }
     out
+}
+
+/// The locales a variant bundle is a variant of.
+///
+/// ICU keeps a handful of bundles whose name is a locale plus an uppercase
+/// variant and reaches them by a rule no tag spells: `ja_JP@calendar=japanese`
+/// reads `ja_JP_TRADITIONAL.res` and not `ja_JP.res`, so a Japanese program
+/// asking for its own calendar failed at construction with an error naming no
+/// resource. There are seven in the whole package, and each is kept where the
+/// locale it is a variant of is.
+///
+/// A variant segment is empty or four or more capitals, which is what tells
+/// `de__PHONEBOOK` and `en_US_POSIX` from `en_GB` and `sr_Latn`: the fallback
+/// goes up and never down, so a region or a script must not be stripped.
+fn variant_bases(stem: &str) -> impl Iterator<Item = &str> {
+    let mut at = Some(stem);
+    std::iter::from_fn(move || {
+        let (base, last) = at?.rsplit_once('_')?;
+        let variant = last.is_empty()
+            || (last.len() >= 4 && last.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+        if !variant {
+            at = None;
+            return None;
+        }
+        at = Some(base);
+        Some(base)
+    })
 }
 
 /// Which of the eight surfaces a program reached, read off the module it

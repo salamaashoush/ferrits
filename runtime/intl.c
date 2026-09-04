@@ -50,9 +50,11 @@
 #include <unicode/uformattedvalue.h>
 #include <unicode/uloc.h>
 #include <unicode/unumberformatter.h>
+#include <unicode/unumsys.h>
 #include <unicode/upluralrules.h>
 #include <unicode/ureldatefmt.h>
 #include <unicode/ures.h>
+#include <unicode/uenum.h>
 #include <unicode/ustring.h>
 #include <unicode/utypes.h>
 
@@ -341,6 +343,207 @@ static void tsi_locale_of(TsString *tag, int surface, TsiLocale *out) {
   UErrorCode err = U_ZERO_ERROR;
   uloc_forLanguageTag(tsi_cstr(tag), out->id, sizeof out->id, NULL, &err);
   if (U_FAILURE(err) || out->id[0] == 0) tsi_default_locale(out);
+}
+
+/// `BestAvailableLocale`: the longest prefix of an identifier the surface has
+/// data of its own for.
+///
+/// Not the identifier the formatter is opened with, which is the tag as ICU
+/// spells it so ICU's own resource fallback can find the data. This is the
+/// other question, and it is the one `resolvedOptions().locale` answers:
+/// `new Intl.Collator("de-DE")` is `de` because there is no `coll/de_DE`, and
+/// `new Intl.NumberFormat("de-DE")` is `de-DE` because there is a `de_DE`.
+/// Where nothing on the way down has data, the answer is the host's locale,
+/// which is what the standard's `DefaultLocale` is.
+static void tsi_best_available(const char *base, int surface, char *out, int32_t cap) {
+  snprintf(out, (size_t)cap, "%s", base);
+  while (out[0] != 0) {
+    if (tsi_available(out, surface)) return;
+    char *cut = strrchr(out, '_');
+    if (!cut) break;
+    *cut = 0;
+  }
+  TsiLocale host;
+  tsi_default_locale(&host);
+  snprintf(out, (size_t)cap, "%s", host.id);
+  while (out[0] != 0) {
+    if (tsi_available(out, surface)) return;
+    char *cut = strrchr(out, '_');
+    if (!cut) break;
+    *cut = 0;
+  }
+  tsi_default_locale(&host);
+  snprintf(out, (size_t)cap, "%s", host.id);
+}
+
+/// Which Unicode extension keys a surface reads, which the standard calls its
+/// `[[RelevantExtensionKeys]]` and which decides what survives into the
+/// resolved tag. `-u-nu-thai` is part of `Intl.NumberFormat`'s answer and is
+/// dropped from `Intl.ListFormat`'s, both for the same tag.
+static const char *const *tsi_relevant_keys(int surface, int32_t *n) {
+  static const char *const NUMBERS[] = { "numbers" };
+  static const char *const DATE[] = { "calendar", "numbers", "hours" };
+  static const char *const COLL[] = { "collation", "colnumeric", "colcasefirst" };
+  switch (surface) {
+    case TSI_SURFACE_NUMBER:
+    case TSI_SURFACE_RELATIVE: *n = 1; return NUMBERS;
+    case TSI_SURFACE_DATETIME: *n = 3; return DATE;
+    case TSI_SURFACE_COLLATOR: *n = 3; return COLL;
+    default: *n = 0; return NUMBERS;
+  }
+}
+
+/// Whether a keyword value is one the resolved locale actually offers.
+///
+/// The standard drops a value the data does not have rather than failing on
+/// it, so `en-US-u-nu-bogus` is `en-US` with `latn` and not a `RangeError`.
+static int tsi_keyword_ok(const char *key, const char *value, const char *locale) {
+  if (strcmp(key, "numbers") == 0) {
+    UErrorCode err = U_ZERO_ERROR;
+    UNumberingSystem *ns = unumsys_openByName(value, &err);
+    // An algorithmic system spells a number in words or in letters rather
+    // than in digits, and ECMA-402 does not let one be asked for. The name has
+    // to come back the same, too: ICU finds `ARAB` and the standard's list
+    // holds `arab`, so node answers `latn` for the first.
+    const char *name = U_SUCCESS(err) && ns ? unumsys_getName(ns) : NULL;
+    int ok = name && !unumsys_isAlgorithmic(ns) && strcmp(name, value) == 0;
+    if (ns) unumsys_close(ns);
+    return ok;
+  }
+  if (strcmp(key, "hours") == 0) {
+    return strcmp(value, "h11") == 0 || strcmp(value, "h12") == 0
+        || strcmp(value, "h23") == 0 || strcmp(value, "h24") == 0;
+  }
+  if (strcmp(key, "colnumeric") == 0) {
+    return strcmp(value, "yes") == 0 || strcmp(value, "no") == 0;
+  }
+  if (strcmp(key, "colcasefirst") == 0) {
+    return strcmp(value, "upper") == 0 || strcmp(value, "lower") == 0
+        || strcmp(value, "no") == 0;
+  }
+  // A calendar or a collation, whose sets are the locale's own.
+  UErrorCode err = U_ZERO_ERROR;
+  const char *icu_key = strcmp(key, "calendar") == 0 ? "calendar" : "collation";
+  UEnumeration *values = strcmp(key, "calendar") == 0
+    ? ucal_getKeywordValuesForLocale(icu_key, locale, false, &err)
+    : ucol_getKeywordValuesForLocale(icu_key, locale, false, &err);
+  int ok = 0;
+  if (U_SUCCESS(err) && values) {
+    const char *one;
+    while ((one = uenum_next(values, NULL, &err)) != NULL && U_SUCCESS(err)) {
+      if (strcmp(one, value) == 0) {
+        ok = 1;
+        break;
+      }
+    }
+  }
+  if (values) uenum_close(values);
+  // `search` is a collation ICU offers and the standard reserves: it is what
+  // `usage: "search"` selects and is not a `collation` a program may ask for.
+  if (strcmp(key, "collation") == 0
+      && (strcmp(value, "search") == 0 || strcmp(value, "standard") == 0)) {
+    return 0;
+  }
+  return ok;
+}
+
+/// `ResolveLocale`: the best available locale for this surface, carrying the
+/// extension keywords the surface reads and the data offers.
+static void tsi_resolved_locale(const char *asked, int surface, TsiLocale *out) {
+  UErrorCode err = U_ZERO_ERROR;
+  char base[ULOC_FULLNAME_CAPACITY];
+  uloc_getBaseName(asked, base, sizeof base, &err);
+  if (U_FAILURE(err)) snprintf(base, sizeof base, "%s", asked);
+  char best[ULOC_FULLNAME_CAPACITY];
+  tsi_best_available(base, surface, best, sizeof best);
+  snprintf(out->id, sizeof out->id, "%s", best);
+  int32_t count = 0;
+  const char *const *keys = tsi_relevant_keys(surface, &count);
+  for (int32_t i = 0; i < count; i++) {
+    err = U_ZERO_ERROR;
+    char value[ULOC_KEYWORDS_CAPACITY];
+    int32_t n = uloc_getKeywordValue(asked, keys[i], value, sizeof value, &err);
+    if (U_FAILURE(err) || n <= 0) continue;
+    if (!tsi_keyword_ok(keys[i], value, best)) continue;
+    err = U_ZERO_ERROR;
+    char with[ULOC_FULLNAME_CAPACITY * 2];
+    snprintf(with, sizeof with, "%s", out->id);
+    uloc_setKeywordValue(keys[i], value, with, sizeof with, &err);
+    if (U_SUCCESS(err)) snprintf(out->id, sizeof out->id, "%s", with);
+  }
+}
+
+/// The identifier a formatter is opened with: the locale asked for, carrying
+/// the keywords the option bag wrote.
+///
+/// `numberingSystem` and `calendar` are options as well as locale keywords,
+/// and ICU takes both as keywords, so this is where the option becomes one.
+/// A value the data does not have is dropped rather than refused, which is
+/// what node does: `{ numberingSystem: "bogus" }` formats in `latn` and
+/// `{ calendar: "bogus" }` in `gregory`, and `roman` is dropped too because it
+/// is algorithmic and ECMA-402 admits only the digit systems.
+///
+/// The keywords arrive as `k=v;k=v` in BCP-47's spelling, which is not ICU's:
+/// `gregory` is `gregorian` and `phonebk` is `phonebook`, and
+/// `uloc_toLegacyType` is the converter.
+static void tsi_apply_keywords(char *out, int32_t cap, const char *base,
+                               TsString *keywords) {
+  snprintf(out, (size_t)cap, "%s", base);
+  if (!keywords || ts_str_bytes(keywords) == 0) return;
+  char text[256];
+  snprintf(text, sizeof text, "%s", tsi_cstr(keywords));
+  char *at = text;
+  while (at && *at) {
+    char *end = strchr(at, ';');
+    if (end) *end = 0;
+    char *eq = strchr(at, '=');
+    if (eq) {
+      *eq = 0;
+      const char *key = at;
+      const char *value = eq + 1;
+      // The hour cycle is applied by the caller, after the styled path has
+      // read the locale without it.
+      // A type is lowercase in the standard's lists and `uloc_toLegacyType`
+      // lowercases what it is given, so `ARAB` would have found `arab` and
+      // been applied where node answers `latn`.
+      int cased = 0;
+      for (const char *c = value; *c; c++) {
+        if (*c >= 'A' && *c <= 'Z') cased = 1;
+      }
+      if (strcmp(key, "hours") != 0 && !cased) {
+        const char *legacy = uloc_toLegacyType(key, value);
+        if (!legacy) legacy = value;
+        if (tsi_keyword_ok(key, legacy, base)) {
+          UErrorCode err = U_ZERO_ERROR;
+          char with[ULOC_FULLNAME_CAPACITY];
+          snprintf(with, sizeof with, "%s", out);
+          uloc_setKeywordValue(key, legacy, with, sizeof with, &err);
+          if (U_SUCCESS(err)) snprintf(out, (size_t)cap, "%s", with);
+        }
+      }
+    }
+    at = end ? end + 1 : NULL;
+  }
+}
+
+/// One keyword's value out of the `k=v;k=v` the compiler wrote, or null.
+static const char *tsi_keyword_of(TsString *keywords, const char *key, char *out,
+                                  int32_t cap) {
+  if (!keywords || ts_str_bytes(keywords) == 0) return NULL;
+  char text[256];
+  snprintf(text, sizeof text, "%s", tsi_cstr(keywords));
+  size_t klen = strlen(key);
+  char *at = text;
+  while (at && *at) {
+    char *end = strchr(at, ';');
+    if (end) *end = 0;
+    if (strncmp(at, key, klen) == 0 && at[klen] == '=') {
+      snprintf(out, (size_t)cap, "%s", at + klen + 1);
+      return out;
+    }
+    at = end ? end + 1 : NULL;
+  }
+  return NULL;
 }
 
 /// The BCP-47 tag `resolvedOptions().locale` answers.
@@ -769,14 +972,20 @@ static int32_t tsi_currency_precision(
 }
 
 static UNumberFormatter *tsi_number_open(
-  TsString *tag, TsString *skeleton, double low, double high, TsiLocale *loc
+  TsString *tag, TsString *skeleton, TsString *keywords, double low, double high,
+  TsiLocale *loc
 ) {
   UChar skel[288];
   int32_t n = tsi_to_utf16(skeleton, skel, 256);
   n += tsi_currency_precision(skel, n, low, high, skel + n, 288 - n);
   tsi_locale_of(tag, TSI_PATH_NUMBER, loc);
+  // `numberingSystem` is an option as well as a locale keyword, and the
+  // identifier is where ICU takes either. `loc` keeps the locale as it was
+  // asked for, which is what `resolvedOptions().locale` answers.
+  char id[ULOC_FULLNAME_CAPACITY];
+  tsi_apply_keywords(id, sizeof id, loc->id, keywords);
   UErrorCode err = U_ZERO_ERROR;
-  UNumberFormatter *fmt = unumf_openForSkeletonAndLocale(skel, n, loc->id, &err);
+  UNumberFormatter *fmt = unumf_openForSkeletonAndLocale(skel, n, id, &err);
   if (U_FAILURE(err)) tsi_skeleton_failed(err, skel, n);
   return fmt;
 }
@@ -792,28 +1001,29 @@ static UNumberFormatter *tsi_number_open(
 /// every time and the slot is where it lives. A tag read out of a request
 /// header gets no slot and is opened per call, as node's is.
 static UNumberFormatter *tsi_number_shared(
-  UNumberFormatter **slot, TsString *tag, TsString *skeleton, double low, double high,
-  TsiLocale *loc
+  UNumberFormatter **slot, TsString *tag, TsString *skeleton, TsString *keywords,
+  double low, double high, TsiLocale *loc
 ) {
-  if (!slot) return tsi_number_open(tag, skeleton, low, high, loc);
+  if (!slot) return tsi_number_open(tag, skeleton, keywords, low, high, loc);
   if (*slot) {
     tsi_locale_of(tag, TSI_PATH_NUMBER, loc);
     return *slot;
   }
-  UNumberFormatter *fmt = tsi_number_open(tag, skeleton, low, high, loc);
+  UNumberFormatter *fmt = tsi_number_open(tag, skeleton, keywords, low, high, loc);
   *slot = fmt;
   return fmt;
 }
 
 TsNumberFormat *ts_intl_number_new(
-  UNumberFormatter **slot, TsString *tag, TsString *skeleton, double low, double high
+  UNumberFormatter **slot, TsString *tag, TsString *skeleton, TsString *keywords,
+  double low, double high
 ) {
   TsNumberFormat *f = ts_alloc((int64_t)sizeof(TsNumberFormat));
   memset(f, 0, sizeof *f);
   f->rc = 1;
   f->kind = TS_OBJ_NUMBER_FORMAT;
   f->owned = slot ? 0 : 1;
-  f->fmt = tsi_number_shared(slot, tag, skeleton, low, high, &f->locale);
+  f->fmt = tsi_number_shared(slot, tag, skeleton, keywords, low, high, &f->locale);
   UErrorCode err = U_ZERO_ERROR;
   f->result = unumf_openResult(&err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
@@ -821,15 +1031,25 @@ TsNumberFormat *ts_intl_number_new(
 }
 
 TsString *ts_intl_number_locale(TsNumberFormat *f) {
-  return tsi_locale_tag(&f->locale);
+  TsiLocale out;
+  tsi_resolved_locale(f->locale.id, TSI_SURFACE_NUMBER, &out);
+  return tsi_locale_tag(&out);
+}
+
+/// The numbering system a locale resolves to, which is the locale's own where
+/// nothing named one: `ar-EG` is `arab` and `en-US` is `latn`, and neither
+/// wrote a keyword.
+static TsString *tsi_numbering_of(const char *id) {
+  UErrorCode err = U_ZERO_ERROR;
+  UNumberingSystem *ns = unumsys_open(id, &err);
+  const char *name = U_SUCCESS(err) && ns ? unumsys_getName(ns) : NULL;
+  TsString *out = ts_str_new_lit(name ? name : "latn");
+  if (ns) unumsys_close(ns);
+  return out;
 }
 
 TsString *ts_intl_number_numbering(TsNumberFormat *f) {
-  UErrorCode err = U_ZERO_ERROR;
-  char name[ULOC_KEYWORDS_CAPACITY];
-  int32_t n = uloc_getKeywordValue(f->locale.id, "numbers", name, sizeof name, &err);
-  if (U_FAILURE(err) || n == 0) return ts_str_new_lit("latn");
-  return ts_str_new_lit(name);
+  return tsi_numbering_of(f->locale.id);
 }
 
 /// One formatted number, read out of ICU's own buffer rather than copied into
@@ -895,10 +1115,11 @@ TsArray *ts_intl_number_parts(TsNumberFormat *f, double value, const TsElemOps *
 /// one format and no object left over.
 TsString *ts_intl_number_once(
   UNumberFormatter **slot, double value, TsString *tag, TsString *skeleton,
-  double low, double high
+  TsString *keywords, double low, double high
 ) {
   TsiLocale loc;
-  UNumberFormatter *fmt = tsi_number_shared(slot, tag, skeleton, low, high, &loc);
+  UNumberFormatter *fmt =
+    tsi_number_shared(slot, tag, skeleton, keywords, low, high, &loc);
   // The result travels with the slot too, for the same reason: a
   // `toLocaleString` in a loop was a malloc and a free per iteration.
   static UFormattedNumber *shared;
@@ -978,7 +1199,9 @@ TsListFormat *ts_intl_list_new(TsString *tag, double type, double style) {
 }
 
 TsString *ts_intl_list_locale(TsListFormat *f) {
-  return tsi_locale_tag(&f->locale);
+  TsiLocale out;
+  tsi_resolved_locale(f->locale.id, TSI_SURFACE_LIST, &out);
+  return tsi_locale_tag(&out);
 }
 
 /// `format(["a", "b", "c"])`. An empty list is the empty string and a list of
@@ -1107,7 +1330,7 @@ TsPluralRules *ts_intl_plural_new(
   p->rc = 1;
   p->kind = TS_OBJ_PLURAL_RULES;
   p->owned = slot ? 0 : 1;
-  p->fmt = tsi_number_shared(slot, tag, skeleton, -1, -1, &p->locale);
+  p->fmt = tsi_number_shared(slot, tag, skeleton, NULL, -1, -1, &p->locale);
   UErrorCode err = U_ZERO_ERROR;
   p->rules = uplrules_openForType(
     p->locale.id, (int)ordinal ? UPLURAL_TYPE_ORDINAL : UPLURAL_TYPE_CARDINAL, &err);
@@ -1118,7 +1341,9 @@ TsPluralRules *ts_intl_plural_new(
 }
 
 TsString *ts_intl_plural_locale(TsPluralRules *p) {
-  return tsi_locale_tag(&p->locale);
+  TsiLocale out;
+  tsi_resolved_locale(p->locale.id, TSI_SURFACE_PLURAL, &out);
+  return tsi_locale_tag(&out);
 }
 
 /// `select(n)`, which is the category of the number *as this locale's rules
@@ -1260,7 +1485,9 @@ TsCollator *ts_intl_collator_new(TsString *tag, double usage, double sensitivity
 }
 
 TsString *ts_intl_collator_locale(TsCollator *c) {
-  return tsi_locale_tag(&c->locale);
+  TsiLocale out;
+  tsi_resolved_locale(c->locale.id, TSI_SURFACE_COLLATOR, &out);
+  return tsi_locale_tag(&out);
 }
 
 /// `compare(a, b)`, which answers -1, 0 or 1 as node's does.
@@ -1336,7 +1563,9 @@ TsRelativeFormat *ts_intl_reltime_new(TsString *tag, double numeric, double styl
 }
 
 TsString *ts_intl_reltime_locale(TsRelativeFormat *f) {
-  return tsi_locale_tag(&f->locale);
+  TsiLocale out;
+  tsi_resolved_locale(f->locale.id, TSI_SURFACE_RELATIVE, &out);
+  return tsi_locale_tag(&out);
 }
 
 /// The unit, which arrives as the string the call wrote.
@@ -1446,7 +1675,9 @@ TsDisplayNames *ts_intl_display_new(TsString *tag, double type, double style,
 }
 
 TsString *ts_intl_display_locale(TsDisplayNames *d) {
-  return tsi_locale_tag(&d->locale);
+  TsiLocale out;
+  tsi_resolved_locale(d->locale.id, TSI_SURFACE_DISPLAY, &out);
+  return tsi_locale_tag(&out);
 }
 
 /// `of(code)`, whose answer is the code itself where there is no name for it
@@ -1626,22 +1857,31 @@ static int tsi_zone_of(TsString *tz, UChar *out, int32_t cap, int32_t *len) {
 /// `false` is h23 for every locale measured, twenty of them, and h24 is a
 /// cycle no region prefers.
 static const char *tsi_hour12_cycle(const char *id, int on) {
-  if (!on) return "hours=h23";
+  if (!on) return "h23";
   UErrorCode err = U_ZERO_ERROR;
   UDateTimePatternGenerator *gen = udatpg_open(id, &err);
   if (U_FAILURE(err)) {
     if (gen) udatpg_close(gen);
-    return "hours=h12";
+    return "h12";
   }
   static const UChar TWELVE[2] = { 'h', 'm' };
   UChar pattern[128];
   int32_t n = udatpg_getBestPattern(gen, TWELVE, 2, pattern, 128, &err);
   udatpg_close(gen);
-  if (U_FAILURE(err)) return "hours=h12";
+  if (U_FAILURE(err)) return "h12";
   for (int32_t i = 0; i < n; i++) {
-    if (pattern[i] == 'K') return "hours=h11";
+    if (pattern[i] == 'K') return "h11";
   }
-  return "hours=h12";
+  return "h12";
+}
+
+/// Which hour cycle a format writes: the one the call named, or the one the
+/// locale allows for the half `hour12` asked for.
+static const char *tsi_cycle_of(TsString *keywords, const char *locale, double hour12) {
+  static char written[16];
+  if (tsi_keyword_of(keywords, "hours", written, sizeof written)) return written;
+  if (hour12 >= 0) return tsi_hour12_cycle(locale, (int)hour12);
+  return NULL;
 }
 
 /// The hour run in a pattern, as its letter and where it sits.
@@ -1777,29 +2017,31 @@ static void tsi_recycle_hour(UDateFormat **fmt, const char *id, const char *plai
 /// Intl.DateTimeFormat`, `Date.prototype.toLocaleString`, which builds no
 /// object at all, and the slot both of them share.
 static UDateFormat *tsi_datetime_open(TsString *tag, TsString *skeleton, TsString *tz,
-                                      TsString *cycle, double hour12,
+                                      TsString *keywords, double hour12,
                                       double date_style, double time_style,
                                       TsiLocale *loc) {
   tsi_locale_of(tag, TSI_PATH_DATETIME, loc);
+  // The locale as the call asked for it, which is what `resolvedOptions`
+  // answers and is not what the formatter is opened with: a `calendar` written
+  // at the call is a keyword on the identifier here and is not part of node's
+  // `locale` there.
+  char plain[ULOC_FULLNAME_CAPACITY];
+  tsi_apply_keywords(plain, sizeof plain, loc->id, keywords);
   // The hour cycle is a keyword on the identifier rather than a letter in the
   // skeleton, because the generator normalises `K` and `k` to whichever of
   // `h` and `H` the locale prefers: `hourCycle: "h11"` came back as h12, so
   // midnight read as 12 where node writes 0. It is also the only place that
   // reaches both ways in, a `dateStyle` having no skeleton to put a letter in.
-  const char *keyword = NULL;
-  if (cycle && ts_str_bytes(cycle) > 0) {
-    keyword = tsi_cstr(cycle);
-  } else if (hour12 >= 0) {
-    keyword = tsi_hour12_cycle(loc->id, (int)hour12);
-  }
-  // The locale as it was, which the styled path needs to read the hour's own
-  // width out of.
-  char plain[ULOC_FULLNAME_CAPACITY];
-  snprintf(plain, sizeof plain, "%s", loc->id);
+  //
+  // It is applied after the rest and kept apart from them, because the styled
+  // path needs the locale *without* it to read the hour's own width out of.
+  const char *cycle = tsi_cycle_of(keywords, plain, hour12);
   char id[ULOC_FULLNAME_CAPACITY * 2];
-  if (keyword) {
-    snprintf(id, sizeof id, "%s@%s", loc->id, keyword);
-    snprintf(loc->id, sizeof loc->id, "%s", id);
+  snprintf(id, sizeof id, "%s", plain);
+  if (cycle) {
+    UErrorCode set = U_ZERO_ERROR;
+    uloc_setKeywordValue("hours", cycle, id, sizeof id, &set);
+    if (U_FAILURE(set)) snprintf(id, sizeof id, "%s", plain);
   }
   UChar zone[192];
   int32_t zone_len = 0;
@@ -1818,15 +2060,15 @@ static UDateFormat *tsi_datetime_open(TsString *tag, TsString *skeleton, TsStrin
                                     (UDateFormatStyle)(int)date_style,
                                     plain, zone_at, zone_len, NULL, 0, &err);
     if (U_FAILURE(err)) tsi_icu_failed(err);
-    if (keyword) {
-      tsi_recycle_hour(&styled, loc->id, plain, keyword, zone_at, zone_len,
+    if (cycle) {
+      tsi_recycle_hour(&styled, id, plain, cycle, zone_at, zone_len,
                        date_style, time_style);
     }
     return styled;
   }
   UChar want[128];
   int32_t want_len = tsi_to_utf16(skeleton, want, 128);
-  UDateTimePatternGenerator *gen = udatpg_open(loc->id, &err);
+  UDateTimePatternGenerator *gen = udatpg_open(id, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   UChar pattern[256];
   // `UDATPG_MATCH_HOUR_FIELD_LENGTH` is what keeps a written `hour: "2-digit"`
@@ -1838,7 +2080,7 @@ static UDateFormat *tsi_datetime_open(TsString *tag, TsString *skeleton, TsStrin
     gen, want, want_len, UDATPG_MATCH_HOUR_FIELD_LENGTH, pattern, 256, &err);
   udatpg_close(gen);
   if (U_FAILURE(err)) tsi_icu_failed(err);
-  UDateFormat *fmt = udat_open(UDAT_PATTERN, UDAT_PATTERN, loc->id, zone_at, zone_len,
+  UDateFormat *fmt = udat_open(UDAT_PATTERN, UDAT_PATTERN, id, zone_at, zone_len,
                                pattern, pat_len, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   return fmt;
@@ -1854,19 +2096,20 @@ static UDateFormat *tsi_datetime_open(TsString *tag, TsString *skeleton, TsStrin
 /// the call. A tag read out of a request header passes no slot and is opened
 /// per call, as node's is.
 static UDateFormat *tsi_datetime_shared(TsiDateShared **slot, TsString *tag,
-                                        TsString *skeleton, TsString *tz, TsString *cycle,
-                                        double hour12, double date_style,
-                                        double time_style, TsiLocale *loc) {
+                                        TsString *skeleton, TsString *tz,
+                                        TsString *keywords, double hour12,
+                                        double date_style, double time_style,
+                                        TsiLocale *loc) {
   if (!slot) {
-    return tsi_datetime_open(tag, skeleton, tz, cycle, hour12, date_style, time_style,
-                             loc);
+    return tsi_datetime_open(tag, skeleton, tz, keywords, hour12, date_style,
+                             time_style, loc);
   }
   if (*slot) {
     *loc = (*slot)->locale;
     return (*slot)->fmt;
   }
   UDateFormat *fmt =
-    tsi_datetime_open(tag, skeleton, tz, cycle, hour12, date_style, time_style, loc);
+    tsi_datetime_open(tag, skeleton, tz, keywords, hour12, date_style, time_style, loc);
   // Not `ts_alloc`: the arena is per thread and this outlives every object
   // that names it, so a worker that reached the slot first would hand the main
   // thread a formatter in a heap that had already gone.
@@ -1879,15 +2122,15 @@ static UDateFormat *tsi_datetime_shared(TsiDateShared **slot, TsString *tag,
 }
 
 TsDateTimeFormat *ts_intl_datetime_new(TsiDateShared **slot, TsString *tag,
-                                       TsString *skeleton, TsString *tz, TsString *cycle,
-                                       double hour12, double date_style,
-                                       double time_style) {
+                                       TsString *skeleton, TsString *tz,
+                                       TsString *keywords, double hour12,
+                                       double date_style, double time_style) {
   TsDateTimeFormat *f = ts_alloc((int64_t)sizeof(TsDateTimeFormat));
   memset(f, 0, sizeof *f);
   f->rc = 1;
   f->kind = TS_OBJ_DATE_TIME_FORMAT;
   f->owned = slot ? 0 : 1;
-  f->fmt = tsi_datetime_shared(slot, tag, skeleton, tz, cycle, hour12, date_style,
+  f->fmt = tsi_datetime_shared(slot, tag, skeleton, tz, keywords, hour12, date_style,
                                time_style, &f->locale);
   return f;
 }
@@ -1927,10 +2170,10 @@ TsString *ts_intl_datetime_format(TsDateTimeFormat *f, double ms) {
 /// options and builds the pattern on every call, and here all three were
 /// settled while compiling.
 TsString *ts_intl_datetime_once(TsiDateShared **slot, double ms, TsString *tag,
-                                TsString *skeleton, TsString *tz, TsString *cycle,
+                                TsString *skeleton, TsString *tz, TsString *keywords,
                                 double hour12, double date_style, double time_style) {
   TsiLocale loc;
-  UDateFormat *fmt = tsi_datetime_shared(slot, tag, skeleton, tz, cycle, hour12,
+  UDateFormat *fmt = tsi_datetime_shared(slot, tag, skeleton, tz, keywords, hour12,
                                          date_style, time_style, &loc);
   TsString *out = tsi_datetime_write(fmt, ms);
   if (!slot) udat_close(fmt);
@@ -2119,7 +2362,9 @@ TsSegmenter *ts_intl_segmenter_new(TsString *tag, double granularity) {
 }
 
 TsString *ts_intl_segmenter_locale(TsSegmenter *s) {
-  return tsi_locale_tag(&s->locale);
+  TsiLocale out;
+  tsi_resolved_locale(s->locale.id, TSI_SURFACE_SEGMENTER, &out);
+  return tsi_locale_tag(&out);
 }
 
 TsSegments *ts_intl_segmenter_segment(TsSegmenter *s, TsString *input) {

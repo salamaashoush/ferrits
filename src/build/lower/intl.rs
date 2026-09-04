@@ -231,16 +231,78 @@ fn number_args<'a>(
         ),
         _ => (-1, -1),
     };
-    let slot = formatter_slot(b, locales, &format!("{skeleton} {low} {high}"));
+    let keywords = match unicode_type(b, opts, "numberingSystem", span)? {
+        Some(nu) => format!("numbers={nu}"),
+        None => String::new(),
+    };
+    let slot = formatter_slot(b, locales, &format!("{skeleton} {keywords} {low} {high}"));
     let tag = locale_operand(b, locales)?;
     let at = b.intern(&skeleton);
+    let keys = b.intern(&keywords);
     Ok(vec![
         slot,
         tag,
         Operand::Const(Const::Str(at)),
+        Operand::Const(Const::Str(keys)),
         Operand::Const(Const::F64((low as f64).to_bits())),
         Operand::Const(Const::F64((high as f64).to_bits())),
     ])
+}
+
+/// The one calendar this compiler declines, and why.
+///
+/// CLDR gives the ISO 8601 calendar its own patterns and almost no symbols of
+/// its own, and node fills the gaps itself rather than through ICU: measured
+/// against `en-US`, its wide month names are the Gregorian ones where ICU has
+/// none, its day of the month for a date before the era is the Gregorian one
+/// where ICU's differs, and its narrow era is `B` where its long and short
+/// eras are empty. bun formats it as ICU does, which is what this would.
+/// Reproducing that is reproducing a patch rather than a library, so the
+/// answer is to stop and say so.
+fn no_iso8601<'a>(b: &mut Builder<'a>, calendar: &str, span: Span) -> R<()> {
+    if calendar != "iso8601" {
+        return Ok(());
+    }
+    err(
+        b.file,
+        span,
+        "`iso8601` is a calendar this build declines: CLDR gives it patterns and \
+         almost none of the names they ask for, and node fills those in itself \
+         rather than through ICU, so a format here would differ from node's in \
+         the month names, in the day of a date before the era and in the narrow \
+         era. Every other calendar is ICU's and is node's",
+    )
+}
+
+/// An option whose value is a Unicode extension type: `numberingSystem` and
+/// `calendar`, which are the two the standard lets a call write beside the
+/// locale keyword that says the same thing.
+///
+/// The grammar is checked here because it is written here: node answers a
+/// `RangeError` at construction for anything that is not one or more segments
+/// of three to eight alphanumerics. A well-formed value the data does not have
+/// is not an error in either engine, and `tsi_apply_keywords` drops it.
+fn unicode_type<'a>(
+    b: &mut Builder<'a>,
+    opts: Option<&'a Expression<'a>>,
+    key: &str,
+    span: Span,
+) -> R<Option<String>> {
+    let Some(text) = written(b, opts, key, span)? else { return Ok(None) };
+    let ok = !text.is_empty()
+        && text.split('-').all(|p| (3..=8).contains(&p.len())
+            && p.bytes().all(|c| c.is_ascii_alphanumeric()));
+    if !ok {
+        return err(
+            b.file,
+            span,
+            format!(
+                "`{text}` is not a `{key}`; it is one or more parts of three to eight \
+                 letters or digits, joined by `-`"
+            ),
+        );
+    }
+    Ok(Some(text))
 }
 
 /// Where the formatter for this call site lives, when the compiler can see
@@ -850,6 +912,22 @@ fn datetime_operands<'a>(
     needs: DateNeeds,
 ) -> R<Vec<Operand>> {
     let opts = options.and_then(|a| a.as_expression());
+    // The same calendar written as a locale keyword rather than an option,
+    // which is the other way a program reaches it.
+    if let Some(Expression::StringLiteral(tag)) = locales.and_then(|a| a.as_expression()) {
+        let text = tag.value.to_ascii_lowercase();
+        if let Some(rest) = text.split("-u-").nth(1) {
+            let mut parts = rest.split('-');
+            while let Some(key) = parts.next() {
+                if key == "ca" {
+                    if let Some(value) = parts.next() {
+                        no_iso8601(b, value, span)?;
+                    }
+                    break;
+                }
+            }
+        }
+    }
     if let Some(key) = needs.forbidden_style() {
         if written(b, opts, key, span)?.is_some() {
             return err(
@@ -893,19 +971,29 @@ fn datetime_operands<'a>(
     // and is the only place it reaches both ways in: a `dateStyle` has no
     // skeleton for a letter to sit in, and `hour12` applies to one all the
     // same.
-    let (keyword, hour12) = hour_rules(b, opts, span, implied)?;
-    let cycle = match &keyword {
-        Some(k) => Operand::Const(Const::Str(b.intern(k))),
-        None => Operand::Const(Const::Undef),
-    };
+    let (cycle, hour12) = hour_rules(b, opts, span, implied)?;
+    // The three keywords a date-time format may carry on its identifier, which
+    // is where ICU takes all of them: two are options as well as locale
+    // keywords, and the hour cycle is only ever an option here.
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(c) = unicode_type(b, opts, "calendar", span)? {
+        no_iso8601(b, &c, span)?;
+        keys.push(format!("calendar={c}"));
+    }
+    if let Some(nu) = unicode_type(b, opts, "numberingSystem", span)? {
+        keys.push(format!("numbers={nu}"));
+    }
+    if let Some(c) = &cycle {
+        keys.push(format!("hours={c}"));
+    }
+    let keywords = keys.join(";");
     // The zone goes in the key: two call sites written the same way share one
     // formatter, and a `UDateFormat` carries the zone it was opened with.
     let zone_key = written(b, opts, "timeZone", span)?.unwrap_or_default();
-    let cycle_key = keyword.unwrap_or_default();
     let slot = formatter_slot(
         b,
         locales,
-        &format!("date {text} {zone_key} {cycle_key} {hour12} {date_style} {time_style}"),
+        &format!("date {text} {zone_key} {keywords} {hour12} {date_style} {time_style}"),
     );
     let tag = locale_operand(b, locales)?;
     Ok(vec![
@@ -913,7 +1001,7 @@ fn datetime_operands<'a>(
         tag,
         Operand::Const(Const::Str(b.intern(&text))),
         zone,
-        cycle,
+        Operand::Const(Const::Str(b.intern(&keywords))),
         Operand::Const(Const::F64(hour12.to_bits())),
         Operand::Const(Const::F64(date_style.to_bits())),
         Operand::Const(Const::F64(time_style.to_bits())),
@@ -1104,7 +1192,7 @@ fn hour_rules<'a>(
     if implied.iter().any(|(k, _)| *k == "hour") && written(b, opts, "hour", span)?.is_none() {
         return Ok((None, f64::from(u8::from(c == "h11" || c == "h12"))));
     }
-    Ok((Some(format!("hours={c}")), flag))
+    Ok((Some(c), flag))
 }
 
 /// `hour12`, which is not a cycle and cannot be folded into one.
