@@ -1674,3 +1674,169 @@ fn count<'a>(
         ),
     }
 }
+
+/// The ten units a duration names, in the order the standard lists them.
+const DURATION_UNITS: &[&str] = &[
+    "years", "months", "weeks", "days", "hours",
+    "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds",
+];
+
+/// The widths a unit may be written in. The last two put it in the digital run
+/// rather than in the list, which is what `5:06:07` is.
+const DURATION_STYLE: &[&str] = &["long", "short", "narrow", "numeric", "2-digit"];
+const DURATION_DISPLAY: &[&str] = &["auto", "always"];
+
+/// What each unit is written as where the call said nothing, which is the
+/// style's own default: `digital` is the only one that differs, and it differs
+/// only in the hours, minutes and seconds.
+fn duration_default(style: &str, at: usize) -> (char, char) {
+    if style != "digital" {
+        let code = match style {
+            "long" => 'l',
+            "narrow" => 'n',
+            _ => 's',
+        };
+        return (code, 'a');
+    }
+    match at {
+        4 => ('u', 'w'),
+        5 | 6 => ('d', 'w'),
+        7..=9 => ('u', 'a'),
+        _ => ('s', 'a'),
+    }
+}
+
+/// `new Intl.DurationFormat(locales, options)`, as the two constant strings and
+/// the fraction count the runtime takes.
+///
+/// Twenty options become twenty characters, which is the same trick the number
+/// half plays with a skeleton: what the call wrote is one constant before the
+/// program runs, so a construction in a loop opens nothing.
+pub fn duration_args<'a>(
+    b: &mut Builder<'a>,
+    n: &'a NewExpression<'a>,
+) -> R<Vec<Operand>> {
+    let tag = locale_operand(b, n.arguments.first())?;
+    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    let style = named(b, opts, "style", DURATION_STYLE_NAMES, "short", n.span)?;
+    let mut styles = String::new();
+    let mut shown = String::new();
+    for (at, unit) in DURATION_UNITS.iter().enumerate() {
+        let (mut code, mut display) = duration_default(&style, at);
+        let mut wrote_style = false;
+        if let Some(written) = written(b, opts, unit, n.span)? {
+            wrote_style = true;
+            let Some(which) = DURATION_STYLE.iter().position(|s| *s == written) else {
+                return err(
+                    b.file,
+                    n.span,
+                    format!(
+                        "`{written}` is not a {unit} this build has; it takes {}",
+                        DURATION_STYLE.join(", ")
+                    ),
+                );
+            };
+            // The three below a second have no width of their own to write and
+            // the four above an hour take no numeric form, which is the
+            // standard's own table rather than a limit here.
+            code = ['l', 's', 'n', 'u', 'd'][which];
+            if at < 4 && which >= 3 {
+                return err(
+                    b.file,
+                    n.span,
+                    format!("`{unit}` takes long, short or narrow; only an hour and what is under it may be numeric"),
+                );
+            }
+        }
+        // A unit the call gave a width of its own is shown whatever it holds,
+        // which is the standard's rule and not an obvious one: `{ years:
+        // "long" }` of an hour and a half is `0 years, 1 hr, 30 min`.
+        if wrote_style {
+            display = 'w';
+        }
+        let key = format!("{unit}Display");
+        if let Some(w) = written(b, opts, &key, n.span)? {
+            let Some(which) = DURATION_DISPLAY.iter().position(|s| *s == w) else {
+                return err(
+                    b.file,
+                    n.span,
+                    format!("`{w}` is not a {key} this build has; it takes auto, always"),
+                );
+            };
+            display = if which == 1 { 'w' } else { 'a' };
+        }
+        styles.push(code);
+        shown.push(display);
+    }
+    let frac = match count(b, opts, "fractionalDigits", n.span)? {
+        Some(v) => {
+            bound(b, Some(v), 0, 9, "fractionalDigits", n.span)?;
+            v as f64
+        }
+        None => -1.0,
+    };
+    let styles = b.intern(&styles);
+    let shown = b.intern(&shown);
+    // The list the items are joined with follows the `style` option alone and
+    // not the widths the units were given: `{ years: "narrow" }` still joins
+    // with the short list, which is a comma here and `und` in German.
+    let width = DURATION_STYLE_NAMES.iter().position(|s| *s == style).unwrap_or(1) as f64;
+    Ok(vec![
+        tag,
+        Operand::Const(Const::Str(styles)),
+        Operand::Const(Const::Str(shown)),
+        Operand::Const(Const::F64(frac.to_bits())),
+        Operand::Const(Const::F64(width.to_bits())),
+    ])
+}
+
+/// The four the standard spells, which `named` needs as an iterator.
+const DURATION_STYLE_NAMES: &[&str] = &["long", "short", "narrow", "digital"];
+
+/// `format(duration)`, which reads the ten fields where the argument's layout
+/// has them and hands the runtime ten doubles and the word saying which were
+/// written.
+///
+/// A duration is data rather than an option bag, so this does not ask for it to
+/// be written at the call: what it asks is that its *type* name the fields,
+/// which an object literal, a `const` bound to one and a parameter all do.
+pub fn duration_format<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.recv.clone().expect("a receiver, the member being on the prototype");
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.call.span, "`format` takes the duration to write");
+    };
+    let (rv, ty, repr) = b.expr(arg)?;
+    let value = b.materialise(rv, ty.clone(), repr);
+    let Ty::Shape(shape) = ty.inner().clone() else {
+        return err(
+            b.file,
+            cx.call.span,
+            format!(
+                "`format` takes a duration whose fields this compiler can name, and this is a {}",
+                b.a.show(&ty)
+            ),
+        );
+    };
+    let sh = b.a.shapes[shape as usize].clone();
+    let mut values = Vec::new();
+    for unit in DURATION_UNITS {
+        match sh.field(unit) {
+            Some((i, f)) => {
+                let load = RValue::Load(Place::Field {
+                    base: value.local().expect("a materialised object"),
+                    index: i as u32,
+                    owner: FieldOwner::Shape(shape),
+                });
+                let (rv, t, r) = b.convert(load, f.ty.clone(), f.repr, &Ty::Num, Repr::F64);
+                values.push(b.materialise(rv, t, r));
+            }
+            // A field the type does not have is absent, which is the same NaN
+            // a field the layout has and the literal never wrote reads as.
+            None => values.push(Operand::Const(Const::F64(f64::NAN.to_bits()))),
+        }
+    }
+    let mut args = vec![recv];
+    args.extend(values);
+    let rv = b.rt_call("ts_intl_duration_format", args, Ty::Str, Repr::F64);
+    Ok((rv, Ty::Str, Repr::F64))
+}

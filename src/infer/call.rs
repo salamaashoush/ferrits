@@ -2936,6 +2936,7 @@ impl<'a> Infer<'a> {
         // question and whose second is read where it is written.
         for (name, ty) in [
             ("Intl.Collator", Ty::Collator),
+            ("Intl.DurationFormat", Ty::DurationFormat),
             ("Intl.RelativeTimeFormat", Ty::RelativeFormat),
             ("Intl.DisplayNames", Ty::DisplayNames),
             ("Intl.DateTimeFormat", Ty::DateTimeFormat),
@@ -6050,10 +6051,6 @@ pub(super) fn no_such_intl_type(name: &str) -> String {
 /// builder already uses, this being the same answer given one pass earlier.
 pub(super) fn no_such_class(dotted: &str) -> String {
     match dotted {
-        "Intl.DurationFormat" => {
-            "`Intl.DurationFormat` is not built yet, which is what \
-             `Temporal.Duration.toLocaleString` waits on"
-        }
         "Intl.Locale" => {
             "`Intl.Locale` is not built yet; every surface here takes its tag as a string"
         }

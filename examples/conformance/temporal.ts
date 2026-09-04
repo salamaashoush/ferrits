@@ -170,3 +170,22 @@ try {
 }
 
 export {};
+
+// The one member of the nine classes that had nowhere to go until
+// `Intl.DurationFormat` was built. Every field is passed, zero or not, because
+// the format drops what has nothing to say.
+console.log(Temporal.Duration.from({ hours: 1, minutes: 30 }).toLocaleString("en-US"));
+console.log(Temporal.Duration.from({ hours: 1, minutes: 30 }).toLocaleString("de-DE"));
+console.log(Temporal.Duration.from({ years: 1, days: 2 }).toLocaleString("fr-FR"));
+console.log(Temporal.Duration.from({ seconds: 90 }).toLocaleString("ja-JP"));
+console.log(Temporal.Duration.from({ hours: -2, minutes: -15 }).toLocaleString("en-US"));
+
+// A record naming none of the ten is a `TypeError` rather than a duration of
+// nothing, where `new Temporal.Duration()` is a legitimate zero.
+try {
+  Temporal.Duration.from({});
+  console.log("not rejected");
+} catch (e) {
+  console.log("rejected", e instanceof Error ? e.name : String(e), e instanceof Error ? e.message : "");
+}
+console.log(new Temporal.Duration().toString());

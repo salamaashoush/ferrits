@@ -714,6 +714,7 @@ pub enum Ty {
     /// `Intl.ListFormat`, which is a locale and two constants: which of the
     /// three kinds of list it writes and at which of the three lengths.
     ListFormat,
+    DurationFormat,
     /// `Intl.PluralRules`, which is CLDR's rule for the locale and the digit
     /// options that decide what `v` and `f` are: `(1).toLocaleString` with a
     /// minimum fraction digit is `other` in English where a bare 1 is `one`.
@@ -1506,6 +1507,7 @@ impl Ty {
             | Ty::SearchParams
             | Ty::NumberFormat
             | Ty::ListFormat
+            | Ty::DurationFormat
             | Ty::PluralRules
             | Ty::Collator
             | Ty::RelativeFormat
@@ -1670,6 +1672,7 @@ impl std::fmt::Display for Ty {
             Ty::Url => f.write_str("URL"),
             Ty::NumberFormat => f.write_str("Intl.NumberFormat"),
             Ty::ListFormat => f.write_str("Intl.ListFormat"),
+            Ty::DurationFormat => f.write_str("Intl.DurationFormat"),
             Ty::Collator => f.write_str("Intl.Collator"),
             Ty::RelativeFormat => f.write_str("Intl.RelativeTimeFormat"),
             Ty::DisplayNames => f.write_str("Intl.DisplayNames"),
@@ -2049,6 +2052,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::SearchParams, Some("URLSearchParams.prototype"), ("ts_params_dup", "ts_params_drop"), "@ts_elem_params"),
     b(Ty::NumberFormat, Some("Intl.NumberFormat.prototype"), ("ts_intl_number_dup", "ts_intl_number_drop"), "@ts_elem_number_format"),
     b(Ty::ListFormat, Some("Intl.ListFormat.prototype"), ("ts_intl_list_dup", "ts_intl_list_drop"), "@ts_elem_list_format"),
+    b(Ty::DurationFormat, Some("Intl.DurationFormat.prototype"), ("ts_intl_duration_dup", "ts_intl_duration_drop"), "@ts_elem_duration_format"),
     b(Ty::PluralRules, Some("Intl.PluralRules.prototype"), ("ts_intl_plural_dup", "ts_intl_plural_drop"), "@ts_elem_plural_rules"),
     b(Ty::Collator, Some("Intl.Collator.prototype"), ("ts_intl_collator_dup", "ts_intl_collator_drop"), "@ts_elem_collator"),
     b(Ty::RelativeFormat, Some("Intl.RelativeTimeFormat.prototype"), ("ts_intl_reltime_dup", "ts_intl_reltime_drop"), "@ts_elem_relative_format"),

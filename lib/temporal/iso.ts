@@ -131,6 +131,10 @@ export class TemporalTypeError extends Error {
   }
 }
 
+export function typeError(message: string): TemporalTypeError {
+  return new TemporalTypeError(message);
+}
+
 export function noValueOf(what: string): TemporalTypeError {
   return new TemporalTypeError(
     "Do not use Temporal." + what + ".prototype.valueOf; use Temporal." + what

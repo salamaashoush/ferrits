@@ -78,3 +78,37 @@ console.log(field.of("year"), "|", field.of("weekOfYear"));
 console.log(Intl.Collator.supportedLocalesOf(["de-DE", "zz"]).join(","));
 console.log(Intl.RelativeTimeFormat.supportedLocalesOf(["fr", "zz"]).join(","));
 console.log(Intl.DisplayNames.supportedLocalesOf(["ja", "zz"]).join(","));
+
+// `Intl.DurationFormat`, which ICU has no single call for: a duration is a
+// list of measure-unit numbers joined by the *unit* list format, and the
+// hours, minutes and seconds may collapse into one `5:06:07.008` instead.
+//
+// Three rules are the standard's rather than obvious. A unit the call gave a
+// width of its own is shown whatever it holds, so `{ years: "long" }` of an
+// hour and a half opens with `0 years`. A unit written numeric takes every
+// unit under it with it, which is what makes `{ hours: "2-digit" }` of five
+// days end `00:00:00`. And the digital fraction is truncated rather than
+// rounded, so a second and a half at nought places is one.
+const durations: { years?: number; months?: number; weeks?: number; days?: number; hours?: number; minutes?: number; seconds?: number; milliseconds?: number; microseconds?: number; nanoseconds?: number }[] = [
+  { years: 1, months: 2, weeks: 3, days: 4, hours: 5, minutes: 6, seconds: 7, milliseconds: 8, microseconds: 9, nanoseconds: 10 },
+  { hours: 1, minutes: 30 },
+  { minutes: 5, seconds: 3 },
+  { seconds: 0 },
+  { hours: -1, minutes: -30 },
+  { days: 5 },
+  { milliseconds: 1500 },
+];
+for (const d of durations) {
+  console.log("dur l ", new Intl.DurationFormat("en-US", { style: "long" }).format(d));
+  console.log("dur s ", new Intl.DurationFormat("de-DE", { style: "short" }).format(d));
+  console.log("dur n ", new Intl.DurationFormat("fr-FR", { style: "narrow" }).format(d));
+  console.log("dur d ", new Intl.DurationFormat("ar-EG", { style: "digital" }).format(d));
+  console.log("dur y ", new Intl.DurationFormat("en-US", { years: "long" }).format(d));
+  console.log("dur 2 ", new Intl.DurationFormat("en-US", { hours: "2-digit", minutes: "2-digit" }).format(d));
+  console.log("dur f0", new Intl.DurationFormat("en-US", { style: "digital", fractionalDigits: 0 }).format(d));
+  console.log("dur ha", new Intl.DurationFormat("en-US", { style: "digital", hoursDisplay: "auto" }).format(d));
+}
+console.log("dur ro", JSON.stringify(new Intl.DurationFormat("en-US").resolvedOptions()));
+console.log("dur ro", JSON.stringify(new Intl.DurationFormat("de-DE", { style: "digital" }).resolvedOptions()));
+console.log("dur ro", JSON.stringify(new Intl.DurationFormat("en-US-u-nu-arab", { hours: "2-digit", minutes: "2-digit" }).resolvedOptions()));
+console.log("dur ls", Intl.DurationFormat.supportedLocalesOf(["de-DE", "zz"]).join(","));

@@ -575,7 +575,12 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
         want("windowsZones.res");
         want("dayPeriods.res");
     }
-    if surfaces.number && needs.unit {
+    // `units.res` is what a measure-unit *identifier* is parsed against, so
+    // it is needed before any locale's unit names are: without it
+    // `unit/year` is not a stem ICU reads at all and the skeleton fails to
+    // open. A duration names ten of them whatever the program wrote, which is
+    // why this is not only the number surface's question.
+    if (surfaces.number && needs.unit) || surfaces.duration {
         want("units.res");
         want("grammaticalFeatures.res");
     }
@@ -589,7 +594,7 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     if needs.currency {
         want("curr/supplementalData.res");
     }
-    if surfaces.list {
+    if surfaces.list || surfaces.duration {
         want("genderList.res");
     }
     // Which directories the surfaces reach into. A locale's own bundle is
@@ -601,7 +606,10 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     // fails at `format` and `udat_open` fails outright, both with an error
     // that names no resource.
     let mut dirs: Vec<&str> = vec!["", "curr/"];
-    if surfaces.number && needs.unit {
+    // Every unit a duration names is a measure, so it reaches the whole of
+    // `unit/` rather than the one a call wrote: the ten are fixed by the
+    // standard rather than by the program.
+    if (surfaces.number && needs.unit) || surfaces.duration {
         dirs.push("unit/");
     }
     // `supportedValuesOf("collation")` reads the collation package's own list
@@ -749,6 +757,10 @@ pub struct Surfaces {
     pub display: bool,
     pub datetime: bool,
     pub segmenter: bool,
+    /// `Intl.DurationFormat`, which reaches two packages at once: every one of
+    /// its ten units is a measure the `unit/` tree names, and what joins them
+    /// is the unit list format the `list` surface reads.
+    pub duration: bool,
     /// `supportedLocalesOf`, which is the one member whose answer is about the
     /// package rather than about a formatter: it reports whether ICU carries a
     /// locale's own data, so a slice narrower than every locale would answer
@@ -768,6 +780,7 @@ impl Surfaces {
             display: has("@ts_intl_display") || has("@ts_elem_display_names"),
             datetime: has("@ts_intl_datetime") || has("@ts_elem_date_time_format"),
             segmenter: has("@ts_intl_segment") || has("@ts_elem_segment"),
+            duration: has("@ts_intl_duration") || has("@ts_elem_duration_format"),
             // `supportedValuesOf` is the same question one rung up: it
             // enumerates what the package has rather than what a formatter
             // does, so a program that writes it carries the whole of it.
@@ -787,6 +800,7 @@ impl Surfaces {
             || self.display
             || self.datetime
             || self.segmenter
+            || self.duration
     }
 }
 

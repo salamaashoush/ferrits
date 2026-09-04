@@ -1006,6 +1006,11 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_intl_list_new", args, Ty::ListFormat, Repr::F64);
             return Ok((rv, Ty::ListFormat, Repr::F64));
         }
+        if cname == "Intl.DurationFormat" {
+            let args = crate::build::lower::intl::duration_args(self, n)?;
+            let rv = self.rt_call("ts_intl_duration_new", args, Ty::DurationFormat, Repr::F64);
+            return Ok((rv, Ty::DurationFormat, Repr::F64));
+        }
         if cname == "Intl.Collator" {
             let args = crate::build::lower::intl::collator_args(self, n)?;
             let rv = self.rt_call("ts_intl_collator_new", args, Ty::Collator, Repr::F64);

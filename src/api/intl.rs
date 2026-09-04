@@ -230,6 +230,33 @@ members! {
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
+    // `Intl.DurationFormat`, which ICU has no single call for: a duration is
+    // a list of measure-unit numbers joined by the *unit* list format, with
+    // the hours, minutes and seconds able to collapse into one `5:06:07.008`
+    // instead. So it is `unumf` per unit and `ulistfmt` over the results,
+    // which is what V8 does over the same two libraries.
+    //
+    // Twenty options become two constant strings, one character per unit for
+    // the width and one for whether a zero shows. That is the same trick the
+    // number half plays with a skeleton, and it is why a construction in a
+    // loop opens nothing.
+    "Intl.DurationFormat" {
+        opt1 supportedLocalesOf(_, _) -> [Str] =
+            Lower::Custom(crate::build::lower::intl::list_supported_locales);
+    }
+
+    "Intl.DurationFormat.prototype" {
+        // The duration is data rather than an option bag, so it is not asked
+        // to be written at the call: what is asked is that its *type* name the
+        // fields, which a literal, a `const` bound to one and a parameter all
+        // do. Ten doubles cross, and the word saying which the call wrote,
+        // because a duration that wrote nothing is a `TypeError` where one
+        // that wrote a zero is the empty string.
+        fn format(_) -> Str = Lower::Custom(crate::build::lower::intl::duration_format);
+        fn resolvedOptions() -> _ from resolved_ty =
+            Lower::Custom(crate::build::lower::intl::resolved_options);
+    }
+
     "Intl.RelativeTimeFormat" {
         opt1 supportedLocalesOf(_, _) -> [Str] =
             Lower::Custom(crate::build::lower::intl::relative_supported_locales);

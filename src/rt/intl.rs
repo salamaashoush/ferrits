@@ -123,6 +123,23 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_collator_supported_one", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_collator_supported_many", "ptr", &["ptr"], Flag::NONE),
     // `new Intl.RelativeTimeFormat(locales, { numeric, style })`.
+    // `Intl.DurationFormat`, whose twenty options are two constant strings:
+    // one character per unit for the width and one for whether a zero shows.
+    rt("ts_intl_duration_new", "ptr", &["ptr", "ptr", "ptr", "double", "double"], Flag::NONE),
+    rt("ts_intl_duration_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_duration_drop", "void", &["ptr"], Flag::NOUNWIND),
+    // Ten doubles, one per unit. A field the duration does not name is the
+    // reserved NaN an optional number already is, so which were written needs
+    // no word of its own.
+    rt(
+        "ts_intl_duration_format",
+        "ptr",
+        &["ptr", "double", "double", "double", "double", "double", "double", "double",
+          "double", "double", "double"],
+        Flag::NONE,
+    ),
+    rt("ts_intl_duration_locale", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_duration_numbering", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_new", "ptr", &["ptr", "double", "double"], Flag::NONE),
     rt("ts_intl_reltime_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_drop", "void", &["ptr"], Flag::NOUNWIND),

@@ -11,7 +11,7 @@
 // the interface does not declare, which is a compile error naming it. That is
 // the same contract the API table keeps, kept by a library instead.
 
-import { floorDiv, floorMod, noValueOf, rangeError, subsecond } from "./iso.ts";
+import { floorDiv, floorMod, noValueOf, rangeError, subsecond, typeError } from "./iso.ts";
 
 /// The units `total` and `round` reach, which stop at a day.
 export type TimeUnit =
@@ -159,6 +159,18 @@ export class Duration {
     if (typeof item === "string") {
       return parse(item);
     }
+    // A record naming none of the ten is a `TypeError` rather than a duration
+    // of nothing, which is node's rule: `Temporal.Duration.from({})` says so
+    // by name where `new Temporal.Duration()` is a legitimate zero.
+    if (
+      item.years === undefined && item.months === undefined &&
+      item.weeks === undefined && item.days === undefined &&
+      item.hours === undefined && item.minutes === undefined &&
+      item.seconds === undefined && item.milliseconds === undefined &&
+      item.microseconds === undefined && item.nanoseconds === undefined
+    ) {
+      throw typeError("Temporal error: Did not provide any valid Duration fields.");
+    }
     return new Duration(
       item.years ?? 0, item.months ?? 0, item.weeks ?? 0, item.days ?? 0,
       item.hours ?? 0, item.minutes ?? 0, item.seconds ?? 0,
@@ -284,6 +296,29 @@ export class Duration {
 
   toJSON(): string {
     return write(this);
+  }
+
+  /// The duration in the locale's own words, which is `Intl.DurationFormat`
+  /// over the ten fields this carries.
+  ///
+  /// Every field is passed, zero or not, because the format drops the ones
+  /// that have nothing to say: a duration of an hour and a half is `1 hr, 30
+  /// min` and not ten units of which eight are nought. It takes no option bag,
+  /// as the other eight classes' do not: `new Intl.DurationFormat(...)` is
+  /// where a program says something else.
+  toLocaleString(locales?: string): string {
+    return new Intl.DurationFormat(locales).format({
+      years: this.years,
+      months: this.months,
+      weeks: this.weeks,
+      days: this.days,
+      hours: this.hours,
+      minutes: this.minutes,
+      seconds: this.seconds,
+      milliseconds: this.milliseconds,
+      microseconds: this.microseconds,
+      nanoseconds: this.nanoseconds,
+    });
   }
 
   valueOf(): number {

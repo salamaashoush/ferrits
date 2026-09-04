@@ -138,6 +138,7 @@ enum {
   TSI_SURFACE_DISPLAY = 5,
   TSI_SURFACE_SEGMENTER = 6,
   TSI_SURFACE_DATETIME = 7,
+  TSI_SURFACE_DURATION = 8,
 };
 
 #define TSI_PATH_NUMBER TSI_SURFACE_NUMBER
@@ -148,6 +149,7 @@ enum {
 #define TSI_PATH_DISPLAY TSI_SURFACE_DISPLAY
 #define TSI_PATH_SEGMENTER TSI_SURFACE_SEGMENTER
 #define TSI_PATH_DATETIME TSI_SURFACE_DATETIME
+#define TSI_PATH_DURATION TSI_SURFACE_DURATION
 
 /// The locale a request settles on, as the identifier ICU takes.
 ///
@@ -306,6 +308,8 @@ static int tsi_available(const char *id, int surface) {
   // `Intl.ListFormat` is the one that carries a key rather than a package:
   // `agq` and `haw` have numbers of their own and borrow their lists, and node
   // reports them under the one surface and not the other.
+  // A duration's data of its own is the unit list's, that being what joins it.
+  if (surface == TSI_SURFACE_DURATION) surface = TSI_SURFACE_LIST;
   if (surface == TSI_SURFACE_LIST) {
     UResourceBundle *b = ures_open(NULL, id, &err);
     if (U_FAILURE(err) || err == U_USING_DEFAULT_WARNING) {
@@ -435,6 +439,7 @@ static void tsi_locale_of(TsString *tag, int surface, TsiLocale *out) {
 /// each locale's, and for those the question `tsi_available` asks is already
 /// the exact one.
 static int tsi_listed(const char *id, int surface) {
+  if (surface == TSI_SURFACE_DURATION) surface = TSI_SURFACE_LIST;
   if (surface == TSI_SURFACE_PLURAL || surface == TSI_SURFACE_LIST) {
     return tsi_available(id, surface);
   }
@@ -537,6 +542,7 @@ static const char *const *tsi_relevant_keys(int surface, int32_t *n) {
   static const char *const COLL[] = { "collation", "colnumeric", "colcasefirst" };
   switch (surface) {
     case TSI_SURFACE_NUMBER:
+    case TSI_SURFACE_DURATION:
     case TSI_SURFACE_RELATIVE: *n = 1; return NUMBERS;
     case TSI_SURFACE_DATETIME: *n = 3; return DATE;
     case TSI_SURFACE_COLLATOR: *n = 3; return COLL;
@@ -4039,4 +4045,379 @@ TsArray *ts_intl_segmenter_supported_one(TsString *tag) {
 
 TsArray *ts_intl_segmenter_supported_many(TsArray *tags) {
   return tsi_supported_many(tags, TSI_PATH_SEGMENTER);
+}
+
+// ------------------------------------------------------------ duration format
+//
+// `Intl.DurationFormat`, which ICU has no single call for: a duration is a
+// list of measure-unit numbers joined by the *unit* list format, and the hours,
+// minutes and seconds may collapse into one `5:06:07.008` instead. So this is
+// `unumf` per unit and `ulistfmt` over the results, which is what V8 does with
+// the same two libraries.
+//
+// The options are folded while compiling, as everywhere else here: `styles` is
+// ten characters, one per unit in the standard's own order, and `shown` is ten
+// more. A member's whole option bag is two constant strings and a number.
+
+// The ten units, in the order the standard lists them, under the names ICU's
+// measure-unit skeleton stems use.
+static const char *const TSI_DUR_UNITS[10] = {
+  "year", "month", "week", "day", "hour",
+  "minute", "second", "millisecond", "microsecond", "nanosecond",
+};
+
+// How many of a second each unit below it is worth, for the fraction the
+// digital rendering folds them into.
+static const double TSI_DUR_SUB[3] = { 1e3, 1e6, 1e9 };
+
+struct TsDurationFormat {
+  int32_t rc;
+  int32_t kind;
+  /// Ten codes, one per unit: `l` long, `s` short, `n` narrow, `u` numeric,
+  /// `d` 2-digit. A unit whose code is one of the last two is written in the
+  /// digital run rather than as a list item.
+  TsString *styles;
+  /// Ten more: `a` for a unit shown only where it has a value, `w` for one
+  /// shown whatever it holds.
+  TsString *shown;
+  /// What the call wrote for `fractionalDigits`, or -1 for the trimmed
+  /// default, which writes as many as the sub-second units need and no
+  /// trailing zero.
+  double frac;
+  /// Which of the four the call wrote, which is what the list is joined at:
+  /// the per-unit widths do not move it.
+  int32_t style;
+  UListFormatter *list;
+  UFormattedList *list_result;
+  TsiLocale locale;
+};
+
+void ts_intl_duration_dup(void *v) {
+  TsDurationFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("dup of a DurationFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_DURATION_FORMAT)
+    rc_fail("dup of a DurationFormat with a corrupt kind, probably already freed", f);
+#endif
+  f->rc++;
+}
+
+void ts_intl_duration_drop(void *v) {
+  TsDurationFormat *f = v;
+  if (!f || f->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (f->rc < 0) rc_fail("drop of a DurationFormat whose count is already negative", f);
+  if (f->kind != TS_OBJ_DURATION_FORMAT)
+    rc_fail("drop of a DurationFormat with a corrupt kind, probably already freed", f);
+#endif
+  if (--f->rc > 0) return;
+  if (f->list_result) ulistfmt_closeResult(f->list_result);
+  if (f->list) ulistfmt_close(f->list);
+  if (f->styles) ts_str_drop(f->styles);
+  if (f->shown) ts_str_drop(f->shown);
+  ts_free(f, (int64_t)sizeof(TsDurationFormat));
+}
+
+TS_ELEM_OPS(ts_elem_duration_format, void, ts_intl_duration_dup, ts_intl_duration_drop);
+
+TsDurationFormat *ts_intl_duration_new(TsString *tag, TsString *styles, TsString *shown,
+                                       double frac, double style) {
+  TsDurationFormat *f = ts_alloc((int64_t)sizeof(TsDurationFormat));
+  memset(f, 0, sizeof *f);
+  f->rc = 1;
+  f->kind = TS_OBJ_DURATION_FORMAT;
+  tsi_locale_of(tag, TSI_PATH_DURATION, &f->locale);
+  f->styles = styles;
+  if (styles) ts_str_dup(styles);
+  f->shown = shown;
+  if (shown) ts_str_dup(shown);
+  f->frac = frac;
+  f->style = (int32_t)style;
+  return f;
+}
+
+TsString *ts_intl_duration_locale(TsDurationFormat *f) {
+  return tsi_resolved_tag(f->locale.id, TSI_SURFACE_DURATION);
+}
+
+TsString *ts_intl_duration_numbering(TsDurationFormat *f) {
+  return tsi_numbering_of(f->locale.id);
+}
+
+/// The list format the items are joined with, which is the unit list at the
+/// width the style asks for. `digital` joins as `short` does, its own run
+/// already being one item.
+static UListFormatter *tsi_duration_list(TsDurationFormat *f) {
+  if (f->list) return f->list;
+  // The `style` option and not the per-unit widths: `{ years: "narrow" }`
+  // still joins with the short list, and `digital` joins as short does.
+  static const UListFormatterWidth WIDTHS[4] = {
+    ULISTFMT_WIDTH_WIDE, ULISTFMT_WIDTH_SHORT, ULISTFMT_WIDTH_NARROW,
+    ULISTFMT_WIDTH_SHORT,
+  };
+  UListFormatterWidth width = WIDTHS[f->style & 3];
+  UErrorCode err = U_ZERO_ERROR;
+  f->list = ulistfmt_openForType(f->locale.id, ULISTFMT_TYPE_UNITS, width, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  f->list_result = ulistfmt_openResult(&err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return f->list;
+}
+
+/// One unit written as its own measure, which is the skeleton this project
+/// already builds for `{ style: "unit" }` with the width the code names.
+static int32_t tsi_duration_unit(TsDurationFormat *f, int at, double value, int width_code,
+                                 UChar *out, int32_t cap) {
+  char skeleton[96];
+  const char *width = width_code == 'l' ? "unit-width-full-name"
+                    : width_code == 'n' ? "unit-width-narrow"
+                                        : "unit-width-short";
+  snprintf(skeleton, sizeof skeleton, "unit/%s %s", TSI_DUR_UNITS[at], width);
+  UChar skel[96];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t skel_len = 0;
+  u_strFromUTF8(skel, 96, &skel_len, skeleton, -1, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UNumberFormatter *nf =
+    unumf_openForSkeletonAndLocale(skel, skel_len, f->locale.id, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UFormattedNumber *r = unumf_openResult(&err);
+  if (U_FAILURE(err)) {
+    unumf_close(nf);
+    tsi_icu_failed(err);
+  }
+  unumf_formatDouble(nf, value, r, &err);
+  int32_t n = unumf_resultToString(r, out, cap, &err);
+  unumf_closeResult(r);
+  unumf_close(nf);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return n;
+}
+
+/// One integer of the digital run, written in the locale's own digits with the
+/// minimum width the style asks for and no grouping.
+static int32_t tsi_duration_digits(TsDurationFormat *f, double value, int least,
+                                   UChar *out, int32_t cap) {
+  char skeleton[64];
+  snprintf(skeleton, sizeof skeleton, "integer-width/%s group-off",
+           least >= 2 ? "*00" : "*0");
+  UChar skel[64];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t skel_len = 0;
+  u_strFromUTF8(skel, 64, &skel_len, skeleton, -1, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UNumberFormatter *nf =
+    unumf_openForSkeletonAndLocale(skel, skel_len, f->locale.id, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UFormattedNumber *r = unumf_openResult(&err);
+  if (U_FAILURE(err)) {
+    unumf_close(nf);
+    tsi_icu_failed(err);
+  }
+  unumf_formatDouble(nf, value, r, &err);
+  int32_t n = unumf_resultToString(r, out, cap, &err);
+  unumf_closeResult(r);
+  unumf_close(nf);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return n;
+}
+
+/// The seconds of the digital run, which carry whatever the three units below
+/// them are worth as a fraction.
+static int32_t tsi_duration_seconds(TsDurationFormat *f, const double *v, int least,
+                                    UChar *out, int32_t cap) {
+  double whole = v[6];
+  double fraction = 0;
+  for (int i = 0; i < 3; i++) fraction += v[7 + i] / TSI_DUR_SUB[i];
+  int32_t digits = (int32_t)f->frac;
+  char skeleton[96];
+  if (f->frac < 0) {
+    // The default writes what the sub-second units need and no trailing zero,
+    // which is nine places trimmed rather than a count the call chose.
+    snprintf(skeleton, sizeof skeleton, "integer-width/%s group-off rounding-mode-down .#########",
+             least >= 2 ? "*00" : "*0");
+  } else if (digits <= 0) {
+    // `.` with no places after it is not a stem ICU reads, and nought places
+    // is what `precision-integer` says.
+    snprintf(skeleton, sizeof skeleton, "integer-width/%s group-off rounding-mode-down precision-integer",
+             least >= 2 ? "*00" : "*0");
+  } else {
+    char places[16];
+    for (int32_t i = 0; i < digits && i < 9; i++) places[i] = '0';
+    places[digits < 9 ? digits : 9] = 0;
+    snprintf(skeleton, sizeof skeleton, "integer-width/%s group-off rounding-mode-down .%s",
+             least >= 2 ? "*00" : "*0", places);
+  }
+  UChar skel[96];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t skel_len = 0;
+  u_strFromUTF8(skel, 96, &skel_len, skeleton, -1, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UNumberFormatter *nf =
+    unumf_openForSkeletonAndLocale(skel, skel_len, f->locale.id, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UFormattedNumber *r = unumf_openResult(&err);
+  if (U_FAILURE(err)) {
+    unumf_close(nf);
+    tsi_icu_failed(err);
+  }
+  unumf_formatDouble(nf, whole + fraction, r, &err);
+  int32_t n = unumf_resultToString(r, out, cap, &err);
+  unumf_closeResult(r);
+  unumf_close(nf);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return n;
+}
+
+/// Which units the digital run covers, and whether there is one at all.
+///
+/// The run starts at the first unit written `numeric` or `2-digit` and reaches
+/// the seconds, the three below those folding into the fraction. A unit before
+/// it is an ordinary list item.
+static int tsi_duration_run(const char *codes, int *from) {
+  for (int i = 0; i < 10; i++) {
+    if (codes[i] == 'u' || codes[i] == 'd') {
+      *from = i;
+      return 1;
+    }
+  }
+  *from = 10;
+  return 0;
+}
+
+/// The digital run as one piece of text.
+///
+/// Once a unit is written `numeric` or `2-digit` the run exists, and then it
+/// reaches the seconds whatever the duration holds: `{ hours: "2-digit" }` of
+/// five days is `5 days, 00:00:00`, three numbers for a duration that named
+/// none of them. So there is no question here of whether a unit shows, only of
+/// how many digits it takes.
+static int32_t tsi_duration_clock(TsDurationFormat *f, const double *v, int from,
+                                  int negative, int *dropped, UChar *out, int32_t cap) {
+  const char *codes = tsi_cstr(f->styles);
+  const char *shown = tsi_cstr(f->shown);
+  *dropped = 0;
+  int32_t used = 0;
+  int wrote = 0;
+  for (int i = from; i <= 6; i++) {
+    // A leading unit with nothing in it and nothing asking for it is dropped,
+    // which is what `hoursDisplay: "auto"` of five minutes leaves out. Only a
+    // leading one: once something is written every later unit is written too,
+    // `0:05:03` having a zero hour that `05:03` does not.
+    if (!wrote && i < 6 && v[i] == 0 && shown[i] != 'w') {
+      *dropped = 1;
+      continue;
+    }
+    if (wrote && used < cap) out[used++] = ':';
+    // The first number of the run is written as it stands, so a negative
+    // duration takes the locale's own minus sign there rather than a hyphen
+    // this could have put in front of the text. Every later one is a
+    // magnitude, the sign being the duration's and not each unit's.
+    double value = v[i] < 0 ? -v[i] : v[i];
+    if (!wrote && negative) value = -value;
+    int least = codes[i] == 'd' ? 2 : (wrote ? 2 : 1);
+    if (i == 6) {
+      double seconds[10];
+      for (int j = 0; j < 10; j++) seconds[j] = v[j] < 0 ? -v[j] : v[j];
+      if (!wrote && negative) seconds[6] = -seconds[6];
+      used += tsi_duration_seconds(f, seconds, least, out + used, cap - used);
+    } else {
+      used += tsi_duration_digits(f, value, least, out + used, cap - used);
+    }
+    wrote = 1;
+  }
+  return used;
+}
+
+/// `format(duration)`, which is the list of what each unit says.
+///
+/// The ten values arrive as ten doubles and `written` says which of them the
+/// call wrote, because a duration that wrote nothing at all is a `TypeError`
+/// where one that wrote a zero is the empty string.
+TsString *ts_intl_duration_format(TsDurationFormat *f, double v0, double v1, double v2,
+                                  double v3, double v4, double v5, double v6,
+                                  double v7, double v8, double v9) {
+  double v[10] = { v0, v1, v2, v3, v4, v5, v6, v7, v8, v9 };
+  // A field the duration does not name arrives as the reserved NaN an
+  // optional number is, which is how a layout that has the slot and never
+  // wrote it says so. A record naming none of the ten at all is a
+  // `TypeError`, where one naming a zero is the empty string.
+  int written = 0;
+  for (int i = 0; i < 10; i++) {
+    if (isnan(v[i])) {
+      v[i] = 0;
+    } else {
+      written = 1;
+    }
+  }
+  if (!written) {
+    tsi_throw_named("TypeError", "Invalid duration format options");
+  }
+  // Every field of a duration shares one sign, which is the standard's rule
+  // rather than a limit here: `{ hours: -1, minutes: 30 }` is a `RangeError`
+  // in node too.
+  int negative = 0;
+  int positive = 0;
+  for (int i = 0; i < 10; i++) {
+    if (v[i] < 0) negative = 1;
+    if (v[i] > 0) positive = 1;
+  }
+  if (negative && positive) {
+    tsi_throw_named("RangeError", "Invalid duration field value");
+  }
+  const char *codes = tsi_cstr(f->styles);
+  const char *shown = tsi_cstr(f->shown);
+  int from = 10;
+  int digital = tsi_duration_run(codes, &from);
+  UChar text[1024];
+  const UChar *items[11];
+  int32_t lens[11];
+  int32_t n = 0;
+  int32_t used = 0;
+  for (int i = 0; i < (digital ? from : 10); i++) {
+    double value = v[i] < 0 ? -v[i] : v[i];
+    if (value == 0 && shown[i] != 'w') continue;
+    // The sign rides on the first thing written, so it is the locale's own
+    // minus in the locale's own place rather than a hyphen in front.
+    if (n == 0 && negative) value = -value;
+    items[n] = text + used;
+    lens[n] = tsi_duration_unit(f, i, value, codes[i], text + used,
+                                (int32_t)(sizeof text / sizeof(UChar)) - used);
+    used += lens[n];
+    n++;
+  }
+  if (digital) {
+    UChar clock[128];
+    int dropped = 0;
+    int32_t clock_len =
+      tsi_duration_clock(f, v, from, negative && n == 0, &dropped, clock, 128);
+    if (clock_len > 0) {
+      // A run that dropped its leading unit joins the item before it with a
+      // colon rather than through the list: `{ hoursDisplay: "auto" }` of five
+      // days is `5 days:00:00` in node, where an hour that is shown gives
+      // `5 days, 2:07:00`. The colon is the separator the dropped unit would
+      // have carried.
+      if (dropped && n > 0) {
+        text[used++] = ':';
+        memcpy(text + used, clock, sizeof(UChar) * (size_t)clock_len);
+        used += clock_len;
+        lens[n - 1] = (int32_t)(text + used - items[n - 1]);
+      } else {
+        memcpy(text + used, clock, sizeof(UChar) * (size_t)clock_len);
+        items[n] = text + used;
+        lens[n] = clock_len;
+        used += clock_len;
+        n++;
+      }
+    }
+  }
+  if (n == 0) return ts_str_new_lit("");
+  if (n == 1) return tsi_from_utf16(items[0], lens[0]);
+  UErrorCode err = U_ZERO_ERROR;
+  UListFormatter *list = tsi_duration_list(f);
+  UChar out[1152];
+  int32_t out_len = ulistfmt_format(list, items, lens, n, out, 1152, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  return tsi_from_utf16(out, out_len);
 }

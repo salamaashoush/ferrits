@@ -112,6 +112,7 @@ pub enum Surface {
     Relative,
     Display,
     Segmenter,
+    Duration,
 }
 
 impl Surface {
@@ -126,6 +127,7 @@ impl Surface {
             "Intl.RelativeTimeFormat" => Surface::Relative,
             "Intl.DisplayNames" => Surface::Display,
             "Intl.Segmenter" => Surface::Segmenter,
+            "Intl.DurationFormat" => Surface::Duration,
             _ => return None,
         })
     }
@@ -340,6 +342,7 @@ pub fn resolve<'a>(surface: Surface, n: &'a NewExpression<'a>) -> Resolved {
         Surface::Relative => relative(&mut out, opts),
         Surface::Display => display(&mut out, opts),
         Surface::Segmenter => segmenter(&mut out, opts),
+        Surface::Duration => duration(&mut out, opts),
     }
     out
 }
@@ -602,6 +605,63 @@ fn list(out: &mut Resolved, opts: Option<&Expression<'_>>) {
     out.live("locale", "ts_intl_list_locale", vec![], Kind::Str);
     out.text("type", &named(opts, "type", "conjunction"));
     out.text("style", &named(opts, "style", "long"));
+}
+
+/// The ten units a duration names, in the order the standard reports them.
+const DURATION_UNITS: &[&str] = &[
+    "years", "months", "weeks", "days", "hours",
+    "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds",
+];
+
+/// Twenty-three keys, twenty of which are a unit's width and whether it shows.
+///
+/// Only `digital` gives a unit a default of its own, and it gives one to three
+/// of them: an hour is `numeric` and shown whatever it holds, a minute and a
+/// second are `2-digit` and the same. Everything else takes the style's own
+/// name, and a unit the call gave a width of its own is always shown.
+fn duration(out: &mut Resolved, opts: Option<&Expression<'_>>) {
+    out.live("locale", "ts_intl_duration_locale", vec![], Kind::Str);
+    out.live("numberingSystem", "ts_intl_duration_numbering", vec![], Kind::Str);
+    let style = named(opts, "style", "short");
+    out.text("style", &style);
+    // An hour written `numeric` or `2-digit` takes every unit under it with
+    // it: what follows in the chain is written as a number too, because they
+    // are one `5:06:07.008` rather than a list. That is the whole of what
+    // `digital` is, and a call may ask for it a unit at a time.
+    let mut numeric = false;
+    for (at, unit) in DURATION_UNITS.iter().enumerate() {
+        let (mut width, mut display) = match (style.as_str(), at) {
+            ("digital", 4) => ("numeric", "always"),
+            ("digital", 5 | 6) => ("2-digit", "always"),
+            ("digital", 7..=9) => ("numeric", "auto"),
+            ("digital", _) => ("short", "auto"),
+            (s, _) => (s, "auto"),
+        };
+        // Whether an *earlier* unit put the chain into its numeric form, which
+        // is the question this unit's default turns on: the one that started
+        // it keeps the display a written width earns.
+        let coerced = numeric;
+        if coerced {
+            let (w, d) = if at <= 6 { ("2-digit", "always") } else { ("numeric", "auto") };
+            width = w;
+            display = d;
+        }
+        let written = property(opts, unit).is_some();
+        let got = named(opts, unit, width);
+        if at >= 4 && (got == "numeric" || got == "2-digit") {
+            numeric = true;
+        }
+        out.text(unit, &got);
+        let key = format!("{unit}Display");
+        // A unit the call gave a width of its own is shown whatever it holds,
+        // which is what `{ years: "long" }` of an hour reports and prints. One
+        // the chain coerced keeps the display the coercion gave it.
+        let default = if written && !coerced { "always" } else { display };
+        out.text(&key, &named(opts, &key, default));
+    }
+    if let Some(n) = count(opts, "fractionalDigits") {
+        out.count("fractionalDigits", n);
+    }
 }
 
 fn relative(out: &mut Resolved, opts: Option<&Expression<'_>>) {
