@@ -3070,6 +3070,14 @@ fn build_via_mir(
     // where the whole program is in hand: a recursive `join` is the shape the
     // fork-join half exists for, and reading only the body itself could not
     // see past its own call.
+    // Before the walk, so a call through a closure the builder emitted a name
+    // for is one the walk can follow. It used to run inside the counting loop
+    // below, which is after this: a `parMap` whose body called a helper bound
+    // to a local was refused for naming no body, and it named one all along.
+    let mut direct: Vec<usize> = Vec::with_capacity(bodies.len());
+    for body in &mut bodies {
+        direct.push(devirt::run(body));
+    }
     if let Some(e) = b.check_parallel(&bodies) {
         return Err(e);
     }
@@ -3094,16 +3102,13 @@ fn build_via_mir(
     }
     let tr = std::time::Instant::now();
     let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies);
-    for body in &mut bodies {
+    for (i, body) in bodies.iter_mut().enumerate() {
         if let Err(problems) = verify::verify(body) {
             for p in &problems {
                 eprintln!("tsllvm: malformed MIR: {p}");
             }
             std::process::exit(1);
         }
-        // Before counting, so a call that turns out to be direct is one the
-        // release pass sees as direct too.
-        let direct = devirt::run(body);
         // The same order and for the same reason: a bounds check this folds
         // away takes an arm with it, and the counting pass reads the graph
         // that is left rather than one with a branch nothing reaches.
@@ -3116,7 +3121,7 @@ fn build_via_mir(
         if std::env::var_os("TSLLVM_RC_STATS").is_some() {
             eprintln!(
                 "rc {}: {} dup, {} drop, {} cancelled, {} devirtualised",
-                body.name, r.dups, r.drops, r.cancelled, direct
+                body.name, r.dups, r.drops, r.cancelled, direct[i]
             );
         }
         // A pass that produces a malformed graph is caught here rather than at

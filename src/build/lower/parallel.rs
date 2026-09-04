@@ -356,7 +356,17 @@ impl<'a> Builder<'a> {
                         match globals.get(g.as_str()) {
                             Some((_, t)) if crossable(t) => {}
                             Some((n, t)) => {
-                                let advice = if shareable(self.a, t) {
+                                let advice = if matches!(t.inner(), Ty::Fn(_)) {
+                                    // A `function` declaration is called by
+                                    // name and reads no binding at all, so the
+                                    // one-word difference is the whole fix. A
+                                    // `const` holding a lambda is a counted
+                                    // object the body has to read, and what it
+                                    // captured is not something the type says.
+                                    "write it as a `function` declaration rather than a `const` \
+                                     holding a lambda: one is called by name and reads no \
+                                     binding at all"
+                                } else if shareable(self.a, t) {
                                     "the call handing it over reads the body itself, which \
                                      stops at a call, so read it in the body rather than \
                                      through one"
@@ -404,6 +414,24 @@ impl<'a> Builder<'a> {
         None
     }
 
+    /// The one body a virtual call can reach, where the hierarchy has exactly
+    /// one implementation of the slot.
+    ///
+    /// `Infer::method_impls` is what answers it, and it is the same set
+    /// `emit.rs` speculates over: a class nothing constructs is not a
+    /// receiver, and a member with no body is not an implementation. So eight
+    /// levels of overrides whose leaf is the only thing anyone builds is one
+    /// implementation, and a `parMap` whose body calls a method on one is a
+    /// direct call this walk can follow.
+    fn sole_impl(&self, class: &str, slot: u32) -> Option<String> {
+        let ci = self.a.classes.get(class)?;
+        let member = ci.vslots.get(slot.checked_sub(2)? as usize)?;
+        match crate::infer::Infer::method_impls(self.a, class, member).as_slice() {
+            [one] => Some(one.trim_start_matches('@').to_string()),
+            _ => None,
+        }
+    }
+
     /// The body a call reaches, the refusal where it reaches somewhere this
     /// walk cannot go, or nothing where there is no body behind it.
     fn follow(
@@ -449,10 +477,22 @@ impl<'a> Builder<'a> {
                 "what a parallel body touches is read off the bodies it reaches, which needs \
                  the call to name one",
             ),
-            Callee::Virtual { class, .. } => refuse(
-                &format!("a method of `{class}`"),
-                "a virtual call names no one body, so what it touches cannot be read",
-            ),
+            // The same question `src/devirt.rs` asks of a call through a
+            // closure: a class with one implementation of a name is called
+            // directly, and a call over a hierarchy with one is not open at
+            // all. `emit.rs::speculable` asks it too, one rung further on, so
+            // this is the third reader of one fact rather than a new analysis.
+            Callee::Virtual { class, slot, .. } => match self.sole_impl(class, *slot) {
+                Some(one) => {
+                    via.entry(one.clone()).or_insert_with(|| from.to_string());
+                    Some(Ok(one))
+                }
+                None => refuse(
+                    &format!("a method of `{class}`"),
+                    "the hierarchy has more than one implementation of it, so the call names \
+                     no one body and what it touches cannot be read",
+                ),
+            },
             Callee::Bound { .. } => refuse(
                 "an interface method",
                 "a call through a witness names no one body, so what it touches cannot be read",
