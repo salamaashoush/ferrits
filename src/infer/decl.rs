@@ -3633,8 +3633,12 @@ impl<'a> Infer<'a> {
                 // A worker and the port back to whoever started it. A program
                 // holding several workers keeps them in an array, and that
                 // array has to be spellable.
-                "Worker" => return Ty::Worker,
-                "MessagePort" => return Ty::MessagePort,
+                // A bare `Worker` annotation says nothing about what crosses,
+                // so it is the pair a program that never annotates a listener
+                // gets: a number each way, which is what a `postMessage`
+                // takes until something says otherwise.
+                "Worker" => return Ty::worker(Ty::Num, Ty::Num),
+                "MessagePort" => return Ty::message_port(Ty::Num, Ty::Num),
                 "CryptoKey" => return Ty::CryptoKey,
                 "KeyObject" => return Ty::KeyObject,
                 // The pool and one of its connections, both spellable

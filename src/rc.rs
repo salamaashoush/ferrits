@@ -63,6 +63,8 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Group(_)
             | Ty::Map(..)
             | Ty::AsyncLocalStorage(_)
+            | Ty::Worker(..)
+            | Ty::MessagePort(..)
             | Ty::Channel(_)
             | Ty::TracingChannel(_)
             | Ty::Dict(_)
@@ -175,6 +177,10 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // A storage holds no store: what it is, is identity, and the pair is
         // the one that keeps that identity alive.
         Ty::AsyncLocalStorage(_) => Some(("ts_als_dup", "ts_als_drop")),
+        // One struct with a listener list at each end, so both ends share the
+        // pair. These carry the message types and so are not in
+        // `ty::BUILTINS`, which is what used to answer this.
+        Ty::Worker(..) | Ty::MessagePort(..) => Some(("ts_worker_dup", "ts_worker_drop")),
         // Both are interned and persistent, so the pair moves a count that
         // never reaches zero. It is still a pair rather than nothing, because
         // `--rc-check` reads what the type says a value costs.

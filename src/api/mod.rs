@@ -543,9 +543,11 @@ macro_rules! t {
     ($r:expr, Timeout) => { Ty::Timeout };
     ($r:expr, Signal) => { Ty::Signal };
     ($r:expr, Immediate) => { Ty::Immediate };
-    ($r:expr, Worker) => { Ty::Worker };
+    // Both ends carry what crosses each way. Where a line spells one bare it
+    // means the pair nothing has narrowed, which is a number each way.
+    ($r:expr, Worker) => { Ty::worker(Ty::Num, Ty::Num) };
     ($r:expr, ParScope) => { Ty::ParScope };
-    ($r:expr, MessagePort) => { Ty::MessagePort };
+    ($r:expr, MessagePort) => { Ty::message_port(Ty::Num, Ty::Num) };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
@@ -1444,6 +1446,8 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Array(_) => Some("Array.prototype"),
         Ty::Map(..) => Some("Map.prototype"),
         Ty::AsyncLocalStorage(_) => Some("AsyncLocalStorage.prototype"),
+        Ty::Worker(..) => Some("Worker.prototype"),
+        Ty::MessagePort(..) => Some("MessagePort.prototype"),
         Ty::Channel(_) => Some("Channel.prototype"),
         Ty::TracingChannel(_) => Some("TracingChannel.prototype"),
         Ty::Set(_) => Some("Set.prototype"),

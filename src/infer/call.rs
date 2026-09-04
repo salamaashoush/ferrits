@@ -1967,7 +1967,7 @@ impl<'a> Infer<'a> {
                      `resourceLimits` and the rest of node's are declared and not built",
                 );
             }
-            return Ty::Worker;
+            return Ty::worker(Ty::Num, Ty::Num);
         }
         if cname == "AbortController" {
             if !n.arguments.is_empty() {

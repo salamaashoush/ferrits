@@ -1811,6 +1811,7 @@ impl<'a> Emitter<'a> {
             Ty::Dict(_) => self.rt_eops("@ts_elem_rec"),
             Ty::Map(..) | Ty::Set(_) => self.rt_eops("@ts_elem_map"),
             Ty::AsyncLocalStorage(_) => self.rt_eops("@ts_elem_als"),
+            Ty::Worker(..) | Ty::MessagePort(..) => self.rt_eops("@ts_elem_worker"),
             Ty::Channel(_) => self.rt_eops("@ts_elem_channel"),
             Ty::TracingChannel(_) => self.rt_eops("@ts_elem_tracing"),
             Ty::Fn(_) => self.rt_eops("@ts_elem_closure"),

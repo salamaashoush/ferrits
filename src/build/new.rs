@@ -305,10 +305,10 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::FnRef(end)),
                     data,
                 ],
-                Ty::Worker,
+                crate::ty::Ty::worker(Ty::Num, Ty::Num),
                 Repr::F64,
             );
-            return Ok((rv, Ty::Worker, Repr::F64));
+            return Ok((rv, crate::ty::Ty::worker(Ty::Num, Ty::Num), Repr::F64));
         }
         if cname == "AbortController" {
             let rv = self.rt_call_pure("ts_signal_new");

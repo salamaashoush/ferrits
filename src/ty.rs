@@ -559,14 +559,24 @@ pub enum Ty {
     /// `new Worker("./w.ts")` names was resolved and compiled while this
     /// program was, so what the object holds is a `pthread`, a loop and the
     /// queue at each end of it. See `runtime/worker.c`.
-    Worker,
+    ///
+    /// It carries what crosses each way: what `postMessage` on this handle
+    /// takes, and what its `message` listener is handed. A member's signature
+    /// is a function of its receiver and of nothing else, so the pair has to
+    /// be in the type; `Worker<In, Out>` is `TS2558` under `tsc --strict`,
+    /// which the same program has to pass. That is why this holds two types
+    /// rather than taking two arguments.
+    Worker(Box<Ty>, Box<Ty>),
     /// The other end of that conversation, which is what a worker's own file
     /// reaches through `parentPort`.
     ///
     /// The same object as the `Worker` underneath, seen from the other side.
     /// Node has two because it has two heaps; one struct with a listener list
     /// at each end says the same thing and cannot get the pairing wrong.
-    MessagePort,
+    ///
+    /// The pair is this end's, so it is the `Worker`'s swapped: what the
+    /// worker sends is what its parent's listener is handed.
+    MessagePort(Box<Ty>, Box<Ty>),
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1152,10 +1162,25 @@ impl Ty {
     /// See `opt_boxed`: a `number` is not one of these and still needs no box.
     pub fn is_ptr(&self) -> bool {
         // Every builtin object is one, which is the whole of the table.
+        //
+        // The eight below carry another type, so they have no row in it and
+        // have to be named here. `opt_boxed` is what reads this and a type
+        // missing from it is answered "not a pointer", which makes
+        // `Channel<string> | null` a boxed double holding a pointer: IR that
+        // does not verify, which is the good case, or a load of the wrong
+        // width, which is not.
         builtin(self).is_some()
             || matches!(
                 self,
-            Ty::Str
+            Ty::Worker(..)
+                | Ty::MessagePort(..)
+                | Ty::AsyncLocalStorage(_)
+                | Ty::Channel(_)
+                | Ty::TracingChannel(_)
+                | Ty::Statement(_)
+                | Ty::PgStatement(_)
+                | Ty::RowIter(_)
+                | Ty::Str
                 | Ty::StrLit(_)
                 | Ty::StrSet(_)
                 | Ty::Iface(_)
@@ -1460,9 +1485,9 @@ impl Ty {
             | Ty::AsyncResource
             | Ty::Timeout
             | Ty::Immediate
-            | Ty::Worker
+            | Ty::Worker(..)
             | Ty::ParScope
-            | Ty::MessagePort
+            | Ty::MessagePort(..)
             | Ty::Blob
             | Ty::WebSocket
             | Ty::ServerSentEvents
@@ -1672,8 +1697,8 @@ impl std::fmt::Display for Ty {
             Ty::Blob => f.write_str("Blob"),
             Ty::Timeout => f.write_str("Timeout"),
             Ty::Immediate => f.write_str("Immediate"),
-            Ty::Worker => f.write_str("Worker"),
-            Ty::MessagePort => f.write_str("MessagePort"),
+            Ty::Worker(..) => f.write_str("Worker"),
+            Ty::MessagePort(..) => f.write_str("MessagePort"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
@@ -2002,7 +2027,6 @@ pub static BUILTINS: &[Builtin] = &[
         ("ts_immediate_dup", "ts_immediate_drop"),
         "@ts_elem_immediate",
     ),
-    b(Ty::Worker, Some("Worker.prototype"), ("ts_worker_dup", "ts_worker_drop"), "@ts_elem_worker"),
     // A parallel scope. Counted like everything else even though nothing but
     // the body can name one: leaving the scope is what *waits*, and the count
     // is what frees, so a scope a program somehow kept holds a struct whose
@@ -2013,7 +2037,6 @@ pub static BUILTINS: &[Builtin] = &[
         ("ts_par_scope_dup", "ts_par_scope_drop"),
         "@ts_elem_par_scope",
     ),
-    b(Ty::MessagePort, Some("MessagePort.prototype"), ("ts_worker_dup", "ts_worker_drop"), "@ts_elem_worker"),
     b(Ty::WritableController, Some("WritableStreamDefaultController.prototype"), ("ts_writable_dup", "ts_writable_drop"), "@ts_elem_writable"),
     b(Ty::TextDecoderStream, Some("TextDecoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
     b(Ty::TextEncoderStream, Some("TextEncoderStream.prototype"), ("ts_transform_dup", "ts_transform_drop"), "@ts_elem_transform"),
@@ -2084,6 +2107,20 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Http2Server, Some("Http2SecureServer.prototype"), ("ts_http2_server_dup", "ts_http2_server_drop"), "@ts_elem_http2srv"),
 ];
 
+impl Ty {
+    /// A worker carrying what crosses each way: what `postMessage` on this
+    /// handle takes, and what its `message` listener is handed.
+    pub fn worker(to: Ty, from: Ty) -> Ty {
+        Ty::Worker(Box::new(to), Box::new(from))
+    }
+
+    /// The same pair from the worker's own side, which is the parent's
+    /// swapped: what the worker sends is what the parent's listener is handed.
+    pub fn message_port(to: Ty, from: Ty) -> Ty {
+        Ty::MessagePort(Box::new(to), Box::new(from))
+    }
+}
+
 /// The row for a type, where it is one of these.
 ///
 /// By discriminant, so it costs nothing and cannot be fooled by a variant that
@@ -2120,6 +2157,16 @@ pub fn builtin_named(name: &str) -> Option<Ty> {
     // `string | Promise<string>` narrows to `Promise<string>`.
     if name == "Promise" {
         return Some(Ty::Promise(Box::new(Ty::Unknown)));
+    }
+    // The same, for the two that carry what crosses a port: a worker is a
+    // worker whatever it sends, and the pair is the checker's rather than
+    // anything the value holds. `is_builtin_instance` matches any pair
+    // against these, so the narrowing keeps the member's own.
+    if name == "Worker" {
+        return Some(Ty::worker(Ty::Unknown, Ty::Unknown));
+    }
+    if name == "MessagePort" {
+        return Some(Ty::message_port(Ty::Unknown, Ty::Unknown));
     }
     let want = format!("{name}.prototype");
     BUILTINS
@@ -2159,6 +2206,13 @@ pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
     // A promise is a promise whatever it settles on, which is what the value
     // is at run time: the type it carries is the checker's and no tag holds it.
     if let (Ty::Promise(_), Ty::Promise(_)) = (m, named) {
+        return true;
+    }
+    // And the two ends of a port, for the same reason: what crosses is the
+    // checker's and no tag at run time holds it.
+    if let (Ty::Worker(..), Ty::Worker(..)) | (Ty::MessagePort(..), Ty::MessagePort(..)) =
+        (m, named)
+    {
         return true;
     }
     m == named
