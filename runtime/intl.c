@@ -94,6 +94,24 @@ typedef struct {
   TsString *value;
 } TsRecIntlRangePart;
 
+// The same with a third key that is there on some pieces and not on others:
+// `Intl.RelativeTimeFormat` names the unit on the number and leaves the key
+// off the text around it. A field that may be undefined is what gives a layout
+// its presence word, and the word is the last thing in it, so the two states
+// are a bit rather than a null: node's `Object.keys` lists `unit` on the one
+// and not on the other, which a null pointer could not have said.
+typedef struct {
+  TsString *type;
+  TsString *unit;
+  TsString *value;
+  int32_t present;
+} TsRecIntlRelativePart;
+
+// Which bits of that word are which, in layout order.
+#define TSI_REL_HAS_TYPE 1
+#define TSI_REL_HAS_UNIT 2
+#define TSI_REL_HAS_VALUE 4
+
 #include "collections.h"
 #include "except.h"
 #include "intl.h"
@@ -2510,7 +2528,26 @@ TsRelativeFormat *ts_intl_reltime_new(TsString *tag, double numeric, double styl
   f->numeric = (int32_t)numeric;
   tsi_locale_of(tag, TSI_PATH_RELATIVE, &f->locale);
   UErrorCode err = U_ZERO_ERROR;
-  f->fmt = ureldatefmt_open(f->locale.id, NULL, STYLES[(int)style],
+  // The number format is handed over rather than left to ICU's own. ECMA-402
+  // formats the count with a plain decimal format, which groups by the
+  // locale's `minimumGroupingDigits`: `es` writes 1234 with no separator and
+  // 12345 with one. What `ureldatefmt_open` builds for a null does group the
+  // four-digit one, so `hace 1.234,5 años` was a divergence node does not
+  // have. Adopted, so closing the formatter closes this too.
+  UNumberFormat *nf = unum_open(UNUM_DECIMAL, NULL, 0, f->locale.id, NULL, &err);
+  if (U_FAILURE(err)) {
+    err = U_ZERO_ERROR;
+    nf = NULL;
+  }
+  if (nf) {
+    // The classic formatter's own default is one, where the skeleton path this
+    // project's `Intl.NumberFormat` takes reads the locale's. `AUTO` is what
+    // asks for the locale's here, which is the `useGrouping: "auto"` ECMA-402
+    // gives a relative format.
+    unum_setAttribute(nf, UNUM_MINIMUM_GROUPING_DIGITS,
+                      UNUM_MINIMUM_GROUPING_DIGITS_AUTO);
+  }
+  f->fmt = ureldatefmt_open(f->locale.id, nf, STYLES[(int)style],
                             UDISPCTX_CAPITALIZATION_NONE, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   return f;
@@ -2563,6 +2600,77 @@ TsString *ts_intl_reltime_format(TsRelativeFormat *f, double value, TsString *un
     : ureldatefmt_format(f->fmt, value, u, out, 256, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   return tsi_from_utf16(out, n);
+}
+
+/// The same split into the pieces node names.
+///
+/// Two categories over one text, as the date range is: the number's own fields
+/// name the numeric pieces and everything they do not cover is a `literal`.
+/// What is not read off ICU is the `unit`, which is the singular name the call
+/// passed rather than anything in the text: `3 months ago` names `month`.
+///
+/// A format that resolved to a phrase has no number in it at all, so `auto`
+/// answers one literal and no piece carries a unit. That is node's shape and
+/// the reason the key is optional rather than always there.
+TsArray *ts_intl_reltime_parts(TsRelativeFormat *f, double value, TsString *unit,
+                               const TsElemOps *ops) {
+  URelativeDateTimeUnit u = tsi_rel_unit(unit);
+  UErrorCode err = U_ZERO_ERROR;
+  UFormattedRelativeDateTime *result = ureldatefmt_openResult(&err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  if (f->numeric) {
+    ureldatefmt_formatNumericToResult(f->fmt, value, u, result, &err);
+  } else {
+    ureldatefmt_formatToResult(f->fmt, value, u, result, &err);
+  }
+  const UFormattedValue *v = ureldatefmt_resultAsValue(result, &err);
+  if (U_FAILURE(err)) {
+    ureldatefmt_closeResult(result);
+    tsi_icu_failed(err);
+  }
+  int32_t len = 0;
+  const UChar *text = ufmtval_getString(v, &len, &err);
+  if (U_FAILURE(err) || !text) {
+    ureldatefmt_closeResult(result);
+    tsi_icu_failed(err);
+  }
+  TsiSpans spans;
+  tsi_spans_open(&spans);
+  UConstrainedFieldPosition *pos = ucfpos_open(&err);
+  ucfpos_constrainCategory(pos, UFIELD_CATEGORY_NUMBER, &err);
+  while (U_SUCCESS(err) && ufmtval_nextPosition(v, pos, &err)) {
+    int32_t from = 0, to = 0;
+    ucfpos_getIndexes(pos, &from, &to, &err);
+    if (U_FAILURE(err)) break;
+    tsi_span(&spans, from, to, tsi_number_field(ucfpos_getField(pos, &err), value));
+  }
+  if (pos) ucfpos_close(pos);
+  TsArray *out = ts_array_new(8, 0, ops);
+  int32_t at = 0;
+  while (at < len) {
+    int32_t owner = tsi_owner(&spans, at);
+    int32_t stop = at + 1;
+    while (stop < len && tsi_owner(&spans, stop) == owner) stop++;
+    TsRecIntlRelativePart *r = ts_alloc((int64_t)sizeof(TsRecIntlRelativePart));
+    r->type = ts_str_new_lit(owner < 0 ? "literal" : spans.at[owner].type);
+    r->value = tsi_from_utf16(text + at, stop - at);
+    // The bit rather than a null: a piece the number did not cover has no
+    // `unit` key at all, which is what node's `Object.keys` answers.
+    r->present = TSI_REL_HAS_TYPE | TSI_REL_HAS_VALUE;
+    if (owner < 0) {
+      r->unit = NULL;
+    } else {
+      r->unit = unit;
+      ts_str_dup(unit);
+      r->present |= TSI_REL_HAS_UNIT;
+    }
+    void *p = r;
+    memcpy(ts_array_push_slot(out), &p, 8);
+    at = stop;
+  }
+  tsi_spans_close(&spans);
+  ureldatefmt_closeResult(result);
+  return out;
 }
 
 // -------------------------------------------------------------- display names
@@ -3557,46 +3665,63 @@ TsArray *ts_intl_datetime_parts(TsDateTimeFormat *f, double ms, const TsElemOps 
 /// holds, which is what makes both ways in work: a `dateStyle` has no skeleton
 /// of its own, and `udatpg_getSkeleton` answers one for the length pattern it
 /// resolved to. `Sep 4 – 6, 2026` is what that buys over formatting twice.
-TsString *ts_intl_datetime_format_range(TsDateTimeFormat *f, double from, double to) {
+/// The interval format, opened on the first range call and kept.
+///
+/// The skeleton it takes is read back out of the pattern this format already
+/// holds, which is what makes both ways in work: a `dateStyle` has no skeleton
+/// of its own, and `udatpg_getSkeleton` answers one for the length pattern it
+/// resolved to.
+static void tsi_datetime_interval(TsDateTimeFormat *f) {
+  if (f->interval) return;
   UErrorCode err = U_ZERO_ERROR;
-  if (!f->interval) {
-    int32_t pat = 0;
-    const UChar *pattern = tsi_pattern(f, &pat);
-    if (!pattern) tsi_icu_failed(U_INTERNAL_PROGRAM_ERROR);
-    UDateTimePatternGenerator *gen = udatpg_open(f->locale.id, &err);
-    if (U_FAILURE(err)) tsi_icu_failed(err);
-    UChar skel[128];
-    int32_t n = udatpg_getSkeleton(gen, pattern, pat, skel, 128, &err);
-    udatpg_close(gen);
-    if (U_FAILURE(err)) tsi_icu_failed(err);
-    UChar zone[192];
-    int32_t zone_len = udat_getCalendar(f->fmt)
-      ? ucal_getTimeZoneID(udat_getCalendar(f->fmt), zone, 192, &err)
-      : 0;
-    if (U_FAILURE(err)) {
-      err = U_ZERO_ERROR;
-      zone_len = 0;
-    }
-    f->interval = udtitvfmt_open(f->locale.id, skel, n,
-                                 zone_len > 0 ? zone : NULL, zone_len, &err);
-    if (U_FAILURE(err)) tsi_icu_failed(err);
-    f->interval_result = udtitvfmt_openResult(&err);
-    if (U_FAILURE(err)) tsi_icu_failed(err);
+  int32_t pat = 0;
+  const UChar *pattern = tsi_pattern(f, &pat);
+  if (!pattern) tsi_icu_failed(U_INTERNAL_PROGRAM_ERROR);
+  UDateTimePatternGenerator *gen = udatpg_open(f->locale.id, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UChar skel[128];
+  int32_t n = udatpg_getSkeleton(gen, pattern, pat, skel, 128, &err);
+  udatpg_close(gen);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  UChar zone[192];
+  int32_t zone_len = udat_getCalendar(f->fmt)
+    ? ucal_getTimeZoneID(udat_getCalendar(f->fmt), zone, 192, &err)
+    : 0;
+  if (U_FAILURE(err)) {
+    err = U_ZERO_ERROR;
+    zone_len = 0;
   }
-  udtitvfmt_formatToResult(f->interval, (UDate)from, (UDate)to, f->interval_result, &err);
-  const UFormattedValue *v = udtitvfmt_resultAsValue(f->interval_result, &err);
-  // A range whose two ends fall in the same interval is one date, and the
-  // standard says to write it the way `format` would. ICU writes it through
-  // the interval format's own fallback pattern instead, which is not the same
-  // pattern for every locale: `ja-JP` at `dateStyle: "full"` is `2026年9月4日`
-  // from one and `2026/9/4` from the other.
+  f->interval = udtitvfmt_open(f->locale.id, skel, n,
+                               zone_len > 0 ? zone : NULL, zone_len, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  f->interval_result = udtitvfmt_openResult(&err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+}
+
+/// How many halves ICU reported, which is how a collapsed range is told from a
+/// real one.
+///
+/// A range whose two ends fall in the same interval is one date, and the
+/// standard says to write it the way `format` would. ICU writes it through the
+/// interval format's own fallback pattern instead, which is not the same
+/// pattern for every locale: `ja-JP` at `dateStyle: "full"` is `2026年9月4日`
+/// from one and `2026/9/4` from the other.
+static int32_t tsi_interval_halves(const UFormattedValue *v) {
   int32_t halves = 0;
   UErrorCode look = U_ZERO_ERROR;
   UConstrainedFieldPosition *spans = ucfpos_open(&look);
   ucfpos_constrainCategory(spans, UFIELD_CATEGORY_DATE_INTERVAL_SPAN, &look);
   while (U_SUCCESS(look) && ufmtval_nextPosition(v, spans, &look)) halves++;
   if (spans) ucfpos_close(spans);
-  if (halves < 2) return tsi_datetime_write(f->fmt, from);
+  return halves;
+}
+
+TsString *ts_intl_datetime_format_range(TsDateTimeFormat *f, double from, double to) {
+  UErrorCode err = U_ZERO_ERROR;
+  tsi_datetime_interval(f);
+  udtitvfmt_formatToResult(f->interval, (UDate)from, (UDate)to, f->interval_result, &err);
+  const UFormattedValue *v = udtitvfmt_resultAsValue(f->interval_result, &err);
+  if (tsi_interval_halves(v) < 2) return tsi_datetime_write(f->fmt, from);
   int32_t len = 0;
   const UChar *text = U_SUCCESS(err) ? ufmtval_getString(v, &len, &err) : NULL;
   if (!text) tsi_icu_failed(err);
@@ -3607,6 +3732,104 @@ TsString *ts_intl_datetime_format_range(TsDateTimeFormat *f, double from, double
     if (fixed[i] == 0x202F) fixed[i] = 0x0020;
   }
   return tsi_from_utf16(fixed, take);
+}
+
+/// The same range split into the pieces node names, each carrying which half
+/// of the range it came from.
+///
+/// Simpler than the number half, which formats each side alone and lays its
+/// fields over the span ICU reports: a date interval reports its fields and
+/// its two spans over the *same* text, so a piece is the field covering it and
+/// the source is the span covering it, with no reconstruction in between.
+///
+/// A collapsed range is one date and every piece of it is `shared`, which is
+/// the same fallback `formatRange` takes and for the same reason.
+TsArray *ts_intl_datetime_range_parts(TsDateTimeFormat *f, double from, double to,
+                                      const TsElemOps *ops) {
+  UErrorCode err = U_ZERO_ERROR;
+  tsi_datetime_interval(f);
+  udtitvfmt_formatToResult(f->interval, (UDate)from, (UDate)to, f->interval_result, &err);
+  const UFormattedValue *v = udtitvfmt_resultAsValue(f->interval_result, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  int32_t len = 0;
+  const UChar *raw = ufmtval_getString(v, &len, &err);
+  if (U_FAILURE(err) || !raw) tsi_icu_failed(err);
+  UChar text[512];
+  int32_t take = len < 512 ? len : 512;
+  memcpy(text, raw, sizeof(UChar) * (size_t)take);
+  for (int32_t i = 0; i < take; i++) {
+    if (text[i] == 0x202F) text[i] = 0x0020;
+  }
+  int32_t collapsed = tsi_interval_halves(v) < 2;
+  TsiSpans fields;
+  tsi_spans_open(&fields);
+  TsiSpans sides;
+  tsi_spans_open(&sides);
+  if (collapsed) {
+    // The text is the plain format's rather than the interval's, so the fields
+    // are read off that one and every piece is shared.
+    tsi_spans_close(&fields);
+    tsi_spans_close(&sides);
+    UFieldPositionIterator *it = ufieldpositer_open(&err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    take = udat_formatForFields(f->fmt, (UDate)from, text, 512, it, &err);
+    if (U_FAILURE(err)) {
+      ufieldpositer_close(it);
+      tsi_icu_failed(err);
+    }
+    for (int32_t i = 0; i < take; i++) {
+      if (text[i] == 0x202F) text[i] = 0x0020;
+    }
+    tsi_spans_open(&fields);
+    int32_t a = 0, b = 0, field;
+    while ((field = ufieldpositer_next(it, &a, &b)) >= 0) {
+      tsi_span(&fields, a, b, tsi_date_field(field, 0));
+    }
+    ufieldpositer_close(it);
+    tsi_spans_open(&sides);
+  } else {
+    UConstrainedFieldPosition *pos = ucfpos_open(&err);
+    ucfpos_constrainCategory(pos, UFIELD_CATEGORY_DATE, &err);
+    while (U_SUCCESS(err) && ufmtval_nextPosition(v, pos, &err)) {
+      int32_t a = 0, b = 0;
+      ucfpos_getIndexes(pos, &a, &b, &err);
+      if (U_FAILURE(err)) break;
+      tsi_span(&fields, a, b, tsi_date_field(ucfpos_getField(pos, &err), 0));
+    }
+    if (pos) ucfpos_close(pos);
+    err = U_ZERO_ERROR;
+    pos = ucfpos_open(&err);
+    ucfpos_constrainCategory(pos, UFIELD_CATEGORY_DATE_INTERVAL_SPAN, &err);
+    while (U_SUCCESS(err) && ufmtval_nextPosition(v, pos, &err)) {
+      int32_t a = 0, b = 0;
+      ucfpos_getIndexes(pos, &a, &b, &err);
+      if (U_FAILURE(err)) break;
+      tsi_span(&sides, a, b,
+               ucfpos_getField(pos, &err) == 0 ? "startRange" : "endRange");
+    }
+    if (pos) ucfpos_close(pos);
+  }
+  TsArray *out = ts_array_new(8, 0, ops);
+  int32_t at = 0;
+  while (at < take) {
+    int32_t owner = tsi_owner(&fields, at);
+    int32_t side = tsi_owner(&sides, at);
+    int32_t stop = at + 1;
+    while (stop < take && tsi_owner(&fields, stop) == owner
+           && tsi_owner(&sides, stop) == side) {
+      stop++;
+    }
+    TsRecIntlRangePart *r = ts_alloc((int64_t)sizeof(TsRecIntlRangePart));
+    r->type = ts_str_new_lit(owner < 0 ? "literal" : fields.at[owner].type);
+    r->value = tsi_from_utf16(text + at, stop - at);
+    r->source = ts_str_new_lit(side < 0 ? "shared" : sides.at[side].type);
+    void *p = r;
+    memcpy(ts_array_push_slot(out), &p, 8);
+    at = stop;
+  }
+  tsi_spans_close(&fields);
+  tsi_spans_close(&sides);
+  return out;
 }
 
 TsArray *ts_intl_datetime_supported_one(TsString *tag) {

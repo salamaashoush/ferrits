@@ -1,6 +1,7 @@
-// tsc-diverges: TS2339 -- `@types/node` has no `selectRange` on `PluralRules`.
-// Node has had it since v18 and this file prints what it answers, so the
-// types are behind the runtime rather than the runtime being wrong.
+// tsc-diverges: TS2339 -- two members `@types/node` is behind the runtime on.
+// `selectRange` has been on `PluralRules` since node v18, and a relative
+// format's numeric part carries a `unit` its `RelativeTimeFormatPart` does
+// not name. This file prints what node answers for both.
 // The four members that take two values instead of one, and the six lists the
 // package answers about itself.
 //
@@ -96,4 +97,36 @@ for (const key of ["calendar", "collation", "currency", "numberingSystem", "time
   for (const v of values) {
     console.log("  ", v);
   }
+}
+
+// `formatToParts` on the relative format, which is one record with an optional
+// key rather than two shapes: the pieces the number covered name the unit the
+// call passed and the text around them has no `unit` key at all, which
+// `Object.keys` shows and a null could not have.
+//
+// The count is formatted the way ECMA-402 asks, which is the locale's own
+// `minimumGroupingDigits`: `es` writes 1234 with no separator and 12345 with
+// one, where the formatter ICU builds for a null groups both.
+{
+  const parts = new Intl.RelativeTimeFormat("en-US", { numeric: "always" }).formatToParts(-1, "day");
+  console.log("keys  ", JSON.stringify(parts.map((p) => p.unit)));
+  console.log("print ", parts);
+}
+for (const v of [-1, 1, 0, -3, 2, -1234.5, 100]) {
+  for (const l of ["en-US", "es-ES", "de-DE", "ar-EG", "ja-JP"]) {
+    console.log("rel   ", JSON.stringify(new Intl.RelativeTimeFormat(l, { numeric: "always" }).formatToParts(v, "day")));
+    console.log("rel   ", JSON.stringify(new Intl.RelativeTimeFormat(l, { numeric: "auto", style: "short" }).formatToParts(v, "month")));
+    console.log("grp   ", new Intl.RelativeTimeFormat(l).format(v, "year"));
+  }
+}
+
+// A date range in pieces, which is the interval's own fields and spans over
+// one text: no half is formatted alone, which the number range has to do.
+{
+  const f = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+  const a = new Date(Date.UTC(2026, 8, 4, 9, 0));
+  const b = new Date(Date.UTC(2026, 8, 6, 17, 30));
+  console.log("drange", JSON.stringify(f.formatRangeToParts(a, b)));
+  console.log("dsame ", JSON.stringify(f.formatRangeToParts(a, a)));
+  console.log("dde   ", JSON.stringify(new Intl.DateTimeFormat("de-DE", { dateStyle: "full", timeZone: "UTC" }).formatRangeToParts(a, b)));
 }

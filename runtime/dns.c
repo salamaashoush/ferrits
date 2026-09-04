@@ -933,6 +933,10 @@ typedef struct {
   // Always absent, which is a null pointer here and `undefined` there. Node
   // lists this key and prints it; `Mx` and `Srv` carry a string in theirs.
   TsString *type;
+  // The presence word every layout with an optional field carries, and the
+  // one here has to be written: node lists all eight keys, so every bit is
+  // set and `type` reads as a key holding `undefined` rather than as no key.
+  int32_t present;
 } TsRecSoa;
 
 // What a record walk is building, which needs the array and nothing else for
@@ -991,6 +995,7 @@ static void each_soa(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
   r->expire = (double)rd32(m + p + 12);
   r->minttl = (double)rd32(m + p + 16);
   r->type = NULL;
+  r->present = 0xff;
   memcpy(ts_array_push_slot(c->out), &r, 8);
 }
 

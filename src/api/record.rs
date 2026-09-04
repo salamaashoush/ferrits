@@ -102,6 +102,15 @@ records! {
     // first, which is the mistake `abi-check` exists to catch.
     IntlRangePart { type: Str, value: Str, source: Str }
 
+    // The same with a third key that is on some pieces and not on others.
+    // `Intl.RelativeTimeFormat.formatToParts` names the unit on the number and
+    // leaves the key off the text around it, which `Object.keys` shows and a
+    // null could not: an optional field is what gives a layout its presence
+    // word, and the runtime clears that bit rather than storing a null. The
+    // `unit` is the singular name the call passed, not the plural the text
+    // may carry.
+    IntlRelativePart { type: Str, value: Str, unit: (Opt<Str>) }
+
     // What `setFromBase64` and `setFromHex` answer: how much of the input was
     // consumed and how many bytes reached the receiver. The two orders agree
     // here, node enumerating it as `read, written` and the layout sorting to
@@ -454,6 +463,14 @@ pub fn layout(r: &Record) -> Result<String, String> {
                 ))
             }
         });
+    }
+    // The presence word, after the fields and for the reason `emit.rs` puts it
+    // there: a record with a field that may be undefined records which of its
+    // keys were written, so `Object.keys` can leave one out rather than answer
+    // it as `undefined`. The runtime writes the word itself for those, this
+    // being the one kind of record it builds a bit of rather than only slots.
+    if crate::infer::tracks_presence(&layout_fields(r)) {
+        parts.push("i32");
     }
     Ok(format!("{{ {} }}", parts.join(", ")))
 }

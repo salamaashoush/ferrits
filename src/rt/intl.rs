@@ -127,6 +127,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_reltime_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_format", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
+    // The same in pieces. The unit is the call's own rather than anything read
+    // out of the text, and the piece the number did not cover carries no unit
+    // key at all, which is the layout's presence word rather than a null.
+    rt("ts_intl_reltime_parts", "ptr", &["ptr", "double", "ptr", "ptr"], Flag::NONE),
     rt("ts_intl_reltime_locale", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_numbering", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_supported_one", "ptr", &["ptr"], Flag::NONE),
@@ -169,6 +173,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_datetime_format", "ptr", &["ptr", "double"], Flag::NONE),
     rt("ts_intl_datetime_parts", "ptr", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_intl_datetime_format_range", "ptr", &["ptr", "double", "double"], Flag::NONE),
+    // The same in pieces. A date interval reports its fields and its two spans
+    // over one text, so unlike the number half there is nothing to reconstruct.
+    rt(
+        "ts_intl_datetime_range_parts",
+        "ptr",
+        &["ptr", "double", "double", "ptr"],
+        Flag::NONE,
+    ),
     rt("ts_intl_datetime_locale", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     // What a date-time format resolved to, most of it read back off the
     // pattern: the fields the generator kept are the ones node reports, at the

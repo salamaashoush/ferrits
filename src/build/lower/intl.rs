@@ -1296,6 +1296,21 @@ pub fn datetime_range<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
     Ok((rv, Ty::Str, Repr::F64))
 }
 
+/// The same range in pieces, each carrying which half it came from.
+pub fn datetime_range_parts<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.recv.clone().expect("a receiver, the member being on the prototype");
+    let from = datetime_value(b, &cx, 0)?;
+    let to = datetime_value(b, &cx, 1)?;
+    let out = cx.ty.clone();
+    let Ty::Array(part) = out.inner() else {
+        return err(b.file, cx.call.span, "`formatRangeToParts` answers a list of parts");
+    };
+    let ops = Operand::Const(Const::ElemOps((**part).clone()));
+    let rv =
+        b.rt_call("ts_intl_datetime_range_parts", vec![recv, from, to, ops], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
 /// The formatter and the milliseconds, which `format` and `formatToParts` read
 /// the same way: node's own signature takes a `Date` or the number one holds,
 /// and a `Date` is a pointer to that number, so what crosses the boundary is a

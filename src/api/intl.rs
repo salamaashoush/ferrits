@@ -79,6 +79,13 @@ fn range_parts_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Array(Box::new(crate::api::record::ty(r, "IntlRangePart")?)))
 }
 
+/// What `Intl.RelativeTimeFormat.prototype.formatToParts` answers, which is
+/// the `{ type, value }` every other one answers with a `unit` on the pieces
+/// the number covered and no such key on the rest.
+fn relative_parts_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Array(Box::new(crate::api::record::ty(r, "IntlRelativePart")?)))
+}
+
 /// One segment, or nothing where the index is outside the input.
 fn containing_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let word = match r.recv() {
@@ -166,11 +173,12 @@ members! {
         // buys over formatting twice.
         fn formatRange(_, _) -> Str =
             Lower::Custom(crate::build::lower::intl::datetime_range);
-        // Declared and not built, so that the gap is a sentence naming it.
-        // `formatRange` above already holds the `UFormattedDateInterval` this
-        // needs; what is left is the walk over its two field categories and
-        // the record with the third key on it, which the number half is.
-        fn formatRangeToParts(_, _) -> _ = Lower::Todo;
+        // The same in pieces. The interval reports its fields and its two
+        // spans over one text, so a piece is the field covering it and the
+        // source is the span covering it: no half is formatted alone, which is
+        // what the number range has to do.
+        fn formatRangeToParts(_, _) -> _ from range_parts_ty =
+            Lower::Custom(crate::build::lower::intl::datetime_range_parts);
         fn resolvedOptions() -> _ from resolved_ty =
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }
@@ -233,14 +241,14 @@ members! {
         // the number. An unknown one is a `RangeError` naming it, as node's.
         fn format(Num, Str) -> Str =
             Lower::Rt("ts_intl_reltime_format", &[Recv, At(0), At(1)]);
-        // The one `formatToParts` not built, and it is node's shape rather
-        // than ICU that stops it: a numeric part carries a third key naming
-        // the unit and a literal part does not, so node's array holds two
-        // object shapes. An array here holds one type, and a record with an
-        // optional `unit` would print the key on the literals, where node has
-        // none. The refusal is the contract: a divergence a program could not
-        // see is worse than a member that says what it cannot do.
-        fn formatToParts(Num, Str) -> _ = Lower::Todo;
+        // The same in pieces. A numeric part carries a third key naming the
+        // unit and a literal part does not, which is one record with an
+        // optional field rather than two shapes: an optional field is what
+        // gives a layout its presence word, and clearing that bit takes the
+        // key off rather than setting it to `undefined`. `Object.keys` is the
+        // question a null could not have answered.
+        fn formatToParts(Num, Str) -> _ from relative_parts_ty =
+            Lower::Rt("ts_intl_reltime_parts", &[Recv, At(0), At(1), Ops]);
         fn resolvedOptions() -> _ from resolved_ty =
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }
