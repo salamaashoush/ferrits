@@ -174,6 +174,12 @@ Four ways a member lowers:
 - **`Todo`** is declared and not built. A program reaching one is told which
   member is missing, by name.
 
+A member's *parameters* may need the same treatment its result does, and
+`hint` is the clause that says so: `params_from` is handed the arguments typed
+before this one, which is what lets `parMap`'s callback follow the array rather
+than the receiver a module function does not have. It decides only what an
+unannotated lambda infers from; the `from` rule still validates the call.
+
 A member whose result the receiver cannot describe adds `from`, naming a rule
 beside it: `Object.entries` answers in terms of an object's fields and
 `Promise.all` in terms of an array's, neither of which is a type. Those lines

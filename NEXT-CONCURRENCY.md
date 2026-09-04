@@ -862,9 +862,8 @@ to reach itself, so `ts_elem_str` is `TS_CHILD_NONE` and the walk that read it
 shared the array and skipped every element in it. `--tsan` found that too.
 
 What this unlocks is a parallel body reading counted data: `parFor(0, n, (i)
-=> { lens[i] = words[i % 4]!.length })` over a `string[]`. What it does not
-unlock is `parMap` over one, which needs the kernel to count its elements as it
-reads and writes them and is a separate thing.
+=> { lens[i] = words[i % 4]!.length })` over a `string[]`. `parMap` over one
+followed, and it is the section below.
 
 ### A throw out of a parallel body, and the first value to cross that is not a number
 
@@ -964,6 +963,48 @@ pad is reached both ways: every call inside the `try` unwinds to it too, so the
 operations are only constant on one of its edges. A duplicated pad for the fast
 edge is what would fold again, and it is an emitter change of its own rather
 than part of this one.
+
+### `parMap` over a `string[]`, and the hint that made it spellable
+
+Landed 2026-09-04, and it is item three of the third brief. `parFor` could read
+a shared string and `parMap` could not answer one: every data-parallel call
+wanted a typed array, and `width_of` refused anything else by name.
+
+**The kernel is the only new code, and it is `kernel` with the two conversions
+taken out.** A typed array's element is a width, so the kernel reads it, widens
+it to a double, calls the body and narrows the answer back. A counted array's
+element is a pointer, so the kernel reads it, calls the body and stores the
+answer, and the counting either side is the reference-counting pass's rather
+than written here: the dup on the element it reads and the release of what it
+overwrites are what that pass already emits for `xs[i]`.
+
+Two things make it sound and both were already built. The array is handed to
+the threads before the pool is woken, exactly as a counted module binding a
+body reads is, so every dup and drop of an element is atomic from then on;
+`ts_share_array` walks the elements, which is what a `string[]` needs and what
+`--tsan` found missing the first time. And the output is fresh with a zeroed
+payload, so each slice writes its own range and the store into a slot releases
+nothing.
+
+A body that answers one of its *own inputs* hands a shared string straight back
+out, which is the case the atomic half exists for. A body that builds one makes
+it on a pool thread and the calling thread releases it, which is the same move
+an error out of a parallel body makes and needs no count either thread can
+touch.
+
+**What it cost was a hint, and that is a new thing in the table.** A member's
+parameters are `(self.params)(recv)`, which is enough for a method on a
+container and not for a module function whose callback follows an *argument*.
+`parMap`'s declared `(number) => number` is the only thing an unannotated
+lambda could infer from, and it is wrong for every array that is not a typed
+one. `params_from` is `ret_from` for the parameters, handed the arguments typed
+so far, and a `hint` clause in `members!` is how a line names one. It decides
+nothing but what the body infers; `map_ty` still validates the call, which is
+what keeps it from growing into a signature language.
+
+`examples/extensions/parallel.ts` is byte identical to its reference over eight
+runs at one, two, eight and thirty-two threads, and `examples/leaks/parallel.ts`
+grew two turns of it and stayed flat at `live=66600`.
 
 ### What crosses a port, typed, and the string that does
 
