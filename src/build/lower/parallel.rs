@@ -654,6 +654,21 @@ fn build<'a>(b: &mut Builder<'a>, cx: Cx<'a>, kind: Kind) -> R<(RValue, Ty, Repr
     }
 }
 
+/// The element type of an ordinary `Array` a `parMap` may run over, where it
+/// has one.
+///
+/// A string and nothing else so far. Its elements are pointers rather than a
+/// width, so the kernel counts as it reads and writes rather than converting
+/// to a double and back; what makes that sound is the same thing that makes a
+/// string cross a port, which is that the count is shared before the pool is
+/// woken and atomic from then on.
+fn counted_elem(t: &Ty) -> Option<Ty> {
+    match t.inner() {
+        Ty::Array(e) if matches!(e.inner(), Ty::Str) => Some((**e).clone()),
+        _ => None,
+    }
+}
+
 fn build_map<'a>(
     b: &mut Builder<'a>,
     cx: Cx<'a>,
@@ -664,6 +679,10 @@ fn build_map<'a>(
         return err(b.file, cx.span, "`parMap` needs an array");
     };
     let (srv, sty, sr) = b.expr(src_e)?;
+    if let Some(elem) = counted_elem(&sty) {
+        let src = b.materialise(srv, sty, sr);
+        return map_counted(b, fname, closure, src, elem);
+    }
     let prim = width_of(b, &sty, src_e.span(), "parMap")?;
     let src = b.materialise(srv, sty, sr);
     let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
@@ -691,6 +710,141 @@ fn build_map<'a>(
 
     run(b, &name, closure, Some(src), Some(dst.clone()), n, None);
     Ok((RValue::Use(dst), out_ty, Repr::F64))
+}
+
+/// `parMap` over an array whose elements are counted.
+///
+/// Two things differ from the typed-array path and both are the count. The
+/// array is handed to the threads before the pool is woken, exactly as a
+/// counted module binding a body reads is, so every dup and drop of an element
+/// from then on is atomic; and the kernel reads a pointer rather than a width,
+/// so what the body is given is a reference the counting pass takes and gives
+/// back rather than a double.
+///
+/// The output is fresh and each slice writes its own range of it, so the store
+/// into a slot releases the zero that was there and nothing is written twice.
+/// A string the body *made* is one thread's until the wait at the end of the
+/// call hands it over, which is the same move an error out of a parallel body
+/// makes.
+fn map_counted<'a>(
+    b: &mut Builder<'a>,
+    fname: &str,
+    closure: Operand,
+    src: Operand,
+    elem: Ty,
+) -> R<(RValue, Ty, Repr)> {
+    let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+    let arr_ty = Ty::Array(Box::new(elem.clone()));
+    let dst = b.rt_call(
+        "ts_array_new",
+        vec![
+            // Every element is a pointer, so eight bytes.
+            Operand::Const(Const::Int(8)),
+            n.clone(),
+            Operand::Const(Const::AnyOps(elem.clone())),
+        ],
+        arr_ty.clone(),
+        Repr::F64,
+    );
+    let dst = b.materialise(dst, arr_ty.clone(), Repr::F64);
+
+    // Before the pool is woken, and on this thread: sharing is one store and
+    // doing it from inside the body would be the slices racing to write the
+    // same word. `ts_share_array` walks the elements too, which is what a
+    // `string[]` needs.
+    let share = b.rt_call("ts_share_array", vec![src.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(share));
+
+    let name = kernel_name(b);
+    let saved = b.swap_out();
+    let built = counted_kernel(b, &name, &elem, fname);
+    b.swap_in(saved);
+    b.extra.push(built?);
+
+    run(b, &name, closure, Some(src), Some(dst.clone()), n, None);
+    Ok((RValue::Use(dst), arr_ty, Repr::F64))
+}
+
+/// The body the pool threads run for a `parMap` over counted elements.
+///
+/// `kernel`'s shape with the two conversions taken out: the element is a
+/// pointer the body is handed and the answer is a pointer stored back, and the
+/// counting either side is the reference-counting pass's rather than written
+/// here.
+fn counted_kernel<'a>(
+    b: &mut Builder<'a>,
+    name: &str,
+    elem: &Ty,
+    fname: &str,
+) -> R<Body> {
+    let arr = Ty::Array(Box::new(elem.clone()));
+    b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
+    b.vars.clear();
+    let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
+    let src = b.body.new_local(arr.clone(), Repr::F64, Some("src".into()));
+    let dst = b.body.new_local(arr, Repr::F64, Some("dst".into()));
+    let from = b.body.new_local(Ty::Num, Repr::Int, Some("from".into()));
+    let to = b.body.new_local(Ty::Num, Repr::Int, Some("to".into()));
+    let slot = b.body.new_local(Ty::Num, Repr::Int, Some("slot".into()));
+    let base = b.body.new_local(Ty::Num, Repr::Int, Some("base".into()));
+    b.body.params = vec![clo, src, dst, from, to, slot, base];
+
+    let entry = b.fresh();
+    b.reachable.clear();
+    b.start_entry(entry);
+    let handler = pad(b);
+
+    let i = b.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Copy(Place::Local(from)))));
+    let head = b.fresh();
+    let body = b.fresh();
+    let exit = b.fresh();
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let c = b.into_temp(
+        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), Operand::Copy(Place::Local(to))),
+        Ty::Bool,
+        Repr::Int,
+    );
+    b.terminate(Term::If { cond: c, then: body, else_: exit });
+
+    b.start(body);
+    let x = b.into_temp(
+        RValue::Load(Place::Index {
+            base: src,
+            index: Box::new(Operand::Copy(Place::Local(i))),
+        }),
+        elem.clone(),
+        Repr::F64,
+    );
+    let rv = b.call_with(
+        Callee::Lambda {
+            func: fname.to_string(),
+            closure: Operand::Copy(Place::Local(clo)),
+        },
+        vec![x],
+        elem.clone(),
+        Repr::F64,
+    );
+    let y = b.into_temp(rv, elem.clone(), Repr::F64);
+    b.emit(StmtKind::Assign(
+        Place::Index { base: dst, index: Box::new(Operand::Copy(Place::Local(i))) },
+        RValue::Use(y),
+    ));
+    let next = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        Ty::Num,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Assign(Place::Local(i), RValue::Use(next)));
+    b.terminate(Term::Goto(head));
+
+    b.start(exit);
+    let _ = base;
+    b.terminate(Term::Return(None));
+    caught(b, handler);
+    Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
 }
 
 fn build_for<'a>(

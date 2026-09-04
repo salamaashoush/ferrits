@@ -40,7 +40,7 @@ members! {
         // is the argument's, so `parMap` over an `Int32Array` answers one:
         // a rule rather than a written type, because a member has one
         // signature and there are thirteen widths.
-        fn parMap(_, (Fn(Num) -> Num)) -> _ from map_ty =
+        fn parMap(_, (Fn(Num) -> Num)) -> _ hint map_params from map_ty =
             Lower::Custom(crate::build::lower::parallel::map);
         // The general one, and the only one that needs no array at all: it
         // hands the body an index and the body indexes whatever it captured.
@@ -146,13 +146,39 @@ fn join_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 ///
 /// The element type is a number at every width this compiler has, so what the
 /// rule carries is the width rather than a type the signature could not spell.
+/// What a `parMap` body is handed and what it answers, which is what the array
+/// holds rather than what the declaration could write.
+///
+/// A module function has no receiver, so the declared `(number) => number` is
+/// the only thing an unannotated lambda could infer from and is wrong for
+/// every array that is not a typed one. `map_ty` still validates the call;
+/// this only decides what the body infers.
+fn map_params(args: &[Ty]) -> Vec<Ty> {
+    let elem = match args.first().map(Ty::inner) {
+        Some(Ty::Array(e)) => (**e).clone(),
+        _ => Ty::Num,
+    };
+    vec![
+        Ty::Undef,
+        Ty::Fn(Box::new(crate::ty::FnTy::new(vec![elem.clone()], elem))),
+    ]
+}
+
 fn map_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     match r.args().first().map(Ty::inner) {
         Some(Ty::TypedArray(p)) => Ok(Ty::TypedArray(*p)),
+        // An ordinary array whose elements are counted, whose kernel reads and
+        // writes pointers and counts either side rather than converting to a
+        // double and back. A `string[]` and nothing else so far: what makes it
+        // sound is that the array is handed to the threads before the pool is
+        // woken, so every count of an element is atomic from then on.
+        Some(Ty::Array(e)) if matches!(e.inner(), Ty::Str) => {
+            Ok(Ty::Array(Box::new((**e).clone())))
+        }
         Some(other) => Err(format!(
-            "`parMap` needs a typed array, and this is a `{other}`: the slices are \
-             ranges of one allocation, which is what lets several threads write it \
-             at once without a lock"
+            "`parMap` needs a typed array or a `string[]`, and this is a `{other}`: the \
+             slices are ranges of one allocation, which is what lets several threads \
+             write it at once without a lock"
         )),
         None => Err("`parMap` needs an array and a function of one element".into()),
     }
