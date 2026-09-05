@@ -1983,6 +1983,16 @@ impl<'a> Infer<'a> {
             }
             return ty;
         }
+        // `new MessageChannel()`: two ports joined to each other with no
+        // thread between them. The pair it carries is read off the annotation
+        // on each end's `message` listener, exactly as a worker's is, and is
+        // keyed by this expression because a channel has no file to key it by.
+        if cname == "MessageChannel" {
+            if !n.arguments.is_empty() {
+                self.err(n.span, "`new MessageChannel` takes no arguments");
+            }
+            return self.a.channel_ty(n.node_id());
+        }
         if cname == "AbortController" {
             if !n.arguments.is_empty() {
                 self.err(n.span, "`new AbortController` takes no arguments");

@@ -31,6 +31,32 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_worker_unref", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_ref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_unref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_start", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // A port is the conversation and which end this value stands for, and it
+    // has a count of its own: it never crosses a port, so unlike the worker
+    // underneath it only one thread ever holds one.
+    rt("ts_port_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // Both ends stop, and both hear `close`, which was measured against node
+    // rather than assumed.
+    rt("ts_port_close", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_on_close", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The synchronous drain, which is the second consumer of the list the loop
+    // drains. Two helpers rather than one with a tag: the compiler knows which
+    // shape a port carries, and `null` is a message a `string | null` may be,
+    // so a return value cannot tell a number from a pointer.
+    rt("ts_port_receive_num", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_receive_ptr", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_has_message", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // A channel is a conversation with no thread under it, and its two ends
+    // are ports like any other.
+    // `environmentData`, which is a per-thread table and not a shared one: a
+    // worker gets a snapshot taken where `new Worker` ran, which is node's
+    // semantics and was measured rather than assumed.
+    rt("ts_env_data_set", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_env_data_get", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_channel_new", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_channel_port", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_current_name", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_thread_name", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_post", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),

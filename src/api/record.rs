@@ -445,7 +445,7 @@ pub fn layout(r: &Record) -> Result<String, String> {
             t if crate::ty::builtin(t).is_some() => "ptr",
             // The two ends of a port, which carry what crosses and so are not
             // in that table.
-            Ty::Worker(..) | Ty::MessagePort(..) => "ptr",
+            Ty::Worker(..) | Ty::MessagePort(..) | Ty::MessageChannel(..) => "ptr",
             // An array, at any element type, and a typed array at any width.
             // Both are a `TsArray *` and both release through `ts_array_drop`,
             // which is one rule whatever they hold: the payload's own

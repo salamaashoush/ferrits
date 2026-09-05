@@ -32,6 +32,32 @@
 
 use super::*;
 
+/// What `receiveMessageOnPort` answers: the port's own message type wrapped in
+/// the one-field record node puts it in, or `undefined`.
+///
+/// The record is interned into the program's own shape table rather than named
+/// here, which is what every rule answering a record does: a layout is the
+/// program's, and two rules answering the same fields have to answer the same
+/// layout.
+fn receive_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(port) = r.args().first().cloned() else {
+        return Err("`receiveMessageOnPort` needs a port".into());
+    };
+    if !matches!(port.inner(), Ty::MessagePort(..)) {
+        return Err(format!(
+            "`receiveMessageOnPort` takes a `MessagePort`, and this is a `{port}`"
+        ));
+    }
+    let carried = crate::api::sent_to(&port);
+    let repr = if matches!(carried, Ty::Bool) { crate::ty::Repr::Int } else { crate::ty::Repr::F64 };
+    let shape = r.intern_shape(vec![crate::infer::Field {
+        name: "message".into(),
+        ty: carried,
+        repr,
+    }]);
+    Ok(Ty::Shape(shape).opt_with(crate::ty::Nullish::UNDEF))
+}
+
 members! {
     "worker_threads" {
         prop isMainThread() -> Bool = Lower::Rt("ts_worker_is_main", &[]);
@@ -69,18 +95,32 @@ members! {
         // `isMarkedAsUntransferable` are a bit on a value that only a
         // `postMessage` reads; `moveMessagePortToContext` is a vm context,
         // which is a second compiler.
-        fn receiveMessageOnPort(_) -> _ = Lower::Todo;
+        // One message off a port, taken rather than delivered, which is how a
+        // program drains one without turning the loop. `{ message }` where
+        // there was one and `undefined` where there was not, which is node's
+        // shape: a message may itself be `undefined`, so the absence has to be
+        // outside the value rather than the value.
+        fn receiveMessageOnPort(_) -> _ from receive_ty =
+            Lower::Custom(crate::build::lower::worker::receive);
         fn postMessageToThread(Num, _) -> _ = Lower::Todo;
         fn markAsUntransferable(_) -> Void = Lower::Todo;
         fn markAsUncloneable(_) -> Void = Lower::Todo;
         fn isMarkedAsUntransferable(_) -> Bool = Lower::Todo;
         fn moveMessagePortToContext(_, _) -> _ = Lower::Todo;
 
-        // A keyed store this thread would pass to the ones it starts. Its
-        // values are whatever a program put there, which is `any`, so the
-        // read has nothing true to answer with.
-        fn setEnvironmentData(_, _) -> Void = Lower::Todo;
-        fn getEnvironmentData(_) -> _ = Lower::Todo;
+        // A keyed store a thread passes to the ones it starts, by snapshot:
+        // a `setEnvironmentData` after a worker started is invisible to it and
+        // a worker's own is invisible to its parent, which is node's answer
+        // and was measured rather than assumed.
+        //
+        // The values are strings where node's are `any`. A store has one type
+        // for the whole program and there is no receiver to carry a pair, so
+        // `any` would be a tag on every read and a narrowing at every use; a
+        // key or a value that is not a string is a compile error naming it.
+        fn setEnvironmentData(Str, Str) -> Void =
+            Lower::Rt("ts_env_data_set", &[At(0), At(1)]);
+        fn getEnvironmentData(Str) -> (Opt<Str>) =
+            Lower::Rt("ts_env_data_get", &[At(0)]);
 
         // `{}` in node's main thread, and a record of four numbers in a
         // worker. An empty layout under a name that means something else is
@@ -137,6 +177,21 @@ members! {
         prop performance() -> _ = Lower::Todo;
     }
 
+    // Two ports joined to each other with no thread between them.
+    //
+    // The conversation under it is the one a worker has, with no thread: both
+    // ends drain this loop, there is no `online` and no `exit`. What that buys
+    // is that a channel and a worker's port are one mechanism, so a message
+    // crosses one exactly as it crosses the other.
+    //
+    // The two properties answer a port each and each answer is a value of its
+    // own, which is what `postMessage` on one delivering to the other needs:
+    // both are `MessagePort`s, so the side cannot be told from the object.
+    "MessageChannel.prototype" {
+        prop port1() -> (Port1) = Lower::Rt("ts_channel_port", &[Recv, Const(F(0.0))]);
+        prop port2() -> (Port2) = Lower::Rt("ts_channel_port", &[Recv, Const(F(1.0))]);
+    }
+
     // The worker's own end, which `parentPort` answers.
     //
     // The same object as the `Worker` underneath, seen from the other side.
@@ -158,12 +213,14 @@ members! {
         fn ref() -> Void = Lower::Rt("ts_port_ref", &[Recv]);
         fn unref() -> Void = Lower::Rt("ts_port_unref", &[Recv]);
 
-        // `close` disconnects both ends and both hear a `close` event, which
-        // is a message from one thread to the other of a kind this queue does
-        // not carry: what it needs is the `close` event below, and that needs
-        // the other end told. `start` is the half of the standard's port that
-        // node's `on("message")` already does.
-        fn close() -> Void = Lower::Todo;
-        fn start() -> Void = Lower::Todo;
+        // Both ends stop, and both hear `close`. That the *other* end hears it
+        // too was measured against node rather than assumed, and what carries
+        // it is the queue every message already goes through, so a `close`
+        // cannot arrive in front of the last message the closing end sent.
+        fn close() -> Void = Lower::Rt("ts_port_close", &[Recv]);
+        // The half of the standard's port that node's `on("message")` already
+        // does here, which leaves the hold: a port that has been `unref`d and
+        // then started is one the loop stays up for.
+        fn start() -> Void = Lower::Rt("ts_port_start", &[Recv]);
     }
 }

@@ -64,6 +64,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Map(..)
             | Ty::AsyncLocalStorage(_)
             | Ty::Worker(..)
+            | Ty::MessageChannel(..)
             | Ty::MessagePort(..)
             | Ty::Channel(_)
             | Ty::TracingChannel(_)
@@ -180,7 +181,13 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // One struct with a listener list at each end, so both ends share the
         // pair. These carry the message types and so are not in
         // `ty::BUILTINS`, which is what used to answer this.
-        Ty::Worker(..) | Ty::MessagePort(..) => Some(("ts_worker_dup", "ts_worker_drop")),
+        // A channel is the conversation itself, which is what a worker is too
+        // under its thread, so the two count the same way.
+        Ty::Worker(..) | Ty::MessageChannel(..) => Some(("ts_worker_dup", "ts_worker_drop")),
+        // A port is not the worker: it is the conversation and which end this
+        // value stands for, because both ends of a `MessageChannel` are
+        // `MessagePort`s and the side cannot be told from the object.
+        Ty::MessagePort(..) => Some(("ts_port_dup", "ts_port_drop")),
         // Both are interned and persistent, so the pair moves a count that
         // never reaches zero. It is still a pair rather than nothing, because
         // `--rc-check` reads what the type says a value costs.

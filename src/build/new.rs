@@ -278,6 +278,15 @@ impl<'a> Builder<'a> {
         //
         // There is no module resolution here, no parse and no bytecode, which
         // is the entire reason a worker costs 0.036 ms rather than 15.3.
+        // `new MessageChannel()`, which is the same conversation with no thread
+        // under it: both ends drain this loop and the ports are values of
+        // their own, because both are `MessagePort`s and the side cannot be
+        // told from the object.
+        if cname == "MessageChannel" {
+            let ty = self.a.channel_ty(n.node_id());
+            let rv = self.rt_call("ts_channel_new", Vec::new(), ty.clone(), Repr::F64);
+            return Ok((rv, ty, Repr::F64));
+        }
         if cname == "Worker" {
             let Some((lit, span, _)) = crate::loader::worker_arg_of(n) else {
                 return err(self.file, n.span, "`new Worker()` needs the file the worker runs");

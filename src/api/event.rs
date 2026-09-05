@@ -137,10 +137,14 @@ events! {
 
     args "MessagePort.prototype" {
         message(Sent) = "ts_port_on_message";
-        // `close` fires when the other end goes, which needs `port.close()`,
-        // and that is declared and not built too.
+        // `close` fires on *both* ends when either closes, which is node's
+        // answer and was measured rather than assumed.
+        close() = "ts_port_on_close";
+        // The one left: node fires it for a message that would not
+        // deserialise, and nothing here is serialised. What it wants is not a
+        // mechanism but a decision about what a value that cannot cross does,
+        // and that decision is today a compile error naming the annotation.
         messageerror(Error) = "";
-        close() = "";
     }
 
     args "Interface.prototype" {

@@ -565,6 +565,13 @@ macro_rules! t {
     ($r:expr, Worker) => { Ty::worker(Ty::Num, Ty::Num) };
     ($r:expr, ParScope) => { Ty::ParScope };
     ($r:expr, MessagePort) => { Ty::message_port(Ty::Num, Ty::Num) };
+    ($r:expr, MessageChannel) => { Ty::message_channel(Ty::Num, Ty::Num) };
+    // The two ends of a channel, read off the channel's own pair. `port1`
+    // sends the first half and hears the second; `port2` is that swapped,
+    // which is what makes one `postMessage` on either end check against the
+    // annotation the other end's listener wrote.
+    ($r:expr, Port1) => { crate::api::channel_end($r, 0) };
+    ($r:expr, Port2) => { crate::api::channel_end($r, 1) };
     // What crosses this end of a port, which is the receiver's own and is why
     // both ends carry the pair rather than taking two type arguments.
     ($r:expr, Sends) => { crate::api::sends_of($r) };
@@ -1471,6 +1478,19 @@ pub fn sent_to(recv: &Ty) -> Ty {
     }
 }
 
+/// One end of a channel, as a port.
+///
+/// `port1` sends what the channel's first half carries and hears the second;
+/// `port2` is that swapped. Both are the receiver's own pair read two ways,
+/// which is why a channel carries one rather than each port carrying its own.
+pub fn channel_end(recv: &Ty, which: usize) -> Ty {
+    let (a, b) = match recv.inner() {
+        Ty::MessageChannel(a, b) => ((**a).clone(), (**b).clone()),
+        _ => (Ty::Num, Ty::Num),
+    };
+    if which == 0 { Ty::message_port(a, b) } else { Ty::message_port(b, a) }
+}
+
 pub fn surface_of(t: &Ty) -> Option<&'static str> {
     // A builtin object's surface comes from the one row that also holds
     // its counting pair, so the two cannot name different types.
@@ -1496,6 +1516,7 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Map(..) => Some("Map.prototype"),
         Ty::AsyncLocalStorage(_) => Some("AsyncLocalStorage.prototype"),
         Ty::Worker(..) => Some("Worker.prototype"),
+        Ty::MessageChannel(..) => Some("MessageChannel.prototype"),
         Ty::MessagePort(..) => Some("MessagePort.prototype"),
         Ty::Channel(_) => Some("Channel.prototype"),
         Ty::TracingChannel(_) => Some("TracingChannel.prototype"),

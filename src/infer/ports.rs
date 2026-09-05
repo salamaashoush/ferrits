@@ -20,6 +20,15 @@
 use super::*;
 use oxc_ast::AstKind;
 
+/// Whether a `new` names `MessageChannel`.
+///
+/// By name, which is what every other `new` in this scan is found by: the
+/// program may have a class of its own called that, and the checker refuses
+/// the surface where it does.
+fn is_channel(ne: &NewExpression<'_>) -> bool {
+    matches!(&ne.callee, Expression::Identifier(id) if id.name == "MessageChannel")
+}
+
 /// Which end of a conversation a listener was registered on.
 enum End {
     /// `parentPort.on("message", ...)` in a worker's own file: what the thread
@@ -28,6 +37,11 @@ enum End {
     /// `w.on("message", ...)` where the program wrote `new Worker`: what that
     /// worker sends back.
     Worker(FileId),
+    /// `ch.port1.on("message", ...)` or `ch.port2`, where the program wrote
+    /// `new MessageChannel()`. The node is that expression, which is what
+    /// stands in for the file a worker's pair is keyed by; the number is which
+    /// end, and what a port *hears* is what the other one sends.
+    Channel(NodeId, usize),
 }
 
 impl<'a> Infer<'a> {
@@ -52,17 +66,25 @@ impl<'a> Infer<'a> {
         // array or handed to a function annotates nothing, and its pair stays
         // the one nothing narrowed.
         let mut handles: HashMap<SymbolId, FileId> = HashMap::default();
+        // The same for a channel, whose `new` is its own key.
+        let mut channels: HashMap<SymbolId, NodeId> = HashMap::default();
         let mut found: Vec<(End, &'a TSType<'a>)> = Vec::new();
         for node in self.sem().nodes().iter() {
             match node.kind() {
                 AstKind::VariableDeclarator(d) => {
                     let Some(Expression::NewExpression(ne)) = &d.init else { continue };
+                    let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+                    if is_channel(ne) {
+                        if let Some(s) = self.binding_sym(id) {
+                            channels.insert(s, ne.node_id());
+                        }
+                        continue;
+                    }
                     // The loader is what says this is a worker rather than a
                     // class of the program's own with the same name, and it
                     // already resolved the specifier: a `None` here is any
                     // other `new`.
                     let Some(f) = self.graph.worker_entry(self.file, ne) else { continue };
-                    let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
                     if let Some(s) = self.binding_sym(id) {
                         handles.insert(s, f);
                     }
@@ -70,7 +92,7 @@ impl<'a> Infer<'a> {
                 AstKind::CallExpression(c) => {
                     let Some(ann) = message_listener(c) else { continue };
                     let Expression::StaticMemberExpression(m) = &c.callee else { continue };
-                    if let Some(end) = self.end_of(&m.object, &handles) {
+                    if let Some(end) = self.end_of(&m.object, &handles, &channels) {
                         found.push((end, ann));
                     }
                 }
@@ -93,6 +115,16 @@ impl<'a> Infer<'a> {
             let (f, slot) = match end {
                 End::Parent => (here, 0),
                 End::Worker(f) => (f, 1),
+                // What a port *hears* is what the other end sends, so the
+                // annotation on `port1`'s listener fills `port2`'s half.
+                End::Channel(at, which) => {
+                    let entry = self.a.channels.entry(at).or_insert((None, None));
+                    let side = if which == 0 { &mut entry.1 } else { &mut entry.0 };
+                    if side.is_none() {
+                        *side = Some(ty);
+                    }
+                    continue;
+                }
             };
             let entry = self.a.ports.entry(f).or_insert((None, None));
             let side = if slot == 0 { &mut entry.0 } else { &mut entry.1 };
@@ -110,6 +142,7 @@ impl<'a> Infer<'a> {
         &self,
         obj: &Expression<'a>,
         handles: &HashMap<SymbolId, FileId>,
+        channels: &HashMap<SymbolId, NodeId>,
     ) -> Option<End> {
         // `parentPort!` is how a program reads the one node types as nullable,
         // and it is the spelling every worker file has.
@@ -129,6 +162,17 @@ impl<'a> Infer<'a> {
                     }
                     _ => None,
                 }
+            }
+            // `ch.port1` and `ch.port2`, where the program wrote
+            // `new MessageChannel()`. A channel held in an array or handed to
+            // a function annotates nothing, exactly as a worker does, and its
+            // pair stays the one nothing narrowed.
+            Expression::StaticMemberExpression(m)
+                if matches!(m.property.name.as_str(), "port1" | "port2") =>
+            {
+                let Expression::Identifier(id) = &m.object else { return None };
+                let at = *channels.get(&self.sym_of(id)?)?;
+                Some(End::Channel(at, usize::from(m.property.name == "port2")))
             }
             // `wt.parentPort`, where the module was imported whole.
             Expression::StaticMemberExpression(m) if m.property.name == "parentPort" => {

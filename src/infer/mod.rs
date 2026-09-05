@@ -652,6 +652,14 @@ impl Analysis {
         let (to, from) = self.ports.get(&f).cloned().unwrap_or((None, None));
         Ty::message_port(from.unwrap_or(Ty::Num), to.unwrap_or(Ty::Num))
     }
+
+    /// What a channel made at this `new` carries: what `port1` sends and what
+    /// `port2` sends. A pair nothing annotated is `number` each way, which is
+    /// what a `postMessage` took before any of this and is still what it takes.
+    pub fn channel_ty(&self, at: NodeId) -> Ty {
+        let (a, b) = self.channels.get(&at).cloned().unwrap_or((None, None));
+        Ty::message_channel(a.unwrap_or(Ty::Num), b.unwrap_or(Ty::Num))
+    }
 }
 
 #[derive(Default)]
@@ -816,6 +824,14 @@ pub struct Analysis {
     /// side nothing annotated is `number`, which is what a `postMessage` took
     /// before any of this.
     pub ports: HashMap<FileId, (Option<Ty>, Option<Ty>)>,
+    /// The same pair for a `MessageChannel`, keyed by the `new` that made it.
+    ///
+    /// A worker's pair is keyed by its *file*, which is what joins two files
+    /// that never read each other. A channel has no file, so what stands in
+    /// for one is the expression: `const ch = new MessageChannel()` is where
+    /// the two ends meet, and `ch.port1` and `ch.port2` are how a program
+    /// names them.
+    pub channels: HashMap<NodeId, (Option<Ty>, Option<Ty>)>,
     /// An imported binding names the exporting file's binding. Resolving a
     /// reference through this is what makes the two one variable, so an
     /// exported `let` is not copied at the module boundary.

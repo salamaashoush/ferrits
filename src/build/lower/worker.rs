@@ -80,3 +80,65 @@ pub fn post<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let rv = b.rt_call(helper, args, Ty::Void, Repr::Int);
     Ok((rv, Ty::Void, Repr::Int))
 }
+
+/// `receiveMessageOnPort(port)`, which takes one message off the port rather
+/// than waiting for the loop to deliver it.
+///
+/// Two shapes, chosen by what the port carries, because a return value cannot
+/// tell a number from a pointer: `null` is a message a `string | null` may be.
+/// Which of them is a compile-time fact, so the branch is the emitter's.
+pub fn receive<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`receiveMessageOnPort` needs a port");
+    };
+    let (prv, pty, pr) = b.expr(arg)?;
+    if !matches!(pty.inner(), Ty::MessagePort(..)) {
+        return err(
+            b.file,
+            cx.span,
+            format!(
+                "`receiveMessageOnPort` takes a `MessagePort`, and this is a `{}`",
+                b.a.show(&pty)
+            ),
+        );
+    }
+    let carried = crate::api::sent_to(&pty);
+    let Ty::Shape(shape) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`receiveMessageOnPort` answers a one-field record");
+    };
+    let port = b.materialise(prv, pty, pr);
+
+    let out = b.temp(cx.ty.clone(), Repr::F64);
+    let some = b.fresh();
+    let none = b.fresh();
+    let join = b.fresh();
+    let has = b.rt_call("ts_port_has_message", vec![port.clone()], Ty::Bool, Repr::Int);
+    let has = b.materialise(has, Ty::Bool, Repr::Int);
+    b.terminate(Term::If { cond: has, then: some, else_: none });
+
+    b.start(some);
+    let (helper, ret, rr) = if crate::rc::runtime_counts(&carried) {
+        ("ts_port_receive_ptr", carried, Repr::F64)
+    } else {
+        ("ts_port_receive_num", carried.clone(), b.a.elem_repr(&carried))
+    };
+    // The number comes back as a `double` whatever the program's own
+    // representation is, so it is converted here rather than at the store.
+    let got = b.rt_call(helper, vec![port], ret.clone(), Repr::F64);
+    let got = b.materialise(got, ret.clone(), Repr::F64);
+    let got = b.coerce(got, ret, Repr::F64, rr);
+    let rec = b.into_temp(
+        RValue::Object { shape, fields: vec![got], present: 1, spread: Vec::new() },
+        Ty::Shape(shape),
+        Repr::F64,
+    );
+    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(rec)));
+    b.terminate(Term::Goto(join));
+
+    b.start(none);
+    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+    b.terminate(Term::Goto(join));
+
+    b.start(join);
+    Ok((RValue::Use(Operand::Copy(Place::Local(out))), cx.ty.clone(), Repr::F64))
+}

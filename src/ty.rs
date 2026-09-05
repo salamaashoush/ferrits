@@ -577,6 +577,16 @@ pub enum Ty {
     /// The pair is this end's, so it is the `Worker`'s swapped: what the
     /// worker sends is what its parent's listener is handed.
     MessagePort(Box<Ty>, Box<Ty>),
+    /// `new MessageChannel()`: two ports joined to each other with no thread
+    /// between them.
+    ///
+    /// It carries the pair the way a worker does, and the two ends read it
+    /// opposite ways round: `port1` sends the first and hears the second, and
+    /// `port2` the reverse. What fills it is `src/infer/ports.rs`, off the
+    /// annotation on the `message` listener at each end, exactly as a worker's
+    /// is; the difference is that a channel has no file to key it by, so it is
+    /// keyed by the `new` expression that made it.
+    MessageChannel(Box<Ty>, Box<Ty>),
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1176,6 +1186,7 @@ impl Ty {
                 self,
             Ty::Worker(..)
                 | Ty::MessagePort(..)
+                | Ty::MessageChannel(..)
                 | Ty::AsyncLocalStorage(_)
                 | Ty::Channel(_)
                 | Ty::TracingChannel(_)
@@ -1490,6 +1501,7 @@ impl Ty {
             | Ty::Worker(..)
             | Ty::ParScope
             | Ty::MessagePort(..)
+            | Ty::MessageChannel(..)
             | Ty::Blob
             | Ty::WebSocket
             | Ty::ServerSentEvents
@@ -1705,6 +1717,7 @@ impl std::fmt::Display for Ty {
             Ty::Immediate => f.write_str("Immediate"),
             Ty::Worker(..) => f.write_str("Worker"),
             Ty::MessagePort(..) => f.write_str("MessagePort"),
+            Ty::MessageChannel(..) => f.write_str("MessageChannel"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
@@ -2127,6 +2140,11 @@ impl Ty {
     pub fn message_port(to: Ty, from: Ty) -> Ty {
         Ty::MessagePort(Box::new(to), Box::new(from))
     }
+
+    /// A channel carrying the pair its two ends read opposite ways round.
+    pub fn message_channel(a: Ty, b: Ty) -> Ty {
+        Ty::MessageChannel(Box::new(a), Box::new(b))
+    }
 }
 
 /// The row for a type, where it is one of these.
@@ -2176,6 +2194,9 @@ pub fn builtin_named(name: &str) -> Option<Ty> {
     if name == "MessagePort" {
         return Some(Ty::message_port(Ty::Unknown, Ty::Unknown));
     }
+    if name == "MessageChannel" {
+        return Some(Ty::message_channel(Ty::Unknown, Ty::Unknown));
+    }
     let want = format!("{name}.prototype");
     BUILTINS
         .iter()
@@ -2218,8 +2239,9 @@ pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
     }
     // And the two ends of a port, for the same reason: what crosses is the
     // checker's and no tag at run time holds it.
-    if let (Ty::Worker(..), Ty::Worker(..)) | (Ty::MessagePort(..), Ty::MessagePort(..)) =
-        (m, named)
+    if let (Ty::Worker(..), Ty::Worker(..))
+    | (Ty::MessagePort(..), Ty::MessagePort(..))
+    | (Ty::MessageChannel(..), Ty::MessageChannel(..)) = (m, named)
     {
         return true;
     }
