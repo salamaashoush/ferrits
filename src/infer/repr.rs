@@ -166,10 +166,10 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
-            if let Some(s) = self.binding_sym(id) {
-                if self.var_ty_of(s).is_some_and(|t| t.is_num()) {
-                    self.demote_var(s);
-                }
+            if let Some(s) = self.binding_sym(id)
+                && self.var_ty_of(s).is_some_and(|t| t.is_num())
+            {
+                self.demote_var(s);
             }
         }
     }
@@ -249,18 +249,18 @@ impl<'a> Infer<'a> {
         for ((p, ty), r) in params.items.iter().zip(tys).zip(reprs) {
             if let Some(init) = &p.initializer {
                 let ir = self.rp_expr(init);
-                if let BindingPattern::BindingIdentifier(id) = &p.pattern {
-                    if let Some(sym) = self.binding_sym(id) {
-                        // `inner()`, because the representation of a
-                        // parameter is about its payload and not about
-                        // whether it is there. A default puts the absence in
-                        // the ABI type, so `is_num` answers false for
-                        // `Opt(Num)` and `(n: number = 0.5) => n * 4` never
-                        // demoted: the fraction was truncated to `0`. The two
-                        // field paths already read it this way.
-                        if ir == Repr::F64 && ty.inner().is_num() {
-                            self.demote_var(sym);
-                        }
+                if let BindingPattern::BindingIdentifier(id) = &p.pattern
+                    && let Some(sym) = self.binding_sym(id)
+                {
+                    // `inner()`, because the representation of a
+                    // parameter is about its payload and not about
+                    // whether it is there. A default puts the absence in
+                    // the ABI type, so `is_num` answers false for
+                    // `Opt(Num)` and `(n: number = 0.5) => n * 4` never
+                    // demoted: the fraction was truncated to `0`. The two
+                    // field paths already read it this way.
+                    if ir == Repr::F64 && ty.inner().is_num() {
+                        self.demote_var(sym);
                     }
                 }
                 // Outside the binding-identifier test, because a destructured
@@ -466,28 +466,23 @@ impl<'a> Infer<'a> {
     fn rp_class_body(&mut self, class: &'a Class<'a>, cname: &str) {
         let cname = cname.to_string();
         for el in &class.body.body {
-            if let ClassElement::PropertyDefinition(p) = el {
-                if let (Some(v), Some(fname)) = (&p.value, field_name(&p.key)) {
-                    let r = self.rp_expr(v);
-                    if p.r#static {
-                        if r == Repr::F64 {
-                            if let Some((owner, _)) = self.a.static_field(&cname, &fname) {
-                                if let Some(ci) = self.a.classes.get_mut(&owner) {
-                                    if let Some(f) =
-                                        ci.statics.iter_mut().find(|f| f.name == fname)
-                                    {
-                                        if f.repr != Repr::F64 {
-                                            f.repr = Repr::F64;
-                                            self.changed = true;
-                                        }
+            if let ClassElement::PropertyDefinition(p) = el
+                && let (Some(v), Some(fname)) = (&p.value, field_name(&p.key))
+            {
+                let r = self.rp_expr(v);
+                if p.r#static {
+                    if r == Repr::F64
+                        && let Some((owner, _)) = self.a.static_field(&cname, &fname)
+                            && let Some(ci) = self.a.classes.get_mut(&owner)
+                                && let Some(f) =
+                                    ci.statics.iter_mut().find(|f| f.name == fname)
+                                    && f.repr != Repr::F64 {
+                                        f.repr = Repr::F64;
+                                        self.changed = true;
                                     }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    self.demote_field(&cname, &fname, r);
+                    continue;
                 }
+                self.demote_field(&cname, &fname, r);
             }
         }
         for el in &class.body.body {
@@ -649,11 +644,11 @@ impl<'a> Infer<'a> {
                         self.changed = true;
                     }
                     for (i, r) in sig.param_repr.iter_mut().enumerate() {
-                        if let Some(j) = params.get(i) {
-                            if *r != *j {
-                                *r = *j;
-                                self.changed = true;
-                            }
+                        if let Some(j) = params.get(i)
+                            && *r != *j
+                        {
+                            *r = *j;
+                            self.changed = true;
                         }
                     }
                 }
@@ -745,11 +740,11 @@ impl<'a> Infer<'a> {
             }
             _ => None,
         };
-        if let Some(slot) = slot {
-            if *slot != Repr::F64 {
-                *slot = Repr::F64;
-                self.changed = true;
-            }
+        if let Some(slot) = slot
+            && *slot != Repr::F64
+        {
+            *slot = Repr::F64;
+            self.changed = true;
         }
     }
 
@@ -757,13 +752,12 @@ impl<'a> Infer<'a> {
         if r != Repr::F64 {
             return;
         }
-        if let Some(FnKey::Lambda(n)) = self.cur_fn.clone() {
-            if let Some(l) = self.lam_mut(n) {
-                if l.ret.is_num() && l.nat_ret != Repr::F64 {
-                    l.nat_ret = Repr::F64;
-                    self.changed = true;
-                }
-            }
+        if let Some(FnKey::Lambda(n)) = self.cur_fn.clone()
+            && let Some(l) = self.lam_mut(n)
+            && l.ret.is_num() && l.nat_ret != Repr::F64
+        {
+            l.nat_ret = Repr::F64;
+            self.changed = true;
         }
         let (ret, repr): (&Ty, &mut Repr) = match self.cur_fn.clone() {
             Some(FnKey::Free(n)) => match self.a.fns.get_mut(&n) {
@@ -923,10 +917,10 @@ impl<'a> Infer<'a> {
             let r = self.rp_expr(init);
             match &d.id {
                 BindingPattern::BindingIdentifier(id) => {
-                    if let Some(s) = self.binding_sym(id) {
-                        if self.var_ty_of(s).is_some_and(|t| t.is_num()) && r == Repr::F64 {
-                            self.demote_var(s);
-                        }
+                    if let Some(s) = self.binding_sym(id)
+                        && self.var_ty_of(s).is_some_and(|t| t.is_num()) && r == Repr::F64
+                    {
+                        self.demote_var(s);
                     }
                 }
                 // `const { x, y } = p` binds each name to a field, so each
@@ -1161,13 +1155,13 @@ impl<'a> Infer<'a> {
                     let r = self.rp_expr(e);
                     // The strings are argument zero, so value `i` is
                     // parameter `i + 1`.
-                    if let Some(s) = &sig {
-                        if r == Repr::F64 && i + 1 < fixed && s.param_repr[i + 1] != Repr::F64 {
-                            let k = s.ll_name.trim_start_matches("@ts.").to_string();
-                            if let Some(f) = self.a.fns.get_mut(&k) {
-                                f.param_repr[i + 1] = Repr::F64;
-                                self.changed = true;
-                            }
+                    if let Some(s) = &sig
+                        && r == Repr::F64 && i + 1 < fixed && s.param_repr[i + 1] != Repr::F64
+                    {
+                        let k = s.ll_name.trim_start_matches("@ts.").to_string();
+                        if let Some(f) = self.a.fns.get_mut(&k) {
+                            f.param_repr[i + 1] = Repr::F64;
+                            self.changed = true;
                         }
                     }
                 }
@@ -1305,11 +1299,11 @@ impl<'a> Infer<'a> {
                 for (i, arg) in n.arguments.iter().enumerate() {
                     let Some(e) = arg.as_expression() else { continue };
                     let r = self.rp_expr(e);
-                    if r == Repr::F64 && i < ctor_repr.len() && ctor_repr[i] != Repr::F64 {
-                        if let Some(c) = self.a.classes.get_mut(&cname) {
-                            c.ctor_repr[i] = Repr::F64;
-                            self.changed = true;
-                        }
+                    if r == Repr::F64 && i < ctor_repr.len() && ctor_repr[i] != Repr::F64
+                        && let Some(c) = self.a.classes.get_mut(&cname)
+                    {
+                        c.ctor_repr[i] = Repr::F64;
+                        self.changed = true;
                     }
                 }
                 Repr::F64
@@ -1323,10 +1317,10 @@ impl<'a> Infer<'a> {
                         .map(|(_, f)| f.repr)
                         .unwrap_or(Repr::F64);
                 }
-                if let Some(g) = self.global_name(&m.object) {
-                    if g == "Math" {
-                        return Repr::F64;
-                    }
+                if let Some(g) = self.global_name(&m.object)
+                    && g == "Math"
+                {
+                    return Repr::F64;
                 }
                 let obj_ty = self.ty_at_opt(m.object.node_id());
                 self.rp_expr(&m.object);
@@ -1371,12 +1365,11 @@ impl<'a> Infer<'a> {
                 // on for a `number` element: there is no `i64` holding what a
                 // `Float64Array` holds. A checked read is a boxed option and
                 // is a pointer either way, which is what `elem_r` answers.
-                if t == Ty::Num {
-                    if let Some(Ty::TypedArray(p)) = self.ty_at_opt(m.object.node_id()).as_ref().map(|t| t.inner())
+                if t == Ty::Num
+                    && let Some(Ty::TypedArray(p)) = self.ty_at_opt(m.object.node_id()).as_ref().map(|t| t.inner())
                     {
                         return p.repr();
                     }
-                }
                 self.elem_r(&t)
             }
             Expression::ChainExpression(ch) => {
@@ -1567,8 +1560,7 @@ impl<'a> Infer<'a> {
                         if r == Repr::F64
                             && i < sig.param_repr.len()
                             && sig.param_repr[i] != Repr::F64
-                        {
-                            if let Some(s) = self
+                            && let Some(s) = self
                                 .a
                                 .classes
                                 .get_mut(&cls)
@@ -1577,7 +1569,6 @@ impl<'a> Infer<'a> {
                                 s.param_repr[i] = Repr::F64;
                                 self.changed = true;
                             }
-                        }
                     }
                     return sig.ret_repr;
                 }
@@ -1622,21 +1613,21 @@ impl<'a> Infer<'a> {
             // method itself, so what they answer is held the way the method
             // holds it. Without this the call answered the default and the
             // caller read an `i64` return as a double.
-            if prop == "call" || prop == "apply" {
-                if let Expression::StaticMemberExpression(inner) = &m.object {
-                    let of = self.ty_at_opt(inner.object.node_id()).map(|t| t.inner().clone());
-                    if let Some(Ty::Class(cls)) = of {
-                        let mname = inner.property.name.as_str();
-                        let sig = self
-                            .a
-                            .classes
-                            .get(&cls)
-                            .and_then(|ci| ci.methods.get(mname))
-                            .cloned();
-                        if let Some(sig) = sig {
-                            self.rp_args(c);
-                            return sig.ret_repr;
-                        }
+            if (prop == "call" || prop == "apply")
+                && let Expression::StaticMemberExpression(inner) = &m.object
+            {
+                let of = self.ty_at_opt(inner.object.node_id()).map(|t| t.inner().clone());
+                if let Some(Ty::Class(cls)) = of {
+                    let mname = inner.property.name.as_str();
+                    let sig = self
+                        .a
+                        .classes
+                        .get(&cls)
+                        .and_then(|ci| ci.methods.get(mname))
+                        .cloned();
+                    if let Some(sig) = sig {
+                        self.rp_args(c);
+                        return sig.ret_repr;
                     }
                 }
             }
@@ -1838,11 +1829,9 @@ impl<'a> Infer<'a> {
                 obj_ty.as_ref().map(|t| t.inner()),
                 Some(Ty::Map(..)) | Some(Ty::Set(_)) | Some(Ty::Iter(_))
             ) && matches!(prop.as_str(), "entries" | "keys" | "values" | "forEach")
-            {
-                if let Some(t) = obj_ty.clone() {
+                && let Some(t) = obj_ty.clone() {
                     self.demote_for_snapshot(&t);
                 }
-            }
             // What the helper behind this member actually answers, from the one
             // table that declares it. A member answering an `i64` keeps its
             // value an integer instead of going through a double and back, and
@@ -1850,15 +1839,13 @@ impl<'a> Infer<'a> {
             // `s.indexOf("\n", p)` was doing its compare, its increment and a
             // conversion each way in floating point, which over four hundred
             // thousand lines cost as much as the searching did.
-            if let Some(t) = obj_ty.as_ref() {
-                if let Some(m) = crate::api::method(t, prop.as_str()) {
-                    if let Some((_, r)) = crate::api::member_reprs(m, 0) {
-                        if r == Repr::Int {
-                            self.rp_args(c);
-                            return Repr::Int;
-                        }
-                    }
-                }
+            if let Some(t) = obj_ty.as_ref()
+                && let Some(m) = crate::api::method(t, prop.as_str())
+                && let Some((_, r)) = crate::api::member_reprs(m, 0)
+                && r == Repr::Int
+            {
+                self.rp_args(c);
+                return Repr::Int;
             }
             // A static method is a top-level function under a key the class
             // holds, so it goes through the same fixpoint an ordinary call
@@ -1871,10 +1858,10 @@ impl<'a> Infer<'a> {
             if let Some(cls) = self.class_value(&m.object) {
                 // A generic static has no signature under its own key: this
                 // call picked one instantiation and `call_target` says which.
-                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())).cloned() {
-                    if self.a.fns.contains_key(&key) {
-                        return self.rp_named_call(&key, c);
-                    }
+                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())).cloned()
+                    && self.a.fns.contains_key(&key)
+                {
+                    return self.rp_named_call(&key, c);
                 }
                 if let Some(key) =
                     self.a.static_key(&cls, &prop).filter(|k| self.a.fns.contains_key(k))
@@ -1888,14 +1875,13 @@ impl<'a> Infer<'a> {
             for (i, arg) in c.arguments.iter().enumerate() {
                 let Some(e) = arg.as_expression() else { continue };
                 let r = self.rp_expr(e);
-                if r == Repr::F64 && i < sig.param_repr.len() && sig.param_repr[i] != Repr::F64 {
-                    if let Some(s) =
+                if r == Repr::F64 && i < sig.param_repr.len() && sig.param_repr[i] != Repr::F64
+                    && let Some(s) =
                         self.a.classes.get_mut(&cname).and_then(|ci| ci.methods.get_mut(&prop))
                     {
                         s.param_repr[i] = Repr::F64;
                         self.changed = true;
                     }
-                }
             }
             return sig.ret_repr;
         }
@@ -1929,11 +1915,10 @@ impl<'a> Infer<'a> {
             // converted at the call site rather than moving the signature.
             if r == Repr::F64 && i < fixed && sig.param_repr[i] != Repr::F64
                 && !self.a.wasm_fns.contains(name)
+                && let Some(f) = self.a.fns.get_mut(name)
             {
-                if let Some(f) = self.a.fns.get_mut(name) {
-                    f.param_repr[i] = Repr::F64;
-                    self.changed = true;
-                }
+                f.param_repr[i] = Repr::F64;
+                self.changed = true;
             }
         }
         sig.ret_repr
@@ -2018,10 +2003,10 @@ impl<'a> Infer<'a> {
         }
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                if let Some(s) = self.sym_of(id) {
-                    if self.var_ty_of(s).is_some_and(|t| t.is_num()) {
-                        self.demote_var(s);
-                    }
+                if let Some(s) = self.sym_of(id)
+                    && self.var_ty_of(s).is_some_and(|t| t.is_num())
+                {
+                    self.demote_var(s);
                 }
             }
             AssignmentTarget::PrivateFieldExpression(p) => {
@@ -2034,15 +2019,13 @@ impl<'a> Infer<'a> {
             AssignmentTarget::StaticMemberExpression(m) => {
                 if let Some(c) = self.class_value(&m.object) {
                     let name = m.property.name.as_str().to_string();
-                    if let Some((owner, _)) = self.a.static_field(&c, &name) {
-                        if let Some(ci) = self.a.classes.get_mut(&owner) {
-                            if let Some(f) = ci.statics.iter_mut().find(|f| f.name == name) {
-                                if f.repr != Repr::F64 {
-                                    f.repr = Repr::F64;
-                                    self.changed = true;
-                                }
-                            }
-                        }
+                    if let Some((owner, _)) = self.a.static_field(&c, &name)
+                        && let Some(ci) = self.a.classes.get_mut(&owner)
+                        && let Some(f) = ci.statics.iter_mut().find(|f| f.name == name)
+                        && f.repr != Repr::F64
+                    {
+                        f.repr = Repr::F64;
+                        self.changed = true;
                     }
                     return;
                 }
@@ -2061,10 +2044,10 @@ impl<'a> Infer<'a> {
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
                 let obj_ty = self.ty_at_opt(m.object.node_id());
-                if let Some(Ty::Array(el)) = obj_ty.as_ref().map(|t| t.inner()) {
-                    if el.is_num() {
-                        self.demote_elem();
-                    }
+                if let Some(Ty::Array(el)) = obj_ty.as_ref().map(|t| t.inner())
+                    && el.is_num()
+                {
+                    self.demote_elem();
                 }
             }
             _ => {}

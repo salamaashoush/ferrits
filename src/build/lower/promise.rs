@@ -831,10 +831,10 @@ impl<'a> Builder<'a> {
                     };
                     let (arv, at, ar) = self.expr(e)?;
                     let arr = self.materialise(arv, at, ar);
-                    if let Ty::Promise(inner) = ty.inner() {
-                        if let Ty::Array(el) = inner.inner() {
-                            self.runtime_array(el, "Promise.all", span)?;
-                        }
+                    if let Ty::Promise(inner) = ty.inner()
+                        && let Ty::Array(el) = inner.inner()
+                    {
+                        self.runtime_array(el, "Promise.all", span)?;
                     }
                     self.rt_call("ts_promise_all", vec![arr], ty.clone(), repr)
                 }

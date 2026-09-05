@@ -1,7 +1,7 @@
 [package]
 name = "tsllvm"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 # Two members, and they exist so that `unsafe_code = "forbid"` below can stay
 # exactly what it says. Checking a program's SQL while compiling means calling

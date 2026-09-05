@@ -292,12 +292,11 @@ pub(super) fn global_writes(body: &[Statement<'_>], out: &mut HashSet<String>) {
     struct Walk<'w>(&'w mut HashSet<String>);
     impl<'x> oxc_ast_visit::Visit<'x> for Walk<'_> {
         fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'x>) {
-            if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
-                if let Expression::Identifier(o) = &m.object {
-                    if matches!(o.name.as_str(), "globalThis" | "global") {
-                        self.0.insert(m.property.name.as_str().to_string());
-                    }
-                }
+            if let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                && let Expression::Identifier(o) = &m.object
+                && matches!(o.name.as_str(), "globalThis" | "global")
+            {
+                self.0.insert(m.property.name.as_str().to_string());
             }
             oxc_ast_visit::walk::walk_assignment_expression(self, a);
         }
@@ -978,10 +977,10 @@ impl<'a> Infer<'a> {
         // the join. What the caller may pass is unchanged, and `min_args`
         // still comes from the declaration.
         for (i, p) in body.func.params.items.iter().enumerate() {
-            if p.initializer.is_some() {
-                if let Some(t) = ptypes.get_mut(i) {
-                    *t = t.inner().clone();
-                }
+            if p.initializer.is_some()
+                && let Some(t) = ptypes.get_mut(i)
+            {
+                *t = t.inner().clone();
             }
         }
         let ptypes = ptypes;

@@ -25,7 +25,7 @@ use std::ffi::{c_char, c_int, c_void};
 // `tsi_pgcheck_open` answered and, where it writes, a buffer with the capacity
 // given beside it. `Parser` owns the handle and hands out no copy of it, so a
 // call cannot outlive it.
-extern "C" {
+unsafe extern "C" {
     fn tsi_pgcheck_open() -> *mut c_void;
     fn tsi_pgcheck_close(p: *mut c_void);
     fn tsi_pgcheck_parse(p: *mut c_void, sql: *const c_char, len: i64) -> i64;

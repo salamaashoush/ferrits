@@ -35,11 +35,11 @@ impl<'a> Visit<'a> for FreeVars<'_, 'a> {
         }
     }
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-        if let Some(rid) = it.reference_id.get() {
-            if let Some(s) = self.sem.scoping().get_reference(rid).symbol_id() {
-                let g = self.global(s);
-                self.referenced.push(g);
-            }
+        if let Some(rid) = it.reference_id.get()
+            && let Some(s) = self.sem.scoping().get_reference(rid).symbol_id()
+        {
+            let g = self.global(s);
+            self.referenced.push(g);
         }
     }
 }
@@ -146,10 +146,10 @@ impl<'a> Infer<'a> {
                     if let Some(t) = self.return_ty_scan(std::slice::from_ref(&i.consequent)) {
                         return Some(t);
                     }
-                    if let Some(a) = &i.alternate {
-                        if let Some(t) = self.return_ty_scan(std::slice::from_ref(a)) {
-                            return Some(t);
-                        }
+                    if let Some(a) = &i.alternate
+                        && let Some(t) = self.return_ty_scan(std::slice::from_ref(a))
+                    {
+                        return Some(t);
                     }
                 }
                 Statement::ForStatement(f) => {
@@ -368,18 +368,18 @@ impl<'a> Infer<'a> {
         let voidable = inner_ret == Ty::Void
             || inner_ret == Ty::Never
             || inner_ret.nullish().is_some_and(|n| n.undef);
-        if !voidable {
-            if let LamBody::Block(b) = &body {
-                let answered = {
-                    let ex = self.exhaustive_in(self.file);
-                    always_returns(&b.statements, &ex)
-                };
-                if !answered {
-                    self.err(
-                        b.span,
-                        format!("not all code paths return a value; this function has to answer with a `{inner_ret}`"),
-                    );
-                }
+        if !voidable
+            && let LamBody::Block(b) = &body
+        {
+            let answered = {
+                let ex = self.exhaustive_in(self.file);
+                always_returns(&b.statements, &ex)
+            };
+            if !answered {
+                self.err(
+                    b.span,
+                    format!("not all code paths return a value; this function has to answer with a `{inner_ret}`"),
+                );
             }
         }
 

@@ -262,10 +262,10 @@ fn split(out: &str) -> Shard {
         // What a file cost, kept so the next run can divide the work rather
         // than the file count.
         if let Some(rest) = line.strip_prefix("##tsllvm-time ") {
-            if let Some((ms, path)) = rest.trim_end().split_once(' ') {
-                if let Ok(v) = ms.parse::<f64>() {
-                    s.times.push((path.to_string(), v));
-                }
+            if let Some((ms, path)) = rest.trim_end().split_once(' ')
+                && let Ok(v) = ms.parse::<f64>()
+            {
+                s.times.push((path.to_string(), v));
             }
             continue;
         }
@@ -472,7 +472,8 @@ pub fn run(plan: &Plan) -> i32 {
             .arg(format!("--test-shard-range={lo}:{hi}"))
             .arg("--test-shard-child")
             .stdout(std::process::Stdio::piped());
-        match cmd.spawn() {
+        let spawned = cmd.spawn();
+        match spawned {
             Ok(c) => children.push(c),
             Err(e) => {
                 eprintln!("tsllvm: could not run {}: {e}", plan.exe.display());
@@ -746,20 +747,20 @@ fn current(exe: &Path, paths: &[String]) -> Vec<(PathBuf, std::time::SystemTime)
     // The binary a run built is named for its graph, so the watch reads the
     // dependency list of whichever one is newest rather than of one name.
     let mut newest: Option<PathBuf> = None;
-    if let Some(dir) = cache_test_dir() {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            let mut best = std::time::UNIX_EPOCH;
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()) != Some("deps") {
-                    continue;
-                }
-                if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
-                    if t >= best {
-                        best = t;
-                        newest = Some(p.with_extension(""));
-                    }
-                }
+    if let Some(dir) = cache_test_dir()
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        let mut best = std::time::UNIX_EPOCH;
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("deps") {
+                continue;
+            }
+            if let Ok(t) = e.metadata().and_then(|m| m.modified())
+                && t >= best
+            {
+                best = t;
+                newest = Some(p.with_extension(""));
             }
         }
     }
@@ -782,10 +783,10 @@ pub fn read_timings(path: &Path, files: &[PathBuf]) -> Vec<f64> {
     let mut known: HashMap<String, f64> = HashMap::new();
     if let Ok(text) = std::fs::read_to_string(path) {
         for line in text.lines() {
-            if let Some((ms, p)) = line.split_once(' ') {
-                if let Ok(v) = ms.parse::<f64>() {
-                    known.insert(p.to_string(), v);
-                }
+            if let Some((ms, p)) = line.split_once(' ')
+                && let Ok(v) = ms.parse::<f64>()
+            {
+                known.insert(p.to_string(), v);
             }
         }
     }

@@ -246,10 +246,10 @@ fn session_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         Some(other) => return Err(format!("`connect` takes a host, and this is a `{other}`")),
         None => return Err("`connect` needs a host".into()),
     }
-    if let Some(port) = r.args().get(1) {
-        if port.inner() != &Ty::Num {
-            return Err(format!("`connect`'s port is a number, and this is a `{port}`"));
-        }
+    if let Some(port) = r.args().get(1)
+        && port.inner() != &Ty::Num
+    {
+        return Err(format!("`connect`'s port is a number, and this is a `{port}`"));
     }
     if let Some(arg) = r.args().get(2) {
         let Ty::Shape(i) = arg.inner() else {

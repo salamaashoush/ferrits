@@ -392,10 +392,10 @@ fn walk(b: &Bundle<'_>, res: u32, depth: u32, out: &mut Vec<String>, top: &mut V
         // A string at the top, which is where `%%ALIAS` and `%%Parent` are.
         // Both forms, because version 3 packs most of them.
         0 | 6 => {
-            if depth == 1 {
-                if let Some(s) = string_at(b, res) {
-                    top.push(s);
-                }
+            if depth == 1
+                && let Some(s) = string_at(b, res)
+            {
+                top.push(s);
             }
         }
         // URES_TABLE: a sixteen-bit count, that many sixteen-bit keys, then
@@ -676,10 +676,10 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
                 .cloned()
                 .collect();
         for name in pkg.closure(&wanted) {
-            if let Some(stem) = name.strip_suffix(".res") {
-                if !stem.contains('/') {
-                    stems.insert(stem.to_string());
-                }
+            if let Some(stem) = name.strip_suffix(".res")
+                && !stem.contains('/')
+            {
+                stems.insert(stem.to_string());
             }
         }
     }

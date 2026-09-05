@@ -139,12 +139,12 @@ fn scan<'a>(module: &'a str, preamble: &mut String, items: &mut Vec<Item<'a>>) {
         // A declaration of one, which says `external`, defines nothing and
         // belongs with the rest of the preamble.
         let global = bytes[at] == b'@' && line.contains(" = ") && !line.contains(" external ");
-        if global {
-            if let Some(name) = symbol_of(line) {
-                items.push(Item { name, text: line, chunk: 0, func: false });
-                at = end;
-                continue;
-            }
+        if global
+            && let Some(name) = symbol_of(line)
+        {
+            items.push(Item { name, text: line, chunk: 0, func: false });
+            at = end;
+            continue;
         }
         preamble.push_str(line);
         at = end;

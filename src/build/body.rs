@@ -316,10 +316,10 @@ impl<'a> Builder<'a> {
             let found = crate::infer::extend::ext_writes(body)
                 .into_iter()
                 .find(|w| w.func.node_id() == inst.body_node);
-            if let Some(w) = found {
-                if let Some(fb) = &w.func.body {
-                    out.push(self.build_extension(&inst.recv, &sig, &w.func.params, fb, w.span)?);
-                }
+            if let Some(w) = found
+                && let Some(fb) = &w.func.body
+            {
+                out.push(self.build_extension(&inst.recv, &sig, &w.func.params, fb, w.span)?);
             }
             self.scope = save_scope;
             self.file = save;

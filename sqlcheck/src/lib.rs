@@ -17,7 +17,7 @@ use std::ffi::{c_char, c_int, c_void};
 // `tsi_sqlcheck_open` answered and, where it writes, a buffer with the
 // capacity given beside it. `Session` owns the handle and hands out no copy of
 // it, so a call cannot outlive the connection.
-extern "C" {
+unsafe extern "C" {
     fn tsi_sqlcheck_open() -> *mut c_void;
     fn tsi_sqlcheck_close(db: *mut c_void);
     fn tsi_sqlcheck_apply(db: *mut c_void, sql: *const c_char, len: c_int) -> c_int;

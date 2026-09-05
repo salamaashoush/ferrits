@@ -304,10 +304,10 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn var_ty_of(&self, s: SymbolId) -> Option<&Ty> {
-        if self.scope != 0 {
-            if let Some(t) = self.a.scoped_var_ty.get(&(self.scope, s)) {
-                return Some(t);
-            }
+        if self.scope != 0
+            && let Some(t) = self.a.scoped_var_ty.get(&(self.scope, s))
+        {
+            return Some(t);
         }
         self.a.var_ty.get(&s)
     }
@@ -315,10 +315,10 @@ impl<'a> Infer<'a> {
     /// What an expression turned out to be, under the instantiation being
     /// walked. `Void` where nothing has typed it yet.
     pub(super) fn ty_at(&self, node: NodeId) -> Ty {
-        if self.scope != 0 {
-            if let Some(t) = self.a.scoped_ty.get(&(self.scope, node)) {
-                return t.clone();
-            }
+        if self.scope != 0
+            && let Some(t) = self.a.scoped_ty.get(&(self.scope, node))
+        {
+            return t.clone();
         }
         self.a.ty.get(&node).cloned().unwrap_or(Ty::Void)
     }
@@ -326,10 +326,10 @@ impl<'a> Infer<'a> {
     /// The same question where the absence is the answer: a node nothing
     /// typed is not a node that turned out to be `void`.
     pub(super) fn ty_at_opt(&self, node: NodeId) -> Option<Ty> {
-        if self.scope != 0 {
-            if let Some(t) = self.a.scoped_ty.get(&(self.scope, node)) {
-                return Some(t.clone());
-            }
+        if self.scope != 0
+            && let Some(t) = self.a.scoped_ty.get(&(self.scope, node))
+        {
+            return Some(t.clone());
         }
         self.a.ty.get(&node).cloned()
     }
@@ -388,10 +388,10 @@ impl<'a> Infer<'a> {
         {
             return Repr::F64;
         }
-        if self.scope != 0 {
-            if let Some(r) = self.a.scoped_var_repr.get(&(self.scope, s)) {
-                return *r;
-            }
+        if self.scope != 0
+            && let Some(r) = self.a.scoped_var_repr.get(&(self.scope, s))
+        {
+            return *r;
         }
         self.a.var_repr.get(&s).copied().unwrap_or(Repr::Int)
     }

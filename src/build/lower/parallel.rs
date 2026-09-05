@@ -384,21 +384,9 @@ impl<'a> Builder<'a> {
                             None => {}
                         }
                     }
-                    if let RValue::Call { func, .. } = rv {
-                        if let Some(next) = self.follow(func, &name, what, &mut via, where_) {
-                            match next {
-                                Ok(callee) => {
-                                    if seen.insert(callee.clone()) {
-                                        stack.push(callee);
-                                    }
-                                }
-                                Err(msg) => return Some(msg),
-                            }
-                        }
-                    }
-                }
-                if let Term::Call { func, .. } = &blk.term {
-                    if let Some(next) = self.follow(func, &name, what, &mut via, where_) {
+                    if let RValue::Call { func, .. } = rv
+                        && let Some(next) = self.follow(func, &name, what, &mut via, where_)
+                    {
                         match next {
                             Ok(callee) => {
                                 if seen.insert(callee.clone()) {
@@ -407,6 +395,18 @@ impl<'a> Builder<'a> {
                             }
                             Err(msg) => return Some(msg),
                         }
+                    }
+                }
+                if let Term::Call { func, .. } = &blk.term
+                    && let Some(next) = self.follow(func, &name, what, &mut via, where_)
+                {
+                    match next {
+                        Ok(callee) => {
+                            if seen.insert(callee.clone()) {
+                                stack.push(callee);
+                            }
+                        }
+                        Err(msg) => return Some(msg),
                     }
                 }
             }
@@ -703,10 +703,10 @@ impl Elems {
 /// the counted way; everything else asks `width_of`, whose refusals are the
 /// ones a program reads.
 fn elems_of<'a>(b: &Builder<'a>, t: &Ty, span: Span, what: &str) -> R<Elems> {
-    if let Ty::Array(e) = t.inner() {
-        if shareable(b.a, e) {
-            return Ok(Elems::Held((**e).clone(), b.a.elem_repr(e)));
-        }
+    if let Ty::Array(e) = t.inner()
+        && shareable(b.a, e)
+    {
+        return Ok(Elems::Held((**e).clone(), b.a.elem_repr(e)));
     }
     Ok(Elems::Width(width_of(b, t, span, what)?))
 }
@@ -751,10 +751,10 @@ fn build<'a>(b: &mut Builder<'a>, cx: Cx<'a>, kind: Kind) -> R<(RValue, Ty, Repr
     let what = cx.name();
     // A fold with its step built in takes no body at all, so there is nothing
     // to lift, nothing to check and no closure to hand over.
-    if let Kind::Fold(f) = kind {
-        if !f.takes_predicate() {
-            return build_fold(b, cx, f, None, Operand::Const(Const::Undef));
-        }
+    if let Kind::Fold(f) = kind
+        && !f.takes_predicate()
+    {
+        return build_fold(b, cx, f, None, Operand::Const(Const::Undef));
     }
     let cb_index = match kind {
         Kind::For | Kind::Reduce => 2,

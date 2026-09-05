@@ -1030,14 +1030,14 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
             // directory, which is node's rule, so compiling from a directory
             // that is not the file's does not find it. Node fails the same way
             // and at run time; this says which spelling does not care.
-            if worker && dep.is_none() && l.errors.len() > before {
-                if let Some(e) = l.errors.last_mut() {
-                    e.msg.push_str(
-                        ". A worker's file is relative to the working directory, which is \
-                         node's own rule; the `new URL(\"./w.ts\", import.meta.url)` \
-                         spelling is node's other one and is relative to the file"
-                    );
-                }
+            if worker && dep.is_none() && l.errors.len() > before
+                && let Some(e) = l.errors.last_mut()
+            {
+                e.msg.push_str(
+                    ". A worker's file is relative to the working directory, which is \
+                     node's own rule; the `new URL(\"./w.ts\", import.meta.url)` \
+                     spelling is node's other one and is relative to the file"
+                );
             }
             if let Some(d) = dep {
                 l.units[id as usize].deps.push((spec, d));
@@ -1176,12 +1176,12 @@ impl<'a> Loader<'a> {
         // Only where the declaration is one. A local `import type { T } from
         // "./t"` answers `./t.ts`, which is not a `.d.ts` and is the file that
         // types itself, so it falls through to the resolution it always had.
-        if type_only {
-            if let Ok(r) = self.dts.resolve_dts(file, spec) {
-                let p = absolute(r.path());
-                if declaration_file(&p) {
-                    return self.add(&p, Some((from, span))).map(Dep::File);
-                }
+        if type_only
+            && let Ok(r) = self.dts.resolve_dts(file, spec)
+        {
+            let p = absolute(r.path());
+            if declaration_file(&p) {
+                return self.add(&p, Some((from, span))).map(Dep::File);
             }
         }
         let t = Instant::now();
@@ -1193,10 +1193,10 @@ impl<'a> Loader<'a> {
         // algorithm answers nothing for. TypeScript's does, and a `.d.ts` is
         // the one place it is the right question, so it is asked only there
         // and only after the ordinary one has failed.
-        if resolved.is_err() && declaration_file(file) {
-            if let Ok(r) = self.dts.resolve_dts(file, spec) {
-                resolved = Ok(r);
-            }
+        if resolved.is_err() && declaration_file(file)
+            && let Ok(r) = self.dts.resolve_dts(file, spec)
+        {
+            resolved = Ok(r);
         }
         self.timing.resolve += t.elapsed();
         self.timing.resolved += 1;
@@ -1207,10 +1207,10 @@ impl<'a> Loader<'a> {
         if resolved.is_err() && bare_specifier(spec) && self.install_once(file) {
             let t = Instant::now();
             resolved = self.resolver.resolve_file(file, spec);
-            if resolved.is_err() && declaration_file(file) {
-                if let Ok(r) = self.dts.resolve_dts(file, spec) {
-                    resolved = Ok(r);
-                }
+            if resolved.is_err() && declaration_file(file)
+                && let Ok(r) = self.dts.resolve_dts(file, spec)
+            {
+                resolved = Ok(r);
             }
             self.timing.resolve += t.elapsed();
         }
@@ -2241,14 +2241,14 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         // What this file calls the class whose constructor names a second
         // entry point. `import { Worker as W }` binds it under `W`, and a
         // program with a `Worker` of its own binds nothing here.
-        if matches!(spec.as_str(), "worker_threads" | "node:worker_threads") {
-            if let Some(specs) = &it.specifiers {
-                for s in specs {
-                    if let ImportDeclarationSpecifier::ImportSpecifier(s) = s {
-                        if s.imported.name() == "Worker" {
-                            self.worker_names.insert(s.local.name.to_string());
-                        }
-                    }
+        if matches!(spec.as_str(), "worker_threads" | "node:worker_threads")
+            && let Some(specs) = &it.specifiers
+        {
+            for s in specs {
+                if let ImportDeclarationSpecifier::ImportSpecifier(s) = s
+                    && s.imported.name() == "Worker"
+                {
+                    self.worker_names.insert(s.local.name.to_string());
                 }
             }
         }
@@ -2263,10 +2263,10 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     /// knows has nothing to compile. A computed one is refused where it is
     /// written.
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        if let Expression::Identifier(id) = &it.callee {
-            if self.worker_names.contains(id.name.as_str()) {
-                self.worker_arg(it);
-            }
+        if let Expression::Identifier(id) = &it.callee
+            && self.worker_names.contains(id.name.as_str())
+        {
+            self.worker_arg(it);
         }
         walk::walk_new_expression(self, it);
     }
@@ -2290,10 +2290,10 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             &it.object,
             Expression::StaticMemberExpression(o) if o.property.name.as_str() == "prototype"
         );
-        if !defining {
-            if let Some(g) = crate::api::global_library_member(it.property.name.as_str()) {
-                self.members.insert(g);
-            }
+        if !defining
+            && let Some(g) = crate::api::global_library_member(it.property.name.as_str())
+        {
+            self.members.insert(g);
         }
         walk::walk_static_member_expression(self, it);
     }
@@ -2817,11 +2817,11 @@ fn worker_only(units: &[Unit<'_>], entry: FileId) -> std::collections::BTreeSet<
                 stack.push(*f);
             }
         }
-        if let Some(t) = units[id as usize].types {
-            if !seen[t as usize] {
-                seen[t as usize] = true;
-                stack.push(t);
-            }
+        if let Some(t) = units[id as usize].types
+            && !seen[t as usize]
+        {
+            seen[t as usize] = true;
+            stack.push(t);
         }
     }
     (0..units.len() as FileId).filter(|f| !seen[*f as usize]).collect()

@@ -48,10 +48,10 @@ impl<'a> Builder<'a> {
                 // answered `RegExp` for this node, which is the object over
                 // the matcher the emitter wrote; everywhere else a pattern is
                 // the matcher itself and there is nothing to store.
-                if self.node_ty(e.node_id()).inner() == &Ty::RegExp {
-                    if let Some(i) = self.regex_at(e) {
-                        return Ok(self.compiled_regexp(i));
-                    }
+                if self.node_ty(e.node_id()).inner() == &Ty::RegExp
+                    && let Some(i) = self.regex_at(e)
+                {
+                    return Ok(self.compiled_regexp(i));
                 }
                 // The pattern written back out, interned. Nothing that matches
                 // reads it, the matcher being code; what does is the printer,
@@ -224,14 +224,14 @@ impl<'a> Builder<'a> {
                 // own. It emits nothing either way; the body is a function
                 // `build_extensions` writes and there is no prototype object
                 // here to store into.
-                if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
-                    if self.is_ext_write(m) {
-                        return Ok((
-                            RValue::Use(Operand::Const(Const::Undef)),
-                            Ty::Void,
-                            Repr::Int,
-                        ));
-                    }
+                if let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                    && self.is_ext_write(m)
+                {
+                    return Ok((
+                        RValue::Use(Operand::Const(Const::Undef)),
+                        Ty::Void,
+                        Repr::Int,
+                    ));
                 }
                 self.assign(a)
             }
@@ -629,10 +629,10 @@ impl<'a> Builder<'a> {
         // layout is not the value's, so nothing here is a retyping; what the
         // witness keeps is the value, which is why comparing two of them is
         // comparing what crossed in.
-        if let Ty::Iface(i) = want.inner() {
-            if !matches!(ty.inner(), Ty::Iface(_) | Ty::Undef | Ty::Null | Ty::Never) {
-                return self.witness(rv, ty, repr, *i, want, wr);
-            }
+        if let Ty::Iface(i) = want.inner()
+            && !matches!(ty.inner(), Ty::Iface(_) | Ty::Undef | Ty::Null | Ty::Never)
+        {
+            return self.witness(rv, ty, repr, *i, want, wr);
         }
         match (want, &ty) {
             // Fields are laid out base first, so a `Derived*` is a valid
@@ -1455,10 +1455,10 @@ impl<'a> Builder<'a> {
     /// already arrives through a temporary, where the ordinary rules take a
     /// reference for it; this makes the cell read do the same.
     pub(in crate::build) fn owned(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
-        if let RValue::Use(o) = &rv {
-            if matches!(o.place(), Some(Place::Cell(_))) {
-                return self.into_temp(RValue::Load(o.place().expect("just matched").clone()), ty, repr);
-            }
+        if let RValue::Use(o) = &rv
+            && matches!(o.place(), Some(Place::Cell(_)))
+        {
+            return self.into_temp(RValue::Load(o.place().expect("just matched").clone()), ty, repr);
         }
         self.materialise(rv, ty, repr)
     }
@@ -1492,11 +1492,11 @@ impl<'a> Builder<'a> {
             // `module.builtinModules` would be. The checker already answers it
             // this way, and this half did not, so such an import compiled only
             // where it was called.
-            if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
-                if crate::api::property(&module, &member).is_some() {
-                    let m = crate::api::resolved(&module).unwrap_or("");
-                    return self.module_property(Dep::Builtin(m), &member, id.span);
-                }
+            if let Some((module, member)) = self.a.imports.get(&sym).cloned()
+                && crate::api::property(&module, &member).is_some()
+            {
+                let m = crate::api::resolved(&module).unwrap_or("");
+                return self.module_property(Dep::Builtin(m), &member, id.span);
             }
             // A named function expression referring to itself. The checker
             // binds the name so the call type-checks; lowering it is a closure
@@ -1624,20 +1624,20 @@ impl<'a> Builder<'a> {
         // there is no prototype object to walk and `X` is not a value, so
         // neither side can be lowered. `loader::fold_bool` kills this where it
         // guards something; here is what is left when a program reads it.
-        if b.operator == BinaryOperator::In {
-            if let Ty::BoolLit(v) = ty.inner() {
-                let proto = matches!(&b.right, Expression::StaticMemberExpression(m)
-                    if m.property.name.as_str() == "prototype");
-                let global = matches!(&b.right, Expression::Identifier(o)
-                    if matches!(o.name.as_str(), "globalThis" | "global"));
-                if proto || global {
-                    let v = *v;
-                    return Ok((
-                        RValue::Use(Operand::Const(Const::Bool(v))),
-                        Ty::Bool,
-                        Repr::Int,
-                    ));
-                }
+        if b.operator == BinaryOperator::In
+            && let Ty::BoolLit(v) = ty.inner()
+        {
+            let proto = matches!(&b.right, Expression::StaticMemberExpression(m)
+                if m.property.name.as_str() == "prototype");
+            let global = matches!(&b.right, Expression::Identifier(o)
+                if matches!(o.name.as_str(), "globalThis" | "global"));
+            if proto || global {
+                let v = *v;
+                return Ok((
+                    RValue::Use(Operand::Const(Const::Bool(v))),
+                    Ty::Bool,
+                    Repr::Int,
+                ));
             }
         }
 
@@ -1724,10 +1724,10 @@ impl<'a> Builder<'a> {
                 .or_else(|| typeof_literal(&b.right, &b.left));
             if let Some((arg, word)) = pair {
                 let at = self.node_ty_opt(arg.node_id());
-                if let Some(at) = at {
-                    if matches!(at.inner(), Ty::Sum(_) | Ty::Unknown) {
-                        return self.typeof_tag_test(arg, &at, &word, eq);
-                    }
+                if let Some(at) = at
+                    && matches!(at.inner(), Ty::Sum(_) | Ty::Unknown)
+                {
+                    return self.typeof_tag_test(arg, &at, &word, eq);
                 }
             }
         }
@@ -2118,15 +2118,15 @@ impl<'a> Builder<'a> {
             // `=== null` and `=== undefined` already compare the word itself:
             // the singleton and the null pointer are what a tagged value holds
             // for those, under a tag of zero.
-            if let Some(((tv, tt), (ov, ot, or_))) = pair {
-                if !matches!(ot.inner(), Ty::Null | Ty::Undef | Ty::Never) {
-                    return Ok(self.tagged_eq(
-                        (tv, tt),
-                        (ov, ot, or_),
-                        op == BinOp::Eq,
-                        (ty, repr),
-                    ));
-                }
+            if let Some(((tv, tt), (ov, ot, or_))) = pair
+                && !matches!(ot.inner(), Ty::Null | Ty::Undef | Ty::Never)
+            {
+                return Ok(self.tagged_eq(
+                    (tv, tt),
+                    (ov, ot, or_),
+                    op == BinOp::Eq,
+                    (ty, repr),
+                ));
             }
             // Two tagged values. Comparing the words asks where each widening
             // put its value rather than what it put there, and two of the five
@@ -2157,15 +2157,15 @@ impl<'a> Builder<'a> {
                 (false, true) => Some(((r.clone(), rt.clone()), (l.clone(), lt.clone(), lr))),
                 _ => None,
             };
-            if let Some(((bv, bt), (ov, ot, or_))) = pair {
-                if !matches!(ot.inner(), Ty::Null | Ty::Undef | Ty::Never) {
-                    return Ok(self.boxed_opt_eq(
-                        (bv, bt),
-                        (ov, ot, or_),
-                        op == BinOp::Eq,
-                        (ty, repr),
-                    ));
-                }
+            if let Some(((bv, bt), (ov, ot, or_))) = pair
+                && !matches!(ot.inner(), Ty::Null | Ty::Undef | Ty::Never)
+            {
+                return Ok(self.boxed_opt_eq(
+                    (bv, bt),
+                    (ov, ot, or_),
+                    op == BinOp::Eq,
+                    (ty, repr),
+                ));
             }
         }
 
@@ -2410,28 +2410,28 @@ impl<'a> Builder<'a> {
                 // Removing it is the whole point of `delete`, and clearing the
                 // bit is what makes `Object.keys` and the printer agree with
                 // node about a property that is gone rather than empty.
-                if let Place::Field { base, index, owner } = &cleared {
-                    if let Some(at) = self.presence_of(owner) {
-                        let bits = self.into_temp(
-                            RValue::Load(Place::Field {
-                                base: *base,
-                                index: at,
-                                owner: owner.clone(),
-                            }),
-                            Ty::Num,
-                            Repr::Int,
-                        );
-                        let mask = !(1i64 << index);
-                        let gone = self.into_temp(
-                            RValue::Binary(BinOp::BitAnd, bits, Operand::Const(Const::Int(mask))),
-                            Ty::Num,
-                            Repr::Int,
-                        );
-                        self.emit(StmtKind::Assign(
-                            Place::Field { base: *base, index: at, owner: owner.clone() },
-                            RValue::Use(gone),
-                        ));
-                    }
+                if let Place::Field { base, index, owner } = &cleared
+                    && let Some(at) = self.presence_of(owner)
+                {
+                    let bits = self.into_temp(
+                        RValue::Load(Place::Field {
+                            base: *base,
+                            index: at,
+                            owner: owner.clone(),
+                        }),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    let mask = !(1i64 << index);
+                    let gone = self.into_temp(
+                        RValue::Binary(BinOp::BitAnd, bits, Operand::Const(Const::Int(mask))),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Assign(
+                        Place::Field { base: *base, index: at, owner: owner.clone() },
+                        RValue::Use(gone),
+                    ));
                 }
                 return Ok(self.convert(
                     RValue::Use(Operand::Const(Const::Bool(true))),
@@ -2582,11 +2582,11 @@ impl<'a> Builder<'a> {
             // One `TsEvent` under five surfaces, so which one a value declared
             // `Event` is, is a field on it rather than its type. This is the
             // one builtin whose `instanceof` is a call.
-            if of == Ty::Event {
-                if let Some(helper) = crate::ty::event_subtype_test(named) {
-                    let rv = self.rt_call(helper, vec![v], Ty::Bool, Repr::Int);
-                    return Ok((rv, Ty::Bool, Repr::Int));
-                }
+            if of == Ty::Event
+                && let Some(helper) = crate::ty::event_subtype_test(named)
+            {
+                let rv = self.rt_call(helper, vec![v], Ty::Bool, Repr::Int);
+                return Ok((rv, Ty::Bool, Repr::Int));
             }
             // Nothing tagged, so the declared type settles it. The value is
             // still read, because the left of an `instanceof` may be a call.

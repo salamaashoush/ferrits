@@ -160,38 +160,38 @@ fn bind_all<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand) -> R<()> {
     // whatever is left by position, so the two halves are bound in that order
     // and the second half is numbered over the parameters sqlite gives no name
     // to rather than over 1..n.
-    if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
-        if let Expression::ObjectExpression(o) = e.without_parentheses() {
-            first = 1;
-            for p in &o.properties {
-                let ObjectPropertyKind::ObjectProperty(p) = p else {
-                    return err(
-                        b.file,
-                        cx.span,
-                        format!("`{}`'s named parameters take no spread", cx.name()),
-                    );
-                };
-                let Some(name) = p.key.static_name() else {
-                    return err(
-                        b.file,
-                        cx.span,
-                        format!(
-                            "a named parameter of `{}` has to be written out; a \
-                             computed key is a name this compiler cannot read",
-                            cx.name()
-                        ),
-                    );
-                };
-                let name = b.intern(name.as_ref());
-                let rv = b.rt_call(
-                    "ts_sqlite_bind_index",
-                    vec![stmt.clone(), Operand::Const(Const::Str(name))],
-                    Ty::Num,
-                    Repr::F64,
+    if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression())
+        && let Expression::ObjectExpression(o) = e.without_parentheses()
+    {
+        first = 1;
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!("`{}`'s named parameters take no spread", cx.name()),
                 );
-                let at = b.into_temp(rv, Ty::Num, Repr::F64);
-                bind(b, cx, stmt, at, &p.value)?;
-            }
+            };
+            let Some(name) = p.key.static_name() else {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!(
+                        "a named parameter of `{}` has to be written out; a \
+                         computed key is a name this compiler cannot read",
+                        cx.name()
+                    ),
+                );
+            };
+            let name = b.intern(name.as_ref());
+            let rv = b.rt_call(
+                "ts_sqlite_bind_index",
+                vec![stmt.clone(), Operand::Const(Const::Str(name))],
+                Ty::Num,
+                Repr::F64,
+            );
+            let at = b.into_temp(rv, Ty::Num, Repr::F64);
+            bind(b, cx, stmt, at, &p.value)?;
         }
     }
     for (k, at) in (first..n).enumerate() {

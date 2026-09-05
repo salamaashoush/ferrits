@@ -100,10 +100,10 @@ pub fn result_columns(sql: &str) -> Option<Vec<String>> {
     while let Some(Tok::Space) = toks.get(i) {
         i += 1;
     }
-    if let Some(Tok::Word(w)) = toks.get(i) {
-        if w.eq_ignore_ascii_case("distinct") || w.eq_ignore_ascii_case("all") {
-            i += 1;
-        }
+    if let Some(Tok::Word(w)) = toks.get(i)
+        && (w.eq_ignore_ascii_case("distinct") || w.eq_ignore_ascii_case("all"))
+    {
+        i += 1;
     }
 
     // The select list, up to the `FROM` that ends it or the end of the
@@ -142,14 +142,13 @@ pub fn result_columns(sql: &str) -> Option<Vec<String>> {
     // Whatever follows `FROM` may still carry a compound select, and that
     // would answer the first arm's names rather than these.
     for t in &toks[i..] {
-        if let Tok::Word(w) = t {
-            if w.eq_ignore_ascii_case("union")
+        if let Tok::Word(w) = t
+            && (w.eq_ignore_ascii_case("union")
                 || w.eq_ignore_ascii_case("intersect")
-                || w.eq_ignore_ascii_case("except")
+                || w.eq_ignore_ascii_case("except"))
             {
                 return None;
             }
-        }
         if matches!(t, Tok::Semi) {
             return None;
         }
@@ -205,10 +204,10 @@ fn column_name(item: &[Tok]) -> Option<String> {
                 return quoted_or_plain(last);
             }
         }
-        if let Tok::Quoted(last) = body[body.len() - 1] {
-            if matches!(body[body.len() - 2], Tok::Word(w) if w.eq_ignore_ascii_case("as")) {
-                return Some(last.clone());
-            }
+        if let Tok::Quoted(last) = body[body.len() - 1]
+            && matches!(body[body.len() - 2], Tok::Word(w) if w.eq_ignore_ascii_case("as"))
+        {
+            return Some(last.clone());
         }
     }
     // A bare column reference: `id`, `t.id`, `main.t.id`.

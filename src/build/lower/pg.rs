@@ -964,13 +964,13 @@ fn read_field<'a>(b: &mut Builder<'a>, stmt: &Operand, at: Operand, want: &Ty) -
     // load and nothing else: no `ts_pg_col_is_null`, no `ts_pg_col_kind`, and
     // no box under the value. That is the whole of what reading the schema
     // while compiling buys a row, and it is why this branch is first.
-    if let Some((helper, ty)) = narrow.clone() {
-        if want.nullish().is_none() {
-            let repr = if ty == Ty::Bool { Repr::Int } else { Repr::F64 };
-            let rv = b.rt_call(helper, vec![stmt.clone(), at], ty.clone(), repr);
-            let (rv, _, _) = b.convert(rv, ty, repr, want, Repr::F64);
-            return Ok(b.into_temp(rv, want.clone(), Repr::F64));
-        }
+    if let Some((helper, ty)) = narrow.clone()
+        && want.nullish().is_none()
+    {
+        let repr = if ty == Ty::Bool { Repr::Int } else { Repr::F64 };
+        let rv = b.rt_call(helper, vec![stmt.clone(), at], ty.clone(), repr);
+        let (rv, _, _) = b.convert(rv, ty, repr, want, Repr::F64);
+        return Ok(b.into_temp(rv, want.clone(), Repr::F64));
     }
     let out = b.temp(want.clone(), Repr::F64);
     let join = b.fresh();

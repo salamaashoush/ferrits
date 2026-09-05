@@ -237,7 +237,7 @@ impl<'a> Builder<'a> {
                     // the same drain over the generator its iteration member
                     // answers, so `[...r]` and `for (const v of r)` reach it
                     // by one path.
-                    let gen = match st.inner() {
+                    let generator = match st.inner() {
                         Ty::Gen(_) => Some(src.clone()),
                         Ty::Class(cname) => {
                             let cname = cname.clone();
@@ -254,8 +254,8 @@ impl<'a> Builder<'a> {
                         }
                         _ => None,
                     };
-                    if let Some(gen) = gen {
-                        self.drain_generator(out, gen, &elem, elem_repr);
+                    if let Some(generator) = generator {
+                        self.drain_generator(out, generator, &elem, elem_repr);
                         continue;
                     }
                     // Spreading a string walks it by code point, which is what
@@ -393,20 +393,20 @@ impl<'a> Builder<'a> {
     /// instead of a body: there is no intermediate array, because the only
     /// reason to build one would be to copy it into this one. A generator that
     /// never ends does not end here either, which is what it does in node.
-    fn drain_generator(&mut self, out: LocalId, gen: Operand, elem: &Ty, elem_repr: Repr) {
+    fn drain_generator(&mut self, out: LocalId, generator: Operand, elem: &Ty, elem_repr: Repr) {
         let head = self.fresh();
         let body = self.fresh();
         let end = self.fresh();
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let call = self.rt_call("ts_gen_next", vec![gen.clone()], Ty::Bool, Repr::Int);
+        let call = self.rt_call("ts_gen_next", vec![generator.clone()], Ty::Bool, Repr::Int);
         let got = self.into_temp(call, Ty::Bool, Repr::Int);
         self.terminate(Term::If { cond: got, then: body, else_: end });
 
         self.start(body);
         let bits =
-            self.into_temp(self.rt_call_args("ts_gen_value", vec![gen]), Ty::Num, Repr::Int);
+            self.into_temp(self.rt_call_args("ts_gen_value", vec![generator]), Ty::Num, Repr::Int);
         self.used_rt.insert("ts_gen_value");
         let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
         let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, elem, elem_repr);
@@ -518,15 +518,14 @@ impl<'a> Builder<'a> {
     /// descended into: `1 + 2 + "x"` adds before it concatenates, and the
     /// checker's type for the inner node is what says so.
     pub(in crate::build) fn concat_leaves(&mut self, e: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
-        if let Expression::BinaryExpression(b) = e {
-            if b.operator == BinaryOperator::Addition
+        if let Expression::BinaryExpression(b) = e
+            && b.operator == BinaryOperator::Addition
                 && self.node_ty(node_id_of_binary(b)) == Ty::Str
             {
                 self.concat_leaves(&b.left, out);
                 self.concat_leaves(&b.right, out);
                 return;
             }
-        }
         out.push(e);
     }
 

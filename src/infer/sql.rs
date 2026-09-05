@@ -183,7 +183,8 @@ impl<'a> Infer<'a> {
                     if found.escaped.contains(sym) || path.as_deref() != Some(":memory:") {
                         continue;
                     }
-                    if let Some(s) = sqlcheck::Session::open() {
+                    let session = sqlcheck::Session::open();
+                    if let Some(s) = session {
                         dbs.insert(*sym, s);
                     }
                 }
@@ -398,61 +399,58 @@ impl<'a> SqlWalk<'_, 'a> {
 
 impl<'a> Visit<'a> for SqlWalk<'_, 'a> {
     fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
-        if let (Some(init), BindingPattern::BindingIdentifier(name)) = (&d.init, &d.id) {
-            if let Expression::NewExpression(n) = init.without_parentheses() {
-                if new_database(n) {
-                    if let Some(s) = name.symbol_id.get() {
-                        let s = SymbolId::from_usize(s.index() + self.base);
-                        let path = n
-                            .arguments
-                            .first()
-                            .and_then(|a| a.as_expression())
-                            .and_then(|e| written_sql(e))
-                            .map(|(text, _)| text);
-                        // A name declared twice is one binding this pass can
-                        // no longer speak for, so the second one takes it out
-                        // rather than replacing the first.
-                        if self.out.opened.insert(s, path).is_some() {
-                            self.out.escaped.insert(s);
-                        }
-                    }
-                }
+        if let (Some(init), BindingPattern::BindingIdentifier(name)) = (&d.init, &d.id)
+            && let Expression::NewExpression(n) = init.without_parentheses()
+            && new_database(n)
+            && let Some(s) = name.symbol_id.get()
+        {
+            let s = SymbolId::from_usize(s.index() + self.base);
+            let path = n
+                .arguments
+                .first()
+                .and_then(|a| a.as_expression())
+                .and_then(|e| written_sql(e))
+                .map(|(text, _)| text);
+            // A name declared twice is one binding this pass can
+            // no longer speak for, so the second one takes it out
+            // rather than replacing the first.
+            if self.out.opened.insert(s, path).is_some() {
+                self.out.escaped.insert(s);
             }
         }
         walk::walk_variable_declarator(self, d);
     }
 
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
-        if let Expression::StaticMemberExpression(m) = &c.callee {
-            if let Expression::Identifier(o) = m.object.without_parentheses() {
-                if let Some(db) = self.sym(o) {
-                    let member = m.property.name.as_str();
-                    let arg = c.arguments.first().and_then(|a| a.as_expression());
-                    let written = arg.and_then(|e| written_sql(e));
-                    self.out.calls.push(DbCall {
-                        db,
-                        member: member.to_string(),
-                        file: self.file,
-                        text: written.as_ref().map(|(t, _)| t.clone()),
-                        at: written.map_or(c.span, |(_, s)| s),
-                        call: c.span,
-                    });
-                    // What this pass cannot read, it refuses to speak for. A
-                    // schema built somewhere it cannot see is a table missing
-                    // from the one here, and a missing table is an error about
-                    // a program that runs.
-                    if matches!(member, "exec" | "function" | "aggregate")
-                        && arg.is_none_or(|e| written_sql(e).is_none())
-                    {
-                        self.out.escaped.insert(db);
-                    }
-                    // The database becomes whatever the bytes hold, and an
-                    // extension may bring functions and tables of its own.
-                    // Neither is answered by a schema file.
-                    if matches!(member, "deserialize" | "loadExtension") {
-                        self.out.replaced.insert(db);
-                    }
-                }
+        if let Expression::StaticMemberExpression(m) = &c.callee
+            && let Expression::Identifier(o) = m.object.without_parentheses()
+            && let Some(db) = self.sym(o)
+        {
+            let member = m.property.name.as_str();
+            let arg = c.arguments.first().and_then(|a| a.as_expression());
+            let written = arg.and_then(|e| written_sql(e));
+            self.out.calls.push(DbCall {
+                db,
+                member: member.to_string(),
+                file: self.file,
+                text: written.as_ref().map(|(t, _)| t.clone()),
+                at: written.map_or(c.span, |(_, s)| s),
+                call: c.span,
+            });
+            // What this pass cannot read, it refuses to speak for. A
+            // schema built somewhere it cannot see is a table missing
+            // from the one here, and a missing table is an error about
+            // a program that runs.
+            if matches!(member, "exec" | "function" | "aggregate")
+                && arg.is_none_or(|e| written_sql(e).is_none())
+            {
+                self.out.escaped.insert(db);
+            }
+            // The database becomes whatever the bytes hold, and an
+            // extension may bring functions and tables of its own.
+            // Neither is answered by a schema file.
+            if matches!(member, "deserialize" | "loadExtension") {
+                self.out.replaced.insert(db);
             }
         }
         walk::walk_call_expression(self, c);

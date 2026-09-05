@@ -10,10 +10,10 @@ impl<'a> Infer<'a> {
         for stmt in tops.iter().filter_map(|t| t.as_stmt()) {
             if let Statement::VariableDeclaration(d) = stmt {
                 for decl in &d.declarations {
-                    if let BindingPattern::BindingIdentifier(id) = &decl.id {
-                        if let Some(s) = self.binding_sym(id) {
-                            self.a.is_global.insert(s);
-                        }
+                    if let BindingPattern::BindingIdentifier(id) = &decl.id
+                        && let Some(s) = self.binding_sym(id)
+                    {
+                        self.a.is_global.insert(s);
                     }
                 }
             }
@@ -399,29 +399,29 @@ impl<'a> Infer<'a> {
         // instantiations of one class to walk and the leak crossed them.
         let outer = std::mem::take(&mut self.narrowed);
         for el in &class.body.body {
-            if let ClassElement::PropertyDefinition(p) = el {
-                if let Some(v) = &p.value {
-                    let name = field_name(&p.key);
-                    // A static initialiser runs with the class as `this`, not
-                    // an instance, so nothing here binds one.
-                    if p.r#static {
-                        let want = name
-                            .and_then(|n| self.a.static_field(&cname, &n))
-                            .map(|(_, f)| f.ty);
-                        let got = self.tc_expr(v, want.as_ref());
-                        if let Some(w) = want {
-                            self.check(v.span(), &got, &w);
-                        }
-                        continue;
-                    }
-                    let want =
-                        name.and_then(|n| self.a.classes[&cname].field(&n).map(|(_, f)| f.ty.clone()));
-                    self.this_sym.push(Ty::Class(cname.clone()));
+            if let ClassElement::PropertyDefinition(p) = el
+                && let Some(v) = &p.value
+            {
+                let name = field_name(&p.key);
+                // A static initialiser runs with the class as `this`, not
+                // an instance, so nothing here binds one.
+                if p.r#static {
+                    let want = name
+                        .and_then(|n| self.a.static_field(&cname, &n))
+                        .map(|(_, f)| f.ty);
                     let got = self.tc_expr(v, want.as_ref());
-                    self.this_sym.pop();
                     if let Some(w) = want {
                         self.check(v.span(), &got, &w);
                     }
+                    continue;
+                }
+                let want =
+                    name.and_then(|n| self.a.classes[&cname].field(&n).map(|(_, f)| f.ty.clone()));
+                self.this_sym.push(Ty::Class(cname.clone()));
+                let got = self.tc_expr(v, want.as_ref());
+                self.this_sym.pop();
+                if let Some(w) = want {
+                    self.check(v.span(), &got, &w);
                 }
             }
         }
@@ -960,11 +960,11 @@ impl<'a> Infer<'a> {
             // with a type parameter is a layout per instantiation, and both
             // carry the name it was declared with. Saying which field
             // disagrees is the only part of that a reader can act on.
-            if w == g {
-                if let Some(why) = self.first_disagreement(got, want) {
-                    self.err(span, format!("expected `{w}`, found another `{g}`: {why}"));
-                    return;
-                }
+            if w == g
+                && let Some(why) = self.first_disagreement(got, want)
+            {
+                self.err(span, format!("expected `{w}`, found another `{g}`: {why}"));
+                return;
             }
             self.err(span, format!("expected `{w}`, found `{g}`"));
         }
@@ -1335,8 +1335,8 @@ impl<'a> Infer<'a> {
                 // binding and drop the disposal, which is the failure the
                 // refusal exists to stop; the same loop with the declaration
                 // moved into the body is built.
-                if let ForStatementLeft::VariableDeclaration(d) = &s.left {
-                    if matches!(
+                if let ForStatementLeft::VariableDeclaration(d) = &s.left
+                    && matches!(
                         d.kind,
                         VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing
                     ) {
@@ -1348,7 +1348,6 @@ impl<'a> Infer<'a> {
                              scope said out loud",
                         );
                     }
-                }
                 let arr = self.tc_expr(&s.right, None);
                 // Iterating one of these walks a null pointer, and the match
                 // below reads through `inner()`, so without this a nullable
@@ -2035,15 +2034,14 @@ impl<'a> Infer<'a> {
                 // were written. Only a `const`: a name that can be reassigned
                 // is not one construction. Where it is not one, nothing is
                 // recorded and the member says so rather than the binding.
-                if decl.kind == VariableDeclarationKind::Const {
-                    if let Some(at) = d
+                if decl.kind == VariableDeclarationKind::Const
+                    && let Some(at) = d
                         .init
                         .as_ref()
                         .and_then(|e| self.a.intl_at.get(&e.node_id()).copied())
                     {
                         self.a.intl_of.insert(s, at);
                     }
-                }
                 // A pattern has no runtime value, so a name bound to one is
                 // the pattern rather than something holding it. Only a `const`:
                 // a name that can be reassigned is not one pattern.

@@ -176,10 +176,10 @@ pub fn custom<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // call is compiled, which is why a spread into an arbitrary call is still
     // refused; these two reduce, so there is somewhere to put the elements one
     // at a time.
-    if let [Argument::SpreadElement(sp)] = cx.call.arguments.as_slice() {
-        if matches!(cx.name(), "min" | "max") {
-            return spread_fold(b, cx.name(), &sp.argument, &cx.ty, cx.repr, cx.span);
-        }
+    if let [Argument::SpreadElement(sp)] = cx.call.arguments.as_slice()
+        && matches!(cx.name(), "min" | "max")
+    {
+        return spread_fold(b, cx.name(), &sp.argument, &cx.ty, cx.repr, cx.span);
     }
     let sig = cx.member.sig(&Ty::Void);
     let last = sig.params.last().cloned().unwrap_or(Ty::Num);

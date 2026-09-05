@@ -101,10 +101,10 @@ struct Mentions<'x, 'a> {
 
 impl<'a> Visit<'a> for Mentions<'_, 'a> {
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-        if let Some(rid) = it.reference_id.get() {
-            if let Some(s) = self.sem.scoping().get_reference(rid).symbol_id() {
-                self.out.push(SymbolId::from_usize(s.index() + self.base));
-            }
+        if let Some(rid) = it.reference_id.get()
+            && let Some(s) = self.sem.scoping().get_reference(rid).symbol_id()
+        {
+            self.out.push(SymbolId::from_usize(s.index() + self.base));
         }
     }
     fn visit_this_expression(&mut self, _: &ThisExpression) {
@@ -817,10 +817,10 @@ impl<'a> Infer<'a> {
                             self.esc_expr(i, sc, true);
                         }
                     }
-                } else if let Some(init) = &f.init {
-                    if let Some(e) = init.as_expression() {
-                        self.esc_expr(e, sc, false);
-                    }
+                } else if let Some(init) = &f.init
+                    && let Some(e) = init.as_expression()
+                {
+                    self.esc_expr(e, sc, false);
                 }
                 if let Some(t) = &f.test {
                     self.esc_expr(t, sc, false);
@@ -865,12 +865,11 @@ impl<'a> Infer<'a> {
     fn esc_expr(&self, e: &'a Expression<'a>, sc: &mut Scan, out: bool) {
         match e {
             Expression::Identifier(id) => {
-                if out {
-                    if let Some(s) = self.sym_of(id) {
-                        if sc.cands.contains_key(&s) {
-                            sc.escaped.insert(s);
-                        }
-                    }
+                if out
+                    && let Some(s) = self.sym_of(id)
+                    && sc.cands.contains_key(&s)
+                {
+                    sc.escaped.insert(s);
                 }
             }
             Expression::StaticMemberExpression(m) => self.esc_static_member(m, sc, false),
@@ -954,10 +953,10 @@ impl<'a> Infer<'a> {
                         self.esc_expr(x, sc, true);
                     }
                 }
-                if !out && self.new_class_name(n).is_some() {
-                    if let Some(u) = &mut sc.unnamed {
-                        u.push(Site::New(e.node_id()));
-                    }
+                if !out && self.new_class_name(n).is_some()
+                    && let Some(u) = &mut sc.unnamed
+                {
+                    u.push(Site::New(e.node_id()));
                 }
             }
             Expression::ArrayExpression(a) => {
@@ -1005,10 +1004,10 @@ impl<'a> Infer<'a> {
         if out {
             return;
         }
-        if let Some(site) = self.fresh_call_site(c, sc.sums) {
-            if let Some(u) = &mut sc.unnamed {
-                u.push(site);
-            }
+        if let Some(site) = self.fresh_call_site(c, sc.sums)
+            && let Some(u) = &mut sc.unnamed
+        {
+            u.push(site);
         }
     }
 

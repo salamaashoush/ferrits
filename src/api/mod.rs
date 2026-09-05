@@ -1686,10 +1686,10 @@ pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
 /// it already does.
 pub fn surfaces_for(recv: &Ty) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = own_surfaces_of(recv).to_vec();
-    if let Some(s) = surface_of(recv) {
-        if !out.contains(&s) {
-            out.push(s);
-        }
+    if let Some(s) = surface_of(recv)
+        && !out.contains(&s)
+    {
+        out.push(s);
     }
     out
 }

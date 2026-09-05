@@ -382,8 +382,8 @@ pub fn export_string<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
     };
     let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
     let text = b.materialise(rv, t, r);
-    if let Some(e) = cx.call.arguments.get(3).and_then(|a| a.as_expression()) {
-        if !matches!(e.without_parentheses(), Expression::StringLiteral(s) if
+    if let Some(e) = cx.call.arguments.get(3).and_then(|a| a.as_expression())
+        && !matches!(e.without_parentheses(), Expression::StringLiteral(s) if
                      matches!(s.value.as_str(), "utf8" | "utf-8")) {
             return err(
                 b.file,
@@ -392,7 +392,6 @@ pub fn export_string<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
                  string in cannot be written out of one",
             );
         }
-    }
     let at = addr_of(b, &cx, 1)?;
     let len = num_arg(b, &cx, 2, 0.0)?;
     let rv = b.rt_call("ts_ffi_export_string", vec![text, at, len], Ty::Void, Repr::Int);

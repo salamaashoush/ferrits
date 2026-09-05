@@ -221,10 +221,10 @@ fn connect_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         Some(other) => return Err(format!("`connect` takes a port, and this is a `{other}`")),
         None => return Err("`connect` needs a port".into()),
     }
-    if let Some(host) = r.args().get(1) {
-        if !matches!(host.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
-            return Err(format!("`connect`'s host is a string, and this is a `{host}`"));
-        }
+    if let Some(host) = r.args().get(1)
+        && !matches!(host.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+    {
+        return Err(format!("`connect`'s host is a string, and this is a `{host}`"));
     }
     check_options(r, 2, "connect")?;
     Ok(Ty::Promise(Box::new(Ty::TlsSocket)))

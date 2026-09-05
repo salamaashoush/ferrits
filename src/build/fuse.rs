@@ -804,17 +804,17 @@ impl<'a> Builder<'a> {
         let Expression::StaticMemberExpression(m) = &c.callee else { return false };
         let prop = m.property.name.as_str();
         // `Math` and `Number` are names nothing in the program bound.
-        if let Expression::Identifier(obj) = &m.object {
-            if self.sym_of_ref(obj).is_none() {
-                return match obj.name.as_str() {
-                    // Every other `Math` entry is a function of its arguments.
-                    // `random` is the one that is not, and interleaving would
-                    // change which value each callback is handed.
-                    "Math" => prop != "random",
-                    "Number" => true,
-                    _ => false,
-                };
-            }
+        if let Expression::Identifier(obj) = &m.object
+            && self.sym_of_ref(obj).is_none()
+        {
+            return match obj.name.as_str() {
+                // Every other `Math` entry is a function of its arguments.
+                // `random` is the one that is not, and interleaving would
+                // change which value each callback is handed.
+                "Math" => prop != "random",
+                "Number" => true,
+                _ => false,
+            };
         }
         if !self.pure_expr_inner(&m.object) {
             return false;

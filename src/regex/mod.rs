@@ -293,10 +293,10 @@ impl Parser {
                     .into(),
             );
         };
-        if let Some(m) = max {
-            if m < min {
-                return Err(format!("a count of {min}..{m} can never match"));
-            }
+        if let Some(m) = max
+            && m < min
+        {
+            return Err(format!("a count of {min}..{m} can never match"));
         }
         Ok(Node::Repeat { of, min, max, greedy })
     }

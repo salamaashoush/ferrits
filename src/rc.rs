@@ -1542,10 +1542,10 @@ fn retained_locals(body: &Body, borrowing: &HashSet<LocalId>) -> HashSet<LocalId
         for st in &b.stmts {
             match &st.kind {
                 StmtKind::Assign(place, rv) => {
-                    if let (Place::Local(w), RValue::Use(_)) = (place, rv) {
-                        if borrowing.contains(w) {
-                            continue;
-                        }
+                    if let (Place::Local(w), RValue::Use(_)) = (place, rv)
+                        && borrowing.contains(w)
+                    {
+                        continue;
                     }
                     // The base of a field or an index is inspected, not kept.
                     // What is stored *into* one is.
@@ -1803,10 +1803,10 @@ fn borrowed_to_the_end(
                 {
                     return false;
                 }
-                if let (_, Some(w)) = statement_effects(other) {
-                    if w == l || w == container {
-                        return false;
-                    }
+                if let (_, Some(w)) = statement_effects(other)
+                    && (w == l || w == container)
+                {
+                    return false;
                 }
             }
         }
@@ -1931,10 +1931,10 @@ fn rewrite_block(
         // Rule 0: hand the value over where this is its last read, so the pair
         // rules 1 and 3 would have emitted around it is never written at all.
         let moved = last_read_move(body, &st.kind, &live);
-        if let Some(src) = moved {
-            if let StmtKind::Assign(_, RValue::Use(o)) = &mut st.kind {
-                *o = Operand::Move(Place::Local(src));
-            }
+        if let Some(src) = moved
+            && let StmtKind::Assign(_, RValue::Use(o)) = &mut st.kind
+        {
+            *o = Operand::Move(Place::Local(src));
         }
         let (reads, writes) = statement_effects(&st.kind);
         let reads = through_borrows(body, reads);
@@ -1979,10 +1979,10 @@ fn rewrite_block(
         }
 
         let mut replaced: Option<(LocalId, RValue)> = None;
-        if let (Some(w), StmtKind::Assign(Place::Local(_), rv)) = (writes, &st.kind) {
-            if counted(body, w) {
-                replaced = Some((w, rv.clone()));
-            }
+        if let (Some(w), StmtKind::Assign(Place::Local(_), rv)) = (writes, &st.kind)
+            && counted(body, w)
+        {
+            replaced = Some((w, rv.clone()));
         }
 
         if let Some(w) = writes {
@@ -2024,27 +2024,26 @@ fn rewrite_block(
                         | Place::Global(_) => true,
                         Place::Local(_) => false,
                     };
-                    if container && !produces_owned(rv) && hands_over.is_none() {
-                        if let Some(o) = stored_operand(rv) {
-                            if counted_operand(body, &o) {
-                                retained.push(Stmt::new(StmtKind::Dup(o), span));
-                                report.dups += 1;
-                            }
-                        }
+                    if container && !produces_owned(rv) && hands_over.is_none()
+                        && let Some(o) = stored_operand(rv)
+                        && counted_operand(body, &o)
+                    {
+                        retained.push(Stmt::new(StmtKind::Dup(o), span));
+                        report.dups += 1;
                     }
                     // The other half of rule 2: whatever the slot held is not
                     // held by anything else once this store lands.
-                    if container {
-                        if let Some((ty, cell)) = slots.overwritten(body, place) {
-                            let old = body.new_temp(ty, Repr::F64);
-                            body.locals[old as usize].cell = cell;
-                            body.locals[old as usize].boxed = cell;
-                            // Read directly, not counted: this borrows the
-                            // slot's value for exactly as long as it takes to
-                            // release it, and counting it would cancel out.
-                            body.locals[old as usize].borrowed = true;
-                            replaces = Some((old, cell));
-                        }
+                    if container
+                        && let Some((ty, cell)) = slots.overwritten(body, place)
+                    {
+                        let old = body.new_temp(ty, Repr::F64);
+                        body.locals[old as usize].cell = cell;
+                        body.locals[old as usize].boxed = cell;
+                        // Read directly, not counted: this borrows the
+                        // slot's value for exactly as long as it takes to
+                        // release it, and counting it would cancel out.
+                        body.locals[old as usize].borrowed = true;
+                        replaces = Some((old, cell));
                     }
                 }
                 let read_old = replaces.map(|(old, _)| {
@@ -2779,10 +2778,10 @@ fn frozen_containers<'a>(
             },
             _ => false,
         });
-        if let Some(g) = names.filter(|_| ok) {
-            if slots.frozen_global(g) {
-                out.insert(l, g);
-            }
+        if let Some(g) = names.filter(|_| ok)
+            && slots.frozen_global(g)
+        {
+            out.insert(l, g);
         }
     }
     if out.is_empty() {

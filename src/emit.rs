@@ -625,10 +625,10 @@ impl<'a> Emitter<'a> {
         // start function can trap there, so the entry body inherits it. An
         // addon's registration is the same: it runs there and it throws when
         // the file has no Node-API entry point.
-        if !seeds.is_empty() {
-            if let Some(entry) = bodies.iter().find(|b| b.is_entry) {
-                seeds.insert(entry.name.trim_start_matches('@').to_string());
-            }
+        if !seeds.is_empty()
+            && let Some(entry) = bodies.iter().find(|b| b.is_entry)
+        {
+            seeds.insert(entry.name.trim_start_matches('@').to_string());
         }
         // The implementations a vtable slot can reach, for the fixpoint. A
         // borrow of `self.a` rather than of `self`, so the closure and the
@@ -1052,16 +1052,16 @@ impl<'a> Emitter<'a> {
             // where a program registers a closure sqlite will call: sqlite
             // calls it, so a cell has to be built where there is no emitted
             // code to build one. Everywhere else they are emitted at the call.
-            if self.builds_sql_cell {
-                if let Some(cell) = self.sql_cell_ty() {
-                    self.rt_used("ts_sqlite_set_cell_layout");
-                    let ops = self.elem_ops_symbol(&cell);
-                    let tags = self.sql_cell_tags();
-                    let _ = writeln!(
-                        entry,
-                        "  call void @ts_sqlite_set_cell_layout(ptr {tags}, ptr {ops})"
-                    );
-                }
+            if self.builds_sql_cell
+                && let Some(cell) = self.sql_cell_ty()
+            {
+                self.rt_used("ts_sqlite_set_cell_layout");
+                let ops = self.elem_ops_symbol(&cell);
+                let tags = self.sql_cell_tags();
+                let _ = writeln!(
+                    entry,
+                    "  call void @ts_sqlite_set_cell_layout(ptr {tags}, ptr {ops})"
+                );
             }
             if let Some((c_off, c_size, c_vt, c_ops)) = self.cancel_layout() {
                 self.rt_used("ts_set_cancel_layout");
@@ -1182,12 +1182,12 @@ impl<'a> Emitter<'a> {
             label(pad)
         ));
         let _ = writeln!(self.body, "{ok}:");
-        if let Some(d) = dest {
-            if let Some((ty, repr)) = want {
-                let w = ty.ll_repr(repr).to_string();
-                let coerced = self.coerce(&v, sig.ret, &w);
-                self.store(b, d, &coerced, &w);
-            }
+        if let Some(d) = dest
+            && let Some((ty, repr)) = want
+        {
+            let w = ty.ll_repr(repr).to_string();
+            let coerced = self.coerce(&v, sig.ret, &w);
+            self.store(b, d, &coerced, &w);
         }
         self.line(format!("br label %{}", label(ret)));
     }
@@ -1572,34 +1572,33 @@ impl<'a> Emitter<'a> {
                 self.line(format!("ret {ret_outer} {v}"));
             }
             done = true;
-        } else if let Some(m) = crate::api::method(recv.inner(), name) {
-            if let crate::api::Lower::Rt(helper, _) = m.lower {
-                if let Some(rt) = crate::rt::find(helper) {
-                    self.rt_used(helper);
-                    let mut parts = vec!["ptr %data".to_string()];
-                    for (i, (p, want)) in
-                        sig.params.iter().zip(rt.params.iter().skip(1)).enumerate()
-                    {
-                        let outer = if p.is_num() { "double" } else { p.ll() };
-                        let v = self.coerce(&format!("%p{i}"), outer, want);
-                        parts.push(format!("{want} {v}"));
-                    }
-                    if rt.ret == "void" {
-                        self.line(format!("call void @{helper}({})", parts.join(", ")));
-                    } else {
-                        let r = self.t();
-                        self.line(format!("{r} = call {} @{helper}({})", rt.ret, parts.join(", ")));
-                        if ret_outer != "void" {
-                            let v = self.coerce(&r, rt.ret, ret_outer);
-                            self.line(format!("ret {ret_outer} {v}"));
-                            done = true;
-                        }
-                    }
-                    if !done {
-                        self.line("ret void");
-                        done = true;
-                    }
+        } else if let Some(m) = crate::api::method(recv.inner(), name)
+            && let crate::api::Lower::Rt(helper, _) = m.lower
+            && let Some(rt) = crate::rt::find(helper)
+        {
+            self.rt_used(helper);
+            let mut parts = vec!["ptr %data".to_string()];
+            for (i, (p, want)) in
+                sig.params.iter().zip(rt.params.iter().skip(1)).enumerate()
+            {
+                let outer = if p.is_num() { "double" } else { p.ll() };
+                let v = self.coerce(&format!("%p{i}"), outer, want);
+                parts.push(format!("{want} {v}"));
+            }
+            if rt.ret == "void" {
+                self.line(format!("call void @{helper}({})", parts.join(", ")));
+            } else {
+                let r = self.t();
+                self.line(format!("{r} = call {} @{helper}({})", rt.ret, parts.join(", ")));
+                if ret_outer != "void" {
+                    let v = self.coerce(&r, rt.ret, ret_outer);
+                    self.line(format!("ret {ret_outer} {v}"));
+                    done = true;
                 }
+            }
+            if !done {
+                self.line("ret void");
+                done = true;
             }
         }
         if !done {
@@ -6623,13 +6622,12 @@ impl<'a> Emitter<'a> {
                 // the handler is in this same frame. `rt::CHECKED` is the
                 // pairing and `mir::fast_throw_pads` is what agreed the pad
                 // would be written in two halves for it.
-                if let (Callee::Runtime(name), Some(u)) = (func, unwind) {
-                    if self.fast_pads.contains(u) {
-                        if let Some(twin) = crate::rt::checked_twin(name) {
-                            self.checked_call(b, twin, args, dest, *ret, *u, want);
-                            return;
-                        }
-                    }
+                if let (Callee::Runtime(name), Some(u)) = (func, unwind)
+                    && self.fast_pads.contains(u)
+                    && let Some(twin) = crate::rt::checked_twin(name)
+                {
+                    self.checked_call(b, twin, args, dest, *ret, *u, want);
+                    return;
                 }
                 if let Some(u) = unwind {
                     let cont = self.cont_label();
@@ -6642,12 +6640,12 @@ impl<'a> Emitter<'a> {
                 // IR that names a landing pad from a completely unrelated
                 // place. Cheap to check and a miscompile to miss.
                 assert!(self.invoke.is_none(), "an unwind edge went unused");
-                if let Some(d) = dest {
-                    if ll != "void" {
-                        let w = self.place_ll(b, d);
-                        let v = self.coerce(&v, &ll, &w);
-                        self.store(b, d, &v, &w);
-                    }
+                if let Some(d) = dest
+                    && ll != "void"
+                {
+                    let w = self.place_ll(b, d);
+                    let v = self.coerce(&v, &ll, &w);
+                    self.store(b, d, &v, &w);
                 }
                 self.line(format!("br label %{}", label(*ret)));
             }

@@ -439,35 +439,34 @@ impl<'a> Builder<'a> {
         // `x[Symbol.iterator]()`. The checker resolved it to the member the
         // name stands for; this reaches that member the way any other method
         // call does, so there is no second dispatch for it.
-        if let Expression::ComputedMemberExpression(m) = &c.callee {
-            if let Expression::StaticMemberExpression(k) = &m.expression {
-                if let Some(name) = crate::infer::well_known_symbol(k) {
-                    let (rv, rt, rr) = self.expr(&m.object)?;
-                    let recv = self.materialise(rv, rt.clone(), rr);
-                    let Ty::Class(cls) = rt.inner().clone() else {
-                        return err(self.file, m.span, format!("`{rt}` has no `[{}]`",
-                            crate::infer::symbol_spelling(name)));
-                    };
-                    let member = crate::infer::VSlot::Method(name.to_string());
-                    let Some(sig) =
-                        self.a.classes.get(&cls).and_then(|ci| ci.methods.get(name)).cloned()
-                    else {
-                        return err(self.file, m.span, format!("`{cls}` has no `[{}]`",
-                            crate::infer::symbol_spelling(name)));
-                    };
-                    let mut args = vec![recv.clone()];
-                    args.extend(self.args_for(c, &sig)?);
-                    self.pad_and_count(&mut args, &sig, c.arguments.len());
-                    let func = match self.virtual_slot(&cls, &member) {
-                        Some(slot) => Callee::Virtual { recv, class: cls.clone(), slot },
-                        None => Callee::Static(
-                            self.exact_impl(&cls, &member).unwrap_or_else(|| sig.ll_name.clone()),
-                        ),
-                    };
-                    let rv = self.call_with(func, args, ty.clone(), repr);
-                    return Ok((rv, ty, repr));
-                }
-            }
+        if let Expression::ComputedMemberExpression(m) = &c.callee
+            && let Expression::StaticMemberExpression(k) = &m.expression
+            && let Some(name) = crate::infer::well_known_symbol(k)
+        {
+            let (rv, rt, rr) = self.expr(&m.object)?;
+            let recv = self.materialise(rv, rt.clone(), rr);
+            let Ty::Class(cls) = rt.inner().clone() else {
+                return err(self.file, m.span, format!("`{rt}` has no `[{}]`",
+                    crate::infer::symbol_spelling(name)));
+            };
+            let member = crate::infer::VSlot::Method(name.to_string());
+            let Some(sig) =
+                self.a.classes.get(&cls).and_then(|ci| ci.methods.get(name)).cloned()
+            else {
+                return err(self.file, m.span, format!("`{cls}` has no `[{}]`",
+                    crate::infer::symbol_spelling(name)));
+            };
+            let mut args = vec![recv.clone()];
+            args.extend(self.args_for(c, &sig)?);
+            self.pad_and_count(&mut args, &sig, c.arguments.len());
+            let func = match self.virtual_slot(&cls, &member) {
+                Some(slot) => Callee::Virtual { recv, class: cls.clone(), slot },
+                None => Callee::Static(
+                    self.exact_impl(&cls, &member).unwrap_or_else(|| sig.ll_name.clone()),
+                ),
+            };
+            let rv = self.call_with(func, args, ty.clone(), repr);
+            return Ok((rv, ty, repr));
         }
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let prop = m.property.name.as_str().to_string();
@@ -498,10 +497,10 @@ impl<'a> Builder<'a> {
             // a branch of its own, so a nested member's lowering is whatever
             // its line says. This used to answer `util_type_is` for every
             // nested surface there was, so `path.posix.join` was `false`.
-            if matches!(&m.object, Expression::StaticMemberExpression(_)) {
-                if let Some(nested) = self.namespace_of(&m.object) {
-                    return self.module_call(Dep::Builtin(nested), &prop, c, ty, repr);
-                }
+            if matches!(&m.object, Expression::StaticMemberExpression(_))
+                && let Some(nested) = self.namespace_of(&m.object)
+            {
+                return self.module_call(Dep::Builtin(nested), &prop, c, ty, repr);
             }
             if let Some(module) = self.module_of(&m.object) {
                 return self.module_call(module, &prop, c, ty, repr);
@@ -510,10 +509,10 @@ impl<'a> Builder<'a> {
                 // A generic static is one body per set of type arguments, so
                 // the member has no signature of its own and which body this
                 // call reaches is what checking settled.
-                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())) {
-                    if let Some(sig) = self.a.fns.get(key).cloned() {
-                        return self.call_free(&sig, c, ty, repr);
-                    }
+                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id()))
+                    && let Some(sig) = self.a.fns.get(key).cloned()
+                {
+                    return self.call_free(&sig, c, ty, repr);
                 }
                 let Some(sig) = self.a.static_method(&cls, &prop) else {
                     // The other half of the same fall-through `infer` takes: a
@@ -906,15 +905,15 @@ impl<'a> Builder<'a> {
             if sym.is_none() && id.name.as_str() == "taskGroup" {
                 return self.task_group(c, ty, repr);
             }
-            if sym.is_none() {
-                if let Some(v) = self.global_fn(id.name.as_str(), c, ty.clone(), repr)? {
-                    return Ok(v);
-                }
+            if sym.is_none()
+                && let Some(v) = self.global_fn(id.name.as_str(), c, ty.clone(), repr)?
+            {
+                return Ok(v);
             }
-            if let Some((module, member)) = sym.and_then(|s| self.a.imports.get(&s)).cloned() {
-                if let Some(m) = crate::api::resolved(&module) {
-                    return self.module_call(Dep::Builtin(m), &member, c, ty, repr);
-                }
+            if let Some((module, member)) = sym.and_then(|s| self.a.imports.get(&s)).cloned()
+                && let Some(m) = crate::api::resolved(&module)
+            {
+                return self.module_call(Dep::Builtin(m), &member, c, ty, repr);
             }
             // A local of function type shadows a declaration of the same name,
             // and is called through its closure rather than directly.
@@ -959,10 +958,10 @@ impl<'a> Builder<'a> {
                 // arguments, and which one is what inference worked out. It is
                 // read here rather than worked out again, so the two cannot
                 // disagree about which body the call goes to.
-                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())) {
-                    if let Some(sig) = self.a.fns.get(key).cloned() {
-                        return self.call_free(&sig, c, ty, repr);
-                    }
+                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id()))
+                    && let Some(sig) = self.a.fns.get(key).cloned()
+                {
+                    return self.call_free(&sig, c, ty, repr);
                 }
                 if let Some(sig) = self.fn_sig(id.name.as_str()).cloned() {
                     return self.call_free(&sig, c, ty, repr);
@@ -1931,11 +1930,11 @@ impl<'a> Builder<'a> {
                     }
                 }
                 crate::api::Arg::RecvLen | crate::api::Arg::AtOrLen(_) => {
-                    if let crate::api::Arg::AtOrLen(i) = a {
-                        if let Some(o) = supplied.get(*i) {
-                            out.push(o.clone());
-                            continue;
-                        }
+                    if let crate::api::Arg::AtOrLen(i) = a
+                        && let Some(o) = supplied.get(*i)
+                    {
+                        out.push(o.clone());
+                        continue;
                     }
                     let Some(o) = recv else {
                         return err(self.file, span, format!("`{}.{}` has no receiver", what.0, what.1));
@@ -2505,10 +2504,10 @@ impl<'a> Builder<'a> {
             let shadowed = self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
             // And the same exception: a global whose surface is a `lib/`
             // module is that module, whatever the table still names under it.
-            if !shadowed && self.namespace_file(id).is_none() {
-                if let Some(ns) = crate::api::namespace_root(id.name.as_str()) {
-                    return Some(ns);
-                }
+            if !shadowed && self.namespace_file(id).is_none()
+                && let Some(ns) = crate::api::namespace_root(id.name.as_str())
+            {
+                return Some(ns);
             }
         }
         let Expression::StaticMemberExpression(m) = e else { return None };

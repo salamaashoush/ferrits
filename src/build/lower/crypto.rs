@@ -329,17 +329,17 @@ pub fn key_export<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
         // else stopped there and this cannot be reached with one.
         _ => return err(b.file, cx.span, "`export` needs `format: \"pem\"` or `format: \"der\"`"),
     };
-    if let Some(kind) = opts.and_then(|o| crate::infer::written_prop(o, "type")) {
-        if !matches!(kind.as_str(), "spki" | "pkcs8") {
-            return err(
-                b.file,
-                cx.span,
-                format!(
-                    "`export` writes a public key as `spki` and a private one as `pkcs8`, \
-                     not `{kind}`: the older encodings are per algorithm and this is not"
-                ),
-            );
-        }
+    if let Some(kind) = opts.and_then(|o| crate::infer::written_prop(o, "type"))
+        && !matches!(kind.as_str(), "spki" | "pkcs8")
+    {
+        return err(
+            b.file,
+            cx.span,
+            format!(
+                "`export` writes a public key as `spki` and a private one as `pkcs8`, \
+                 not `{kind}`: the older encodings are per algorithm and this is not"
+            ),
+        );
     }
     let rv = b.rt_call(helper, vec![recv], cx.ty.clone(), cx.repr);
     Ok((rv, cx.ty.clone(), cx.repr))

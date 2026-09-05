@@ -53,10 +53,10 @@ impl<'a> Builder<'a> {
                     // `o.m?.()` puts the link on the property rather than on
                     // the object in front of it, so what is tested is the
                     // function the field holds and not `o`.
-                    if call.optional {
-                        if let Some(r) = self.optional_field_call(&base, m, call, bail)? {
-                            return Ok(r);
-                        }
+                    if call.optional
+                        && let Some(r) = self.optional_field_call(&base, m, call, bail)?
+                    {
+                        return Ok(r);
                     }
                     let node = call.node_id();
                     let ty = self.node_ty(node);
@@ -331,40 +331,37 @@ impl<'a> Builder<'a> {
                 Some(s) => self.a.ns_imports.get(&s).cloned(),
                 None => Some(obj.name.as_str().to_string()),
             };
-            if let Some(g) = global {
-                if crate::api::property(&g, prop).is_some() {
-                    if let Some(surface) = crate::api::surface_name(&g) {
-                        return self.module_property(Dep::Builtin(surface), prop, m.span);
-                    }
-                }
+            if let Some(g) = global
+                && crate::api::property(&g, prop).is_some()
+                && let Some(surface) = crate::api::surface_name(&g)
+            {
+                return self.module_property(Dep::Builtin(surface), prop, m.span);
             }
         }
         // Math.PI and friends are constants read as properties, not calls.
-        if let Expression::Identifier(obj) = &m.object {
-            if self.sym_of_ref(obj).is_none() {
-                if let Some(k) = numeric_constant(obj.name.as_str(), prop) {
-                    let node = m.node_id();
-                    let repr = self.node_repr(node);
-                    let c = if repr == Repr::Int && k.fract() == 0.0 {
-                        Const::Int(k as i64)
-                    } else {
-                        Const::F64(k.to_bits())
-                    };
-                    return Ok((RValue::Use(Operand::Const(c)), Ty::Num, repr));
-                }
-            }
+        if let Expression::Identifier(obj) = &m.object
+            && self.sym_of_ref(obj).is_none()
+            && let Some(k) = numeric_constant(obj.name.as_str(), prop)
+        {
+            let node = m.node_id();
+            let repr = self.node_repr(node);
+            let c = if repr == Repr::Int && k.fract() == 0.0 {
+                Const::Int(k as i64)
+            } else {
+                Const::F64(k.to_bits())
+            };
+            return Ok((RValue::Use(Operand::Const(c)), Ty::Num, repr));
         }
         // A pattern's own accessors, which are decided where it is written
         // and so are constants. Reading one through the table instead would
         // call `ts_regexp_source` on the receiver a compiled pattern has,
         // which is `undefined`: there is no object under a pattern, and not
         // building one is what a pattern is for.
-        if self.node_ty(m.object.node_id()).inner() == &Ty::Regex {
-            if let Some(i) = self.regex_at(&m.object) {
-                if let Some(out) = self.regex_prop(i, prop) {
-                    return Ok(out);
-                }
-            }
+        if self.node_ty(m.object.node_id()).inner() == &Ty::Regex
+            && let Some(i) = self.regex_at(&m.object)
+            && let Some(out) = self.regex_prop(i, prop)
+        {
+            return Ok(out);
         }
         let (orv, ot, or_) = self.expr(&m.object)?;
         let o = self.materialise(orv, ot.clone(), or_);

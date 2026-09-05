@@ -154,29 +154,29 @@ impl<'a> Builder<'a> {
     /// The same question where the absence is the answer: a node nothing
     /// typed is not a node that turned out to be `void`.
     pub(in crate::build) fn node_ty_opt(&self, id: NodeId) -> Option<Ty> {
-        if self.scope != 0 {
-            if let Some(t) = self.a.scoped_ty.get(&(self.scope, id)) {
-                return Some(t.clone());
-            }
+        if self.scope != 0
+            && let Some(t) = self.a.scoped_ty.get(&(self.scope, id))
+        {
+            return Some(t.clone());
         }
         self.a.ty.get(&id).cloned()
     }
 
     /// The field a computed index names, where checking settled which one.
     pub(in crate::build) fn index_key(&self, id: NodeId) -> Option<String> {
-        if self.scope != 0 {
-            if let Some(k) = self.a.scoped_index_key.get(&(self.scope, id)) {
-                return Some(k.clone());
-            }
+        if self.scope != 0
+            && let Some(k) = self.a.scoped_index_key.get(&(self.scope, id))
+        {
+            return Some(k.clone());
         }
         self.a.index_key.get(&id).cloned()
     }
 
     pub(in crate::build) fn node_repr_opt(&self, id: NodeId) -> Option<Repr> {
-        if self.scope != 0 {
-            if let Some(r) = self.a.scoped_repr.get(&(self.scope, id)) {
-                return Some(*r);
-            }
+        if self.scope != 0
+            && let Some(r) = self.a.scoped_repr.get(&(self.scope, id))
+        {
+            return Some(*r);
         }
         self.a.repr.get(&id).copied()
     }
@@ -191,28 +191,28 @@ impl<'a> Builder<'a> {
     /// form and turns a benchmark that finished instantly into a hundred
     /// million float iterations.
     pub(in crate::build) fn var_repr(&self, sym: SymbolId) -> Repr {
-        if self.scope != 0 {
-            if let Some(r) = self.a.scoped_var_repr.get(&(self.scope, sym)) {
-                return *r;
-            }
+        if self.scope != 0
+            && let Some(r) = self.a.scoped_var_repr.get(&(self.scope, sym))
+        {
+            return *r;
         }
         self.a.var_repr.get(&sym).copied().unwrap_or(Repr::Int)
     }
 
     pub(in crate::build) fn var_ty(&self, sym: SymbolId) -> Ty {
-        if self.scope != 0 {
-            if let Some(t) = self.a.scoped_var_ty.get(&(self.scope, sym)) {
-                return t.clone();
-            }
+        if self.scope != 0
+            && let Some(t) = self.a.scoped_var_ty.get(&(self.scope, sym))
+        {
+            return t.clone();
         }
         self.a.var_ty.get(&sym).cloned().unwrap_or(Ty::Void)
     }
 
     pub(in crate::build) fn node_repr(&self, id: NodeId) -> Repr {
-        if self.scope != 0 {
-            if let Some(r) = self.a.scoped_repr.get(&(self.scope, id)) {
-                return *r;
-            }
+        if self.scope != 0
+            && let Some(r) = self.a.scoped_repr.get(&(self.scope, id))
+        {
+            return *r;
         }
         self.a.repr.get(&id).copied().unwrap_or(Repr::Int)
     }

@@ -449,62 +449,62 @@ impl<'a> Visit<'a> for PgWalk<'_, 'a> {
                 Expression::CallExpression(c) => self.reserved(c),
                 _ => false,
             };
-            if holds {
-                if let Some(s) = self.bound(name) {
-                    self.out.conns.insert(s);
-                }
+            if holds
+                && let Some(s) = self.bound(name)
+            {
+                self.out.conns.insert(s);
             }
         }
         walk::walk_variable_declarator(self, d);
     }
 
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
-        if let Expression::StaticMemberExpression(m) = &c.callee {
-            if let Expression::Identifier(o) = m.object.without_parentheses() {
-                let known = self.sym(o).is_some_and(|s| self.out.conns.contains(&s));
-                // `pool.begin((tx) => ...)`, whose parameter is the connection
-                // the transaction pinned: the statements in the body are as
-                // much postgres's as the ones outside it.
-                if known && m.property.name == "begin" {
-                    if let Some(p) = c.arguments.first().and_then(|a| a.as_expression()) {
-                        self.callback_param(p);
-                    }
+        if let Expression::StaticMemberExpression(m) = &c.callee
+            && let Expression::Identifier(o) = m.object.without_parentheses()
+        {
+            let known = self.sym(o).is_some_and(|s| self.out.conns.contains(&s));
+            // `pool.begin((tx) => ...)`, whose parameter is the connection
+            // the transaction pinned: the statements in the body are as
+            // much postgres's as the ones outside it.
+            if known && m.property.name == "begin"
+                && let Some(p) = c.arguments.first().and_then(|a| a.as_expression())
+            {
+                self.callback_param(p);
+            }
+            if known && matches!(m.property.name.as_str(), "exec" | "prepare") {
+                let arg = c.arguments.first().and_then(|a| a.as_expression());
+                if let Some((text, at)) = arg.and_then(written_pg) {
+                    self.out.calls.push(PgCall {
+                        file: self.file,
+                        member: m.property.name.as_str().to_string(),
+                        text,
+                        from_file: None,
+                        guarded: self.guarded > 0,
+                        at,
+                        call: c.span,
+                    });
                 }
-                if known && matches!(m.property.name.as_str(), "exec" | "prepare") {
-                    let arg = c.arguments.first().and_then(|a| a.as_expression());
-                    if let Some((text, at)) = arg.and_then(written_pg) {
-                        self.out.calls.push(PgCall {
+            }
+            // `db.file("./schema.sql")`, whose statements are the file's
+            // and are read here for the same reason the lowering reads
+            // them: a statement read while compiling is one this can check
+            // and one the binder can resolve against.
+            if known && m.property.name == "file" {
+                let arg = c.arguments.first().and_then(|a| a.as_expression());
+                if let Some((rel, at)) = arg.and_then(written_pg) {
+                    let path = self.dir.join(&rel);
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => self.out.calls.push(PgCall {
                             file: self.file,
-                            member: m.property.name.as_str().to_string(),
+                            member: "exec".to_string(),
                             text,
-                            from_file: None,
+                            from_file: Some(path),
                             guarded: self.guarded > 0,
                             at,
                             call: c.span,
-                        });
-                    }
-                }
-                // `db.file("./schema.sql")`, whose statements are the file's
-                // and are read here for the same reason the lowering reads
-                // them: a statement read while compiling is one this can check
-                // and one the binder can resolve against.
-                if known && m.property.name == "file" {
-                    let arg = c.arguments.first().and_then(|a| a.as_expression());
-                    if let Some((rel, at)) = arg.and_then(written_pg) {
-                        let path = self.dir.join(&rel);
-                        match std::fs::read_to_string(&path) {
-                            Ok(text) => self.out.calls.push(PgCall {
-                                file: self.file,
-                                member: "exec".to_string(),
-                                text,
-                                from_file: Some(path),
-                                guarded: self.guarded > 0,
-                                at,
-                                call: c.span,
-                            }),
-                            Err(e) => {
-                                self.out.missing.push((self.file, at, format!("{rel}: {e}")));
-                            }
+                        }),
+                        Err(e) => {
+                            self.out.missing.push((self.file, at, format!("{rel}: {e}")));
                         }
                     }
                 }

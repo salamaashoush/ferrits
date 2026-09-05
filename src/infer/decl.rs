@@ -139,12 +139,12 @@ impl<'a> Infer<'a> {
                 // A JSON module's whole surface is its default export, so the
                 // CommonJS spelling names that rather than a module with one
                 // property called `default`.
-                if let Dep::File(f) = dep {
-                    if self.graph.unit(f).json {
-                        let local = id.name.as_str().to_string();
-                        self.bind_import(dep, "default", &local, id, id.span);
-                        return;
-                    }
+                if let Dep::File(f) = dep
+                    && self.graph.unit(f).json
+                {
+                    let local = id.name.as_str().to_string();
+                    self.bind_import(dep, "default", &local, id, id.span);
+                    return;
                 }
                 if let Some(sym) = self.binding_sym(id) {
                     self.a.namespaces.insert(sym, dep);
@@ -374,15 +374,15 @@ impl<'a> Infer<'a> {
         if let Some(k) = &e.enumeration {
             self.a.enum_scope[file].insert(local.to_string(), k.clone());
         }
-        if let Some(m) = e.module {
-            if let Some(sym) = self.binding_sym(binding) {
-                self.a.namespaces.insert(sym, m);
-            }
+        if let Some(m) = e.module
+            && let Some(sym) = self.binding_sym(binding)
+        {
+            self.a.namespaces.insert(sym, m);
         }
-        if let Some(v) = e.var {
-            if let Some(sym) = self.binding_sym(binding) {
-                self.a.alias.insert(sym, v);
-            }
+        if let Some(v) = e.var
+            && let Some(sym) = self.binding_sym(binding)
+        {
+            self.a.alias.insert(sym, v);
         }
     }
 
@@ -576,10 +576,10 @@ impl<'a> Infer<'a> {
         for stmt in crate::loader::top_level(&unit.program.body) {
             let Some(Statement::VariableDeclaration(d)) = stmt.as_stmt() else { continue };
             for decl in &d.declarations {
-                if let BindingPattern::BindingIdentifier(id) = &decl.id {
-                    if id.name == name {
-                        return self.binding_sym(id);
-                    }
+                if let BindingPattern::BindingIdentifier(id) = &decl.id
+                    && id.name == name
+                {
+                    return self.binding_sym(id);
                 }
             }
         }
@@ -684,11 +684,11 @@ impl<'a> Infer<'a> {
         // overloads: the second argument is a string or a function and a
         // declared parameter list cannot say both. See
         // `tc_port_host_callback`.
-        if let Dep::Builtin("net") = dep {
-            if prop == "connect" || prop == "createConnection" {
-                self.tc_port_host_callback(c, span, prop);
-                return Ty::NetSocket;
-            }
+        if let Dep::Builtin("net") = dep
+            && (prop == "connect" || prop == "createConnection")
+        {
+            self.tc_port_host_callback(c, span, prop);
+            return Ty::NetSocket;
         }
         // A member whose result the receiver cannot describe answers through a
         // rule, and a module function has no receiver at all. This path read
@@ -696,20 +696,20 @@ impl<'a> Infer<'a> {
         // `os.cpus()` and `dns.lookup()` through a namespace import each
         // answered `void` where the same member called through a named import
         // answered the record.
-        if let Dep::Builtin(m) = dep {
-            if let Some(entry) = crate::api::find(m, prop) {
-                // A member the table declares and does not build, which this
-                // path never asked about: the signature alone was read, so a
-                // refusal reached through `import { x } from "node:y"` said
-                // nothing here and only the builder caught it. What a program
-                // author runs is `check`.
-                if let Some(why) = entry.lower.unbuilt(m, prop) {
-                    self.err(span, why);
-                    return (entry.ret)(&Ty::Void);
-                }
-                if let Some(t) = self.ret_rule(entry, c) {
-                    return t;
-                }
+        if let Dep::Builtin(m) = dep
+            && let Some(entry) = crate::api::find(m, prop)
+        {
+            // A member the table declares and does not build, which this
+            // path never asked about: the signature alone was read, so a
+            // refusal reached through `import { x } from "node:y"` said
+            // nothing here and only the builder caught it. What a program
+            // author runs is `check`.
+            if let Some(why) = entry.lower.unbuilt(m, prop) {
+                self.err(span, why);
+                return (entry.ret)(&Ty::Void);
+            }
+            if let Some(t) = self.ret_rule(entry, c) {
+                return t;
             }
         }
         let (params, ret, min, variadic) = match dep {
@@ -866,10 +866,10 @@ impl<'a> Infer<'a> {
             // a namespace in the table, however much of it the table still
             // names: the file is the answer and the rows under the name are
             // what the library has not reached yet.
-            if !shadowed && self.namespace_file(id).is_none() {
-                if let Some(ns) = crate::api::namespace_root(id.name.as_str()) {
-                    return Some(ns);
-                }
+            if !shadowed && self.namespace_file(id).is_none()
+                && let Some(ns) = crate::api::namespace_root(id.name.as_str())
+            {
+                return Some(ns);
             }
         }
         let Expression::StaticMemberExpression(m) = e else { return None };
@@ -2418,40 +2418,40 @@ impl<'a> Infer<'a> {
             // Only where it does name itself. A plain alias keeps rewriting
             // and keeps interning its result, so two spellings of one object
             // type stay one shape and nothing else here changes.
-            if let TSType::TSTypeLiteral(lit) = g.body {
-                if mentions_name(g.body, name) {
-                    let key: Vec<Ty> =
-                        g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
-                    let id = (g.file, name.to_string(), key);
-                    if let Some(i) = self.instantiations.get(&id) {
-                        return self.a.shape_ty(*i);
-                    }
-                    let idx = self.a.shapes.len() as u32;
-                    self.a
-                        .shapes
-                        .push(Shape { name: Some(name.to_string()), ..Default::default() });
-                    self.instantiations.insert(id.clone(), idx);
-                    self.a.shape_origin.insert(idx, (name.to_string(), id.2));
-                    let save = self.file;
-                    self.file = g.file;
-                    self.type_params.push(args);
-                    let built = match self.index_value(&lit.members) {
-                        Some(v) => Some(Ty::Dict(Box::new(v))),
-                        None => {
-                            let mut fields = self.signature_fields(&lit.members);
-                            let keys =
-                                js_key_order(fields.iter().map(|f| f.name.clone()).collect());
-                            fields.sort_by(layout_cmp);
-                            let sh = &mut self.a.shapes[idx as usize];
-                            sh.fields = fields;
-                            sh.keys = keys;
-                            None
-                        }
-                    };
-                    self.type_params.pop();
-                    self.file = save;
-                    return built.unwrap_or_else(|| self.a.shape_ty(idx));
+            if let TSType::TSTypeLiteral(lit) = g.body
+                && mentions_name(g.body, name)
+            {
+                let key: Vec<Ty> =
+                    g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+                let id = (g.file, name.to_string(), key);
+                if let Some(i) = self.instantiations.get(&id) {
+                    return self.a.shape_ty(*i);
                 }
+                let idx = self.a.shapes.len() as u32;
+                self.a
+                    .shapes
+                    .push(Shape { name: Some(name.to_string()), ..Default::default() });
+                self.instantiations.insert(id.clone(), idx);
+                self.a.shape_origin.insert(idx, (name.to_string(), id.2));
+                let save = self.file;
+                self.file = g.file;
+                self.type_params.push(args);
+                let built = match self.index_value(&lit.members) {
+                    Some(v) => Some(Ty::Dict(Box::new(v))),
+                    None => {
+                        let mut fields = self.signature_fields(&lit.members);
+                        let keys =
+                            js_key_order(fields.iter().map(|f| f.name.clone()).collect());
+                        fields.sort_by(layout_cmp);
+                        let sh = &mut self.a.shapes[idx as usize];
+                        sh.fields = fields;
+                        sh.keys = keys;
+                        None
+                    }
+                };
+                self.type_params.pop();
+                self.file = save;
+                return built.unwrap_or_else(|| self.a.shape_ty(idx));
             }
             if self.alias_depth + 1 >= ALIAS_DEPTH {
                 self.err(
@@ -3304,11 +3304,11 @@ impl<'a> Infer<'a> {
             collect(t, &mut seen);
         }
         for t in seen {
-            if let Ty::Tuple(es) = &t {
-                if !self.a.tuple_shape.contains_key(es) {
-                    let idx = self.tuple_shape(es);
-                    self.a.tuple_shape.insert(es.clone(), idx);
-                }
+            if let Ty::Tuple(es) = &t
+                && !self.a.tuple_shape.contains_key(es)
+            {
+                let idx = self.tuple_shape(es);
+                self.a.tuple_shape.insert(es.clone(), idx);
             }
         }
     }
@@ -3847,10 +3847,10 @@ impl<'a> Infer<'a> {
             // A name a global declaration script declares, which is what a
             // `/// <reference />` reaches and what a program writes without
             // importing it.
-            if let Some(Some((at, name))) = self.global_types.get(&n).cloned() {
-                if at != home {
-                    return self.type_ref(span, targs, &name, at);
-                }
+            if let Some(Some((at, name))) = self.global_types.get(&n).cloned()
+                && at != home
+            {
+                return self.type_ref(span, targs, &name, at);
             }
             // A file that only re-exports declares no type of its own, and a
             // namespace pointed at one still has to answer.
@@ -4055,11 +4055,11 @@ impl<'a> Infer<'a> {
                     // `N.M.I`, where a namespace holds a namespace, is the
                     // same name with two prefixes. Flattened whole, so the
                     // depth is the declaration's rather than this compiler's.
-                    if let Some(flat) = dotted(&r.type_name) {
-                        if self.knows_type(&flat, self.file) {
-                            let here = self.file;
-                            return self.type_ref(r.span, r.type_arguments.as_deref(), &flat, here);
-                        }
+                    if let Some(flat) = dotted(&r.type_name)
+                        && self.knows_type(&flat, self.file)
+                    {
+                        let here = self.file;
+                        return self.type_ref(r.span, r.type_arguments.as_deref(), &flat, here);
                     }
                     let TSTypeName::IdentifierReference(ns) = &q.left else {
                         self.err(r.span, "a qualified type name is one namespace deep here");
@@ -4240,23 +4240,22 @@ impl<'a> Infer<'a> {
                 // syntax rather than resolved to a type: a numeric literal
                 // type has no representation distinct from `number` here, so
                 // there is nothing for `resolve` to answer with.
-                if let Ty::Tuple(items) = obj.inner() {
-                    if let TSType::TSLiteralType(l) = &ix.index_type {
-                        if let TSLiteral::NumericLiteral(nl) = &l.literal {
-                            let i = nl.value as usize;
-                            return match items.get(i) {
-                                Some(t) => t.clone(),
-                                None => {
-                                    self.err(
-                                        ix.span,
-                                        format!("this tuple has {} members, so there is no {i}",
-                                                items.len()),
-                                    );
-                                    Ty::Error
-                                }
-                            };
+                if let Ty::Tuple(items) = obj.inner()
+                    && let TSType::TSLiteralType(l) = &ix.index_type
+                    && let TSLiteral::NumericLiteral(nl) = &l.literal
+                {
+                    let i = nl.value as usize;
+                    return match items.get(i) {
+                        Some(t) => t.clone(),
+                        None => {
+                            self.err(
+                                ix.span,
+                                format!("this tuple has {} members, so there is no {i}",
+                                        items.len()),
+                            );
+                            Ty::Error
                         }
-                    }
+                    };
                 }
                 let key = self.resolve(&ix.index_type);
                 self.indexed_access(ix.span, &obj, &key)
@@ -4779,10 +4778,10 @@ impl<'a> Infer<'a> {
         // as a number: `add(1)` over `(a: number, b: number = 10)` answered
         // `1` where node answers `11`.
         for (i, p) in params.items.iter().enumerate() {
-            if p.initializer.is_some() {
-                if let Some(t) = ps.get_mut(i) {
-                    *t = t.clone().opt_with(crate::ty::Nullish::UNDEF);
-                }
+            if p.initializer.is_some()
+                && let Some(t) = ps.get_mut(i)
+            {
+                *t = t.clone().opt_with(crate::ty::Nullish::UNDEF);
             }
         }
         let ret = self.resolve(&ret.type_annotation);
@@ -5112,9 +5111,10 @@ impl<'a> Infer<'a> {
             }
             let info = EnumInfo { members };
             if !info.members.is_empty() && !info.numeric()
-                && info.members.iter().any(|(_, v)| matches!(v, EnumVal::Num(_))) {
-                    self.err(d.span, "an enum here is all numbers or all strings, not both");
-                }
+                && info.members.iter().any(|(_, v)| matches!(v, EnumVal::Num(_)))
+            {
+                self.err(d.span, "an enum here is all numbers or all strings, not both");
+            }
             self.a.enums.insert(key, info);
         }
     }
@@ -6201,10 +6201,10 @@ impl<'a> Infer<'a> {
         // walk answers the same shape for the same literal, so a `typeof`
         // resolved here and one resolved there are one type.
         if let Expression::TSAsExpression(a) = e {
-            if crate::infer::expr::is_const_assertion(&a.type_annotation) {
-                if let Expression::ObjectExpression(o) = &a.expression {
-                    return self.const_object_ty(o);
-                }
+            if crate::infer::expr::is_const_assertion(&a.type_annotation)
+                && let Expression::ObjectExpression(o) = &a.expression
+            {
+                return self.const_object_ty(o);
             }
             return None;
         }
@@ -6647,10 +6647,10 @@ fn mentions_name(t: &TSType<'_>, want: &str) -> bool {
     }
     impl<'a> oxc_ast_visit::Visit<'a> for Finder<'_> {
         fn visit_ts_type_reference(&mut self, it: &TSTypeReference<'a>) {
-            if let TSTypeName::IdentifierReference(id) = &it.type_name {
-                if id.name == self.want {
-                    self.found = true;
-                }
+            if let TSTypeName::IdentifierReference(id) = &it.type_name
+                && id.name == self.want
+            {
+                self.found = true;
             }
             oxc_ast_visit::walk::walk_ts_type_reference(self, it);
         }

@@ -491,25 +491,25 @@ fn precision<'a>(
     bound(b, max_fraction, 0, 100, "maximumFractionDigits", span)?;
     bound(b, min_significant, 1, 21, "minimumSignificantDigits", span)?;
     bound(b, max_significant, 1, 21, "maximumSignificantDigits", span)?;
-    if let (Some(low), Some(high)) = (min_fraction, max_fraction) {
-        if low > high {
-            return err(
-                b.file,
-                span,
-                format!("`minimumFractionDigits` is {low} and `maximumFractionDigits` is {high}"),
-            );
-        }
+    if let (Some(low), Some(high)) = (min_fraction, max_fraction)
+        && low > high
+    {
+        return err(
+            b.file,
+            span,
+            format!("`minimumFractionDigits` is {low} and `maximumFractionDigits` is {high}"),
+        );
     }
-    if let (Some(low), Some(high)) = (min_significant, max_significant) {
-        if low > high {
-            return err(
-                b.file,
-                span,
-                format!(
-                    "`minimumSignificantDigits` is {low} and `maximumSignificantDigits` is {high}"
-                ),
-            );
-        }
+    if let (Some(low), Some(high)) = (min_significant, max_significant)
+        && low > high
+    {
+        return err(
+            b.file,
+            span,
+            format!(
+                "`minimumSignificantDigits` is {low} and `maximumSignificantDigits` is {high}"
+            ),
+        );
     }
     if let Some(step) = increment {
         bound(b, Some(step), 1, 5000, "roundingIncrement", span)?;
@@ -550,11 +550,11 @@ fn precision<'a>(
         _ if style == "percent" => Some(".".into()),
         _ => Some(".###".into()),
     };
-    if let Some(step) = increment {
-        if step != 1 {
-            let places = max_fraction.unwrap_or(0);
-            stem = Some(format!("precision-increment/{}", scaled(step, places)));
-        }
+    if let Some(step) = increment
+        && step != 1
+    {
+        let places = max_fraction.unwrap_or(0);
+        stem = Some(format!("precision-increment/{}", scaled(step, places)));
     }
     if trailing == "stripIfInteger" {
         stem = Some(format!("{}/w", stem.unwrap_or_else(|| "precision-integer".into())));
@@ -950,14 +950,14 @@ fn datetime_operands<'a>(
             }
         }
     }
-    if let Some(key) = needs.forbidden_style() {
-        if written(b, opts, key, span)?.is_some() {
-            return err(
-                b.file,
-                span,
-                format!("`{}` cannot be given a `{key}`", needs.what()),
-            );
-        }
+    if let Some(key) = needs.forbidden_style()
+        && written(b, opts, key, span)?.is_some()
+    {
+        return err(
+            b.file,
+            span,
+            format!("`{}` cannot be given a `{key}`", needs.what()),
+        );
     }
     let styled = written(b, opts, "dateStyle", span)?.is_some()
         || written(b, opts, "timeStyle", span)?.is_some();

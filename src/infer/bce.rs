@@ -44,10 +44,10 @@ impl<'a> Infer<'a> {
                 }
                 crate::loader::Top::Class(c, _) => {
                     for el in &c.body.body {
-                        if let ClassElement::MethodDefinition(m) = el {
-                            if let Some(b) = &m.value.body {
-                                self.bce_body(&b.statements);
-                            }
+                        if let ClassElement::MethodDefinition(m) = el
+                            && let Some(b) = &m.value.body
+                        {
+                            self.bce_body(&b.statements);
                         }
                     }
                 }
@@ -397,16 +397,16 @@ impl<'a> Infer<'a> {
                         // already bounds: `a[i] = v` inside `i < a.length` is
                         // in range whenever the fact holds, so it leaves the
                         // length alone and the fact holds on the next turn too.
-                        if let Expression::Identifier(id) = &m.object {
-                            if let Some(s) = self.sym_of(id) {
-                                if eff.indexed_at_iv(self, &m.expression) {
-                                    eff.at_iv.insert(s);
-                                } else {
-                                    eff.resized_elsewhere.insert(s);
-                                }
-                                if !eff.bounded_store(self, s, &m.expression) {
-                                    eff.resized.insert(s);
-                                }
+                        if let Expression::Identifier(id) = &m.object
+                            && let Some(s) = self.sym_of(id)
+                        {
+                            if eff.indexed_at_iv(self, &m.expression) {
+                                eff.at_iv.insert(s);
+                            } else {
+                                eff.resized_elsewhere.insert(s);
+                            }
+                            if !eff.bounded_store(self, s, &m.expression) {
+                                eff.resized.insert(s);
                             }
                         }
                         self.effects_expr(&m.expression, eff);
@@ -416,10 +416,10 @@ impl<'a> Infer<'a> {
                 self.effects_expr(&a.right, eff);
             }
             Expression::UpdateExpression(u) => {
-                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument {
-                    if let Some(s) = self.sym_of(id) {
-                        eff.assigned.insert(s);
-                    }
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument
+                    && let Some(s) = self.sym_of(id)
+                {
+                    eff.assigned.insert(s);
                 }
             }
             Expression::CallExpression(c) => {
@@ -428,13 +428,12 @@ impl<'a> Infer<'a> {
                 }
                 if let Expression::StaticMemberExpression(m) = &c.callee {
                     let p = m.property.name.as_str();
-                    if p == "push" || p == "pop" {
-                        if let Expression::Identifier(id) = &m.object {
-                            if let Some(s) = self.sym_of(id) {
-                                eff.resized.insert(s);
-                                eff.resized_elsewhere.insert(s);
-                            }
-                        }
+                    if (p == "push" || p == "pop")
+                        && let Expression::Identifier(id) = &m.object
+                        && let Some(s) = self.sym_of(id)
+                    {
+                        eff.resized.insert(s);
+                        eff.resized_elsewhere.insert(s);
                     }
                     self.effects_expr(&m.object, eff);
                 }

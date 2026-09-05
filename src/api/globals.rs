@@ -29,13 +29,13 @@ fn fetch_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         }
         None => return Err("`fetch` needs something to fetch".into()),
     }
-    if let Some(arg) = r.args().get(1) {
-        if !matches!(arg.inner(), Ty::Shape(_)) {
-            return Err(format!(
-                "`fetch` takes its options as an object written out at the call, \
-                 and this is a `{arg}`"
-            ));
-        }
+    if let Some(arg) = r.args().get(1)
+        && !matches!(arg.inner(), Ty::Shape(_))
+    {
+        return Err(format!(
+            "`fetch` takes its options as an object written out at the call, \
+             and this is a `{arg}`"
+        ));
     }
     Ok(Ty::Promise(Box::new(Ty::Response)))
 }

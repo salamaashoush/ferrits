@@ -239,23 +239,23 @@ impl<'a> Infer<'a> {
                 _ => None,
             };
             let mut kinds = vals.iter().map(|v| shaped(v));
-            if let Some(Some(first)) = kinds.next() {
-                if !vals.is_empty() && kinds.all(|k| k == Some(first)) {
-                    let fits = |v: &Ty| {
-                        matches!(
-                            (first, v.inner()),
-                            ("string", Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
-                                | ("number", Ty::Num | Ty::NumSet(_))
-                                | ("boolean", Ty::Bool | Ty::BoolLit(_))
-                                | ("array", Ty::Array(_) | Ty::Tuple(_))
-                                | ("object", Ty::Dict(_) | Ty::Shape(_))
-                        )
-                    };
-                    let hit =
-                        members.iter().find(|m| matches!(m, Ty::Dict(v) if fits(v)));
-                    if let Some(m) = hit {
-                        return Some(m.clone());
-                    }
+            if let Some(Some(first)) = kinds.next()
+                && !vals.is_empty() && kinds.all(|k| k == Some(first))
+            {
+                let fits = |v: &Ty| {
+                    matches!(
+                        (first, v.inner()),
+                        ("string", Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+                            | ("number", Ty::Num | Ty::NumSet(_))
+                            | ("boolean", Ty::Bool | Ty::BoolLit(_))
+                            | ("array", Ty::Array(_) | Ty::Tuple(_))
+                            | ("object", Ty::Dict(_) | Ty::Shape(_))
+                    )
+                };
+                let hit =
+                    members.iter().find(|m| matches!(m, Ty::Dict(v) if fits(v)));
+                if let Some(m) = hit {
+                    return Some(m.clone());
                 }
             }
         }
@@ -425,21 +425,21 @@ impl<'a> Infer<'a> {
                     // whatever the two have in common, which is the whole
                     // reason a program writes it: without the assertion the
                     // elements are joined and the positions are lost.
-                    if let Expression::ArrayExpression(arr) = &a.expression {
-                        if !arr.elements.is_empty() && hint.is_none() {
-                            let mut items = Vec::new();
-                            let mut ok = true;
-                            for el in &arr.elements {
-                                match el.as_expression() {
-                                    Some(x) => items.push(self.tc_expr(x, None)),
-                                    None => ok = false,
-                                }
+                    if let Expression::ArrayExpression(arr) = &a.expression
+                        && !arr.elements.is_empty() && hint.is_none()
+                    {
+                        let mut items = Vec::new();
+                        let mut ok = true;
+                        for el in &arr.elements {
+                            match el.as_expression() {
+                                Some(x) => items.push(self.tc_expr(x, None)),
+                                None => ok = false,
                             }
-                            if ok {
-                                let t = Ty::Tuple(items);
-                                self.set_ty(a.expression.node_id(), t.clone());
-                                return t;
-                            }
+                        }
+                        if ok {
+                            let t = Ty::Tuple(items);
+                            self.set_ty(a.expression.node_id(), t.clone());
+                            return t;
                         }
                     }
                     // `{ a: "x" } as const` is `{ a: "x" }` rather than
@@ -449,13 +449,12 @@ impl<'a> Infer<'a> {
                     // assertion were not there, so
                     // `(typeof t)[keyof typeof t]` over one answered `string`
                     // where `tsc` answers the union of its values.
-                    if let Expression::ObjectExpression(o) = &a.expression {
-                        if hint.is_none() {
-                            if let Some(t) = self.const_object_ty(o) {
-                                self.set_ty(a.expression.node_id(), t.clone());
-                                return t;
-                            }
-                        }
+                    if let Expression::ObjectExpression(o) = &a.expression
+                        && hint.is_none()
+                        && let Some(t) = self.const_object_ty(o)
+                    {
+                        self.set_ty(a.expression.node_id(), t.clone());
+                        return t;
                     }
                     return self.tc_expr(&a.expression, hint);
                 }
@@ -923,14 +922,13 @@ impl<'a> Infer<'a> {
                 // Two members of the same union are that union, not one of
                 // them: `cond ? okShape : errShape` under a `Settled` hint
                 // answers `Settled`.
-                if let Some(h) = hint.map(Ty::inner) {
-                    if matches!(h, Ty::Union(_))
+                if let Some(h) = hint.map(Ty::inner)
+                    && matches!(h, Ty::Union(_))
                         && self.compatible(&a, h)
                         && self.compatible(&b, h)
                     {
                         return h.clone();
                     }
-                }
                 // One arm or the other, so where neither stands in for the
                 // other the answer is both. Before there was a general union
                 // that had to be an error.
@@ -1207,14 +1205,13 @@ impl<'a> Infer<'a> {
                     // different ones is the set of them rather than a
                     // mismatch against the first: `["hello", "hi"]` is
                     // `"hello" | "hi"`.
-                    if self.const_ctx {
-                        if let Some(joined) =
+                    if self.const_ctx
+                        && let Some(joined) =
                             inferred.as_ref().and_then(|w| join_str_lits(w, &t))
                         {
                             inferred = Some(joined);
                             continue;
                         }
-                    }
                     match &inferred {
                         Some(w) if annotated => self.check(x.span(), &t, w),
                         Some(w) => self.check_element(x.span(), &t, w),
@@ -1276,18 +1273,17 @@ impl<'a> Infer<'a> {
                 // itself -- and it refuses there by name. Typing it here is
                 // what makes that refusal the one a reader sees, instead of
                 // "`number` is not callable" from a symbol nothing had bound.
-                if let Some(id) = &f.id {
-                    if let Some(sym) = self.binding_sym(id) {
-                        if !self.a.var_ty.contains_key(&sym) {
-                            let params = self.param_types(&f.params);
-                            let ret = match &f.return_type {
-                                Some(a) => self.resolve(&a.type_annotation),
-                                None => Ty::Void,
-                            };
-                            let t = Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret)));
-                            self.a.var_ty.insert(sym, t);
-                        }
-                    }
+                if let Some(id) = &f.id
+                    && let Some(sym) = self.binding_sym(id)
+                    && !self.a.var_ty.contains_key(&sym)
+                {
+                    let params = self.param_types(&f.params);
+                    let ret = match &f.return_type {
+                        Some(a) => self.resolve(&a.type_annotation),
+                        None => Ty::Void,
+                    };
+                    let t = Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret)));
+                    self.a.var_ty.insert(sym, t);
                 }
                 self.tc_lambda(
                     e.node_id(),
@@ -1537,8 +1533,7 @@ impl<'a> Infer<'a> {
             // which is not a value here either.
             if let (Expression::StringLiteral(name), Expression::Identifier(o)) =
                 (&b.left, &b.right)
-            {
-                if matches!(o.name.as_str(), "globalThis" | "global")
+                && matches!(o.name.as_str(), "globalThis" | "global")
                     && self.sym_of(o).is_none()
                 {
                     let n = name.value.as_str();
@@ -1546,7 +1541,6 @@ impl<'a> Infer<'a> {
                         || self.a.ext_globals.contains_key(n);
                     return Ty::BoolLit(has);
                 }
-            }
         }
         // The right of `instanceof` names a class, which is not a value here,
         // so it is read before either side is typed as one.
@@ -1592,18 +1586,18 @@ impl<'a> Infer<'a> {
                 // for every one of them. There is no single class here to
                 // answer it, and `Box<string>` is not a value that can be
                 // written on the right, so this is refused by name.
-                if let Expression::Identifier(id) = &b.right {
-                    if self.generic_class(id.name.as_str()).is_some() {
-                        self.err(
-                            b.span,
-                            format!(
-                                "`{}` is generic, so it is one class per set of type arguments \
-                                 here and `instanceof` names no one of them",
-                                id.name
-                            ),
-                        );
-                        return Ty::Bool;
-                    }
+                if let Expression::Identifier(id) = &b.right
+                    && self.generic_class(id.name.as_str()).is_some()
+                {
+                    self.err(
+                        b.span,
+                        format!(
+                            "`{}` is generic, so it is one class per set of type arguments \
+                             here and `instanceof` names no one of them",
+                            id.name
+                        ),
+                    );
+                    return Ty::Bool;
                 }
                 self.err(b.span, "`instanceof` needs a class name on the right");
                 return Ty::Bool;
@@ -2263,10 +2257,10 @@ impl<'a> Infer<'a> {
         let bound = self
             .pg_parse(file, &sql, t.span, &parts)
             .and_then(|tree| self.pg_resolve(file, &tree, t.span, &parts));
-        if let Some(cols) = bound {
-            if let Some(row) = self.pg_row_of(&cols) {
-                return Ty::Array(Box::new(row));
-            }
+        if let Some(cols) = bound
+            && let Some(row) = self.pg_row_of(&cols)
+        {
+            return Ty::Array(Box::new(row));
         }
         let cell = Ty::Sum(self.intern_sum(crate::api::pg::output_members()));
         let row = match crate::api::sqlite::result_columns(&sql) {
@@ -2389,12 +2383,12 @@ impl<'a> Infer<'a> {
         // the namespace form was refused while the named import was not, which
         // is a difference TypeScript does not make.
         if let Expression::StaticMemberExpression(m) = e {
-            if let Expression::Identifier(ns) = &m.object {
-                if let Some(f) = self.namespace_file(ns) {
-                    return self.exports[f as usize]
-                        .get(m.property.name.as_str())
-                        .and_then(|x| x.class.clone());
-                }
+            if let Expression::Identifier(ns) = &m.object
+                && let Some(f) = self.namespace_file(ns)
+            {
+                return self.exports[f as usize]
+                    .get(m.property.name.as_str())
+                    .and_then(|x| x.class.clone());
             }
             return None;
         }
@@ -2557,28 +2551,28 @@ impl<'a> Infer<'a> {
         if matches!(&m.object, Expression::Super(_)) {
             return self.tc_super_member(m, &prop);
         }
-        if let Some(k) = self.member_key(m) {
-            if let Some(t) = self.narrowed.get(&k).cloned() {
-                // The object is typed anyway, and it is not for the answer.
-                // The builder reads this path by reading the object and then
-                // the field, so a narrowing recorded against the whole path
-                // and against nothing else left `b.d` looking `d` up on `b`'s
-                // *declared* type, which is exactly where the field is not:
-                // `if (b instanceof Sub && typeof b.d === "number")` typed and
-                // then refused to build.
-                //
-                // Only where the object is a value. A module, a namespace and
-                // an enum are names the compiler resolves rather than things
-                // to read, and typing one of those as a value is the error
-                // `process.exitCode` got: there is no `process`.
-                if self.module_of(&m.object).is_none()
-                    && self.namespace_of(&m.object).is_none()
-                    && self.enum_value(&m.object).is_none()
-                {
-                    self.tc_expr(&m.object, None);
-                }
-                return t;
+        if let Some(k) = self.member_key(m)
+            && let Some(t) = self.narrowed.get(&k).cloned()
+        {
+            // The object is typed anyway, and it is not for the answer.
+            // The builder reads this path by reading the object and then
+            // the field, so a narrowing recorded against the whole path
+            // and against nothing else left `b.d` looking `d` up on `b`'s
+            // *declared* type, which is exactly where the field is not:
+            // `if (b instanceof Sub && typeof b.d === "number")` typed and
+            // then refused to build.
+            //
+            // Only where the object is a value. A module, a namespace and
+            // an enum are names the compiler resolves rather than things
+            // to read, and typing one of those as a value is the error
+            // `process.exitCode` got: there is no `process`.
+            if self.module_of(&m.object).is_none()
+                && self.namespace_of(&m.object).is_none()
+                && self.enum_value(&m.object).is_none()
+            {
+                self.tc_expr(&m.object, None);
             }
+            return t;
         }
         if let Some(dep) = self.module_of(&m.object) {
             return self.module_member_ty(dep, &prop, m.span);
@@ -2633,10 +2627,10 @@ impl<'a> Infer<'a> {
             // `Int32Array.BYTES_PER_ELEMENT` is. The call half of this has
             // been here since `Math`; the read half had not, so a static that
             // is a value rather than a function was "not defined".
-            if crate::api::has_surface(&g) {
-                if let Some(t) = crate::api::property(&g, &prop) {
-                    return t;
-                }
+            if crate::api::has_surface(&g)
+                && let Some(t) = crate::api::property(&g, &prop)
+            {
+                return t;
             }
         }
         let obj = self.tc_expr(&m.object, None);
@@ -2995,10 +2989,10 @@ impl<'a> Infer<'a> {
                         None => all = false,
                     }
                 }
-                if all {
-                    if let Some(t) = common {
-                        return t;
-                    }
+                if all
+                    && let Some(t) = common
+                {
+                    return t;
                 }
                 let shared = info
                     .members
@@ -3305,17 +3299,17 @@ impl<'a> Infer<'a> {
             Some(t) => t.clone(),
             None => self.path_ty(inner),
         };
-        if let Some(have) = cur.nullish() {
-            if have.undef {
-                let left = Nullish { null: have.null, undef: false };
-                let narrowed = if left.null {
-                    cur.inner().clone().opt_with(left)
-                } else {
-                    cur.inner().clone()
-                };
-                let prev = self.narrowed.insert(key.clone(), narrowed);
-                out.push((key, prev));
-            }
+        if let Some(have) = cur.nullish()
+            && have.undef
+        {
+            let left = Nullish { null: have.null, undef: false };
+            let narrowed = if left.null {
+                cur.inner().clone().opt_with(left)
+            } else {
+                cur.inner().clone()
+            };
+            let prev = self.narrowed.insert(key.clone(), narrowed);
+            out.push((key, prev));
         }
         self.narrow_chain_bases(inner, out);
     }
@@ -3644,8 +3638,8 @@ impl<'a> Infer<'a> {
                 // exactly what was asked. Falling into the branch below
                 // instead left no member matching and narrowed to whichever
                 // one was standing there, which for `object` is its array.
-                if let Some(members) = self.a.tagged_members(cur.inner()) {
-                    if crate::ty::shape_tagged(cur.inner(), &members)
+                if let Some(members) = self.a.tagged_members(cur.inner())
+                    && crate::ty::shape_tagged(cur.inner(), &members)
                         && cur.inner() != &Ty::Unknown
                     {
                         if !positive {
@@ -3654,7 +3648,6 @@ impl<'a> Infer<'a> {
                         let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
                         return vec![(key, prev)];
                     }
-                }
                 // A sum of classes is decided by its tag, so both branches
                 // narrow: the members that are the class named, or derive from
                 // it, are the ones a `true` leaves and a `false` removes.
@@ -3705,10 +3698,10 @@ impl<'a> Infer<'a> {
                 let eq = matches!(b.operator, B::StrictEquality | B::Equality);
                 let pair = typeof_test(&b.left, &b.right)
                     .or_else(|| typeof_test(&b.right, &b.left));
-                if let Some((target, word)) = pair {
-                    if let Some(r) = self.narrow_typeof(target, &word, eq == positive) {
-                        return r;
-                    }
+                if let Some((target, word)) = pair
+                    && let Some(r) = self.narrow_typeof(target, &word, eq == positive)
+                {
+                    return r;
                 }
             }
             // `r.status === "fulfilled"` is what makes a discriminated union
@@ -3719,8 +3712,8 @@ impl<'a> Infer<'a> {
                 let eq = b.operator == B::StrictEquality;
                 let pair = union_tag_test(&b.left, &b.right)
                     .or_else(|| union_tag_test(&b.right, &b.left));
-                if let Some((obj, prop, lit)) = pair {
-                    if let Some(r) = self.narrow_union_tags(
+                if let Some((obj, prop, lit)) = pair
+                    && let Some(r) = self.narrow_union_tags(
                         obj,
                         &prop,
                         std::slice::from_ref(&lit),
@@ -3728,7 +3721,6 @@ impl<'a> Infer<'a> {
                     ) {
                         return r;
                     }
-                }
             }
         }
         // `a === "help"` decides a set of string literals the way a
@@ -3736,60 +3728,55 @@ impl<'a> Infer<'a> {
         // keeps the one member and the other branch keeps the rest. Without
         // it a set stayed whole through a test that had already settled it,
         // and a chain of them proved nothing at all.
-        if let Expression::BinaryExpression(b) = test {
-            if matches!(b.operator, B::StrictEquality | B::StrictInequality) {
-                let eq = b.operator == B::StrictEquality;
-                let lit = |e: &Expression<'_>| match e {
-                    Expression::StringLiteral(s) => Some(s.value.to_string()),
-                    _ => None,
-                };
-                let pair = lit(&b.right)
-                    .map(|l| (&b.left, l))
-                    .or_else(|| lit(&b.left).map(|l| (&b.right, l)));
-                if let Some((target, want)) = pair {
-                    if let Some(r) = self.narrow_str_set(target, &want, eq == positive) {
-                        return r;
-                    }
-                }
+        if let Expression::BinaryExpression(b) = test
+            && matches!(b.operator, B::StrictEquality | B::StrictInequality)
+        {
+            let eq = b.operator == B::StrictEquality;
+            let lit = |e: &Expression<'_>| match e {
+                Expression::StringLiteral(s) => Some(s.value.to_string()),
+                _ => None,
+            };
+            let pair = lit(&b.right)
+                .map(|l| (&b.left, l))
+                .or_else(|| lit(&b.left).map(|l| (&b.right, l)));
+            if let Some((target, want)) = pair
+                && let Some(r) = self.narrow_str_set(target, &want, eq == positive)
+            {
+                return r;
             }
         }
         // `"a" in x`, which is the test for a union whose members differ by
         // what they carry rather than by a discriminant they all have. The
         // branch that took it keeps the members with that property and the
         // other keeps the rest, so an `else` narrows too.
-        if let Expression::BinaryExpression(b) = test {
-            if b.operator == B::In {
-                if let Some(name) = string_literal(&b.left) {
-                    if let Some(r) = self.narrow_in(&b.right, &name, positive) {
-                        return r;
-                    }
-                }
-            }
+        if let Expression::BinaryExpression(b) = test
+            && b.operator == B::In
+            && let Some(name) = string_literal(&b.left)
+            && let Some(r) = self.narrow_in(&b.right, &name, positive)
+        {
+            return r;
         }
         // `isThing(x)`, where `isThing` declares `v is T`. What a `true` from
         // it proves is the annotation's, which is the one thing `typeof`
         // cannot say: the six words it knows are not every type a program has,
         // and everything the allocator hands out answers `"object"`.
-        if let Expression::CallExpression(c) = test {
-            if let Some(r) = self.narrow_predicate(c, positive) {
-                return r;
-            }
+        if let Expression::CallExpression(c) = test
+            && let Some(r) = self.narrow_predicate(c, positive)
+        {
+            return r;
         }
         // `Array.isArray(x)` decides one member the way `typeof` decides the
         // rest, and it is the only test that tells an array from an object.
-        if let Expression::CallExpression(c) = test {
-            if let Expression::StaticMemberExpression(m) = &c.callee {
-                let is_array = m.property.name == "isArray"
-                    && matches!(&m.object, Expression::Identifier(i) if i.name == "Array");
-                if is_array {
-                    if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
-                        if let Some(r) = self.narrow_shape(arg, positive, |t| {
-                            matches!(t, Ty::Array(_))
-                        }) {
-                            return r;
-                        }
-                    }
-                }
+        if let Expression::CallExpression(c) = test
+            && let Expression::StaticMemberExpression(m) = &c.callee
+        {
+            let is_array = m.property.name == "isArray"
+                && matches!(&m.object, Expression::Identifier(i) if i.name == "Array");
+            if is_array
+                && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
+                && let Some(r) = self.narrow_shape(arg, positive, |t| matches!(t, Ty::Array(_)))
+            {
+                return r;
             }
         }
         let (target, want_nonnull, remove) = match test {
@@ -4051,10 +4038,10 @@ impl<'a> Infer<'a> {
             }
             return out;
         }
-        if let Some((obj, prop)) = union_tag_of(disc) {
-            if let Some(r) = self.narrow_union_tags(obj, &prop, lits, keep) {
-                return r;
-            }
+        if let Some((obj, prop)) = union_tag_of(disc)
+            && let Some(r) = self.narrow_union_tags(obj, &prop, lits, keep)
+        {
+            return r;
         }
         self.narrow_str_lits(disc, lits, keep).unwrap_or_default()
     }
