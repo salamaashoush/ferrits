@@ -162,6 +162,20 @@ impl<'a> Builder<'a> {
         self.a.ty.get(&id).cloned()
     }
 
+    /// The property a key names, computed or not, where checking settled it.
+    ///
+    /// A computed key whose type is one literal is that literal's text, and
+    /// the answer is read back rather than derived a second time: the layout
+    /// reserved its slot under the name checking gave it, and a second
+    /// derivation that disagreed would store through the wrong offset.
+    pub(in crate::build) fn key_name(&self, key: &PropertyKey<'_>) -> Option<String> {
+        if let Some(n) = crate::infer::field_name(key) {
+            return Some(n);
+        }
+        let e = key.as_expression()?;
+        self.a.key_names.get(&e.node_id()).cloned()
+    }
+
     /// The field a computed index names, where checking settled which one.
     pub(in crate::build) fn index_key(&self, id: NodeId) -> Option<String> {
         if self.scope != 0

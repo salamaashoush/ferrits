@@ -1563,6 +1563,78 @@ impl<'a> Infer<'a> {
             && members.iter().all(|m| matches!(m, TSSignature::TSMethodSignature(_)))
     }
 
+    /// The property a key names, computed or not.
+    ///
+    /// A computed key is a name whenever its expression's type is one
+    /// literal, which is what `tsc` calls a late-bound name and reads off the
+    /// key's type in exactly this way. `[TypeId]` where `TypeId` is
+    /// `"~effect/Cause"` is therefore the property `~effect/Cause`, a name no
+    /// identifier can collide with, which is what a brand written that way
+    /// exists to be. A key whose type is not a literal has no slot to be at
+    /// and stays refused.
+    ///
+    /// The answer is recorded in `Analysis::key_names` so the builder reads
+    /// what checking settled rather than asking again: two answers would put
+    /// a value in the slot the layout reserved for another name. `index_key`
+    /// is the same arrangement for `o[k]` on the reading side.
+    pub(super) fn key_name(&mut self, key: &'a PropertyKey<'a>) -> Option<String> {
+        if let Some(n) = field_name(key) {
+            return Some(n);
+        }
+        let e = key.as_expression()?;
+        let name = match self.written_key(e) {
+            Some(s) => s,
+            None => match self.key_literal(e)? {
+                Ty::StrLit(v) => v,
+                Ty::NumSet(vs) if vs.len() == 1 => vs[0].to_string(),
+                _ => return None,
+            },
+        };
+        self.a.key_names.insert(e.node_id(), name.clone());
+        Some(name)
+    }
+
+    /// The type a computed key's expression has, where this pass can see one.
+    ///
+    /// A name is the one spelling read here, and it is a value whose type is
+    /// already settled: an annotated `const` keeps its literal type, which is
+    /// the whole reason a program writes the annotation. Nothing else is
+    /// typed here, a key being read while the layouts are still being built.
+    fn key_literal(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
+        let Expression::Identifier(id) = e else { return None };
+        let sym = self.sym_of(id)?;
+        self.a.var_ty.get(&sym).cloned()
+    }
+
+    /// The string an expression names, read rather than typed.
+    ///
+    /// A string written out and a `const` bound to one are both a name the
+    /// program wrote, and neither survives being typed: a string expression
+    /// widens to `string`, and so does the `const`. `Symbol.iterator` is the
+    /// same idea one step further, and `prop_name` reads that one.
+    pub(super) fn written_key(&self, e: &Expression<'a>) -> Option<String> {
+        if let Some(s) = written_string(e) {
+            return Some(s);
+        }
+        match e {
+            Expression::Identifier(id) => {
+                let sym = self.sym_of(id)?;
+                self.a.const_str.get(&sym).cloned()
+            }
+            // `Internal.TypeId`, which is a name in the file the namespace
+            // stands for. Answered from the table that file filled when it was
+            // declared, which is before this one, its import being what put it
+            // in the graph ahead of this.
+            Expression::StaticMemberExpression(m) => {
+                let Expression::Identifier(ns) = &m.object else { return None };
+                let file = self.namespace_file(ns)?;
+                let name = m.property.name.as_str().to_string();
+                self.a.const_str_at.get(&(file, name)).cloned()
+            }
+            _ => None,
+        }
+    }
+
     /// What a signature's own type parameters stand for, where the signature
     /// is a type rather than a call.
     ///
@@ -1774,8 +1846,13 @@ impl<'a> Infer<'a> {
         for m in members {
             match m {
                 TSSignature::TSPropertySignature(p) => {
-                    let Some(name) = prop_name(&p.key) else {
-                        self.err(p.span, "computed property names are not supported");
+                    let Some(name) = self.key_name(&p.key) else {
+                        self.err(
+                            p.span,
+                            "a computed property name is a name only where its type is one \
+                             literal; this one has no name until the program runs, so there \
+                             is no slot for it to be at",
+                        );
                         continue;
                     };
                     let Some(ann) = &p.type_annotation else {
@@ -4954,10 +5031,10 @@ impl<'a> Infer<'a> {
     /// and not a slot in `main`'s frame -- otherwise the function has no way
     /// to reach it and the MIR builder says so. Signatures are resolved before
     /// any body is walked, so `cur_fn` is not set here and cannot stand in.
-    pub(super) fn in_param_default(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
-        let was = std::mem::replace(&mut self.param_default, true);
+    pub(super) fn in_body_elsewhere(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
+        let was = std::mem::replace(&mut self.runs_elsewhere, true);
         let t = self.tc_expr(e, hint);
-        self.param_default = was;
+        self.runs_elsewhere = was;
         t
     }
 
@@ -5051,7 +5128,7 @@ impl<'a> Infer<'a> {
                     Some(a) => self.resolve(&a.type_annotation),
                     None => match &p.initializer {
                         // `function f(n = 1)` gives `n` the initialiser's type.
-                        Some(e) => self.in_param_default(e, None),
+                        Some(e) => self.in_body_elsewhere(e, None),
                         None => {
                             missing.push((i, p.span));
                             PENDING
@@ -5524,8 +5601,13 @@ impl<'a> Infer<'a> {
             for el in &class.body.body {
                 match el {
                     ClassElement::PropertyDefinition(p) => {
-                        let Some(fname) = field_name(&p.key) else {
-                            self.err(p.span, "computed field names are not supported");
+                        let Some(fname) = self.key_name(&p.key) else {
+                            self.err(
+                                p.span,
+                                "a computed field name is a name only where its type is one \
+                                 literal; this one has no name until the program runs, so \
+                                 there is no slot for it to be at",
+                            );
                             continue;
                         };
                         let mut ty = match (&p.type_annotation, self.declared_field(declared, p)) {
@@ -5537,7 +5619,18 @@ impl<'a> Infer<'a> {
                             // a layout is settled here and typing an arbitrary
                             // expression would ask about classes and functions
                             // this pass has not reached yet.
-                            (None, None) => match p.value.as_ref().and_then(literal_ty) {
+                            (None, None) => match p
+                                .value
+                                .as_ref()
+                                .and_then(|v| literal_ty(v).or_else(|| {
+                                    // A field initialised from a `const` the
+                                    // program bound to a string, which is what
+                                    // `readonly [TypeId] = TypeId` is: the
+                                    // name and the value are one brand, and
+                                    // the value is a string however the type
+                                    // of a `const` widens.
+                                    self.written_key(v).map(|_| Ty::Str)
+                                })) {
                                 Some(t) => t,
                                 None => match p
                                     .value
@@ -6313,6 +6406,13 @@ impl<'a> Infer<'a> {
                 // to be able to tell a global from a local to know it is
                 // capturing one.
                 self.a.is_global.insert(sym);
+                // The string it was written with, kept whatever the value's
+                // type widens to. A computed key is read rather than typed,
+                // and this is what it reads.
+                if let Some(text) = d.init.as_ref().and_then(|e| self.written_key(e)) {
+                    self.a.const_str.insert(sym, text.clone());
+                    self.a.const_str_at.insert((self.file, id.name.as_str().to_string()), text);
+                }
                 if self.a.var_ty.contains_key(&sym) {
                     continue;
                 }
@@ -6818,6 +6918,22 @@ fn narrow_literal_ty(e: &Expression<'_>) -> Option<Ty> {
             }
         }
         _ => None,
+    }
+}
+
+/// The string an expression was written as, where it was written as one.
+///
+/// Syntax rather than a type: a string expression widens to `string` and a
+/// `const` bound to one widens with it, so what a key needs is the text and
+/// not the answer the value world settled on. `string_literal` is the same
+/// question without the two spellings a declaration uses.
+fn written_string(e: &Expression<'_>) -> Option<String> {
+    match e {
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+            t.quasis.first().map(|q| q.value.raw.as_str().to_string())
+        }
+        Expression::TSAsExpression(a) => written_string(&a.expression),
+        other => string_literal(other),
     }
 }
 

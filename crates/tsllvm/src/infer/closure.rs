@@ -240,11 +240,11 @@ impl<'a> Infer<'a> {
                     // checked: `(n: number = "x") => n` was accepted and the
                     // store went in as a string.
                     //
-                    // `in_param_default`, because the expression is written
+                    // `in_body_elsewhere`, because the expression is written
                     // outside the body and built inside it: a module-scope
                     // name it reads is read from a lifted body and so needs a
                     // global slot, exactly as a named function's default does.
-                    let got = self.in_param_default(init, Some(&t));
+                    let got = self.in_body_elsewhere(init, Some(&t));
                     self.check_assign(init.span(), &got, &t);
                     binds.push(t.clone().without_undef());
                     // And the absence goes into the ABI, which is the half the

@@ -886,6 +886,27 @@ pub struct Analysis {
     /// are the same syntax and settle on different keys.
     pub index_key: HashMap<NodeId, String>,
     pub scoped_index_key: HashMap<(u32, NodeId), String>,
+    /// The text a top-level `const` was written with, where it was written
+    /// with a string.
+    ///
+    /// A computed key is read rather than typed, the way `[Symbol.iterator]`
+    /// already is: `const TypeId = "~effect/BigDecimal"` names a property here
+    /// however the value's type widens, which is `tsc`'s rule for a `const`
+    /// binding and the only thing a brand written that way can mean. Kept by
+    /// symbol so a key naming an imported one reaches the same string.
+    pub const_str: HashMap<SymbolId, String>,
+    /// The same by the file and name it was declared under, which is how a key
+    /// written `[Internal.TypeId]` reaches it: a namespace member is a name in
+    /// another file rather than a binding in this one.
+    pub const_str_at: HashMap<(FileId, String), String>,
+    /// The property a computed key names, where checking settled which one.
+    ///
+    /// `[TypeId]` is a name whenever `TypeId`'s type is one literal, which is
+    /// what `tsc` calls a late-bound name and takes from the key's type
+    /// exactly this way. Recorded rather than derived twice, because the
+    /// builder asks the same question of the same syntax and a second answer
+    /// would put the value in a slot the layout reserved for another name.
+    pub key_names: HashMap<NodeId, String>,
     pub scoped_var_ty: HashMap<(u32, SymbolId), Ty>,
     /// How a variable declared inside an instantiated body holds its
     /// `number`. A module global is not in here: it is one variable whichever
@@ -1726,10 +1747,15 @@ pub struct Infer<'a> {
     pub a: Analysis,
     pub errors: Vec<Error>,
     cur_fn: Option<FnKey>,
-    /// Whether a parameter's default is being typed. A default runs inside the
-    /// callee, so a global it names is captured by it; `cur_fn` cannot say so
-    /// because signatures are resolved before any body is walked.
-    param_default: bool,
+    /// Whether the expression being typed is written outside every function
+    /// and runs inside one.
+    ///
+    /// A parameter's default runs in the callee and a class field's
+    /// initialiser runs in the constructor, so a module binding either of them
+    /// names is captured by that body and has to be a global rather than a
+    /// slot in `main`'s frame. `cur_fn` cannot say so: signatures and field
+    /// lists are both resolved before any body is walked.
+    runs_elsewhere: bool,
     cur_class: Option<String>,
     defining_class: Option<String>,
     changed: bool,
@@ -1931,7 +1957,7 @@ fn analyze_once<'a>(
     let mut inf = Infer {
         graph,
         quiet: false,
-        param_default: false,
+        runs_elsewhere: false,
         file: 0,
         code: Vec::new(),
         aliases: vec![HashMap::default(); n],

@@ -402,7 +402,7 @@ impl<'a> Infer<'a> {
             if let ClassElement::PropertyDefinition(p) = el
                 && let Some(v) = &p.value
             {
-                let name = field_name(&p.key);
+                let name = self.key_name(&p.key);
                 // A static initialiser runs with the class as `this`, not
                 // an instance, so nothing here binds one.
                 if p.r#static {
@@ -418,7 +418,12 @@ impl<'a> Infer<'a> {
                 let want =
                     name.and_then(|n| self.a.classes[&cname].field(&n).map(|(_, f)| f.ty.clone()));
                 self.this_sym.push(Ty::Class(cname.clone()));
-                let got = self.tc_expr(v, want.as_ref());
+                // A field initialiser is written here and runs in the
+                // constructor, the way a parameter's default runs in the
+                // callee, so a module binding it names is captured by that
+                // body. Without the mark `class H { f = X }` left `X` in
+                // `main`'s frame and the constructor had no way to reach it.
+                let got = self.in_body_elsewhere(v, want.as_ref());
                 self.this_sym.pop();
                 if let Some(w) = want {
                     self.check(v.span(), &got, &w);
@@ -559,7 +564,7 @@ impl<'a> Infer<'a> {
             // A default value is an ordinary expression and needs typing, both
             // to check it and so codegen knows its representation.
             //
-            // Through `in_param_default`, which is what marks a module binding
+            // Through `in_body_elsewhere`, which is what marks a module binding
             // the default names as captured: the default runs inside the
             // callee, so `const SIZE = 16` read by `f(n = SIZE)` has to be a
             // module global rather than a slot in `main`'s frame. Two of the
@@ -568,7 +573,7 @@ impl<'a> Infer<'a> {
             // refused by the MIR builder.
             if let Some(init) = &p.initializer {
                 let want = ty.inner().clone();
-                let got = self.in_param_default(init, Some(&want));
+                let got = self.in_body_elsewhere(init, Some(&want));
                 self.check_assign(init.span(), &got, &want);
             }
             self.bind_pattern(&p.pattern, ty.clone(), true);

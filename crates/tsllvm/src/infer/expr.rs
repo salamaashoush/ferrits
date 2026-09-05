@@ -523,7 +523,7 @@ impl<'a> Infer<'a> {
             }
             Expression::Identifier(id) => match self.sym_of(id) {
                 Some(s) => {
-                    if (self.cur_fn.is_some() || self.param_default)
+                    if (self.cur_fn.is_some() || self.runs_elsewhere)
                         && self.a.is_global.contains(&s)
                     {
                         self.a.captured.insert(s);
@@ -1425,12 +1425,13 @@ impl<'a> Infer<'a> {
                         }
                         continue;
                     };
-                    if pr.computed {
-                        self.err(pr.span, "computed keys are not supported");
-                        continue;
-                    }
-                    let Some(name) = prop_name(&pr.key) else {
-                        self.err(pr.span, "unsupported property key");
+                    let Some(name) = self.key_name(&pr.key) else {
+                        self.err(
+                            pr.span,
+                            "a computed key is a name only where its type is one literal; \
+                             this one has no name until the program runs, so there is no \
+                             slot for it to be at",
+                        );
                         continue;
                     };
                     // `{ __proto__: v }` written out sets the prototype and is
@@ -2777,7 +2778,7 @@ impl<'a> Infer<'a> {
             //
             // No hint, because `Ty::Str` as the expectation is exactly the
             // widening this is trying to avoid.
-            let written = string_literal(&m.expression);
+            let written = self.written_key(&m.expression);
             let k = self.tc_expr(&m.expression, None);
             let named = written.or_else(|| match k.inner() {
                 Ty::StrLit(s) => Some(s.clone()),

@@ -79,7 +79,7 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             };
-            let Some(name) = crate::infer::prop_name(&p.key) else {
+            let Some(name) = self.key_name(&p.key) else {
                 return err(self.file, o.span, "a computed key is not supported yet in the MIR builder");
             };
             let Some(at) = shape.fields.iter().position(|f| f.name == name) else {

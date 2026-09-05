@@ -196,6 +196,18 @@ never made.
 is no type whose values are symbols, and `Symbol()` is refused as a decision
 rather than a gap.
 
+A computed key is a name whenever the program wrote one, which is `tsc`'s
+late-bound name read off the key's type: a string literal, a number literal or
+a unique symbol names a property and anything else has none until the program
+runs. `[TypeId]` where `TypeId` is `"~effect/Cause"` is the property
+`~effect/Cause`, a name no identifier can collide with, which is the whole of
+what a brand written that way is. It is read rather than typed, the way
+`[Symbol.iterator]` already is: a string expression widens to `string` and a
+`const` bound to one widens with it, so what the key needs is the text. The
+answer is recorded in `Analysis::key_names`, `index_key` being the same
+arrangement for the reading side, so the builder cannot spell a slot the
+layout reserved under another name. A unique symbol is not built.
+
 ## Interfaces of call signatures
 
 An interface of several call signatures is one closure with one entry, so it

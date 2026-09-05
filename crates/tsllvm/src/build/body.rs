@@ -56,7 +56,7 @@ impl<'a> Builder<'a> {
             if !p.r#static {
                 continue;
             }
-            let Some(name) = crate::infer::field_name(&p.key) else { continue };
+            let Some(name) = self.key_name(&p.key) else { continue };
             let Some((owner, f)) = self.a.static_field(&cname, &name) else { continue };
             let g = Analysis::static_global(&owner, &name);
             let rv = match &p.value {
@@ -818,13 +818,20 @@ impl<'a> Builder<'a> {
         for el in &class.body.body {
             let ClassElement::PropertyDefinition(pd) = el else { continue };
             let Some(init) = &pd.value else { continue };
-            // `field_name` rather than `prop_name`: a `#private` key is a
-            // `PrivateIdentifier`, which `prop_name` answers `None` for, so
-            // the initialiser beside it was skipped without a word.
-            // `class C { #v: number = 2 }` read back zero, and assigning the
-            // same field in the constructor worked, which is what made it look
-            // like a private-field read rather than a field-initialiser bug.
-            let Some(fname) = crate::infer::field_name(&pd.key) else { continue };
+            // `key_name` rather than `prop_name`: a `#private` key is a
+            // `PrivateIdentifier` and a computed one is an expression, and
+            // `prop_name` answers `None` for both, so the initialiser beside
+            // one was skipped without a word. `class C { #v: number = 2 }`
+            // read back zero, and assigning the same field in the constructor
+            // worked, which is what made it look like a private-field read
+            // rather than a field-initialiser bug; `readonly [TypeId] =
+            // TypeId` left a null pointer in a slot typed `string` and the
+            // read segfaulted. An error rather than a skip for the same
+            // reason: checking gave this field a slot, so a name it cannot
+            // spell here is the two halves disagreeing.
+            let Some(fname) = self.key_name(&pd.key) else {
+                return err(self.file, pd.span, "a field whose name the builder cannot spell");
+            };
             let Some(index) = info.fields.iter().position(|f| f.name == fname) else {
                 continue;
             };
