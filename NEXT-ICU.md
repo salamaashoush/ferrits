@@ -8,10 +8,10 @@ thing this compiler can do with it that node, bun and deno cannot.
 compiling, `src/intl.rs` is what a construction resolved its options to, and
 there is no locale table in this repository at all.
 
-**All eight surfaces are built.** Thirty-six members over eighteen surfaces in
-`src/api/intl.rs`, two of them declared and not built and named below. The
-`toLocaleString` members that waited on this are built too: `Date`'s three, and
-five of `Temporal`'s nine classes.
+**All ten surfaces ECMA-402 has are built.** Sixty members over twenty-one
+surfaces in `src/api/intl.rs`, seven of them declared and not built and named
+below. The `toLocaleString` members that waited on this are built too: `Date`'s
+three, and seven of the eight `Temporal` classes that have instances.
 
 ## What every engine actually does
 
@@ -122,29 +122,39 @@ able to see it.
 
 Generated sweeps, not committed: a program of written-out calls run under this
 compiler and under node and diffed. A committed random sweep is a test nobody
-can read the failure of. Six axes, 127,616 cases, and one difference left in
-all of them:
+can read the failure of. Twelve axes, 147,376 cases:
 
 ```
-date    Date's three toLocale* over locales x options x stamps    58,656 cases
-dtf     Intl.DateTimeFormat option bags                           22,050
-parts   formatToParts on the three surfaces that have one         18,120
-range   formatRange, formatRangeToParts, selectRange              12,200
-keys    -u-ca-, -u-nu-, -u-co-, -u-kn-, -u-kf-                    10,392
-ro      resolvedOptions on all eight                               6,750
+date     Date's three toLocale* over locales x options x stamps   58,656 cases
+dtf      Intl.DateTimeFormat option bags                          22,050
+parts    formatToParts on the three surfaces that had one         18,120
+range    formatRange, formatRangeToParts, selectRange             12,200
+keys     -u-ca-, -u-nu-, -u-co-, -u-kn-, -u-kf-                   10,392
+reltime  RelativeTimeFormat.formatToParts                          8,640
+ro       resolvedOptions on all ten                                6,750
+duration DurationFormat.format                                     4,800
+durparts DurationFormat.formatToParts                              2,640
+drange   DateTimeFormat.formatRangeToParts                         2,400
+locale   Intl.Locale over every tag ICU lists                        306
+durro    DurationFormat.resolvedOptions                               72
 ```
 
 `ro` is the one that is not zero: 122 of its cases write `nb-NO`, and every one
-of those is the locale-resolution item below. The other five are zero outright.
+of those is the locale-resolution item below. The other eleven are zero
+outright.
 
-Three bugs came out of the last run of them, all older than the run.
+Five bugs came out of them, all older than the run.
 `{ style: "unit", unit: "percent" }` named the percent sign `percentSign`
 where node names a part for the style that asked for it and writes `unit`, 480
-rows of the parts sweep. And two of the collator's options were read as
-absent when written as `false`: `{ numeric: false }` on `de-u-kn-true` sorted
-`a10` before `a9`, and `{ caseFirst: "false" }` did nothing at all in `da`,
-which puts uppercase first unasked. Both changed what `compare` answered and
-not only what `resolvedOptions` reported.
+rows of the parts sweep. Two of the collator's options were read as absent
+when written as `false`: `{ numeric: false }` on `de-u-kn-true` sorted `a10`
+before `a9`, and `{ caseFirst: "false" }` did nothing at all in `da`, which
+puts uppercase first unasked; both changed what `compare` answered and not
+only what `resolvedOptions` reported. A relative format grouped its count with
+ICU's own default rather than the locale's `minimumGroupingDigits`, so `es`
+wrote `hace 1.234,5 años` where node writes `hace 1234,5`. And `Soa` carried a
+presence word the runtime never wrote, which is what taught `abi-check` to
+count one.
 
 `examples/conformance/intl*.ts` is the committed half, nine files, each
 byte-identical to node.
@@ -166,25 +176,24 @@ byte-identical to node.
   The locale is an ordinary expression, a tag being something a program reads
   out of a header, and so is a `timeZone`, which reaches no skeleton.
 
-And four refusals, which are not divergences because a refusal is a compile
+And two refusals, which are not divergences because a refusal is a compile
 error naming what it found:
 
 - **`iso8601`** as a calendar. node fills its wide months, its day before the
   era and its narrow era itself rather than through ICU; bun formats it as ICU
   does, which is what this would. `no_iso8601` in `src/build/lower/intl.rs`
   says so at the call.
-- **`Intl.DurationFormat`**, which `Temporal.Duration.toLocaleString` waits on.
-  Both are refused by name.
-- **`Intl.Locale`**, whose tag every surface here takes as a string.
 - **`Intl.Segmenter` and `Segments` in a type position.** Both carry the
   granularity in the type, a word segment having an `isWordLike` the other two
-  do not, so neither name stands for one type. The other seven resolve in a
+  do not, so neither name stands for one type. The other eight resolve in a
   type annotation to what `new` answers with, `intl_type` being the mapping.
 
-The two `Todo`s are `Intl.RelativeTimeFormat.prototype.formatToParts`, where
-node's array holds two object shapes and an array here holds one type, and
-`Intl.DateTimeFormat.prototype.formatRangeToParts`, whose
-`UFormattedDateInterval` `formatRange` already opens.
+The seven `Todo`s are all on `Intl.Locale`, and all seven answer about what a
+locale *has* rather than what it says: `getCalendars`, `getCollations`,
+`getHourCycles`, `getNumberingSystems`, `getTimeZones`, `getTextInfo` and
+`getWeekInfo`. Each is a different enumeration and three are not keyword lists
+at all, the zones being the region's, the text info the script's direction and
+the week info three numbers out of the supplemental data.
 
 ## What is left, measured
 
@@ -424,7 +433,8 @@ string here is UTF-8 and cannot carry an unpaired surrogate:
 1. Locale resolution, which is the larger of the two open sweeps above and is
    ICU's `LocaleMatcher` rather than a walk. 43 cases of 7,248.
 2. A range's parts for a three-fraction-digit currency, 280 of 3,328.
-3. The two `Todo`s: `RelativeTimeFormat.formatToParts`, which wants an array
-   that can hold two record shapes, and `DateTimeFormat.formatRangeToParts`,
-   which wants the walk the number half already has.
-4. `Intl.DurationFormat`, and `Temporal.Duration.toLocaleString` behind it.
+3. `Intl.Locale`'s seven `get*` members, each a different enumeration.
+4. `Date.prototype.toTemporalInstant` and the four `Stats` instant properties,
+   which are one mechanism rather than four members: a row in `src/api/` has no
+   way to answer a `lib/` class's type, and the loader has no reason to carry
+   `Temporal` into a program that never writes the name.

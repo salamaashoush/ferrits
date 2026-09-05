@@ -129,14 +129,14 @@ console.log("dur ls", Intl.DurationFormat.supportedLocalesOf(["de-DE", "zz"]).jo
 // spelling: `keyTypeData.res` is what turns a tag's `-u-co-` into
 // `@collation=`, and without it in the slice the same tag reads back `@co=`
 // and every keyword answered `undefined`.
-for (const t of ["en-US", "zh-Hans-CN-u-ca-chinese-nu-hanidec", "de-DE-u-co-phonebk-kn-true-kf-upper", "ar-EG", "sr-Latn-RS", "en", "th-TH-u-ca-buddhist-hc-h23", "und", "nb-NO"]) {
+for (const t of ["en-US", "zh-Hans-CN-u-ca-chinese-nu-hanidec", "de-DE-u-co-phonebk-kn-true-kf-upper", "ar-EG", "sr-Latn-RS", "en", "th-TH-u-ca-buddhist-hc-h23", "und", "nb-NO", "en-US-u-fw-mon"]) {
   const x = new Intl.Locale(t);
   console.log("loc   ", JSON.stringify({
     baseName: x.baseName, language: x.language, script: x.script, region: x.region,
     calendar: x.calendar, collation: x.collation, hourCycle: x.hourCycle,
     caseFirst: x.caseFirst, numeric: x.numeric, numberingSystem: x.numberingSystem,
-    toString: x.toString(), maximize: x.maximize().toString(),
-    minimize: x.minimize().toString(),
+    firstDayOfWeek: x.firstDayOfWeek, toString: x.toString(),
+    maximize: x.maximize().toString(), minimize: x.minimize().toString(),
   }));
 }
 // The options, which are folded onto the identifier rather than kept beside

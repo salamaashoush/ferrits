@@ -1871,6 +1871,7 @@ const LOCALE_KEYS: &[(&str, &str)] = &[
     ("hourCycle", "hours"),
     ("caseFirst", "colcasefirst"),
     ("numberingSystem", "numbers"),
+    ("firstDayOfWeek", "fw"),
     ("numeric", "colnumeric"),
 ];
 

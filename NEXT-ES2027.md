@@ -58,15 +58,15 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 575  built
- 106  declared and refused by name
+ 595  built
+ 111  declared and refused by name
   13  refused, and not in the API table at all
- 136  on a type that does not exist here
-  60  known to the checker, no probe could call them
+ 110  on a type that does not exist here
+  61  known to the checker, no probe could call them
  890  members in all
 
 ES2026    16 of 16 built
-ES2027   214 of 258 built
+ES2027   215 of 258 built
 ```
 
 **All seven ES2026 proposals are finished**: `Math.sumPrecise`,
@@ -76,13 +76,14 @@ ES2027   214 of 258 built
 **All four ES2027 proposals are built or nearly so**: `Atomics.pause`, which is
 the only member of that surface needing no threads, Explicit Resource
 Management, Joint Iteration, and Temporal, which is 211 of its 243 members.
-`ZonedDateTime` is built and so is `toLocaleString` on seven of the eight
-classes that have instances: five format through `Intl.DateTimeFormat`, and a
-`PlainYearMonth` and a `PlainMonthDay` throw the `RangeError` node throws for
-them, their calendar being `iso8601` where every locale's is its own. A
-`Duration` is the one without the member, `Intl.DurationFormat` being a surface
-this build has not. `NEXT-TEMPORAL.md` is the area file and `NEXT-ICU.md` the
-other one.
+`ZonedDateTime` is built and so is `toLocaleString` on all eight classes that
+have instances: five format through `Intl.DateTimeFormat`, a `PlainYearMonth`
+and a `PlainMonthDay` throw the `RangeError` node throws for them, their
+calendar being `iso8601` where every locale's is its own, and a `Duration` goes
+through `Intl.DurationFormat`. What is left of Temporal is
+`Date.prototype.toTemporalInstant`, which is a mechanism rather than a member:
+a row in `src/api/` has no way to spell a `lib/` class's type.
+`NEXT-TEMPORAL.md` is the area file and `NEXT-ICU.md` the other one.
 
 Temporal is a `lib/` module reached by the global rather than nine builtin
 types: `GLOBAL_LIBRARIES` in `src/api/mod.rs` lets a global resolve to a

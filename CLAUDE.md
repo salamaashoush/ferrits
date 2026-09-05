@@ -23,11 +23,11 @@ under `runtime/vendor/icu/`, sources and the 31.6 MB data package both, so a
 program's output stopped being a function of the machine that built it, and
 `--icu` slices that package per program: `src/icu.rs` reads and writes ICU's
 own format rather than shelling out to `icupkg`, and a program that formats a
-number in one locale carries 21 of its 4,305 items. All eight surfaces are
-built, thirty-six members with two `Todo`s left, and 127,616 generated cases
-hold them against node. The second axis, `uconfig.h`'s switches, was measured
-and declined: nine of them link and save 0.17%. What is left is in that file's
-"what is left, measured".
+number in one locale carries 21 of its 4,305 items. All ten surfaces ECMA-402
+has are built, sixty members with seven `Todo`s left, and 147,376 generated
+cases hold them against node. The second axis, `uconfig.h`'s switches, was
+measured and declined: nine of them link and save 0.17%. What is left is in
+that file's "what is left, measured".
 
 `NEXT-EXTEND.md` is two built areas that were one brief. What a program may add
 to a surface this compiler laid out, which is TypeScript's four
@@ -306,12 +306,15 @@ table, all nine classes being built, so the fall-through is there for the next
 global rather than for this one. It is at the namespace level and does not
 reach an instance member, so a class the library exports carries its whole
 surface or the rest reads as undeclared: `toLocaleString` is the one that does,
-on seven of the eight classes that have instances. Five format through
-`Intl.DateTimeFormat` and two throw the `RangeError` node throws for them; a
-`Duration` has no such member at all, `Intl.DurationFormat` being a surface
-this build has not, and so reads as undeclared rather than as a refusal naming
-it. That is the cost of a `lib/` surface and is why the fall-through above is
-at the namespace level.
+on all eight classes that have instances. Five format through
+`Intl.DateTimeFormat`, two throw the `RangeError` node throws for them, and a
+`Duration` goes through `Intl.DurationFormat`.
+
+What that shape still cannot do is answer *with* a library's class.
+`Date.prototype.toTemporalInstant` is declared and not built for that reason
+and no other: a row in `src/api/` has no way to spell `Temporal.Instant`, and
+the loader has no reason to carry the module into a program that never writes
+the name. The four `Stats` instant properties are the same one gap.
 
 **A new builtin type** that carries no type of its own, which is most of them,
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its

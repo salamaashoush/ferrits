@@ -293,6 +293,10 @@ members! {
             Lower::Rt("ts_intl_locale_keyword", &[Recv, Const(Lit::Str("colcasefirst"))]);
         prop numberingSystem() -> (Opt<Str>) =
             Lower::Rt("ts_intl_locale_keyword", &[Recv, Const(Lit::Str("numbers"))]);
+        // `fw`, which has no legacy name of its own and so is asked for under
+        // the key BCP-47 gives it.
+        prop firstDayOfWeek() -> (Opt<Str>) =
+            Lower::Rt("ts_intl_locale_keyword", &[Recv, Const(Lit::Str("fw"))]);
         // The one keyword ECMA-402 reports as a boolean rather than as its
         // text.
         prop numeric() -> Bool = Lower::Rt("ts_intl_locale_numeric", &[Recv]);

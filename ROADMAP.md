@@ -992,18 +992,16 @@ These are compile errors with a specific message, never silent divergence:
   array and the generic path; the other seventy-five each have a dup and drop
   of their own and none of them is a value that can cross. A socket, a timer
   and a database handle are refused where they are written
-- `Intl.DurationFormat` and `Intl.Locale`, the two ECMA-402 surfaces node has
-  and this does not. Each is a compile error naming it, and the first says what
-  it holds up: `Temporal.Duration.toLocaleString` is the one member of the nine
-  `Temporal` classes that has nowhere to go. A tag is a string everywhere here,
-  which is what the second would have wrapped
-- `Intl.RelativeTimeFormat.prototype.formatToParts`, because node's array holds
-  two object shapes: a numeric part carries a third key naming the unit and a
-  literal part does not, and an array here holds one type. A record with an
-  optional `unit` would print the key on the literals, where node has none.
-  `Intl.DateTimeFormat.prototype.formatRangeToParts` is the other one declared
-  and not built, and is the walk rather than the shape: `formatRange` already
-  opens the `UFormattedDateInterval` it needs
+- the seven members of `Intl.Locale` that answer about what a locale *has*
+  rather than what it says: `getCalendars`, `getCollations`, `getHourCycles`,
+  `getNumberingSystems`, `getTimeZones`, `getTextInfo` and `getWeekInfo`. Each
+  is a different enumeration and three are not keyword lists at all, the zones
+  being the region's, the text info the script's direction and the week info
+  three numbers out of the supplemental data. The rest of the surface is built
+- `Date.prototype.toTemporalInstant`, and the four `Stats` properties node
+  answers as a `Temporal.Instant`. One mechanism rather than five members: a
+  row in `src/api/` has no way to spell a `lib/` class's type, and the loader
+  has no reason to carry `Temporal` into a program that never writes the name
 - `Intl.Segmenter` and `Segments` in a *type* position. Both carry the
   granularity in the type, a word segment having an `isWordLike` the other two
   do not, so neither name stands for one type; the construction gives a value
@@ -1039,15 +1037,15 @@ generator rather than copied:
 <!-- ledger:counts -->
 
 ```
- 575  built
- 106  declared and refused by name
+ 595  built
+ 111  declared and refused by name
   13  refused, and not in the API table at all
- 136  on a type that does not exist here
-  60  known to the checker, no probe could call them
+ 110  on a type that does not exist here
+  61  known to the checker, no probe could call them
  890  members in all
 
 ES2026    16 of 16 built
-ES2027   214 of 258 built
+ES2027   215 of 258 built
 ```
 
 Every one of those is a compile error naming the member, so nothing measured is
