@@ -1162,6 +1162,30 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   return d;
 }
 
+// `Object.fromEntries(map)`, which is the same table under the other type.
+//
+// A `Dict` and a `Map<string, V>` are one runtime object, so what this answers
+// is the source's own shape with a reference taken on every key and value. The
+// entries and the index are copied rather than rebuilt for the reason
+// `tsi_map_dense_copy` gives: a string key hashes by value, so it lands in the
+// slot the source's index already points at.
+TsMap *ts_dict_from_map(TsMap *m) {
+  if (!m) return ts_map_new(TS_MAP_KEY_STR, NULL, NULL);
+  TsMap *d = tsi_map_dense_copy(m);
+  if (!d) return ts_map_new(m->key_kind, m->kops, m->vops);
+  for (int64_t i = 0, n = d->used; i < n; i++) {
+    MapEntry *e = &d->entries[i];
+    if (!e->live) continue;
+    if (d->key_kind == TS_MAP_KEY_STR) ts_str_dup(e->ks);
+    if (d->vops && d->vops->dup) {
+      void *v;
+      memcpy(&v, &e->val, sizeof v);
+      d->vops->dup(v);
+    }
+  }
+  return d;
+}
+
 // One live entry's key and value, written over what `tsi_map_dense_copy` left
 // there. The slot's hash and its place in the index are the source's and stay
 // as they are, the two keys being equal by value.

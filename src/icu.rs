@@ -778,6 +778,11 @@ pub struct Surfaces {
     /// locale's own data, so a slice narrower than every locale would answer
     /// differently from node. A program that asks carries them all.
     pub supported: bool,
+    /// `String.prototype.normalize`, which is not an `Intl` surface and needs
+    /// the package all the same: NFC and NFD are compiled into the library and
+    /// NFKC and NFKD are a table in it. A program that only normalises carries
+    /// `nfkc.nrm` and no locale's bundle at all.
+    pub normalize: bool,
 }
 
 impl Surfaces {
@@ -800,6 +805,7 @@ impl Surfaces {
             supported: has("_supported_one")
                 || has("_supported_many")
                 || has("@ts_intl_supported_values"),
+            normalize: has("@ts_str_normalize"),
         }
     }
 
@@ -815,6 +821,7 @@ impl Surfaces {
             || self.segmenter
             || self.duration
             || self.locale
+            || self.normalize
     }
 }
 

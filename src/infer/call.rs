@@ -1716,7 +1716,7 @@ impl<'a> Infer<'a> {
         if cname == "AggregateError" && self.a.builtin_error {
             self.err(
                 n.span,
-                "`AggregateError` is only produced by `Promise.any` here; declare a                  class of your own to construct one directly",
+                "`AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly",
             );
             return Ty::Class("AggregateError".into());
         }
@@ -1887,7 +1887,16 @@ impl<'a> Infer<'a> {
         if cname == "Promise" {
             let t = match &n.type_arguments {
                 Some(a) => self.resolve(&a.params[0]),
-                None => Ty::Void,
+                // `const p: Promise<number> = new Promise((res) => res(1))`
+                // writes the type once, on the binding, which is where `tsc`
+                // reads it from too. Without it the executor's `resolve` took
+                // a `void` and the call inside it was an error naming a type
+                // the program never wrote, so every one of these had to
+                // repeat itself as `new Promise<number>`.
+                None => match hint.map(Ty::inner) {
+                    Some(Ty::Promise(inner)) => (**inner).clone(),
+                    _ => Ty::Void,
+                },
             };
             // A `Promise<void>` settles with a value a call may leave out
             // rather than with no value at all, which is one parameter of the
@@ -2059,7 +2068,7 @@ impl<'a> Infer<'a> {
                     _ => {
                         self.err(
                             n.span,
-                            "`new AsyncLocalStorage` needs the type of its store, either as                              `new AsyncLocalStorage<T>()` or from the annotation on what it                              is assigned to",
+                            "`new AsyncLocalStorage` needs the type of its store, either as `new AsyncLocalStorage<T>()` or from the annotation on what it is assigned to",
                         );
                         Ty::Void
                     }
@@ -2077,7 +2086,7 @@ impl<'a> Infer<'a> {
                 self.err(
                     n.span,
                     format!(
-                        "an `AsyncLocalStorage` here stores a value held as a pointer, and                          `{}` is not one; wrap it in an object",
+                        "an `AsyncLocalStorage` here stores a value held as a pointer, and `{}` is not one; wrap it in an object",
                         self.a.show(&store)
                     ),
                 );
@@ -2292,7 +2301,7 @@ impl<'a> Infer<'a> {
                     self.err(
                         e.span(),
                         format!(
-                            "`new WebSocket`'s second argument is one subprotocol, as a                              string; a list of them is not built, because choosing between                              them is a decision this runtime cannot be told, and this is a {}",
+                            "`new WebSocket`'s second argument is one subprotocol, as a string; a list of them is not built, because choosing between them is a decision this runtime cannot be told, and this is a {}",
                             self.a.show(&got)
                         ),
                     );
@@ -2619,7 +2628,7 @@ impl<'a> Infer<'a> {
                     self.err(
                         e.span(),
                         format!(
-                            "`new Headers` takes an object written out at the call or                              another `Headers`, and this is a {}",
+                            "`new Headers` takes an object written out at the call or another `Headers`, and this is a {}",
                             self.a.show(&got)
                         ),
                     );
@@ -3125,7 +3134,7 @@ impl<'a> Infer<'a> {
                     self.err(
                         e.span(),
                         format!(
-                            "`new Request` takes its options as an object written out                              at the call, and this is a {}",
+                            "`new Request` takes its options as an object written out at the call, and this is a {}",
                             self.a.show(&got)
                         ),
                     );
@@ -4826,7 +4835,7 @@ impl<'a> Infer<'a> {
                     if c.arguments.len() > 1 {
                         self.err(
                             m.span,
-                            "`then` with a second callback is not supported; use                              `.catch(...)` after it, which is the same thing and                              reads better",
+                            "`then` with a second callback is not supported; use `.catch(...)` after it, which is the same thing and reads better",
                         );
                         return Ty::Num;
                     }
@@ -4853,7 +4862,18 @@ impl<'a> Infer<'a> {
                             format!("`then`'s callback takes `{}`, but the promise settles with `{value}`", self.a.show(want)),
                         );
                     }
-                    return Ty::Promise(Box::new(f.ret.clone()));
+                    // A callback answering with a promise *chains*: the
+                    // promise `then` hands back adopts it rather than settling
+                    // with it, so `p.then(step).then(step)` is a
+                    // `Promise<number>` at every link where `step` answers
+                    // one. Without the flattening the second link was handed a
+                    // `Promise<number>` where its parameter said `number`, and
+                    // `step(1).then(step).then(step)` did not compile.
+                    let ret = match f.ret.inner() {
+                        Ty::Promise(r) => (**r).clone(),
+                        _ => f.ret.clone(),
+                    };
+                    return Ty::Promise(Box::new(ret));
                 }
                 if prop == "catch" {
                     let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(
@@ -4883,6 +4903,26 @@ impl<'a> Infer<'a> {
                     // never written and trapped on it. Where the promise itself
                     // settles with nothing there is nothing to answer with and
                     // `compatible` says so, so this needs no exception for it.
+                    // A promise that can never fulfil has no value to union
+                    // with, and `never | R` is `R`: `Promise.reject(e)` is a
+                    // `Promise<never>` and `.catch(() => 1)` is a
+                    // `Promise<number>` here as it is in tsc. Comparing the
+                    // two instead reported a union with no representation,
+                    // which is the right answer for two real types and the
+                    // wrong one for the empty one.
+                    // A handler answering with a promise chains, exactly as
+                    // `then`'s callback does: the promise `catch` hands back
+                    // adopts it rather than settling with it.
+                    let ret = match f.ret.inner() {
+                        Ty::Promise(r) => (**r).clone(),
+                        _ => f.ret.clone(),
+                    };
+                    if value == Ty::Never {
+                        return Ty::Promise(Box::new(ret));
+                    }
+                    if ret != f.ret && self.compatible(&ret, &value) {
+                        return Ty::Promise(Box::new(value));
+                    }
                     if !self.compatible(&f.ret, &value) {
                         let ret = f.ret.clone();
                         self.err(

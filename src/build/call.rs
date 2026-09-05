@@ -1230,7 +1230,7 @@ impl<'a> Builder<'a> {
             // than a call, for three reasons: `fetch` reads an options object
             // written at the call, `structuredClone` walks the type it was
             // handed and names the function the emitter wrote for it, and
-            // `BigInt` is three conversions under one name. Named here rather
+            // `BigInt` is four conversions under one name. Named here rather
             // than dispatched from `Lower::Custom`, because the rest of the
             // globals carry `globals::call`, which comes back to the match
             // below and would be a loop.
@@ -1251,23 +1251,6 @@ impl<'a> Builder<'a> {
                     "BigInt" => Ok(Some(crate::build::lower::globals::big_int(self, cx)?)),
                     _ => Ok(Some(crate::build::lower::globals::structured_clone(self, cx)?)),
                 }
-            }
-            // Four argument types rather than one, and which of them decides
-            // the conversion: a string is read as digits and not through a
-            // double, so `BigInt("9007199254740993")` is exact.
-            "BigInt" => {
-                let cx = crate::build::lower::Cx {
-                    member: entry,
-                    call: c,
-                    recv: None,
-                    recv_ty: Ty::Void,
-                    recv_repr: Repr::F64,
-                    ty,
-                    repr,
-                    span: c.span,
-                    visible: None,
-                };
-                Ok(Some(crate::build::lower::globals::big_int(self, cx)?))
             }
             "String" => {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {

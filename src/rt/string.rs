@@ -64,4 +64,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_str_split", "ptr", &["ptr", "ptr", "double"], Flag::NOUNWIND),
     rt("ts_str_new_lit", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_num_to_fixed", "ptr", &["double", "double"], Flag::NOUNWIND),
+    // `normalize`, which is ICU's normaliser and so lives in
+    // `runtime/intl.c`: that is the file that has ICU. Not `NOUNWIND`, a form
+    // outside the four being the `RangeError` node throws.
+    rt("ts_str_normalize", "ptr", &["ptr", "ptr"], Flag::NONE),
 ];

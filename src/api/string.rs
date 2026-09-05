@@ -155,7 +155,11 @@ members! {
         // Unicode normalisation needs the decomposition and composition
         // tables, which are a hundred kilobytes of data this does not carry.
         // Declared so a program asking for it is told that by name.
-        opt0 normalize(Str) -> Str = Lower::Todo;
+        // ICU's normaliser under the four names the standard gives it,
+        // which is `runtime/intl.c` because that is the file that has ICU.
+        // Outside those four is the `RangeError` node throws.
+        opt0 normalize(Str) -> Str =
+            Lower::Rt("ts_str_normalize", &[Recv, AtOr(0, S("NFC"))]);
     }
 
     "String" {

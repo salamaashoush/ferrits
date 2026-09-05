@@ -27,4 +27,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     // loop, the comparison depending on the element type; this is the one
     // element type C ever has to ask about.
     rt("ts_str_array_has", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    // `Object.fromEntries(map)`: the same table under the other type, a
+    // `Dict` and a `Map<string, V>` being one runtime object. The entries and
+    // the index are copied rather than rebuilt, a string key hashing by value.
+    rt("ts_dict_from_map", "ptr", &["ptr"], Flag::NOUNWIND),
 ];

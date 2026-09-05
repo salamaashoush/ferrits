@@ -282,6 +282,15 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let Some(t) = r.args().first() else {
         return Err("`Object.fromEntries` needs an array of pairs".into());
     };
+    // A `Map` is what `Object.fromEntries` is most often handed, and a `Dict`
+    // is the same runtime object under the other type, so the answer is its
+    // value type and the copy is the table's own shape.
+    if let Ty::Map(k, v) = t.inner() {
+        if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+            return Err(format!("`Object.fromEntries` needs string keys, got `{k}`"));
+        }
+        return Ok(Ty::Dict(v.clone()));
+    }
     let Ty::Array(e) = t.inner() else {
         return Err(format!("`Object.fromEntries` needs an array of pairs, got `{t}`"));
     };

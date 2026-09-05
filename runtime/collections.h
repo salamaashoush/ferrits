@@ -63,6 +63,11 @@ TsMap *tsi_map_like(const TsMap *m);
 // releases it. NULL for a table keyed by an object, whose index is by address
 // and so does not survive the keys being copied. `runtime/clone.c` says why.
 TsMap *tsi_map_dense_copy(const TsMap *m);
+
+// `Object.fromEntries(map)`: the same table under the other type, with a
+// reference taken on every key and value. A `Dict` and a `Map<string, V>` are
+// one runtime object.
+TsMap *ts_dict_from_map(TsMap *m);
 void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val);
 // One release of a key, through whichever pair the key kind names. What
 // `runtime/clone.c` needs it for is that `ts_map_insert` takes a reference of

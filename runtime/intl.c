@@ -46,6 +46,7 @@
 #include <unicode/udatpg.h>
 #include <unicode/uldnames.h>
 #include <unicode/ulistformatter.h>
+#include <unicode/unorm2.h>
 #include <unicode/ucurr.h>
 #include <unicode/utypes.h>
 #include <unicode/ufieldpositer.h>
@@ -887,6 +888,63 @@ static int32_t tsi_to_utf16(TsString *s, UChar *out, int32_t cap) {
   snprintf(message, sizeof message, "Intl could not be set up: %s", u_errorName(err));
   tsi_throw_named("RangeError", message);
 }
+
+// `String.prototype.normalize(form)`, which is ICU's normaliser under the four
+// names the standard gives it.
+//
+// Here rather than in `text.c` because ICU is what knows the tables, and this
+// is the file that has it. The text goes to UTF-16 and back, which is what
+// every other ICU call here does: the normaliser's whole interface is over
+// code units.
+TsString *ts_str_normalize(TsString *s, TsString *form) {
+  if (!s || s->len == 0) {
+    if (s) ts_str_dup(s);
+    return s ? s : ts_str_new_lit("");
+  }
+  const char *f = form ? tsi_cstr(form) : "NFC";
+  UErrorCode err = U_ZERO_ERROR;
+  const UNormalizer2 *n2 = NULL;
+  if (!f || strcmp(f, "NFC") == 0) n2 = unorm2_getNFCInstance(&err);
+  else if (strcmp(f, "NFD") == 0) n2 = unorm2_getNFDInstance(&err);
+  else if (strcmp(f, "NFKC") == 0) n2 = unorm2_getNFKCInstance(&err);
+  else if (strcmp(f, "NFKD") == 0) n2 = unorm2_getNFKDInstance(&err);
+  else {
+    tsi_throw_named("RangeError",
+                    "The normalization form should be one of NFC, NFD, NFKC, NFKD.");
+  }
+  if (U_FAILURE(err) || !n2) tsi_icu_failed(err);
+  int64_t bytes = ts_str_bytes(s);
+  // One UTF-16 unit per byte bounds the input, and a decomposition can grow:
+  // three units per input unit is the standard's own bound for the four forms
+  // here, and the call is asked again with the length it wants if it is not.
+  int32_t cap = (int32_t)bytes + 1;
+  UChar *in = tsi_xalloc_k((size_t)cap * sizeof(UChar), TS_K_MISC);
+  int32_t n = tsi_to_utf16(s, in, cap);
+  int32_t out_cap = n * 3 + 8;
+  UChar *out = tsi_xalloc_k((size_t)out_cap * sizeof(UChar), TS_K_MISC);
+  err = U_ZERO_ERROR;
+  int32_t wrote = unorm2_normalize(n2, in, n, out, out_cap, &err);
+  if (err == U_BUFFER_OVERFLOW_ERROR) {
+    tsi_stat_release((size_t)out_cap * sizeof(UChar));
+    free(out);
+    out_cap = wrote + 1;
+    out = tsi_xalloc_k((size_t)out_cap * sizeof(UChar), TS_K_MISC);
+    err = U_ZERO_ERROR;
+    wrote = unorm2_normalize(n2, in, n, out, out_cap, &err);
+  }
+  tsi_stat_release((size_t)cap * sizeof(UChar));
+  free(in);
+  if (U_FAILURE(err)) {
+    tsi_stat_release((size_t)out_cap * sizeof(UChar));
+    free(out);
+    tsi_icu_failed(err);
+  }
+  TsString *r = tsi_from_utf16(out, wrote);
+  tsi_stat_release((size_t)out_cap * sizeof(UChar));
+  free(out);
+  return r;
+}
+
 
 /// The same, naming the skeleton, which is what a syntax error is about: the
 /// options the program wrote became that string and the message is useless

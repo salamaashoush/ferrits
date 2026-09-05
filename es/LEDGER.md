@@ -13,8 +13,8 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **601** built
-- **105** declared and refused by name
+- **602** built
+- **104** declared and refused by name
 - **13** refused, and not in the API table at all
 - **110** on a type that does not exist here
 - **61** known to the checker, no probe could call them
@@ -29,7 +29,7 @@ absence of one. `undeclared` is the number to reduce, and `declared` is
 where a member goes on the way to `built`.
 
 What no probe here can see is a member this compiler accepts and gets
-wrong. That is `./test.sh` and `./conformance.sh`, and it is why a member
+wrong. That is `just conformance`, and it is why a member
 built for the first time needs an example beside it.
 
 ## ES2026 — 16 of 16 built
@@ -772,7 +772,7 @@ is not there yet, with the sentence the compiler answers with.
 
 - `raw` declared — `String.raw` is declared and not built yet
 
-### String.prototype — 33 built, 17 declared, 0 undeclared, 1 no type, 0 unclear
+### String.prototype — 34 built, 16 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.iterator)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `anchor` declared — `String.prototype.anchor` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
@@ -786,7 +786,6 @@ is not there yet, with the sentence the compiler answers with.
 - `link` declared — `String.prototype.link` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `match` declared — `String.prototype.match` is declared and not built yet
 - `matchAll` declared — `String.prototype.matchAll` is declared and not built yet
-- `normalize` declared — `String.prototype.normalize` is declared and not built yet
 - `search` declared — `String.prototype.search` is declared and not built yet
 - `small` declared — `String.prototype.small` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `strike` declared — `String.prototype.strike` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is

@@ -2347,6 +2347,27 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call(helper, vec![v], Ty::BigInt, Repr::F64);
             return Ok((rv, Ty::BigInt, Repr::F64));
         }
+        // `+s` and `-s` over anything that is not already a number are the
+        // conversion `Number(s)` is, which is what the operator means and what
+        // `+process.argv[2]` rests on. A number falls through to the arms
+        // below, where unary plus is the value and negation is one
+        // instruction.
+        if matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus) {
+            let at = self.node_ty_opt(u.argument.node_id()).map(|t| t.inner().clone());
+            if matches!(
+                at,
+                Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Bool | Ty::BoolLit(_))
+            ) {
+                let (rv, t, r) = self.expr(&u.argument)?;
+                let o = self.materialise(rv, t.clone(), r);
+                let (rv, t, r) = self.to_number_op(o, &t, r, repr, u.argument.span())?;
+                if u.operator == UnaryOperator::UnaryPlus {
+                    return Ok((rv, t, r));
+                }
+                let v = self.materialise(rv, t.clone(), r);
+                return Ok((RValue::Unary(UnOp::Neg, v), t, r));
+            }
+        }
         let op = match u.operator {
             UnaryOperator::UnaryNegation => UnOp::Neg,
             UnaryOperator::LogicalNot => UnOp::Not,

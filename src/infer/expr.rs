@@ -722,8 +722,18 @@ impl<'a> Infer<'a> {
                         Ty::BigInt
                     }
                     UnaryOperator::UnaryNegation if a.inner() == &Ty::BigInt => Ty::BigInt,
+                    // `+s` and `-s` over a string are `Number(s)` and its
+                    // negation, which is what tsc allows and what the idiom
+                    // means: `+process.argv[2]` is how a program reads a
+                    // number out of an argument. A boolean is the same
+                    // conversion one step shorter.
                     UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus => {
-                        if !a.is_num() {
+                        if !a.is_num()
+                            && !matches!(
+                                a.inner(),
+                                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Bool | Ty::BoolLit(_)
+                            )
+                        {
                             self.err(u.span, format!("expected `number`, found `{a}`"));
                         }
                         Ty::Num

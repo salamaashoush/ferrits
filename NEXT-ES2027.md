@@ -58,8 +58,8 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 601  built
- 105  declared and refused by name
+ 602  built
+ 104  declared and refused by name
   13  refused, and not in the API table at all
  110  on a type that does not exist here
   61  known to the checker, no probe could call them

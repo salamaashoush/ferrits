@@ -582,6 +582,14 @@ pub fn from_entries<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     };
     let vty = *vty;
     let (rv, at, ar) = b.expr(e)?;
+    // A `Map<string, V>` is the same runtime object a `Dict` is, so this is
+    // the table's own shape copied with a reference taken on every key and
+    // value rather than a walk that reinserts each.
+    if matches!(at.inner(), Ty::Map(..)) {
+        let m = b.materialise(rv, at, ar);
+        let out = b.rt_call("ts_dict_from_map", vec![m], cx.ty.clone(), Repr::F64);
+        return Ok((out, cx.ty.clone(), Repr::F64));
+    }
     let Ty::Array(pair) = at.inner().clone() else {
         return err(b.file, cx.span, format!("`Object.fromEntries` needs an array of pairs, got `{at}`"));
     };
