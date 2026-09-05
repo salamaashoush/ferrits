@@ -1,6 +1,8 @@
 //! `node:worker_threads`, which is the shared-nothing half of the
-//! parallelism decision: one loop per thread sharing no heap needs none of the
-//! whole-program sharing analysis stage 7 of `NEXT-CONCURRENCY.md` wants.
+//! parallelism decision.
+//!
+//! One loop per thread sharing no heap needs none of the whole-program
+//! sharing analysis stage 7 of `NEXT-CONCURRENCY.md` wants.
 //!
 //! A worker here is a `pthread` running an entry point this binary already
 //! has. `new Worker("./w.ts")` names a file, the loader resolves it while

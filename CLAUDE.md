@@ -166,7 +166,7 @@ never an approximation.
 ## The API surface is one table
 
 Every method, static, global and node module is declared in `crates/tsllvm/src/api/`, one
-file per service, and `infer.rs` and `crates/tsllvm/build.rs` both read it. A member is a
+file per service, and `infer/` and `build/` both read it. A member is a
 line carrying its signature and how it lowers, so the two cannot disagree about
 arity, which they used to and which produced IR that verified and then
 miscompiled.
@@ -233,19 +233,25 @@ Nothing else, and in particular no dispatch: a member the table names is found
 by it. `just abi` then checks the helper exists and takes the number of
 arguments the member passes it.
 
-**A whole new surface** is three files carrying its name and one line
-registering each:
+**A whole new surface** is three files carrying its name, and nothing
+else:
 
-- `crates/tsllvm/src/api/<x>.rs`, plus `mod <x>;` and `<x>::MEMBERS` in `TABLES`, both in
-  `crates/tsllvm/src/api/mod.rs`
-- `crates/tsllvm/src/rt/<x>.rs`, plus `mod <x>;` and `<x>::MEMBERS` in `TABLES`, both in
-  `crates/tsllvm/src/rt/mod.rs`
-- `crates/tsllvm/src/build/lower/<x>.rs` for whatever is `Custom`, plus `pub mod <x>;` in
-  `crates/tsllvm/src/build/lower/mod.rs`
+- `crates/tsllvm/src/api/<x>.rs`, whose `members!` is its table
+- `crates/tsllvm/src/rt/<x>.rs`, whose `MEMBERS` is its helpers
+- `crates/tsllvm/src/build/lower/<x>.rs` for whatever is `Custom`
 
-A surface a program can `import` is also a line in `MODULES`. A new
-`runtime/<x>.c` is a line in `RUNTIME_UNITS` in `crates/tsllvm/src/main.rs`, whose length is
-written out beside it.
+`crates/tsllvm/build.rs` reads the three directories and writes the `mod`
+lines and the `TABLES` each `mod.rs` includes, so a file is a surface the
+moment it exists and there is no list to forget. A file with no table, the
+way `api/record.rs` and `api/libs.rs` are helpers beside the surfaces, is
+a module and no table; a directory with a `mod.rs`, the way `api/gfx/` is,
+contributes each of its files. One surface per file, which is why `Timeout`
+and `Immediate` are files rather than modules inside `globals.rs`.
+
+A surface a program can `import` is also a line in `MODULES`, which stays a
+hand-kept list because half its entries are specifiers with no file behind
+them. A new `runtime/<x>.c` is a line in `RUNTIME_UNITS` in
+`crates/tsllvm/src/runtime/units.rs`, whose length is written out beside it.
 
 **A surface of this project's own** goes under the `tsllvm:` prefix, and the
 prefix is part of its name in `MODULES`: `normalise` answers `tsllvm:tui` for
