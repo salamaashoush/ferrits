@@ -61,3 +61,6 @@ benchmarks/**
 /site/dist/
 /site/.astro/
 /.ferridriver/
+
+# Copied from the root by the site build; the root one is the source.
+site/public/install.sh

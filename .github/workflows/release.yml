@@ -1,0 +1,119 @@
+# A tag becomes binaries on the release page, and `install.sh` fetches them.
+#
+# Every target is built on its own architecture rather than cross-compiled.
+# The compiler embeds its C runtime and its TypeScript library and links them
+# into whatever it is asked to build, so a cross-built compiler would still be
+# producing host objects; native runners keep that honest and keep the build
+# script's clang detection looking at the machine it will run on.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag to build and publish
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: macos-13
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} -p tsllvm
+
+      # The binary is the whole artifact: the C runtime and the TypeScript
+      # library are packed into it by the build script, so nothing else has to
+      # travel beside it.
+      - name: Check it runs
+        run: |
+          BIN=target/${{ matrix.target }}/release/tsllvm
+          "$BIN" --version
+          printf 'console.log("ok");\n' > /tmp/smoke.ts
+          "$BIN" build /tmp/smoke.ts --release -o /tmp/smoke
+          test "$(/tmp/smoke)" = "ok"
+
+      - name: Package
+        run: |
+          NAME=tsllvm-${{ matrix.target }}
+          mkdir -p "dist/$NAME"
+          cp target/${{ matrix.target }}/release/tsllvm "dist/$NAME/"
+          cp LICENSE README.md "dist/$NAME/"
+          tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
+          if command -v shasum >/dev/null; then
+            shasum -a 256 "dist/$NAME.tar.gz" | awk '{print $1}' > "dist/$NAME.tar.gz.sha256"
+          else
+            sha256sum "dist/$NAME.tar.gz" | awk '{print $1}' > "dist/$NAME.tar.gz.sha256"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tsllvm-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # `install.sh` is served from the site as well, but a copy on the release
+      # means a pinned version can always be installed the same way.
+      - name: Collect
+        run: |
+          cp install.sh dist/
+          ls -l dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/install.sh

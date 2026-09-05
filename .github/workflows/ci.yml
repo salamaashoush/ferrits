@@ -1,0 +1,70 @@
+# What a push has to pass before anyone looks at it.
+#
+# This is not the whole gate. `just ready` builds every fixture at --release
+# and compares its bytes against node's, runs the sanitisers and the Linux
+# container, and takes minutes on a machine with clang, node, bun and docker
+# all present. What runs here is the part that is cheap and catches the most:
+# the workspace compiles with every clippy lint denied, the unit tests pass,
+# the ABI table agrees with the runtime it names, and the site builds clean.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust:
+    name: workspace
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # The compiler emits LLVM IR and hands it to clang, and the runtime is C
+      # compiled with -Werror, so clang is a build dependency and not an
+      # optional extra.
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets --workspace
+
+      - name: Unit tests
+        run: cargo test --workspace --quiet
+
+      # `abi` runs in-process and needs no fixtures, so it is the one gate
+      # group that is free here. It is also the one whose failure produces IR
+      # that verifies and then miscompiles.
+      - name: The ABI table against the runtime
+        run: cargo gate run abi
+
+  site:
+    name: site
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.0'
+      - name: Build
+        working-directory: site
+        run: |
+          bun install --frozen-lockfile
+          bun run build

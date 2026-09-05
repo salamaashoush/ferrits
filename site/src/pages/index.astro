@@ -61,7 +61,11 @@ const rps = [
             <li>Nothing else on the machine</li>
           </ul>
           <div class="get">
-            <Copy cmd="git clone https://github.com/salamaashoush/tsllvm && cargo build --release" label="No installer yet. Build it in one command." />
+            <Copy cmd="curl -fsSL https://tsllvm.dev/install.sh | sh" label="Install" />
+            <p class="get-note">
+              macOS and Linux, Apple silicon and x86-64. Building a program needs
+              <a href="https://clang.llvm.org/">clang</a> on the machine, which the compiler emits through.
+            </p>
           </div>
         </div>
 
@@ -284,8 +288,11 @@ const rps = [
       surface and recording what the compiler said; the performance figures come from runs on one idle machine, each
       one repeatable.
     </p>
+    <div class="get get-center">
+      <Copy cmd="curl -fsSL https://tsllvm.dev/install.sh | sh" />
+    </div>
     <div class="hero-cta" style="justify-content:center">
-      <a class="btn btn-primary" href="/benchmarks/">Benchmarks <span class="arrow">→</span></a>
+      <a class="btn btn-primary" href="/benchmarks/">Every measurement <span class="arrow">→</span></a>
       <a class="btn btn-ghost" href={REPO}>Source on GitHub</a>
     </div>
   </div>
@@ -305,6 +312,16 @@ const rps = [
     .get {
       margin-top: 1.6rem;
       max-width: 34rem;
+    }
+    .get-center {
+      max-width: 30rem;
+      margin-inline: auto;
+      text-align: left;
+    }
+    .get-note {
+      margin: 0.7rem 0 0;
+      font-size: 0.79rem;
+      color: var(--ink-3);
     }
     .cta-end {
       text-align: center;

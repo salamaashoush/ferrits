@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "astro dev",
-    "build": "astro build",
+    "dev": "cp ../install.sh public/install.sh && astro dev",
+    "build": "cp ../install.sh public/install.sh && astro build",
     "preview": "astro preview"
   },
   "dependencies": {

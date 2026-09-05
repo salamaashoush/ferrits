@@ -58,17 +58,18 @@ it was handed rather than a document built at run time.
 
 ## Using it
 
-Builds and passes its own gate on macOS and on Linux. `mise install` gets the
-pinned node, bun and `just`; `bun install` gets the `tsc` and `@types/node`
-that the conformance gate type checks against; rustup reads
-`rust-toolchain.toml`. What is left is a clang new enough for `-std=c23`,
-LLVM's `opt`, and docker for `just linux`. `mise.toml` says what each one is
-for and what is skipped without it.
+```
+curl -fsSL https://tsllvm.dev/install.sh | sh
+```
+
+macOS and Linux, on Apple silicon and x86-64. The script fetches one binary
+from the release page, checks its digest and puts it in `~/.tsllvm/bin`;
+`--version <tag>` pins a release and `--dir` puts it somewhere else. The
+compiler emits LLVM IR and hands it to clang, which also compiles the C
+runtime it links in, so building a program needs a clang new enough for
+`-std=c23` on the machine. `TSLLVM_CLANG` names one somewhere else.
 
 ```
-cargo build --release
-alias tsllvm=./target/release/tsllvm
-
 tsllvm build app.ts -o app        # compile to a native executable
 tsllvm run   app.ts a b c         # compile and run; everything after the file is the program's
 tsllvm check app.ts               # type check only
@@ -86,6 +87,13 @@ That is the whole command line, and `tsllvm build --help` is the rest of it:
 build and cached after it, the way cargo compiles a dependency, so there is
 nothing to warm and no command for it; `tsllvm clean` says what the cache
 holds and removes it.
+
+Building the compiler instead of installing it: `mise install` gets the pinned
+node, bun and `just`, `bun install` gets the `tsc` and `@types/node` the
+conformance gate type checks against, and rustup reads `rust-toolchain.toml`.
+What is left is clang, LLVM's `opt`, and docker for `just linux`; `mise.toml`
+says what each is for and what is skipped without it. Then `cargo build
+--release`, and the compiler is `target/release/tsllvm`.
 
 The settings that are a program's rather than one build's go in
 `tsllvm.toml` beside it, under `[build]`, and a flag on the command line wins
