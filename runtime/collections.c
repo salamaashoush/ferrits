@@ -175,8 +175,18 @@ void tsi_array_free_blocks(TsArray *a) {
 
 __attribute__((noinline)) static void array_free(TsArray *a) {
   if (a->eops && a->eops->drop) {
-    for (int64_t i = 0; i < a->len; i++)
-      a->eops->drop(ts_load_ptr(a->data + i * a->elem_size));
+    // The stride, the payload and the release are held rather than read per
+    // element. The call in the loop can write anything as far as the compiler
+    // knows, so it reloaded all four of them each time round and put an `imul`
+    // on the critical path; releasing a thousand strings was 20 instructions
+    // an element where the work is four. Nothing under here can move this
+    // array: its count is at one and the only reference left is the one being
+    // let go, so an element that reaches back is a cycle, which is the
+    // collector's and not this loop's.
+    void (*drop)(void *) = a->eops->drop;
+    const char *at = a->data;
+    int64_t w = a->elem_size;
+    for (int64_t i = 0, n = a->len; i < n; i++, at += w) drop(ts_load_ptr(at));
   }
   // A view frees nothing of the payload: the bytes belong to the buffer and to
   // every other view of it, and what it gives back is the reference it holds.
