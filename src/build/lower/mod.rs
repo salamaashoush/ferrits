@@ -23,6 +23,11 @@ pub struct Cx<'a> {
     /// none, and a lowering that needs one says so rather than assuming.
     pub recv: Option<Operand>,
     pub recv_ty: Ty,
+    /// How the receiver is held, which a lowering that answers it needs and
+    /// cannot read off its type: `Repr` is a fact about the slot rather than
+    /// about the type, and handing a `double` back where an `i64` was wanted
+    /// reads the bits as the wrong thing.
+    pub recv_repr: Repr,
     pub ty: Ty,
     pub repr: Repr,
     pub span: Span,

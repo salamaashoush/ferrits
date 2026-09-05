@@ -18,8 +18,12 @@ impl<'a> Builder<'a> {
             return err(self.file, c.span, format!("`Number.{prop}` takes one argument"));
         };
         match prop {
-            // x is an integer when truncating it changes nothing, and NaN and
-            // the infinities fail that test on their own.
+            // x is an integer when truncating it changes nothing *and* it is
+            // finite. NaN fails the first on its own, differing from itself;
+            // an infinity does not, `trunc` of one being itself, so this used
+            // to answer true for `Infinity` where node answers false. The
+            // magnitude test below is what both arms need and what
+            // `isSafeInteger` already had.
             //
             // `isSafeInteger` asks one more thing, and sharing this without it
             // answered true for 2^53: an integer is safe when it is the only
@@ -39,9 +43,6 @@ impl<'a> Builder<'a> {
                     Ty::Bool,
                     Repr::Int,
                 );
-                if prop == "isInteger" {
-                    return Ok((RValue::Use(whole), Ty::Bool, Repr::Int));
-                }
                 let mag = self.into_temp(
                     RValue::Call {
                         func: Callee::Intrinsic("llvm.fabs.f64".into(), "double"),
@@ -50,9 +51,13 @@ impl<'a> Builder<'a> {
                     Ty::Num,
                     Repr::F64,
                 );
-                let limit = Operand::Const(Const::F64(9007199254740991f64.to_bits()));
+                let (op, limit) = if prop == "isInteger" {
+                    (BinOp::Lt, f64::INFINITY.to_bits())
+                } else {
+                    (BinOp::Le, 9007199254740991f64.to_bits())
+                };
                 let small = self.into_temp(
-                    RValue::Binary(BinOp::Le, mag, limit),
+                    RValue::Binary(op, mag, Operand::Const(Const::F64(limit))),
                     Ty::Bool,
                     Repr::Int,
                 );
@@ -108,4 +113,16 @@ pub fn value_of_arm<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     let (_, ty, repr, _) = (cx.call, cx.ty.clone(), cx.repr, cx.span);
             let r = b.operand_repr(&recv);
             Ok(b.convert(RValue::Use(recv), Ty::Num, r, &ty, repr))
+}
+
+/// `valueOf` on a primitive wrapper, which is the receiver.
+///
+/// A `boolean` is one machine bit here and a `bigint` is a counted value; in
+/// neither case is there a wrapper object to unwrap, so the call is the
+/// receiver and folds away rather than costing a helper and the counting
+/// either side of it.
+pub fn identity<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let from = cx.recv_ty.clone();
+    Ok(b.convert(RValue::Use(recv), from, cx.recv_repr, &cx.ty, cx.repr))
 }

@@ -1512,6 +1512,11 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         // it reaches the same surface: what the set says is which values a
         // program may write, not what may be asked of one.
         Ty::Num | Ty::NumSet(_) => Some("Number.prototype"),
+        // A `boolean` is one machine bit and has no wrapper object, and its
+        // two members are the bit and the two words for it. `prototype_surface`
+        // knew this and the lookup did not, so `true.toString()` was refused as
+        // a member `boolean` has not got.
+        Ty::Bool | Ty::BoolLit(_) => Some("Boolean.prototype"),
         Ty::Array(_) => Some("Array.prototype"),
         Ty::Map(..) => Some("Map.prototype"),
         Ty::AsyncLocalStorage(_) => Some("AsyncLocalStorage.prototype"),
@@ -1983,6 +1988,36 @@ pub static LIBRARIES: &[(&str, &str)] = &[
 /// bind the name shadows the global and gets its own binding, which is the
 /// rule every other global here follows.
 pub static GLOBAL_LIBRARIES: &[(&str, &str)] = &[("Temporal", "lib/temporal/index.ts")];
+
+/// The members a global-backed library adds to a surface *this* table laid
+/// out, and the global each one belongs to.
+///
+/// `Date.prototype.toTemporalInstant` answers a `Temporal.Instant`, which is
+/// an ordinary program class in `lib/temporal/`: it has no `ty::BUILTINS` row
+/// and no `t!` arm, so no row here can spell its type. What can is TypeScript,
+/// and `src/infer/extend.rs` is already the mechanism for a member declared
+/// and defined there over a surface laid out here. So the library carries both
+/// halves and this file carries nothing.
+///
+/// The name is here because the *loader* has to know. A program that writes
+/// `new Date().toTemporalInstant().toString()` never writes `Temporal`, so
+/// the unresolved-reference scan that carries the module finds no reason to,
+/// and the member would be undeclared in exactly the programs that reach for
+/// it. A file naming one of these carries the library the way a file naming
+/// the global does.
+pub static GLOBAL_LIBRARY_MEMBERS: &[(&str, &str)] = &[
+    ("toTemporalInstant", "Temporal"),
+    ("atimeInstant", "Temporal"),
+    ("mtimeInstant", "Temporal"),
+    ("ctimeInstant", "Temporal"),
+    ("birthtimeInstant", "Temporal"),
+];
+
+/// The global whose library defines this member, where the name is one of
+/// them.
+pub fn global_library_member(name: &str) -> Option<&'static str> {
+    GLOBAL_LIBRARY_MEMBERS.iter().find(|(m, _)| *m == name).map(|(_, g)| *g)
+}
 
 /// The key a global-backed library is filed under in a unit's dependencies.
 ///

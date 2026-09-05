@@ -12,6 +12,46 @@ pub fn call<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     }
 }
 
+/// `BigInt(x)`, which takes four types and turns each into a value of no
+/// fixed width.
+///
+/// A string is not a number here: node reads it as digits and answers what
+/// they say, so `BigInt("9007199254740993")` is exact where the double route
+/// would round it. The grammar is not a literal's either, which is why
+/// `ts_bigint_from_str` is a second parser and not `ts_bigint_parse`.
+pub fn big_int<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`BigInt` takes a value to convert");
+    };
+    let (rv, t, r) = b.expr(arg)?;
+    let got = t.inner().clone();
+    match &got {
+        // Already one, so the call is the argument.
+        Ty::BigInt => Ok((rv, Ty::BigInt, r)),
+        Ty::Str => {
+            let v = b.materialise(rv, t, r);
+            let out = b.rt_call("ts_bigint_from_str", vec![v], Ty::BigInt, Repr::F64);
+            Ok((out, Ty::BigInt, Repr::F64))
+        }
+        // `BigInt(true)` is `1n`, which is the boolean widened to a number and
+        // then converted: node has no separate rule for it.
+        Ty::Bool | Ty::BoolLit(_) | Ty::Num | Ty::NumSet(_) => {
+            let v = b.materialise(rv, t, r);
+            let (v, _, _) = b.convert(RValue::Use(v), got, r, &Ty::Num, Repr::F64);
+            let v = b.materialise(v, Ty::Num, Repr::F64);
+            let out = b.rt_call("ts_bigint_from_f64", vec![v], Ty::BigInt, Repr::F64);
+            Ok((out, Ty::BigInt, Repr::F64))
+        }
+        other => err(
+            b.file,
+            arg.span(),
+            format!(
+                "`BigInt` takes a number, a string, a boolean or a `bigint`, and this                  is a `{other}`"
+            ),
+        ),
+    }
+}
+
 /// `unref`, `ref` and `refresh` on a `Timeout`, each of which answers the
 /// timer so a program can chain, which is what node's do.
 pub fn timer<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

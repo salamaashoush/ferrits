@@ -933,6 +933,7 @@ pub fn callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 call: cx.call,
                 recv: None,
                 recv_ty: Ty::Void,
+                recv_repr: Repr::F64,
                 ty: out.clone(),
                 repr: Repr::F64,
                 span: cx.span,

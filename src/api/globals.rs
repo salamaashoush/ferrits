@@ -69,8 +69,11 @@ members! {
         // half and `if (x)` already asks for it.
         fn Boolean(_) -> Bool = Lower::Custom(crate::build::lower::globals::call);
         // The conversion, which refuses a number that is not an integer: there
-        // is no rounding here and `BigInt(1.5)` is a `RangeError` in node.
-        fn BigInt(Num) -> BigInt = Lower::Rt("ts_bigint_from_f64", &[At(0)]);
+        // is no rounding here and `BigInt(1.5)` is a `RangeError` in node. A
+        // string, a boolean and a `bigint` are the other three node takes, and
+        // the signature is `_` because the lowering is what decides which of
+        // the four this is and refuses the rest by name.
+        fn BigInt(_) -> BigInt = Lower::Custom(crate::build::lower::globals::big_int);
         // Node answers a `Timeout` rather than a number, and so does this: a
         // number would have to be looked up in a table the loop does not keep,
         // and `clearTimeout` is what the answer is for.

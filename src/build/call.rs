@@ -1081,6 +1081,7 @@ impl<'a> Builder<'a> {
                     call: c,
                     recv: None,
                     recv_ty: Ty::Void,
+                    recv_repr: Repr::F64,
                     ty,
                     repr,
                     span: c.span,
@@ -1090,6 +1091,23 @@ impl<'a> Builder<'a> {
                     return Ok(Some(crate::build::lower::httpc::fetch(self, cx)?));
                 }
                 Ok(Some(crate::build::lower::globals::structured_clone(self, cx)?))
+            }
+            // Four argument types rather than one, and which of them decides
+            // the conversion: a string is read as digits and not through a
+            // double, so `BigInt("9007199254740993")` is exact.
+            "BigInt" => {
+                let cx = crate::build::lower::Cx {
+                    member: entry,
+                    call: c,
+                    recv: None,
+                    recv_ty: Ty::Void,
+                    recv_repr: Repr::F64,
+                    ty,
+                    repr,
+                    span: c.span,
+                    visible: None,
+                };
+                Ok(Some(crate::build::lower::globals::big_int(self, cx)?))
             }
             "String" => {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
@@ -1778,6 +1796,7 @@ impl<'a> Builder<'a> {
                     call: c,
                     recv: None,
                     recv_ty: Ty::Void,
+                    recv_repr: Repr::F64,
                     ty: ret,
                     repr: ret_repr,
                     span: c.span,
@@ -2558,6 +2577,7 @@ impl<'a> Builder<'a> {
                     call: c,
                     recv: None,
                     recv_ty: Ty::Void,
+                    recv_repr: Repr::F64,
                     ty,
                     repr,
                     span: c.span,
@@ -2676,6 +2696,7 @@ impl<'a> Builder<'a> {
                         call: c,
                         recv: Some(recv),
                         recv_ty: base,
+                        recv_repr,
                         ty,
                         repr,
                         span: m_span,
