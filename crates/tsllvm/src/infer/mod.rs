@@ -1755,6 +1755,20 @@ pub struct Infer<'a> {
     /// Reserved before the body is resolved, so a type that mentions itself
     /// finds the slot rather than instantiating again forever.
     instantiations: HashMap<(FileId, String, Vec<Ty>), u32>,
+    /// The instantiations made since a caller asked to be told, so it can undo
+    /// them.
+    ///
+    /// A generic interface is laid out once per set of arguments and the
+    /// answer is kept, which is what makes two files naming one instantiation
+    /// name one layout. One built before its bases have their members would
+    /// keep a layout missing every inherited one, so `declare_consts`, which
+    /// reads an annotation ahead of everything, undoes those and lets the walk
+    /// build them again against a filled base. Only those: an instantiation
+    /// whose bases were filled is the same layout whenever it is made.
+    fresh_instances: Option<Vec<(FileId, String, Vec<Ty>)>>,
+    /// Whether the base just merged had no members yet, which is what makes
+    /// the instantiation around it provisional.
+    base_unfilled: bool,
     /// The type each parameter in scope stands for, innermost last.
     type_params: Vec<HashMap<String, Ty>>,
     /// An `interface C` standing beside a `class C`, by the name both carry.
@@ -2068,6 +2082,8 @@ fn analyze_once<'a>(
         fn_instances: HashMap::default(),
         pending_instances: Vec::new(),
         instantiations: HashMap::default(),
+        fresh_instances: None,
+        base_unfilled: false,
         type_params: Vec::new(),
         class_ifaces: vec![HashMap::default(); n],
         ext_decls: HashMap::default(),

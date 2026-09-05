@@ -67,6 +67,19 @@ A qualified type name is as deep as the declaration wrote it. `A.B.C` where
 is the one-level case with the depth left to the declaration; a namespace
 holding a namespace inside one file was already flattened whole.
 
+An `extends` clause takes a witness as well as a layout. An interface every
+member of which is methods is the first, and it is still a set of members a
+derived interface inherits, which reading only the layout made `interface
+Some<A> extends Pipeable` refuse for a base that was not an interface.
+
+A generic interface is laid out once per set of arguments and the answer is
+kept, so one built before its bases have their members would keep a layout
+missing every inherited one. `declare_consts` reads an annotation ahead of
+everything and undoes the instantiations it made for exactly that reason; the
+walk builds them again where the bases are filled. Only those, an
+instantiation whose bases were filled being the same layout whenever it is
+made.
+
 A structural type every member of which is a method is satisfied by any value
 that has those methods: the value travels as a witness carrying the pointer
 and the table of those methods bound to it, which is what `process.stdout`
@@ -326,6 +339,7 @@ it. Site counts over that set, as the work went:
 | `this` in an interface | 540 |
 | a qualified base | 530 |
 | a class as a union member, and `readonly x = "lit"` | 414 |
+| `globalThis.X`, a witness base, a provisional layout undone | 394 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own

@@ -1430,7 +1430,7 @@ impl<'a> Infer<'a> {
             // this one was read.
             let TSTypeName::IdentifierReference(id) = &h.type_name else {
                 let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
-                let Ty::Shape(base) = *built.inner() else {
+                let (Ty::Shape(base) | Ty::Iface(base)) = *built.inner() else {
                     if !matches!(built.inner(), Ty::Error) {
                         self.err(h.span, "a base has to name an interface");
                     }
@@ -1451,7 +1451,7 @@ impl<'a> Infer<'a> {
             if let Some(a) = &h.type_arguments {
                 let written: Vec<&'a TSType<'a>> = a.params.iter().collect();
                 let built = self.instantiate(name, h.span, &written, file as FileId);
-                let Ty::Shape(base) = *built.inner() else {
+                let (Ty::Shape(base) | Ty::Iface(base)) = *built.inner() else {
                     self.err(h.span, format!("`{name}` is not an interface, so it is not a base"));
                     continue;
                 };
@@ -2661,6 +2661,9 @@ impl<'a> Infer<'a> {
                     .shapes
                     .push(Shape { name: Some(name.to_string()), ..Default::default() });
                 self.instantiations.insert(id.clone(), idx);
+                if let Some(log) = &mut self.fresh_instances {
+                    log.push(id.clone());
+                }
                 self.a.shape_origin.insert(idx, (name.to_string(), id.2));
                 let save = self.file;
                 self.file = g.file;
@@ -2736,7 +2739,7 @@ impl<'a> Infer<'a> {
             ..Default::default()
         });
         self.instantiations.insert(id.clone(), idx);
-        self.a.shape_origin.insert(idx, (name.to_string(), id.2));
+        self.a.shape_origin.insert(idx, (name.to_string(), id.2.clone()));
         // The body names types in its own file's scope, which is not the
         // scope of whoever wrote the arguments.
         let save = self.file;
@@ -2747,7 +2750,12 @@ impl<'a> Infer<'a> {
         // Base<T>` binds its own `T` into the base, which is the whole reason
         // a generic base could not be read in the declaration pass beside the
         // plain ones: the arguments do not exist until there is a use.
+        let outer_unfilled = std::mem::take(&mut self.base_unfilled);
         let inherited = self.inherited_fields(&d.extends, from);
+        if self.base_unfilled && let Some(log) = &mut self.fresh_instances {
+            log.push(id);
+        }
+        self.base_unfilled = outer_unfilled;
         let value = self.index_value(&d.body.body);
         let built = match value {
             Some(v) => Some(Ty::Dict(Box::new(v))),
@@ -2796,7 +2804,7 @@ impl<'a> Infer<'a> {
             // declares, and `named_ty` is where a name is resolved.
             let TSTypeName::IdentifierReference(id) = &h.type_name else {
                 let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
-                let Ty::Shape(bi) = *built.inner() else {
+                let (Ty::Shape(bi) | Ty::Iface(bi)) = *built.inner() else {
                     if !matches!(built.inner(), Ty::Error) {
                         self.err(h.span, "a base has to name an interface");
                     }
@@ -2825,13 +2833,25 @@ impl<'a> Infer<'a> {
             } else {
                 self.instantiate(id.name.as_str(), h.span, &written, home)
             };
-            let Ty::Shape(bi) = *base.inner() else {
+            // `Ty::Iface` as well as `Ty::Shape`: an interface every member
+            // of which is a method is a witness rather than a layout, and it
+            // is still a set of members a derived one inherits. Reading only
+            // the layout made `interface Some<A> extends Pipeable` a base that
+            // was not an interface.
+            let (Ty::Shape(bi) | Ty::Iface(bi)) = *base.inner() else {
                 self.err(
                     h.span,
                     format!("`{}` is not an interface, so it is not a base", id.name),
                 );
                 continue;
             };
+            // A base with no members yet is one `define_types` has not
+            // reached, and merging it contributes nothing that will still be
+            // true later. The instantiation around this is provisional, and
+            // `instantiate` logs it so whoever asked this early can undo it.
+            if self.a.shapes[bi as usize].fields.is_empty() {
+                self.base_unfilled = true;
+            }
             for f in self.a.shapes[bi as usize].fields.clone() {
                 match out.iter().position(|b: &Field| b.name == f.name) {
                     Some(i) => out[i] = f,
@@ -4341,6 +4361,15 @@ impl<'a> Infer<'a> {
                         q.right.name.as_str(),
                         here,
                     );
+                }
+                // `globalThis.RegExp` is `RegExp`, which is what the prefix
+                // means: a program writes it to say it wants the global rather
+                // than whatever the enclosing scope calls the name. Guarded on
+                // the name being unbound, so a program with a `globalThis` of
+                // its own keeps it.
+                if ns.name == "globalThis" && self.sym_of(ns).is_none() {
+                    let here = self.file;
+                    return self.type_ref(span, targs, q.right.name.as_str(), here);
                 }
                 // `Intl.NumberFormat` in a type position, which nothing
                 // above resolves: the global is not a module, so there is
@@ -6540,8 +6569,19 @@ impl<'a> Infer<'a> {
                     // `tc_var_decl`, which is where it was always answered.
                     Some(a) => {
                         let before = self.errors.len();
+                        // Anything this instantiates is undone: the bases are
+                        // filled by `define_types` below, so a layout made
+                        // here would be one missing every inherited member and
+                        // would be kept for the whole program. The walk builds
+                        // it again where everything it needs exists.
+                        let outer = self.fresh_instances.replace(Vec::new());
                         let t = self.resolve(&a.type_annotation);
-                        if self.errors.len() == before {
+                        let made = std::mem::replace(&mut self.fresh_instances, outer);
+                        let fresh = made.unwrap_or_default();
+                        for key in &fresh {
+                            self.instantiations.remove(key);
+                        }
+                        if self.errors.len() == before && fresh.is_empty() {
                             Some(t)
                         } else {
                             // Whatever it could not resolve, `tc_var_decl`
