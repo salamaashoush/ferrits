@@ -1604,6 +1604,9 @@ pub struct Export<'a> {
     generic_shape: Option<(FileId, &'a TSInterfaceDeclaration<'a>)>,
     generic_fn: Option<GenericFn<'a>>,
     generic_class: Option<GenericClass<'a>>,
+    /// A namespace of types: the file that declares it and the prefix its
+    /// members carry there.
+    type_ns: Option<(FileId, String)>,
     var: Option<SymbolId>,
     enumeration: Option<String>,
     /// `export * as ns from "./m"`.
@@ -1620,6 +1623,7 @@ impl Export<'_> {
             && self.generic_shape.is_none()
             && self.generic_fn.is_none()
             && self.generic_class.is_none()
+            && self.type_ns.is_none()
             && self.var.is_none()
             && self.enumeration.is_none()
             && self.module.is_none()
@@ -1772,6 +1776,15 @@ pub struct Infer<'a> {
     /// A body is resolved in the file that wrote it, which is why the file it
     /// came from travels with it.
     aliases: Vec<HashMap<String, (FileId, &'a TSType<'a>)>>,
+    /// A namespace of types, by the name this file reaches it under: the file
+    /// that declares it and the prefix its members carry there.
+    ///
+    /// `export declare namespace Repeat { interface Options {} }` puts the
+    /// member at `Repeat.Options` in its own file, and an importer writing
+    /// `import type { Repeat }` then `Repeat.Options` has only the local name
+    /// to go on. A namespace import is the other spelling and needs no prefix,
+    /// which is why this is a pair rather than a file.
+    type_ns: Vec<HashMap<String, (FileId, String)>>,
     /// A namespace member's bare name, and the qualified one it stands for.
     ///
     /// `declare namespace dayjs { type ConfigType = ...; class Dayjs {} }`
@@ -2185,6 +2198,7 @@ fn analyze_once<'a>(
         file: 0,
         code: Vec::new(),
         aliases: vec![HashMap::default(); n],
+        type_ns: vec![HashMap::default(); n],
         ns_bare: vec![HashMap::default(); n],
         global_types: HashMap::default(),
         generic_aliases: vec![HashMap::default(); n],

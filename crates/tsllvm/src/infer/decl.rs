@@ -191,6 +191,7 @@ impl<'a> Infer<'a> {
         e.generic_alias = e.generic_alias.or_else(|| t.generic_alias.clone());
         e.generic_shape = e.generic_shape.or(t.generic_shape);
         e.generic_class = e.generic_class.or_else(|| t.generic_class.clone());
+        e.type_ns = e.type_ns.or_else(|| t.type_ns.clone());
         e.enumeration = e.enumeration.or_else(|| t.enumeration.clone());
         e
     }
@@ -372,6 +373,9 @@ impl<'a> Infer<'a> {
         }
         if let Some(g) = e.generic_class {
             self.generic_classes[file].insert(local.to_string(), g);
+        }
+        if let Some(n) = e.type_ns {
+            self.type_ns[file].insert(local.to_string(), n);
         }
         if let Some(k) = &e.enumeration {
             self.a.enum_scope[file].insert(local.to_string(), k.clone());
@@ -558,6 +562,7 @@ impl<'a> Infer<'a> {
             generic_shape: self.generic_shapes[file].get(name).copied(),
             generic_fn: self.generic_fns[file].get(name).cloned(),
             generic_class: self.generic_classes[file].get(name).cloned(),
+            type_ns: self.type_ns[file].get(name).cloned(),
             enumeration: self.a.enum_scope[file].get(name).cloned(),
             var: None,
             module: None,
@@ -1172,6 +1177,16 @@ impl<'a> Infer<'a> {
     /// resolved, so a type may refer to itself or to one declared later.
     pub(super) fn declare_types(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
+        // Every namespace this file's top level declares, so that a file
+        // importing the name by itself can reach the members under it. Inside
+        // the declaring file `Repeat.Options` is already the flat name a
+        // member is registered under, and that is what the prefix is for.
+        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+            let Statement::TSNamespaceDeclaration(m) = stmt else { continue };
+            let name = m.id.name.as_str().to_string();
+            let prefix = format!("{name}.");
+            self.type_ns[file].insert(name, (self.file, prefix));
+        }
         let cyclic = Self::cyclic_layout_aliases(body);
         let mut decls = Self::type_decls(body);
         // `class C {}` beside `interface C {}` is one thing with the members
@@ -4451,6 +4466,21 @@ impl<'a> Infer<'a> {
                     let here = self.file;
                     return self.type_ref(span, targs, &flat, here);
                 }
+                // `import type { Repeat }` and then `Repeat.Options`, where
+                // `Repeat` is a namespace another file declares. The member is
+                // registered flat there, so what this needs is that file and
+                // the prefix; a namespace import is the other spelling of the
+                // same reach and carries no prefix at all.
+                if let Some(head) = leftmost(tn)
+                    && let Some((f, prefix)) = self.type_ns[self.file as usize]
+                        .get(head.name.as_str())
+                        .cloned()
+                    && let Some(flat) = dotted(tn)
+                    && let Some((_, rest)) = flat.split_once('.')
+                {
+                    let name = format!("{prefix}{rest}");
+                    return self.type_ref(span, targs, &name, f);
+                }
                 // A namespace import with a name of any depth behind it,
                 // which is the one-level case below with the depth left to
                 // the declaration: `Schema.Annotations.Annotations` is the
@@ -7505,6 +7535,12 @@ fn declared_names(d: &Declaration<'_>) -> Vec<String> {
         Declaration::TSTypeAliasDeclaration(t) => vec![t.id.name.as_str().to_string()],
         Declaration::TSInterfaceDeclaration(t) => vec![t.id.name.as_str().to_string()],
         Declaration::TSEnumDeclaration(t) => vec![t.id.name.as_str().to_string()],
+        // A namespace of types is a name a program imports on its own and
+        // then writes members under, and reaching it needs the export to say
+        // so. `export declare namespace Repeat { interface Options {} }` is
+        // Effect's own shape, and `import type { Repeat }` beside it read as
+        // "not exported by".
+        Declaration::TSNamespaceDeclaration(m) => vec![m.id.name.as_str().to_string()],
         Declaration::VariableDeclaration(v) => v
             .declarations
             .iter()
