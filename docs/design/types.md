@@ -237,7 +237,20 @@ already does: a string expression widens to `string` and a
 `const` bound to one widens with it, so what the key needs is the text. The
 answer is recorded in `Analysis::key_names`, `index_key` being the same
 arrangement for the reading side, so the builder cannot spell a slot the
-layout reserved under another name. A unique symbol is not built.
+layout reserved under another name.
+
+A unique symbol is the third thing `tsc` reads a name off and is not built,
+which is a decision rather than a gap. `declare const TypeId: unique symbol`
+with `readonly [TypeId]: X` beside it is a brand, and a brand needs identity
+in the checker and no representation, so the name is the easy half: a
+reserved spelling no identifier can collide with, which is what `#private`
+and `@@iterator` already are. What has no answer is the parameter's own type.
+Every `Ty` here is a type a value can have, and `typeof TypeId` is a type with
+one value and no bytes. It would need a variant no value occupies, with the
+arm in `Display`, `mir::rc_managed` and the rest that implies. Or it would
+need a refusal at every use of the name as a value, which is where the error
+belongs and not at the declaration. Effect writes 27 of them,
+all in `Unify.ts`, and every one is phantom.
 
 ## Interfaces of call signatures
 

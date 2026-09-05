@@ -134,6 +134,48 @@ it is not built. A value put in such a slot has to be as wide as the slot, so
 `show<A extends string>(a: A): string` and an unconstrained parameter has
 nothing but `unknown` to write.
 
+## What a call site can settle, and what it cannot
+
+A generic *function declaration* is monomorphised at the call: `read_type_args`
+walks the declared parameters against the arguments written, settles each
+parameter, and the body is compiled once per set. A generic method on a class
+is the same walk under the receiver's own arguments. Both work because the
+callee is a declaration the compiler can compile again.
+
+A generic signature written as a *type* is not that, and the difference is the
+run time rather than the checker. `interface Id { same<A>(a: A): A }` is a slot
+holding one closure with one entry, so two calls at two type arguments have one
+body between them; answering `number` for `id.same(3)` while that body was
+compiled over `unknown` is a double read as a raw double, which verifies and
+then miscompiles. The erasure above is what makes the slot honest, and the
+precision it costs is real.
+
+Three shapes, and what each would need:
+
+- **A member of an interface.** One slot per set of type arguments, the way a
+  generic class is one class per set. The layout then depends on the
+  instantiations checking discovers, which is what `instantiate` already
+  reserves a shape for, and the value put in the slot has to be compiled once
+  per instantiation as well.
+- **A `const` bound to a generic arrow**, which is how a library writes a
+  combinator: `export const map = <V, U>(self: HashSet<V>, f: (value: V) => U)
+  => ...`. The callee is a declaration here, so this is the same
+  monomorphisation a `function` gets, and what stands in the way is that an
+  arrow is not a `Function`: `GenericFn` holds one, and the builder compiles an
+  arrow through the lambda path, which is keyed by scope and syntax and
+  therefore already has the shape a per-instantiation body needs.
+- **A `const` annotated with an overload set and bound to a call**, which is
+  Effect's `export const map: { <A, B>(f): ...; <A, E, R, B>(self, f): ... } =
+  internal.map`. Nothing here is a declaration to compile again: the value is
+  whatever `dual(2, ...)` answered. A call could still pick which overload it
+  matches and settle that overload's parameters, and the answer would have
+  nowhere to go, the entry being the erased one. This is the shape that needs a
+  representation decision rather than more inference.
+
+The second is the one to build first. It is sound, it is the form a library
+writes, and it reuses `read_type_args` and the scoped-lambda keying that are
+already there.
+
 ## `= any` on a constrained parameter is the constraint
 
 `any` is refused as a value's type, and `README.md`'s first wall says why. A
