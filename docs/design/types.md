@@ -72,6 +72,14 @@ member of which is methods is the first, and it is still a set of members a
 derived interface inherits, which reading only the layout made `interface
 Some<A> extends Pipeable` refuse for a base that was not an interface.
 
+Where the base is neither and the interface has nothing of its own, the
+interface is a name for that base. `interface JsonArray extends
+ReadonlyArray<Json> {}` is how a library gives a name to an array or a record
+it means to be one type: no member for a layout to hold means nothing to
+reconcile, and the answer is what the base resolved to. Two bases stays the
+refusal it was, a record and an array having no one representation between
+them.
+
 A generic interface is laid out once per set of arguments and the answer is
 kept, so one built before its bases have their members would keep a layout
 missing every inherited one. `declare_consts` reads an annotation ahead of
@@ -374,14 +382,32 @@ it. Site counts over that set, as the work went:
 | a class indexed by a key | 292 |
 | `typeof` a member of a surface the table has | 280 |
 | a base its namespace writes unqualified, a forward type parameter | 275 |
+| a generic arrow monomorphised, and three reads a call site missed | 274 |
+| a namespace of types a file exports, and a bare name inside one | 265 |
+| a rest after an optional, an interface that is its own base | 261 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
 type parameters unbound, which is `Function.ts` and `Pipeable.ts` entire, 1,043
 sites.
 
-Of what is left, 106 of 280 are refused by decision: `any` 46, `PropertyKey`
-39, `symbol` 11 and `Function` 10. That is the reading this measurement was
+**Every number in that table is the declaration passes alone**, and knowing
+that is what makes the rest of it readable. The walk stops before a body is
+typed where anything earlier reported, so a reachable set with 261 sites in it
+has had no expression checked at all. Effect is the first library big enough
+for the difference to matter: with the checkpoint lifted, the same set read
+26,833 sites when this branch began and reads 13,723 now.
+
+The two counts move independently, and the second is where the work of this
+branch landed. A generic arrow bound to a `const` cost one site in the first
+and 6,799 in the second, because the files that write one fail earlier for
+other reasons: `Channel.ts`, `Stream.ts` and `internal/effect.ts` are two
+thirds of that. Read the first count as what stands between Effect and a build
+and the second as how much of it is typed once that is gone.
+
+Of what is left, 106 of 261 are refused by decision: `any` 46, `PropertyKey`
+39, `symbol` 11 and `Function` 10. The four have not moved through any of the
+work above, and nothing unbuilt can move them. That is the reading this measurement was
 for. A program builds where the reachable set has no errors at all, so the
 three refusals above are between this compiler and Effect as much as anything
 unbuilt is, and two of them are in the implementation of `pipe`:
@@ -390,7 +416,8 @@ beside it. Whether that is worth reversing is a question about what `any` is
 refused for, which the paragraph above says is a judgement about diagnostics
 rather than about soundness, and the answer is not in this file yet.
 
-Four roots hold most of the rest, and the largest is a wall rather than a gap.
+Four roots hold most of the other 155, and the largest is a wall rather than a
+gap.
 Forty-five are `class X extends Data.TaggedError("X")<{...}>`, a base that is
 a call: both factories are a `const` carrying a constructor type over an
 implementation cast to `any`, so there is no declaration for the closed world
@@ -400,6 +427,12 @@ the checker has no way to hold: answering `A[]` would take the `[]` that `tsc`
 refuses. Twenty-one are a `unique symbol` key, refused above. And nineteen are
 an interface that is callable and has properties, which is a function type and
 a layout in one value.
+
+About thirty sites sit outside the eight, and every one now reads as something
+behind a wall rather than a gap of its own: `Transaction` has no `Service`
+because its base is a call, `CookiesError` has no `reason` for the same
+reason, and `typeof Yield` names nothing because `Symbol()` is refused. What
+this branch worked through was the rest of that tail.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to
@@ -419,7 +452,11 @@ satisfied by another layout. A stored property added to a builtin. A write
 through an index into a union of records, where a `string[]` into the map of
 strings is a wrong store rather than a wrong type. A method as a value (`c.m`,
 write `c.m.bind(c)`). `Function` as a callable of anything, `PropertyKey` and
-`ArrayBufferView` being answered as the unions they are.
+`ArrayBufferView` being answered as the unions they are. A default beside a rest
+parameter, the body deciding whether to run a default from the count the call
+appends and a call packing a rest appending none; write the parameter `?` and
+read the absence, which is `console.timeLog`'s own signature and which
+compiles.
 
 Not built, each `tsc`-clean and measured. `return p` inside an `async`
 function where `p` is a promise, which TypeScript awaits implicitly and this

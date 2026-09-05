@@ -23,7 +23,7 @@ compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    678       106          12      114          0       41    951
 Web APIs                      178        21          48      214          0      117    578
-node modules and globals      783        88        1394      200        164      488   3117
+node modules and globals      791        88        1394      200        164      480   3117
 tsllvm: modules              1147        28           0        0          0        0   1175
 
 ES2015                    22 of 25 built
@@ -77,14 +77,14 @@ node:repl                      0 of 18 built
 node:sea                       0 of 5 built
 node:sqlite                   75 of 83 built
 node:stream                    0 of 170 built
-node:stream/consumers          0 of 6 built
+node:stream/consumers          6 of 6 built
 node:stream/promises           0 of 2 built
 node:stream/web                0 of 18 built
 node:string_decoder            3 of 7 built
 node:test                     16 of 18 built
 node:test/reporters            0 of 5 built
 node:timers                    3 of 7 built
-node:timers/promises           1 of 4 built
+node:timers/promises           3 of 4 built
 node:tls                       3 of 44 built
 node:trace_events              0 of 2 built
 node:tty                       1 of 12 built

@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 2786,
+      "built": 2794,
       "declared": 243,
       "undeclared": 1454,
       "no-type": 528,
       "no-module": 164,
-      "unclear": 646,
+      "unclear": 638,
       "total": 5821
     },
     "realms": {
@@ -63,12 +63,12 @@
         "total": 578
       },
       "node": {
-        "built": 783,
+        "built": 791,
         "declared": 88,
         "undeclared": 1394,
         "no-type": 200,
         "no-module": 164,
-        "unclear": 488,
+        "unclear": 480,
         "total": 3117
       },
       "tsllvm": {
@@ -43986,8 +43986,7 @@
       "surface": "node:stream/consumers",
       "name": "arrayBuffer",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`arrayBuffer` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -43999,8 +43998,7 @@
       "surface": "node:stream/consumers",
       "name": "blob",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`blob` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -44012,8 +44010,7 @@
       "surface": "node:stream/consumers",
       "name": "buffer",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`buffer` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -44025,8 +44022,7 @@
       "surface": "node:stream/consumers",
       "name": "bytes",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`bytes` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -44038,8 +44034,7 @@
       "surface": "node:stream/consumers",
       "name": "json",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`json` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -44051,8 +44046,7 @@
       "surface": "node:stream/consumers",
       "name": "text",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`text` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -44808,8 +44802,7 @@
       "surface": "node:timers/promises",
       "name": "setInterval",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`setInterval` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -44821,8 +44814,7 @@
       "surface": "node:timers/promises",
       "name": "setTimeout",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`setTimeout` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],

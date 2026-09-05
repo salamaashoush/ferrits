@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2786** built
+- **2794** built
 - **243** declared and refused by name
 - **1454** refused, and not in the API table at all
 - **528** on a type that does not exist here
 - **164** on a module this compiler does not implement
-- **646** known to the checker, no probe could call them
+- **638** known to the checker, no probe could call them
 - 5821 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -2729,14 +2729,8 @@ which is the `conformance` group's question.
 - `node:stream.Writable.prototype.writableObjectMode` no-type: unknown class `Writable`
 - `node:stream.Writable.prototype.write` no-type: unknown class `Writable`
 
-### `node:stream/consumers`: 0 of 6 built
+### `node:stream/consumers`: 6 of 6 built
 
-- `arrayBuffer` unclear: `arrayBuffer` is not a function
-- `blob` unclear: `blob` is not a function
-- `buffer` unclear: `buffer` is not a function
-- `bytes` unclear: `bytes` is not a function
-- `json` unclear: `json` is not a function
-- `text` unclear: `text` is not a function
 
 ### `node:stream/promises`: 0 of 2 built
 
@@ -2787,11 +2781,9 @@ which is the `conformance` group's question.
 - `clearTimeout` unclear: expected `Timeout`, found `(number) => number`
 - `promises` declared: `timers.promises` is declared and not built yet
 
-### `node:timers/promises`: 1 of 4 built
+### `node:timers/promises`: 3 of 4 built
 
 - `setImmediate` undeclared: `setImmediate` is not exported by node:timers/promises
-- `setInterval` unclear: `setInterval` is not a function
-- `setTimeout` unclear: `setTimeout` is not a function
 
 ### `node:tls`: 3 of 44 built
 

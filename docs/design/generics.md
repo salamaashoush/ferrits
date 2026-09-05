@@ -46,6 +46,9 @@ Every line below is a probe that compiles, under `tests/types/` and
 generic function, pointer argument      id<string>("s")
 generic function, number argument       id(3), id(2.5)
 generic function, constrained           <T extends { length: number }>
+generic arrow bound to a `const`        const id = <A>(a: A): A => a
+generic function through a namespace    import * as L; L.first(xs)
+generic arrow written as a value        dual(2, <A>(a: A) => ...)
 generic interface                       interface P<T> { a: T }
 generic type alias                      type W<T> = { v: T }
 generic class                           class Box<T>, one per argument
@@ -164,31 +167,69 @@ compiled over `unknown` is a double read as a raw double, which verifies and
 then miscompiles. The erasure above is what makes the slot honest, and the
 precision it costs is real.
 
-Three shapes, and what each would need:
+Three shapes, and the second is built.
 
 - **A member of an interface.** One slot per set of type arguments, the way a
   generic class is one class per set. The layout then depends on the
   instantiations checking discovers, which is what `instantiate` already
   reserves a shape for, and the value put in the slot has to be compiled once
-  per instantiation as well.
+  per instantiation as well. Not built.
 - **A `const` bound to a generic arrow**, which is how a library writes a
   combinator: `export const map = <V, U>(self: HashSet<V>, f: (value: V) => U)
-  => ...`. The callee is a declaration here, so this is the same
-  monomorphisation a `function` gets, and what stands in the way is that an
-  arrow is not a `Function`: `GenericFn` holds one, and the builder compiles an
-  arrow through the lambda path, which is keyed by scope and syntax and
-  therefore already has the shape a per-instantiation body needs.
+  => ...`. The callee is a declaration, so it is monomorphised at the call the
+  way a `function` is, and `GenericSyntax` is the two syntaxes behind one set
+  of questions. `Top::Arrow` is the other half: the binding leaves the walks
+  that would emit a value for it, so `main` builds no closure, `typecheck`
+  types no body there, and the escape pass leaves it out the way it leaves out
+  every other generic. Only a top-level `const` with no annotation, because
+  those are the two things that make it a declaration rather than a slot: a
+  nested arrow captures locals, and an annotation is a signature written as a
+  type, which is the one entry above.
 - **A `const` annotated with an overload set and bound to a call**, which is
   Effect's `export const map: { <A, B>(f): ...; <A, E, R, B>(self, f): ... } =
   internal.map`. Nothing here is a declaration to compile again: the value is
   whatever `dual(2, ...)` answered. A call could still pick which overload it
   matches and settle that overload's parameters, and the answer would have
   nowhere to go, the entry being the erased one. This is the shape that needs a
-  representation decision rather than more inference.
+  representation decision rather than more inference. Not built.
 
-The second is the one to build first. It is sound, it is the form a library
-writes, and it reuses `read_type_args` and the scoped-lambda keying that are
-already there.
+The arrow *inside* that third shape is settled, though, and separately: a
+generic arrow written where a value goes binds its own type parameters at the
+widest they admit, which is the erasure a signature written as a type already
+gets. Without a scope to bind them in every `<A>` such an arrow declared read
+as an unknown type, and `dual(2, <A, B>(self, f) => ...)` is how the
+implementation half of a dual signature is written. Over Effect that was 6,799
+sites.
+
+## What a call site reads a type parameter off
+
+`read_type_args` walks the declared parameters against the arguments written.
+Four things it reads, past a parameter declared as the variable itself:
+
+- **A generic type over the argument's own.** `f(x: G<T>)` against a value
+  that turned out to be an instantiation of `G` is positional, through
+  `shape_origin` for a layout and `class_origin` for a class. The second is
+  what `unbox(b: Box<A>)` had nothing to read `A` from.
+- **A fully annotated lambda**, whose type its position does not decide, so
+  the body can be typed on its own and what it returns is readable.
+- **A lambda with no annotation**, under what is settled so far. The
+  parameters are read left to right, so `map(xs, (a) => a.length)` has `A`
+  from `xs` by the time `(a: A) => B` is reached and only `B` is the question;
+  that is the second pass `tsc` makes over a context-sensitive argument.
+  Bailing on any mention of a parameter at all made every combinator written
+  that way "cannot tell what `B` is".
+- **A rest parameter's element type**, the arguments past the declared ones
+  being the elements. The first one decides, so a call mixing two types is
+  refused here rather than widened to the union `tsc` infers, which is the
+  direction that never accepts what `tsc` rejects.
+
+A namespace reaches a generic the way a name does. `Ns.map(...)` knew only the
+export list's `func`, which a generic name is not in: its body is compiled once
+per set of type arguments and there is no one signature to export. Three
+passes read it now, the checker, the builder and the representation fixpoint,
+each through `call_target` rather than working the answer out again, and the
+third is not optional: without it the call answered `F64` for a body settled on
+an `i64` and `Ns.count(xs)` printed 1.5e-323, which is the bits of 3.
 
 ## `= any` on a constrained parameter is the constraint
 

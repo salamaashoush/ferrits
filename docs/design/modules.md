@@ -288,6 +288,29 @@ one hop is not enough: a program importing from a file that re-exported what
 the MIR builder has nothing to load. `aliased` follows the chain to its end,
 bounded, and both halves read it.
 
+## A namespace of types is one of the names a file exports
+
+`export declare namespace Repeat { interface Options {} }` registers its
+member flat, as `Repeat.Options`, which is how a namespace holding a namespace
+is flattened whole. What the export list knew nothing about was the namespace
+itself, so `import type { Repeat }` beside it read "not exported by" and every
+use of a member under it followed. Effect writes the pair beside the `const`
+it describes, twenty times over.
+
+The export carries the declaring file and the prefix, and an importer
+resolving `Repeat.Options` puts the two together. A namespace *import* needs no
+prefix, that spelling reaching the file directly, which is why this is a pair
+rather than a file.
+
+Inside the namespace a bare name is that namespace's member first, which is
+ordinary lexical scope and which the flattening cannot say on its own. The
+rewrite that answered one held only the names exactly one namespace declares,
+so `namespace DateTime` and `namespace TimeZone` each declaring a `Proto` put
+nothing there and `interface Offset extends Proto` was refused. The scope
+travels with the declaration being resolved instead, taken from the flat name
+it is filed under, which is what an alias body resolved lazily needs as much as
+an `extends` does.
+
 ## What a declaration file contributes
 
 ### A declaration alone
