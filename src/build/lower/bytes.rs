@@ -85,28 +85,41 @@ impl<'a> Builder<'a> {
         // is not built: saying which of the two this is beats sorting by the
         // wrong order.
         if prop == "sort" || prop == "toSorted" {
-            if !c.arguments.is_empty() {
+            // A sixty-four bit element does not round-trip through a double,
+            // so the `BigInt64Array` pair sorts its raw payload with the
+            // comparison its signedness asks for, and has no comparator.
+            if prim.is_big() && !c.arguments.is_empty() {
                 return err(
                     self.file,
                     span,
-                    format!("`{prop}` with a comparator is not built yet; it sorts numerically without one"),
+                    format!(
+                        "`{prop}` with a comparator over a `{}` needs a body over bigints,                          which this does not build yet",
+                        prim.name()
+                    ),
                 );
             }
-            // A sixty-four bit element does not round-trip through a double,
-            // so the `BigInt64Array` pair sorts its raw payload with the
-            // comparison its signedness asks for.
+            // With no comparator the order is numeric, which is what a typed
+            // array's own `sort` answers and is the one place it differs from
+            // an ordinary array's. With one it is the program's, through the
+            // same stable merge `tsllvm:parallel`'s sort uses as its leaf.
+            let cmp = match c.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, t, r) = self.expr(e)?;
+                    self.materialise(rv, t, r)
+                }
+                None => Operand::Const(Const::Undef),
+            };
             let helper = match (prop, prim.is_big()) {
                 ("sort", false) => "ts_bytes_sort",
                 ("sort", true) => "ts_bytes_sort_big",
                 (_, false) => "ts_bytes_to_sorted",
                 (_, true) => "ts_bytes_to_sorted_big",
             };
-            let rv = self.rt_call(
-                helper,
-                vec![recv, Operand::Const(Const::Int(prim.tag()))],
-                ty.clone(),
-                repr,
-            );
+            let mut args = vec![recv, Operand::Const(Const::Int(prim.tag()))];
+            if !prim.is_big() {
+                args.push(cmp);
+            }
+            let rv = self.rt_call(helper, args, ty.clone(), repr);
             return Ok((rv, ty, repr));
         }
         let args = self.args_as(c, &[Ty::Num], &[Repr::Int])?;

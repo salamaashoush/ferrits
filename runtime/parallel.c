@@ -699,10 +699,37 @@ void ts_par_join(void *fa, void *ca, void *outa, void *fb, void *cb, void *outb)
 // lock.
 #define TS_SORT_MIN 4096
 
+// How two elements are ordered.
+//
+// `fn` null is the numeric order every typed array's own `sort` uses with no
+// comparator, and is the only order the runtime has of its own. Where the
+// program wrote one, what is sorted is not the elements but their *indices*:
+// this sort is over doubles and an index is one, so one sort serves a width
+// and a pointer both, and the numeric sort beside it is untouched. `fn` is a
+// thunk the emitter wrote, which reads the two elements out of the array and
+// calls the lifted comparator with them.
+typedef double (*TsSortCmp)(void *env, void *arr, int64_t i, int64_t j);
+
+typedef struct TsCmp {
+  TsSortCmp fn;
+  void *env;
+  void *arr;
+} TsCmp;
+
+static inline int cmp_at(TsCmp *c, double a, double b) {
+  if (!c->fn) return tsi_num_order(a, b);
+  double r = c->fn(c->env, c->arr, (int64_t)a, (int64_t)b);
+  // A comparator's answer is a number and only its sign is read, which is
+  // what the specification says: `NaN` is treated as zero, exactly as
+  // `Array.prototype.sort` treats it.
+  return r < 0 ? -1 : (r > 0 ? 1 : 0);
+}
+
 typedef struct TsSortHalf {
   double *from;
   double *into;
   int64_t lo, hi;
+  TsCmp *cmp;
 } TsSortHalf;
 
 // Merging two sorted runs, in parallel.
@@ -728,44 +755,56 @@ typedef struct TsMergePart {
   int64_t alo, ahi, blo, bhi;
   double *out;
   int64_t olo;
+  TsCmp *cmp;
 } TsMergePart;
 
 static void merge_runs(const double *v, int64_t alo, int64_t ahi, int64_t blo,
-                       int64_t bhi, double *out, int64_t olo);
+                       int64_t bhi, double *out, int64_t olo, TsCmp *c);
 
 static void merge_part(void *closure, void *out) {
   (void)out;
   TsMergePart *m = closure;
-  merge_runs(m->v, m->alo, m->ahi, m->blo, m->bhi, m->out, m->olo);
+  merge_runs(m->v, m->alo, m->ahi, m->blo, m->bhi, m->out, m->olo, m->cmp);
 }
 
 // The first index in `[lo, hi)` whose element is not less than `key`, and the
 // first that is greater.
-static int64_t lower_bound(const double *v, int64_t lo, int64_t hi, double key) {
+static int64_t lower_bound(const double *v, int64_t lo, int64_t hi, double key, TsCmp *c) {
   while (lo < hi) {
     int64_t mid = lo + (hi - lo) / 2;
-    if (tsi_num_order(v[mid], key) < 0) lo = mid + 1;
+    if (cmp_at(c, v[mid], key) < 0) lo = mid + 1;
     else hi = mid;
   }
   return lo;
 }
 
-static int64_t upper_bound(const double *v, int64_t lo, int64_t hi, double key) {
+static int64_t upper_bound(const double *v, int64_t lo, int64_t hi, double key, TsCmp *c) {
   while (lo < hi) {
     int64_t mid = lo + (hi - lo) / 2;
-    if (tsi_num_order(v[mid], key) <= 0) lo = mid + 1;
+    if (cmp_at(c, v[mid], key) <= 0) lo = mid + 1;
     else hi = mid;
   }
   return lo;
 }
 
 static void merge_runs(const double *v, int64_t alo, int64_t ahi, int64_t blo,
-                       int64_t bhi, double *out, int64_t olo) {
+                       int64_t bhi, double *out, int64_t olo, TsCmp *c) {
   int64_t na = ahi - alo, nb = bhi - blo;
   if (na + nb <= TS_MERGE_MIN || na == 0 || nb == 0) {
     int64_t i = alo, j = blo, k = olo;
-    while (i < ahi && j < bhi) {
-      out[k++] = tsi_num_order(v[i], v[j]) <= 0 ? v[i++] : v[j++];
+    // The one loop in the sort that runs per element, so the order is chosen
+    // once for the whole run rather than at each of them. Asking `cmp_at` per
+    // element cost the numeric sort 6%, measured at eight threads on eight
+    // million doubles: 88 ms against 83. Everything else here runs a
+    // logarithm of times and asks once.
+    if (!c->fn) {
+      while (i < ahi && j < bhi) {
+        out[k++] = tsi_num_order(v[i], v[j]) <= 0 ? v[i++] : v[j++];
+      }
+    } else {
+      while (i < ahi && j < bhi) {
+        out[k++] = cmp_at(c, v[i], v[j]) <= 0 ? v[i++] : v[j++];
+      }
     }
     while (i < ahi) out[k++] = v[i++];
     while (j < bhi) out[k++] = v[j++];
@@ -774,43 +813,115 @@ static void merge_runs(const double *v, int64_t alo, int64_t ahi, int64_t blo,
   int64_t am, bm;
   if (na >= nb) {
     am = alo + na / 2;
-    bm = lower_bound(v, blo, bhi, v[am]);
+    bm = lower_bound(v, blo, bhi, v[am], c);
   } else {
     bm = blo + nb / 2;
-    am = upper_bound(v, alo, ahi, v[bm]);
+    am = upper_bound(v, alo, ahi, v[bm], c);
   }
   int64_t split = olo + (am - alo) + (bm - blo);
-  TsMergePart left = { v, alo, am, blo, bm, out, olo };
-  TsMergePart right = { v, am, ahi, bm, bhi, out, split };
+  TsMergePart left = { v, alo, am, blo, bm, out, olo, c };
+  TsMergePart right = { v, am, ahi, bm, bhi, out, split, c };
   join_thunks(merge_part, &left, NULL, merge_part, &right, NULL);
 }
 
-static void sort_range(double *from, int64_t lo, int64_t hi, double *into);
+static void sort_range(double *from, int64_t lo, int64_t hi, double *into, TsCmp *c);
 
 static void sort_half(void *closure, void *out) {
   (void)out;
   TsSortHalf *h = closure;
-  sort_range(h->from, h->lo, h->hi, h->into);
+  sort_range(h->from, h->lo, h->hi, h->into, h->cmp);
+}
+
+// The order this sort's own comparison gives, as the shape `tsi_sort_f64_by`
+// takes: one loop serves this leaf and a typed array's own comparator sort,
+// which is the same merge asked a different question.
+static int par_order(void *ctx, double a, double b) {
+  return cmp_at(ctx, a, b);
+}
+
+// The leaf, which is `tsi_sort_f64` where the order is the numeric one.
+//
+// That one has the comparison inlined at every step, which is what it is for,
+// and the comparator path pays an indirect call per comparison the way a
+// comparator does anywhere. Keeping the two apart is what keeps the numeric
+// sort exactly what it was.
+static void sort_leaf(double *a, double *tmp, int64_t n, TsCmp *c) {
+  if (!c->fn) tsi_sort_f64(a, tmp, n);
+  else tsi_sort_f64_by(a, tmp, n, par_order, c);
 }
 
 // `from[lo..hi)` and `into[lo..hi)` hold the same elements; this leaves
 // `into[lo..hi)` sorted and `from[lo..hi)` as scratch.
-static void sort_range(double *from, int64_t lo, int64_t hi, double *into) {
+static void sort_range(double *from, int64_t lo, int64_t hi, double *into, TsCmp *c) {
   int64_t n = hi - lo;
   if (n < 2) return;
   if (n <= TS_SORT_MIN) {
     // `from[lo..hi)` holds the same elements and nothing reads it after this,
     // so the leaf's scratch is already in hand.
-    tsi_sort_f64(into + lo, from + lo, n);
+    sort_leaf(into + lo, from + lo, n, c);
     return;
   }
   int64_t mid = lo + n / 2;
   // The halves swap the two buffers, so they leave their answers in `from`
   // and the merge below reads them there.
-  TsSortHalf a = { into, from, lo, mid };
-  TsSortHalf b = { into, from, mid, hi };
+  TsSortHalf a = { into, from, lo, mid, c };
+  TsSortHalf b = { into, from, mid, hi, c };
   join_thunks(sort_half, &a, NULL, sort_half, &b, NULL);
-  merge_runs(from, lo, mid, mid, hi, into, lo);
+  merge_runs(from, lo, mid, mid, hi, into, lo, c);
+}
+
+// `parSort(xs, cmp)`: the same sort with the order the program wrote.
+//
+// The *indices* are sorted rather than the elements, which is what lets one
+// sort serve a width and a pointer both: this sort is over doubles and an
+// index is one. What it costs is a permutation pass at the end; what it buys
+// is that the numeric sort above is exactly what it was, and that an array of
+// records sorts through the same machinery a `Float64Array` does.
+//
+// The array and everything under it is handed to the threads by the caller,
+// before the pool wakes, exactly as a `parMap`'s is.
+void *ts_par_sort_by(void *arr, TsSortCmp fn, void *env) {
+  TsArray *a = arr;
+  ts_array_dup(a);
+  if (a->len < 2) return a;
+  int64_t n = a->len;
+  size_t bytes = (size_t)n * sizeof(double);
+  double *answer = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
+  double *scratch = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
+  for (int64_t i = 0; i < n; i++) answer[i] = (double)i;
+  TsCmp c = { fn, env, a };
+  if (n <= TS_SORT_MIN) {
+    sort_leaf(answer, scratch, n, &c);
+  } else {
+    memcpy(scratch, answer, bytes);
+    ensure_pool();
+    sort_range(scratch, 0, n, answer, &c);
+  }
+  tsi_stat_release(bytes);
+  free(scratch);
+  // The permutation, through a copy of the payload: an element moves as its
+  // own bytes whatever they are, and a permutation moves every reference
+  // exactly once, so nothing is counted here.
+  size_t payload = (size_t)(n * a->elem_size);
+  char *old_bytes = tsi_xalloc_uninit_k(payload, TS_K_MISC);
+  memcpy(old_bytes, a->data, payload);
+  for (int64_t k = 0; k < n; k++) {
+    int64_t from = (int64_t)answer[k];
+    memcpy(a->data + k * a->elem_size, old_bytes + from * a->elem_size,
+           (size_t)a->elem_size);
+  }
+  tsi_stat_release(payload);
+  free(old_bytes);
+  tsi_stat_release(bytes);
+  free(answer);
+  // A comparator that threw stopped on the thread that ran it, and this is
+  // the thread that started the call. Raised here rather than from inside the
+  // sort so that the two buffers above go back first.
+  void *e = NULL;
+  const TsElemOps *ops = NULL;
+  take_err(&e, &ops);
+  if (e) ts_throw(e, ops);
+  return a;
 }
 
 void *ts_par_sort(void *arr, double width) {
@@ -879,7 +990,8 @@ void *ts_par_sort(void *arr, double width) {
   } else {
     memcpy(scratch, answer, bytes);
     ensure_pool();
-    sort_range(scratch, 0, a->len, answer);
+    TsCmp numeric = { NULL, NULL, NULL };
+    sort_range(scratch, 0, a->len, answer, &numeric);
   }
   tsi_stat_release(bytes);
   free(scratch);

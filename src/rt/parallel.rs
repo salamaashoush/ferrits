@@ -54,6 +54,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // What hands a value to the threads: its count becomes the encoding's
     // negative half and every later dup and drop of it is atomic. One way
     // only, and only for the two shapes a parallel body may read.
+    // `parSort` with the order the program wrote. It sorts the *indices*,
+    // which is what lets one sort serve a width and a pointer both, and it
+    // raises whatever the comparator raised once its own buffers are back.
+    rt("ts_par_sort_by", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_share_str", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_share_array", "void", &["ptr"], Flag::NOUNWIND),
     // The deep half of the same question. `ts_share_array` reaches an array's

@@ -1817,6 +1817,9 @@ pub fn sort<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(src_e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`parSort` needs an array");
     };
+    if let Some(cb_e) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        return sort_by(b, src_e, cb_e);
+    }
     let (srv, sty, sr) = b.expr(src_e)?;
     let prim = width_of(b, &sty, src_e.span(), "parSort")?;
     let out_ty = Ty::TypedArray(prim);
@@ -1828,6 +1831,98 @@ pub fn sort<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         Repr::F64,
     );
     Ok((rv, out_ty, Repr::F64))
+}
+
+/// `parSort(xs, cmp)`: the same sort with the order the program wrote.
+///
+/// What is sorted is the *indices*, which is what lets one sort serve a width
+/// and a pointer both, and it is why this needs a thunk that reads the two
+/// elements rather than a body that is handed them: the sort has an index and
+/// the comparator wants an element.
+fn sort_by<'a>(
+    b: &mut Builder<'a>,
+    src_e: &'a Expression<'a>,
+    cb_e: &'a Expression<'a>,
+) -> R<(RValue, Ty, Repr)> {
+    let (srv, sty, sr) = b.expr(src_e)?;
+    let e = elems_of(b, &sty, src_e.span(), "parSort")?;
+    let arr = sty.inner().clone();
+    let src = b.materialise(srv, sty, sr);
+    share_elems(b, &e, &src, arr.clone());
+
+    let (fname, lam) = lifted(b, cb_e, "parSort")?;
+    sendable(b, &lam, cb_e.span(), "parSort")?;
+    let (crv, ct, cr) = b.expr(cb_e)?;
+    let closure = b.materialise(crv, ct, cr);
+    let shared = share_globals(b, &fname);
+    b.par_bodies.push(ParBody {
+        root: fname.clone(),
+        file: b.file,
+        span: cb_e.span(),
+        what: "parSort",
+        shared,
+    });
+    if let Some(lifted) = b.extra.iter_mut().find(|x| x.name.trim_start_matches('@') == fname) {
+        lifted.env_borrowed = true;
+    }
+
+    let name = kernel_name(b);
+    let saved = b.swap_out();
+    let built = compare_thunk(b, &name, &e, &fname);
+    b.swap_in(saved);
+    b.extra.push(built?);
+
+    let rv = b.rt_call(
+        "ts_par_sort_by",
+        vec![src, Operand::Const(Const::FnRef(name)), closure],
+        arr.clone(),
+        Repr::F64,
+    );
+    Ok((rv, arr, Repr::F64))
+}
+
+/// The body the sort compares through: two indices in, the comparator's answer
+/// out.
+///
+/// It reads the elements rather than being handed them, because the sort has
+/// an index and the comparator wants an element, and only the compiler knows
+/// how to turn one into the other. A landing pad, like every other body a pool
+/// thread runs: a comparator that throws stops on the thread that ran it and
+/// `ts_par_sort_by` raises it again once its own buffers are back.
+fn compare_thunk<'a>(
+    b: &mut Builder<'a>,
+    name: &str,
+    e: &Elems,
+    fname: &str,
+) -> R<Body> {
+    b.body = Body::new(name.to_string(), (Ty::Num, Repr::F64));
+    b.vars.clear();
+    let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
+    let arr = b.body.new_local(e.array(), Repr::F64, Some("arr".into()));
+    let i = b.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+    let j = b.body.new_local(Ty::Num, Repr::Int, Some("j".into()));
+    b.body.params = vec![clo, arr, i, j];
+
+    let entry = b.fresh();
+    b.reachable.clear();
+    b.start_entry(entry);
+    let handler = pad(b);
+
+    let a = e.read(b, arr, i);
+    let c = e.read(b, arr, j);
+    let rv = b.call_with(
+        Callee::Lambda { func: fname.to_string(), closure: Operand::Copy(Place::Local(clo)) },
+        vec![a, c],
+        Ty::Num,
+        Repr::F64,
+    );
+    let out = b.into_temp(rv, Ty::Num, Repr::F64);
+    b.terminate(Term::Return(Some(out)));
+    // A comparator that threw answers nothing, and the sort reads its answer
+    // as zero: the order it produces is not the program's, and the throw
+    // `ts_par_sort_by` raises at the end is what the program sees.
+    caught(b, handler);
+    Ok(std::mem::replace(&mut b.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
 }
 
 pub fn join<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

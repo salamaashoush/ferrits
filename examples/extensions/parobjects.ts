@@ -24,6 +24,7 @@ import {
   parFindIndex,
   parMap,
   parReduce,
+  parSort,
 } from "tsllvm:parallel";
 
 interface Row {
@@ -92,6 +93,20 @@ console.log("count " + parCount(rows, (r) => r.id === 3));
 console.log("any " + parAny(rows, (r) => r.tags.length === 2));
 console.log("all " + parAll(rows, (r) => r.id < 7));
 console.log("find " + parFindIndex(rows, (r) => r.id === 4));
+
+// A sort with the order the program wrote. What is sorted is the array's
+// *indices*, which is what lets one sort serve a width and a pointer both: the
+// parallel merge sort here is over doubles and an index is one. It is stable,
+// so rows with the same `id` keep the order they were in, and the numeric sort
+// beside it is untouched, its comparison being chosen once per run rather than
+// once per element.
+const byId = parSort(rows.slice(0, 64), (a, b) => a.id - b.id);
+console.log("sorted " + byId.map((r) => r.id).join(","));
+console.log("stable " + byId.map((r) => r.name).slice(0, 6).join(","));
+
+const widths = new Float64Array(8);
+for (let i = 0; i < 8; i++) widths[i] = (i * 5) % 8;
+console.log("desc " + Array.from(parSort(widths, (a, b) => b - a)).join(","));
 
 // Two passes, and the second writes each slice's run at the offset the first
 // left it. The order is the input's, which is what a program expects.

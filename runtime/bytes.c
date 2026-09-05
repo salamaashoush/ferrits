@@ -358,6 +358,63 @@ int tsi_cmp_num(const void *x, const void *y) {
 // the comparisons are already predicted.
 #define TS_SORT_RUN 32
 
+// The same merge with an order the caller supplies, which is what a comparator
+// the program wrote is.
+//
+// One copy of the loop rather than one per caller: `ord` is an indirect call
+// per comparison, which is what a comparator costs anywhere, and the numeric
+// sort above keeps the comparison inlined at every step because that is what
+// it is for. `runtime/parallel.c` uses this as the leaf of its own sort, with
+// an `ord` that reads two elements out of an array and calls the lifted
+// comparator with them.
+//
+// Stable, which the specification requires of both `Array.prototype.sort` and
+// `%TypedArray%.prototype.sort`: a merge takes the left run's element where
+// the two compare equal, and an insertion sort moves nothing past an equal.
+void tsi_sort_f64_by(double *a, double *tmp, int64_t n, TsOrder ord, void *ctx) {
+  if (n < 2) return;
+  for (int64_t lo = 0; lo < n; lo += TS_SORT_RUN) {
+    int64_t hi = lo + TS_SORT_RUN < n ? lo + TS_SORT_RUN : n;
+    for (int64_t i = lo + 1; i < hi; i++) {
+      double v = a[i];
+      int64_t j = i;
+      while (j > lo && ord(ctx, a[j - 1], v) > 0) {
+        a[j] = a[j - 1];
+        j--;
+      }
+      a[j] = v;
+    }
+  }
+  double *src = a;
+  double *dst = tmp;
+  for (int64_t w = TS_SORT_RUN; w < n; w *= 2) {
+    for (int64_t lo = 0; lo < n; lo += 2 * w) {
+      int64_t mid = lo + w < n ? lo + w : n;
+      int64_t hi = lo + 2 * w < n ? lo + 2 * w : n;
+      int64_t i = lo, j = mid, k = lo;
+      while (i < mid && j < hi) {
+        dst[k++] = ord(ctx, src[i], src[j]) <= 0 ? src[i++] : src[j++];
+      }
+      while (i < mid) dst[k++] = src[i++];
+      while (j < hi) dst[k++] = src[j++];
+    }
+    double *t = src;
+    src = dst;
+    dst = t;
+  }
+  // An odd number of passes leaves the answer in the scratch.
+  if (src != a) memcpy(a, src, (size_t)n * sizeof(double));
+}
+
+// The order a closure the program wrote gives, for the two typed-array sorts
+// that take one. Only the sign of the answer is read, which is what the
+// specification says: a `NaN` is treated as zero.
+static int closure_order(void *ctx, double a, double b) {
+  TsClosureRef *c = ctx;
+  double r = ((double (*)(void *, double, double))c->code)(c->env, a, b);
+  return r < 0 ? -1 : (r > 0 ? 1 : 0);
+}
+
 void tsi_sort_f64(double *a, double *tmp, int64_t n) {
   if (n < 2) return;
   for (int64_t lo = 0; lo < n; lo += TS_SORT_RUN) {
@@ -397,14 +454,15 @@ void tsi_sort_f64(double *a, double *tmp, int64_t n) {
 // a `Uint32Array`'s and the widest float is already one. So the elements are
 // lifted, sorted as numbers, and written back through the same conversion a
 // store uses, rather than a comparator per width.
-static void sort_in_place(TsArray *a, TsPrim p) {
+static void sort_in_place(TsArray *a, TsPrim p, void *closure) {
   if (a->len < 2) return;
   size_t bytes = (size_t)a->len * sizeof(double);
   double *tmp = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
   double *scratch = tsi_xalloc_uninit_k(bytes, TS_K_MISC);
   int64_t sz = a->elem_size;
   for (int64_t i = 0; i < a->len; i++) tmp[i] = tsi_prim_load(a->data + i * sz, p);
-  tsi_sort_f64(tmp, scratch, a->len);
+  if (closure) tsi_sort_f64_by(tmp, scratch, a->len, closure_order, closure);
+  else tsi_sort_f64(tmp, scratch, a->len);
   for (int64_t i = 0; i < a->len; i++) tsi_prim_store(a->data + i * sz, p, tmp[i]);
   tsi_stat_release(bytes);
   free(scratch);
@@ -412,15 +470,19 @@ static void sort_in_place(TsArray *a, TsPrim p) {
   free(tmp);
 }
 
-TsArray *ts_bytes_sort(TsArray *a, int64_t width) {
-  sort_in_place(a, (TsPrim)width);
+// `closure` null is the numeric order, which is what a typed array's own
+// `sort` answers with no comparator and is the one place it differs from an
+// ordinary array's: `[10, 9].sort()` is `[10, 9]` and
+// `new Int32Array([10, 9]).sort()` is `[9, 10]`.
+TsArray *ts_bytes_sort(TsArray *a, int64_t width, void *closure) {
+  sort_in_place(a, (TsPrim)width, closure);
   ts_array_dup(a);
   return a;
 }
 
-TsArray *ts_bytes_to_sorted(TsArray *a, int64_t width) {
+TsArray *ts_bytes_to_sorted(TsArray *a, int64_t width, void *closure) {
   TsArray *out = copy_of(a);
-  sort_in_place(out, (TsPrim)width);
+  sort_in_place(out, (TsPrim)width, closure);
   return out;
 }
 

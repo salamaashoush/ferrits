@@ -73,11 +73,12 @@ members! {
         // `par_sort` is the same primitive and the shape is `join`'s: two
         // halves sorted at once and merged, with the merge the only new code.
         //
-        // No comparator, for the reason the sequential one has none: it would
-        // be a call per comparison inside a loop the runtime owns, and the
-        // body would be a parallel one besides. Saying so beats sorting by the
-        // wrong order.
-        fn parSort(_) -> _ from sort_ty =
+        // A comparator is the second argument and is a parallel body like any
+        // other: what it costs is a call per comparison, which is what a
+        // `qsort` costs and is why the *numeric* sort beside it does not have
+        // one. What is sorted with one is the array's *indices*, which is what
+        // lets one sort serve a width and a pointer both.
+        opt1 parSort(_, (Fn(Num, Num) -> Num)) -> _ hint sort_params from sort_ty =
             Lower::Custom(crate::build::lower::parallel::sort);
 
         // The predicates. `parAny` and `parAll` stop the moment the answer is
@@ -207,15 +208,34 @@ fn elem_of_arg(args: &[Ty]) -> Ty {
 
 /// `parSort` answers what it was given, which is the array it sorted in place.
 fn sort_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let with_cmp = r.args().len() > 1;
     match r.args().first().map(Ty::inner) {
         Some(Ty::TypedArray(p)) => Ok(Ty::TypedArray(*p)),
+        // An ordinary array needs an order, there being none the runtime has
+        // of its own: numeric is what a typed array's `sort` answers with no
+        // comparator, and `["b", "a"]` is not a numeric question.
+        Some(Ty::Array(e)) if with_cmp => Ok(Ty::Array(Box::new((**e).clone()))),
+        Some(Ty::Array(_)) => Err(
+            "`parSort` with no comparator orders numerically, which is what a typed array's \
+             own `sort` does and is the only order the runtime has. An ordinary array needs \
+             one written out"
+                .into(),
+        ),
         Some(other) => Err(format!(
-            "`parSort` needs a typed array, and this is a `{other}`: the merge writes \
-             ranges of one allocation, which is what lets several threads run at once \
-             without a lock"
+            "`parSort` needs an array, and this is a `{other}`: the merge writes ranges of \
+             one allocation, which is what lets several threads run at once without a lock"
         )),
         None => Err("`parSort` needs an array".into()),
     }
+}
+
+/// The comparator's parameters, which are two of the element.
+fn sort_params(args: &[Ty]) -> Vec<Ty> {
+    let e = elem_of_arg(args);
+    vec![
+        Ty::Undef,
+        Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e.clone(), e], Ty::Num))),
+    ]
 }
 
 /// `parFilter` answers the array it was given, filtered: its element type is

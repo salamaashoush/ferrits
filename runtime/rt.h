@@ -674,6 +674,11 @@ int tsi_cmp_num(const void *x, const void *y);
 // comparison inlined at every step. Stable, which costs nothing here and is
 // what `par_sort` wants of its leaves.
 void tsi_sort_f64(double *a, double *tmp, int64_t n);
+// How two elements are ordered, where the caller has an order of its own: a
+// comparator the program wrote, or one that reads two elements out of an array
+// and calls one.
+typedef int (*TsOrder)(void *ctx, double a, double b);
+void tsi_sort_f64_by(double *a, double *tmp, int64_t n, TsOrder ord, void *ctx);
 
 // One binary16 either way, which is the pair every width above gets from a
 // cast and this one cannot: `_Float16` is a C23 type the compiler may not

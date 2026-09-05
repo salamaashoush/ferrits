@@ -62,5 +62,13 @@ console.log("any " + rows.some((r) => r.tags.length === 2));
 console.log("all " + rows.every((r) => r.id < 7));
 console.log("find " + rows.findIndex((r) => r.id === 4));
 
+const byId = rows.slice(0, 64).sort((a, b) => a.id - b.id);
+console.log("sorted " + byId.map((r) => r.id).join(","));
+console.log("stable " + byId.map((r) => r.name).slice(0, 6).join(","));
+
+const widths = new Float64Array(8);
+for (let i = 0; i < 8; i++) widths[i] = (i * 5) % 8;
+console.log("desc " + Array.from(widths.sort((a, b) => b - a)).join(","));
+
 const kept = rows.filter((r) => r.id % 3 === 0);
 console.log("filtered " + kept.length + " " + kept[0]!.name + " " + kept[kept.length - 1]!.name);

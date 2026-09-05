@@ -18,8 +18,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_bytes_to_reversed", "ptr", &["ptr"], Flag::NOUNWIND),
     // Reading an element back as a `number`, which is where signedness lives,
     // so these do take the width.
-    rt("ts_bytes_sort", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
-    rt("ts_bytes_to_sorted", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    // The comparator, or a null for the numeric order a typed array's own
+    // `sort` answers with none. It calls the program's closure, so it throws
+    // whatever that throws.
+    rt("ts_bytes_sort", "ptr", &["ptr", "i64", "ptr"], Flag::NONE),
+    rt("ts_bytes_to_sorted", "ptr", &["ptr", "i64", "ptr"], Flag::NONE),
     rt("ts_bytes_last_index_of", "i64", &["ptr", "double", "double", "i64"], Flag::NOUNWIND),
     rt("ts_bytes_join", "ptr", &["ptr", "ptr", "i64"], Flag::NOUNWIND),
     // The one that refuses rather than clamps: `with` has to answer an array
