@@ -12,22 +12,64 @@ use std::process::Command;
 
 use oxc_allocator::Allocator;
 
-use crate::cache::{cache_root, drop_scratch, scratch_dir};
+use crate::cache::{cache_root, drop_scratch, scratch_dir, sweep_paced};
 use crate::runtime::objects::{
     base_cflags, icu_data_object, program_objects, runtime_objects, shard_count, IcuSlice,
 };
 use crate::toolchain::Toolchain;
 use crate::{build, coro, cycle, devirt, emit, fail, icu, infer, loader, mir, rc, shard, verify, wasm};
 
+/// How the runtime is linked: as objects, or as bitcode the optimiser sees
+/// beside the program's own, which is what lets a refcount dup and drop
+/// inline into the code the emitter wrote.
+///
+/// `Fat` is one module and one optimiser pass over the whole of it, which
+/// is what ships. `Thin` optimises each module apart with summaries of the
+/// others and caches the result per module, so a second build that reaches
+/// the same runtime links in a tenth of the time; what it costs is measured
+/// in `README.md`: up to 19% more instructions on method-call-heavy code,
+/// which is why it is a choice and not the default.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lto {
+    Off,
+    Thin,
+    Fat,
+}
+
+impl std::str::FromStr for Lto {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Lto, String> {
+        match s {
+            "off" | "false" => Ok(Lto::Off),
+            "thin" => Ok(Lto::Thin),
+            "fat" | "true" => Ok(Lto::Fat),
+            other => Err(format!("`{other}` is not an LTO mode; it is `off`, `thin` or `fat`")),
+        }
+    }
+}
+
 /// Every flag a build takes, settled before anything is loaded.
+///
+/// The first four are what `tsllvm.toml`'s `[build]` may also say, and a
+/// `None` here is what lets the file speak: `link` resolves each against the
+/// config and then the default, so a flag on the command line wins over the
+/// file and the file over what `--release` implies.
 pub struct Options {
-    /// What the backend is asked for: `-O0` to `-O3` or `-Os`, already
-    /// resolved against `--release`.
-    pub opt: String,
-    /// Whether the runtime is linked as bitcode, so the refcount dup and drop
-    /// inline into the code the emitter wrote. `--release` turns it on and
-    /// `--no-lto` wins over that, whichever side it is written on.
-    pub lto: bool,
+    /// Build for shipping, which is `-O3` and fat LTO unless one of the two
+    /// below says otherwise.
+    pub release: bool,
+    /// What the backend is asked for: `-O0` to `-O3` or `-Os`.
+    pub opt: Option<String>,
+    /// How the runtime is linked, where the command line said.
+    pub lto: Option<Lto>,
+    /// The linker, by the name `-fuse-ld` takes: `lld`, `gold`, `bfd`, `mold`
+    /// or a path.
+    pub linker: Option<String>,
+    /// Flags for every C and C++ unit the runtime is made of and for the
+    /// program's own object, after the ones this compiler chooses.
+    pub cflags: Vec<String>,
+    /// Flags for the link line, after the ones this compiler chooses.
+    pub ldflags: Vec<String>,
     /// Which locales the program carries data for.
     pub icu: IcuSlice,
     pub fast_math: bool,
@@ -51,6 +93,9 @@ pub struct Options {
 /// know about the program beyond it.
 pub struct Module {
     pub ir: String,
+    /// What `tsllvm.toml`'s `[build]` said, for `link` to resolve the
+    /// command line against.
+    pub config: crate::config::Build,
     /// The ICU items the program's `Intl` calls reach.
     pub icu: icu::Needs,
     /// The linker flags for every Node-API addon the program imports.
@@ -186,7 +231,7 @@ pub fn module(
     if std::env::var_os("TSLLVM_PHASES").is_some() {
         eprintln!("total mir and ir: {} ms", t1.elapsed().as_millis());
     }
-    Module { ir, icu, napi: napi_link(graph) }
+    Module { ir, icu, napi: napi_link(graph), config: graph.config.build.clone() }
 }
 
 /// Where a build goes. `run` builds into a cache directory so repeated runs do
@@ -198,6 +243,10 @@ pub fn exe_path(input: &Path, output: Option<&Path>, run: bool) -> PathBuf {
         (None, true) => {
             let mut p = cache_root().join("run");
             let _ = std::fs::create_dir_all(&p);
+            // A day, because a binary here is one `tsllvm run` and the next
+            // run of the same file writes over it: nothing answers from one,
+            // and unswept they were 1,282 binaries and 549 MB.
+            sweep_paced(&p, std::time::Duration::from_secs(24 * 3600));
             p.push(input.file_stem().unwrap_or_default());
             p
         }
@@ -208,7 +257,31 @@ pub fn exe_path(input: &Path, output: Option<&Path>, run: bool) -> PathBuf {
 /// compiled, and links the two into `exe`.
 pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     let ir = &module.ir;
-    let opt = &opts.opt;
+    let build = &module.config;
+    // The default is a development build, and `--release` is the shipping
+    // one.
+    //
+    // Measured on the largest module graph here and on `bench.ts`, which is
+    // call-heavy and so is the case LTO exists for, since it is what inlines
+    // the refcount dup and drop:
+    //
+    //     flags                build     run     2M runtime calls
+    //     -O0 --lto off         62 ms   450 ms          -
+    //     -O1 --lto off        118 ms    77 ms       155 ms
+    //     -O3 --lto fat        915 ms    77 ms       152 ms
+    //
+    // So `-O1` without LTO builds 7.8x faster than `-O3` with it and runs the
+    // same, within noise, on the workload LTO is for. `-O0` is the one to
+    // avoid: 5.8x slower at run time, which is a debug build nobody would run.
+    let opt = &opts
+        .opt
+        .clone()
+        .or_else(|| build.opt.clone())
+        .unwrap_or_else(|| if opts.release { "-O3" } else { "-O1" }.to_string());
+    let lto = opts.lto.or(build.lto).unwrap_or(if opts.release { Lto::Fat } else { Lto::Off });
+    let linker = opts.linker.clone().or_else(|| build.linker.clone());
+    let cflags_user: Vec<String> = build.cflags.iter().chain(&opts.cflags).cloned().collect();
+    let ldflags_user: Vec<String> = build.ldflags.iter().chain(&opts.ldflags).cloned().collect();
 
     // raylib is not in a cross build's archive, its own headers belonging to
     // the window system rather than to any compiler. Said here, where the
@@ -283,9 +356,15 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // left are large ones like ts_str_replace, but refcounting puts a
     // two-instruction dup and drop on the hot path and those have to inline.
     // Under `-flto` the cached objects are bitcode, so this holds either way.
-    if opts.lto {
-        cflags.push("-flto".into());
+    match lto {
+        Lto::Off => {}
+        Lto::Thin => cflags.push("-flto=thin".into()),
+        Lto::Fat => cflags.push("-flto".into()),
     }
+    // What the program asked for, last so that it can override anything
+    // above. In the key as everything else here is: a flag set is an
+    // archive of its own.
+    cflags.extend(cflags_user.iter().cloned());
     let runtime = runtime_objects(&cflags, opt, sanitize, sanitize_flags, opts.fips_module, tc);
 
     // Everything that reaches the program's own module, which is the key of
@@ -305,9 +384,12 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         asm_flags.push("-ffunction-sections".into());
         asm_flags.push("-fdata-sections".into());
     }
-    if opts.lto {
-        asm_flags.push("-flto".into());
+    match lto {
+        Lto::Off => {}
+        Lto::Thin => asm_flags.push("-flto=thin".into()),
+        Lto::Fat => asm_flags.push("-flto".into()),
     }
+    asm_flags.extend(cflags_user.iter().cloned());
     // The module in pieces, assembled at once. Everything before this has had
     // the whole of it, so what is being divided is the backend's work and
     // nothing else; `src/shard.rs` carries why nothing is ever copied.
@@ -322,6 +404,26 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
 
     let mut cc = tc.command(false);
     cc.args(&asm_flags);
+    if let Some(ld) = &linker {
+        cc.arg(format!("-fuse-ld={ld}"));
+    }
+    // Thin LTO's cache, which is what makes it thin: a module optimised once
+    // against one set of imports is not optimised again. The option is the
+    // linker's own, and the three linkers spell it two ways: lld and Apple's
+    // as their own flag, bfd, gold and mold through the plugin.
+    if lto == Lto::Thin {
+        let cache = cache_root().join("thinlto");
+        let policy = "cache_size_bytes=4g";
+        if !tc.cross() && cfg!(target_os = "macos") {
+            cc.arg(format!("-Wl,-cache_path_lto,{}", cache.display()));
+        } else if tc.cross() || linker.as_deref() == Some("lld") {
+            cc.arg(format!("-Wl,--thinlto-cache-dir={}", cache.display()));
+            cc.arg(format!("-Wl,--thinlto-cache-policy={policy}"));
+        } else {
+            cc.arg(format!("-Wl,-plugin-opt,cache-dir={}", cache.display()));
+            cc.arg(format!("-Wl,-plugin-opt,cache-policy={policy}"));
+        }
+    }
     let status = cc
         .args(&objects)
         // Every Node-API addon the program imports, linked rather than opened.
@@ -407,6 +509,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
             (false, false) => &["-Wl,--strip-all"][..],
             _ => &[][..],
         })
+        .args(&ldflags_user)
         .arg("-o")
         .arg(exe)
         .status();

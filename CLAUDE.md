@@ -413,11 +413,15 @@ a name it owns; `tsc` does take a `"tsllvm"` key beside `compilerOptions` and
 exit 0, so the key was possible and was never ours. `tsconfig.json` stays
 TypeScript's and is still read for `types` and `typeRoots`, which are.
 
-Today it holds `[sql]`, whose two keys are the schema a program is checked
-against for a database it opens rather than creates: `sqlite` and `postgres`,
-two of them because a schema is written in a dialect. **Naming one makes it
-the schema**, so the program's own `CREATE TABLE` becomes setup code and is
-read past; the two are never merged, because a schema file usually mirrors the
+It holds two sections. `[build]` is the settings a program carries rather
+than one invocation: `opt`, `lto`, `linker`, `cflags` and `ldflags`, the way
+cargo's profile and `[build]` are, and a flag on the command line wins over
+each; `driver::link` is where the two are resolved, under `--release`'s
+defaults. `[sql]`'s two keys are the schema a program is checked against
+for a database it opens rather than creates: `sqlite` and `postgres`, two
+of them because a schema is written in a dialect. **Naming one makes it the
+schema**, so the program's own `CREATE TABLE` becomes setup code and is read
+past; the two are never merged, because a schema file usually mirrors the
 setup code and merging them declares every table twice.
 
 ## The compiler forbids `unsafe`, so C it calls is a crate

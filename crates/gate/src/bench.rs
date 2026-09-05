@@ -56,7 +56,8 @@ fn usage() -> ! {
 OPTIONS
     --runs N            rounds per engine (default 5)
     --engines a,b       which columns: tsllvm, node, bun, ref (default all)
-    --with PATH         a second tsllvm to build every case with, in the same rounds
+    --with PATH         a second tsllvm to build every case with, in the same rounds;
+                        its instructions and the difference are two more columns
     --save NAME         keep this table as a baseline under NAME
     --against NAME      compare to a baseline (default: `last`, when there is one)
     --threshold PCT     flag a case whose instructions moved more than this (default 1)
@@ -617,6 +618,18 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     if has_perf {
         let _ = write!(out, " {:>9}", "instr");
     }
+    // The second compiler's instructions and how far they are from this
+    // one's, measured in the same rounds. That is the number an experiment
+    // with `--with` is after, and the baseline columns cannot answer it:
+    // they compare this compiler to a saved run, and two identical binaries
+    // read a few thousand instructions apart across runs, from the
+    // environment the loader parses on the way to `main`.
+    let with_engine = engines.iter().find(|e| e.starts_with("tsllvm@")).cloned();
+    let mut with_more = 0usize;
+    let mut with_fewer = 0usize;
+    if has_perf && with_engine.is_some() {
+        let _ = write!(out, " {:>9} {:>8}", "instr@", "Δ@");
+    }
     if against.is_some() {
         let _ = write!(out, " {:>8} {:>8}", "Δinstr", "Δms");
     }
@@ -630,6 +643,22 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
         let _ = write!(out, " {:>6}", mine.map_or("-".to_string(), Sample::noise));
         if has_perf {
             let _ = write!(out, " {:>9}", fmt_instr(mine.and_then(Sample::min_instructions)));
+        }
+        if has_perf && let Some(w) = &with_engine {
+            let theirs = by.get(w).and_then(Sample::min_instructions);
+            let dw = match (theirs, mine.and_then(Sample::min_instructions)) {
+                (Some(t), Some(m)) if m > 0 => {
+                    let pct = (t as f64 - m as f64) / m as f64 * 100.0;
+                    if pct > o.threshold {
+                        with_more += 1;
+                    } else if pct < -o.threshold {
+                        with_fewer += 1;
+                    }
+                    delta(t as f64, m as f64)
+                }
+                _ => "-".into(),
+            };
+            let _ = write!(out, " {:>9} {dw:>8}", fmt_instr(theirs));
         }
         if let Some(b) = &against {
             let before = b.get("cases").and_then(|c| c.get(case)).and_then(|c| c.get("tsllvm"));
@@ -661,6 +690,13 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
         "milliseconds are the inner loop's own, the least of {} rounds interleaved across engines; instr is the fewest instructions retired in user mode",
         o.runs
     );
+    if let Some(w) = &with_engine {
+        let _ = writeln!(
+            out,
+            "`{w}` against this compiler: {with_more} cases retire more than {}% more instructions and {with_fewer} fewer",
+            o.threshold
+        );
+    }
     if let (Some(name), Some(b)) = (&against_name, &against) {
         let _ = writeln!(
             out,

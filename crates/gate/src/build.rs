@@ -29,7 +29,7 @@ pub struct Artifact {
 /// a program against 0.4, and find nothing the `-O1` build does not.
 fn owns_level(flags: &[&str]) -> bool {
     flags.iter().any(|f| {
-        matches!(*f, "--release" | "--sanitize" | "--tsan" | "--no-lto") || f.starts_with("-O")
+        matches!(*f, "--release" | "--sanitize" | "--tsan") || f.starts_with("-O") || f.starts_with("--lto")
     })
 }
 

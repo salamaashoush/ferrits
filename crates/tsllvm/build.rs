@@ -11,7 +11,7 @@
 //! 3,302,014) and needs no compiling at all, but it is LTO bitcode, so it is
 //! tied to the clang that produced it and answers only the flags it was built
 //! with. The sources are compiled by whatever clang is on the machine and
-//! answer `-O0`, `--sanitize`, `--no-lto` and `--fips-module` too. With the
+//! answer `-O0`, `--sanitize`, `--lto off` and `--fips-module` too. With the
 //! object cache on disk the compile is paid once per machine rather than once
 //! per session, which is what makes the slower shape the better one.
 //!

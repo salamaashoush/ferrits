@@ -32,9 +32,28 @@
 
 use std::path::{Path, PathBuf};
 
+/// What `[build]` said: the settings a build takes that are the program's
+/// rather than one invocation's, the way cargo's profile and `[build]` are.
+/// A flag on the command line wins over each of these.
+#[derive(Default, Clone, Debug)]
+pub struct Build {
+    /// `-O0` to `-O3` or `-Os`, written without the `-O`.
+    pub opt: Option<String>,
+    /// `off`, `thin` or `fat`.
+    pub lto: Option<crate::driver::Lto>,
+    /// What `-fuse-ld` is handed.
+    pub linker: Option<String>,
+    /// After every flag this compiler chooses, for the runtime's units and
+    /// the program's own object.
+    pub cflags: Vec<String>,
+    /// After every flag this compiler chooses, on the link line.
+    pub ldflags: Vec<String>,
+}
+
 /// What a `tsllvm.toml` said.
 #[derive(Default, Clone, Debug)]
 pub struct Config {
+    pub build: Build,
     /// The schema to check `node:sqlite` statements against, in the order it
     /// is applied, resolved against the file that named it.
     pub sqlite_schema: Vec<PathBuf>,
@@ -51,7 +70,8 @@ pub struct Config {
 /// misspelling an error naming it rather than a setting that quietly does
 /// nothing. A config that decides whether a program's SQL is checked at all is
 /// the last place to accept a key and ignore it.
-const KEYS: &[(&str, &[&str])] = &[("sql", &["sqlite", "postgres"])];
+const KEYS: &[(&str, &[&str])] =
+    &[("build", &["opt", "lto", "linker", "cflags", "ldflags"]), ("sql", &["sqlite", "postgres"])];
 
 impl Config {
     /// The first `tsllvm.toml` at or above the entry, and what it says.
@@ -100,6 +120,12 @@ impl Config {
                         "{name}: `{section}` has no key `{key}`; it takes {}",
                         list(keys)
                     ));
+                    continue;
+                }
+                if section == "build" {
+                    if let Err(e) = out.build.read(key, value) {
+                        errs.push(format!("{name}: `build.{key}` {e}"));
+                    }
                     continue;
                 }
                 let written = match value.as_str() {
@@ -164,6 +190,34 @@ impl Config {
             }
         }
         (out, errs)
+    }
+}
+
+impl Build {
+    fn read(&mut self, key: &str, value: &toml::Value) -> Result<(), String> {
+        let one = || value.as_str().ok_or_else(|| "is one string".to_string());
+        let many = || -> Result<Vec<String>, String> {
+            let Some(items) = value.as_array() else { return Err("is a list of strings".into()) };
+            items
+                .iter()
+                .map(|v| v.as_str().map(str::to_string).ok_or_else(|| "is a list of strings".to_string()))
+                .collect()
+        };
+        match key {
+            "opt" => {
+                let level = one()?;
+                if !matches!(level, "0" | "1" | "2" | "3" | "s") {
+                    return Err(format!("is `{level}`; it is 0, 1, 2, 3 or s"));
+                }
+                self.opt = Some(format!("-O{level}"));
+            }
+            "lto" => self.lto = Some(one()?.parse()?),
+            "linker" => self.linker = Some(one()?.to_string()),
+            "cflags" => self.cflags = many()?,
+            "ldflags" => self.ldflags = many()?,
+            _ => {}
+        }
+        Ok(())
     }
 }
 

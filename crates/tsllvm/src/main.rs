@@ -1,7 +1,7 @@
 //! The command line: four commands over the stages in `tsllvm::driver`.
 //!
-//! `build`, `run`, `check` and `test` are the whole of it, the way `cargo`
-//! has `build`, `run`, `check` and `test`. What used to sit beside them here,
+//! `build`, `run`, `check`, `test` and `clean` are the whole of it, the way
+//! `cargo` has them. What used to sit beside them here,
 //! warming the cache, printing the runtime's unit list, checking the ABI,
 //! disassembling a `.wasm`, was the gate's business and is reached through
 //! the library now; the cache is the build's own and needs no command.
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use oxc_allocator::Allocator;
 use usage::{Args, Cli, Run, Subcommands};
 
-use tsllvm::driver::{self, Options};
+use tsllvm::driver::{self, Lto, Options};
 use tsllvm::runtime::objects::IcuSlice;
 use tsllvm::testrun;
 use tsllvm::toolchain::Toolchain;
@@ -37,6 +37,8 @@ enum Command {
     Check(Check),
     /// Compile every test found into one binary and run it, in shards
     Test(Test),
+    /// Remove everything the cache holds
+    Clean(Clean),
 }
 
 /// The flags every command that compiles takes.
@@ -61,9 +63,29 @@ struct BuildOptions {
     )]
     opt: Option<String>,
 
-    /// Link the runtime without cross-module inlining
-    #[usage(long, help_heading = "Optimisation")]
-    no_lto: bool,
+    /// How the runtime is linked: `off`, `thin` or `fat`
+    ///
+    /// `fat` is one optimiser pass over the program and the runtime as one
+    /// module, and is what `--release` means. `thin` optimises each module
+    /// apart and caches the result, so a second build links in a tenth of
+    /// the time; it costs up to 19% more instructions on method-call-heavy
+    /// code. `off` links the runtime's objects as they are, which is the
+    /// default without `--release`.
+    #[usage(long, value_name = "MODE", choices("off", "thin", "fat"), help_heading = "Optimisation")]
+    lto: Option<Lto>,
+
+    /// The linker, as `-fuse-ld` names it: `lld`, `gold`, `bfd`, `mold` or a path
+    #[usage(long, value_name = "NAME", help_heading = "Optimisation")]
+    linker: Option<String>,
+
+    /// A flag for every C and C++ unit and the program's own object, after
+    /// this compiler's own; may be repeated
+    #[usage(long, value_name = "FLAG", var, allow_hyphen_values, help_heading = "Optimisation")]
+    cflag: Vec<String>,
+
+    /// A flag for the link line, after this compiler's own; may be repeated
+    #[usage(long, value_name = "FLAG", var, allow_hyphen_values, help_heading = "Optimisation")]
+    ldflag: Vec<String>,
 
     /// Allow reassociation and FMA contraction on f64 chains
     #[usage(long, help_heading = "Optimisation")]
@@ -135,9 +157,9 @@ struct BuildOptions {
 }
 
 impl BuildOptions {
-    /// The flags resolved: an explicit `-O` or `--no-lto` wins over
-    /// `--release`, whichever side of it they were written on, which is what
-    /// makes `--release -O2` mean what it says.
+    /// The flags as `driver` takes them. What `--release` implies and what
+    /// `tsllvm.toml` says are resolved there, under the program's own
+    /// config, so an explicit `-O` or `--lto` wins over both.
     fn resolve(&self) -> Options {
         let icu = if self.icu.is_empty() {
             IcuSlice::Reached
@@ -147,12 +169,12 @@ impl BuildOptions {
             IcuSlice::Named(self.icu.clone())
         };
         Options {
-            opt: match &self.opt {
-                Some(level) => format!("-O{level}"),
-                None if self.release => "-O3".to_string(),
-                None => "-O1".to_string(),
-            },
-            lto: self.release && !self.no_lto,
+            release: self.release,
+            opt: self.opt.as_ref().map(|level| format!("-O{level}")),
+            lto: self.lto,
+            linker: self.linker.clone(),
+            cflags: self.cflag.clone(),
+            ldflags: self.ldflag.clone(),
             icu,
             fast_math: self.fast_math,
             strict_f64: self.strict_f64,
@@ -378,7 +400,6 @@ impl Test {
         let o = &self.options;
         for (on, flag) in [
             (o.release, "--release"),
-            (o.no_lto, "--no-lto"),
             (o.fast_math, "--fast-math"),
             (o.strict_f64, "--strict-f64"),
             (o.unchecked_index, "--unchecked-index"),
@@ -395,6 +416,18 @@ impl Test {
         }
         if let Some(level) = &o.opt {
             out.push(format!("-O{level}"));
+        }
+        if let Some(mode) = o.lto {
+            out.push(format!("--lto={}", match mode { Lto::Off => "off", Lto::Thin => "thin", Lto::Fat => "fat" }));
+        }
+        if let Some(ld) = &o.linker {
+            out.push(format!("--linker={ld}"));
+        }
+        for f in &o.cflag {
+            out.push(format!("--cflag={f}"));
+        }
+        for f in &o.ldflag {
+            out.push(format!("--ldflag={f}"));
         }
         if let Some(t) = &o.target {
             out.push(format!("--target={t}"));
@@ -480,11 +513,54 @@ impl Run for Test {
     }
 }
 
+/// Remove everything the cache holds
+///
+/// The runtime's compiled objects and archives, the unpacked runtime, the
+/// program objects, the thin LTO cache, and the binaries `run` and `test`
+/// kept. Every build after it starts cold: about fifteen seconds to compile
+/// the runtime once, and nothing else is lost.
+#[derive(Args)]
+struct Clean {
+    /// Say what would go, and remove nothing
+    #[usage(short = 'n', long)]
+    dry_run: bool,
+}
+
+impl Run for Clean {
+    type Output = ();
+    fn run(self) {
+        let held = tsllvm::cache::contents();
+        let total: u64 = held.iter().map(|(_, _, b)| *b).sum();
+        for (kind, entries, bytes) in &held {
+            println!("{kind:>10}  {entries:>6} entries  {:>9}", human(*bytes));
+        }
+        if self.dry_run {
+            println!("{} would be removed from {}", human(total), cache_root().display());
+            return;
+        }
+        tsllvm::cache::clean();
+        println!("{} removed from {}", human(total), cache_root().display());
+    }
+}
+
+fn human(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1e9 {
+        format!("{:.1} GB", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.1} MB", b / 1e6)
+    } else if b >= 1e3 {
+        format!("{:.1} kB", b / 1e3)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Whether the first word is one the parser answers on its own: a command,
 /// a request for help or the version, or usage's own endpoints.
 fn is_command(word: &OsStr) -> bool {
     let Some(w) = word.to_str() else { return false };
-    matches!(w, "build" | "run" | "check" | "test" | "help" | "-h" | "--help" | "-V" | "--version")
+    matches!(w, "build" | "run" | "check" | "test" | "clean" | "help" | "-h" | "--help" | "-V" | "--version")
         || w.starts_with("__usage_")
 }
 
@@ -550,20 +626,26 @@ mod tests {
     }
 
     #[test]
-    fn release_sets_the_level_and_the_link_and_an_explicit_flag_wins() {
+    fn the_level_and_the_link_are_what_was_written() {
         let Command::Build(b) = parse(&["build", "--release", "a.ts"]).command else { panic!() };
         let o = b.options.resolve();
-        assert_eq!(o.opt, "-O3");
-        assert!(o.lto);
-        let Command::Build(b) = parse(&["build", "-O2", "--release", "--no-lto", "a.ts"]).command
+        assert!(o.release && o.opt.is_none() && o.lto.is_none());
+        let Command::Build(b) =
+            parse(&["build", "-O2", "--release", "--lto", "thin", "--linker=mold", "a.ts"]).command
         else {
             panic!()
         };
         let o = b.options.resolve();
-        assert_eq!(o.opt, "-O2");
-        assert!(!o.lto);
-        let Command::Build(b) = parse(&["build", "-Os", "a.ts"]).command else { panic!() };
-        assert_eq!(b.options.resolve().opt, "-Os");
+        assert_eq!(o.opt.as_deref(), Some("-O2"));
+        assert_eq!(o.lto, Some(Lto::Thin));
+        assert_eq!(o.linker.as_deref(), Some("mold"));
+        let Command::Build(b) = parse(&["build", "-Os", "--cflag=-march=native", "--cflag", "-g", "a.ts"]).command
+        else {
+            panic!()
+        };
+        let o = b.options.resolve();
+        assert_eq!(o.opt.as_deref(), Some("-Os"));
+        assert_eq!(o.cflags, ["-march=native", "-g"]);
     }
 
     #[test]

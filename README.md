@@ -80,10 +80,33 @@ tsllvm --release app.ts -o app    # the build's flags go before the file
 ```
 
 That is the whole command line, and `tsllvm build --help` is the rest of it:
-`--release`, `-O0` to `-O3` and `-Os`, `--no-lto`, `--target`, `--fast-math`,
-`--strict-f64`, `--unchecked-index`, `--icu`, the sanitisers and `--rc-check`.
-The runtime is compiled on the first build and cached after it, the way cargo
-compiles a dependency, so there is nothing to warm and no command for it.
+`--release`, `-O0` to `-O3` and `-Os`, `--lto`, `--linker`, `--cflag`,
+`--ldflag`, `--target`, `--fast-math`, `--strict-f64`, `--unchecked-index`,
+`--icu`, the sanitisers and `--rc-check`. The runtime is compiled on the first
+build and cached after it, the way cargo compiles a dependency, so there is
+nothing to warm and no command for it; `tsllvm clean` says what the cache
+holds and removes it.
+
+The settings that are a program's rather than one build's go in
+`tsllvm.toml` beside it, under `[build]`, and a flag on the command line wins
+over the file:
+
+```toml
+[build]
+lto = "thin"          # off, thin or fat; --release means fat
+linker = "lld"        # what -fuse-ld is handed
+cflags = ["-march=native"]
+ldflags = ["-Wl,--icf=all"]
+```
+
+`--lto thin` is for iterating on a `--release` build. It optimises each
+module apart and caches the result, so relinking the URL fixture after an
+edit is 37 ms with lld and 91 with the default linker, against 1,670 for
+fat; what it costs is measured, on this machine, at 18 to 19% more
+instructions retired on the dispatch benchmarks, 3 to 4% on objects and
+loops, and 5% fewer on allocation, which is why fat is what `--release`
+ships. `just bench --with <a second tsllvm>` is how that was measured and
+answers the same question for any pair.
 
 `--target <triple>` builds for another platform. The emitted module carries no
 target triple and nothing architecture-specific, so it assembles for aarch64,
