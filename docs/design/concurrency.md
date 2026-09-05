@@ -1,0 +1,213 @@
+# Async, timers and the loop's order
+
+An `async` function is a state machine, not a thread. The body is split at
+every `await`, what is live across one is spilled into a counted heap frame the
+size of that live set, and resuming is an ordinary call, so a task owns no
+stack and a dropped one releases what it was holding. `function*` and
+`async function*` are the same machinery driven by `next()` instead of by the
+scheduler. Everything on one thread runs on one event loop whose ordering
+rules were read off node rather than out of its documentation, and the numbers
+that hold it are `benchmarks/micro/`'s: a million awaits of a resolved promise
+in 14 ms against bun's 20 and node's 35, a task started and awaited in 4
+against 8 and 20, and `tests/leaks/` flat at a few hundred bytes whether a
+case runs fifty thousand turns or a hundred thousand. Threads are the other
+half of this area and have their own document, [threads.md](threads.md).
+
+## A body split at its suspension points
+
+`crates/tsllvm/src/coro.rs`'s `split` turns `Term::Await` and `Term::Yield`
+into a park, a resume target and a dispatch switch. It decides the spill set
+from liveness and gives each spilled local a `FrameSlot`; frames are ordinary
+counted objects, so `rc::Slots` says what every slot holds and a store into one
+releases what it replaces. `Term::Park` leaves a body without settling
+anything. The runtime surface under it is small: `ts_spawn`, `ts_task_park`,
+`ts_await_value`, and the generator quartet `ts_gen_new`, `ts_gen_next`,
+`ts_gen_value` and `ts_gen_yield`. A promise and a generator each carry the
+counting operations for what they hold, and a promise is given the pair for
+what it will settle with when it is created, so a helper that settles with a
+different type than its factory named releases through the wrong destructor.
+`FnSig` carries `is_async`, `is_generator` and `yields`; `Ty::Promise`,
+`Ty::Gen` and `Ty::AsyncGen` are the three suspended types.
+
+A promise keeps sixty-four bits and the `await` reads them back by the value's
+own type, so `resolve` has to pack them the way that type unpacks them.
+`new Promise<boolean>` once went through the double-resolving helper, whose
+`1.0` has a low bit of zero, and every one of them settled `false` however it
+was resolved; `tests/conformance/async_values.ts` covers each width.
+
+An `async` lambda is a coroutine with a frame carrying the environment in slot
+zero and a spawner under the name the caller reaches. An exception that would
+leave a coroutine through a `finally` with nothing catching under it is turned
+into the rejection its catch-all already produces (`coro::seal`), because a
+coroutine resumed by the scheduler has no frame above it for a `Resume` to
+re-raise into; [unwinding.md](unwinding.md) has the pad shapes and the fast
+path an awaited rejection takes. A coroutine's `alloca` is a slot on whichever
+stack resumed it, so nothing the escape analysis proves about a body that
+suspends survives the `await` that reads it back.
+
+An `await` nothing can settle is a deadlock and exits 13, which is node's exit
+code for it: `pump_once` with an empty ready queue and no timer is the state in
+which nothing can change the answer. An unhandled rejection is recorded when
+the promise's count reaches zero while it is still rejected, and reported at
+the next turn boundary rather than on the spot, or the rest of the turn's
+output was swallowed.
+
+## Generators
+
+`function*` is the state machine driven by `next()`, with `for...of` driving
+one lazily. `async function*` is `Ty::AsyncGen`: the body suspends at `await`
+as well as at `yield`, and a step is a promise because the value does not exist
+when `next()` returns, so a task underneath outlives any one `next()` and
+requests queue, since running one state machine twice at once would interleave
+it with itself. Whether a step ended the body rides in four bytes of padding
+`TsPromise` already had. `for await` over one is a step, an ordinary `await`
+and a test, so the enclosing body parks and resumes as it does anywhere else,
+and the same lowering serves a `ReadableStream`, a readline interface, a
+`Readable` and a directory, which `Builder::async_steps` lists once.
+
+`yield*` is a loop around the inner source, over a generator, an async
+generator, an array, a set, an iterator or a string. A `yield` converts to the
+element the generator declares it hands over, so a `Generator<string |
+Uint8Array>` tags a string before handing it out; before that the pointer went
+untagged and every string arrived as bytes.
+
+Two things are refused by name. `next(v)` with an argument, because nothing
+here reads what a `yield` is sent, and `return v` out of a generator, which
+needs the second type parameter of `Generator` that nothing carries. An
+`async function*` needs its `AsyncGenerator<T>` return type written.
+
+## The promise surface
+
+`then`, `catch` and `finally` are reactions, and a reaction is a task whose
+only `await` is of the source promise, so there is one suspension mechanism
+rather than two. `then` answers what its callback answers; a callback that
+answers a promise is still handed back unflattened, which
+[types.md](types.md) lists among what is left. `Promise.reject`,
+`withResolvers`, and the four combinators are built.
+
+The combinators are registrations rather than stack frames, and that was a
+divergence before it was a design. Each used to drive a nested `pump_once`
+from the call, so `await Promise.all([later(30), later(10)])` in one function
+ran to completion before a function beside it awaiting `later(20)` was even
+entered, where node interleaves the two. `Promise.all` returns a pending
+promise now, the `await` on it parks like any other, each input carries a list
+of the groups it belongs to (a promise may be in an `all` and a `race` at
+once), the settle tells them, and the one that completes the group queues a
+microtask that settles the output. The microtask is the ordering rather than
+caution: node's combinators attach a reaction to each input, so the output
+settles one tick after the last input and the `await` on it resumes one tick
+after that, and `tests/conformance/combinator_order.ts` holds `t1 m1 all t2 m2`
+against node.
+
+`any` and `allSettled` produce values only the compiler can lay out, an
+`AggregateError` of every reason and an array of `{ status, value }` records,
+so each is a group wait in the runtime and a coroutine the lowering writes for
+the value, whose only `await` is `ts_group_settled` or `ts_group_first_ok`.
+`any` carries the winning index across in the promise it settles, because
+which input fulfilled first is a fact only the group saw. `Promise.all` marks
+every input handled up front, as attaching a reaction does, so a loser that
+rejects is not reported as unhandled, and it sees a rejection when it happens
+rather than after every input before it has settled.
+
+## The loop's order
+
+The rules below were each read off node and bun with a program, and each is a
+line of `runtime/async.c` pinned by a fixture under `tests/conformance/`.
+
+- **The ready queue is the microtask queue**, so `queueMicrotask` joins the
+  promise reactions in the order it was queued. It used to be a timer of zero
+  milliseconds and ran after every reaction and every armed timer.
+- **The tick queue is drained ahead of it to exhaustion**, a tick queued from a
+  tick included. A callback `node:fs` hands a program is a poll-phase callback
+  rather than a microtask, so `process.nextTick` inside one runs before a
+  `then` queued beside it; one flag on the task and two spawners,
+  `ts_spawn_reaction` and `ts_spawn_callback`, tell the runtime which
+  (`tests/conformance/fs_callback_order.ts`).
+- **Timers fire one at a time, tasks first.** The list is sorted on `(due_ms,
+  seq)`, so two timers with one deadline fire in the order they were armed, and
+  the microtask queue is drained between two timer callbacks, so a `setTimeout`
+  that resolves a promise lets whoever awaited it run before the next
+  callback. A repeating timer is armed again after its callback returns rather
+  than on a fixed grid. `setTimeout` answers a `Timeout`, with `ref`, `unref`,
+  `hasRef` and `refresh` on it; an `unref`'d timer still fires if the loop is
+  up for another reason and no longer keeps it up by itself, which
+  `timers_live` asks per timer. Printing a `Timeout` is refused, node printing
+  a clock reading no two runs agree on.
+- **`setImmediate` is a check phase**, a queue drained after the poll and
+  before the next batch of timers, with `Immediate` a type of its own because
+  node's `clearTimeout` leaves an immediate running. Ticks and microtasks are
+  drained after every immediate rather than after the batch, an immediate
+  queued from inside one waits for the next turn, and a queued one holds the
+  loop up until cleared or `unref`'d (`tests/conformance/immediates.ts`).
+- **A module body runs directly and drains its ticks first**, where node
+  evaluates an ES module inside a promise job and drains microtasks before
+  ticks. That is a named divergence in [contract.md](contract.md), scoped to
+  the top level of a file carrying `import` or `export`; inside any function,
+  timer or later turn the two agree (`tests/conformance/next_tick.ts`).
+
+The poller, the threadpool and what each phase does with a descriptor are
+[io.md](io.md)'s.
+
+## Cancellation and structured concurrency
+
+`AbortController` and `AbortSignal` are the surface, exactly standard, so
+`tests/conformance/cancellation.ts` matches node, bun and `tsc --strict`.
+`AbortSignal.abort` and `AbortSignal.any` are built; `any` is a list of
+sources each holding the other end, so a source cannot be freed while
+something derived from it is alive and there is no cycle, and its order is the
+standard's: an abort algorithm runs before a signal's own `abort` event and a
+dependent signal is aborted after it, which the first shape got backwards.
+Two decisions are deliberate. `abort()` requires its reason, because node's
+default `DOMException` reads "This operation was aborted" and bun's "The
+operation was aborted." and no third string agrees with both.
+`AbortSignal.timeout` is refused for the same disagreement one message further
+out of reach.
+
+Underneath, `TsTask` carries an atomic cancelled flag, a reason and a parent,
+and cancellation is cooperative, observed at suspension points. It is observed
+in `ts_await_value`, the take block's terminator that already throws for a
+rejected promise, rather than in `ts_task_park`, which is a plain call with no
+unwind edge: raising there would walk past the frame's cleanups into the event
+loop. The bookkeeping is what costs, not the check (a million spawn-and-await
+pairs is 14 ms without the task tree and 16 with), so the tree is armed
+statically by the emitter call that hands over the `CancellationError` layout,
+exactly where the program can reach cancellation at all; arming it on the
+first `new AbortController()` would have left every earlier task outside the
+tree. Children are a tree rather than a list, a flat list being a scan per
+cancellation. `throwIfAborted()` does what it does everywhere and additionally
+says the signal governs the running task, so from that call on the
+cancellation is observed at every suspension point;
+`tests/divergent/cancellation.ts` is the one case where that differs from the
+engines, and it is opt-in.
+
+`taskGroup<T>(async (group) => ...)` with `group.spawn` and `group.collect` is
+structured concurrency this compiler adds: the scope is a counted object,
+leaving it waits whether by returning or by throwing, an error in one child
+cancels the rest at their next suspension point, and children are reparented
+onto the group's own task so they outlive the body that started them. A
+deadlocked group exits 13. Node has no such construct, so it is gated by
+`tests/extensions/`, where each file is paired with a `.reference.ts` beside
+it that writes the same program in plain TypeScript with the scope written out
+by hand; the gate runs this compiler on one and node on the other and requires
+the output and exit status to agree. The group's join is the one place left
+that drives a nested loop from a call, which is listed below.
+
+## What holds it
+
+`tests/leaks/` runs every case at two sizes and `just leaks` fails when
+`live=` differs; `tests/exit_status/` is checked on exit status alone, because
+bun hangs on the deadlock programs and node prints a stack this compiler does
+not build. `benchmarks/micro/run.sh` holds `await` and `spawn` where they are.
+The four leaks the async surface once carried are pinned by
+`tests/leaks/rejection_and_all.ts`, and three of them were the release pass
+rather than the runtime: a value whose last read was a call's argument was
+released on the way back from a throwing call and not on the way out of it.
+
+## What is left
+
+`next(v)` into a generator and `return v` out of one, both refused by name. A
+`then` callback answering a promise, unflattened where TypeScript flattens.
+The task group's join still drives a nested loop. `AbortSignal.timeout`, by
+decision. And the top-level module body's tick order, which is a divergence
+kept because closing it means running every module body as a queued job and
+moving when a program's first statement runs.

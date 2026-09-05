@@ -1,131 +1,46 @@
 # tsllvm
 
-`README.md` has the pipeline and `ROADMAP.md` what is done. The `NEXT-*.md`
-files are per-area prompts carrying decisions already made and traps already
-paid for: read the one covering what you are changing before designing against
-it. `NEXT-NETWORK.md` is the current one: HTTP/3, `node:stream`'s own classes over
-a general `EventEmitter`, and the type-system frontier Hono's source reaches.
-Crypto and the protocols over it had a file and no longer need one: what it
-decided is in `ROADMAP.md` under "The crypto and protocol decisions" and its
-traps are in that file's trap list. `NEXT-TUI.md` introduced the `tsllvm:`
-namespace below, and `NEXT-GFX.md` is raylib, rlgl and raygui bound whole,
-where the binding is **generated** from the C headers rather than written and
-the generator is the file to change. `NEXT-TEMPORAL.md` is the newest area and
-the one that introduced a global backed by a library: what it decided about the
-ISO calendar, and what the IANA database under `ZonedDateTime` cost, which was
-a TZif reader rather than a dependency. `NEXT-ICU.md` is the locale half:
-`Intl` is **ICU4C bound directly**, which is the library node, bun and deno all
-bundle, so the answer is node's by construction rather than by a measurement
-retaken every release. An option bag becomes an ICU *skeleton* while compiling
-and the formatter lives in a slot built once for the program, which is what a
-JIT cannot do and is worth 30x on construction. The library is **vendored**
-under `runtime/vendor/icu/`, sources and the 31.6 MB data package both, so a
-program's output stopped being a function of the machine that built it, and
-`--icu` slices that package per program: `crates/tsllvm/src/icu.rs` reads and writes ICU's
-own format rather than shelling out to `icupkg`, and a program that formats a
-number in one locale carries 21 of its 4,305 items. All ten surfaces ECMA-402
-has are built, sixty members with seven `Todo`s left, and 147,376 generated
-cases hold them against node. The second axis, `uconfig.h`'s switches, was
-measured and declined: nine of them link and save 0.17%. What is left is in
-that file's "what is left, measured".
+`README.md` has the pipeline, how to build and use the compiler, and the
+benchmark tables. `docs/` is the rest, and `docs/README.md` indexes it:
+`docs/roadmap.md` is what is built, what is declared and refused by name, and
+what comes next, with counts `just ledger` generates rather than anyone
+remembers; `docs/design/<area>.md` is one design document per area, carrying
+the decisions already made, the measurements behind them, and what is left.
+Read the one covering what you are changing before designing against it, and
+`docs/design/contract.md` before changing anything, since it is the
+compatibility contract, every named divergence, and the invariants that
+produce a wrong answer rather than an error when broken.
 
-`NEXT-EXTEND.md` is two built areas that were one brief. What a program may add
-to a surface this compiler laid out, which is TypeScript's four
-declaration-merging forms over four targets, with `crates/tsllvm/src/infer/extend.rs` the
-mechanism and `tests/types/merge_*` the gate. And SQL checked while
-compiling, the way sqlx does it without the server or the cache: `crates/tsllvm/src/infer/sql.rs`
-prepares every statement a program writes out against the schema the program's
-own `CREATE TABLE` carries, and `crates/sqlcheck/` is the sqlite it prepares them
-with. Its second schema source is built and is a `.sql` file named in
-`tsllvm.toml` rather than in `tsconfig.json`; the section below on what a
-program is told says why.
+The areas, by document. `types.md`, `classes.md` and `generics.md` are the
+type system and what the closed world is worth. `refcount.md`,
+`optimisations.md` and `unwinding.md` are the MIR passes: Perceus-style
+counting, what the types buy, and table-driven unwinding with the project's
+own personality. `concurrency.md` is async as state machines and the loop's
+ordering rules; `threads.md` is workers as pthreads, what crosses a port, and
+`tsllvm:parallel`, whose callbacks are lifted into thread entry points while
+compiling. `modules.md` is resolution, declaration files and cycles. `io.md`,
+`http.md`, `network.md` and `crypto.md` are the runtime a server needs: the
+loop, files, sockets, the HTTP server and the Streams Standard; JSON, the
+request body, `fetch`, HTTP/2; node's event-shaped sockets, WebSockets, SSE and
+`EventTarget`; BoringSSL, TLS as a transform on a socket, zlib-ng and nghttp2.
+`web.md` is the Web platform surface as a surface. `extend.md` is declaration
+merging, and `sqlite.md` and `postgres.md` are the two databases with SQL
+checked while compiling. `ffi.md` and `napi.md` are the two foreign-code
+boundaries. `test-runner.md` and `cli.md` are `tsllvm test` and the command
+line with `tsllvm.toml`, the cache and cross-compilation. `intl.md` is `Intl`
+over ICU4C sliced per program, and `temporal.md` is Temporal as a library
+behind a global with the time zone database read off the machine. `gfx.md` and
+`tui.md` are the two `tsllvm:` surfaces that are libraries under `lib/`, and
+`wasm.md` is WebAssembly compiled to LLVM.
 
-`NEXT-POSTGRES.md` is postgres, and the measurements are the point of it: a
-client that builds nothing costs 90 nanoseconds a row where bun costs 122, so a
-`SELECT` has almost no room in it, and pipelining takes a hundred thousand
-inserts from 13.10 microseconds a row to 1.91. The win is round trips. `runtime/pg.c` is protocol v3
-on this project's own socket rather than libpq: TLS with libpq's own
-`sslmode` words, SCRAM-SHA-256, `Parse`/`Describe` at `prepare`, and a
-laid-out row that reads at 101 nanoseconds against a floor of 91.
-``sql`SELECT ... ${x}` `` is bun's spelling and is prepared once for the whole
-program, `${sql(obj)}` and `${sql(xs)}` are bun's two fragments, `begin` is a
-transaction with the rollback on a landing pad, and the three ways rows go in
-are 13.1, 1.9 and 0.27 microseconds a row: one at a time, `runMany` pipelined,
-and `copy`. A query in an `async` body goes to a pool thread and yields the
-loop; the same query in a script blocks, which is one expression in two shapes
-and no type change. `Ty::Sql` is the connections a program shares and
-`Ty::SqlConn` is one of them, which is what lets `begin` pin one while the pool
-hands the others out; the borrow ends in `runtime/pg.c` rather than in a
-landing pad, because the release has to happen where a query throws too. And
-the checking is built: `crates/pgcheck/` is postgres's own parser for the syntax and
-`crates/tsllvm/src/infer/pgbind.rs` is the binder for the names and types, which takes a
-`SELECT *` from node's hash table at 180 nanoseconds a row to a laid-out record
-at 91.
-
-`NEXT-NAPI.md` is no longer a brief: a `.node` addon is linked into the program
-while compiling, its declaration file is the signature table, and a call is a
-wrapper holding the conversions that signature decided. Read it before touching
-`runtime/napi.c`, which is the value model, or `runtime/napi_async.c`, which is
-the half that needs the loop and is a unit of its own because `LOOP` is a
-property of a unit rather than of a helper. `runtime/napi_todo.c` is generated:
-the surface declared and not built is 49 functions refusing by name, and an
-addon that imports a symbol rather than resolving it does not link without one.
-
-`NEXT-CONCURRENCY.md` is async and the threads over it, and it is the newest
-thing to land. A worker here is a `pthread` running an entry point this binary
-already has rather than an isolate, which is 127x on spawn; read its "A worker
-is a thread" section before touching `runtime/worker.c`, the bump arena in
-`runtime/core.c` or `TsLoop`, all three of which are now per thread. What it
-decided about what may cross a port is the rule the rest of that area rests on,
-and it is in the *type*: `Ty::Worker` and `Ty::MessagePort` carry what each end
-sends and what its `message` listener is handed, because a member's signature
-is a function of its receiver and of nothing else. `crates/tsllvm/src/infer/ports.rs` fills
-the pair from the annotation on the listener at each end, before any body is
-typed, so a `postMessage` is checked against a parameter declared in a file the
-sender never reads. A `number` crosses as a word, a `string` crosses by being
-*shared* rather than copied, a `SharedArrayBuffer` crosses as `workerData`, and
-anything else is a compile error naming the annotation that asked for it.
-
-`tsllvm:parallel` is the other half of that area and is a different mechanism.
-A callback is **lifted into a thread entry point while compiling**, so there is
-no second file, no port and no message: `crates/tsllvm/src/build/lower/parallel.rs` writes a
-kernel per call site whose loop calls the lifted lambda by name, LLVM inlines
-it, and the loop vectorises like one written out. That takes the parallel map
-to 21 ms against rayon's 20 where the worker program is 44, and a recursive
-`join` to 6 ms against rayon's 6.
-
-Seventeen members over two halves. The data-parallel one is `parMap`, `parFor`,
-`parReduce`, `parSort` and eight folds whose step this compiler supplies; the
-fork-join one is `join` and `scope`, over a work-stealing deque where the
-thread waiting for a stolen task steals on its behalf. `configure` settles the
-pool's width, stack and name before it starts, and the four that take a body
-take `{ minLen }`, the smallest slice worth making. `runtime/parallel.c` is a
-unit of its own so that nothing in it carries `Flag::LOOP`.
-
-What a parallel body may touch is **read off the bodies it reaches** rather
-than annotated, which is `Builder::check_parallel` and runs once every body in
-the program is built. It may not assign a module binding, write through a
-captured cell, be `async`, or make a call this walk cannot follow, and each is
-a compile error naming what it found. What it *may* do is read a counted module
-binding, because the call site hands that binding to the threads first: the
-reference count encoding's negative half is in use, and `rc::mark_env_borrows`
-is what stops a capture being counted at all.
-
-It may also **throw**. Every kernel and every thunk calls the lifted body under
-a landing pad, so an exception raised on a pool thread stops there and
-`ts_par_run`, `ts_par_join` and `ts_par_scope_close` raise it again on the
-thread that started the call, once every slice is in. It crosses as a move and
-needs no count either thread can touch, which makes it the first value here
-that is not a number. Which error a call raises is the program's rather than
-the schedule's: the lowest slice's, `join`'s left half's, a scope's earliest
-task's.
-
-`NEXT-ES2027.md` is the standard library rather than an area: which of the
-current edition is built, which is declared and refused by name, and which the
-compiler has never heard of. Its counts come from `es/LEDGER.md`, which
-`just ledger` regenerates by compiling a probe per member, so read the ledger
-rather than trusting a number in prose. A grep over `crates/tsllvm/src/api/` is not the same
-question and gets it wrong in both directions.
+The standard-library and node-module counts are the ledger's, which is a gate
+command: `just ledger` is `cargo gate ledger`, under `crates/gate/src/ledger/`,
+and it probes every member node and bun have by compiling a program that
+reaches it, writes `docs/ledger.md`, `site/src/data/ledger.json` and the
+counts in `docs/roadmap.md`, and the `ledger` group in `just ready` fails when
+the committed JSON stops being what the compiler answers. Read the ledger
+rather than trusting a number in prose. A grep over `crates/tsllvm/src/api/`
+is not the same question and gets it wrong in both directions.
 
 ## The compatibility contract
 
@@ -268,7 +183,7 @@ other.** `plain.ts` and `zoned.ts` name each other, which is what node's own
 `Temporal` looks like. The loader asks whether the importing file reads the
 import *as its body runs*, so a class named only inside a method is not an
 ordering constraint; a `const` initialised from the other file still is.
-`ROADMAP.md` has the rule.
+`docs/design/modules.md` has the rule.
 
 **A second entry point is a worker's file.** `build_main` is every module's top
 level as one body, and `build_workers` is the same walk once per file a
@@ -487,7 +402,7 @@ What a program adds is a `declare global { interface X { m(): R } }` and the
 targets: an instance surface, a static under `XConstructor`, a global under
 `declare global { var x }`, and an interface merged into a class or into
 another module's export. `tests/types/merge_*.ts` pins all of it and
-`ROADMAP.md`'s "The extension decisions" is why each is the way it is.
+`docs/design/extend.md` is why each is the way it is.
 
 **A constructor is still not a member.** `new X(...)` is an arm in `tc_new`
 (`crates/tsllvm/src/infer/call.rs`) and in `new_expr` (`crates/tsllvm/src/build/new.rs`), so those two

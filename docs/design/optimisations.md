@@ -1,0 +1,885 @@
+# What the types buy
+
+Every optimisation here is enabled by something TypeScript's type system says
+and JavaScript's semantics do not: that a `number` is an integer, that an index
+is in range, that an object never leaves the frame that made it, that two
+pointers cannot name the same memory. The one decision under all of them is
+that each fact is proved while compiling, over the whole program, and where it
+cannot be proved the check or the allocation stays. Nothing here approximates:
+a fact the compiler could not settle costs a compare, a call or a heap object,
+never a wrong answer. The one place that is not true is written down as a
+divergence and has a flag, and it is the first section below.
+
+They are listed roughly in the order of what they are worth on the benchmark
+suite. Every number carries the program it came from; the harness is
+`just bench`, which measures instructions retired against a saved baseline,
+and each `benchmarks/<dir>/run.sh` prints the milliseconds a program's own
+clock reports. Every number is a `--release` build unless it says otherwise.
+The counting half of the story, Perceus over the MIR, is in
+[refcount.md](refcount.md); this document covers the places it meets the
+optimiser.
+
+## Representation selection: `number` is not always `double`
+
+TypeScript has one numeric type and it means IEEE-754 double. Most `number`s in
+real code are integers: loop counters, array indices, lengths, sizes, IDs.
+Holding those as `i64` removes a `sitofp`/`fptosi` pair from every array index,
+lets `getelementptr` fold the index arithmetic into the addressing mode, and
+lets LLVM's induction-variable machinery recognise the loop at all.
+
+`crates/tsllvm/src/infer/repr.rs` decides this with a demotion fixpoint. Every
+`number`-typed variable, parameter, return value and field starts optimistic at
+`Repr::Int`. Anything that can produce a non-integral value demotes its
+destination to `Repr::F64`:
+
+| construct | result |
+|---|---|
+| integral literal, `&` `\|` `^` `<<` `>>`, `.length`, `Date.now()` | `Int` |
+| `Math.floor/ceil/round/trunc/imul/sign` | `Int` |
+| `+` `-` `*` `%` | `Int` if both operands are, else `F64` |
+| `/`, `**`, non-integral literal, `Math.sqrt` and friends | `F64` |
+
+Demotion propagates through assignments, arguments and returns until nothing
+changes. Because demotion is monotone the fixpoint terminates; 64 rounds is the
+cap and no real program has come near it. Two things run inside each round
+beside the walk. Every implementation of a virtual slot is reached through one
+function pointer, so `unify_virtual_reprs` makes them agree on how a `number`
+is passed and returned. And a generic body is walked once per instantiation
+under the scope it was typed in, because two instantiations of one declaration
+may hold a number differently ([generics.md](generics.md)).
+
+The propagation is interprocedural, which is what makes recursion work:
+
+```
+$ tsllvm build --show-repr benchmarks/suite/05_fibonacci.ts
+  let N                    i64
+  let result               i64
+  fn  fib                  (i64) -> i64
+```
+
+`fib` is compiled as `define i64 @fib(i64)`, the same signature a Rust or C
+programmer would have written by hand. That single fact is most of the gap
+between 253 ms and 600 ms on `fibonacci`.
+
+**The tradeoff, stated plainly.** Above 2^53 an `f64` cannot represent
+consecutive integers and an `i64` can, so the two disagree.
+`tests/divergent/int_edge.ts` is a program that exercises exactly this, and
+`just conformance` asserts that it *does* diverge by default and that
+`--strict-f64` reproduces node's answer exactly. Every other program in the
+suite is bit-identical either way. This is the same tradeoff every AOT
+TypeScript compiler makes; the flag is there so the choice is the program's.
+
+The other side of the same soundness line is what stays a double. `from` in a
+parallel kernel comes out of `Math.floor`, whose argument there is a division
+and so a double, and `Math.floor` of a double is only an `i64` if it fits one:
+`Math.floor(1e300)` does not. Choosing `Repr::Int` for it would answer a wrong
+finite number where the 2^53 divergence this project does document answers a
+rounded one. On `benchmarks/threads/map.ts` an `i64` counter was measured at
+789M instructions against 837M, 6% of the instructions and nothing at all on
+the clock, the kernel being bound on `sqrt` latency and 43 ms either way. Six
+percent on a benchmark that does not move is not worth a new class of wrong
+answer, so the counter stays a double.
+
+### Array elements are one bit for the whole program
+
+`Analysis::num_elem` is the choice between `i64` and `double` for a `number` in
+an array's payload, and it is one choice for the program. `number[]` is one
+type, so a function taking one sees every array in the program and two of them
+cannot disagree. That rules out making the representation a property of the
+allocation site, which would turn an ordinary assignment between two sites into
+a type error. It is `Int` until the first store the fixpoint cannot prove
+integral and `F64` for the rest of the compilation, so one fractional array
+slows every array, which is the price of never having to ask whether two of
+them agree.
+
+Any one of these costs every array its integer payload:
+
+- a fractional literal in an array, or `a[i] = 0.5`, or `a[i] /= 2`
+- `map` whose callback is not provably integral, including any callback named
+  rather than written at the call site, since nothing can see its body
+- a literal past 2^53, where a double no longer names every integer
+- `sort` with a comparator, which reads the payload through the closure ABI
+- snapshotting a `Map`, a `Set` or an iterator that holds numbers, because the
+  runtime fills those arrays from raw eight-byte slots
+- `Object.values` over a layout with a number field
+
+When a benchmark is unexpectedly slow, count the remainders first:
+`tsllvm build --emit llvm-ir --unchecked-index f.ts | grep -c frem`. An `frem`
+is a `%` on doubles; the same expression over integer elements is an `srem`.
+`tests/conformance/int_arrays.ts` is the file that must keep its integer
+payload, and `float_arrays.ts` is where each cause above is pinned against a
+real engine. If a change makes `int_arrays.ts` emit an `frem`, something
+started demoting that should not.
+
+**A missed demotion is a wrong answer, not a slow one.** Two guards make it a
+compile error instead. `elem_convert` in `crates/tsllvm/src/build/expr.rs`
+refuses to round a double into an integer element and names the expression,
+where truncating would answer `a[0] = 0.5; a[0]` with `0`. `runtime_array`
+beside it refuses to hand back an array the runtime filled with doubles while
+the program holds its elements as integers. Anything new that writes a payload
+or snapshots one goes through those two.
+
+**The closure ABI is doubles and cannot change.** A function value carries no
+representation in its type, so two closures reaching one indirect call have to
+agree. What makes an integer callback parameter sound is `feed_callback` in
+`repr.rs`: the one caller is a loop the compiler wrote, and it proves the
+double arriving is integral before the lambda's prologue narrows it on entry.
+A callback the fixpoint cannot see, one named rather than written at the call,
+gets no such proof and demotes the payload.
+
+## Bounds-check elimination
+
+Array element access used to be an opaque call into the runtime, which is about
+the worst thing for a hot loop: the optimiser cannot hoist the length, cannot
+hoist the data pointer, cannot keep the accumulator in a register, and
+certainly cannot vectorise.
+
+Access is inline IR. When the index cannot be proven in range the check is a
+compare and a branch: under the default typing, where `a[i]` is `T | undefined`,
+the out-of-range arm answers `undefined`, and under `--unchecked-index` it is a
+branch to `ts_oob`, declared `cold noreturn`. When the index can be proven in
+range there is no check at all and the access is a bare `getelementptr`.
+
+The proof is `crates/tsllvm/src/infer/bce.rs`, which is purely syntactic and
+runs before the type pass because whether `a[i]` has type `T` or
+`T | undefined` depends on its answer. The shape it recognises:
+
+```ts
+for (let i = 0; i < a.length; i++) { ... a[i] ... }
+```
+
+with `i` starting at a non-negative integral literal, incremented by `i++`,
+never assigned in the body, and `a` neither reassigned nor resized in the body
+(no `push`, `pop`, or index store that could extend it). A call in the body
+refuses the fact, because a call can reach any array the program holds and
+shrink the one that bounds the loop; the exceptions are `Math`, `Number` and
+the string methods, all of which answer from their arguments and leave every
+receiver alone. Nested loops each get their own fact, which is why
+`10_nested_loops` gets both `a[i]` and `a[j]` unchecked.
+
+### A store at the bounded index cannot grow the array
+
+Three facts follow from the same loop shape, and they are about the store
+rather than the read. A store at the induction variable into the array that
+bounds the loop cannot grow it, so the store skips `ts_array_ensure`; the
+builder carries that as `no_grow`, which is what the store lowering consults.
+A store at that index into some *other* array cannot grow it either, once a
+test outside the loop says the array is at least as long as the bound.
+`Analysis::loop_guards` records those arrays per loop, and `for_stmt` in
+`crates/tsllvm/src/build/stmt.rs` emits the loop twice: one copy runs when the
+guard holds and stores without the growth check, the other is the loop exactly
+as written. And a call in the loop body refuses the fact, for the reason above.
+
+A split loop is two lowerings of one body, and the two copies must stay the
+same program: the only difference is `no_grow`. Anything that makes a lowering
+depend on state carried between statements has to be reset the same way for
+both copies. `tests/conformance/loop_guards.ts` is thirteen shapes, including
+the ones that must not be guarded at all, and it is checked in both index
+modes.
+
+### A typed array's length written as a name
+
+The pattern above wants the test to be `i < a.length`, and a numeric kernel
+does not write that. It writes the length once and uses it:
+
+```ts
+const N = 8_000_000;
+const data = new Float64Array(N);
+for (let i = 0; i < N; i++) { ...data[i]... }
+```
+
+`const data = new Float64Array(N)` says `data.length === N` for as long as
+`data` exists, not only at the statement that made it. A view's length is its
+buffer's; the buffer here is the view's own, made from a length rather than
+handed in, so no other name in the program reaches it; and the only two things
+that change a buffer's length are `resize` and `transfer`, both of which have
+to be spelled through `.buffer`. So `i < N` bounds `data[i]` exactly as
+`i < data.length` does, and both the read and the store lose their test.
+`len_facts_of` gathers the pairs over a whole body before any of it is walked,
+because the top level is one body and the `const` in the third statement bounds
+the loop in the tenth. A function body's facts are its own: a name a function
+reads is a module binding, and the pass does not follow one to the statement
+that wrote it.
+
+The store matters as much as the read and was the harder half. A typed array's
+store is a branch rather than a trap, JavaScript dropping one that lands
+outside the view, so it survived every check the read did not and a branch out
+of the loop body is on its own enough to stop the vectoriser.
+
+Measured on `benchmarks/threads/map_serial.ts`, eight million doubles with
+twenty-four `Math.sqrt` steps each, `--release` and the two binaries run
+alternately:
+
+| | before | after |
+|-|--------|-------|
+| serial map | 322 ms | 159 ms |
+| `sqrtpd` in the loop | 0 | 24 |
+| `sqrtsd` in the loop | 24 | 0 |
+
+The same checksum either way. That is level with Rust and rayon's serial pass,
+which is 158 ms on this machine and was the reason to look: LLVM vectorises the
+outer loop two lanes wide with the inner one unrolled per lane, and it could
+not while a branch left the body. The inner loop was already being unrolled
+before this; the branches were the whole of it.
+
+The test for `.buffer` is a substring of the file rather than a walk looking
+for the member. That costs a program with a variable called `buffer` the
+optimisation and cannot cost one a wrong answer, and sharpening it means a walk
+that finds every route to a view's buffer including a destructuring, which is
+more machinery than the fact is worth until something needs it.
+
+`tests/conformance/typed_array_bounds.ts` pins the cases where the fact does
+not hold: a bound that is a `const` and is not this array's length, a shorter
+view written at the same index, a view over a buffer somebody else owns, a
+bound that moves, and a function body whose facts are its own.
+
+### A loop whose range is computed
+
+The shape above wants the loop to start at a literal and stop at a length. A
+slice does neither.
+
+```ts
+const from = Math.floor((n * slot) / W);
+const to = Math.floor((n * (slot + 1)) / W);
+for (let i = from; i < to; i++) { ...data[i]... }
+```
+
+Nothing about the range is provable here and nothing needs to be: `from >= 0`
+and `to <= data.length` is one test outside the loop, and it makes every
+`data[i]` inside in range. So the loop is emitted twice, the way the growth
+guard already emits one, and `SliceGuard` in `crates/tsllvm/src/infer/mod.rs`
+is that fact. The arrays it covers are the typed arrays whose length is under a
+name, which is the fact the section above proves; an ordinary array's length
+has no name the guard can test against.
+
+What it needs that the growth guard does not is that the *type* of `data[i]`
+stays what it was. The checker decides that once and both copies get it, so the
+guard names the **accesses** rather than the arrays: `no_check` is a set of node
+ids read where `no_grow` already is, the fast copy reads them without a test and
+the slow copy reads them exactly as it did.
+
+Measured on the same eight million doubles and twenty-four `Math.sqrt` steps,
+with both loops in one program so the two are the same binary:
+
+| | literal bounds | computed bounds |
+|---|---|---|
+| before | 163 ms | 322 ms |
+| after | 163 ms | 160 ms |
+
+The same checksum, and the disassembly goes from 24 `sqrtpd` to 48: both loops
+vectorise now where only the first one did. The bounds branch was the whole of
+it, exactly as it was for the literal shape.
+
+**Both ends have to be plain names**, because the guard reads them again
+outside the loop and an expression evaluated twice is a second effect. And the
+comparison is made in each bound's own representation rather than a common one:
+a `NaN` bound converted to an integer is poison, and an integer bound converted
+to a double rounds above 2^53. `tests/conformance/slice_bounds.ts` pins every
+way the range can fall outside, including both of those.
+
+**It does not vectorise `benchmarks/threads/map.ts`**, and that was known before
+it was written. Its kernel is a `parentPort` listener rather than a top level,
+and its loop had three things in it rather than one: the bounds branch,
+`@g.data` read from the module global every iteration, and an induction
+variable that is a double.
+
+The second turned out to be worse than a reload. `rc::stable_globals` asked
+whether a binding's one assignment was in `main`, and a worker's module top
+level is not `main`, so no worker binding was ever stable and no local holding
+one could borrow it. Every read took a reference: a `ts_array_dup` and a
+`ts_array_drop` per element of eight million. A worker's top level runs once
+before anything else on that thread, exactly as `main` does, so it is an
+initialiser too, and the program went from 1,244M instructions to 837M.
+
+The third is the `Math.floor` soundness line in the section above, measured
+and left alone. `tsllvm:parallel` reaches the same workload with none of the
+three, its kernel being written by the compiler with an `i64` counter and the
+array in a register, which is why that file is 21 ms and this one is 43
+([threads.md](threads.md)).
+
+## Escape analysis: `new` without the heap
+
+```ts
+for (let i = 0; i < N; i++) {
+  const p = new Point(i, i + 1);
+  sum = sum + p.x + p.y;
+}
+```
+
+`p` never leaves the iteration. `crates/tsllvm/src/infer/escape.rs` marks a
+`const x = new C(...)` as non-escaping when no use of `x` carries it out of the
+frame, `Analysis::stack_new` holds the set by syntax node, and the builder then
+gives the object an `alloca` in the entry block rather than a heap allocation.
+LLVM's SROA promotes the fields to registers, the object disappears entirely,
+and on this benchmark the induction-variable pass then closes the whole loop
+into a formula.
+
+Nominal class types are what make this cheap. Because a `Point` is not
+structurally compatible with anything else and the set of operations that can
+apply to it is closed and known, what happens to it is decidable by inspection
+rather than by whole-program pointer analysis. The walk names every statement
+and expression form it models, `try`, `switch`, `do/while`, labelled
+statements and closures among them, and takes the conservative answer for the
+rest, which is what makes adding a case to it safe.
+
+### The same answer across a call
+
+Every graphics, geometry and linear-algebra API is written in value style, and
+none of it is a field access:
+
+```ts
+const b = a.add(new Vector2(2, 3)).scale(0.5);
+```
+
+Four allocations an iteration, and 14.8 ms against the 4.1 ms the same
+arithmetic takes with no objects in it. Each of the four is a different
+question and none of them is local to this line.
+
+**The receiver and the arguments** are answered by reading the callee. Each
+body is walked once for which of the references it is handed reach somewhere
+that outlives the call: returned, stored into a field, put in a container,
+captured, thrown, or passed on to something that does one of those. That last
+one makes it a fixpoint, run optimistically until it settles, so an escape
+three calls deep still arrives. A call to a body that keeps nothing consumes
+its receiver and its arguments the way a field access does, so `a` stays in the
+frame and so does the `new Vector2(2, 3)` written at the call, which no binding
+names and which nothing but the callee can ever see.
+
+**The result** cannot be answered that way, because `add` builds it and `add`'s
+frame is gone before the caller reads it. What the analysis can see is that
+every `return` in `add` is a `new Vector2(...)` and nothing else: the object
+comes into existence at the point it leaves, so nothing in the body has had a
+chance to keep it, and it has no opinion about where it lives. The storage is
+then the caller's. Such a body is emitted a second time as
+`ts.Vector2.add.out`, taking that storage as its first parameter and
+constructing into it, and a call site that proved its own result frame-local
+calls that one. The ordinary signature is untouched, so a call site that stores
+the result, a virtual call, and an exported one all compile to exactly what
+they did.
+
+A free function is the same body without a receiver, and gets the same
+treatment: `scale(add(a, b), 0.5)` written over a class is 4 ms and no
+allocations too, which is the shape a binding that wraps a C API is usually
+written in. So is a static, which has no receiver either.
+
+**What counts as building the answer** is wider than one `new`, because a
+library of more than two methods is not written that way:
+
+- a branch, `return this.x > k ? new V(k) : new V(this.x)`, where each arm
+  builds into the storage the caller offered and the branch is the callee's
+- a hand-off, `sub(o) { return this.add(o.neg()) }`, where the storage is
+  passed straight through to the body that does build. That makes freshness
+  recursive, so it is settled in the same fixpoint the receiver question is,
+  starting from nothing proved rather than everything assumed
+- an answer that may be absent, `T | undefined`, where the variant answers
+  whether it wrote and the caller ends up holding the storage or `undefined`.
+  Only where the class owns nothing: a local that is sometimes an object is not
+  one the release walk can read fields out of, and where there are no fields to
+  release the question does not arise
+
+**A getter is a call and is read like one.** `p.area` used to put `p` on the
+heap, because reading through an accessor is not reading a field. Its body is
+summarised like any other, so a getter that does not keep its receiver leaves
+the object where it was, and one that does still moves it.
+
+**A lambda has a frame of its own.** The bodies are taken from the semantic
+node table rather than by walking the declarations, so an arrow, a function
+expression and a function nested inside another are each a scope this asks the
+question of. Reached the other way they were syntax the enclosing walk had to
+be conservative about, and nothing inside one was ever placed: `pts.map(p =>
+p.add(q).x)` allocated twice an element and now allocates nothing. The
+enclosing walk stays conservative about them, which is the other half of the
+same question: a local of *its* named inside a body that may outlive it has
+left.
+
+**A body that suspends is excluded.** A coroutine's locals are a heap frame and
+an `alloca` does not survive the suspension that reads it back, so
+`const p = new C(41)` before an `await` stays on the heap
+([concurrency.md](concurrency.md)).
+
+`benchmarks/values/written.ts` is all of that in one loop, and it runs in the
+same 4 ms as the arithmetic with no objects in it, against 42 ms under node.
+`benchmarks/values/` is the three programs beside it: the chain, the same
+arithmetic with one object and no methods, and the same arithmetic with no
+class at all. All three run in 4 ms and ask the runtime for nothing, which
+`just values` asserts from the runtime's own `--stats` counter rather than from
+a timing. A `grep -c 'call ptr @ts_alloc'` over the module does not read zero
+for these programs, because the ordinary body of each method is still emitted
+for the call sites that cannot hand storage over; nothing in these programs
+reaches it, which is what the runtime count says.
+
+**One object, one release of what it holds.** A frame object is named by more
+than one local as soon as it is passed to anything, and the release of its
+fields was placed per local rather than per object, so two of them let the same
+fields go twice. The local the `new` was assigned to owns the object and every
+other is an alias: it counts nothing and keeps the owner alive through
+`LocalDecl::borrows`. It goes wrong as a count that drifts negative rather than
+as a crash, so `just rc` is the only gate that sees it.
+
+**One thing that looks like a gap and is not.** `acc = acc.add(x)` in a loop
+keeps its answer on the heap, and it has to: the storage the caller would offer
+is the local the receiver is read out of, so the callee would be writing the
+object it is reading. Nothing about the analysis is stopping it, and nothing
+should.
+
+### What was tried instead
+
+**Telling LLVM that `ts_alloc` is an allocator.** `allockind`, `allocsize` and
+a `noalias` return, so its own dead-allocation elimination and alias analysis
+would apply. Measured: no change, and the reason is structural rather than a
+missing attribute. The object is handed to `ts_obj_release`, an opaque call, so
+it is captured and neither dead-store elimination nor heap-to-stack promotion
+will touch it; the latter lives in the Attributor and is not in the default
+pipeline either. `allocsize` is also a lie here, the eight-byte header being
+written in front of the pointer the call answers with.
+
+**Partial escape analysis**, as GraalVM does it: an object that escapes on one
+path is still scalar-replaced on the others and materialised at the branch that
+needs it. It is the stronger answer, but it is a materialisation point per
+branch and a state per path through the body, and none of that is needed for
+anything above, where an object either escapes or does not. What it would add
+is the value stored away on one path and only read on the others, which is
+answered here by putting it on the heap for both.
+
+**Scalar replacement**, splitting the object into its fields rather than
+placing it: this is what LLVM's SROA already does to the `alloca`, once the
+`alloca` is there. Doing it in the compiler would be doing it twice.
+
+**Fusing the chain**, rewriting `a.add(b).scale(k)` into one expression with no
+intermediate. It covers exactly the methods whose body is a single expression
+and misses every one with a branch or a local in it, and it has to be decided
+per call site while `Analysis::stack_new` is keyed by the syntax node, so one
+method inlined at two call sites would need one answer for both. The
+out-parameter puts the decision where it belongs, at the call.
+
+**Making `Vector2` and the rest of a graphics API compiler-known types**, as
+rows in `ty::BUILTINS`. Every row there carries a `dup`/`drop` pair, which is
+to say a refcounted heap object, which is the thing being removed here. A plain
+class already reaches scalar speed.
+
+## Type-based alias analysis from the class hierarchy
+
+Two accesses tagged with different TBAA nodes are promised never to alias. The
+TypeScript type system hands that promise over for free: a `number[]` payload
+buffer, an array header, a `%TsString`, and each `class` field are separate
+allocations of unrelated types, and no expression in the subset can produce a
+pointer that is two of those at once. So each gets its own node, written by
+`tbaa` in `crates/tsllvm/src/emit.rs`:
+
+```llvm
+!1 = !{!"ts.array.header", !0}
+!3 = !{!"ts.elem.double", !0}
+!5 = !{!"ts.field.Point.0", !0}
+```
+
+This is what lets LICM hoist an array's length and data pointer out of a loop
+that also writes elements. Without it, every store to `a[i]` might have
+clobbered `a`'s own header, so the header had to be reloaded every iteration.
+
+Two details decide the naming. A field's set is named by the class at the root
+of its hierarchy and the field's index, not by the static type at the access:
+a derived instance *is* a base instance, so `this.name` inside `Circle` and
+`s.name` through a `Shape` are one address, and two sets there would let LLVM
+reorder a write through one past a read through the other. And every access
+through a typed array shares one set, `ts.elem.view`, because two views over
+one buffer are the same bytes read at two widths and this metadata is a tree in
+which siblings never alias. That costs reordering between two typed arrays of
+different widths in one loop and nothing in the ordinary case, and it is more
+precise than what it replaced: `number[]` at `Repr::F64` and `Float64Array`
+both answered `ts.elem.double` and now do not, an `ArrayBuffer` never being
+constructible over an ordinary array's payload.
+
+## Top-level bindings are not module globals
+
+A top-level `let` that no function body ever mentions has no reason to be a
+module global; it becomes an `alloca` in `main`. This sounds cosmetic and is
+not. A global is visible to every call, so a loop containing any call the
+optimiser cannot see through, including the cold bounds-check failure path, had
+to spill the accumulator to memory on every iteration. `17_loop_data_dependent`
+went from 286 ms to 193 ms on this change alone.
+
+`Analysis::captured` is the set of top-level symbols some function body reads
+or writes; only those keep module scope. The ones that do can still be cheap to
+read: `rc::stable_globals` names the module bindings assigned once, in the
+initialiser, off any cycle, and a local that reads one borrows it rather than
+counting it. A worker's top level counts as an initialiser for this, which is
+the 1,244M to 837M above.
+
+## Rope strings
+
+`s = s + "x"` in a loop is quadratic with flat strings, because every step
+copies the whole prefix. A `TsString` is either flat or an unflattened
+concatenation of two others (with a view and a small inline form beside them),
+so a concatenation is O(1) and the copy is paid once, when the bytes are
+actually needed. `.length` never needs the bytes. Flattening and release are
+both iterative along the left spine, because a string built by repeated
+appending has unbounded depth and `split()` chains views; right children of a
+rope are shallow and recurse.
+
+`08_string_concat` went from 347 ms to under 1 ms. This is what V8's ConsString
+and JSC's rope strings do, for the same reason.
+
+## Chain fusion
+
+`a.map(f).filter(g).reduce(h, 0)` is three loops and two arrays nobody ever
+sees. `crates/tsllvm/src/build/fuse.rs` builds the whole chain as one loop:
+each adapter is a step inside the body rather than a loop of its own, a
+`filter` that rejects jumps to the increment, and no intermediate array is
+built, so a chain over ten million elements allocates once instead of three
+times.
+
+The adapters are `map` and `filter`; over an iterator, `take` and `drop` too.
+The sinks are collecting into an array, `reduce`, `forEach`, and the four
+searching sinks `some`, `every`, `find` and `findIndex`, which stop at the
+first element the callback answers for and so need a way out of the loop rather
+than running to the end; an iterator's `toArray` is the collecting sink written
+out. One adapter and a collecting sink is already one loop, so a chain fuses
+from two loops up.
+
+**Fusing is only sound if the callbacks cannot observe one another**, because
+unfused runs every `f` before any `g` and fused interleaves them. `pure_lambda`
+decides that, deliberately narrowly: an inline arrow or function whose body
+only reads and computes. A call inside it could do anything and an assignment
+could be seen by the next adapter, so both rule it out, with one list of
+exceptions in `pure_call`. Everything in `Math` but `random`, everything in
+`Number`, and every method on `String.prototype` and `Number.prototype`
+answers from its arguments and leaves its receiver alone. Allocating is not an
+effect here, because no callback can observe another's allocation; reading the
+clock or the random source is, since interleaving changes which value each
+callback is handed. The receiver's type is what decides a call, because the
+name alone says nothing: `push` on an array mutates and `padStart` on a string
+does not. `tests/conformance/chains.ts` has the impure chain that must not
+fuse at all.
+
+**A fused callback is built where the call would have gone.** A callback whose
+body is a single expression or a single `return` has its parameters bound to
+the loop's own locals and its expression built in place, which removes the
+closure, the call, and the widening the closure ABI would otherwise impose on
+every element: a number crosses that boundary as a double, so an integer
+payload would pay a conversion each way per element per link. `inlinable_shape`
+is the one function that decides this, and `fused_chain` skips building a
+closure for a callback it means to build in place and then expects that build
+to succeed; the two share the one function so they cannot disagree. A
+parameter the callback shares with a closure of its own lives in a cell, and
+there is no cell here to share, so such a callback is called rather than built.
+
+**A `filter` changes the index the next callback sees.** After a filter has
+dropped something the index is the position in the filtered sequence, and that
+is what `findIndex` answers with. `fused_chain` carries a counter per link past
+the first, and the searching sinks carry their own.
+
+**An iterator helper is lazy by specification**, so over an iterator the fused
+loop is the semantics and not an optimisation over them: a chain over one fuses
+whatever its callbacks do, with no two-loop minimum and no purity test, because
+fusing is what makes `take` stop the callbacks in front of it rather than a
+rearrangement a callback could notice. The walk is over the dense snapshot
+`ts_iter_rest` hands back, and the iterator itself is kept: where the chain
+stops is where the iterator's own cursor belongs, so `it.take(2)` on four
+elements leaves two, which `tests/conformance/iterators.ts` pins. `take` and
+`drop` take their count once, before the loop, where node evaluates it too, and
+a `NaN` or negative count is the specification's `RangeError` before the walk
+starts.
+
+What fusion and integer elements bought, measured by `benchmarks/micro/run.sh`
+at a load average of 2.5 against node 26.8.1, the version `mise.toml` pins;
+`was` is the same machine before any of this, inner-loop milliseconds, lower is
+better:
+
+```
+case        tsllvm     bun    node     was
+chain            3      32     178     178     map/filter/reduce with `x % 3`
+manual           3       9      35     180     the same loop written by hand
+nomod            1      51     252      13     map/filter/reduce, no modulo
+heavy            3       9     123       3     map then reduce
+rw               6      29      82      14     read and write one array
+fields           9      27      32      54     read and write a field in a loop
+push            54      78     170      71     twenty million pushes
+twoarr           7      16      15      30     b[i] = a[i] * 2
+await           16      20      27       -     a million awaits of a settled promise
+spawn            3       5       8       -     spawning a task per turn
+timers           2       2       4       -     twenty thousand timers created
+readfile        60     126     106       -     a hundred reads of 8 MB
+readmany        95     118     116       -     two thousand reads of 2 KB
+writefile       61      64     134       -     a hundred writes of 4 MB
+```
+
+The file rows were measured against node 22 before and the margin was much
+larger, which was node's version rather than anything here: node 26 reads the
+same eight megabytes in 106 ms where 22 took 200, and the two thousand small
+reads in 116 where 22 took 175. Any comparison in this repository written
+before the pin in `mise.toml` should be read as being against a slower node
+than the one the gate now uses. The server's own table is in [io.md](io.md);
+it is not in these units.
+
+## The calling convention, and what it costs a tail call
+
+An argument is borrowed: the caller holds it for the whole call and its own
+release lands where the call returns, so the callee needs no reference of its
+own unless it keeps the value somewhere that outlives the call. That is
+`rc::mark_borrowed_params`, and before it every counted parameter was
+incremented on entry: on `09_method_calls`, ten million calls to a one-line
+method, that was 15 ms against 0. The move rule is the other half: a value read
+for the last time is moved into whatever consumes it, so `x = y` no longer
+takes an increment and a release that cancel ([refcount.md](refcount.md)).
+
+Numeric tail recursion is a loop, for free: nothing is emitted after the call,
+so LLVM's TailCallElim turns it into one. A thirty-million-deep
+`walk(n - 1, acc + (n % 7))` runs in 32 ms with no self-call left in the
+assembly, where node throws `RangeError: Maximum call stack size exceeded`.
+
+A counted argument stops it dead:
+
+```llvm
+%t14 = tail call ptr @ts.build(i64 %t7, ptr %t9)
+tail call void @ts_str_drop(ptr %t9)      ; the caller's release, after the call
+```
+
+Because the caller releases afterwards, a recursive call with a string or an
+array accumulator is not in tail position and blows the stack at a couple of
+hundred thousand frames. Perceus's answer is an owned parameter: an argument
+that dies at the call is handed over rather than lent, and the callee releases
+it. Then nothing follows the call and the elimination fires, and the same
+change removes a release from every call site whose argument dies there, not
+only the recursive ones. `produces_owned` describes the borrowing convention in
+one place and `last_read_move` finds the dying read; what is not built is the
+callee's side and how a function called both ways is compiled. It is in the
+closing section.
+
+### A store hands over the reference it was given
+
+`c[i] = p` used to retain `p`, because the container is about to hold it, and
+release it again when `p` died at the end of the block. That is the same
+reference going in and coming out. Where every read of `p` after the store is a
+field of it, the container keeps the object alive across all of them, so
+neither is written.
+
+Three conditions, and each one is a way the pair stops being a pair. `p` has to
+own what it hands over: a borrow does not, and `a[i] = a[i]` would then leave
+the slot holding what the old value's release had just freed. Nothing in
+between may call, a call being an unwind edge where the frame releases what it
+holds. And the old occupant is still released after the store, which is what
+makes `c[i] = p` safe where `p` is already what `c[i]` holds.
+
+`benchmarks/dispatch/alloc.ts` is 55 ms against 63, `poly` 58 against 67 and
+`field_mono` 42 against 73. `tests/conformance/store_ownership.ts` is one case
+per way of breaking it.
+
+### An assignment written as a statement answers with nothing
+
+JavaScript says `a[i] = v` answers `v`, and the place is where that answer is
+read from. Written as a statement nobody reads it, and reading it anyway is a
+load sitting on the store that had just been made, which is a dependency a loop
+cannot hide. For a counted element it is also a retain and a release with
+nothing between them. `field_mono` is 46 ms against 73 on this alone.
+
+### An element borrowed for a straight run
+
+`const p = ps[i]` reads a pointer the array already holds. Counting it costs an
+increment and a release per turn of the loop around it and buys nothing while
+the array is alive and still holds that element, so `rc::mark_element_borrows`
+drops the count. What makes that false is the array losing the element while
+the borrow is live, which is a store through an index or any call, since a call
+may pop, splice or reassign; and so does storing, passing or returning the
+borrow itself. The rule therefore asks for a straight run of statements in one
+block with neither in it, which is narrow on purpose: it is the shape a hot
+loop has and the shape whose proof is one sentence. `--rc-check` poisons a
+freed block, so a borrow that outlived its element traps rather than reading
+rubbish, and `tests/conformance/element_borrows.ts` is six ways of taking the
+element away, compiled with the poison on.
+
+## Bump allocation, on pages the kernel can translate cheaply
+
+Object allocation has no business calling `malloc`: it is a pointer bump inside
+a chunk, with a segregated free list over the chunks so a released block comes
+straight back, in `runtime/core.c`. Recycling through a per-size-class list
+keeps allocation at a load and a store on the hot path, which is what Perceus's
+reuse analysis needs: freeing a value and immediately allocating one the same
+size has to hit the same address. The classes are eight bytes apart rather
+than sixteen, because a block is a payload behind an eight-byte header, so the
+common object sizes land one word past a multiple of sixteen and every one of
+them used to round up; what that costs is the stride, and a walk over millions
+of objects is bound by how many of them share a cache line. Sizes above 1024
+bytes go to `malloc` so a large buffer can be returned to the OS rather than
+pinning a chunk, and arrays use `malloc`/`realloc` throughout because they are
+resized, which an arena cannot do.
+
+The chunk is two megabytes and two-megabyte aligned, which is what lets the
+kernel back it with one page rather than five hundred and twelve. That is not a
+memory decision, it is a translation one, and it only shows once the heap is
+larger than the TLB reaches: five million particles walked in an order that is
+not the order they were allocated in spent 30.5 million of its twenty million
+reads in the page walker. With the chunks aligned it is 1.02 million, and the
+walk is 83 ms against 90. A one-megabyte chunk can never be a huge page
+whatever the system is set to, so the size is the whole of it. `bump_chunk`
+asks with `madvise(MADV_HUGEPAGE)` and only asks: with
+`transparent_hugepage/enabled` at `always` the kernel has already decided, and
+at `madvise` this is what decides it. Nothing in a chunk is touched until it is
+written, so the reservation is address space rather than memory.
+
+The arena is per thread, because a worker runs this program's own compiled code
+and two threads bumping one pointer is a torn allocation with no lock to stop
+it. What that costs is the addressing mode: a `%fs:`-prefixed load does not
+take the level-one cache's fast path, and `raw_alloc` does two or three of
+them. Measured on `benchmarks/micro/await.ts` at twenty million awaits, against
+the same binary with a file-scope arena and a file-scope loop, with
+`perf stat -e cycles` rather than a stopwatch because three worktrees share the
+machine: 1,543 million cycles against 1,567, which is 1.6% for the pair, on
+1.2% fewer instructions. That is the price of there being a second thread at
+all and it is charged to every program.
+
+### What the allocator costs is whether it inlines
+
+The hot path of `raw_alloc` is a load and a store, and of `ts_array_push_slot`
+a compare and a bump. Both are inlined into every allocation site by the
+link-time pass, and whether they still are is decided by how big the function
+is: the slow path they carry counts against them even though it never runs.
+
+Adding four lines to the chunk path took the whole allocator out of line and
+cost `benchmarks/dispatch/alloc.ts` a call and nineteen instructions an object,
+which was 36% of it. Moving the slow paths behind
+`__attribute__((noinline, cold))` put it back, and doing the same for `grow_to`
+in `runtime/collections.c` took building an array of five million objects from
+26 ms to 12. `ts_str_drop`, `ts_str_flatten` and `ts_array_drop` are split the
+same way: the count that does not reach zero and the pointer a flat string
+already has are what nearly every call is, and both are three instructions in
+the caller rather than a call into a switch. `tsi_bytes` is the flatten test
+made the caller's, and it took a tenth off writing a document, where the
+writer asks it once per string and the answer is always yes.
+`benchmarks/micro/strbuild.ts` is 14 ms against 22 for that reason alone.
+
+This is fragile and it is worth checking:
+`objdump -d exe | grep -c 'call.*ts_array_push_slot'` answering anything but
+zero means a slow path grew.
+
+### Growing a large array does not copy it
+
+`b[i] = a[i] * 2` over twenty million elements is 8 ms against bun's 18 and
+node's 18, down from 22, and the answer was not the vectoriser. LLVM does
+vectorise the copy and had for a while: the body is `ldp q0, q1` / `add.2d` /
+`stp q0, q1`, four vectors of two elements a turn. That was never the problem,
+which is why nothing tried against the cost model moved the number.
+
+What it was: growing a large allocation does not copy it. The old pages are
+remapped into the new block and the copy of each one is deferred until it is
+written. A fill loop only ever writes the region that was just added, so the
+carried prefix stays shared, and it is whatever touches the array *next* that
+pays, one fault per page, in the middle of a loop that should have been
+bandwidth-bound.
+
+The measurement that settles it, in plain C on two arrays of twenty million
+`int64_t`, timing only the copy loop:
+
+```
+grown by realloc doubling                       39 ms
+   the same, one byte per page touched first    17 ms, and 6 ms to touch them
+allocated once at the final size                18 ms
+allocated once with the same 67% slack          13 ms
+```
+
+So it is neither the loop nor the slack: it is which pages the process owns.
+`claim_pages` in `runtime/collections.c` walks the carried prefix a byte per
+page after a growth of a megabyte or more, which settles it in one sweep; a
+small block is copied inside the allocator's own heap and has no pages of its
+own to take. Measured against the same benchmark with the threshold raised out
+of reach, `push` and `rw` do not move, because the pages they claim are ones
+their own loops were about to fault in anyway. The `memset` of the new region
+in `grow_to` looks like waste for a push, which overwrites its slot straight
+away, but taking it out measured slower: it faults the new pages in one
+sequential sweep instead of one at a time under the fill loop.
+
+This was found chasing bun, which beat every C formulation of the loop until
+the allocation was taken out of the comparison. A number that no codegen change
+moves is often not about the code.
+
+Growing `b` in the loop's preheader is the obvious shortcut and it is
+observably wrong: a loop that breaks, throws, or never runs would leave `b`
+longer than JavaScript leaves it. The guard above costs one comparison outside
+the loop and the slow copy is the program as it was.
+
+## `--fast-math`, opt-in
+
+`reassoc nsz contract arcp` on floating point operations. This lets LLVM
+reassociate reduction chains (so `sum += a[i]` vectorises) and fuse
+multiply-adds into FMA. It changes results in the last ulp, so it is off by
+default and the default output stays bit-identical to node.
+
+Perry documents the same flag and the same reasoning, including the observation
+that Apple Clang contracts to FMA by default while Rust and LLVM's own defaults
+do not. `tsllvm` sits in the no-contract cluster unless asked otherwise.
+
+## Where the ceiling is
+
+Measured against the same programs written in C and compiled with the same
+clang, because beating the engines says nothing about how much is left.
+
+| | tsllvm | clang C |
+|---|---|---|
+| an entity update loop over two million objects, twenty passes | 57 ms | 56 ms |
+| one array per field, five million elements, four passes | 8 ms | 8 ms |
+| `fib(40)` | 159 ms | 155 ms |
+| `new` in a loop with a ring and a release | 55 ms | 38 ms |
+
+The first three are parity. `fib` is worth stating plainly: gcc does it in 63 ms
+because it unrolls the recursion, and clang does not, so this is the compiler's
+ceiling rather than ours. What is left in the fourth is the bounds check on
+`ring[i & 63]`, which reloads the length and the payload pointer every turn
+because the growth path is a call the optimiser cannot rule out.
+
+## What is left
+
+Each of these was checked against the compiler at the time of writing, with a
+probe program where the table could not answer.
+
+**Owned parameters.** A tail call whose argument is counted still blows the
+stack: `build(n - 1, acc + "x")` segfaults at 300,000 frames, and the IR shows
+`ts_str_drop` after the `invoke`. The callee's side of the owned convention,
+and how a function called both ways is compiled, is the work; `--rc-check` and
+`just rc` are the whole safety story for it, a mistake there being a
+use-after-free rather than a wrong number.
+
+**Bounds checks the loop shape does not reach.** `ring[i & 63]` is checked
+every turn, though the mask bounds it. An ordinary array bounded by a name,
+`for (let i = 0; i < N; i++) a[i]` with `a` a `number[]`, is checked, because
+`push` can change a `number[]`'s length where a view's cannot. And a computed
+range over an ordinary array is checked, `SliceGuard` reaching only the typed
+arrays whose length is under a name. `Analysis::loop_guards` already splits a
+loop in two, so the shape exists for all three.
+
+**More of the chain.** `slice`, `flat`, `flatMap`, `concat`, `entries`,
+`keys`, `values`, `toSorted`, `toReversed`, `toSpliced` and `with` are built as
+members and are not adapters, so a chain through one is a copy in the middle;
+`join`, `includes` and `indexOf` are not sinks. A callback named rather than
+written at the call does not fuse, because `pure_call` knows `Math`, `Number`
+and the string and number methods and nothing else; a user function pure
+because its body is wants a summary computed to a fixed point over the call
+graph, the same one owned parameters want. A callback with real statements in
+it is called rather than built, `inline_callback` taking a single expression or
+a single `return`. And `sort`'s comparator, though devirtualised, is passed to
+`ts_array_sort` as a closure rather than specialised into it, which is also one
+of the things that demotes every array's elements.
+
+**Escape analysis's remaining bodies.** Each of these is a body that still
+allocates, and a probe with `--stats` confirms each. A mutating builder,
+`Paragraph.of(t).withWrap(true).render(a)` with each `withX` ending
+`return this`, which is how every widget in `lib/@tsllvm/tui` is written;
+handing the receiver back is not keeping it, so the chain belongs in the frame,
+and what it needs is the answer's liveness tied to the receiver's the way an
+alias is above. An absent answer spelled `| null`, or one whose class owns a
+counted field. A generic class or function, whose instantiations are bodies
+under names the summary is not filed under. A member that is overridden, where
+which body runs is the object's answer rather than the type's; a member with
+one implementation is called directly here for the same reason `exact_impl`
+calls it directly ([classes.md](classes.md)). A class in a hierarchy as the
+storage for an answer. A `...rest`, which packs what it is handed into an
+array. And partial escape analysis, which is the stronger answer for the value
+stored away on one path and read on the others.
+
+**The array of values.** An array whose elements are objects, held inline
+rather than as pointers. `benchmarks/objects/` measures what the layout is
+worth, 2.4x at best and an order of magnitude in the shape a game loop is in,
+and [generics.md](generics.md) has the table and what reaching it on its own
+would cost.
+
+**`tsi_utf8_measure`** is 99% of reading a large file. It scans ASCII thirty-two
+bytes at a time through four `uint64_t` words; `runtime/json.c` already shows
+what a `vector_size(16)` type does for a byte scan, and that is what is left.

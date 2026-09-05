@@ -1,0 +1,310 @@
+# The type system
+
+TypeScript's types are erased and unsound by design, and this compiler lays
+memory out according to them anyway. What makes that safe is that it accepts a
+subset: every type it accepts has one representation, every value it holds has
+a type the builder can hold, and a type it cannot lay out is a compile error
+naming it rather than a box with a tag. This document is what that subset is
+today, how the pieces are represented, and the measurements against three real
+libraries (clap-ts, Hono, zod) that decided most of it. Generics have their own
+document ([generics.md](generics.md)); classes theirs
+([classes.md](classes.md)).
+
+The one rule under all of it is the one `README.md` calls the second wall:
+structural typing has no canonical layout. `{ x: number, y: number }` and
+`{ y: number, x: number }` are one type to `tsc`, so a field offset is not
+well defined without the whole program in hand. This compiler has the whole
+program, so it interns every object shape once and gives each field an offset;
+what it cannot do is let two shapes that merely overlap share one slot.
+
+## Layouts, and what relates two of them
+
+A class is a nominal layout and an object literal or interface is a
+structural one, and both are a `Shape` interned once per program with its
+fields in alphabetical order, so `{x, y}` and `{y, x}` share one set of
+offsets. The interning key carries everything that changes the bytes or their
+meaning: the field names and types, whether the object has a prototype
+(`null_proto`, so a `SELECT`'s row and a literal with the same fields are two
+layouts), and for a statement's row which reader each field takes.
+
+Two layouts are related where one begins with the other, which is what a
+subclass and its base already are: the shared fields are at the shared offsets
+and a pointer to the longer is a pointer to the shorter. Layout order being
+alphabetical, `{ finish, stderr, stdout, styles }` does not begin with
+`{ stderr, stdout }`, so a function declared over the smaller shape cannot
+take the larger by the prefix rule. What happens instead is that the callee is
+specialised on the layout it was handed, which is the answer a whole-program
+compiler has where a per-call one has to copy; a copy is the answer that
+loses identity, and a layout that begins with another is one of it. The
+pointer is reused only where the two are the same thing at run time and never
+where they are merely assignable: a slot declared `Record<string, ArgDef>`
+once held a run of fields, and `ts_map_drop` freed something that was never a
+map.
+
+Assignability is decided coinductively, so a layout that holds itself has an
+answer, and a two-alias cycle (`type A = { next: B | null }`, `type B = { back:
+A | null }`) reserves layouts for both. A type that resolves into itself with
+no layout between the two occurrences (`type Loop = Loop[]`, `type Nested =
+string | Nested[]`) is refused; `tsc` accepts those because a `Type` there is a
+graph node it never lays out, and here the question is how many bytes and
+which tag. The detection is a cycle detector rather than a rewrite counter,
+which is what stopped `JSONPrimitive` being blamed for a recursion in the
+`JSONArray` beside it.
+
+A structural type every member of which is a method is satisfied by any value
+that has those methods: the value travels as a witness carrying the pointer
+and the table of those methods bound to it, which is what `process.stdout`
+reaching an `OutputSink` is, and `sink === process.stdout` still answers true
+through it. A structural type with a data member in it is refused for a value
+of another layout, there being no offset in the value to read it from. And
+`{ write(c: string): void }` and `{ write: (c: string) => void }` are one type
+in TypeScript and two here: the first is a set of methods a value satisfies,
+the second a record of function-typed properties a program spreads, indexes
+and writes out, and the interning key carries the difference.
+
+An index signature beside named properties is refused: a type is either a
+layout or a record, and one with both has no single representation. A record,
+`Record<string, T>`, is the runtime's hash table under a second type, indexed,
+enumerated, deleted from, spread, printed and written as JSON the way an
+object is. It is not a `Map`: `Object.entries` over one answers its pairs
+where over a map it answers nothing, and a record whose keys include `get`
+would have answered the method. A record whose keys are known per key, the
+mapped type over a record of definitions that wants a precise type for the
+reader and a table for the code that walks it, answers the union a record
+read answers rather than the per-key type; nothing is wrong at run time, what
+is missing is the precision.
+
+## Unions, sums and the tag in the pointer
+
+Five kinds of union exist: `T | null`, `T | undefined`, unions of string
+literals, sets of whole-number literals, and discriminated unions of object
+shapes tagged by one literal field. Anything else that is a union of types
+with no layout in common is a **sum**, `Ty::Sum`: a word whose low three bits
+carry which member is inside, over a pointer or an inline value. `typeof x ===
+"string"` on one fuses to a compare against the tag, which took 45,000 lines
+of union-heavy TypeScript from 780 ms to 540 and removed a string build and a
+call from every test. A `string | number` assigned to a `string | number |
+boolean` moves nothing, the tags being renumbered rather than the value
+walked. A set of numeric literals, `100 | 101 | 102`, is held exactly as a
+`number` is, and what the set buys is which values a program may write: `999`
+there is the error `tsc` reports. A boolean literal type stays `boolean`, and
+a fractional literal in a set is refused where it is written, membership
+being an equality between doubles.
+
+A sum is compared by what its slot holds, in the three places a comparison
+happens and no fourth: `===`, a collection's key, and a scan by `includes` or
+`indexOf`. Two of the five slot kinds allocate per widening, so `const a:
+unknown = 5` and `const b: unknown = 5` are two cells, and a comparison of the
+words would ask where each value had been put. `ts_sum_eq` reads the slot,
+taking each side's own `ty::sum_kinds` table so two differently typed sums
+still compare by member. A member that is a literal type is tagged like any
+other member: `type P = readonly [string, number] | "x"` used to store the
+`"x"` bare, and an untagged pointer reads back as tag zero, which is the tag
+for what is not there.
+
+`true` and `false` are types, so `a && b` contributes the half of `a` that
+decided it and `(!short && long) || plain` reads `string | undefined`. A
+store narrows, an `if` joins what its branches proved, `continue` ends a
+branch, `??`, `&&` and `?:` answer both operands, `a === "x" || a === "y"`
+proves the union on the branch that took it, and a `switch` that names every
+value its discriminant can take needs no `default`. What one class member
+proved about `this` is not believed by the next, and an assignment clears
+what it proved before its own right side is typed, so `while (c !== null) {
+c = c.next }` does not report the null it had just ruled out.
+
+## `unknown` is six shapes and a box
+
+`unknown` is not a dynamic tier. It is the closed set of shapes a value that
+crossed a boundary can have: string, number, boolean, `null`, an array of
+them, a record of them. That is what `JSON.parse` answers and what a
+configuration file holds, it is held as the same tagged word a sum is, and it
+is narrowed by `typeof`, `Array.isArray` or a comparison with `null`. The
+container carries the word that says what its slots hold, so a `string[]`
+crosses into an `unknown` for the cost of an `or` and keeps its identity; a
+container that came from a typed value has its slots read only after that
+word is asked, in the three places a payload is walked (narrowing, the
+printer, `JSON.stringify`).
+
+The seventh shape is the **described box**, `Ty::Described`: a pointer to a
+type id and a payload, with a table from the id to that type's counting pair,
+the word `typeof` answers and the class `instanceof` compares against. It is
+what `catch (e)` hands a program and what `runError = error` puts an `Error`
+into. A value in the box is printed only after it has been narrowed, because
+the printer is emitted from the type rather than discovered from the value;
+`e instanceof Error` is what a program writes, and then the printer has a
+type. The box's tag is per sum rather than the program's: `unknown` numbers it
+6 and the `object` beside it numbers the same box 3, and `DescIs` carries the
+tag so `instanceof` compiles to one function per question with the right one.
+
+`object` is the cell `unknown` is with its four primitive members removed:
+arrays, records and the box and nothing else. It is not a new `Ty`, because
+those members are tags in the space `unknown` hands out, so `object` crossing
+into `unknown` moves nothing. A recursive alias whose expansion holds the
+shapes the cell tags settles on a cell of the same kind, each occurrence in
+the cycle standing for the shape its own body has, which is how `type
+JSONValue = string | number | boolean | null | JSONValue[] | { [k: string]:
+JSONValue }` compiles. The answer is its own sum rather than `Ty::Unknown`,
+because `unknown` is those six plus the box and answering it would compile
+`const j: JSONValue = new Date()`, which `tsc` rejects.
+
+`any` is refused as a value's type, and the reason is a judgement about
+diagnostics rather than soundness. `any` would pass as `unknown`, but a
+program that wrote it means to write `x.foo` with no narrowing, and would
+otherwise collect one error per use instead of one at the annotation. The
+refusal names the construct where it has a name, its declaration. A generic
+default of `= any` is a different case and is read as the constraint
+([generics.md](generics.md)).
+
+## What a sound answer is
+
+The three answers a checker can give for a construct it cannot lay out are a
+stand-in type, a refusal, and a recovery type, and each answers a different
+question. A stand-in `A` for a written type `T` has to pass two tests: every
+writable type assignable to `A` is assignable to `T`, or a program `tsc`
+rejects compiles against a layout the annotation does not license; and every
+writable type `A` is assignable to is one `T` is assignable to, or a value
+gets into a slot too small for what the annotation admits. `never` fails the
+second for every `T`, which is why `never` is never an answer. `unknown` for
+`object` fails the first, `const x: object = 5` being the witness, which is
+why `object` is the narrower cell above. The third condition is that the
+builder can hold every value of `A` and emit every operation it affords: a
+checker that reaches past the builder does not refuse a program, it
+miscompiles one, and three hours of this area's history were paid for that in
+a literal sum member stored untagged, a lambda given its real minimum arity,
+and a record index typed as present. The builder goes first, and running the
+program against node is the test rather than `check`.
+
+A construct with no such `A` is refused, and after a refusal the checker
+answers `Ty::Error`, a recovery type assignable in both directions on which
+every operation answers itself, which is what `tsc`'s own `errorType` is. It
+used to be `Ty::Num`, and thirty-eight paths reporting one error then
+manufacturing a second about a `number` nobody wrote were the bill. `Ty::Error`
+is recursive: a lambda whose parameters nothing could type is a function type
+of refusals and an `async` body answering one answers a promise of one.
+Anything that chooses on a type has to ask whether the type is one the program
+wrote, because a recovery that is assignable in both directions matches the
+first overload every time: a hintless quiet pass over an unannotated lambda
+once picked a signature and compiled the body against a promise the call
+never made.
+
+`symbol` has no answer at all. Every property key here is a string, so there
+is no type whose values are symbols, and `Symbol()` is refused as a decision
+rather than a gap.
+
+## Interfaces of call signatures
+
+An interface of several call signatures is one closure with one entry, so it
+settles on the widest signature: per position the union of the parameter
+types, the arity the longest, the minimum the shortest, the return the union
+of the returns. The check is the declared signatures in declaration order,
+first match wins, which is `tsc`'s own rule and what stops the widest
+accepting a call no signature does. A lambda assigned to one sees the widest,
+so a body wanting one of the specific shapes narrows and one that will not is
+refused. The set travels beside the type rather than inside it, because `FnTy`
+is a key in the shape interning and a field taking part in equality would
+split every layout the type keys.
+
+A generic interface of call signatures, `interface H { <T>(x: T): T }`, is
+refused as outside the supported subset. That is the largest single feature
+between this compiler and Hono: `HandlerInterface`, which is `app.get`, is 67
+call signatures across `types.ts`, each generic and each extracting the path
+parameters from a template literal by conditional type, so the signature a
+call picks depends on the string written at it.
+
+## Measured against three libraries
+
+The method is the same for each: check every file in the reachable set with
+the error cap lifted (`TSLLVM_MAX_ERRORS=100000`) and count distinct
+`file:line: message` sites over the whole set, because the entry point
+reports twenty before and after any fix (an error at the front of the type
+graph hides everything behind it) and a per-file sweep counts a deep error
+once per file that reaches it.
+
+**clap-ts**, an argument parser with no dependencies, chose the first year of
+this work because its central value is `string | number | boolean | string[]`
+and its public surface is a mapped type over a generic, neither of which the
+library could be written without. Its 3,967 lines went from 68 errors to
+none, and `examples/todo.ts` there, a todo list with nested subcommands, typed
+options with defaults, an enum, a repeated option and a conflict pair, agrees
+with bun on stdout, stderr, exit status and the JSON file it writes across
+thirty-six invocations. `todo list` runs in 785 microseconds against bun's 12
+milliseconds and node's 25, half a millisecond over the cost of starting
+`/bin/true`. Argument parsing in the library's shapes, two hundred thousand
+parses of an eleven-token argv, is 127 ms against bun's 224 and node's 228.
+The library has since grown to 7,945 lines across nineteen modules, and the
+sweep over that reads 81 sites, none of them a union, a record, a generic, a
+mapped or conditional type, an `unknown` or a node module, and none a
+divergence.
+
+Four of clap-ts's refusals were bugs in the library rather than the compiler,
+and `tsc` agrees: its `as ParsedArgs<ArgsDef>` asserted something false, a
+conditional type over an indexed access that never distributed.
+
+**Hono** is 188 files and 25,852 lines built on the web surface rather than
+node's, and `new Hono()` reaches 31 files and 7,474 lines. Distinct sites over
+that set, as the work went:
+
+| | sites |
+|---|---:|
+| first reading with the cap lifted | 240 |
+| after `object`, the JSON cell and the lambda rest parameter | 229 |
+| after `as const`, the record conversion and `Ty::Error` absorbing | 205 |
+| after indexing a union, plain overload sets and three named refusals | 180 |
+| after the recovery type absorbing everywhere, arrow fields and two intersections | 134 |
+
+`any` was not the wall. Of 181 occurrences in the reachable set, a throwaway
+copy with `any` replaced mechanically still reported twenty errors and none
+was about `any`: they were recursive aliases, `object`, `string & {}` and the
+web types. What is left is concentrated: `context.ts` 27, `utils/url.ts` 25,
+`utils/html.ts` 22, the last being one root, `type HtmlEscapedString = string
+& HtmlEscaped`, a primitive with properties hung on it and assigned to, which
+is the third wall written out. The generic call signatures above are twenty
+sites and Hono's whole public API.
+
+**zod**, thirty files of `packages/zod/src/v4/core`, read 815 sites at the
+start and two roots held a third of them, both closed since: a qualified type
+name into a user module (`import type * as errors` then `errors.$ZodIssue`)
+reached three of the eight tables a bare name is looked up in, and `extends`
+with a generic base had no fields until the arguments were bound. What is
+under those is the second wall again: 833 of what is left is `X is Y here and
+Z in W, and one layout has one slot for a name`, almost every one being two
+instantiations of one generic interface, structurally identical and interned
+separately. Nothing short of structural identity for interned shapes moves
+that number.
+
+**itty-router**, 39 files and 611 lines, read 13 sites: `ResponseInit` as a
+type name, an index signature beside named properties, and a type-only
+import cycle, none of them a wall.
+
+What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
+four ways: each accepts more source by having a universal box to fall back to
+(a NaN-boxed `f64`, a tag word, an embedded JavaScript engine, a managed heap),
+and none solves structural typing without a canonical layout; each arranges
+never to need one. This compiler's contract forbids the fallback, so its only
+lever is making the static answer wider, which is why its measure is a count
+of refusal sites rather than a share of programs that run. What is worth
+taking from scriptc is the number: it prints static coverage per program where
+this project counts with a shell loop.
+
+## What is refused, and what is left
+
+Refused by name, each a decision: `any` on a value; `symbol`; an index
+signature beside named properties; a structural type with a data member
+satisfied by another layout; a stored property added to a builtin; a write
+through an index into a union of records, where a `string[]` into the map of
+strings is a wrong store rather than a wrong type; a generic interface of
+call signatures; a method as a value (`c.m`, write `c.m.bind(c)`); `Function`
+as a callable of anything (`PropertyKey` and `ArrayBufferView` are answered as
+the unions they are).
+
+Not built, each `tsc`-clean and measured: `return p` inside an `async`
+function where `p` is a promise, which TypeScript awaits implicitly and this
+compiler hands back unflattened (write `return await`); `then` whose callback
+answers a promise, the same question one level over; the third parameter of
+an array callback, `filter((v, i, a) => ...)`, which is a checker and builder
+change together and an argument per element; a global function read as a
+value (`decodeURI`, `Boolean`), which a generated thunk closing over nothing
+would answer; indexing a union of arrays whose element types differ; a record
+with a type per known key; a rest parameter on a class field's arrow, which
+the parameter walk declines. Structural identity for interned shapes, which
+is what zod's remaining sites ask for, is a design decision rather than a fix.

@@ -1,0 +1,70 @@
+# Documentation
+
+`../README.md` is the front door: what the compiler is, the pipeline from a
+`.ts` file to a binary, how to build and use it, and the benchmark tables. This
+directory is the rest: one roadmap that tracks what is built against what is
+planned, with counts the compiler generates, and a design document per area
+describing how that area works today, the decisions in it and why, and the
+measurements that decided them.
+
+- [roadmap.md](roadmap.md): what is built, what is declared and refused by
+  name, and what comes next in order, with counts `just ledger` writes.
+- [ledger.md](ledger.md): every member of the ECMAScript, Web and node surfaces
+  and the compiler's answer for each, generated; the site's compatibility page
+  is the same data.
+
+## Design
+
+- [design/contract.md](design/contract.md): the compatibility contract, how the
+  gate holds it, every divergence from node named with its reason, and the
+  invariants a contributor keeps.
+- [design/types.md](design/types.md): the type system, measured against
+  clap-ts, Hono and zod.
+- [design/classes.md](design/classes.md): classes, vtables, devirtualisation,
+  and what the closed world is worth.
+- [design/generics.md](design/generics.md): monomorphisation, constraints, and
+  what a type parameter is at run time.
+- [design/refcount.md](design/refcount.md): Perceus-style reference counting
+  over the MIR, borrowing, the allocator, the cycle collector.
+- [design/optimisations.md](design/optimisations.md): what the types buy:
+  representation selection, bounds-check elimination, escape analysis, TBAA,
+  fusion, the allocator's pages.
+- [design/unwinding.md](design/unwinding.md): exceptions, landing pads, the
+  project's own personality, and how a coroutine frame is unwound.
+- [design/concurrency.md](design/concurrency.md): async as state machines,
+  generators, the loop's ordering rules, cancellation.
+- [design/threads.md](design/threads.md): workers as pthreads, what crosses a
+  port and how, shared memory, and `tsllvm:parallel`.
+- [design/modules.md](design/modules.md): resolution, declaration files,
+  `.json`, cycles, install on a miss, what a module graph costs.
+- [design/io.md](design/io.md): the event loop, files, sockets, the HTTP
+  server, the Streams Standard, `URL`, the strings underneath.
+- [design/http.md](design/http.md): JSON in both directions, the request body,
+  `fetch` and the client, HTTP/2, what the frameworks stop on.
+- [design/network.md](design/network.md): node's event-shaped sockets, the
+  typed emitters, WebSockets, server-sent events, `EventTarget`.
+- [design/crypto.md](design/crypto.md): BoringSSL, Web Crypto, TLS as a
+  transform on a socket, zlib-ng, nghttp2, and the libraries declined.
+- [design/web.md](design/web.md): the Web platform surface as a surface, and
+  the decisions that are the platform's rather than one mechanism's.
+- [design/extend.md](design/extend.md): what a program may add to a surface
+  through declaration merging.
+- [design/sqlite.md](design/sqlite.md): `node:sqlite`, and SQL checked while
+  compiling against the program's own schema.
+- [design/postgres.md](design/postgres.md): `tsllvm:sql`, postgres over the
+  project's own socket, pipelined and checked while compiling.
+- [design/ffi.md](design/ffi.md): `node:ffi`, a foreign call as an LLVM call.
+- [design/napi.md](design/napi.md): Node-API addons linked while compiling.
+- [design/test-runner.md](design/test-runner.md): `node:test`, `node:assert`
+  and `tsllvm test`.
+- [design/cli.md](design/cli.md): the command line, `tsllvm.toml`, the cache,
+  build speed, cross-compilation.
+- [design/intl.md](design/intl.md): `Intl` over ICU4C, sliced per program.
+- [design/temporal.md](design/temporal.md): Temporal as a library behind a
+  global, and the time zone database.
+- [design/gfx.md](design/gfx.md): `tsllvm:gfx`, raylib bound whole from its
+  headers.
+- [design/tui.md](design/tui.md): `tsllvm:tui`, a terminal user interface in
+  three layers.
+- [design/wasm.md](design/wasm.md): WebAssembly compiled to LLVM, and
+  `node:wasi`.

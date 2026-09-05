@@ -47,8 +47,8 @@ machine this was written on it answers 851 thousand plaintext requests a second
 against node's 68 thousand and bun's 7, sixteen pipelined, at 1.11 microseconds
 of CPU a request against a hand-written C server's 0.92, and 758 thousand
 reading a 64-byte body against node's 61 thousand and bun's 77.
-`benchmarks/server/` is where that comes from and `NEXT-IO.md` is what decides
-what the columns mean.
+`benchmarks/server/` is where that comes from and `docs/design/io.md` is what
+decides what the columns mean.
 
 A handler can route, because `URL` and `URLSearchParams` are there over the
 parser node itself ships: every component reads and writes, and the query is
@@ -392,8 +392,8 @@ implementation beside it are a pair, and resolution returns one path, so
 find the declaration, drop the code and are refused. Node runs both.
 A `tsconfig.json` is not read at all, so a `paths` alias does not resolve, and
 a `.json` import is refused by a message about resolution rather than about the
-format. `NEXT-MODULES.md` measures all of it and says what the shape should
-be.
+format. `docs/design/modules.md` measures all of it and says what the shape
+should be.
 
 ## The node surface
 
@@ -465,7 +465,7 @@ the pieces a first example needed:
   So `https.serve` is `http.serve` with a certificate, a handler written for
   one runs unchanged under the other, and a program that opens a plain socket
   links none of the SSL layer. Trust anchors are the platform's, which is a
-  named divergence in `ROADMAP.md`.
+  named divergence in `docs/design/contract.md`.
 - **`node:zlib`**, over zlib-ng, which a measurement chose: at level 6 it
   deflates at 84.4 MB/s against zlib's 64.2 and inflates at 2,537 against
   1,155, at the same ratio. Eighteen names are three operations and two
@@ -769,8 +769,8 @@ generated, and the rigged model is an IQM that `examples/gfx/rig.ts` writes from
 flat arrays and a table of keyframe poses. An example runs from a clone with no
 assets beside it. `benchmarks/gfx/golden.sh` is what holds all of it: 193 checks
 on the pixels, the maths and the interaction, plus the allocation count and a
-type-check of every example. `NEXT-GFX.md` is the rest of it: what is refused
-and why, and which traps have already been paid for.
+type-check of every example. `docs/design/gfx.md` is the rest of it: what is
+refused and why.
 
 ## WebAssembly
 
@@ -803,8 +803,8 @@ than swallowed, which is what keeps a trap uncatchable.
 
 What is not built is refused by name and by byte offset, which is the same
 contract the TypeScript side holds to; `wasm-objdump` puts an instruction next
-to the offset. `NEXT-WASM.md` is the list of what is refused and what was
-already decided about each.
+to the offset. `docs/design/wasm.md` is the list of what is refused and what
+was already decided about each.
 
 `node:wasi` is complete for `wasi_snapshot_preview1`. The preopens table is the
 sandbox: a module reaches nothing it cannot name from a descriptor it was
@@ -846,7 +846,8 @@ rather than a plausible wrong list.
 
 ## What the types buy
 
-[OPTIMIZATIONS.md](OPTIMIZATIONS.md) is the detailed version. In short:
+[docs/design/optimisations.md](docs/design/optimisations.md) is the detailed
+version. In short:
 
 1. **Representation selection.** A demotion fixpoint decides, for every
    `number`-typed variable, parameter, return and field, whether it lives as
@@ -1126,7 +1127,7 @@ landing pads, a personality routine, and DWARF call frame information, so a
 The personality is `runtime/personality.c` rather than C++'s, because the only
 handler this language has takes everything: there is no type to match, and a
 hello world that reached libstdc++ for that one function is 42,616 bytes with
-it and 17,824 without. `NEXT-LIBCXX.md` has the measurements.
+it and 17,824 without. `docs/design/unwinding.md` has the measurements.
 Twenty thousand throws past a frame holding a string and an array end with 240
 bytes live, where the `longjmp` this replaced ended with 3.8 MB.
 
@@ -1192,7 +1193,7 @@ heap. None solves structural typing without a canonical layout; each arranges
 never to need one. Refusing the fallback is what leaves this compiler only one
 lever, which is making the static answer wider, and what makes its measure a
 count of refused constructs rather than a share of programs that run.
-`NEXT-HONO.md` is where that count lives.
+`docs/design/types.md` is where that count lives.
 
 ## Layout
 
@@ -1208,7 +1209,7 @@ crates/tsllvm/src/build/     AST to MIR; the only place that knows about syntax.
 crates/tsllvm/src/rc.rs      reference counting, placed by liveness
 crates/tsllvm/src/verify.rs  invariants checked between passes
 crates/tsllvm/src/emit.rs    MIR to LLVM IR; contains no type inference
-crates/tsllvm/src/main.rs    driver
+crates/tsllvm/src/lib.rs     the compiler as a library; main.rs is the thin binary over it
 crates/tsllvm/src/api/       the API surface, one file per service; infer and build read it
 crates/tsllvm/src/wasm/      WebAssembly: the binary decoded, and the LLVM functions a
                module becomes. mod.rs the shapes, parse.rs the format,
@@ -1229,14 +1230,7 @@ benchmarks/    Perry's suite, vendored; run.sh and verify.sh,
                net/, dgram/ and dns/ for the sockets
 ```
 
-The `NEXT-*.md` files are per-area prompts carrying decisions already made and
-traps already paid for. `NEXT-IO.md` covers the loop, files, sockets, HTTP and what
-is left after them; `NEXT-PERF.md` the optimiser and its numbers;
-`NEXT-CONCURRENCY.md` tasks, cancellation and structured concurrency;
-`NEXT-HTTP.md` `JSON.parse`, the request body and what an API server still
-needs. `NEXT-WASM.md` covers the module format, the translation and
-`node:wasi`. `NEXT-MODULES.md` covers what a module graph costs, the
-declaration a `.js` is typed by, `.json` as a constant, and folding a computed
-`import()`. `NEXT-TUI.md` covers the terminal: the three layers, why the widgets
-are TypeScript, and the options that must not be set anywhere but the vendored
-header.
+`docs/` is the rest of the documentation, indexed by `docs/README.md`:
+`docs/roadmap.md` is what is built, what is declared and refused by name, and
+what comes next, with counts `just ledger` generates, and `docs/design/` is one
+document per area describing how it works today and why.

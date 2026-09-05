@@ -1,0 +1,735 @@
+# Reference counting
+
+Every heap value this compiler makes is reference counted, and the counting is
+decided while compiling rather than at run time. The shape is Perceus, from
+Reinking, Xie, de Moura and Leijen (*Perceus: Garbage Free Reference Counting
+with Reuse*, the scheme Koka and Lean 4 ship): ownership is passed rather than
+shared, a value read for the last time is moved into whatever consumes it, and
+liveness over the MIR is the whole analysis. `crates/tsllvm/src/rc.rs` is the
+pass, `runtime/core.c` is the allocator the counts hand blocks back to, and
+`crates/tsllvm/src/cycle.rs` with `runtime/cycle.c` is the collector for the
+one thing counting cannot free. There is no tracing collector, no flag to turn
+counting off, and no second path to compare against: the references are node,
+bun and `tsc --strict`, and a program that behaves differently under
+`--rc-check` than without it has a bug in the counting and never in the
+program.
+
+## Three rules, and liveness gives all of them
+
+The model is three rules. A counted local owns what it holds, and starts
+holding nothing. Storing into one releases what was there and takes what
+arrives; a value that arrives borrowed is incremented first, and one that
+arrives owned is not, because whatever produced it already counted it. Every
+read borrows, so after the last read of a local, it lets go. Together those
+never leak and never release twice, whatever the control flow does, because
+every local's life is bounded by its own last read.
+
+Walking a block backwards with the set of locals still wanted afterwards gives
+three things for free. The last read of a value, which becomes a move. The
+point a value stops being wanted, which is where its release goes. And the
+edges a value dies on, when it is wanted in one successor and not another,
+which is where a release has to go on that edge alone. The third is why this is
+a graph pass and not a tree pass: a value live down one arm of a branch and
+dead down the other has no single point in the source where its release
+belongs.
+
+Two things keep it honest. Every counted local starts as null, and releasing
+null does nothing, so a release on a path where the local was never assigned is
+harmless rather than a crash. And the analysis reasons about every counted
+type, while a release is emitted only for a type the runtime can release, so
+widening `rc::runtime_counts` is the whole of what a new counted type asks of
+the pass.
+
+`rc::insert` runs once per body, after `coro::split` has turned each `async`
+body into a state machine and after `rc::Slots` has been built from the
+layouts. It first marks what is borrowed rather than owned (frame locals,
+parameters, module bindings, captured environments, elements, re-tags, in that
+order), then computes the live-out and live-in sets of every block *before
+rewriting anything*: the operations the pass inserts are themselves reads, so
+measuring liveness afterwards would measure the pass rather than the program.
+Every block is rewritten against the original program, and nothing is written
+into another block until all of them are done. Placing a release into a
+successor as each block was decided let the next block's rewrite read that
+release as if the program had asked for it, and release again. The releases a
+call's arguments earn cannot sit at the end of the block either: statements run
+before the terminator, so they would free the arguments on the way into the
+call. They are collected and placed where control lands afterwards, on the
+return edge and on the unwind edge both, because a value the call borrowed is
+still this frame's whichever way the call left. A value the call *produced*
+goes on the return edge alone, since on the path the call threw from it never
+existed. Edge releases are placed before those, because placing after a call
+interposes blocks the liveness sets never saw; running them the other way round
+left every edge whose target it had created invisible, and every `await` of a
+rejecting promise stranded whatever the body was holding.
+
+Where a value came from decides whether holding onto it needs an increment, and
+`rc::produces_owned` is that decision. A call, a `new`, an aggregate, a
+closure, a fresh cell and a concatenation all arrive owned: the runtime's
+convention is that a helper borrows its arguments and the value it returns
+belongs to the caller. A load out of a place, a field, a length, a cast and a
+re-tag all arrive borrowed, because the place still holds the value. The one
+that is neither is `FromBits`: a promise and a generator each own what they
+settle or yield with, and `ts_await_value` and `ts_gen_value` hand the reader a
+reference of its own, because the bits are an integer nothing in the graph can
+see through. Without that the release pass had the promise die at the very call
+that read the value out of it, and freed the value first; awaiting a string
+leaked one per await, and reading one out after the promise died was worse.
+
+An aggregate keeps what it is built from, and that depends on the elements
+being counted, not on the aggregate being counted: an object holding a string
+takes a reference for the string whether or not the object itself is on the
+heap. A `return` and a `throw` take an owned operand, so a terminator that
+hands a value on and leaves the local live behind it increments first. `const e
+= new Error(""); try { throw e } catch {} e.message` is the shape. Without the
+increment the catch releases what it was handed, and the local's own release
+then gives back a block that has already gone.
+
+Every body is checked by `crates/tsllvm/src/verify.rs` on the way into the pass
+and on the way out. The verifier is deliberately cheap and structural: edges
+land on blocks that exist, places name locals that exist, counting is only
+applied to counted types, and no statement reads a local before every path has
+written it. It has caught its own dataflow bug and several of the release
+pass's, and a pass that produces a malformed graph stops the build rather than
+emitting IR that verifies and misbehaves.
+
+## What is counted, and where the count sits
+
+Everything: strings, arrays, typed arrays, iterators, generators, maps, sets,
+class instances, structural objects, tuples, unions, closures, the environments
+they capture, the cells a captured variable is assigned through, boxed
+optionals, promises, coroutine frames, streams, statements, workers and ports,
+and every builtin object in `ty::BUILTINS`. When counting landed, measured over
+five hundred rounds each, every one of the original kinds ended with the same
+432 bytes live that an empty program did. On `examples/cli/wc.ts` over a 5.3 MB
+input, 808 bytes are live at exit out of 76,779,416 allocated, and median peak
+RSS is 73.5 MB against 100.8 MB for bun and 179.9 MB for node
+(`benchmarks/memory.sh`, which `just memory` runs). Before counting it was 78.7
+MB with every one of those 76 MB still held, and no benchmark got slower.
+
+Every counted object carries the same two words:
+
+```c
+int32_t rc;    // >0 thread-local, <0 shared and atomic, 0 persistent
+int32_t kind;  // a tag per type, so --rc-check catches a drop of a freed block
+```
+
+Where they sit differs, and the difference is deliberate. A string, an array, a
+map and an iterator keep them as their first two fields, because the runtime
+lays those out. Everything the *compiler* lays out keeps them in the eight
+bytes *before* the pointer. No field index, struct size or `getelementptr` in
+the emitter had to move when counts were added to classes and objects. And an
+object the escape analysis put in the frame reserves the same eight bytes
+zeroed, which reads as persistent, so releasing a stack object does nothing
+rather than freeing the frame. `rc::rc_before_pointer` answers which of the two
+a type is by asking which helper a retain would have called, so an increment
+written inline and the call it replaces cannot disagree about where to look.
+
+The encoding is Lean 4's. Positive is a thread-local count updated without
+atomics, negative is a count shared across threads and updated atomically, and
+zero is persistent, which counting skips entirely. String literals are LLVM
+constants in read-only memory and must be zero, because a write to one would
+fault, and `@ts.null` is a persistent string rather than a one-byte global for
+the same reason: a counted `T | null` can hold it and releasing it has to do
+nothing. `ts_argv` and `ts_env` hand the same object to every caller and are
+persistent too, since the convention that a call returns something owned would
+otherwise have the first caller free it.
+
+`rc <= 0` is the same single comparison `rc == 0` was, so a program that shares
+nothing pays nothing at all for the shared half: the fast path is the increment
+it always was, and the extra test rides inside the one that was already there.
+`benchmarks/run.sh` holds that: not one line of it moved when the negative half
+came into use. A shared count's magnitude is its number of references, so
+taking one is an atomic decrement, relaxed on the way up because nothing is
+published alongside it, and acquire-release on the way down because whoever
+runs the free has to see every write the other threads made through the value.
+Sharing is one way only: nothing ever makes a shared count thread-local again,
+because a value several threads have held cannot be proved back into one
+thread's hands. The *read* of a count is a relaxed atomic load and the
+thread-local *write* is plain, and which is which is load-bearing. The read has
+to be atomic because it races with another thread's atomic write to a value
+that has been shared; `--tsan` reported exactly that, four times, on the first
+program to share anything. The write has to stay plain because two threads
+incrementing a thread-local count is the bug this design exists not to have,
+and a relaxed atomic increment from two threads is a lost update that no
+sanitiser calls a race. Keeping it plain is what keeps `--tsan` able to say so.
+
+The negative half is what lets a value reach a second thread. A string crosses
+a `MessagePort` by being *shared* rather than copied, and a `tsllvm:parallel`
+call hands every counted module binding its body reads to the pool before it
+wakes it: the emitter writes a share walk per type, the mirror of its clone
+walk, and `ts_share_mark` and `ts_share_head` flip each count on the way down.
+The walk needs no memo, because a count that is already negative has been
+walked, so a value that reaches itself stops on its second visit. What a
+parallel body may touch, and why a capture in one is borrowed rather than
+counted at all, is in [threads.md](threads.md).
+
+An array cannot have its release specialised at the site, because its payload
+is uniform and the compiler does not lay it out. It carries a `TsElemOps`
+instead: one static constant per element type, holding that type's dup and
+drop, where the element keeps its count for the collector, and how two elements
+under a sum tag compare. That is what keeps `Map.keys()`, which hands back the
+map's own keys, from being released by an array that never took a reference to
+them, and it is why `for (const k of m.keys())` is safe when the loop reads the
+map for the last time while building the snapshot: the array owns its elements
+rather than borrowing them. A closure carries the same thing for its
+environment, because a function type says nothing about what a lambda captured.
+
+Everything the compiler lays out gets a release the emitter writes from the
+layout, `ts.drop.C.<class>`, `ts.drop.S.<shape>`, `ts.drop.Env.<n>` and so on,
+which releases each counted field and gives the block back. A union is one of
+its member layouts and its release is a switch over the tag in the object's
+`kind` word. A class in a hierarchy is released through its vtable, because the
+static type may be a base and the derived class has a bigger block; the
+decrement itself is inline and only the object's last release reaches the
+vtable, so a release that does not free costs no call. `ts_obj_release` answers
+zero for a null pointer and for the `null` singleton, whose header reads as
+persistent, so neither reaches the vtable load. That last clause is
+load-bearing: `null` is a singleton shaped like a string, field zero of it is a
+header word, and before the test a `Shape | null` holding null was enough to
+jump to address zero. `--rc-check` cannot catch that one, because no count was
+ever wrong.
+
+The `kind` word carries more than the tag. The low eight bits are the type's
+tag. Bits 8 to 27 hold the layout number a compiler-laid-out object needs when
+it is a member of a discriminated union or a layout the cycle collector walks.
+Bit 30 says whether such a number was written at all, since shape zero is a
+real layout. The top bits are the collector's colour and buffered marks. Every
+read of the number masks the marks off, so the two uses of one word cannot see
+each other.
+
+One place in the emitter, `emit::place_ll`, decides the type a store is made
+at, and it is the destination's type rather than the value's. Under opaque
+pointers an `i64` written into a slot holding a double verifies cleanly and
+reads back as garbage. The same rule is why a map's value is held in a slot
+typed at the value rather than as bits: `ToBits` erased the type, so the
+ordinary container rule never took a reference for it and the map held a
+dangling pointer.
+
+## Borrowing: what needs no count of its own
+
+Naive counting emits an increment for every borrowed store and a release at
+every last read, including the pairs that immediately cancel. Most of what
+`rc.rs` does beyond the three rules is proving that a local needs no reference
+of its own, and a local so marked (`LocalDecl::borrowed`) emits no counting at
+all. Each proof is narrow on purpose, and each is a shape whose soundness is
+one sentence.
+
+**A parameter arrives borrowed.** The caller holds it for the whole call and
+its own release lands where the call returns, so the callee needs no reference
+unless it keeps the value somewhere that outlives the call. Keeping it means a
+container store, an aggregate element, a box, a `return`, a `throw`, or a copy
+into a local that might do any of those. `rc::mark_borrowed_params` asks
+`retained_locals` that question, and every counted parameter not in the answer
+is borrowed. Before this every counted parameter was incremented on entry and
+released on the way out, and on `benchmarks/suite/09_method_calls.ts`, ten
+million calls to a one-line method, that was 15 ms against 0. The last clause
+is what makes the rule conservative: a copy into a local is how almost
+everything is written, and following the copy to see whether *it* is retained
+needs a fixed point over the call graph that is not built.
+
+**A frame object is not counted at all.** A local every one of whose values the
+escape analysis kept in the frame is marked `on_stack`; the mark is
+`RValue::New { on_stack: true }`, followed through the chain of temporaries the
+builder routes a `new` through. Nothing outlives the frame, so the count could
+only ever go from one to zero, and passing the slot's address to a helper is
+what stops LLVM promoting the object into registers. `09_method_calls` went
+from 0 ms to 16 ms on exactly that. What still happens where the local dies is
+releasing the fields it holds, and one object gets one such release: every
+other local naming it is an alias that borrows the owner, and a group with no
+single owner takes the heap instead, because two owners would each let the
+fields go. `pane.r` was released once an iteration and again after the loop
+before that rule. What the escape analysis itself decides is in
+[optimisations.md](optimisations.md).
+
+**An element read out of a container borrows the container's reference.**
+`const p = ps[i]` reads a pointer the array already holds; counting it costs an
+increment and a release per turn of the loop around it and buys nothing while
+the array is alive and still holds that element. What makes it false is the
+array losing the element while the borrow is live, which is a store through an
+index, or any call, since a call may pop or splice or reassign. So
+`rc::mark_element_borrows` asks for a straight run of statements in one block
+with neither in it, and every local the element flows into by a bare copy joins
+the same borrow. The region may cross a call only where `rc::confined` proves
+nothing outside the body can name the container, which means every mention of
+it is the definition that made it, an index either way, its length, or an
+argument to a runtime helper. The last is the one worth stating: a helper that
+keeps a reference keeps it by storing through a slot, which is a store the test
+sees and refuses. That is the shape a hot loop has, where `xs[i].m()` was
+paying an increment and a decrement a turn for a reference the array held
+throughout.
+
+**A module binding nothing assigns again is stable, and a local read out of it
+borrows.** `rc::stable_globals` asks the whole program rather than one body,
+because the assignment that would make a binding unstable is usually in another
+one. A binding is stable when it has at most one assignment in the program,
+that assignment is in a module initialiser, and its block is not on a cycle. An
+initialiser is `main`'s body or a worker file's top level, which runs once
+before anything else on its thread. The cycle clause is there because `for (…)
+g = new T()` is one assignment written and many run. A binding nothing assigns
+at all is stable too: it holds null for the whole run. The worker clause
+mattered: reading `main` alone meant a global a worker's own file bound was
+never stable, and `benchmarks/threads/map.ts` paid a `ts_array_dup` and a
+`ts_array_drop` per element of eight million.
+
+**A frozen binding's elements are borrowed for the whole run.**
+`rc::frozen_globals` is the same question one level in: the array a stable
+binding holds still holds every element it was given, because nothing in the
+program stores through an index into it or hands it to a helper that pops,
+shifts, splices or truncates. Every local that may name what the binding holds
+has to be mentioned in one of the four shapes `confined` allows, in the
+*program* and not the body, because `const r = RECTS; r.pop()` mutates it
+through a name the binding never had. `rc::apply_frozen_facts` then reads what
+the literal that wrote it said: a `len` of it becomes a constant and an element
+load out of it is marked `!nonnull` where the element type admits no null.
+Neither is about the compare. LLVM will not hoist a load a branch guards, so
+`draw.rect(RECTS[i], colour)` four times a turn reloaded the payload pointer
+and all four elements every turn, each behind its own bounds check and its own
+`a[i]!`; folding both makes the loads unconditional, LICM lifts them out, and
+220 million instructions retired become 90 million and 38 ms become 29. Folding
+the bounds check alone reaches 170 million and no time at all, the null test
+still standing between the second element and the loop header. Getting the
+freeze wrong frees a value the array still points at rather than leaking one,
+which is what `--rc-check` poisons a block to catch.
+
+**A capture in a parallel body borrows the environment.** `Body::env_borrowed`
+is the lowering's promise that nothing the body can reach names the closure, so
+the closure holds the environment for the whole call and a value read out of it
+needs no reference. Only `lower::parallel` makes that promise, so only its
+kernels' callbacks are walked by `rc::mark_env_borrows`. Without it a `parFor`
+capturing an array ran `ts_array_dup` on one header from every slice at once,
+which is the non-atomic increment the whole design rests on never being shared;
+`--tsan` found it.
+
+**A narrowed name is the same object.** Narrowing a sum re-tags the value under
+another number, and `rc::mark_retag_borrows` makes the chain of temporaries and
+the narrowed name one borrow of the parameter it began at, where the parameter
+is never assigned. A chain that did not begin at a re-tag is left to
+`mark_borrowed_params`, because a plain copy of a parameter may be a value the
+body means to keep.
+
+**An interior pointer keeps its container alive.** Every helper that hands back
+a slot to fill (`push`, `Map.get`, `pop`) returns an address inside a counted
+object, and the load or store that follows dereferences it. Liveness has to see
+that as a read of the container, or the container's release lands between the
+two and the store writes into freed memory. `LocalDecl::borrows` records which
+local a slot points into, `rc::through_borrows` expands every read of the slot
+into a read of its base, and `Builder::slot_temp` in
+`crates/tsllvm/src/build/plumb.rs` is the only way to make such a local. An
+interior pointer is never moved, because moving it would leave nothing naming
+the container.
+
+`boxed` does not mean "a cell". A local marked `boxed` holds a pointer to a
+value rather than the value, and that is true both of a captured variable's
+cell and of the slot `push` or `Map.get` hands back. The first is an allocation
+to release; the second points inside one and releasing it corrupts the heap.
+`LocalDecl::cell` is the one that means an allocation, and the place decides
+what a store through it counts: `Place::Local(l)` and `Place::Cell(l)` report
+the same local, and taking a reference for a captured variable once incremented
+the *cell* as though it were the string inside it, landing on the first word of
+a value whose count is not there.
+
+## Ownership passing: the pairs that are never written
+
+Perceus's rule, and the reason most counting disappears, is that a read nothing
+wants afterwards is the last one, so the value is handed over instead of
+shared: the increment the copy would have needed cancels against the release
+its death would have emitted, and neither is written. `Operand` has `Copy` and
+`Move`, and the builder emits `Copy` almost everywhere; the pass promotes a
+copy to a move where it can prove the pair.
+
+A bare `x = y` where `y` is counted, dead afterwards, not an interior pointer,
+and stored into something that keeps it (a counted local, a field, an array
+element, a global) becomes a move. Anything computed from `y` reads it through
+an rvalue that may read it more than once, and one value is one release, so
+only the bare copy qualifies. A typed array is excluded on the store side: its
+payload is raw bits at every width and holds no reference, so handing a value
+over there hands it to nobody.
+
+`pop` and `shift` take the element out of the array instead of reading it:
+`RValue::Use(Operand::Move(Place::Cell(slot)))` over the slot the helper hands
+back, so the array's lost reference and the caller's new one cancel. Resuming a
+coroutine takes a value back out of its frame slot the same way and empties it,
+rather than copying it; a loop that parks every turn would otherwise strand the
+previous turn's value in the slot it reuses, 128 bytes an iteration without
+bound. `tests/leaks/await_in_loop.ts` is that shape, and the number it has to
+hold is the same for two thousand turns as for four thousand.
+
+A store hands over the reference it was given. `c[i] = p` retained `p` because
+the container was about to hold it, and released it again when `p` died at the
+end of the block, which is the same reference going in and coming out.
+`rc::mark_store_moves` finds the stores where every later read of `p` in the
+block is a field of it landing in something uncounted, nothing between calls,
+stores through a place or touches the container, and `p` owns what it hands
+over; there the pair is neither written nor paid for. A borrow does not own,
+which is why a store of one into a container is refused: with no reference of
+its own, `a[i] = a[i]` would leave the slot holding what the old value's
+release had freed a moment before. The old occupant is still released after the
+store, so `c[i] = p` is safe where `p` is already what `c[i]` holds: the count
+is two on the way in, the store leaves the container holding one, and the
+release takes the other. `tests/conformance/store_ownership.ts` is one case per
+way of breaking it, and the numbers it bought are in
+[optimisations.md](optimisations.md).
+
+The distinction that bounds all of this: a runtime helper *borrows* its
+arguments, so a move into one leaks. Ownership transfers per position, not per
+local, and no argument position of a helper takes ownership today.
+
+`TSLLVM_RC_STATS=1` prints, per body, the dups and drops emitted and the bodies
+devirtualised (`rc <name>: N dup, N drop, N cancelled, N devirtualised`). The
+`cancelled` column is `Report::cancelled`, and nothing increments it: a move
+and a store hand-over avoid writing a pair rather than writing one and deleting
+it, so the count is of operations emitted and not of pairs elided.
+
+## A store releases what the slot held
+
+Rule 2 has two halves, and for a long time only one was implemented: a store
+took a reference for what arrived and left what was already there unreleased.
+`arr[i] = s` and `obj.f = s` leaked 64 bytes an overwrite, without bound, in
+code as ordinary as an assignment inside a loop, and it was the only leak
+reachable without a `throw` or an `await`. Releasing the old value needs the
+slot's type, and only the layouts know that, so `rc::Slots` carries what every
+class field, shape field, environment slot, coroutine frame slot, array element
+and module binding holds, and `Slots::overwritten` answers a store with the
+type of what it replaces. The pass reads the old value into a borrowed
+temporary, lands the store, and releases the temporary after it, so `a[i] =
+a[i]` cannot free what it is about to write.
+
+A slot the runtime hands back is left alone, and that is a distinction that had
+to be made rather than assumed: `ts_map_insert` releases what it replaces
+itself, and `ts_array_push_slot` hands back a slot that was never anything.
+`tests/leaks/container_overwrite.ts` measures all four kinds of slot. A body
+that owns no counted local can still overwrite one (`n.kids = []` is one
+statement with no local of its own), so the pass cannot skip a body on its
+locals alone.
+
+Closing this leak is what exposed two older mistakes that had been cancelling
+it out, both pinned by `tests/conformance/captured_cells.ts`: returning a
+captured variable gave away a reference nobody had given up, because a read
+through a cell borrows, so `return` and `throw` take an owned operand now; and
+the cell-versus-value confusion above. The cost is real: two million stores of
+a counted value into an array went from 5 ms to 10 ms, against 3 ms for bun and
+node, and nothing in `benchmarks/run.sh` moved because none of its loops stores
+a counted value in the hot path. The store hand-over above is what has been
+recovered of that since.
+
+## A throw releases what the frames it passes through were holding
+
+Unwinding is table driven, the way clang, gcc, rustc and swiftc do it: `invoke`
+and landing pads, `runtime/personality.c`, `_Unwind_RaiseException` and DWARF
+call frame information. `setjmp`, the per-`try` `jmp_buf` that leaked two
+hundred bytes per iteration of any loop containing one, and the per-task
+handler chain are gone. Twenty thousand throws past a frame holding a string
+and an array, under `--stats` (`tests/leaks/throw_across_frames.ts`):
+
+```
+before   live=3,840,632
+after    live=240
+```
+
+Only a frame that owns a counted value across a call that can throw gets a pad.
+`Builder::unwind_target` records an edge at every such call, `rc.rs` decides
+what dies on it, and `rc::finish_unwind_edges` deletes the edges that earned
+nothing and folds the block back together, so a function with nothing to lose
+emits what it emitted before and keeps `nounwind`. A coroutine's fallback pad
+is exempt from the pruning: it is the catch-all that turns anything escaping
+the body into a rejected promise, and dropping its edges would let an exception
+walk off a stack that does not chain back to the scheduler. Across
+`benchmarks/run.sh` the pads cost nothing measurable: interleaved runs of the
+two builds have the same minimum on every case, including the two slowest.
+
+Two constraints on the runtime follow. `nounwind` has to be accurate across the
+call graph, and the runtime is part of that graph: C has no exceptions, so
+clang would mark every function in `runtime/` `nounwind`, under LTO `ts_throw`
+inlines into its caller, the caller inherits the claim, and LLVM deletes the
+unwind edge of every `invoke` reaching it. The runtime is compiled
+`-fexceptions` with `uwtable`, and the emitter computes which bodies can unwind
+as a fixed point rather than asserting it. And a helper that calls the
+program's own code can throw, and its line in `crates/tsllvm/src/rt/` has to
+say so: `ts_array_sort` calls the comparator through `qsort` and was once
+marked `nounwind`, so a `try` around a `sort` got no landing pad and the throw
+walked out of the process. `tests/conformance/unwinding.ts` pins it. The
+personality, the catch pad, and why `__cxa_begin_catch` cannot be held across a
+handler body are in [unwinding.md](unwinding.md).
+
+A coroutine frame is counted, because a coroutine owns no stack. An `async`
+body is split at each `await` into a state machine, and
+`crates/tsllvm/src/coro.rs` computes what is live across each split and gives
+it a frame slot. The spill is an ordinary field store the release pass sees as
+one, and the frame is an ordinary counted object (`FieldOwner::Frame`) whose
+release `ts_spawn` is handed, so a task that ends releases what it was holding.
+Awaiting an already-settled promise never parks: it is a load, a branch and a
+call. When the frames landed, against the stack-switching coroutines they
+replaced (`benchmarks/micro/await.ts` and its neighbours):
+
+```
+case        before     now     bun    node
+await          140      13      19      34     one million awaits of a resolved promise
+spawn           29       3       5      10     start a task, then await it
+await --stats   120 MB   240 bytes live at exit
+```
+
+Promises are counted, which they had to be once anything freed them: forty
+bytes an `await` was all that `benchmarks/micro/await.ts` had left live. A
+`throw` carries its value's counting operations with it, so a rejected promise
+can hand the same value to every `await` of it and keep one of its own. What
+the state machine looks like is in [concurrency.md](concurrency.md).
+
+## The allocator
+
+A pointer bump cannot hand anything back, which is the whole reason nothing was
+freed before counting. `runtime/core.c` bumps inside two-megabyte chunks,
+aligned to two megabytes so the kernel can back one with a single huge page;
+the translation measurement is in [optimisations.md](optimisations.md). Over
+the chunks it recycles through segregated free lists, one list per size class,
+so freeing a value and immediately allocating one the same size hits the same
+address. That is what a reuse analysis would need, and it is what keeps
+allocation at a load and a store on the hot path. The classes are eight bytes
+apart rather than sixteen, up to 1024 bytes (`TS_GRAIN`, `TS_SMALL_MAX`), and
+anything larger goes to `malloc` so a large buffer can go back to the OS
+instead of pinning a chunk. Eight is the smallest class that can still hold the
+list's own next pointer, and it is also the stride that matters. A block is a
+payload behind an eight-byte header, so the common object sizes land one word
+past a multiple of sixteen, and every one of them used to round up: two numbers
+is 24 bytes and reserved 32. A walk over millions of objects is bound by how
+many share a cache line.
+
+The chunk and the lists are one `TsArena` per thread, because a worker runs
+this program's own compiled code and two threads bumping one pointer is a torn
+allocation. What that costs is the addressing mode. Measured on
+`benchmarks/micro/await.ts` at twenty million awaits against the same binary
+with a file-scope arena, it is 1,543 million cycles against 1,567, which is
+1.6% for the pair on 1.2% *fewer* instructions; `perf stat -e cycles` rather
+than a stopwatch, because three worktrees shared the machine. That is the price
+of there being a second thread at all, and it is charged to every program. A
+chunk is never unmapped, so a finished worker's arena goes on a retired list
+and becomes the next worker's, and a block allocated on one thread and freed on
+another joins the freeing thread's list, which is what a value moved across a
+port does.
+
+One measured cost sits at the boundary between the allocator and the counting.
+`benchmarks/suite/03_array_write.ts` runs at 2 ms and counting does not change
+that, but an array header taken from the bump chunks instead of the general
+allocator made it 4 ms, reproducibly, with the emitted code identical either
+way; the same change made a churn of 300,000 three-element arrays 9 ms instead
+of 13. Header reuse therefore belongs with the reuse analysis, where the
+allocator can be measured as a whole rather than one object at a time, and
+arrays still take their headers and payloads from `malloc`.
+
+Two conventions bind every helper in `runtime/`, and both have cost a debugging
+session. A fold has to release its intermediates: `ts_array_join` built its
+result by repeated concatenation and dropped none of the spine, which was 2,912
+bytes per twenty-element join, and the default sort comparator built two
+strings per comparison and released neither. And a helper that hands back its
+argument is handing back a reference: arguments are borrowed and the returned
+value is owned, so the no-op path of `replaceAll` with no match, or `padStart`
+on a string already long enough, has to take a reference before returning what
+it was given. Every early return in a new helper is a place to check, and so is
+a scratch buffer it forgot to free.
+
+## The cycle collector
+
+Reference counting frees everything except a cycle, and Perceus is sound in
+Koka because Koka's data cannot be cyclic. TypeScript's can: a parent pointer,
+a doubly-linked list and an observer registry are all ordinary, and a listener
+that captured the object it was registered on is the shape every emitter makes.
+The plan at one point was an unannotated cycle as a compile error naming the
+field that closes it, which the closed world made possible. What was built
+instead is Bacon and Rajan's synchronous cycle collection, in
+`runtime/cycle.c`, over a graph `crates/tsllvm/src/cycle.rs` computes while
+compiling. The shapes that close a cycle are node's own idioms, and refusing
+them would refuse the programs the compatibility contract is for.
+
+The algorithm asks the question counting already almost answers. A release that
+reaches zero frees; a release that does not reach zero is the only way a cycle
+can become garbage, so those objects go in a buffer. The buffer holds 8,192 and
+grows rather than dropping a root, because a program that makes many cycles at
+once should collect once rather than many times, and a root dropped for lack of
+room is a leak. When it is full, each root is trial-decremented through its
+children. An object whose count reaches zero under that is reachable only from
+inside the group, and a group where every count reached zero is garbage however
+many references its members hold. The white values are gathered rather than
+freed as they are found, because two paths into one value is ordinary and the
+second would read a colour the first had freed. Then every doomed value
+releases what the walk did *not* follow, so the strings a cycle of objects
+holds go rather than going with the cycle. The blocks go back in a separate
+pass after that, since deciding what an array still holds means asking each
+element what it is, and a value freed earlier in the same sweep is exactly one
+of the things it would be asking. Whatever is still buffered at exit is
+collected by an `atexit` handler registered the first time anything is
+buffered, so a program with no cyclic layout has no handler at all. Nothing
+observable depends on that pass; it exists for the leak checker, which cannot
+tell a cycle the collector would have taken from one it never could.
+
+Three things make it cheap, and all three come from the compiler knowing the
+whole program.
+
+**Nearly nothing is a candidate.** `cycle.rs` builds a graph over layouts,
+where an edge is "a counted field of this layout may hold one of that layout".
+A field of a class type reaches every subclass of it, an array reaches its
+elements, and a tuple and a union reach their members. There is one node for
+every closure, whose edges are every captured environment there is, because a
+slot of function type says nothing about which lambda is in it. A layout that
+can reach itself, by transitive closure over bit sets, is a **candidate**: its
+release offers it to the buffer. A layout merely reachable from a candidate is
+**traced** but never buffered: the walk passes through it, and it can never be
+the root of anything. Everything else is untouched, which is nearly every
+layout in nearly every program. A `Particle { x: number; y: number }` can never
+be part of a cycle whatever the program does with it, so its release is exactly
+what it was. Of the two hundred and twenty-one programs in `examples/` and
+`benchmarks/` when the collector landed, four had a layout that can
+(`runtime/cycle.c`).
+
+**The traversal is emitted, not discovered.** Each traced layout carries a
+number in its `kind` word, and the emitter writes a `ts.trace.*` beside the
+`ts.drop.*` it already writes, plus a cyclic release that lets go of the
+children the trace did not hand over. The three go in `@tsi_trace_table`, which
+the runtime declares weak: a program with no cyclic layout links without it and
+every function in `cycle.c` folds away to nothing. There is no header to grow,
+the number going in bits the word already had spare. A shape keeps the number a
+discriminated union already writes into `kind`, so the tag and the trace table
+read the same field, and the rest are numbered in a sorted order so `just
+reproducible` keeps holding.
+
+**What cannot be walked is not walked through.** Only what the collector can
+walk is in the graph. A field of a type the traversal cannot follow is not an
+edge, so a cycle running through a `Map`, a `Set` or a promise is not
+collected, and leaving it out of the graph is what stops the objects on either
+side of it being buffered for a collection that could never free them. Nothing
+is unsafe about the omission: the reference the untraceable value holds is
+never trial-decremented, so everything behind it looks externally referenced
+and survives, which is the direction a conservative collector has to err in. A
+closure *is* walked through, and it is the one value whose traversal the
+compiler does not write, its three words being the runtime's layout. A closure
+the runtime built rather than the compiler carries no layout number and is not
+followed. That is why the release of a doomed object over a slot of function
+type asks `tsi_traceable` at run time rather than assuming either answer. What
+is still out of reach through a closure is a captured variable something
+*assigns* to: that is a heap cell, an allocation of its own with no layout
+number, so its slot is not an edge either. An `EventTarget` is the second
+runtime layout the walk goes through, because its registrations hold closures
+and the standard gives it no closing moment the way a socket has.
+
+The invariant the whole file rests on is that a traceable value is never
+persistent. It cannot be tested for, because the trial decrement takes a
+garbage object's count to zero and zero is what persistent means, so it is
+arranged instead. A compiler-laid-out value carries `TS_TRACED` only when
+`ts_alloc` made it. An array is walkable only when its elements are traced and
+it owns its payload, which the persistent arrays the runtime keeps do not.
+`--rc-check` asserts it. Bacon and Rajan's other rule is the one `--rc-check`
+found missing: a value waiting in the buffer is not freed by its own release,
+because the buffer still names it and the next pass would read a block that had
+gone back to the allocator and been handed out again. Its children are released
+either way; only the block waits.
+
+`tests/leaks/closure_cycles.ts` is the shape that motivated the closure node:
+an array holds the closure, the closure holds the environment it captured, and
+the environment holds the object the array belongs to, and it was 192 bytes a
+turn before the traversal went through a closure.
+`tests/leaks/self_reference.ts` is the emitter shape and
+`tests/leaks/event_target.ts` the `EventTarget` one. A two-class probe built
+`--stats`, where each turn makes two objects holding each other, was measured
+on this machine. Live at exit is 344 bytes at 500 turns and at 1,000, against
+328 for a program that prints one line. Peak live is 917,912 bytes at 20,000,
+40,000 and 80,000 turns, which is the buffer filling and a collection running.
+The same probe with the cycle closed through a `Map`, or through a captured
+variable the closure assigns, grows without bound, which is the documented
+limit rather than a bug.
+
+## Checking it
+
+`--rc-check` is what every counting change is built against, and it found four
+of the five bugs in the round that closed the leaks, at the point of the
+mistake rather than as a plausible wrong answer several seconds later. It
+compiles the runtime with `TS_RC_CHECK`, which does four things. A freed block
+is filled with `0xDD` before it goes back on the free list, so a read through a
+stale pointer cannot be mistaken for a live value. Every `dup` and `drop`
+checks the block's `kind` against what its type allows, so a count on a freed
+block traps with `tsllvm: reference counting bug: ...`. Every block carries the
+size it was asked for, the kind that asked and the allocation site in four
+words in front of the payload, so a free by a different measure than the
+allocation prints both and a backtrace and aborts. Two of those reached the
+tree: a tuple whose layout gained a word its release did not know about, and a
+decoder that allocated a worst case and freed by what it used. Both were
+invisible while the size classes were coarse enough to round the two together.
+And the collector asserts that only a traceable value is ever buffered. What
+`--rc-check` cannot see is a counted value reaching two threads with a
+thread-local count; `--tsan` is what holds that claim, and `--sanitize` is the
+address and undefined behaviour sanitisers for everything else.
+
+`--stats` compiles the runtime with `TS_STATS` and prints at exit `tsllvm-stats
+allocs= bytes= reserved= peak= live=` and a line per allocation kind. `bytes`
+is what the program asked for, `reserved` is what was taken from the OS, which
+bump chunks make much larger for small objects and which is the number a
+peak-RSS comparison reflects, and `live` is the one this project is trying to
+move. The counters are atomic, because a worker allocates on its own thread
+through the same accounting and a plain increment read 408 at five hundred
+turns and 344 at a thousand, a leak running backwards. An ordinary build
+compiles all of it to nothing. `--stats` lies unless every free path accounts
+for itself: `map_reindex` once freed the old index table without recording the
+release, which read as a 64 KB leak that was not there, so a number that
+surprises is worth checking against the allocator before it is worth debugging
+as a leak.
+
+The gates are groups in `crates/gate/`, run by `just check` at `-O1` and by
+`just ready` with every program built `--release`, which is what ships and
+where the dups and drops LTO inlines are exactly the code under test. `just rc`
+compiles every program twice, once with `--rc-check`, and the two have to agree
+on output and exit status and neither may trap: every example, every
+conformance, timing, divergent, extension, module and wasm fixture, the leak
+fixtures at 200 turns, and the vendored suite. Two thirds of a `just ready`
+after a compiler change is this group's 760 LTO links. `just leaks` builds each
+of the 65 programs under `tests/leaks/` with `--stats`, runs it at 500 turns
+and at 1,000, and the `live=` has to be the same at both; every file there was
+written after a leak it now pins. `just runtime` runs the C tests,
+`runtime/tests/rc_test.c` among them, which allocate, release and assert the
+live count came back to where it started, because the compiler cannot emit dup
+and drop correctly if the operations themselves are wrong. `just memory` is
+`benchmarks/memory.sh`, peak RSS and bytes live against bun and node. `just
+values` holds that value-style code allocates nothing at `--release`, which is
+the escape analysis and the frame rule above.
+
+There is no second lowering to compare against any more. `mir-test.sh` compared
+the direct AST-to-LLVM walk against the MIR path, and when the direct walk was
+deleted the comparison went with it; `just rc` is the weaker axis that replaced
+it. That was a real loss of coverage, and the miscompiles found in the last
+round with the comparison still there show what it never caught, each a
+construct no example happened to use:
+
+```ts
+isNaN(Number("zz"))                   // false: the NaN was held as an integer
+(a, b) => a.localeCompare(b)          // an i32 stored into a double slot
+function f([a, b]: [number, string])  // a double loaded as a pointer
+acc += f()                            // read the target after evaluating f
+const f = (s: string) => pfx + s      // a pointer stored into a double slot
+```
+
+All five were found by writing a program rather than by a suite, and every
+construct the builder handles needs a fixture that exercises it.
+
+## What is left
+
+Reuse, the third of Perceus's transformations and the single largest win in the
+paper, is not built. A value whose count reaches one at the point it is
+consumed can be updated in place instead of freed and reallocated, which is
+what makes functional-style array and object updates fast. It needs the release
+specialised at the site so that a `drop` which can see the value is unique
+becomes a reuse token, and the array header measurement above says the
+allocator has to be measured as a whole when it lands.
+
+Borrowed parameters stop at a copy. A parameter copied into a local is retained
+by that copy, and following the copy to see whether *it* is retained needs an
+interprocedural fixed point that does not exist. Ownership transfer into a
+runtime helper's argument position does not exist either: every helper borrows,
+so a last read passed to one still pays its pair.
+
+`Report::cancelled` is printed and never incremented, so `TSLLVM_RC_STATS`
+counts what was emitted and not what was elided.
+
+A cycle through a `Map`, a `Set`, a promise or a captured variable something
+assigns to is not collected and leaks, by the decision above: an edge the walk
+cannot follow is left out of the graph rather than approximated. Collecting one
+would mean a traversal for the runtime's own containers and a layout number for
+a cell.
+
+A generator that walks the grammar and differentially tests against node would
+be worth more than any individual fix, and does not exist.

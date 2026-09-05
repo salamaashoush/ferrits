@@ -1,0 +1,298 @@
+# The compatibility contract
+
+The observable result is node's. How it is produced is ours. Those two
+sentences decide every design question in this compiler, and a third makes the
+second one safe: an unsupported construct is a compile error naming it, never
+an approximation. This document is the contract, how the gate holds it, the
+places where the observable result is deliberately not node's, each with its
+reason and its fixture, and the invariants a contributor keeps because breaking
+one produces a wrong answer rather than an error.
+
+## The contract
+
+**Behaviour is node's.** Output, property order, promise and timer ordering,
+exit status. A program that behaves differently here has diverged, which is a
+bug however much faster it got. `just conformance` is where that is settled:
+every fixture must produce byte-identical output and the same exit status
+under this compiler and under node, and must pass `tsc --strict
+--noUncheckedIndexedAccess` with no errors. A program this compiler accepts
+that `tsc` rejects is a bug, and so is the reverse.
+
+**The implementation is free.** Node's internal shape is not the required
+design. Its threadpool, its stream machinery and its C++ builtin boundary exist
+because a JIT on one thread had no other option. Where static types,
+whole-program compilation or an ahead-of-time layout reach the same answer by a
+shorter route, the shorter route is taken; that is the project.
+
+**The surface may exceed node's.** An API node does not have is allowed, and so
+is a faster implementation of one it does have. A name node also has behaves
+the way node's does, and a surface of this project's own goes under the
+`tsllvm:` prefix, whose bare spelling nothing resolves.
+
+**An unsupported construct is a compile error naming it.** The refusal is what
+makes the freedom above safe. The alternative to a divergence is stopping,
+never an approximation, and a refusal is the contract working where a member
+nobody declared is the contract broken. The working loop that follows is to
+declare a whole surface first, including what does not exist, and then reduce
+the errors: a gap is a sentence naming it rather than a member that silently is
+not there, and what is left is countable.
+
+## How it is held
+
+`crates/gate/` is one Rust runner behind `cargo gate`, and every check the
+project holds itself to is a group in it. `just check` is the inner loop, every
+group with programs built at the default `-O1`, under a minute warm; `just
+ready` is the same with every program built `--release`, which is what ships,
+plus the container gate, and is what a commit needs. Every answer is cached by
+the hash of everything it depends on, so a second run against the same
+compiler is seconds and a compiler change recomputes only the programs whose
+binary changed. `crates/gate/README.md` is the design, and `just --list` the
+groups: `conformance` and `tsc`, `types` (each type-system construct against
+tsc, and what is still refused), `rc` (every program agrees with itself under
+`--rc-check`), `leaks` (live bytes at exit flat in the turn count), `ir` (the
+module through the LLVM verifier at three levels), `reproducible` (the same
+source compiled twice is the same module and the same binary), `testrunner`,
+`runtime`, `sanitize`, `tsan`, `tui`, `verify` (every benchmark byte-identical
+to node), `pg`, `gfx`, `values`, `napi`, `abi`, `clippy`, `unit` and `linux`.
+
+A fixture under `tests/<group>/` says what it needs in `// name: value` lines,
+and the names are a closed set, so a misspelling fails the file rather than
+holding it to nothing: `stdin`, `exits`, `engines-only` (this compiler declines
+it and node runs it), `not-in-conformance` (no engine can be compared against),
+`engine-lacks: node X` (node has not shipped the member), `tsc-diverges: TS2345`
+(tsc reports this and the code must still fire, so a declaration cannot rot
+into a suppression), `tsllvm-refuses: <message>` (declined, with the message
+pinned), `tsc-rejects: TS2322` (tsc refuses it and this compiler must too),
+`output-diverges` and `irreconcilable`. Where node cannot run a program, a
+`.reference.ts` beside it is the same program in plain TypeScript with the
+construct written out by hand, and the gate runs this compiler on one and node
+on the other. The `tsc` half is real only where `@types/node` resolves, which
+`bun install` provides and the gate checks before it counts anything.
+
+The standard-library and node-module surfaces are held by a ledger rather than
+a claim: `just ledger` probes every member node and bun have by compiling a
+program that reaches it and reads the compiler's answer, in the six verdicts
+`built`, `declared` (the table names it and has not built it), `undeclared`
+(refused with no line behind it), `no-type`, `no-module` and `unclear`. Every
+verdict but the first is a compile error naming the member, so the contract
+holds across the whole surface. What no probe can see is a member accepted and
+got wrong, which is `conformance`'s question and why a member built for the
+first time needs a fixture beside it. [../roadmap.md](../roadmap.md) carries
+the counts.
+
+## The table is the one surface
+
+Every method, static, global and node module is one line in
+`crates/tsllvm/src/api/`, carrying its signature and how it lowers, and the
+checker and the builder both read it, so the two cannot disagree about arity.
+Four lowerings: `Rt` calls a runtime helper, naming its arguments by position;
+`Intrinsic` is an LLVM intrinsic over doubles; `Custom` names the function
+under `crates/tsllvm/src/build/lower/` that lowers a member whose lowering is
+control flow; and `Todo` is declared and not built, with `Refused(reason)`
+beside it for a member declared and not going to be built, whose sentence is
+what a program is told. `just abi` holds the table against the runtime's C
+surface in-process: a helper a member names must exist and take the number of
+arguments the member passes it. `CLAUDE.md` is the how-to for adding a member,
+a surface, a `tsllvm:` module or a library under `lib/`.
+
+## Divergences, named
+
+Every one of these is a place where the observable result is not node's, kept
+because the contract says an approximation nobody wrote down is the failure
+mode, not the approximation. Each names its fixture where one exists; the
+fixtures under `tests/divergent/` carry `irreconcilable`, meaning no flag moves
+the answer.
+
+**The language and its values.**
+
+- Integers beyond 2^53 are exact rather than rounded, being held in `i64`.
+  `--strict-f64` disables representation selection and reproduces the double
+  answer. `tests/divergent/int_edge.ts`.
+- A hole in an array is zero-filled rather than empty: `a[3] = 4` on a
+  one-element array prints `[ 1, 0, 0, 4 ]` where node prints two empty items,
+  and `structuredClone` copies the array it was given.
+  `tests/divergent/array_holes.ts`.
+- Writing through a fractional index stops the program: `a[1.5] = v` puts a
+  property named "1.5" on the array in JavaScript and there are no string-keyed
+  properties on an array here. Reading through one diverges from nothing.
+  `tests/divergent/fractional_store.ts`.
+- A string is UTF-8 and cannot hold an unpaired surrogate. `.length` and
+  indexing are UTF-16 code units, as node's are, and a `StringDecoder` fed half
+  a surrogate pair answers U+FFFD where node hands the half back.
+  `tests/divergent/surrogates.ts`.
+- The check behind `x!` is where the assertion is written; node returns
+  `undefined` from the read and throws off the next use.
+  `tests/divergent/null_assertion_unused.ts`.
+- A record's names come out in the order they were written, where node puts
+  integer-like keys first and ascending. A layout enumerates in its declared
+  order, so `{ x?: number; y: number }` built as `{ y: 2 }` and then written to
+  answers `["x", "y"]` where node answers `["y", "x"]`; the set of names is
+  exact either way.
+- `delete` removes nothing but an optional property's presence bit, every
+  other property having a fixed offset, and is a compile error elsewhere.
+- An iterator helper chain runs where it is written, as one loop over the
+  snapshot the source hands over, rather than lazily where it is consumed; a
+  chain stored and walked later has already run its callbacks. `flatMap` is a
+  loop per element, so a `take` after it stops the walk where node stops the
+  callbacks.
+- An entry added to a collection while it is being walked is not visited,
+  `for...of` and `forEach` both reading a snapshot.
+- A `WeakMap` and a `WeakSet` retain their keys. Nothing a program can ask
+  differs, a weak table having no `size` and no iteration; what differs is what
+  is kept. `WeakRef` and `FinalizationRegistry` are refused rather than
+  approximated.
+- A value in an `unknown`'s described box is printed only after it has been
+  narrowed, the printer being emitted from the type; `catch (e) {
+  console.log(e) }` stops with a message naming `e instanceof Error` as the
+  fix. The slots of an array or record inside an `unknown` are read only if it
+  went in as one of `unknown`s; one that came from a typed value throws a
+  `TypeError` where node reads its elements. `tests/divergent/unknown_array.ts`.
+- A class instance crossing a port or a `structuredClone` is copied into its
+  class, where node's clone drops the prototype and `instanceof` answers false
+  at the far end. `tests/divergent/clone_class.ts`.
+- `JSON.parse` throws the program's one `Error` with `name` set to
+  `SyntaxError`, and a document nested deeper than ten thousand is refused as a
+  `RangeError` where node reads a million: the reader is iterative and the
+  release is not.
+- An assertion message stops at the depth `console.log` stops at, 2, where
+  node inspects at 1000, because the walk is emitted from the type and a type
+  that mentions itself would unroll forever. A failing test reports no stack
+  and no assertion properties, there being no JavaScript frames to walk, and
+  under the TAP reporter a test's own output is not commented out.
+- A failed `fetch` says what went wrong in its message, where node says
+  `fetch failed` and puts the detail on `cause`; there is one `Error` class
+  here and it has no `cause`.
+
+**Ordering.**
+
+- An `abort` listener that throws leaves `abort()` here, where the engines
+  swallow it inside `dispatchEvent` and report it as an uncaught exception
+  after the call returns. Listeners are called from `runtime/emitter.c` through
+  a function pointer, and C cannot catch what one raises.
+  `tests/divergent/abort_listener_throws.ts`.
+- A module body runs directly and drains its ticks before its microtasks,
+  where node evaluates an ES module inside a promise job and drains microtasks
+  first. The scope is the top level of a file carrying `import` or `export`;
+  inside any function, timer or later turn the two agree.
+  `tests/conformance/next_tick.ts` pins the half that agrees.
+- `throwIfAborted()` additionally says the signal governs the running task, so
+  cancellation is observed at every later suspension point, which is opt-in.
+  `tests/divergent/cancellation.ts`.
+- Which of two message ports on one loop is drained first is FIFO across
+  ports here and batched per port in node; the far end of a closed channel
+  gets no turn of its own.
+
+**Networking and streams.**
+
+- TLS trust anchors are the platform's, where node bundles Mozilla's 69,632
+  bytes in every binary. A certificate can verify here and not under node
+  wherever the two lists differ; `ca` overrides both and then the engines agree
+  by construction. `tests/extensions/tls.ts`.
+- The resolver's server list is the one place node and bun disagree with each
+  other, so there is no answer that matches both. `tests/divergent/dns_servers.ts`.
+- A `Response` body that arrived compressed is delivered as one chunk, having
+  to be inflated whole before any of it means anything.
+- `Headers.entries()`, `keys()` and `values()` answer arrays where node answers
+  iterators; the order, the folding and where `set-cookie` sits are node's.
+- `Readable.toWeb` and `Writable.toWeb` hand over the stream that was
+  underneath rather than wrapping it, so calling one twice answers the same
+  object.
+- A source that is piped emits no `end` and no `close` of its own; the
+  destination's `finish` and `close` are node's.
+- A `readline` interface never drops a line, where node's `question` resumes
+  the stream and a chunk carrying two lines loses the second.
+- `getPackedSettings` writes node's bytes and does not print the warning node
+  prints where `maxHeaderSize` overwrites `maxHeaderListSize`, a process
+  warning channel this compiler does not have.
+- `globSync("**/*")` does not list a symbolic link's children; node agrees on
+  every other pattern and disagrees with itself on that one.
+- `process.versions` carries `node` beside `tsllvm`, because bun and deno do
+  the same and the field is asked whether the node API surface is present.
+  Nothing else is invented; a key appears the day its library is linked.
+
+**Intl and time.**
+
+- An `Intl` options bag has to be written at the call, which is what makes it
+  a compile-time skeleton; `new Intl.NumberFormat(tag, opts)` is a compile
+  error naming the option it could not read.
+- `resolvedOptions().hour` is the pattern's (`2-digit`) where node reports the
+  request (`numeric`) for an hour written with no minute in `de-DE` and
+  `fr-FR`.
+- `Intl.NumberFormat` writes an astral-digit exponent's digits where node
+  writes interleaved surrogate halves; the printed UTF-8 agrees and
+  `charCodeAt` does not. `tests/divergent/intl_astral_exponent.ts`.
+- The IANA time zone database is the platform's, where node bundles its own
+  through ICU; the two agree while the machine is up to date.
+
+**WebAssembly.** A NaN an arithmetic operation synthesises may carry a sign
+node's does not, the specification leaving it open and matching node meaning
+no constant folding of float arithmetic.
+
+## Invariants a contributor keeps
+
+Each of these produced a wrong answer, a leak or a double free rather than an
+error when it was broken, which is why it is written down.
+
+**The MIR and reference counting.** `Const::Null` is the `null` value and not a
+null pointer; a helper taking an optional pointer wants `Const::Undef`. Build
+with `Operand::Copy` and let `rc.rs` prove the moves, since a hand-written
+`Move` leaves the source dropped as well. `RValue::ToBits` on a counted value
+makes the conversion its last read, so the release lands before whatever the
+bits were handed to takes its own reference; pass the pointer. Inside
+`rc::insert`, `insert_edge_drops` runs before `place_after_call`, because the
+second interposes blocks and the first measures liveness over the graph as it
+was. One frame object has one release of what it holds: the owner is the local
+the `new` was assigned to and every other local in the copy chain is an alias
+that counts nothing. A walk in `infer/escape.rs` whose last arm is `_ => {}`
+says every construct it forgot carries nothing out of the frame, which is a
+stack address in a global; the arm to write marks everything the subtree
+names. A coroutine's `alloca` is a slot on whichever stack resumed it, so
+nothing the escape pass proves about a body that suspends survives an `await`.
+
+**Generic bodies.** Anything keyed by `NodeId` or `SymbolId` alone is one
+answer for every instantiation; reads go through `ty_at`, `var_ty_of`, `var_r`
+and the builder's `node_ty`. Every declaration in an overload set is a
+`function` at the top level and only one has a body, so `build_functions` and
+`spawners_of` have to agree about skipping the bodyless ones, and a generic
+method's async instances need the spawner `build_method_instances` writes.
+
+**Classes and the emitter.** A vtable is emitted for a class the program can
+build and for no other, so `emit::module`, `descendants` and the roots of the
+reachability walk must agree about which those are; a fourth reader added
+without the others is a module that does not assemble. The walk keeps only what
+the module names from outside a body, so a new thing the emitter writes by
+name is a new root, and `emit.rs` reads `sig.ll_name` in exactly three places.
+A synthesised class marks its base polymorphic itself. `convert` and
+`emit.rs::coerce` fall through silently on a pair they do not know, so a new
+type pair needs its arm.
+
+**The runtime.** A helper borrows its arguments, so one that keeps a closure
+takes a reference on it (`ts_set_timeout` is the one to copy), and one that
+answers its receiver takes a reference before answering. `ts_obj_release` is
+the count and nothing else; releasing a layout the compiler emitted means
+releasing its fields, which is `tsi_error_ops->drop` for an `Error`.
+`ts_promise_settled` answers whether and never which way; `tsi_promise_state`
+answers which. A promise is given the counting pair for what it will settle
+with when it is created. `ts_array_new` takes the element size first, not a
+capacity. A typed array is not an array of slots, so a helper walking elements
+takes a `RecvWidth`. A mode set on the inspection walk is cleared on the same
+straight line, because a throw does not come back. `http.c` and `net.c` must
+not name anything in `tls.c`, which is 1.2 MB of SSL layer, and the tables of
+function pointers in `net.h` are what keep them apart. A digest BoringSSL lacks
+is not approximated. `SSL_set1_host` on an address literal matches nothing;
+`X509_VERIFY_PARAM_set1_ip_asc` is the call. A header name comparison folds
+both sides.
+
+**The build.** The compiler carries its runtime and `lib/` inside it, packed by
+`crates/tsllvm/build.rs`, so a change to a `.c` or a `.ts` under either needs
+`cargo build`, and a stale packed runtime is what a mysterious hang usually is.
+A new unit is a line in `RUNTIME_UNITS` in `crates/tsllvm/src/runtime/units.rs`.
+A generated entry in a directory named for the process is a new path every
+run, so a build keyed on that graph never hits. Measure at `--release` on a
+quiet machine, with `perf stat -e cycles,instructions` rather than a stopwatch
+where three worktrees share the box, and bisect one flag at a time: two escape
+changes tried together were once blamed for a bug in `rc.rs`, and a wrong
+attribution is a refusal nobody will retry. Ask what node answers, not what its
+documentation says, before deciding a shape cannot be built; `getPeerCertificate`
+and `getUnpackedSettings` each took one `node -e` to settle and neither was
+guessable.
