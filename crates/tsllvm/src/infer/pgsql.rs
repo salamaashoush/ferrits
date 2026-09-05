@@ -12,8 +12,10 @@
 //! it will not take, at compile time rather than on the round trip that
 //! discovers it in production:
 //!
-//!     SELEC id FROM t        syntax error at or near "SELEC"      1
-//!     SELECT id, FROM t      syntax error at or near "FROM"      12
+//! ```text
+//! SELEC id FROM t        syntax error at or near "SELEC"      1
+//! SELECT id, FROM t      syntax error at or near "FROM"      12
+//! ```
 //!
 //! **A name is never an error here, and that is not conservatism about the
 //! binder that is coming.** A postgres database is a server the program did

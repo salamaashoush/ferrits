@@ -167,7 +167,9 @@ pub enum ExternKind {
 }
 
 /// A global's initialiser, which the specification restricts to a constant
-/// expression: a literal, another global, or a reference. Held as its own
+/// expression: a literal, another global, or a reference.
+///
+/// Held as its own
 /// small enum rather than as instructions, because that is the whole of what
 /// may appear and evaluating it is then a match rather than an interpreter.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -647,10 +649,10 @@ pub enum StoreKind {
     Narrow { bits: u32, from: Width },
 }
 
-/// A `br_table`'s targets, kept out of the instruction stream so an `Instr`
-/// stays one word.
 /// One clause of a `try_table`: which exceptions it takes and where it sends
-/// them. `with_ref` is the `_ref` half of each pair, which hands the handler
+/// them.
+///
+/// `with_ref` is the `_ref` half of each pair, which hands the handler
 /// the exception itself as well as its payload so it can raise it again.
 #[derive(Clone, Copy, Debug)]
 pub enum Catch {
@@ -671,6 +673,8 @@ impl Catch {
     }
 }
 
+/// A `br_table`'s targets, kept out of the instruction stream so an `Instr`
+/// stays one word.
 #[derive(Clone, Debug)]
 pub struct BrTable {
     pub targets: Vec<u32>,

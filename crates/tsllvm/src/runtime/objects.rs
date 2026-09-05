@@ -11,7 +11,9 @@ use crate::fail;
 use crate::icu;
 use crate::toolchain::Toolchain;
 
-/// What the runtime is held to. `-Wcast-align` and `-Wcast-qual` are the two
+/// What the runtime is held to.
+///
+/// `-Wcast-align` and `-Wcast-qual` are the two
 /// that matter most here: the count living in the eight bytes before a pointer
 /// is the load-bearing pun in the whole layout, and both of them watch it.
 pub const C_WARNINGS: &[&str] = &[
@@ -50,7 +52,7 @@ pub const C_WARNINGS: &[&str] = &[
 ///
 /// One list rather than three: these used to be literals in the build path,
 /// matched again by string where the C++ path drops them, and absent from
-/// `abi-check` entirely. That last omission is why `abi-check` could not
+/// the ABI check entirely. That last omission is why the ABI check could not
 /// compile `poll.c` on glibc while every other gate was green.
 pub const C_FEATURE_MACROS: &[&str] = &[
     "-D_POSIX_C_SOURCE=200809L",
@@ -60,13 +62,15 @@ pub const C_FEATURE_MACROS: &[&str] = &[
     // `grantpt`, `unlockpt` and `ptsname` are all behind it, and `pty.c` is
     // four undeclared identifiers without it. Here rather than at the top of
     // that one file for the reason the list exists at all -- a feature macro
-    // the build path knows and `abi-check` does not is how `poll.c` came to
+    // the build path knows and the ABI check does not is how `poll.c` came to
     // compile in one and not the other.
     "-D_XOPEN_SOURCE=700",
 ];
 
 /// What `process.version` and `process.versions` answer, from the one place
-/// this project's version is written. A literal in `rt.h` would be a second
+/// this project's version is written.
+///
+/// A literal in `rt.h` would be a second
 /// copy of it, and `object_cache` hashes the flags, so changing the version
 /// rebuilds the unit that reads it.
 pub fn version_define() -> String {
@@ -98,9 +102,10 @@ pub fn node_version_define() -> String {
 }
 
 /// Everything that reaches the C and does not depend on a flag the caller
-/// passed. `warm` and an ordinary build must agree about this exactly, because
-/// it is most of the cache key: a difference here warms a directory nothing
-/// will ever look in.
+/// passed.
+///
+/// Every caller must agree about this exactly, because it is most of the
+/// cache key: a difference here fills a directory nothing will ever look in.
 pub fn base_cflags(opt: &str) -> Vec<String> {
     let mut cflags: Vec<String> = vec![
         opt.to_string(),

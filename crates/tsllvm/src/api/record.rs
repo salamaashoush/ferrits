@@ -348,7 +348,9 @@ pub fn ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
 
 /// The same, for a record standing for an object node made without a
 /// prototype: `console.log` prints `[Object: null prototype]` in front of one,
-/// and `columns()` answers a list of them. Interned apart from the layout with
+/// and `columns()` answers a list of them.
+///
+/// Interned apart from the layout with
 /// the same fields, which is what `Shape::null_proto` is for.
 pub fn row_ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
     interned_layout(r, name, true)

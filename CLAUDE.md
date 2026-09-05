@@ -209,10 +209,11 @@ a gap is a sentence naming it rather than a member that silently is not there,
 it makes what is left countable, and it keeps the contract: the alternative to
 a divergence is stopping, never an approximation.
 
-`abi-check` is what holds the ends together: a runtime function whose name
-starts `ts_` must be in `crates/tsllvm/src/rt/`'s table with a matching signature, anything
-internal to the runtime starts `tsi_` instead, and every member's `Rt` lowering
-must name a helper that exists and pass it the number of arguments it takes.
+`just abi` is what holds the ends together, which is `crates/tsllvm/src/abi.rs`
+run by the gate in-process: a runtime function whose name starts `ts_` must be
+in `crates/tsllvm/src/rt/`'s table with a matching signature, anything internal to
+the runtime starts `tsi_` instead, and every member's `Rt` lowering must name
+a helper that exists and pass it the number of arguments it takes.
 
 ## Adding to the API surface
 

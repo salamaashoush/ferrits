@@ -9,10 +9,14 @@ publish.workspace = true
 # this project holds itself to, scheduled together and cached by content.
 # `README.md` beside this file is the design and the numbers it replaced.
 #
-# Two dependencies, both ones the compiler already carries: the result files
-# and the benchmark baselines are JSON, the benchmark manifest is TOML, and
-# hashing is `std`'s.
+# The compiler itself, as a library: the `abi` group is its tables against
+# its runtime, and the `runtime` and `linux` groups compile the runtime's
+# units with the flags the compiler gives them, both read off the crate
+# rather than out of a JSON the binary used to print. The other two are ones
+# it already carries: the result files and the benchmark baselines are JSON,
+# the benchmark manifest is TOML, and hashing is `std`'s.
 [dependencies]
+tsllvm.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 

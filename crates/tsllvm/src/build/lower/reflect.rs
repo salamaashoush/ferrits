@@ -1,5 +1,7 @@
 //! `Reflect`, which is `Object`'s statics with the property name as an
-//! argument. Two of the five are that literally: `has` and `ownKeys` hand
+//! argument.
+//!
+//! Two of the five are that literally: `has` and `ownKeys` hand
 //! their work to `object_static`, so the enumeration order and the presence
 //! word are handled once rather than twice.
 

@@ -165,7 +165,7 @@ pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> 
 pub fn emit(ctx: &Ctx, program: &Program, flags: &[&str]) -> Result<String, String> {
     let flags = flags_for(ctx, flags);
     let mut cmd = ctx.tsllvm_bare();
-    cmd.arg("emit").args(&flags).arg(&program.path);
+    cmd.arg("build").args(&flags).arg("--emit=llvm-ir").arg(&program.path);
     let out = ctx.run(&mut cmd, Stdin::Null, Capture::Split);
     if out.ok() { Ok(out.stdout_str()) } else { Err(out.stderr_str()) }
 }
@@ -174,7 +174,7 @@ pub fn emit(ctx: &Ctx, program: &Program, flags: &[&str]) -> Result<String, Stri
 pub fn emit_mir(ctx: &Ctx, program: &Program, flags: &[&str]) -> Result<String, String> {
     let flags = flags_for(ctx, flags);
     let mut cmd = ctx.tsllvm_bare();
-    cmd.arg("build").args(&flags).arg("--emit-mir").arg(&program.path);
+    cmd.arg("build").args(&flags).arg("--emit=mir").arg(&program.path);
     let out = ctx.run(&mut cmd, Stdin::Null, Capture::Split);
     if out.ok() { Ok(out.stdout_str()) } else { Err(out.stderr_str()) }
 }

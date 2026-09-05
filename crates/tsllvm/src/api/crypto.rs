@@ -341,8 +341,6 @@ fn key_ty(_r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Box::new(Ty::CryptoKey)))
 }
 
-/// `generateKey` answers one key for the symmetric algorithms and the pair for
-/// the rest, which is the one place the result is a function of the name.
 /// Whether a key of this algorithm is a run of bytes rather than an `EVP_PKEY`.
 ///
 /// It decides three separate things: what `generateKey` answers, which import

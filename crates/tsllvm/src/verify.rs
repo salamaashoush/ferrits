@@ -276,7 +276,9 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
 }
 
 /// Every value read after the last write to it must have been written, on
-/// every path that reaches the read. This catches a pass that deleted an
+/// every path that reaches the read.
+///
+/// This catches a pass that deleted an
 /// assignment it should have kept, which is the shape of bug a release
 /// inserter produces when it moves a value it should have copied.
 pub fn check_initialised(body: &Body) -> Result<(), Vec<Problem>> {

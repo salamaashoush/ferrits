@@ -37,6 +37,7 @@ const GROUPS: &[Group] = &[
     Group { name: "clippy", doc: "cargo clippy, every lint denied", in_check: true, build: groups::scripts::clippy },
     Group { name: "tsc", doc: "every example clean under tsc --strict", in_check: true, build: groups::tsc::checks },
     Group { name: "conformance", doc: "every program's output and exit status are node's", in_check: true, build: groups::conformance::checks },
+    Group { name: "unit", doc: "cargo test across the workspace", in_check: true, build: groups::scripts::unit },
     Group { name: "types", doc: "each type-system construct against tsc, and what is still refused", in_check: true, build: groups::types::checks },
     Group { name: "rc", doc: "every program agrees with itself under --rc-check", in_check: true, build: groups::rc::checks },
     Group { name: "leaks", doc: "live bytes at exit are flat in the turn count", in_check: true, build: groups::leaks::checks },

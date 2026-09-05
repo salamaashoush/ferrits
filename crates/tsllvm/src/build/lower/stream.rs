@@ -3,7 +3,9 @@
 use super::super::*;
 use super::Cx;
 
-/// Two branches over one source. The runtime answers an array of
+/// Two branches over one source.
+///
+/// The runtime answers an array of
 /// two because a tuple is a layout the compiler lays out and it
 /// knows nothing about; the pair the signature promises is built
 /// here, out of that array.

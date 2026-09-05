@@ -46,8 +46,14 @@ toml = "=1.1.5"
 # `zstd` is a megabyte smaller and pulls a C build into a compiler whose whole
 # argument is that it does not need one.
 miniz_oxide = "=0.8.9"
+# The command line. Declared once as structs, so the parser, the help page
+# and the spec a shell completion is generated from cannot disagree about
+# what a flag is; no third-party crate reaches the binary, the derive's
+# syn and friends being build-time only.
+usage = { package = "usage-rs", version = "=6.6.1" }
 sqlcheck = { path = "crates/sqlcheck" }
 pgcheck = { path = "crates/pgcheck" }
+tsllvm = { path = "crates/tsllvm" }
 
 # The compiler contains no `unsafe`, and this is what keeps it that way. Every
 # pointer trick in this project lives under `runtime/`, where C can be held to
@@ -120,3 +126,12 @@ panic = "abort"
 # Nothing reads a backtrace out of a released build, and the symbols are a
 # third of what ships.
 strip = "symbols"
+
+# The gate links the compiler as a library, for the ABI check and the
+# runtime's unit list, and is built in this profile so that it does not pay
+# the release profile's whole-program link a second time on every change to
+# the compiler. Its own code is optimised because it hashes the compiler
+# and every program it compiles on every run; the compiler's is not, because
+# what the gate reaches in it is tables and a clang invocation.
+[profile.dev.package.gate]
+opt-level = 3

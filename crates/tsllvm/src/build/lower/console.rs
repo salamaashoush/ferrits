@@ -1671,7 +1671,9 @@ pub fn style_text<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
 }
 
 /// A method on a `Console`, which is the global's run against that object's
-/// own streams: bind it, run the same walk `console` runs, and put the
+/// own streams.
+///
+/// Bind it, run the same walk `console` runs, and put the
 /// previous one back. One implementation, which is what node has too.
 pub fn bound_member<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;

@@ -1,4 +1,9 @@
-//! `tsllvm abi-check`.
+//! The runtime's C surface against the table the emitter declares from.
+//!
+//! Compiles the runtime and checks every helper it exports against the table
+//! the emitter writes its `declare` lines from. A signature that disagrees is
+//! IR that verifies and then miscompiles, so this is the one place both halves
+//! are looked at together. `crates/gate/` runs it as the `abi` group.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,11 +14,18 @@ use crate::runtime::units::{RUNTIME_UNITS, SQLITE_DEFINES};
 use crate::toolchain::clang;
 use crate::{api, emit, fail, rt};
 
-/// Compiles the runtime and checks every helper it exports against the table
-/// the emitter writes its `declare` lines from. A signature that disagrees is
-/// IR that verifies and then miscompiles, so this is the one place both halves
-/// are looked at together.
-pub fn run() {
+/// What the four checks agree on, for the report.
+pub struct Agreed {
+    pub helpers: usize,
+    pub layouts: usize,
+    pub records: usize,
+    pub events: usize,
+    pub members: usize,
+}
+
+/// Every disagreement between the runtime and the tables, or what they agree
+/// on where there is none.
+pub fn check() -> Result<Agreed, Vec<String>> {
     // One unit at a time, because `-o -` cannot hold more than one output. A
     // helper and the layout it takes need not live in the same file, so the
     // table is checked against the runtime's IR as a whole rather than per
@@ -86,18 +98,13 @@ pub fn run() {
     // an event is a member whose signature the literal at the call decides.
     problems.extend(api::event::check());
     if problems.is_empty() {
-        eprintln!(
-            "runtime ABI: {} helpers, {} layouts, {} records and {} events agree with the table, and {} members agree with them",
-            rt::count(),
-            rt::shared_layouts(),
-            api::record::count(),
-            api::event::count(),
-            api::member_count()
-        );
-        return;
+        return Ok(Agreed {
+            helpers: rt::count(),
+            layouts: rt::shared_layouts(),
+            records: api::record::count(),
+            events: api::event::count(),
+            members: api::member_count(),
+        });
     }
-    for p in &problems {
-        eprintln!("tsllvm: {p}");
-    }
-    std::process::exit(1);
+    Err(problems)
 }

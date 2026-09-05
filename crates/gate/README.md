@@ -120,6 +120,7 @@ misspelling cannot become prose that holds the file to nothing.
 
     abi           the runtime's C surface against the table the emitter declares from
     clippy        cargo clippy, every lint denied, the runner included
+    unit          cargo test across the workspace
     tsc           every example clean under tsc --strict
     conformance   every program's output and exit status are node's
     types         each type-system construct against tsc, and what is still refused
@@ -141,7 +142,8 @@ misspelling cannot become prose that holds the file to nothing.
 
 `conformance` now compares the exit status as well as the output, which the
 scripts did not; the contract in `CLAUDE.md` names both. The C tests get the
-runtime's unit list from `tsllvm runtime-plan` rather than from `sed` over
+runtime's unit list from the compiler's own `runtime_units`, linked as a
+library, rather than from `sed` over
 `crates/tsllvm/src/main.rs`.
 
 ## What it measures now

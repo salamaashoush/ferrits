@@ -27,7 +27,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 /// Node's modules whose implementation is a file under `lib/node/`, by the
-/// specifier a program writes. `test` carries the prefix because node's
+/// specifier a program writes.
+///
+/// `test` carries the prefix because node's
 /// does: `require("test")` is `MODULE_NOT_FOUND` there, so the bare name
 /// stays a program's own. `timers/promises` and `stream/consumers` take the
 /// bare spelling as well, because node resolves those without it.
@@ -76,8 +78,9 @@ pub fn package_specifier(spec: &str) -> Option<String> {
     Some(format!("{PACKAGE_SCOPE}{rest}"))
 }
 
-/// The specifier a file under the unpacked tree answers to, for a message:
-/// nothing can be done with a path into a cache directory, and it is a
+/// The specifier a file under the unpacked tree answers to, for a message.
+///
+/// Nothing can be done with a path into a cache directory, and it is a
 /// different path on every machine. `rel` is `lib/@tsllvm/tui/widgets.ts`
 /// or `lib/node/test/index.ts`.
 pub fn display_name(rel: &str) -> Option<String> {
@@ -176,7 +179,9 @@ fn read_exports(dir: &Path) -> Vec<(String, String)> {
 }
 
 /// A package under this module's own name, for the error a program written
-/// against the wrong half of a namespace gets: `tsllvm:tui` is the terminal
+/// against the wrong half of a namespace gets.
+///
+/// `tsllvm:tui` is the terminal
 /// and `tsllvm:tui/widgets` is the widget layer, and every class is in the
 /// second.
 pub fn library_under(module: &str) -> Option<String> {

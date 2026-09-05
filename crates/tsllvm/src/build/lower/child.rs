@@ -143,7 +143,9 @@ pub fn exec_file_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
 }
 
 /// `exec(command, callback)` and `execFile(file, args, callback)`, which hold
-/// the callback until the run finishes rather than answering a promise: node
+/// the callback until the run finishes rather than answering a promise.
+///
+/// Node
 /// hands it the error and both outputs at once, which is not a shape a settled
 /// promise has.
 pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

@@ -62,7 +62,7 @@ done
 echo
 printf "%-12s %s\n" case "call sites"
 for b in mono poly mixed superchain isinstance; do
-  mir=$(./target/release/tsllvm --emit-mir --unchecked-index "benchmarks/dispatch/$b.ts" 2>/dev/null)
+  mir=$(./target/release/tsllvm build --emit=mir --unchecked-index "benchmarks/dispatch/$b.ts" 2>/dev/null)
   printf "%-12s virtual %d, direct to a method %d\n" "$b" \
     "$(printf '%s' "$mir" | grep -c 'call Virtual')" \
     "$(printf '%s' "$mir" | grep -cE 'call Static\("@ts\.[A-Z][A-Za-z0-9_]*\.')"

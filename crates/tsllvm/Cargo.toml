@@ -37,6 +37,15 @@ pgcheck.workspace = true
 miniz_oxide.workspace = true
 # `tsllvm.toml`, for the reason `src/config.rs` gives.
 toml.workspace = true
+usage.workspace = true
+
+[lib]
+name = "tsllvm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tsllvm"
+path = "src/main.rs"
 
 [build-dependencies]
 miniz_oxide.workspace = true

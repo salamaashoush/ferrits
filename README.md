@@ -69,18 +69,21 @@ for and what is skipped without it.
 cargo build --release
 alias tsllvm=./target/release/tsllvm
 
-tsllvm build app.ts -o app     # compile to a native executable
-tsllvm run   app.ts a b c      # compile and run, forwarding arguments
-tsllvm check app.ts            # type check only
-tsllvm test                    # compile every test found and run it
-tsllvm emit  app.ts            # print the LLVM IR
+tsllvm build app.ts -o app        # compile to a native executable
+tsllvm run   app.ts a b c         # compile and run; everything after the file is the program's
+tsllvm check app.ts               # type check only
+tsllvm test                       # compile every test found and run it, in shards
+tsllvm build --emit=llvm-ir app.ts   # print the LLVM IR; `--emit=mir` the MIR
 
-tsllvm app.ts                  # same as `build`
-tsllvm run wc.ts -- -o out.txt # `--` separates the program's own flags
+tsllvm app.ts                     # same as `build`
+tsllvm --release app.ts -o app    # the build's flags go before the file
 ```
 
-Options: `--release`, `--target`, `--fast-math`, `--strict-f64`,
-`--unchecked-index`, `--show-repr`, `-O0..-O3`.
+That is the whole command line, and `tsllvm build --help` is the rest of it:
+`--release`, `-O0` to `-O3` and `-Os`, `--no-lto`, `--target`, `--fast-math`,
+`--strict-f64`, `--unchecked-index`, `--icu`, the sanitisers and `--rc-check`.
+The runtime is compiled on the first build and cached after it, the way cargo
+compiles a dependency, so there is nothing to warm and no command for it.
 
 `--target <triple>` builds for another platform. The emitted module carries no
 target triple and nothing architecture-specific, so it assembles for aarch64,
@@ -126,12 +129,9 @@ just bench             # the benchmarks: instructions retired, ms, against a bas
 just memory            # peak RSS and bytes live at exit, against bun and node
 ```
 
-`just build` is `cargo build --release` and nothing else. It used to run
-`tsllvm warm` after it, which compiles the runtime so the first real build does
-not; that is still a command, for a container layer that would rather pay in
-advance, and it is no longer a step. Twelve builds from an empty cache measure
-22.4 seconds without it and 31.9 with, because it builds the two archives one
-after the other where parallel builds asking for both overlap them.
+`just build` is `cargo build --release` and nothing else. The runtime is
+compiled by the first build that needs it and cached by content after that;
+a container layer that would rather pay in advance builds any program once.
 
 Every one of those is a group in `gate/`, the Rust runner behind `cargo gate`,
 which runs every check at once on every core and remembers each answer by the
@@ -376,8 +376,8 @@ be.
 
 Every method, static, global and node module is one line in `crates/tsllvm/src/api/`, and
 `infer.rs` and `crates/tsllvm/build.rs` both read it, so the two cannot disagree about arity
-or about what a member lowers to. `tsllvm abi-check` holds that table against
-the runtime's own: a helper a member names has to exist and take the number of
+or about what a member lowers to. `just abi` holds that table against the
+runtime's own: a helper a member names has to exist and take the number of
 arguments the member passes it.
 
 What a command-line program is written against is built in full rather than in
@@ -779,9 +779,9 @@ a landing pad and a switch on the tag, through the same unwinder a TypeScript
 than swallowed, which is what keeps a trap uncatchable.
 
 What is not built is refused by name and by byte offset, which is the same
-contract the TypeScript side holds to, and `tsllvm wasm <file>` prints a module
-so that the offset has an instruction next to it. `NEXT-WASM.md` is the list of
-what is refused and what was already decided about each.
+contract the TypeScript side holds to; `wasm-objdump` puts an instruction next
+to the offset. `NEXT-WASM.md` is the list of what is refused and what was
+already decided about each.
 
 `node:wasi` is complete for `wasi_snapshot_preview1`. The preopens table is the
 sandbox: a module reaches nothing it cannot name from a descriptor it was

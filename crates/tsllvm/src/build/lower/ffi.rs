@@ -436,7 +436,9 @@ pub fn register_callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, 
 }
 
 /// `lib.unregisterCallback(address)`, which frees the slot and lets go of the
-/// closure. Which pool the address belongs to is not written at the call, so
+/// closure.
+///
+/// Which pool the address belongs to is not written at the call, so
 /// every pool this program has is asked; there are at most a handful.
 pub fn unregister_callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let _ = cx.receiver(b)?;

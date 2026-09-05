@@ -13,6 +13,8 @@ use crate::toolchain::Toolchain;
 /// and whether anyone here edits it.
 pub struct Unit {
     pub src: PathBuf,
+    /// The path under `runtime/`, which is how the lists below name it.
+    pub name: String,
     pub obj: String,
     pub flags: Vec<String>,
     pub vendored: bool,
@@ -26,6 +28,7 @@ impl Unit {
     fn new(src: &Path, name: &str, flags: &[String]) -> Unit {
         Unit {
             src: src.to_path_buf(),
+            name: name.to_string(),
             obj: format!("{}.o", name.replace('/', "_")),
             flags: flags.to_vec(),
             // By path rather than by list: `dtoa.cpp` and `math.cpp` sit
@@ -39,13 +42,33 @@ impl Unit {
             ),
         }
     }
+
+    /// Which of the six sets a unit belongs to, for a build of the runtime
+    /// that is not this compiler's own: the C tests under `runtime/tests/`
+    /// link the project's own units and take BoringSSL and ICU from the
+    /// archive, and the container gate compiles each set with its own flags.
+    pub fn kind(&self) -> &'static str {
+        if self.name.starts_with("vendor/boringssl/") {
+            if self.name.ends_with(".S") { "boringssl-asm" } else { "boringssl" }
+        } else if self.name.starts_with("vendor/icu/") {
+            "icu"
+        } else if self.cxx {
+            "cxx"
+        } else if self.vendored {
+            "vendor"
+        } else {
+            "runtime"
+        }
+    }
 }
 
 /// Every translation unit the runtime is made of, each with the flags it
-/// takes at this level. What `runtime_objects` compiles, and what
-/// `tsllvm runtime-plan` prints for a build that is not this compiler's own,
-/// which is how the C tests under `runtime/tests/` compile the same units
-/// with the same flags rather than a copy of the list.
+/// takes at this level.
+///
+/// What `runtime_objects` compiles, and what the gate reads for a build that
+/// is not this compiler's own: the C tests under `runtime/tests/` and the
+/// container compile the same units with the same flags rather than a copy
+/// of the list.
 pub fn runtime_units(
     cflags: &[String],
     opt_level: &str,

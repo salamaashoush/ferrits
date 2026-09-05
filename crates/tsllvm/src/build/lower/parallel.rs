@@ -124,7 +124,9 @@ pub fn reduce<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     build(b, cx, Kind::Reduce)
 }
 
-/// The seven whose step this compiler supplies. Which one is the member's own
+/// The seven whose step this compiler supplies.
+///
+/// Which one is the member's own
 /// name, so one lowering serves them all and a name with no arm is a compile
 /// error here rather than a member that quietly did something else.
 pub fn fold<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

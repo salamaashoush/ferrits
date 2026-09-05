@@ -1,7 +1,7 @@
 //! The C tests for the runtime's memory operations, and the units they link.
 //!
-//! The units and their flags come from `tsllvm runtime-plan`, which is the
-//! compiler's own list printed rather than a copy of it. Each unit is
+//! The units and their flags come from the compiler's own `runtime_units`,
+//! read off the library rather than copied. Each unit is
 //! compiled once, in parallel, into an object cached on its source and
 //! flags, and every test links against those; the script this replaces
 //! compiled the vendored units one at a time and then every runtime unit
@@ -11,6 +11,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+use tsllvm::runtime::objects::{base_cflags, runtime_objects};
+use tsllvm::runtime::pack::{runtime_dir, vendor_include};
+use tsllvm::runtime::units::runtime_units;
+use tsllvm::toolchain::Toolchain;
 
 use crate::build;
 use crate::cache::{Key, hash_bytes, hash_file};
@@ -24,20 +29,20 @@ pub const GROUP: &str = "runtime";
 /// allocation counted.
 const TEST_DEFINES: &[&str] = &["-DTS_STATS", "-DTS_RC_CHECK"];
 
-struct Unit {
-    src: PathBuf,
-    name: String,
-    flags: Vec<String>,
-    cxx: bool,
-    kind: String,
+pub struct Unit {
+    pub src: PathBuf,
+    pub name: String,
+    pub flags: Vec<String>,
+    pub cxx: bool,
+    pub kind: &'static str,
 }
 
-struct Plan {
-    runtime_dir: PathBuf,
-    include: Vec<String>,
-    cc: Vec<String>,
-    cxx: Vec<String>,
-    units: Vec<Unit>,
+pub struct Plan {
+    pub runtime_dir: PathBuf,
+    pub include: Vec<String>,
+    pub cc: Vec<String>,
+    pub cxx: Vec<String>,
+    pub units: Vec<Unit>,
 }
 
 /// What the tests link: every object, and the archive the rest resolves
@@ -84,38 +89,17 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     out
 }
 
-fn plan(ctx: &Ctx) -> Result<Plan, String> {
-    let mut cmd = ctx.tsllvm_bare();
-    cmd.arg("runtime-plan").arg("-O2").args(TEST_DEFINES);
-    let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Split, Duration::from_secs(120));
-    if !out.ok() {
-        return Err(format!("tsllvm runtime-plan: {}", build::head(&out.stderr_str(), 3)));
-    }
-    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("runtime-plan is not JSON: {e}"))?;
-    let strings = |v: &serde_json::Value| -> Vec<String> {
-        v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
-    };
-    let units = doc["units"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|u| Unit {
-                    src: PathBuf::from(u["src"].as_str().unwrap_or("")),
-                    name: u["name"].as_str().unwrap_or("").to_string(),
-                    flags: strings(&u["flags"]),
-                    cxx: u["cxx"].as_bool().unwrap_or(false),
-                    kind: u["kind"].as_str().unwrap_or("").to_string(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Plan {
-        runtime_dir: PathBuf::from(doc["runtime_dir"].as_str().unwrap_or("")),
-        include: strings(&doc["include"]),
-        cc: strings(&doc["cc"]),
-        cxx: strings(&doc["cxx"]),
-        units,
-    })
+/// The units the compiler would compile at `-O2` with the defines given,
+/// each with its flags, and what compiles them.
+pub fn plan(defines: &[&str]) -> Plan {
+    let tc = Toolchain::select(None);
+    let mut cflags = base_cflags("-O2");
+    cflags.extend(defines.iter().map(|d| (*d).to_string()));
+    let units = runtime_units(&cflags, "-O2", false, &[], false, &tc)
+        .into_iter()
+        .map(|u| Unit { kind: u.kind(), src: u.src, name: u.name, flags: u.flags, cxx: u.cxx })
+        .collect();
+    Plan { runtime_dir: runtime_dir(), include: vendor_include(), cc: tc.cc, cxx: tc.cxx, units }
 }
 
 /// Every header a unit could include, as one hash: a header changes the
@@ -145,15 +129,14 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The archive `tsllvm warm` names, which is the whole runtime at the
-/// shipping level.
-fn archive(ctx: &Ctx) -> Result<PathBuf, String> {
-    let mut cmd = ctx.tsllvm_bare();
-    cmd.arg("warm");
-    let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Split, Duration::from_secs(900));
-    let last = out.stdout_str().lines().last().map(str::to_string).unwrap_or_default();
-    let p = PathBuf::from(last.trim());
-    if p.is_file() { Ok(p) } else { Err(format!("cannot get the runtime archive from `tsllvm warm`: {}", build::head(&out.stderr_str(), 2))) }
+/// The whole runtime at the shipping level, as the archive a `--release`
+/// build links, built here if no build has yet.
+fn archive() -> PathBuf {
+    let tc = Toolchain::select(None);
+    let mut cflags = base_cflags("-O3");
+    cflags.push("-flto".into());
+    let mut objects = runtime_objects(&cflags, "-O3", false, &[], false, &tc);
+    objects.remove(0)
 }
 
 fn objects(ctx: &Ctx) -> &'static Result<Objects, String> {
@@ -161,8 +144,8 @@ fn objects(ctx: &Ctx) -> &'static Result<Objects, String> {
 }
 
 fn compile_all(ctx: &Ctx) -> Result<Objects, String> {
-    let plan = plan(ctx)?;
-    let archive = archive(ctx)?;
+    let plan = plan(TEST_DEFINES);
+    let archive = archive();
     let headers = headers_hash(&plan.runtime_dir);
     // What the tests need: the runtime's own units (the graphics ones are
     // compiled and not linked, needing a window system), the vendored C
@@ -170,7 +153,7 @@ fn compile_all(ctx: &Ctx) -> Result<Objects, String> {
     let wanted: Vec<&Unit> = plan
         .units
         .iter()
-        .filter(|u| matches!(u.kind.as_str(), "runtime" | "vendor" | "cxx"))
+        .filter(|u| matches!(u.kind, "runtime" | "vendor" | "cxx"))
         .collect();
     let linkable = |u: &Unit| -> bool {
         !(u.name.starts_with("gfx") || u.name.starts_with("vendor/raylib/") || u.name.starts_with("vendor/raygui/"))

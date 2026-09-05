@@ -1272,7 +1272,9 @@ pub fn module_with_class(name: &str) -> Option<&'static str> {
 }
 
 /// A library under this module's own name, for the error a program written
-/// against the wrong half of a namespace gets: `tsllvm:tui` is the terminal
+/// against the wrong half of a namespace gets.
+///
+/// `tsllvm:tui` is the terminal
 /// and `tsllvm:tui/widgets` is the widget layer, and every class is in the
 /// second.
 pub fn library_under(module: &str) -> Option<String> {
@@ -1903,7 +1905,9 @@ pub fn normalise_specifier(spec: &str) -> Option<&'static str> {
 }
 
 /// The prefix a surface of this project's own carries, in the one place it is
-/// written. `src/loader.rs` reads it too, to tell a name in this namespace that
+/// written.
+///
+/// `src/loader.rs` reads it too, to tell a name in this namespace that
 /// does not exist from a specifier that was never meant to be one.
 pub const TSLLVM_NS: &str = "tsllvm:";
 

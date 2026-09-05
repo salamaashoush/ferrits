@@ -74,7 +74,9 @@ impl Value {
 }
 
 /// The record one construction's `resolvedOptions` answers, in node's own
-/// enumeration order: that is what `JSON.stringify` and `console.log` print,
+/// enumeration order.
+///
+/// That is what `JSON.stringify` and `console.log` print,
 /// and the layout the emitter lays out is alphabetical whatever this says.
 #[derive(Clone, Debug, Default)]
 pub struct Resolved {

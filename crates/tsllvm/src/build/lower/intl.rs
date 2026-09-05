@@ -146,7 +146,9 @@ pub fn plural_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValu
 }
 
 /// And one apiece for the three bound here, because ICU keeps their data in
-/// different places: collation is a package of its own, the relative units are
+/// different places.
+///
+/// Collation is a package of its own, the relative units are
 /// a key in the locale's bundle and the display names are another.
 pub fn collator_supported_locales<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     locale_list(b, cx, "ts_intl_collator_supported_one", "ts_intl_collator_supported_many")

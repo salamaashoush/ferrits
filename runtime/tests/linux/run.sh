@@ -22,7 +22,7 @@
 set -u
 cd "$(dirname "$0")/../../.."
 force=0
-[ "${1:-}" = "--force" ] && force=1
+[ "${1:-}" = "--force" ] || [ -n "${TSLLVM_LINUX_FORCE:-}" ] && force=1
 if [ $force -eq 0 ] && [ "$(uname -s)" = "Linux" ] && ldd --version 2>&1 | grep -qi "gnu libc\|glibc"; then
   echo "linux: skipped, the host is already Linux on glibc (--force to run it anyway)"
   exit 0
@@ -55,14 +55,14 @@ ASYNC="tests/conformance/basic.ts tests/conformance/fs_promises.ts
 stage=runtime/tests/linux/stage
 rm -rf "$stage"; mkdir -p "$stage"
 for c in $CASES; do
-  "$BIN" emit "examples/$c.ts" > "$stage/$c.ll" 2>/dev/null || exit 1
+  "$BIN" build --emit=llvm-ir "examples/$c.ts" > "$stage/$c.ll" 2>/dev/null || exit 1
   "$BIN" build "examples/$c.ts" -o "$stage/host-$c" >/dev/null 2>&1 || exit 1
   "$stage/host-$c" > "$stage/$c.expected" 2>&1
   rm -f "$stage/host-$c"
 done
 for f in $ASYNC; do
   c=$(basename "$f" .ts)
-  "$BIN" emit "$f" > "$stage/$c.ll" 2>/dev/null || exit 1
+  "$BIN" build --emit=llvm-ir "$f" > "$stage/$c.ll" 2>/dev/null || exit 1
   "$BIN" build "$f" -o "$stage/host-$c" >/dev/null 2>&1 || exit 1
   (cd "$stage" && "./host-$c" > "$c.expected" 2>&1)
   rm -f "$stage/host-$c"
@@ -72,7 +72,12 @@ done
 # The translation units, from the compiler's own plan rather than a copy of
 # its lists: a unit added there and forgotten here does not fail to compile,
 # it fails to link, which is a worse error a container away.
-PLAN=$("$BIN" runtime-plan -O2) || { echo "tsllvm runtime-plan failed" >&2; exit 1; }
+# The runtime's unit list, written by the gate's linux group from the
+# compiler's own tables: the compiler is a library on this side of the
+# container, and only `runtime/` is mounted into it.
+[ -n "${TSLLVM_PLAN:-}" ] && [ -f "$TSLLVM_PLAN" ] || {
+  echo "linux: run through \`just linux\`, which writes the unit list this reads" >&2; exit 1; }
+PLAN=$(cat "$TSLLVM_PLAN")
 plan() { # <python expression over d, the plan>
   python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" <<<"$PLAN"
 }

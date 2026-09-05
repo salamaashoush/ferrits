@@ -1,5 +1,7 @@
 //! Declarations, collected dependency-first so that by the time a file's
-//! imports are bound the file they name has had its own collected. Imports,
+//! imports are bound the file they name has had its own collected.
+//!
+//! Imports,
 //! enums, types, classes, functions and exports, in that order.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};

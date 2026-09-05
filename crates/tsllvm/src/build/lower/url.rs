@@ -3,10 +3,6 @@
 use super::super::*;
 use super::Cx;
 
-/// The value and the name of every pair, in order, which is the
-/// two snapshots walked together. The callback takes them that way
-/// round, which is the standard's order and the opposite of the
-/// one a reader expects.
 /// `forEach` over a query: the value and the name of every pair, in
 /// that order, which is the standard's and the opposite of the one a
 /// reader expects.
@@ -76,9 +72,6 @@ pub fn for_each<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
-/// The three snapshots of a query, which are two arrays and the
-/// zip of them: `entries` needs the tuple layout and the other two
-/// are the arrays behind an iterator.
 /// `keys`, `values` and `entries` over a query.
 ///
 /// The pairs are two snapshots walked together, because the runtime holds

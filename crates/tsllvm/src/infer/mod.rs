@@ -196,7 +196,9 @@ pub fn shape_tracks_presence(a: &Analysis, i: u32) -> bool {
 }
 
 /// One entry of a class's vtable, which is a member that a subclass can
-/// replace. A getter and a setter are as replaceable as a method and were
+/// replace.
+///
+/// A getter and a setter are as replaceable as a method and were
 /// neither in the table nor asked about: `const a: A = new B()` read `a.v`
 /// through `A`'s getter whatever `B` declared. The three live in three maps
 /// under one name, so the kind is what tells them apart rather than a prefix
@@ -1236,7 +1238,9 @@ pub struct ExportVal {
     pub var: Option<SymbolId>,
 }
 
-/// A structural object type. Fields are held in name order so that two object
+/// A structural object type.
+///
+/// Fields are held in name order so that two object
 /// literals written with their keys in different orders share one layout,
 /// which is what makes a fixed field offset well defined at all.
 #[derive(Clone, Default)]

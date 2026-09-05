@@ -1,5 +1,7 @@
-# `cargo gate ...` is the runner under `gate/`, which every `just` recipe that
-# tests, checks or benchmarks goes through. Release, because it hashes the
-# compiler and every program it compiles on every run.
+# `cargo gate ...` is the runner under `crates/gate/`, which every `just`
+# recipe that tests, checks or benchmarks goes through. The dev profile, with
+# the gate's own package at opt-level 3 in the root `Cargo.toml`: it links
+# the compiler as a library, and the release profile would put the whole
+# compiler through fat LTO a second time on every change to it.
 [alias]
-gate = "run --quiet --release --package gate --"
+gate = "run --quiet --package gate --"

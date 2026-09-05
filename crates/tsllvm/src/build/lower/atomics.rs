@@ -131,7 +131,9 @@ pub fn compare_exchange<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
 }
 
 /// `Atomics.wait`, which is the one member that is only defined on an
-/// `Int32Array`. The specification's other width is `BigInt64Array`, whose
+/// `Int32Array`.
+///
+/// The specification's other width is `BigInt64Array`, whose
 /// element is a `bigint`; what a program may do with one of those is not
 /// built, so this is refused by the type it was given.
 pub fn wait<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

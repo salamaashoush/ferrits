@@ -13,6 +13,7 @@ use crate::sched::{Check, Outcome};
 
 pub const ABI: &str = "abi";
 pub const CLIPPY: &str = "clippy";
+pub const UNIT: &str = "unit";
 pub const VALUES: &str = "values";
 pub const NAPI: &str = "napi";
 pub const PG: &str = "pg";
@@ -30,10 +31,11 @@ fn tail(text: &str, n: usize) -> String {
 fn script(ctx: &Ctx, path: &str, args: &[&str], timeout: Duration) -> Outcome {
     let mut cmd = command(ctx.root.join(path));
     cmd.current_dir(&ctx.root).args(args);
-    // The scripts build the compiler themselves with `cargo build`, which
-    // is already done; the variable stops nothing, but a quiet cargo is a
-    // quiet log.
-    let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, timeout);
+    script_output(ctx, &mut cmd, timeout)
+}
+
+fn script_output(ctx: &Ctx, cmd: &mut std::process::Command, timeout: Duration) -> Outcome {
+    let out = ctx.run_for(cmd, Stdin::Null, Capture::Merged, timeout);
     let text = out.stdout_str();
     if out.timed_out {
         return Outcome::Fail(format!("timed out after {}s\n{}", timeout.as_secs(), tail(&text, 6)));
@@ -50,15 +52,12 @@ fn script(ctx: &Ctx, path: &str, args: &[&str], timeout: Duration) -> Outcome {
 
 pub fn abi(ctx: &Ctx) -> Vec<Check> {
     let _ = ctx;
-    vec![Check::new(ABI, "the runtime's C surface against what declares it", |ctx| {
-        let mut cmd = ctx.tsllvm_bare();
-        cmd.arg("abi-check");
-        let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(300));
-        if out.ok() {
-            Outcome::Pass(out.stdout_str().lines().last().unwrap_or("").to_string())
-        } else {
-            Outcome::Fail(tail(&out.stdout_str(), 8))
-        }
+    vec![Check::new(ABI, "the runtime's C surface against what declares it", |_| match tsllvm::abi::check() {
+        Ok(a) => Outcome::Pass(format!(
+            "{} helpers, {} layouts, {} records and {} events agree with the table, and {} members agree with them",
+            a.helpers, a.layouts, a.records, a.events, a.members
+        )),
+        Err(problems) => Outcome::Fail(problems.iter().take(8).map(String::as_str).collect::<Vec<_>>().join("\n")),
     })]
 }
 
@@ -76,6 +75,24 @@ pub fn clippy(ctx: &Ctx) -> Vec<Check> {
             let text = out.stdout_str();
             let errors: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("error")).take(12).collect();
             Outcome::Fail(if errors.is_empty() { tail(&text, 12) } else { errors.join("\n") })
+        }
+    })]
+}
+
+/// Every `#[test]` in the workspace: the command line's parse, the emitter's
+/// and the regex compiler's own, and the two C crates' bindings.
+pub fn unit(ctx: &Ctx) -> Vec<Check> {
+    let _ = ctx;
+    vec![Check::new(UNIT, "cargo test --workspace", |ctx| {
+        let mut cmd = command("cargo");
+        cmd.current_dir(&ctx.root).args(["test", "--workspace", "--quiet"]);
+        let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(1800));
+        if out.ok() {
+            Outcome::Pass(String::new())
+        } else {
+            let text = out.stdout_str();
+            let failures: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("failures:") && !l.starts_with("error")).take(16).collect();
+            Outcome::Fail(if failures.is_empty() { tail(&text, 12) } else { failures.join("\n") })
         }
     })]
 }
@@ -109,11 +126,32 @@ pub fn gfx(ctx: &Ctx) -> Vec<Check> {
 }
 
 /// The runtime compiled and run on Linux in a container, skipped where the
-/// host already is that.
+/// host already is that. The script gets the runtime's unit list from here,
+/// as JSON in a file, because only `runtime/` is mounted into the container
+/// and the compiler is a library on this side of it.
 pub fn linux(ctx: &Ctx) -> Vec<Check> {
     let _ = ctx;
     vec![Check::new(LINUX, "the runtime on linux in a container", |ctx| {
-        let out = script(ctx, "runtime/tests/linux/run.sh", &[], Duration::from_secs(1800));
+        let plan = super::runtime::plan(&[]);
+        let units: Vec<serde_json::Value> = plan
+            .units
+            .iter()
+            .map(|u| serde_json::json!({ "name": u.name, "kind": u.kind }))
+            .collect();
+        let doc = serde_json::json!({
+            "features": tsllvm::runtime::objects::C_FEATURE_MACROS,
+            "version": env!("CARGO_PKG_VERSION"),
+            "node_version": tsllvm::runtime::objects::NODE_COMPAT,
+            "icu_data": tsllvm::runtime::units::ICU_DATA_UNIT,
+            "units": units,
+        });
+        let path = ctx.scratch.path("linux-plan.json");
+        if let Err(e) = std::fs::write(&path, doc.to_string()) {
+            return Outcome::Fail(format!("writing {}: {e}", path.display()));
+        }
+        let mut cmd = command(ctx.root.join("runtime/tests/linux/run.sh"));
+        cmd.current_dir(&ctx.root).env("TSLLVM_PLAN", &path);
+        let out = script_output(ctx, &mut cmd, Duration::from_secs(1800));
         match out {
             Outcome::Pass(note) if note.contains("skipped") => Outcome::Skip(note),
             other => other,

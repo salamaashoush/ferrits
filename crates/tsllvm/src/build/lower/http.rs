@@ -180,9 +180,6 @@ pub fn listen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(recv), Ty::HttpServer, Repr::F64))
 }
 
-/// `res.writeHead(status)`, which sets the status and sends nothing: the head
-/// goes out when the body is finished, which is what makes one write per
-/// response possible.
 /// `res.writeHead(status[, statusMessage][, headers])`.
 ///
 /// All three of node's shapes, and the headers are read where they are written

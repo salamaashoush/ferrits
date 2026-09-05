@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn what_needs_a_stack_is_refused_by_name() {
-        for p in [r"(ab)+", r"(?=x)", r"(a)\1", r"(?<name>x)"] {
+        for p in [r"(ab)+", r"(?=x)", r"(a)\1", r"(?<=x)"] {
             let e = parse(p, "").expect_err(p);
             assert!(e.contains("not supported") || e.contains("stack"), "{p}: {e}");
         }
