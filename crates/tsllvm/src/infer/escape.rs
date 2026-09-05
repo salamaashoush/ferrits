@@ -487,6 +487,9 @@ impl<'a> Infer<'a> {
                         ret: sig.ret.clone(),
                     });
                 }
+                // A generic arrow is a generic function, and the sentence
+                // above about leaving one out is why this is skipped whole.
+                crate::loader::Top::Arrow(..) => continue,
                 crate::loader::Top::Class(c, name) => {
                     if c.type_parameters.is_some() {
                         continue;

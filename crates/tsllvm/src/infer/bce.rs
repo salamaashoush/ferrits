@@ -51,6 +51,11 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
+                crate::loader::Top::Arrow(a, _) => {
+                    if let ArrowFunctionBody::FunctionBody(b) = &a.body {
+                        self.bce_body(&b.statements);
+                    }
+                }
                 crate::loader::Top::Stmt(other) => self.bce_stmt(other),
             }
         }

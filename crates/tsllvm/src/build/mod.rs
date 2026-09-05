@@ -24,7 +24,7 @@ use oxc_syntax::node::NodeId;
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::symbol::SymbolId;
 
-use crate::infer::{Analysis, Error, FnSig};
+use crate::infer::{Analysis, Error, FnSig, GenericSyntax, LamBody};
 use crate::loader::{Dep, FileId, Graph};
 use crate::mir::*;
 use crate::ty::type_of_name;
@@ -34,12 +34,6 @@ type R<T> = Result<T, Error>;
 
 fn err<T>(file: FileId, span: Span, msg: impl Into<String>) -> R<T> {
     Err(Error { file, span, msg: msg.into() })
-}
-
-/// What a lambda's body is written as.
-enum LamBody<'x> {
-    Block(&'x FunctionBody<'x>),
-    Arrow(&'x ArrowFunctionExpression<'x>),
 }
 
 /// Builder state parked while a lifted body is built.

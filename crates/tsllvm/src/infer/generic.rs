@@ -45,7 +45,7 @@ impl<'a> Infer<'a> {
         let save = self.file;
         self.file = g.file;
         self.type_params.push(args.clone());
-        let declared = self.param_types(&g.decl.params);
+        let declared = self.param_types(g.decl.params());
         self.type_params.pop();
         self.file = save;
 
@@ -145,14 +145,14 @@ impl<'a> Infer<'a> {
                 file: d,
                 name: key.clone(),
                 params: Vec::new(),
-                decl: sig,
-                body: Some((decl_file, decl)),
+                decl: GenericSyntax::Fn(sig),
+                body: Some((decl_file, GenericSyntax::Fn(decl))),
             },
             None => GenericFn {
                 file: decl_file,
                 name: key.clone(),
                 params: Vec::new(),
-                decl,
+                decl: GenericSyntax::Fn(decl),
                 body: None,
             },
         };
@@ -211,6 +211,7 @@ impl<'a> Infer<'a> {
             file,
             &written,
             &f.params.items,
+            f.params.rest.as_ref().and_then(|r| rest_type(r)),
             &c.arguments,
         );
         self.type_params.pop();
@@ -247,7 +248,7 @@ impl<'a> Infer<'a> {
                 // is not generic. Hardcoding `Ty::Void` here made an
                 // instantiated `AsyncGenerator<T>` hand over nothing:
                 // `for await (const x of g("tick"))` bound `x` to a `void`.
-                let yields = self.yields_of(&declared, f, m.span);
+                let yields = self.yields_of(&declared, f.generator, f.r#async, m.span);
                 let ret = if f.generator {
                     Ty::Void
                 } else {
@@ -415,7 +416,7 @@ impl<'a> Infer<'a> {
             file: decl_file,
             name: key.clone(),
             params: Vec::new(),
-            decl,
+            decl: GenericSyntax::Fn(decl),
             body: None,
         };
         let ret = (!same_ret).then(|| picked.ret.clone());
@@ -466,7 +467,8 @@ impl<'a> Infer<'a> {
             &g.params,
             g.file,
             &written,
-            &g.decl.params.items,
+            &g.decl.params().items,
+            g.decl.params().rest.as_ref().and_then(|r| rest_type(r)),
             &c.arguments,
         )
     }
@@ -485,6 +487,7 @@ impl<'a> Infer<'a> {
         gfile: FileId,
         written: &[&'a TSType<'a>],
         decl_params: &'a [FormalParameter<'a>],
+        decl_rest: Option<&'a TSType<'a>>,
         arguments: &'a [Argument<'a>],
     ) -> Option<HashMap<String, Ty>> {
         let mut out: HashMap<String, Ty> = HashMap::default();
@@ -543,6 +546,19 @@ impl<'a> Infer<'a> {
                     g_params,
                     &mut out,
                 );
+            }
+            // `f<A>(...xs: Array<A>)`, where the arguments past the declared
+            // ones are the elements. The element type is what names the
+            // parameter, and reading only `items` left `rest(1, 2, 3)` as
+            // "cannot tell what `A` is" for every variadic generic there is.
+            // The first element decides, so a call mixing two types is refused
+            // here rather than widened to the union `tsc` infers, which is the
+            // direction that never accepts what `tsc` rejects.
+            if let Some(elem) = decl_rest.and_then(rest_element) {
+                for arg in arguments.iter().skip(decl_params.len()) {
+                    let Some(e) = arg.as_expression() else { continue };
+                    self.unify_arg(elem, e, &names, g_file, &entry, g_params, &mut out);
+                }
             }
             self.const_ctx = saved;
             self.quiet = quiet;
@@ -733,18 +749,27 @@ impl<'a> Infer<'a> {
             if let TSType::TSFunctionType(want_fn) = want {
                 let save = self.file;
                 self.file = decl_file;
+                // Under what is settled so far, which is the second pass `tsc`
+                // makes over a context-sensitive argument: the parameters are
+                // read left to right, so `map(xs, (a) => a.length)` has `A`
+                // from `xs` by the time `(a: A) => B` is reached and only `B`
+                // is still the question. Bailing on any mention of a parameter
+                // at all made every combinator written that way "cannot tell
+                // what `B` is", which is the shape a library's `map` has.
+                self.type_params.push(out.clone());
                 let hint: Option<Vec<Ty>> = want_fn
                     .params
                     .items
                     .iter()
                     .map(|p| {
                         let a = p.type_annotation.as_ref()?;
-                        if param_named(&a.type_annotation, names).is_some() {
+                        if mentions_unsettled(&a.type_annotation, names, out) {
                             return None;
                         }
                         Some(self.resolve(&a.type_annotation))
                     })
                     .collect();
+                self.type_params.pop();
                 self.file = save;
                 if let Some(ps) = hint {
                     // `never` as the hinted return is what says the body
@@ -924,6 +949,14 @@ impl<'a> Infer<'a> {
                         Some((from, args)) if from == n => args.clone(),
                         _ => return,
                     },
+                    // And the same for a class, which is one per set of
+                    // arguments under a name of its own: `unbox(b: Box<A>)`
+                    // handed a `Box<number>` has nothing else to read `A` off,
+                    // and read as "cannot tell what `A` is".
+                    (_, Ty::Class(c)) => match self.a.class_origin.get(c) {
+                        Some((from, args)) if from == n => args.clone(),
+                        _ => return,
+                    },
                     _ => return,
                 };
                 for (w, g) in passed.iter().zip(&inner) {
@@ -984,7 +1017,7 @@ impl<'a> Infer<'a> {
             .keys()
             .filter(|(f, n, _)| *f == g.file && *n == g.name)
             .count();
-        let plain_is_built = g.code().1.type_parameters.is_none();
+        let plain_is_built = g.code().1.type_parameters().is_none();
         let scope = if seen == 0 && !plain_is_built { 0 } else { self.fresh_scope() };
         let mangled = format!(
             "{}${}",
@@ -997,13 +1030,13 @@ impl<'a> Infer<'a> {
         let save_file = self.file;
         self.file = g.file;
         self.type_params.push(args.clone());
-        let mut params = self.param_types(&g.decl.params);
+        let mut params = self.param_types(g.decl.params());
         for (i, t) in over {
             if let Some(slot) = params.get_mut(*i) {
                 *slot = t.clone();
             }
         }
-        let declared = match (&ret_over, &g.decl.return_type) {
+        let declared = match (&ret_over, g.decl.return_type()) {
             // What an overload signature answers, rather than what the
             // implementation declared. The body is typed against it, so the
             // promise is checked here rather than trusted the way `tsc`
@@ -1017,20 +1050,20 @@ impl<'a> Infer<'a> {
 
         // The same question, for a free function. A generator's `ret` is
         // nothing and what a caller sees is built from `yields`.
-        let yields = self.yields_of(&declared, g.decl, g.decl.span);
-        let ret = if g.decl.generator {
+        let yields = self.yields_of(&declared, g.decl.is_generator(), g.decl.is_async(), g.decl.span());
+        let ret = if g.decl.is_generator() {
             Ty::Void
         } else {
-            super::decl::unwrap_async(declared, g.decl.r#async)
+            super::decl::unwrap_async(declared, g.decl.is_async())
         };
         let n = params.len();
         self.a.fns.insert(
             name.clone(),
             FnSig {
-                min_args: super::decl::required_args(&g.decl.params),
-                rest: g.decl.params.rest.is_some(),
-                is_async: g.decl.r#async,
-                is_generator: g.decl.generator,
+                min_args: super::decl::required_args(g.decl.params()),
+                rest: g.decl.params().rest.is_some(),
+                is_async: g.decl.is_async(),
+                is_generator: g.decl.is_generator(),
                 yields,
                 ll_name: format!("@ts.{name}"),
                 params,
@@ -1108,6 +1141,7 @@ impl<'a> Infer<'a> {
         // Filed before the members are read, so a class holding one of itself
         // finds the name rather than instantiating again.
         self.class_instances.insert(id, name.clone());
+        self.a.class_origin.insert(name.clone(), (g.name.clone(), key));
         self.a.class_order.push(name.clone());
         self.a.classes.insert(name.clone(), super::decl::blank_class(name.clone()));
 
@@ -1200,7 +1234,12 @@ impl<'a> Infer<'a> {
         // arguments have to be written or come from a default.
         let ctor = g.decl.body.body.iter().find_map(|el| {
             let ClassElement::MethodDefinition(m) = el else { return None };
-            (m.kind == MethodDefinitionKind::Constructor).then_some(&m.value.params.items)
+            (m.kind == MethodDefinitionKind::Constructor).then(|| {
+                (
+                    &m.value.params.items,
+                    m.value.params.rest.as_ref().and_then(|r| rest_type(r)),
+                )
+            })
         });
         let empty: &'a [FormalParameter<'a>] = &[];
         let save = self.file;
@@ -1210,7 +1249,8 @@ impl<'a> Infer<'a> {
             &g.params,
             g.file,
             &written,
-            ctor.map(|c| c.as_slice()).unwrap_or(empty),
+            ctor.map(|(items, _)| items.as_slice()).unwrap_or(empty),
+            ctor.and_then(|(_, rest)| rest),
             &n.arguments,
         );
         self.file = save;
@@ -1262,11 +1302,11 @@ impl<'a> Infer<'a> {
         while let Some((g, args, scope, name)) = self.pending_instances.pop() {
             guard += 1;
             if guard > 4096 {
-                self.err(g.decl.span, format!("`{}` instantiates itself without end", g.name));
+                self.err(g.decl.span(), format!("`{}` instantiates itself without end", g.name));
                 return;
             }
             let (body_file, body) = g.code();
-            if body.body.is_none() {
+            if !body.has_body() {
                 continue;
             }
             let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
@@ -1292,6 +1332,56 @@ fn object_property<'x>(
         let ObjectPropertyKind::ObjectProperty(prop) = p else { return None };
         (prop_name(&prop.key).as_deref() == Some(name)).then_some(&prop.value)
     })
+}
+
+/// Whether this type mentions a parameter nothing has settled yet, at any
+/// depth.
+///
+/// A hint for a context-sensitive argument is only worth taking where every
+/// parameter it is written over is decided. `(a: A) => B` with `A` settled and
+/// `B` the question is such a hint for the parameter and not for the return;
+/// `(a: Array<A>) => B` with `A` still open is not one at all, and typing the
+/// lambda against it would answer with a guess.
+fn mentions_unsettled(t: &TSType<'_>, names: &[String], out: &HashMap<String, Ty>) -> bool {
+    struct Walk<'w> {
+        names: &'w [String],
+        out: &'w HashMap<String, Ty>,
+        found: bool,
+    }
+    impl<'x> oxc_ast_visit::Visit<'x> for Walk<'_> {
+        fn visit_ts_type_reference(&mut self, r: &TSTypeReference<'x>) {
+            if let TSTypeName::IdentifierReference(id) = &r.type_name {
+                let n = id.name.as_str();
+                if self.names.iter().any(|p| p == n) && !self.out.contains_key(n) {
+                    self.found = true;
+                }
+            }
+            oxc_ast_visit::walk::walk_ts_type_reference(self, r);
+        }
+    }
+    let mut w = Walk { names, out, found: false };
+    oxc_ast_visit::Visit::visit_ts_type(&mut w, t);
+    w.found
+}
+
+/// The type a rest parameter declares, if it declares one.
+fn rest_type<'x>(r: &'x FormalParameterRest<'x>) -> Option<&'x TSType<'x>> {
+    Some(&r.type_annotation.as_ref()?.type_annotation)
+}
+
+/// What one element of a rest parameter's declared type is.
+fn rest_element<'x>(t: &'x TSType<'x>) -> Option<&'x TSType<'x>> {
+    match t {
+        TSType::TSArrayType(a) => Some(&a.element_type),
+        TSType::TSTypeReference(r) => {
+            let TSTypeName::IdentifierReference(id) = &r.type_name else { return None };
+            if !matches!(id.name.as_str(), "Array" | "ReadonlyArray") {
+                return None;
+            }
+            r.type_arguments.as_ref()?.params.first()
+        }
+        _ => None,
+    }
 }
 
 /// The parameter this type names, if it names one of them.

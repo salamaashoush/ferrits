@@ -1080,6 +1080,11 @@ pub struct Analysis {
     /// value that turned out to be some layout, and a parameter declared as
     /// `G<T>`, this is what says the layout is a `G` and what its `T` was.
     pub shape_origin: HashMap<u32, (String, Vec<Ty>)>,
+    /// The same, for a class: which generic declaration and arguments produced
+    /// each instantiation. `Box<number>` is a class of its own with a name of
+    /// its own, so a parameter declared `Box<A>` has nothing in the value to
+    /// read `A` off without this.
+    pub class_origin: HashMap<String, (String, Vec<Ty>)>,
     /// How a `number` living in an array's payload is held.
     ///
     /// `number[]` is one type, so a function taking one sees every array in
@@ -1199,6 +1204,91 @@ pub struct TypeParam<'a> {
     pub is_const: bool,
 }
 
+/// The syntax a generic function is written as.
+///
+/// A `function f<T>(...)` and a `const f = <T>(...) => ...` are one thing
+/// here: a declaration with type parameters that the compiler can compile
+/// again once a call site says what they are. Everything below reads the two
+/// through the same six questions, so nothing downstream has to know which
+/// one it was handed.
+#[derive(Clone, Copy)]
+pub enum GenericSyntax<'a> {
+    Fn(&'a Function<'a>),
+    Arrow(&'a ArrowFunctionExpression<'a>),
+}
+
+impl<'a> GenericSyntax<'a> {
+    pub fn params(&self) -> &'a FormalParameters<'a> {
+        match self {
+            Self::Fn(f) => &f.params,
+            Self::Arrow(a) => &a.params,
+        }
+    }
+
+    pub fn return_type(&self) -> Option<&'a TSTypeAnnotation<'a>> {
+        match self {
+            Self::Fn(f) => f.return_type.as_deref(),
+            Self::Arrow(a) => a.return_type.as_deref(),
+        }
+    }
+
+    pub fn type_parameters(&self) -> Option<&'a TSTypeParameterDeclaration<'a>> {
+        match self {
+            Self::Fn(f) => f.type_parameters.as_deref(),
+            Self::Arrow(a) => a.type_parameters.as_deref(),
+        }
+    }
+
+    pub fn is_async(&self) -> bool {
+        match self {
+            Self::Fn(f) => f.r#async,
+            Self::Arrow(a) => a.r#async,
+        }
+    }
+
+    /// An arrow cannot be one, `function*` being the only syntax that writes
+    /// a generator.
+    pub fn is_generator(&self) -> bool {
+        matches!(self, Self::Fn(f) if f.generator)
+    }
+
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Fn(f) => f.span,
+            Self::Arrow(a) => a.span,
+        }
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        match self {
+            Self::Fn(f) => f.node_id(),
+            Self::Arrow(a) => a.node_id(),
+        }
+    }
+
+    /// Whether there is a body to compile. An overload signature and a `.d.ts`
+    /// declaration have none; an arrow always has one.
+    pub fn has_body(&self) -> bool {
+        match self {
+            Self::Fn(f) => f.body.is_some(),
+            Self::Arrow(_) => true,
+        }
+    }
+
+    /// The body, as the block or the single expression it is written as.
+    pub fn body(&self) -> Option<LamBody<'a>> {
+        match self {
+            Self::Fn(f) => f.body.as_deref().map(LamBody::Block),
+            Self::Arrow(a) => Some(match &a.body {
+                ArrowFunctionBody::FunctionBody(b) => LamBody::Block(b),
+                other => LamBody::Expr(
+                    other.as_expression().expect("an arrow body is a body or an expression"),
+                ),
+            }),
+        }
+    }
+}
+
 /// A `function f<T>(x: A): B`, kept whole until a call site says what `T` is.
 #[derive(Clone)]
 pub struct GenericFn<'a> {
@@ -1208,7 +1298,7 @@ pub struct GenericFn<'a> {
     pub name: String,
     pub params: Vec<TypeParam<'a>>,
     /// The syntax the signature is read from.
-    pub decl: &'a Function<'a>,
+    pub decl: GenericSyntax<'a>,
     /// The body, where the signature is not standing over it.
     ///
     /// `tsc` erases a type parameter along with everything else, so
@@ -1216,13 +1306,13 @@ pub struct GenericFn<'a> {
     /// plain `function defineCommand(def)` with the whole of `<T>` next door
     /// in the `.d.ts`. Signature and body are then two files, exactly as they
     /// already are for a function that is not generic.
-    pub body: Option<(FileId, &'a Function<'a>)>,
+    pub body: Option<(FileId, GenericSyntax<'a>)>,
 }
 
 impl<'a> GenericFn<'a> {
     /// The file and the syntax the body is compiled from, which is the
     /// declaration's own unless something else is standing in for it.
-    pub fn code(&self) -> (FileId, &'a Function<'a>) {
+    pub fn code(&self) -> (FileId, GenericSyntax<'a>) {
         self.body.unwrap_or((self.file, self.decl))
     }
 }

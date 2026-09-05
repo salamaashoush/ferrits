@@ -412,54 +412,33 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Unreachable);
                 }
             }
-            LamBody::Arrow(f) => match &f.body {
-                // `x => e` carries the expression directly; its value is the
-                // result.
-                ArrowFunctionBody::FunctionBody(fb) => {
-                    self.scoped(&fb.statements)?;
-                    if lam.ret == Ty::Void {
-                        self.terminate(Term::Return(None));
-                    } else if crate::infer::check::voidable_ret(&lam.ret) {
-                        // A declared return that admits the absence is one a body may
-                        // fall off the end of, and what it answers there is `undefined`.
-                        // An `unreachable` was the terminator instead, so the last `if`
-                        // of such a body ran whichever arm the optimiser folded it into.
-                        let v = self.into_temp(
-                            RValue::Use(Operand::Const(Const::Undef)),
-                            lam.ret.clone(),
-                            Repr::F64,
-                        );
-                        self.terminate(Term::Return(Some(v)));
+            // `x => e` carries the expression directly; its value is the
+            // result.
+            //
+            // A concise body whose declared return is `void` is an expression
+            // written for its effect rather than its value: `(done) =>
+            // rs.on("close", done)` is one, and so is `() => xs.push(1)`.
+            // Returning it from a function nobody reads a result from leaves
+            // the value with no owner at all, which is the leak
+            // `ExpressionStatement` in `src/build/stmt.rs` records for the same
+            // shape and which the block-bodied arm above avoids by returning
+            // nothing.
+            LamBody::Expr(e) => {
+                if lam.ret == Ty::Void {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    if crate::mir::rc_managed(&ty) {
+                        let o = self.into_temp(rv, ty, repr);
+                        self.emit(StmtKind::Eval(RValue::Use(o)));
                     } else {
-                        self.terminate(Term::Unreachable);
+                        self.emit(StmtKind::Eval(rv));
                     }
+                    self.terminate(Term::Return(None));
+                } else {
+                    let (rv, t, r) = self.expr_as(e, &lam.ret.clone(), lam.ret_repr)?;
+                    let o = self.materialise(rv, t, r);
+                    self.terminate(Term::Return(Some(o)));
                 }
-                body => {
-                    let e = body.as_expression().expect("an arrow body is a body or an expression");
-                    // A concise body whose declared return is `void` is an
-                    // expression written for its effect rather than its value:
-                    // `(done) => rs.on("close", done)` is one, and so is
-                    // `() => xs.push(1)`. Returning it from a function nobody
-                    // reads a result from leaves the value with no owner at
-                    // all, which is the leak `ExpressionStatement` in
-                    // `src/build/stmt.rs` records for the same shape and which
-                    // the block-bodied arm above avoids by returning nothing.
-                    if lam.ret == Ty::Void {
-                        let (rv, ty, repr) = self.expr(e)?;
-                        if crate::mir::rc_managed(&ty) {
-                            let o = self.into_temp(rv, ty, repr);
-                            self.emit(StmtKind::Eval(RValue::Use(o)));
-                        } else {
-                            self.emit(StmtKind::Eval(rv));
-                        }
-                        self.terminate(Term::Return(None));
-                    } else {
-                        let (rv, t, r) = self.expr_as(e, &lam.ret.clone(), lam.ret_repr)?;
-                        let o = self.materialise(rv, t, r);
-                        self.terminate(Term::Return(Some(o)));
-                    }
-                }
-            },
+            }
         }
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }

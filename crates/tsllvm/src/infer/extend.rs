@@ -889,6 +889,7 @@ impl<'a> Infer<'a> {
             decl_file,
             &written,
             items,
+            None,
             &c.arguments,
         );
         self.type_params.pop();
@@ -1246,7 +1247,7 @@ impl<'a> Infer<'a> {
             if has_this {
                 self.this_sym.push(inst.recv.clone());
             }
-            self.tc_body_of(body.func, &fkey, &sig);
+            self.tc_body_of(GenericSyntax::Fn(body.func), &fkey, &sig);
             if has_this {
                 self.this_sym.pop();
             }

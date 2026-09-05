@@ -1904,6 +1904,13 @@ pub enum Top<'a> {
     /// A class, and the name it is known by. `const C = class {}` has no name
     /// of its own, so the binding it was assigned to is the one.
     Class(&'a Class<'a>, &'a str),
+    /// A generic arrow a `const` binds, and that binding's name.
+    ///
+    /// `const map = <A, B>(xs: Array<A>, f: (a: A) => B) => ...` is a
+    /// declaration the compiler can compile again once a call says what `A`
+    /// and `B` are, which is the whole of what makes it a function here rather
+    /// than a closure with one entry. A plain arrow stays a value.
+    Arrow(&'a ArrowFunctionExpression<'a>, &'a str),
 }
 
 impl<'a> Top<'a> {
@@ -1916,6 +1923,12 @@ impl<'a> Top<'a> {
     pub fn as_class(self) -> Option<(&'a Class<'a>, &'a str)> {
         match self {
             Top::Class(c, name) => Some((c, name)),
+            _ => None,
+        }
+    }
+    pub fn as_arrow(self) -> Option<(&'a ArrowFunctionExpression<'a>, &'a str)> {
+        match self {
+            Top::Arrow(a, name) => Some((a, name)),
             _ => None,
         }
     }
@@ -1990,6 +2003,27 @@ fn class_binding<'a>(v: &'a VariableDeclaration<'a>) -> Option<Top<'a>> {
     Some(Top::Class(c, id.name.as_str()))
 }
 
+/// A declaration whose one binding is a generic arrow, as the function it is.
+///
+/// `const` only: a name something may reassign is a slot holding a value, and
+/// a slot has one entry where this has one per set of type arguments.
+fn arrow_binding<'a>(v: &'a VariableDeclaration<'a>) -> Option<Top<'a>> {
+    if v.declarations.len() != 1 || v.kind != VariableDeclarationKind::Const {
+        return None;
+    }
+    let d = &v.declarations[0];
+    let BindingPattern::BindingIdentifier(id) = &d.id else { return None };
+    // An annotation says what the slot holds, which is a signature written as
+    // a type and therefore the one entry `generics.md` erases to. What is a
+    // declaration here is the arrow written bare.
+    if d.type_annotation.is_some() {
+        return None;
+    }
+    let Some(Expression::ArrowFunctionExpression(a)) = &d.init else { return None };
+    a.type_parameters.as_ref()?;
+    Some(Top::Arrow(a, id.name.as_str()))
+}
+
 /// A class declaration always has a name. `export default class {}` is the one
 /// that need not, and it has no name to hang a layout on, so it keeps the empty
 /// one and the collector reports it.
@@ -2008,10 +2042,12 @@ pub fn top_level<'a>(body: &'a [Statement<'a>]) -> Vec<Top<'a>> {
                 Declaration::ClassDeclaration(c) => {
                     out.push(named_class(c))
                 }
-                Declaration::VariableDeclaration(v) => match class_binding(v) {
-                    Some(top) => out.push(top),
-                    None => out.push(Top::Stmt(d.declaration.as_statement())),
-                },
+                Declaration::VariableDeclaration(v) => {
+                    match class_binding(v).or_else(|| arrow_binding(v)) {
+                        Some(top) => out.push(top),
+                        None => out.push(Top::Stmt(d.declaration.as_statement())),
+                    }
+                }
                 decl => out.push(Top::Stmt(decl.as_statement())),
             },
             Statement::ExportDefaultDeclaration(d) => match &d.declaration {
@@ -2023,10 +2059,12 @@ pub fn top_level<'a>(body: &'a [Statement<'a>]) -> Vec<Top<'a>> {
             },
             // `const C = class { ... }` names the class after the binding,
             // which is the only name a layout can be hung on.
-            Statement::VariableDeclaration(v) => match class_binding(v) {
-                Some(top) => out.push(top),
-                None => out.push(Top::Stmt(s)),
-            },
+            Statement::VariableDeclaration(v) => {
+                match class_binding(v).or_else(|| arrow_binding(v)) {
+                    Some(top) => out.push(top),
+                    None => out.push(Top::Stmt(s)),
+                }
+            }
             other => out.push(Top::Stmt(other)),
         }
     }

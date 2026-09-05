@@ -228,9 +228,46 @@ impl<'a> Infer<'a> {
                     self.cur_fn = prev;
                 }
                 crate::loader::Top::Class(c, name) => self.rp_class(c, name),
+                // The same question for the arrow a `const` binds, whose first
+                // instantiation types into the program's own maps the way a
+                // generic function's does. There is no name in scope to look a
+                // signature up by, so the instance list is the only way in.
+                crate::loader::Top::Arrow(a, _) => {
+                    let node = a.node_id();
+                    let Some(key) = self
+                        .a
+                        .instances
+                        .iter()
+                        .find(|i| i.node == node && i.scope == 0)
+                        .map(|i| i.key.clone())
+                    else {
+                        continue;
+                    };
+                    self.rp_generic_body(GenericSyntax::Arrow(a), key);
+                }
                 crate::loader::Top::Stmt(other) => self.rp_stmt(other),
             }
         }
+    }
+
+    /// One generic body, under the signature its instantiation was given.
+    fn rp_generic_body(&mut self, g: GenericSyntax<'a>, key: String) {
+        let Some(sig) = self.a.fns.get(&key).cloned() else { return };
+        let prev = self.cur_fn.replace(FnKey::Free(key));
+        self.bind_param_reprs(g.params(), &sig.params, &sig.param_repr);
+        match g.body() {
+            Some(LamBody::Block(b)) => {
+                for s in &b.statements {
+                    self.rp_stmt(s);
+                }
+            }
+            Some(LamBody::Expr(e)) => {
+                let r = self.rp_expr(e);
+                self.demote_ret(r);
+            }
+            None => {}
+        }
+        self.cur_fn = prev;
     }
 
     fn bind_param_reprs(&mut self, params: &'a FormalParameters<'a>, tys: &[Ty], reprs: &[Repr]) {
@@ -365,25 +402,25 @@ impl<'a> Infer<'a> {
             if inst.scope == 0 {
                 continue;
             }
-            let Some(sig) = self.a.fns.get(&inst.key).cloned() else { continue };
             let save_file = self.file;
             let save_scope = self.scope;
             self.file = inst.file;
             self.scope = inst.scope;
             let body = &self.graph.unit(inst.file).program.body;
-            let found = crate::loader::top_level(body)
+            let tops = crate::loader::top_level(body);
+            let found = tops
                 .iter()
                 .filter_map(|t| t.as_fn())
-                .find(|f| f.node_id() == inst.node);
-            if let Some(f) = found {
-                let prev = self.cur_fn.replace(FnKey::Free(inst.key.clone()));
-                self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
-                if let Some(b) = &f.body {
-                    for st in &b.statements {
-                        self.rp_stmt(st);
-                    }
-                }
-                self.cur_fn = prev;
+                .find(|f| f.node_id() == inst.node)
+                .map(GenericSyntax::Fn)
+                .or_else(|| {
+                    tops.iter()
+                        .filter_map(|t| t.as_arrow())
+                        .find(|(a, _)| a.node_id() == inst.node)
+                        .map(|(a, _)| GenericSyntax::Arrow(a))
+                });
+            if let Some(g) = found {
+                self.rp_generic_body(g, inst.key.clone());
             }
             self.scope = save_scope;
             self.file = save_file;
@@ -1730,6 +1767,17 @@ impl<'a> Infer<'a> {
                 }
             }
             if let Some(dep) = self.module_of(&m.object) {
+                // A generic one has no key in the export list: which body a
+                // set of type arguments picked is what inference worked out,
+                // and it is read here for the reason the identifier form one
+                // page down reads it. Falling through to `rp_args` answered
+                // `F64` for a body settled on an `i64`, and `Ns.count(xs)`
+                // printed 1.5e-323, which is the bits of 3.
+                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())).cloned()
+                    && self.a.fns.contains_key(&key)
+                {
+                    return self.rp_named_call(&key, c);
+                }
                 let key = match dep {
                     Dep::File(f) => self.a.exports[f as usize].get(&prop).and_then(|e| e.func.clone()),
                     Dep::Wasm(w) => Some(crate::wasm::fn_key(w, &prop)),

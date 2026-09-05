@@ -386,7 +386,13 @@ impl<'a> Builder<'a> {
                 Ok(self.convert(RValue::Use(v), ty.clone(), Repr::F64, &ty, repr))
             }
             Expression::ArrowFunctionExpression(f) => {
-                self.lambda(f.node_id(), &f.params, LamBody::Arrow(f), f.span)
+                let body = match &f.body {
+                    ArrowFunctionBody::FunctionBody(b) => LamBody::Block(b),
+                    other => LamBody::Expr(
+                        other.as_expression().expect("an arrow body is a body or an expression"),
+                    ),
+                };
+                self.lambda(f.node_id(), &f.params, body, f.span)
             }
             Expression::FunctionExpression(f) => match &f.body {
                 Some(fb) => self.lambda(f.node_id(), &f.params, LamBody::Block(fb), f.span),

@@ -22,6 +22,11 @@ impl<'a> Infer<'a> {
             match top {
                 crate::loader::Top::Fn(f) => self.tc_function(f),
                 crate::loader::Top::Class(c, name) => self.tc_class(c, name),
+                // A generic arrow has no body to check here for the reason a
+                // generic function has none: each set of type arguments a call
+                // wrote is typed separately, from the queue `drain_instances`
+                // walks.
+                crate::loader::Top::Arrow(..) => {}
                 crate::loader::Top::Stmt(other) => self.tc_stmt(other),
             }
         }
@@ -390,7 +395,7 @@ impl<'a> Infer<'a> {
             return;
         }
         let sig = self.a.fns[&name].clone();
-        self.tc_body_of(f, &name, &sig);
+        self.tc_body_of(GenericSyntax::Fn(f), &name, &sig);
     }
 
     /// One function body, against the signature it is being compiled for.
@@ -399,31 +404,43 @@ impl<'a> Infer<'a> {
     /// the declaration does not: two of them are the same syntax and two
     /// different sets of types, so what the body is checked against comes from
     /// the caller.
-    pub(super) fn tc_body_of(&mut self, f: &'a Function<'a>, name: &str, sig: &FnSig) {
+    pub(super) fn tc_body_of(&mut self, f: GenericSyntax<'a>, name: &str, sig: &FnSig) {
         let name = name.to_string();
         let sig = sig.clone();
         // A body knows nothing about the paths another body narrowed, and a
         // block no longer unwinds what it proved, so this is where the slate
         // is cleared.
         let outer = std::mem::take(&mut self.narrowed);
-        self.bind_params(&f.params, &sig.params);
+        self.bind_params(f.params(), &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name));
         let prev_yield = std::mem::replace(
             &mut self.yield_ty,
             sig.is_generator.then(|| sig.yields.clone()),
         );
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
-        if let Some(body) = &f.body {
-            self.tc_seq(&body.statements);
-            let answered = {
-                let ex = self.exhaustive_in(self.file);
-                always_returns(&body.statements, &ex)
-            };
-            if !voidable_ret(&sig.ret) && !answered {
-                self.err(f.span, "not all code paths return a value");
+        match f.body() {
+            Some(LamBody::Block(body)) => {
+                self.tc_seq(&body.statements);
+                let answered = {
+                    let ex = self.exhaustive_in(self.file);
+                    always_returns(&body.statements, &ex)
+                };
+                if !voidable_ret(&sig.ret) && !answered {
+                    self.err(f.span(), "not all code paths return a value");
+                }
             }
-        } else {
-            self.err(f.span, "function needs a body");
+            // A concise arrow answers with its expression, so there is no path
+            // that fails to return and the hint is the declared result.
+            Some(LamBody::Expr(e)) => {
+                let want = sig.ret.clone();
+                if want == Ty::Void {
+                    self.tc_expr(e, None);
+                } else {
+                    let got = self.tc_expr(e, Some(&want));
+                    self.check_assign(e.span(), &got, &want);
+                }
+            }
+            None => self.err(f.span(), "function needs a body"),
         }
         self.yield_ty = prev_yield;
         self.in_async = prev_async;

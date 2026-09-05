@@ -283,9 +283,9 @@ impl<'a> Builder<'a> {
                 }
                 let Some(sig) = me.fn_sig(id.name.as_str()).cloned() else { continue };
                 let Some(fbody) = &f.body else { continue };
-                out.push(me.build_one(&sig, &f.params, fbody, f.span)?);
+                out.push(me.build_one(&sig, &f.params, LamBody::Block(fbody), f.span)?);
                 if me.a.out_bodies.contains(&sig.ll_name) {
-                    out.push(me.build_one_out(&sig, &f.params, fbody, f.span)?);
+                    out.push(me.build_one_out(&sig, &f.params, LamBody::Block(fbody), f.span)?);
                 }
             }
             Ok(out)
@@ -497,7 +497,7 @@ impl<'a> Builder<'a> {
             self.scope = inst.scope;
             let found = self.generic_decl(inst.node);
             let built = match found {
-                Some(f) => f.body.as_ref().map(|b| self.build_one(&sig, &f.params, b, f.span)),
+                Some(g) => g.body().map(|b| self.build_one(&sig, g.params(), b, g.span())),
                 None => None,
             };
             self.file = save_file;
@@ -526,11 +526,16 @@ impl<'a> Builder<'a> {
     }
 
     /// The declaration a recorded instantiation names.
-    fn generic_decl(&self, node: NodeId) -> Option<&'a Function<'a>> {
+    fn generic_decl(&self, node: NodeId) -> Option<GenericSyntax<'a>> {
         let body = &self.graph.unit(self.file).program.body;
         let top = crate::loader::top_level(body);
         if let Some(f) = top.iter().filter_map(|t| t.as_fn()).find(|f| f.node_id() == node) {
-            return Some(f);
+            return Some(GenericSyntax::Fn(f));
+        }
+        if let Some((a, _)) =
+            top.iter().filter_map(|t| t.as_arrow()).find(|(a, _)| a.node_id() == node)
+        {
+            return Some(GenericSyntax::Arrow(a));
         }
         // A static method with type parameters of its own is a generic
         // function that happens to be written inside a class, so its body is
@@ -542,7 +547,7 @@ impl<'a> Builder<'a> {
                 ClassElement::MethodDefinition(m)
                     if m.r#static && m.value.node_id() == node =>
                 {
-                    Some(&*m.value)
+                    Some(GenericSyntax::Fn(&m.value))
                 }
                 _ => None,
             })
@@ -678,9 +683,9 @@ impl<'a> Builder<'a> {
                 let Some(sig) = self.a.static_method(&cname, &mname) else { continue };
                 // A static method has no receiver, so it is an ordinary
                 // function under a name only the class can reach.
-                out.push(self.build_one(&sig, &m.value.params, fbody, m.span)?);
+                out.push(self.build_one(&sig, &m.value.params, LamBody::Block(fbody), m.span)?);
                 if self.a.out_bodies.contains(&sig.ll_name) {
-                    out.push(self.build_one_out(&sig, &m.value.params, fbody, m.span)?);
+                    out.push(self.build_one_out(&sig, &m.value.params, LamBody::Block(fbody), m.span)?);
                 }
             }
 
@@ -1071,7 +1076,7 @@ impl<'a> Builder<'a> {
         &mut self,
         sig: &FnSig,
         params: &'a FormalParameters<'a>,
-        fbody: &'a FunctionBody<'a>,
+        fbody: LamBody<'a>,
         span: Span,
     ) -> R<Body> {
         self.build_one_maybe_out(sig, params, fbody, span, false)
@@ -1083,7 +1088,7 @@ impl<'a> Builder<'a> {
         &mut self,
         sig: &FnSig,
         params: &'a FormalParameters<'a>,
-        fbody: &'a FunctionBody<'a>,
+        fbody: LamBody<'a>,
         span: Span,
     ) -> R<Body> {
         self.build_one_maybe_out(sig, params, fbody, span, true)
@@ -1093,12 +1098,23 @@ impl<'a> Builder<'a> {
         &mut self,
         sig: &FnSig,
         params: &'a FormalParameters<'a>,
-        fbody: &'a FunctionBody<'a>,
+        fbody: LamBody<'a>,
         span: Span,
         out: bool,
     ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
         if sig.is_async || sig.is_generator {
+            // A state machine is built from a statement list, and a concise
+            // arrow has none. `async <A>(a: A) => e` is the only syntax that
+            // reaches here with one, and writing the body in braces is what
+            // the reader can do about it.
+            let LamBody::Block(fbody) = fbody else {
+                return err(
+                    self.file,
+                    span,
+                    "an `async` generic arrow needs a block body: write                      `async <A>(a: A) => { return e }`",
+                );
+            };
             return self.build_coroutine(sig, &name, params, fbody, span, None, None);
         }
         let optional = out && matches!(&sig.ret, Ty::Opt(..));
@@ -1150,6 +1166,32 @@ impl<'a> Builder<'a> {
         self.flush_param_cells();
         self.unpack_params()?;
         self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
+        // A concise arrow answers with its expression, so what would be the
+        // fall-off-the-end question below is a `return` here.
+        if let LamBody::Expr(e) = fbody {
+            if sig.ret == Ty::Void {
+                let (rv, ty, repr) = self.expr(e)?;
+                if crate::mir::rc_managed(&ty) {
+                    let o = self.into_temp(rv, ty, repr);
+                    self.emit(StmtKind::Eval(RValue::Use(o)));
+                } else {
+                    self.emit(StmtKind::Eval(rv));
+                }
+                self.terminate(Term::Return(None));
+            } else {
+                let (rv, t, r) = self.expr_as(e, &sig.ret.clone(), sig.ret_repr)?;
+                let o = self.materialise(rv, t, r);
+                self.terminate(Term::Return(Some(o)));
+            }
+            self.ret_slot = None;
+            self.ret_slot_optional = false;
+            let _ = span;
+            return Ok(std::mem::replace(
+                &mut self.body,
+                Body::new(String::new(), (Ty::Void, Repr::Int)),
+            ));
+        }
+        let LamBody::Block(fbody) = fbody else { unreachable!() };
         self.scoped(&fbody.statements)?;
         // Falling off the end is only legal when nothing was promised.
         if out && optional {

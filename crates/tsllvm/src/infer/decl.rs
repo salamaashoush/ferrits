@@ -782,6 +782,16 @@ impl<'a> Infer<'a> {
             Dep::File(f) => {
                 self.reached(f, prop, span);
                 let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
+                // A generic one has no signature until this call says what its
+                // type parameters are, exactly as it has none when the name is
+                // imported directly. Reaching it through a namespace is the
+                // idiom a library exporting one module per data structure
+                // writes, `import * as Array from "./Array.ts"` and then
+                // `Array.map(...)`, and it read as `is not a function` because
+                // this path knew only `func`.
+                if let Some(g) = e.generic_fn.clone() {
+                    return self.tc_generic_call(c, &g);
+                }
                 let Some(k) = &e.func else {
                     self.err(span, format!("`{prop}` is not a function"));
                     return Ty::Num;
@@ -5459,11 +5469,17 @@ impl<'a> Infer<'a> {
     /// `Ty::Void` for anything that is not a generator, which is what a
     /// signature carries when nothing yields: the field is read only where
     /// `is_generator` says to.
-    pub(super) fn yields_of(&mut self, declared: &Ty, f: &Function<'a>, span: Span) -> Ty {
-        if !f.generator {
+    pub(super) fn yields_of(
+        &mut self,
+        declared: &Ty,
+        generator: bool,
+        is_async: bool,
+        span: Span,
+    ) -> Ty {
+        if !generator {
             return Ty::Void;
         }
-        match (declared, f.r#async) {
+        match (declared, is_async) {
             (Ty::Gen(t), false) | (Ty::AsyncGen(t), true) => (**t).clone(),
             (_, false) => {
                 self.err(span, "a generator method needs a `Generator<T>` return type");
@@ -6010,7 +6026,7 @@ impl<'a> Infer<'a> {
                                     file: self.file,
                                     name: key,
                                     params: type_params_of(ps),
-                                    decl: f,
+                                    decl: crate::infer::GenericSyntax::Fn(f),
                                     body: None,
                                 },
                             );
@@ -6034,7 +6050,7 @@ impl<'a> Infer<'a> {
                         // the representation fixpoint reach it.
                         let key = format!("{name}.static.{mname}");
                         static_methods.insert(mname.clone(), key.clone());
-                        let yields = self.yields_of(&ret, f, m.span);
+                        let yields = self.yields_of(&ret, f.generator, f.r#async, m.span);
                         let ret = if f.generator { Ty::Void } else { unwrap_async(ret, f.r#async) };
                         self.a.fns.insert(
                             key.clone(),
@@ -6130,7 +6146,7 @@ impl<'a> Infer<'a> {
                                     continue;
                                 };
                                 let declared = ret_ann.unwrap_or(Ty::Void);
-                                let yields = self.yields_of(&declared, f, m.span);
+                                let yields = self.yields_of(&declared, f.generator, f.r#async, m.span);
                                 // The body returns `T`; callers see
                                 // `Promise<T>`, exactly as for a function. A
                                 // generator's body returns nothing at all:
@@ -6906,6 +6922,28 @@ impl<'a> Infer<'a> {
 
     pub(super) fn collect_fns(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
+        // A `const` bound to a generic arrow is a declaration and not a value.
+        // The callee is syntax the compiler can compile again once a call says
+        // what the parameters are, which is the whole of what monomorphisation
+        // needs; the alternative is a slot with one entry, which is what
+        // `generics.md` erases a signature written as a type to and which
+        // answers `unknown` at every call.
+        for (a, local) in
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_arrow())
+        {
+            let Some(ps) = &a.type_parameters else { continue };
+            self.defer_to(local);
+            self.generic_fns[file].insert(
+                local.to_string(),
+                crate::infer::GenericFn {
+                    file: self.file,
+                    name: local.to_string(),
+                    params: type_params_of(ps),
+                    decl: crate::infer::GenericSyntax::Arrow(a),
+                    body: None,
+                },
+            );
+        }
         let fns: Vec<&'a Function<'a>> =
             crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()).collect();
         // A name with a body among these is an implementation, and any
@@ -7018,8 +7056,8 @@ impl<'a> Infer<'a> {
                         file: sig_file,
                         name: local,
                         params,
-                        decl: sig_decl,
-                        body,
+                        decl: crate::infer::GenericSyntax::Fn(sig_decl),
+                        body: body.map(|(f, d)| (f, crate::infer::GenericSyntax::Fn(d))),
                     },
                 );
                 continue;

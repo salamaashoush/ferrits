@@ -1858,6 +1858,15 @@ impl<'a> Builder<'a> {
                 return self.call_free(&sig, c, ty, repr);
             }
             Dep::File(f) => {
+                // A generic one has no name in the export list: what it is
+                // called is decided per set of type arguments, and which body
+                // this call reaches is what checking settled. Read here rather
+                // than worked out again, so the two cannot disagree.
+                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id()))
+                    && let Some(sig) = self.a.fns.get(key).cloned()
+                {
+                    return self.call_free(&sig, c, ty, repr);
+                }
                 let e = self.a.exports[f as usize].get(member).cloned().unwrap_or_default();
                 let Some(k) = e.func else {
                     return err(
