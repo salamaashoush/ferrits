@@ -597,6 +597,14 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     if surfaces.list || surfaces.duration {
         want("genderList.res");
     }
+    // What `Intl.Locale` reads, which is about tags rather than about any
+    // locale's own bundle: the likely-subtag table is `maximize` and
+    // `minimize`, and without it both answer the tag they were given.
+    if surfaces.locale {
+        want("likelySubtags.res");
+        want("keyTypeData.res");
+        want("metadata.res");
+    }
     // Which directories the surfaces reach into. A locale's own bundle is
     // always one of them; the rest are packages ICU keeps apart, and each is
     // here only because a surface named it.
@@ -761,6 +769,10 @@ pub struct Surfaces {
     /// its ten units is a measure the `unit/` tree names, and what joins them
     /// is the unit list format the `list` surface reads.
     pub duration: bool,
+    /// `Intl.Locale`, which formats nothing and so reads no locale's bundle at
+    /// all: what it needs is the supplemental data CLDR keeps about tags
+    /// themselves, which `maximize` and `minimize` are.
+    pub locale: bool,
     /// `supportedLocalesOf`, which is the one member whose answer is about the
     /// package rather than about a formatter: it reports whether ICU carries a
     /// locale's own data, so a slice narrower than every locale would answer
@@ -781,6 +793,7 @@ impl Surfaces {
             datetime: has("@ts_intl_datetime") || has("@ts_elem_date_time_format"),
             segmenter: has("@ts_intl_segment") || has("@ts_elem_segment"),
             duration: has("@ts_intl_duration") || has("@ts_elem_duration_format"),
+            locale: has("@ts_intl_locale_") || has("@ts_elem_locale"),
             // `supportedValuesOf` is the same question one rung up: it
             // enumerates what the package has rather than what a formatter
             // does, so a program that writes it carries the whole of it.
@@ -801,6 +814,7 @@ impl Surfaces {
             || self.datetime
             || self.segmenter
             || self.duration
+            || self.locale
     }
 }
 

@@ -1486,6 +1486,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::NumberFormat
         | Ty::ListFormat
         | Ty::DurationFormat
+        | Ty::Locale
         | Ty::PluralRules
         | Ty::Collator
         | Ty::RelativeFormat

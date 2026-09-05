@@ -147,6 +147,17 @@ pub(super) static MEMBERS: &[Rt] = &[
           "double", "double", "double", "ptr"],
         Flag::NONE,
     ),
+    // `Intl.Locale`, which opens nothing: every member is a question
+    // `uloc_*` answers about one identifier, and the identifier is the state.
+    rt("ts_intl_locale_new", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_intl_locale_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_locale_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_locale_string", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_locale_base", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_locale_part", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_intl_locale_keyword", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_intl_locale_numeric", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_intl_locale_grow", "ptr", &["ptr", "double"], Flag::NONE),
     rt("ts_intl_duration_locale", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_duration_numbering", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_reltime_new", "ptr", &["ptr", "double", "double"], Flag::NONE),

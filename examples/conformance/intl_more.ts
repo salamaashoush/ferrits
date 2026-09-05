@@ -120,3 +120,33 @@ console.log("dur ro", JSON.stringify(new Intl.DurationFormat("en-US").resolvedOp
 console.log("dur ro", JSON.stringify(new Intl.DurationFormat("de-DE", { style: "digital" }).resolvedOptions()));
 console.log("dur ro", JSON.stringify(new Intl.DurationFormat("en-US-u-nu-arab", { hours: "2-digit", minutes: "2-digit" }).resolvedOptions()));
 console.log("dur ls", Intl.DurationFormat.supportedLocalesOf(["de-DE", "zz"]).join(","));
+
+// `Intl.Locale`, which is a tag rather than a formatter: every member is a
+// question `uloc_*` answers about one identifier, and the identifier is the
+// whole of the state. It is the one surface here that opens nothing.
+//
+// Which key an identifier carries is a question of data rather than of
+// spelling: `keyTypeData.res` is what turns a tag's `-u-co-` into
+// `@collation=`, and without it in the slice the same tag reads back `@co=`
+// and every keyword answered `undefined`.
+for (const t of ["en-US", "zh-Hans-CN-u-ca-chinese-nu-hanidec", "de-DE-u-co-phonebk-kn-true-kf-upper", "ar-EG", "sr-Latn-RS", "en", "th-TH-u-ca-buddhist-hc-h23", "und", "nb-NO"]) {
+  const x = new Intl.Locale(t);
+  console.log("loc   ", JSON.stringify({
+    baseName: x.baseName, language: x.language, script: x.script, region: x.region,
+    calendar: x.calendar, collation: x.collation, hourCycle: x.hourCycle,
+    caseFirst: x.caseFirst, numeric: x.numeric, numberingSystem: x.numberingSystem,
+    toString: x.toString(), maximize: x.maximize().toString(),
+    minimize: x.minimize().toString(),
+  }));
+}
+// The options, which are folded onto the identifier rather than kept beside
+// it: two of them reach it here and nowhere else, a collator opening its own
+// collation and a styled date pattern being read before its hour cycle.
+{
+  const x = new Intl.Locale("de", {
+    calendar: "buddhist", numberingSystem: "arab", numeric: true,
+    caseFirst: "upper", collation: "phonebk", hourCycle: "h23",
+  });
+  console.log("locopt", x.toString(), x.calendar, x.numberingSystem, x.numeric,
+    x.caseFirst, x.collation, x.hourCycle);
+}

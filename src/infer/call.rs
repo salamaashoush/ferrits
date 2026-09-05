@@ -2937,6 +2937,7 @@ impl<'a> Infer<'a> {
         for (name, ty) in [
             ("Intl.Collator", Ty::Collator),
             ("Intl.DurationFormat", Ty::DurationFormat),
+            ("Intl.Locale", Ty::Locale),
             ("Intl.RelativeTimeFormat", Ty::RelativeFormat),
             ("Intl.DisplayNames", Ty::DisplayNames),
             ("Intl.DateTimeFormat", Ty::DateTimeFormat),
@@ -6021,6 +6022,7 @@ fn stream_not_built(name: &str) -> Option<&'static str> {
 /// not, so neither name stands for one type.
 pub(super) fn intl_type(name: &str) -> Option<Ty> {
     Some(match name {
+        "Locale" => Ty::Locale,
         "NumberFormat" => Ty::NumberFormat,
         "DateTimeFormat" => Ty::DateTimeFormat,
         "Collator" => Ty::Collator,
@@ -6046,17 +6048,12 @@ pub(super) fn no_such_intl_type(name: &str) -> String {
 
 /// What a `new` on a dotted name nothing resolves is told.
 ///
-/// Two of them are ECMA-402's own and are named rather than unknown, which is
-/// the difference between a gap and a typo. The rest take the phrasing the
-/// builder already uses, this being the same answer given one pass earlier.
+/// The builder's own phrasing, said one pass earlier: this is reached where
+/// the name is neither a surface the table holds nor a module anything
+/// imported, and the builder is only reached where the typecheck found nothing
+/// else to say.
 pub(super) fn no_such_class(dotted: &str) -> String {
-    match dotted {
-        "Intl.Locale" => {
-            "`Intl.Locale` is not built yet; every surface here takes its tag as a string"
-        }
-        _ => return format!("unknown class `{dotted}`"),
-    }
-    .to_string()
+    format!("unknown class `{dotted}`")
 }
 
 /// An expression with its parentheses taken off.

@@ -218,6 +218,7 @@ enum {
   TS_OBJ_SEGMENTS = 0x94,
   TS_OBJ_PAR_SCOPE = 0x95,
   TS_OBJ_DURATION_FORMAT = 0x96,
+  TS_OBJ_LOCALE = 0x97,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

@@ -1006,6 +1006,11 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_intl_list_new", args, Ty::ListFormat, Repr::F64);
             return Ok((rv, Ty::ListFormat, Repr::F64));
         }
+        if cname == "Intl.Locale" {
+            let args = crate::build::lower::intl::locale_args(self, n)?;
+            let rv = self.rt_call("ts_intl_locale_new", args, Ty::Locale, Repr::F64);
+            return Ok((rv, Ty::Locale, Repr::F64));
+        }
         if cname == "Intl.DurationFormat" {
             let args = crate::build::lower::intl::duration_args(self, n)?;
             let rv = self.rt_call("ts_intl_duration_new", args, Ty::DurationFormat, Repr::F64);

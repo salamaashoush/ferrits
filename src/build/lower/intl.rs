@@ -1860,3 +1860,49 @@ pub fn duration_parts<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
     let rv = b.rt_call("ts_intl_duration_parts", args, out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
+
+/// The six keywords `new Intl.Locale(tag, options)` may set, under ICU's own
+/// legacy names: what the runtime holds is one identifier and
+/// `uloc_forLanguageTag` writes a tag's extensions with those keys, so an
+/// option folded onto it has to use the same ones or the two would not meet.
+const LOCALE_KEYS: &[(&str, &str)] = &[
+    ("calendar", "calendar"),
+    ("collation", "collation"),
+    ("hourCycle", "hours"),
+    ("caseFirst", "colcasefirst"),
+    ("numberingSystem", "numbers"),
+    ("numeric", "colnumeric"),
+];
+
+/// `new Intl.Locale(locales, options)`, as the tag and the keywords it carries.
+pub fn locale_args<'a>(b: &mut Builder<'a>, n: &'a NewExpression<'a>) -> R<Vec<Operand>> {
+    let tag = locale_operand(b, n.arguments.first())?;
+    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+    let mut keywords: Vec<String> = Vec::new();
+    for (name, key) in LOCALE_KEYS {
+        // `numeric` is the one written as a boolean, which ICU takes as the
+        // word rather than the value.
+        if *name == "numeric" {
+            match property(opts, name) {
+                None => {}
+                Some(Expression::BooleanLiteral(v)) => {
+                    keywords.push(format!("{key}={}", if v.value { "yes" } else { "no" }));
+                }
+                Some(_) => {
+                    return err(
+                        b.file,
+                        n.span,
+                        "`numeric` has to be written out as `true` or `false` at the call here",
+                    );
+                }
+            }
+            continue;
+        }
+        if let Some(v) = written(b, opts, name, n.span)? {
+            keywords.push(format!("{key}={v}"));
+        }
+    }
+    let text = keywords.join(";");
+    let at = b.intern(&text);
+    Ok(vec![tag, Operand::Const(Const::Str(at))])
+}

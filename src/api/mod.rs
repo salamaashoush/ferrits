@@ -577,6 +577,7 @@ macro_rules! t {
     ($r:expr, Url) => { Ty::Url };
     ($r:expr, NumberFormat) => { Ty::NumberFormat };
     ($r:expr, ListFormat) => { Ty::ListFormat };
+    ($r:expr, Locale) => { Ty::Locale };
     ($r:expr, Collator) => { Ty::Collator };
     ($r:expr, RelativeFormat) => { Ty::RelativeFormat };
     ($r:expr, DisplayNames) => { Ty::DisplayNames };

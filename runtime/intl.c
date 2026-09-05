@@ -4697,3 +4697,181 @@ TsArray *ts_intl_duration_parts(TsDurationFormat *f, double v0, double v1, doubl
   tsi_spans_close(&spans);
   return out;
 }
+
+// -------------------------------------------------------------------- locale
+//
+// `Intl.Locale`, which is a tag rather than a formatter: every member of it is
+// a question `uloc_*` answers about the identifier, and the only state is the
+// identifier itself. It is the one surface here that opens nothing.
+
+struct TsLocale {
+  int32_t rc;
+  int32_t kind;
+  /// ICU's own spelling, which is what every `uloc_` call takes.
+  char id[ULOC_FULLNAME_CAPACITY * 2];
+};
+
+void ts_intl_locale_dup(void *v) {
+  TsLocale *l = v;
+  if (!l || l->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (l->rc < 0) rc_fail("dup of a Locale whose count is already negative", l);
+  if (l->kind != TS_OBJ_LOCALE)
+    rc_fail("dup of a Locale with a corrupt kind, probably already freed", l);
+#endif
+  l->rc++;
+}
+
+void ts_intl_locale_drop(void *v) {
+  TsLocale *l = v;
+  if (!l || l->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (l->rc < 0) rc_fail("drop of a Locale whose count is already negative", l);
+  if (l->kind != TS_OBJ_LOCALE)
+    rc_fail("drop of a Locale with a corrupt kind, probably already freed", l);
+#endif
+  if (--l->rc > 0) return;
+  ts_free(l, (int64_t)sizeof(TsLocale));
+}
+
+TS_ELEM_OPS(ts_elem_locale, void, ts_intl_locale_dup, ts_intl_locale_drop);
+
+static TsLocale *tsi_locale_hold(const char *id) {
+  TsLocale *l = ts_alloc((int64_t)sizeof(TsLocale));
+  memset(l, 0, sizeof *l);
+  l->rc = 1;
+  l->kind = TS_OBJ_LOCALE;
+  snprintf(l->id, sizeof l->id, "%s", id);
+  return l;
+}
+
+/// `new Intl.Locale(tag, options)`, where the options set a keyword each.
+///
+/// The tag is held as ICU spells it and every member reads it back, so the
+/// options are folded into the identifier here rather than kept beside it:
+/// `new Intl.Locale("de", { calendar: "buddhist" })` is `de@calendar=buddhist`
+/// and answers `buddhist` from the same call every other tag does.
+TsLocale *ts_intl_locale_new(TsString *tag, TsString *keywords) {
+  tsi_check_tag(tag);
+  char id[ULOC_FULLNAME_CAPACITY * 2];
+  UErrorCode err = U_ZERO_ERROR;
+  // An empty identifier is not a failure: `und` is the root locale and ICU
+  // spells it with nothing at all, which every `uloc_` call takes.
+  uloc_forLanguageTag(tsi_cstr(tag), id, sizeof id, NULL, &err);
+  if (U_FAILURE(err)) {
+    tsi_throw_named("RangeError", "Incorrect locale information provided");
+  }
+  // Set here rather than through `tsi_apply_keywords`, which is the
+  // formatters' own and drops two of these on purpose: the hour cycle is
+  // applied after a styled pattern has been read without it, and a collation
+  // reaches a collator through `ucol_open` rather than through the tag. A
+  // locale carries every keyword it was given, those two included.
+  if (keywords && ts_str_bytes(keywords) > 0) {
+    char text[256];
+    snprintf(text, sizeof text, "%s", tsi_cstr(keywords));
+    char *at = text;
+    while (at && *at) {
+      char *end = strchr(at, ';');
+      if (end) *end = 0;
+      char *eq = strchr(at, '=');
+      if (eq) {
+        *eq = 0;
+        UErrorCode one = U_ZERO_ERROR;
+        uloc_setKeywordValue(at, eq + 1, id, sizeof id, &one);
+      }
+      at = end ? end + 1 : NULL;
+    }
+  }
+  return tsi_locale_hold(id);
+}
+
+/// The identifier as BCP-47 spells it, which is what `toString` answers.
+///
+/// Named apart from `tsi_locale_tag`, which is the same question about a
+/// `TsiLocale` a formatter resolved rather than about a raw identifier.
+static TsString *tsi_bcp47_of(const char *id) {
+  char tag[ULOC_FULLNAME_CAPACITY * 2];
+  UErrorCode err = U_ZERO_ERROR;
+  uloc_toLanguageTag(id, tag, sizeof tag, true, &err);
+  if (U_FAILURE(err)) return ts_str_new_lit("und");
+  return ts_str_new_lit(tag);
+}
+
+TsString *ts_intl_locale_string(TsLocale *l) {
+  return tsi_bcp47_of(l->id);
+}
+
+/// The tag with its extensions taken off, which is what `baseName` is.
+TsString *ts_intl_locale_base(TsLocale *l) {
+  char base[ULOC_FULLNAME_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  uloc_getBaseName(l->id, base, sizeof base, &err);
+  if (U_FAILURE(err)) return ts_str_new_lit("und");
+  return tsi_bcp47_of(base);
+}
+
+/// One of the three subtags a name is made of, or nothing where the tag has
+/// none: `new Intl.Locale("en").region` is `undefined` and not the empty
+/// string, which is what the absent pointer says here.
+TsString *ts_intl_locale_part(TsLocale *l, double which) {
+  char out[ULOC_FULLNAME_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t n = 0;
+  switch ((int)which) {
+    case 0: n = uloc_getLanguage(l->id, out, sizeof out, &err); break;
+    case 1: n = uloc_getScript(l->id, out, sizeof out, &err); break;
+    default: n = uloc_getCountry(l->id, out, sizeof out, &err); break;
+  }
+  if (U_FAILURE(err)) return NULL;
+  // The root locale is the empty identifier and its language is `und`, which
+  // is the name BCP-47 gives it. A script or a region the tag does not carry
+  // is absent rather than empty, which is `undefined` there.
+  if (n <= 0) return (int)which == 0 ? ts_str_new_lit("und") : NULL;
+  return ts_str_new_lit(out);
+}
+
+/// A keyword the tag carries, under the BCP-47 name for its value rather than
+/// ICU's: `calendar=gregorian` is `gregory` and `collation=phonebook` is
+/// `phonebk`, which is the same pair `timezoneTypes.res` holds either way of.
+TsString *ts_intl_locale_keyword(TsLocale *l, TsString *key) {
+  char value[ULOC_KEYWORDS_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t n = uloc_getKeywordValue(l->id, tsi_cstr(key), value, sizeof value, &err);
+  if (U_FAILURE(err) || n <= 0) return NULL;
+  const char *bcp = uloc_toUnicodeLocaleType(tsi_cstr(key), value);
+  return ts_str_new_lit(bcp ? bcp : value);
+}
+
+/// `numeric`, which is the one keyword ECMA-402 reports as a boolean.
+int32_t ts_intl_locale_numeric(TsLocale *l) {
+  // An absent keyword and one written with no value both answer nothing from
+  // `uloc_getKeywordValue`, and they are not the same: `-u-kn` is true and no
+  // `kn` at all is false. So the keywords are enumerated to tell them apart.
+  UErrorCode err = U_ZERO_ERROR;
+  UEnumeration *keys = uloc_openKeywords(l->id, &err);
+  int found = 0;
+  const char *key;
+  while (keys && (key = uenum_next(keys, NULL, &err)) != NULL && U_SUCCESS(err)) {
+    if (strcmp(key, "colnumeric") == 0) found = 1;
+  }
+  if (keys) uenum_close(keys);
+  if (!found) return 0;
+  char value[ULOC_KEYWORDS_CAPACITY];
+  err = U_ZERO_ERROR;
+  int32_t n = uloc_getKeywordValue(l->id, "colnumeric", value, sizeof value, &err);
+  if (U_FAILURE(err)) return 0;
+  return n == 0 || strcmp(value, "yes") == 0 || strcmp(value, "true") == 0;
+}
+
+/// The tag with every subtag CLDR can infer filled in, and the reverse.
+TsLocale *ts_intl_locale_grow(TsLocale *l, double smaller) {
+  char out[ULOC_FULLNAME_CAPACITY * 2];
+  UErrorCode err = U_ZERO_ERROR;
+  if ((int)smaller) {
+    uloc_minimizeSubtags(l->id, out, sizeof out, &err);
+  } else {
+    uloc_addLikelySubtags(l->id, out, sizeof out, &err);
+  }
+  if (U_FAILURE(err)) return tsi_locale_hold(l->id);
+  return tsi_locale_hold(out);
+}

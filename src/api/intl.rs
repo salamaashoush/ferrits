@@ -262,6 +262,57 @@ members! {
             Lower::Custom(crate::build::lower::intl::resolved_options);
     }
 
+    // `Intl.Locale`, which is a tag rather than a formatter: every member is a
+    // question `uloc_*` answers about one identifier, and the identifier is
+    // the whole of the state. It is the one surface here that opens nothing.
+    "Intl.Locale.prototype" {
+        // The tag as BCP-47 spells it, which is the canonical order and the
+        // canonical spelling: `de-DE-u-co-phonebk-kn-true-kf-upper` answers
+        // `de-DE-u-co-phonebk-kf-upper-kn`.
+        fn toString() -> Str = Lower::Rt("ts_intl_locale_string", &[Recv]);
+        // The same with the extensions taken off.
+        prop baseName() -> Str = Lower::Rt("ts_intl_locale_base", &[Recv]);
+        // The three subtags a name is made of. A tag that has none answers
+        // `undefined` rather than an empty string, which is what node's
+        // `new Intl.Locale("en").region` is.
+        prop language() -> Str = Lower::Rt("ts_intl_locale_part", &[Recv, Const(Lit::F64(0.0))]);
+        prop script() -> (Opt<Str>) =
+            Lower::Rt("ts_intl_locale_part", &[Recv, Const(Lit::F64(1.0))]);
+        prop region() -> (Opt<Str>) =
+            Lower::Rt("ts_intl_locale_part", &[Recv, Const(Lit::F64(2.0))]);
+        // The keywords, under BCP-47's name for the value rather than ICU's:
+        // `calendar=gregorian` is `gregory` and `collation=phonebook` is
+        // `phonebk`.
+        prop calendar() -> (Opt<Str>) =
+            Lower::Rt("ts_intl_locale_keyword", &[Recv, Const(Lit::Str("calendar"))]);
+        prop collation() -> (Opt<Str>) =
+            Lower::Rt("ts_intl_locale_keyword", &[Recv, Const(Lit::Str("collation"))]);
+        prop hourCycle() -> (Opt<Str>) =
+            Lower::Rt("ts_intl_locale_keyword", &[Recv, Const(Lit::Str("hours"))]);
+        prop caseFirst() -> (Opt<Str>) =
+            Lower::Rt("ts_intl_locale_keyword", &[Recv, Const(Lit::Str("colcasefirst"))]);
+        prop numberingSystem() -> (Opt<Str>) =
+            Lower::Rt("ts_intl_locale_keyword", &[Recv, Const(Lit::Str("numbers"))]);
+        // The one keyword ECMA-402 reports as a boolean rather than as its
+        // text.
+        prop numeric() -> Bool = Lower::Rt("ts_intl_locale_numeric", &[Recv]);
+        // Every subtag CLDR can infer filled in, and the reverse.
+        fn maximize() -> Locale = Lower::Rt("ts_intl_locale_grow", &[Recv, Const(Lit::F64(0.0))]);
+        fn minimize() -> Locale = Lower::Rt("ts_intl_locale_grow", &[Recv, Const(Lit::F64(1.0))]);
+        // The seven that answer about what the locale *has* rather than what
+        // it says. Each is a different enumeration and three of them are not
+        // keyword lists at all: the zones are the region's, the text info is
+        // the script's direction and the week info is three numbers out of the
+        // supplemental data. Declared so the gap is a sentence naming it.
+        fn getCalendars() -> [Str] = Lower::Todo;
+        fn getCollations() -> [Str] = Lower::Todo;
+        fn getHourCycles() -> [Str] = Lower::Todo;
+        fn getNumberingSystems() -> [Str] = Lower::Todo;
+        fn getTimeZones() -> _ = Lower::Todo;
+        fn getTextInfo() -> _ = Lower::Todo;
+        fn getWeekInfo() -> _ = Lower::Todo;
+    }
+
     "Intl.RelativeTimeFormat" {
         opt1 supportedLocalesOf(_, _) -> [Str] =
             Lower::Custom(crate::build::lower::intl::relative_supported_locales);

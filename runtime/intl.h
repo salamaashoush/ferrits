@@ -14,6 +14,7 @@ typedef struct TsDateTimeFormat TsDateTimeFormat;
 typedef struct TsSegmenter TsSegmenter;
 typedef struct TsSegments TsSegments;
 typedef struct TsDurationFormat TsDurationFormat;
+typedef struct TsLocale TsLocale;
 
 void ts_intl_number_dup(void *f);
 void ts_intl_number_drop(void *f);
@@ -45,5 +46,8 @@ extern const TsElemOps ts_elem_segments;
 void ts_intl_duration_dup(void *f);
 void ts_intl_duration_drop(void *f);
 extern const TsElemOps ts_elem_duration_format;
+void ts_intl_locale_dup(void *f);
+void ts_intl_locale_drop(void *f);
+extern const TsElemOps ts_elem_locale;
 
 #endif
