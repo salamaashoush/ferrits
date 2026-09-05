@@ -72,6 +72,33 @@ void *ts_current_exc(void) { return tsi_exc; }
 // on its own would otherwise need the same boxing at every site that raises
 // one. The reference `ts_throw` handed over is the reference the tagged word
 // carries, so the release pass drops it exactly once whichever shape it took.
+// The same, for a handler the compiler reached by a jump rather than by the
+// unwinder.
+//
+// A `throw` whose handler is in the same frame stores the value and its
+// element operations and branches, and both are constants at the store. While
+// the two were plain globals LLVM forwarded them into the read below and
+// folded the switch and the described box under it away; it will not forward
+// through a thread-local, and `tsi_exc` had to become one the moment two
+// threads could raise at once.
+//
+// So the emitter passes them instead. What is inlined at the jump is this,
+// with `ops` a constant, and the switch folds again for the same reason it
+// used to. `benchmarks/micro/throws.ts` is what measures it.
+void *ts_exc_unknown_of(void *v, const TsElemOps *ops) {
+  if (!v) return NULL;
+  int slot;
+  switch (ops ? ops->any : TSI_ANY_NONE) {
+    case TSI_ANY_UNKNOWN: return v;
+    case TSI_ANY_STR: slot = TSI_UNK_STR; break;
+    case TSI_ANY_BOOL: slot = TSI_UNK_BOOL; break;
+    case TSI_ANY_ARR: slot = TSI_UNK_ARR; break;
+    case TSI_ANY_REC: slot = TSI_UNK_REC; break;
+    default: return tsi_unknown_desc(v, ops ? ops->desc : -1);
+  }
+  return tsi_unknown(v, slot);
+}
+
 void *ts_current_exc_unknown(void) {
   void *v = tsi_exc;
   if (!v) return NULL;

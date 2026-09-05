@@ -877,6 +877,32 @@ pub enum StmtKind {
     StorageDead(LocalId),
 }
 
+/// The blocks a direct `throw` writes out rather than jumping to.
+///
+/// The pad itself, and then the empty blocks it jumps through, up to and
+/// including the first one that does anything. That last one is the handler,
+/// and it is the one that has to be written out: it reads the current
+/// exception, and the point of the copy is that the value and the operations
+/// the throw just stored are constants where it stands.
+///
+/// It stops there rather than following further, which bounds the copy to one
+/// block per throw site however long the `catch` body is: everything after it
+/// is shared, both ways in branching to the same place.
+pub fn fast_chain(b: &Body, pad: BlockId) -> Vec<BlockId> {
+    let mut chain = vec![pad];
+    let mut cur = pad;
+    while b.blocks[cur as usize].stmts.is_empty() {
+        match &b.blocks[cur as usize].term {
+            Term::Goto(next) if !chain.contains(next) => {
+                chain.push(*next);
+                cur = *next;
+            }
+            _ => break,
+        }
+    }
+    chain
+}
+
 /// Somewhere a value can be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {

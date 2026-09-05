@@ -9,6 +9,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A store through an index that is not a whole number, which JavaScript
     // answers with a string-keyed property and this compiler does not have.
     rt("ts_frac_index", "void", &["double"], f3(Flag::NOUNWIND, Flag::NORETURN, Flag::COLD)),
+    // The exception a handler reached by a jump rather than by the unwinder is
+    // holding, with the two the emitter knows passed in rather than read back
+    // out of the thread-local pair it just stored them in.
+    rt("ts_exc_unknown_of", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_str_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_dup", "void", &["ptr"], Flag::NOUNWIND),

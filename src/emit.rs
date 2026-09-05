@@ -203,6 +203,14 @@ pub struct Emitter<'a> {
     /// Whether anything in the module threw that way, which is what the two
     /// `external global` lines wait on.
     direct_throw_used: bool,
+    /// The exception a handler being inlined at a `throw` is holding: the
+    /// value and its element operations, as the emitter wrote them at the
+    /// store one instruction earlier.
+    ///
+    /// While it is set, a read of the current exception is answered from these
+    /// rather than from the thread-local pair. That is the whole of the fold:
+    /// the operations are a constant here and are not there.
+    exc_known: Option<(String, String)>,
     /// The bodies an exception can leave, which are the ones that must not
     /// claim `nounwind`.
     unwinding: HashSet<String>,
@@ -262,6 +270,7 @@ impl<'a> Emitter<'a> {
             has_pads: false,
             fast_pads: std::collections::BTreeSet::new(),
             direct_throw_used: false,
+            exc_known: None,
             personality_used: false,
             unwinding: HashSet::default(),
             unwind_attr_used: false,
@@ -1081,12 +1090,13 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let _ = writeln!(self.body, "{}:", label(id));
+            let fast = pads.contains(&id) && self.fast_pads.contains(&id);
             if pads.contains(&id) {
                 self.landing_pad(b, id);
                 // The half a direct throw jumps to. Everything above it is
                 // about the unwinder's exception object and has no meaning for
                 // a throw that never made one.
-                if self.fast_pads.contains(&id) {
+                if fast {
                     self.line(format!("br label %{}.body", label(id)));
                     let _ = writeln!(self.body, "{}.body:", label(id));
                 }
@@ -1095,6 +1105,7 @@ impl<'a> Emitter<'a> {
                 self.stmt(b, &s.kind);
             }
             self.terminator(b, &blk.term);
+            let _ = fast;
         }
         for a in std::mem::take(&mut self.frame_allocas) {
             let _ = writeln!(entry, "  {a}");
@@ -6067,6 +6078,22 @@ impl<'a> Emitter<'a> {
     ) -> (String, String) {
         match func {
             Callee::Runtime(name) => {
+                // The one substitution the emitter makes: a handler written
+                // out at a `throw` knows what was thrown, so it is handed the
+                // value and its operations rather than reading back the pair
+                // it just stored. `ts_exc_unknown_of` is the same walk with
+                // both passed in, and its switch folds because the operations
+                // are a constant here.
+                if let (Some((v, ops)), "ts_current_exc_unknown") = (&self.exc_known, *name) {
+                    let (v, ops) = (v.clone(), ops.clone());
+                    self.rt_used("ts_exc_unknown_of");
+                    let t = self.t();
+                    self.call_line(
+                        &format!("{t} = "),
+                        &format!("ptr @ts_exc_unknown_of(ptr {v}, ptr {ops})"),
+                    );
+                    return (t, "ptr".into());
+                }
                 let Some(sig) = rt::find(name) else {
                     panic!("internal: no runtime helper named `{name}`")
                 };
@@ -6538,6 +6565,34 @@ impl<'a> Emitter<'a> {
                     self.direct_throw_used = true;
                     self.line(format!("store ptr {v}, ptr @tsi_exc"));
                     self.line(format!("store ptr {ops}, ptr @tsi_exc_ops"));
+                    // The handler written out here rather than jumped to, with
+                    // the value and its operations in hand.
+                    //
+                    // Both are constants at this point and neither is once the
+                    // handler is a block two edges reach: LLVM will not
+                    // forward a store through a thread-local, and it merged a
+                    // duplicate that only differed by which edge reached it
+                    // straight back. So the copy has to *differ*, and what
+                    // makes it differ is `ts_exc_unknown_of`: the same walk
+                    // with the pair passed in, whose switch folds because the
+                    // operations are a constant argument.
+                    //
+                    // Nothing nested: a `throw` inside the handler takes the
+                    // shared edge, which bounds this to one copy per site.
+                    if self.exc_known.is_none() {
+                        let chain = crate::mir::fast_chain(b, u);
+                        self.exc_known = Some((v, ops));
+                        for c in &chain {
+                            for st in &b.blocks[*c as usize].stmts {
+                                self.stmt(b, &st.kind);
+                            }
+                        }
+                        let last = *chain.last().expect("a chain holds the pad at least");
+                        let term = &b.blocks[last as usize].term;
+                        self.terminator(b, term);
+                        self.exc_known = None;
+                        return;
+                    }
                     self.line(format!("br label %{}.body", label(u)));
                     return;
                 }
