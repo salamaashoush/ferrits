@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use super::units::{
     BORINGSSL_ASM, BORINGSSL_UNITS, ICU_UNITS, RUNTIME_UNITS, VENDOR_CXX_UNITS, VENDOR_UNITS,
 };
-use crate::cache::{cache_root, lock_steal, sweep_stale, touch, Heartbeat, ARCHIVE_STALE};
+use crate::cache::{
+    bound_count, cache_root, lock_steal, sweep_stale, touch, Heartbeat, ARCHIVE_STALE, RUNTIME_TREES,
+};
 use crate::fail;
 
 /// `runtime/`, packed by `build.rs` and carried inside this binary.
@@ -36,12 +38,14 @@ fn unpack_runtime(dir: &Path, done: &Path) -> PathBuf {
     // have all of them writing the same 764 files over each other.
     let lock = dir.with_extension("lock");
     let _ = std::fs::create_dir_all(dir.parent().unwrap_or(dir));
-    // The key is the packed runtime's, so every edit to `runtime/` leaves a
-    // tree of its own behind: 453 of them at 26 MB was 12 GB. Swept here
-    // because this is the only path that adds one, and on the same age as the
-    // archives made from it, which is what keeps the two in step.
+    // The key is the packed runtime's, so every edit to `runtime/` or `lib/`
+    // leaves a tree of its own behind: 1,049 of them at 26 MB was 27 GB.
+    // Swept here because this is the only path that adds one, on the same
+    // age as the archives made from it and to a count as well, since age
+    // alone is what let it reach a thousand.
     if let Some(root) = dir.parent() {
         sweep_stale(root, ARCHIVE_STALE);
+        bound_count(root, RUNTIME_TREES);
     }
     let mut held = std::fs::create_dir(&lock).ok().map(|()| Heartbeat::start(&lock));
     if held.is_none() {

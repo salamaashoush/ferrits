@@ -43,7 +43,7 @@ pub fn cache_root() -> PathBuf {
 /// 77,284 abandoned directories in `/tmp`.
 pub fn scratch_dir() -> PathBuf {
     let root = cache_root().join("build");
-    sweep_stale(&root, std::time::Duration::from_secs(3600));
+    sweep_paced(&root, std::time::Duration::from_secs(3600));
     let dir = root.join(format!("{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -58,6 +58,14 @@ pub fn drop_scratch(dir: &Path) {
 
 /// How long a program object nobody has asked for is kept.
 pub const MODULE_STALE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How much the archives may hold between them, and how many unpacked
+/// runtime trees are kept.
+///
+/// Both are what a few worktrees at a few versions need with room to spare:
+/// a version is a dozen archives of 28 MB and one tree of 26.
+pub const ARCHIVE_BUDGET: u64 = 8 << 30;
+pub const RUNTIME_TREES: usize = 32;
 
 /// How long a runtime archive nobody has asked for is kept.
 ///
@@ -167,6 +175,116 @@ pub fn lock_steal(lock: &Path) -> Option<Heartbeat> {
     std::fs::create_dir(lock).ok().map(|()| Heartbeat::start(lock))
 }
 
+/// What the cache holds, by directory: the name, how many entries, and the
+/// bytes under them.
+///
+/// Every directory a build writes is named here, so `tsllvm clean` can say
+/// what it is removing and remove only what it made.
+pub fn contents() -> Vec<(&'static str, usize, u64)> {
+    const KINDS: &[&str] = &["archives", "objects", "runtime", "modules", "thinlto", "build", "run", "test"];
+    let root = cache_root();
+    KINDS
+        .iter()
+        .filter_map(|kind| {
+            let dir = root.join(kind);
+            let entries = std::fs::read_dir(&dir).ok()?.count();
+            Some((*kind, entries, size_of(&dir)))
+        })
+        .collect()
+}
+
+/// Removes everything `contents` names.
+pub fn clean() {
+    let root = cache_root();
+    for (kind, _, _) in contents() {
+        remove(&root.join(kind));
+    }
+}
+
+/// `sweep_stale`, at most once every ten minutes.
+///
+/// For the two directories every build walks past: a sweep is a `stat` per
+/// entry, and the module cache holds a thousand or two, which is a
+/// millisecond a build was paying to find nothing to do. A marker file's
+/// age says whether the last sweep is recent; a directory that does not
+/// exist yet is swept for free.
+pub fn sweep_paced(dir: &Path, age: std::time::Duration) {
+    let marker = dir.join(".swept");
+    let recent = std::fs::metadata(&marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|d| d < std::time::Duration::from_secs(600));
+    if recent {
+        return;
+    }
+    sweep_stale(dir, age);
+    let _ = std::fs::write(&marker, b"");
+}
+
+/// Everything under `dir` beyond the newest `keep` entries, removed.
+///
+/// For a directory whose entries are large and equal: the unpacked runtime
+/// is 26 MB a tree and every edit under `runtime/` or `lib/` makes another,
+/// and a thousand of them had been kept by age alone.
+pub fn bound_count(dir: &Path, keep: usize) {
+    let mut entries = aged(dir);
+    if entries.len() <= keep {
+        return;
+    }
+    entries.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+    for (p, _) in entries.drain(keep..) {
+        remove(&p);
+    }
+}
+
+/// Everything under `dir` past `budget` bytes, oldest out first, where an
+/// entry's size is what the files in it add up to.
+///
+/// For the archives: one per runtime version per flag set, 28 MB each, and
+/// the gate builds a dozen flag sets for every version it sees. Bounded by
+/// age alone and touched on every hit, they reached 11,493 entries and
+/// 284 GB in three days of three worktrees.
+pub fn bound_size(dir: &Path, budget: u64) {
+    let mut entries = aged(dir);
+    entries.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+    let mut held: u64 = 0;
+    for (p, _) in entries {
+        held = held.saturating_add(size_of(&p));
+        if held > budget {
+            remove(&p);
+        }
+    }
+}
+
+fn aged(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let t = e.metadata().and_then(|m| m.modified()).ok()?;
+            Some((e.path(), t))
+        })
+        .collect()
+}
+
+fn size_of(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    entries.flatten().map(|e| size_of(&e.path())).sum()
+}
+
+fn remove(path: &Path) {
+    if path.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Anything under `dir` older than `age`, removed.
 ///
 /// This is what collects a staging directory whose build lost the rename race
@@ -179,11 +297,7 @@ pub fn sweep_stale(dir: &Path, age: std::time::Duration) {
         let Ok(meta) = e.metadata() else { continue };
         let Ok(modified) = meta.modified() else { continue };
         if now.duration_since(modified).is_ok_and(|d| d > age) {
-            if meta.is_dir() {
-                let _ = std::fs::remove_dir_all(e.path());
-            } else {
-                let _ = std::fs::remove_file(e.path());
-            }
+            remove(&e.path());
         }
     }
 }

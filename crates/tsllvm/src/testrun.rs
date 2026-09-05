@@ -347,7 +347,7 @@ fn run_single(plan: &Plan) -> i32 {
     }
     let status = child.wait().ok().and_then(|s| s.code());
     if !times.is_empty() {
-        let _ = std::fs::write(timings_path(&plan.exe), times);
+        write_whole(&timings_path(&plan.exe), &times);
     }
     let Some(c) = counts else {
         // Nothing came back, so the run did not finish. Reported the way node
@@ -675,7 +675,18 @@ pub fn write_deps(exe: &Path, sources: &[(PathBuf, u64)]) {
         out.push_str(&p.to_string_lossy());
         out.push('\n');
     }
-    let _ = std::fs::write(deps_path(exe), out);
+    write_whole(&deps_path(exe), &out);
+}
+
+/// A file another `tsllvm test` may be reading as this one writes it: the
+/// timings decide where the next run's shards cut, and a reader that saw
+/// half of them cut in the wrong places. Written beside its name and renamed
+/// into place, so what a reader sees is the old file or the new one.
+fn write_whole(path: &Path, text: &str) {
+    let staged = path.with_extension(format!("{}.part", std::process::id()));
+    if std::fs::write(&staged, text).is_ok() && std::fs::rename(&staged, path).is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
 }
 
 /// What the watch compares between passes: every source the build reached and

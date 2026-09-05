@@ -6,7 +6,10 @@ use std::process::Command;
 
 use super::pack::{runtime_dir, vendor_include};
 use super::units::{runtime_units, Unit, ICU_DATA_UNIT};
-use crate::cache::{cache_root, lock_steal, sweep_stale, touch, Heartbeat, ARCHIVE_STALE, MODULE_STALE};
+use crate::cache::{
+    bound_size, cache_root, lock_steal, sweep_paced, sweep_stale, touch, Heartbeat, ARCHIVE_BUDGET,
+    ARCHIVE_STALE, MODULE_STALE,
+};
 use crate::fail;
 use crate::icu;
 use crate::toolchain::Toolchain;
@@ -198,10 +201,13 @@ pub fn runtime_objects(
         return vec![archive];
     }
     // Only what is about to be added is swept, so a hit costs no directory
-    // walk. Weeks rather than the hour the objects get: this is the artifact
-    // every later build answers from, and 55 MB apiece is what made an
-    // unswept directory here 64 GB.
-    sweep_stale(&cache_root().join("archives"), ARCHIVE_STALE);
+    // walk. Weeks rather than the hour the objects get, and a budget as well
+    // as an age: this is the artifact every later build answers from, a hit
+    // touches it, and one per version per flag set under an age alone was
+    // 284 GB.
+    let archives = cache_root().join("archives");
+    sweep_stale(&archives, ARCHIVE_STALE);
+    bound_size(&archives, ARCHIVE_BUDGET);
     let vendor_dir = object_cache(vendor_dir, &vendor_units, tc);
     let own_dir = object_cache(own_dir, &own_units, tc);
     let staging = cache.with_extension(format!("{}", std::process::id()));
@@ -264,7 +270,7 @@ pub fn program_objects(
     // hour. One object is up to a few megabytes and a session compiles
     // hundreds of distinct modules, so this is bounded by age the way the
     // runtime's objects are.
-    sweep_stale(&cache, MODULE_STALE);
+    sweep_paced(&cache, MODULE_STALE);
     if let Err(e) = std::fs::create_dir_all(&cache) {
         fail(&format!("creating {}: {e}", cache.display()));
     }
@@ -353,11 +359,14 @@ const RUNTIME_ARCHIVE: &str = "libtsruntime.a";
 
 /// Where a set of objects lives, by a key that is their contents.
 ///
-/// The key covers the compiler, the flags, the unit names and every source and
-/// header those units can see. A header changes the objects of each unit that
-/// includes it and nothing here tracks which, so the whole directory is
-/// hashed; a unit added to the list changes nothing under `runtime/` that the
-/// content hash has already seen, which is why the names are in it too.
+/// The key covers the compiler, the flags, the unit names and every source
+/// and header those units can see. The last of those is the pack's own key:
+/// the tree under `runtime_dir` is unpacked from this binary under a name
+/// that is a hash of the packed bytes, so the pack key stands for every file
+/// in it and nothing outside it. Hashing the files themselves was 18 MB read
+/// and hashed on every build, 14 of a hello world's 54 milliseconds, to learn
+/// what the directory's name already said. A unit added to the list changes
+/// nothing under `runtime/`, which is why the names are in it too.
 ///
 /// Answering without building is what lets the caller ask for the archive
 /// first. The archive's name is made of these two keys and nothing else, so it
@@ -372,30 +381,7 @@ fn object_key(units: &[&Unit], tag: &str, tc: &Toolchain) -> PathBuf {
         u.obj.hash(&mut h);
         u.flags.hash(&mut h);
     }
-    // Every source and header a unit in this set can reach. The two sets are
-    // rooted at different directories, so editing one does not disturb the
-    // other's key.
-    let dir = runtime_dir();
-    let mut inputs: Vec<PathBuf> = Vec::new();
-    collect_sources(&dir, &mut inputs);
-    inputs.retain(|p| {
-        let is_vendor = p.components().any(|c| c.as_os_str() == "vendor");
-        is_vendor == units.first().is_some_and(|u| u.vendored)
-    });
-    inputs.sort();
-    for p in &inputs {
-        // Relative to the unpacked runtime, so the key is the sources and not
-        // where this machine keeps them: a cache pointed elsewhere by
-        // `TSLLVM_CACHE_DIR` holds the same objects under the same names.
-        p.strip_prefix(&dir).unwrap_or(p).hash(&mut h);
-        match std::fs::read(p) {
-            Ok(bytes) => {
-                bytes.len().hash(&mut h);
-                bytes.hash(&mut h);
-            }
-            Err(e) => fail(&format!("reading {}: {e}", p.display())),
-        }
-    }
+    env!("TSLLVM_PACK_KEY").hash(&mut h);
     cache_root().join("objects").join(format!("{tag}-{:016x}", h.finish()))
 }
 
@@ -534,21 +520,6 @@ fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
         return staging;
     }
     cache
-}
-
-fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            collect_sources(&p, out);
-        } else if matches!(
-            p.extension().and_then(|x| x.to_str()),
-            Some("c") | Some("h") | Some("cpp")
-        ) {
-            out.push(p);
-        }
-    }
 }
 
 /// The program's own copy of ICU's data, sliced to what it reaches.
