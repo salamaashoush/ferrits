@@ -104,6 +104,21 @@ static void blob_add(TsBlob *b, const char *p, int64_t n) {
   b->size += n;
 }
 
+// A second blob over the same bytes, which is what a structured clone of one
+// is: node answers a `Blob` with the same size and type, and `===` against the
+// source is false there.
+//
+// The parts are copied one for one rather than run together, because `stream()`
+// yields a chunk per part and a program can see the difference. The type is
+// built fresh rather than shared: it is already normalised, so normalising it
+// again answers the same bytes, and a copy that owns its own string is a copy
+// no thread has to count atomically.
+TsBlob *tsi_blob_copy(const TsBlob *b) {
+  TsBlob *d = blob_alloc(b->nparts, b->type);
+  for (int64_t i = 0; i < b->nparts; i++) blob_add(d, b->parts[i].data, b->parts[i].len);
+  return d;
+}
+
 // `new Blob(parts, { type })`, where every part is a string. The three element
 // types the standard allows are three entries rather than one that inspects
 // what it was given: the compiler knows which it is at the call and the

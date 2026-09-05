@@ -21,6 +21,7 @@
 // again.
 #include "arraybuffer.h"
 #include "bigint.h"
+#include "blob.h"
 #include "collections.h"
 #include "date.h"
 #include "except.h"
@@ -49,6 +50,18 @@ typedef struct TsCloneMemo {
   void **vals;
   size_t cap;  // a power of two
   size_t n;
+  // Whether the strings and bigints this copy carries have to become shared.
+  //
+  // A `postMessage` hands its copy to another thread, so every immutable value
+  // inside it is held by two threads from that moment and its count has to be
+  // atomic. `structuredClone` hands its copy back to the caller, on the thread
+  // that asked, so nothing about it is shared and a thread-local count is the
+  // truth. The difference is worth four times the walk over a `string[]`: a
+  // shared count makes both the dup here and the release at the other end a
+  // locked read-modify-write, and neither is needed for a copy that stays put.
+  //
+  // A value that is later sent does get shared, by the send.
+  int32_t share;
   void *ik[MEMO_INLINE];
   void *iv[MEMO_INLINE];
 } TsCloneMemo;
@@ -69,11 +82,12 @@ static size_t memo_slot(void **keys, size_t cap, void *k) {
 // whatever is being copied, so the smallest message paid the most for it. A
 // value slot is read only where its key is set, so the other half of the table
 // does not have to arrive zeroed either.
-static void memo_init(TsCloneMemo *m) {
+static void memo_init(TsCloneMemo *m, int32_t share) {
   m->keys = m->ik;
   m->vals = m->iv;
   m->cap = MEMO_INLINE;
   m->n = 0;
+  m->share = share;
   memset(m->ik, 0, sizeof m->ik);
 }
 
@@ -141,9 +155,8 @@ void ts_clone_add(void *p, void *key, void *val) {
 // Null and the `null` singleton both fall out: `tsi_rc_share` and `ts_str_dup`
 // leave a persistent count alone, and the singleton is one.
 void *ts_clone_str(void *s, void *memo) {
-  (void)memo;
   if (!s) return s;
-  ts_share_str(s);
+  if (((const TsCloneMemo *)memo)->share) ts_share_str(s);
   ts_str_dup(s);
   return s;
 }
@@ -151,8 +164,17 @@ void *ts_clone_str(void *s, void *memo) {
 // The one entry a caller outside this file uses: the memo lives for the call
 // and the copy belongs to whoever asked.
 void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers);
+static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share);
 
-void *ts_clone_value(void *p, TsCloneFn f) { return ts_clone_value_with(p, f, NULL); }
+void *ts_clone_value(void *p, TsCloneFn f) { return clone_with(p, f, NULL, 1); }
+
+// The same walk for a copy that stays on this thread, which is every
+// `structuredClone`. One entry rather than a second family of emitted walks:
+// what differs is the leaf, and the leaf reads the flag off the memo it is
+// already handed.
+void *ts_copy_value(void *p, TsCloneFn f, void *transfers) {
+  return clone_with(p, f, transfers, 0);
+}
 
 // The same with a transfer list, which is a *move* under another name and is
 // the memo's own mechanism rather than a second one.
@@ -165,8 +187,12 @@ void *ts_clone_value(void *p, TsCloneFn f) { return ts_clone_value_with(p, f, NU
 // A buffer the value never reaches is detached anyway, which is node's answer
 // too: the list says what to take, not what to look for.
 void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers) {
+  return clone_with(p, f, transfers, 1);
+}
+
+static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share) {
   TsCloneMemo on_stack;
-  memo_init(&on_stack);
+  memo_init(&on_stack, share);
   void *memo = &on_stack;
   TsArray *list = transfers;
   if (list) {
@@ -197,6 +223,10 @@ void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers) {
 
 // An array whose elements own nothing: the payload is bytes and the copy is a
 // `memcpy` however wide an element is.
+//
+// The payload arrives as it lies rather than zeroed, because the `memcpy`
+// below writes every byte of it. `ts_array_new` zeroes, which for a thousand
+// numbers was 8 KB written twice.
 void *ts_clone_plain(void *p, void *memo) {
   TsArray *a = p;
   if (!a) return NULL;
@@ -205,7 +235,7 @@ void *ts_clone_plain(void *p, void *memo) {
     ts_array_dup(hit);
     return hit;
   }
-  TsArray *d = ts_array_new(a->elem_size, a->len, a->eops);
+  TsArray *d = tsi_array_uninit(a->elem_size, a->len, a->eops);
   ts_clone_add(memo, a, d);
   if (a->len > 0) memcpy(d->data, a->data, (size_t)(a->len * a->elem_size));
   return d;
@@ -220,11 +250,18 @@ void *ts_clone_strs(void *p, void *memo) {
     ts_array_dup(hit);
     return hit;
   }
-  TsArray *d = ts_array_new(a->elem_size, a->len, a->eops);
+  int64_t n = a->len;
+  int64_t w = a->elem_size;
+  TsArray *d = tsi_array_uninit(w, n, a->eops);
   ts_clone_add(memo, a, d);
-  for (int64_t i = 0; i < a->len; i++) {
-    void *e = ts_load_ptr(a->data + i * a->elem_size);
-    ts_store_ptr(d->data + i * d->elem_size, ts_clone_str(e, memo));
+  // The stride and both payloads are held rather than read per element.
+  // Indexing through `a->elem_size` put an `imul` on the critical path and
+  // reloaded three header fields each time round, none of which the compiler
+  // could hoist past the call in the loop.
+  char *src = a->data;
+  char *dst = d->data;
+  for (int64_t i = 0; i < n; i++, src += w, dst += w) {
+    ts_store_ptr(dst, ts_clone_str(ts_load_ptr(src), memo));
   }
   return d;
 }
@@ -240,11 +277,18 @@ void *ts_clone_elems(void *p, void *memo, TsCloneFn f) {
     ts_array_dup(hit);
     return hit;
   }
-  TsArray *d = ts_array_new(a->elem_size, a->len, a->eops);
+  int64_t n = a->len;
+  int64_t w = a->elem_size;
+  TsArray *d = tsi_array_uninit(w, n, a->eops);
   ts_clone_add(memo, a, d);
-  for (int64_t i = 0; i < a->len; i++) {
-    void *e = ts_load_ptr(a->data + i * a->elem_size);
-    ts_store_ptr(d->data + i * d->elem_size, f(e, memo));
+  // Held past the call, which is sound because an element that reaches this
+  // array again finds this copy in the memo and takes a reference on it rather
+  // than growing it: an array's length is settled before its first element is
+  // written.
+  char *src = a->data;
+  char *dst = d->data;
+  for (int64_t i = 0; i < n; i++, src += w, dst += w) {
+    ts_store_ptr(dst, f(ts_load_ptr(src), memo));
   }
   return d;
 }
@@ -291,7 +335,30 @@ void *ts_clone_map(void *p, void *memo, TsCloneFn key, TsCloneFn val) {
     ts_map_dup(hit);
     return hit;
   }
-  TsMap *d = tsi_map_like(m);
+  // The table's shape is already known, so it is copied rather than rebuilt: a
+  // key hashed by value lands in the slot the source's index already points
+  // at, whether the copy of it is the same string or a second one with the
+  // same bytes. A thousand entries took 20.3 microseconds through
+  // `ts_map_insert` and 3.6 through this, the difference being a thousand
+  // hashes and four rehashes.
+  TsMap *d = tsi_map_dense_copy(m);
+  if (d) {
+    ts_clone_add(memo, m, d);
+    // Every live slot still holds the source's key and value with no reference
+    // on either, so this loop is not optional and nothing between the two may
+    // release the table.
+    for (int64_t i = 0, n = tsi_map_slots(d); i < n; i++) {
+      double kn;
+      void *ks;
+      void *v;
+      if (!tsi_map_entry(d, i, &kn, &ks, &v)) continue;
+      tsi_map_put_entry(d, i, key ? key(ks, memo) : ks, val ? val(v, memo) : v);
+    }
+    return d;
+  }
+  // A table keyed by an object, whose copy has keys at different addresses and
+  // so needs the index built from them.
+  d = tsi_map_like(m);
   ts_clone_add(memo, m, d);
   for (int64_t i = 0, n = tsi_map_slots(m); i < n; i++) {
     double kn;
@@ -317,7 +384,21 @@ void *ts_clone_set(void *p, void *memo, TsCloneFn key) {
     ts_map_dup(hit);
     return hit;
   }
-  TsMap *d = tsi_map_like(m);
+  TsMap *d = tsi_map_dense_copy(m);
+  if (d) {
+    ts_clone_add(memo, m, d);
+    for (int64_t i = 0, n = tsi_map_slots(d); i < n; i++) {
+      double kn;
+      void *ks;
+      void *v;
+      if (!tsi_map_entry(d, i, &kn, &ks, &v)) continue;
+      // The value slot is what `set_like` in `collections.c` leaves as it is,
+      // and the copy carries it over exactly.
+      tsi_map_put_entry(d, i, key ? key(ks, memo) : ks, v);
+    }
+    return d;
+  }
+  d = tsi_map_like(m);
   ts_clone_add(memo, m, d);
   for (int64_t i = 0, n = tsi_map_slots(m); i < n; i++) {
     double kn;
@@ -351,9 +432,8 @@ void *ts_clone_date(void *p, void *memo) {
 // would have made is one no program can tell from this. It needs no memo entry
 // either, identity of one being its value.
 void *ts_clone_bigint(void *p, void *memo) {
-  (void)memo;
   if (!p) return p;
-  ts_share_head(p);
+  if (((const TsCloneMemo *)memo)->share) ts_share_head(p);
   ts_bigint_dup(p);
   return p;
 }
@@ -461,6 +541,22 @@ void *ts_clone_error(void *p, void *memo) {
     name = native_error_name(name) ? ts_clone_str(name, memo) : ts_str_new_lit("Error");
     memcpy((char *)d + tsi_error_name_off, &name, sizeof name);
   }
+  ts_clone_add(memo, p, d);
+  return d;
+}
+
+// A `Blob`, which node clones as a second `Blob` with the same bytes and the
+// same type. It is immutable, so sharing one would be observationally the copy
+// but for `===`, which for an object is identity and which node answers false
+// on. So the bytes are copied.
+void *ts_clone_blob(void *p, void *memo) {
+  if (!p) return NULL;
+  void *hit = ts_clone_find(memo, p);
+  if (hit) {
+    ts_blob_dup(hit);
+    return hit;
+  }
+  TsBlob *d = tsi_blob_copy(p);
   ts_clone_add(memo, p, d);
   return d;
 }

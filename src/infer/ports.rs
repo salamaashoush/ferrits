@@ -267,7 +267,9 @@ pub fn crossable_pointer(t: &Ty) -> bool {
             | Ty::Date
             | Ty::RegExp
             | Ty::BigInt
-    ) || matches!(t, Ty::Class(c) if c == "Error")
+            | Ty::Blob
+            | Ty::Class(_)
+    )
 }
 
 /// Whether the emitted walk can copy a value of this type.
@@ -276,7 +278,7 @@ pub fn crossable_pointer(t: &Ty) -> bool {
 /// answered rather than walked for ever. The copy of one terminates for the
 /// same reason at run time: the memo holds the half-built copy, which is what
 /// makes this a structured clone and not a deep one.
-fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
+fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String> {
     // `undefined` is the null pointer and `null` is a singleton the module
     // emits, so an optional *pointer* is the pointer and two addresses the
     // walk already tests for. An optional number is a heap cell holding a
@@ -311,6 +313,10 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
         // written down its matcher is the emitter's and outlives every object
         // over it, and where it arrived as a string the copy parses it again.
         Ty::Date | Ty::BigInt | Ty::RegExp => Ok(()),
+        // A `Blob`'s bytes are copied. It is immutable, so sharing one would
+        // be observationally the copy but for `===`, which for an object is
+        // identity and which node answers false on.
+        Ty::Blob => Ok(()),
         Ty::Map(k, v) => {
             carriable(a, k, seen)?;
             carriable(a, v, seen)
@@ -327,7 +333,8 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
             Ok(())
         }
         Ty::Shape(i) => {
-            if seen.contains(i) {
+            let key = format!("S{i}");
+            if seen.contains(&key) {
                 return Ok(());
             }
             let Some(sh) = a.shapes.get(*i as usize) else {
@@ -343,7 +350,7 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
                     a.show(t)
                 ));
             }
-            seen.push(*i);
+            seen.push(key);
             let fields = sh.fields.clone();
             let out = fields.iter().try_for_each(|f| {
                 carriable(a, &f.ty, seen).map_err(|why| {
@@ -370,16 +377,42 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
             "node's structured clone of a subclass of `Error` answers a plain `Error`, so a \
              `{c}` does not arrive as one. Send it as an `Error`"
         )),
-        // Node's structured clone drops the prototype, so a class instance
-        // arrives there as a plain object: `m instanceof C` is false at the
-        // other end. Copying one into the class the type names would be
-        // faster and would answer differently, so it is refused and the
-        // refusal says which shape to write instead.
-        Ty::Class(c) => Err(format!(
-            "node's structured clone drops the prototype, so a `{c}` arrives at the other end \
-             as a plain object and `instanceof` answers false there. Send a record with the \
-             fields it needs"
-        )),
+        // A class instance is copied into its class, which is the one place
+        // this copy is not node's and is documented as one:
+        // `examples/divergent/clone_class.ts`. Node drops the prototype, so a
+        // copy arrives there as a plain object with no methods and
+        // `instanceof` false; here the layout is known while compiling, so
+        // copying into it costs a `memcpy` and answers what a program that
+        // wrote the class expects.
+        //
+        // A hierarchy is refused, and for the reason `parMap`'s share refuses
+        // one: the walk is written from the fields the *static* type declares,
+        // so a value that is a subclass has fields it would not reach and a
+        // vtable the copy would carry into the wrong layout.
+        Ty::Class(c) => {
+            let key = format!("C{c}");
+            if seen.contains(&key) {
+                return Ok(());
+            }
+            let Some(info) = a.classes.get(c) else {
+                return Err(format!("a `{c}` has no layout in this program"));
+            };
+            if info.polymorphic {
+                return Err(format!(
+                    "a `{c}` is part of a class hierarchy, and the copy is written from the \
+                     fields the type names rather than the ones the value has. Send a record \
+                     with the fields it needs"
+                ));
+            }
+            seen.push(key);
+            let fields = info.fields.clone();
+            let out = fields.iter().try_for_each(|f| {
+                carriable(a, &f.ty, seen)
+                    .map_err(|why| format!("`{c}`, whose `{}` is the problem: {why}", f.name))
+            });
+            seen.pop();
+            out
+        }
         other => Err(format!(
             "a `{}` is not a layout this compiler can copy: a message holds numbers, booleans, \
              strings, arrays, typed arrays, buffers, tables, tuples and records of those",

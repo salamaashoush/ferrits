@@ -146,6 +146,13 @@ pub struct Emitter<'a> {
     /// fixed point beside the releases and for the same reason: cloning a
     /// record asks for the clone of every field it holds.
     clones: std::collections::BTreeMap<String, Ty>,
+    /// The type at every `Const::CloneOf`, which is every walk's starting
+    /// point. What it is for is in `memo_free_layouts`.
+    clone_roots: Vec<Ty>,
+    /// The layouts whose clone needs no memo entry, by their clone symbol.
+    /// Empty until `memo_free_layouts` has run, which is once and before the
+    /// first walk is written.
+    memo_free: std::collections::HashSet<String>,
     /// The same for the walk that hands a value to the threads, which differs
     /// from the clone in what it does at each node and in nothing else.
     shares: std::collections::BTreeMap<String, Ty>,
@@ -305,6 +312,8 @@ impl<'a> Emitter<'a> {
             finalizes: std::collections::BTreeMap::new(),
             cells: std::collections::BTreeMap::new(),
             clones: std::collections::BTreeMap::new(),
+            clone_roots: Vec::new(),
+            memo_free: std::collections::HashSet::new(),
             shares: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
             builds_unknown: false,
@@ -751,6 +760,12 @@ impl<'a> Emitter<'a> {
                 m.push_str(&text);
             }
         }
+
+        // Which layouts need no memo entry, settled here because every root is
+        // known by now and nothing below adds one: `Const::CloneOf` is an
+        // operand, so it appears in a function body and never in a walk. The
+        // answer is a property of the whole graph rather than of one walk.
+        self.memo_free = self.memo_free_layouts();
 
         // Writing one release can ask for another, so this runs to a fixed
         // point: a class holding an object holding a string needs all three.
@@ -3636,6 +3651,10 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_clone_regexp");
                 "@ts_clone_regexp".into()
             }
+            Ty::Blob => {
+                self.rt_used("ts_clone_blob");
+                "@ts_clone_blob".into()
+            }
             // The one class a message may hold. Node's clone drops the
             // prototype for this exactly as it does for a class of the
             // program's own; the difference is that there is a shape the copy
@@ -3842,6 +3861,106 @@ impl<'a> Emitter<'a> {
         )
     }
 
+    /// The layouts no clone in this program can reach twice, so their copies
+    /// need no memo entry.
+    ///
+    /// The memo is what makes a structured clone one: two fields holding one
+    /// object clone to two fields holding one copy, and an object that reaches
+    /// itself terminates. Both are questions about *aliasing*, and a walk that
+    /// cannot reach any object twice answers neither. That is the case for
+    /// nearly every message: a record whose fields are its own is one node per
+    /// field, and the two calls and the hash it pays are for a graph it does
+    /// not have.
+    ///
+    /// A *position* is a place a value of some layout comes from: a root, or a
+    /// field of another layout. Counting them is the whole rule. A layout at
+    /// two positions may be one object at both, so it is memoised; a layout
+    /// reached through an array, a table or a set is memoised whatever its
+    /// count, because a container holds as many slots as it likes and two of
+    /// them may be one object. A layout whose parent is memoised is memoised
+    /// too, two copies of the parent being able to hold one child.
+    ///
+    /// A cycle needs no case of its own: a layout that reaches itself is a
+    /// field of something it is under, which is a second position.
+    ///
+    /// Conservative in one direction only. Two roots that can never run in one
+    /// walk still count as two positions, and two record types with the same
+    /// field list are one `Shape` and so one layout. Both answer "memoise",
+    /// which is what the copy did before any of this.
+    fn memo_free_layouts(&self) -> std::collections::HashSet<String> {
+        use std::collections::{HashMap, HashSet};
+        let mut positions: HashMap<String, u32> = HashMap::new();
+        let mut container: HashSet<String> = HashSet::new();
+        let mut parent: HashMap<String, String> = HashMap::new();
+        let mut walked: HashSet<String> = HashSet::new();
+        let mut queue: Vec<Ty> = Vec::new();
+        for r in &self.clone_roots {
+            *positions.entry(clone_symbol_of(r)).or_default() += 1;
+            queue.push(r.clone());
+        }
+        while let Some(ty) = queue.pop() {
+            let here = clone_symbol_of(&ty);
+            if !walked.insert(here.clone()) {
+                continue;
+            }
+            let mut under = |t: &Ty, held: bool, q: &mut Vec<Ty>| {
+                let t = t.inner().clone();
+                if !crate::rc::runtime_counts(&t) {
+                    return;
+                }
+                let k = clone_symbol_of(&t);
+                if held {
+                    container.insert(k.clone());
+                } else if positions.get(&k).is_none_or(|n| *n == 0) {
+                    parent.insert(k.clone(), here.clone());
+                }
+                *positions.entry(k).or_default() += 1;
+                q.push(t);
+            };
+            match &ty {
+                Ty::Array(e) => under(e, true, &mut queue),
+                Ty::Map(k, v) => {
+                    under(k, true, &mut queue);
+                    under(v, true, &mut queue);
+                }
+                Ty::Dict(v) => under(v, true, &mut queue),
+                Ty::Set(k) => under(k, true, &mut queue),
+                other => {
+                    if let Some(owner) = self.layout_of(other) {
+                        for (_, fty, _) in self.layout_fields(&owner).0 {
+                            under(&fty, false, &mut queue);
+                        }
+                    }
+                }
+            }
+        }
+        // One pass per layout, and a layout whose parent is not yet decided is
+        // decided by the pass that reaches the parent. The chain is as deep as
+        // the type graph, so the loop runs at most that many times.
+        let mut free: HashSet<String> = HashSet::new();
+        let keys: Vec<String> = positions.keys().cloned().collect();
+        for _ in 0..=keys.len() {
+            let mut grew = false;
+            for k in &keys {
+                if free.contains(k) || positions[k] != 1 || container.contains(k) {
+                    continue;
+                }
+                let ok = match parent.get(k) {
+                    None => true,
+                    Some(up) => free.contains(up),
+                };
+                if ok {
+                    free.insert(k.clone());
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        free
+    }
+
     /// The body of a record's or a tuple's clone, from the `live` block on.
     ///
     /// The block is copied whole and the counted fields are then written over
@@ -3852,19 +3971,27 @@ impl<'a> Emitter<'a> {
     fn record_clone(&mut self, ty: &Ty, owner: &FieldOwner) {
         let (fields, size) = self.layout_fields(owner);
         self.rt_used("ts_alloc");
-        self.rt_used("ts_clone_find");
-        self.rt_used("ts_clone_add");
-        let hit = self.t();
-        self.line(format!("{hit} = call ptr @ts_clone_find(ptr %memo, ptr %p)"));
-        let seen = self.t();
-        self.line(format!("{seen} = icmp ne ptr {hit}, null"));
-        self.line(format!("br i1 {seen}, label %again, label %fresh"));
-        // A second reference to one object is a second reference to one copy,
-        // so the count goes up exactly as it would have on the original.
-        self.body.push_str("again:\n");
-        self.emit_retain(&hit, ty);
-        self.line(format!("ret ptr {hit}"));
-        self.body.push_str("fresh:\n");
+        // A layout no walk in this program can reach twice needs no entry, and
+        // `memo_free_layouts` is what proves it: the memo is there for
+        // aliasing and a graph with none asks it nothing. Two calls and a hash
+        // for a record whose fields are its own, which is most messages.
+        let memo = !self.memo_free.contains(&clone_symbol_of(ty));
+        if memo {
+            self.rt_used("ts_clone_find");
+            self.rt_used("ts_clone_add");
+            let hit = self.t();
+            self.line(format!("{hit} = call ptr @ts_clone_find(ptr %memo, ptr %p)"));
+            let seen = self.t();
+            self.line(format!("{seen} = icmp ne ptr {hit}, null"));
+            self.line(format!("br i1 {seen}, label %again, label %fresh"));
+            // A second reference to one object is a second reference to one
+            // copy, so the count goes up exactly as it would have on the
+            // original.
+            self.body.push_str("again:\n");
+            self.emit_retain(&hit, ty);
+            self.line(format!("ret ptr {hit}"));
+            self.body.push_str("fresh:\n");
+        }
         let dst = self.t();
         self.line(format!("{dst} = call ptr @ts_alloc(i64 {size})"));
         if let Some(k) = self.kind_word(owner) {
@@ -3881,7 +4008,9 @@ impl<'a> Emitter<'a> {
         );
         // Before the fields, so a value that reaches itself finds the copy
         // half built rather than making a second one for ever.
-        self.line(format!("call void @ts_clone_add(ptr %memo, ptr %p, ptr {dst})"));
+        if memo {
+            self.line(format!("call void @ts_clone_add(ptr %memo, ptr %p, ptr {dst})"));
+        }
         for (i, ty, cell) in fields {
             // A cell is a box the closure conversion made, which nothing
             // crossable holds; leaving the copied pointer alone would be a
@@ -5779,7 +5908,14 @@ impl<'a> Emitter<'a> {
                 format!("@{n}")
             }
             Const::ElemOps(t) => self.elem_ops_symbol(t),
-            Const::CloneOf(t) => self.clone_symbol(t),
+            Const::CloneOf(t) => {
+                // Every occurrence of this constant is a *root*: it is the
+                // walk a `postMessage` or a `structuredClone` starts at, and
+                // nothing else calls one. `memo_free_layouts` counts positions
+                // from these.
+                self.clone_roots.push(t.inner().clone());
+                self.clone_symbol(t)
+            }
             Const::ShareOf(t) => self.share_symbol(t),
             Const::AnyOps(t) => self.any_ops_symbol(t),
             Const::BigIntSlot(i) => {

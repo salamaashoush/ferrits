@@ -17,6 +17,10 @@ void tsi_array_free_blocks(TsArray *a);
 void ts_share_elems(void *p, void (*f)(void *));
 void ts_share_array(void *p);
 
+// An array whose payload arrives as it lies, for a caller that writes every
+// slot of it before anything reads one. `runtime/clone.c` is the one.
+TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops);
+
 // Room for `want` elements, grown the way the allocator counts.
 //
 // A payload grown with a bare `realloc` is freed with a size the statistics
@@ -53,6 +57,13 @@ const TsElemOps *tsi_map_vops(const TsMap *m);
 int tsi_map_entry(const TsMap *m, int64_t i, double *kn, void **ks, void **val);
 // An empty table with the same key kind and the same two counting pairs.
 TsMap *tsi_map_like(const TsMap *m);
+
+// The same table with its entries and its index copied rather than rebuilt,
+// for a caller that overwrites every live key and value before anything
+// releases it. NULL for a table keyed by an object, whose index is by address
+// and so does not survive the keys being copied. `runtime/clone.c` says why.
+TsMap *tsi_map_dense_copy(const TsMap *m);
+void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val);
 // One release of a key, through whichever pair the key kind names. What
 // `runtime/clone.c` needs it for is that `ts_map_insert` takes a reference of
 // its own, so the copy the walk made is one reference too many.

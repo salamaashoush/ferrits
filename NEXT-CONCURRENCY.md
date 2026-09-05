@@ -1208,11 +1208,11 @@ own word. A `SharedArrayBuffer` is *not* copied: its bytes are what both
 threads are meant to read and its count is atomic for exactly that, so it
 crosses the way a string does.
 
-A class instance stays refused, and that is a decision rather than a gap. Node's
-clone drops the prototype, so one arrives at the other end as a plain object and
-`instanceof` answers false there; copying into the class the type names would be
-faster and would answer differently. The refusal says so and says to send a
-record instead.
+A class instance was refused, and the section below reverses that: node's clone
+drops the prototype, so one arrives at the other end as a plain object and
+`instanceof` answers false there, and copying into the class the type names is
+faster and answers differently. It is filed as a divergence now rather than as
+a refusal.
 
 `tests/modules/objports/` is byte identical to node over ten runs and
 `tests/leaks/objports.ts` is flat at `live=312` at two hundred turns and at
@@ -1486,6 +1486,125 @@ channel, `examples/modules/clonekinds/` is them over a real thread and byte
 identical to node over ten runs, and `examples/leaks/clonekinds.ts` is flat at
 `live=760` at five hundred turns and at a thousand.
 
+### What a copy costs now, and the four things that were paying for nothing
+
+Measured 2026-09-05 against a Rust deep clone rather than against node, because
+node was never the bar: it serialises to a byte stream and reads it back, and
+being fifty times faster than that says nothing about whether the walk is good.
+Rust is the floor. Nanoseconds per clone, minimum of four interleaved runs at
+`--release`, three worktrees on the machine.
+
+| what is copied | before | now | rust | node |
+|-|-|-|-|-|
+| `{ id: number, n: number }` | 3 | **2** | 4 | 598 |
+| `{ id: number, name: string }` | 3 | **2** | 5 | 605 |
+| `{ id, name, tags: string[], inner }` | 20 | **18** | 8 | 906 |
+| two fields holding one object | 7 | **6** | 23 | 743 |
+| `number[]`, a thousand | 77 | **47** | 33 | 10,277 |
+| `Float64Array`, eight thousand | 854 | **587** | 588 | 6,096 |
+| `{ id, n }[]`, a thousand | 7,141 | **7,445** | 9,789 | 151,625 |
+| `string[]`, a thousand | 8,265 | **2,010** | 795 | 17,483 |
+| `Map<string, number>`, a thousand | 21,777 | **2,452** | 2,202 | 84,415 |
+
+`benchmarks/micro/clone.ts` is the file, and it prints the per-shape
+nanoseconds so the next session reads them rather than deriving them.
+
+**Four things, and `perf` found each of them.** The profile of a `string[]`
+copy was 45% in one release and 14% in another, which is the answer to a
+question nobody had asked: what a copy costs is partly what the *drop* costs,
+and both were paying for sharing.
+
+**A `structuredClone` does not leave the thread, so nothing in it is shared.**
+Every string in a copy was made *shared*, which is what makes its count atomic,
+and a shared count turns both the dup here and the release at the other end
+into a locked read-modify-write. A `postMessage` needs that, two threads
+holding the value from the moment it crosses. A `structuredClone` hands its
+copy back to the caller on the caller's own thread, and a value the program
+later sends is shared by that send. So the memo carries a flag and
+`ts_copy_value` clears it, which is one predictable branch at the leaf rather
+than a second family of emitted walks. Four times over a `string[]` and twice
+over a table.
+
+**A table's shape is already known, so it is copied rather than rebuilt.** The
+clone reinserted key by key, which hashes every key again and grows the index
+four times on the way. The entries carry their hashes and the index is a
+function of them, so both are bytes to `memcpy`: `tsi_map_dense_copy`. A
+thousand entries went from 20.3 microseconds to 2.5, which is Rust's 2.2. Only
+for a table keyed by a number or a string, both of which hash by *value*, so a
+key the caller replaces with a copy lands in the slot the index already points
+at. An object key hashes by address and a copy of one is a different address,
+so that table is still rebuilt.
+
+**An array's payload was written twice.** `ts_array_new` zeroes, and the copy
+then `memcpy`s over the whole of it. A thousand numbers is 8 KB written twice.
+`tsi_array_uninit` leaves it alone and zeroes only the slots past `len`, which
+is the invariant that mattered: a slot past the end is read as a hole.
+
+**And the element loop indexed through `elem_size`**, which put an `imul` on
+the critical path and reloaded three header fields per element, none of which
+the compiler could hoist past the call inside the loop. The stride and both
+payloads are held in locals now.
+
+**The memo is skipped where nothing can alias**, which is what item 2 of the
+fifth brief asked for and needed an analysis rather than an `if`.
+`memo_free_layouts` counts *positions*: a place a value of some layout comes
+from, which is a root or a field of another layout. A layout at two positions
+may be one object at both, so it is memoised. One reached through an array, a
+table or a set is memoised whatever its count, a container having as many slots
+as it likes. One whose parent is memoised is memoised, two copies of the parent
+being able to hold one child. A cycle needs no case of its own: a layout that
+reaches itself is a field of something it is under, which is a second position.
+That takes a two-field record to two nanoseconds, against Rust's four.
+
+**What is left, and what it is.** A `string[]` is 2,010 against Rust's 795, and
+what remains is that a string's count is read twice per dup and that
+`ts_array_drop` calls `eops->drop` indirectly per element where Rust inlines a
+non-atomic decrement. The nested record is 18 against 8, which is one more
+allocation: an array here is a header and a payload where a `Vec` is one block.
+Neither is a clone problem, and both are in the release rather than the copy.
+
+### A class instance is copied into its class, and it is the one divergence
+
+Landed 2026-09-05, and it reverses a decision this file recorded. What that
+decision rested on is still true and was measured again: node's structured
+clone drops the prototype, so a copy arrives as a plain object, `instanceof`
+answers false and every method is gone. What changed is which side of the
+contract it is filed under.
+
+**It is a property of node's mechanism rather than of the language.** A method
+in JavaScript lives on a prototype *object* the value points at, and the
+structured clone algorithm is defined over a serialisation with no way to name
+a prototype in the realm the copy arrives in: the other thread need not have
+the class at all. Here the layout is known while compiling and a method is
+resolved from the static type, which is what Rust does and for the same reason.
+Nothing per-value carries a method, so a copy of the fields is a whole
+instance: the copy is the `memcpy` a record's already is and the class comes
+with it for no bytes.
+
+So it goes in `examples/divergent/clone_class.ts` beside `array_holes.ts`,
+which is the mechanism this project already has for a difference it means to
+keep. Refusing was the other honest answer and it is worse: it stops a program
+that would work, over a copy this compiler can make exactly.
+
+**A hierarchy is refused by name**, and that is `dyn Clone`'s problem in Rust
+rather than a gap in the decision. The walk is written from the fields the
+static type declares, so a value that is a subclass has fields it would not
+reach and a vtable the copy would carry into the wrong layout. Rust answers it
+with a clone slot on the trait object; the same answer works here, this
+compiler already emitting a vtable per class, and it is the next thing in this
+area rather than a thing it cannot do.
+
+**And `Blob` crosses now**, which is the last thing node clones that this had a
+type for and did not copy. Its bytes are copied rather than shared: it is
+immutable, so sharing would be observationally the copy but for `===`, which
+for an object is identity and which node answers false on. The parts are
+copied one for one, because `stream()` yields a chunk per part and a program
+can see the difference.
+
+What node clones and this still does not is a `CryptoKey`, which is key
+material and wants its own decision, and a `File`, which this compiler has no
+type for.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
@@ -1524,6 +1643,10 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   `tsi_exc_ops` went per thread, because LLVM no longer folds
   `ts_current_exc_unknown`'s switch through them. A pad duplicated for the fast
   edge is what would fold again. See the section above for the numbers.
+- **A class hierarchy crossing a port.** A monomorphic class is copied into
+  its class and a hierarchy is refused, because the walk is written from the
+  fields the static type declares. A clone slot on the vtable is the answer,
+  and it is the same one Rust gives `dyn Clone`.
 - **A `MessagePort` crossing a port.** Node transfers one through a
   `transferList`, which is how a program hands a third thread a channel. What
   it needs is that the pair a port carries survive the crossing, and that pair

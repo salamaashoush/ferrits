@@ -12,6 +12,11 @@ void ts_blob_dup(void *p);
 void ts_blob_drop(void *p);
 extern const TsElemOps ts_elem_blob;
 
+// A second blob over the same bytes and the same type, which is what a
+// structured clone of one is. `===` against the source is false, which is
+// node's answer too.
+TsBlob *tsi_blob_copy(const TsBlob *b);
+
 // One blob over bytes the caller already has, which is what a body read off a
 // wire is.
 TsBlob *tsi_blob_of(const char *p, int64_t n, TsString *type);

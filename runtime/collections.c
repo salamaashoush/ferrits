@@ -39,6 +39,29 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
   return a;
 }
 
+// The same array with its payload left as it lies, for a caller that is about
+// to write every slot of it.
+//
+// `ts_clone_plain` is that caller: it `memcpy`s the source over the whole
+// length, so the zeroing `ts_array_new` does is a second write of the same
+// bytes. A thousand numbers copied that way is 8 KB written twice, which is 71
+// nanoseconds against 40. Only the slots past `len` are zeroed here, which is
+// the invariant that mattered: a slot past the end is read as a hole and a
+// counted one is released.
+TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops) {
+  TsArray *a = tsi_xalloc_uninit_k(sizeof(TsArray), TS_K_ARRAY_HDR);
+  a->rc = 1;
+  a->kind = TS_OBJ_ARRAY;
+  a->len = len;
+  a->cap = len < 8 ? 8 : len;
+  a->elem_size = elem_size;
+  a->data = tsi_xalloc_uninit_k((size_t)(a->cap * elem_size), TS_K_ARRAY_DATA);
+  a->eops = eops;
+  a->owner = NULL;
+  if (a->cap > len) memset(a->data + len * elem_size, 0, (size_t)((a->cap - len) * elem_size));
+  return a;
+}
+
 void ts_array_dup(TsArray *a) {
   if (!a || tsi_rc_read(&a->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
@@ -1080,6 +1103,62 @@ int tsi_map_entry(const TsMap *m, int64_t i, double *kn, void **ks, void **val) 
 
 TsMap *tsi_map_like(const TsMap *m) {
   return ts_map_new(m->key_kind, m->kops, m->vops);
+}
+
+// The same table with its entries and its index copied rather than rebuilt.
+//
+// A clone that reinserted key by key hashed every key again and grew the index
+// as it went, which for a thousand strings is a thousand hashes and four
+// rehashes for a table whose shape is already known. The entries carry their
+// hashes and the index is a function of them, so both are bytes to copy.
+//
+// The live entries come out holding the *source's* key and value pointers with
+// no reference taken on either, which is why this is not a public copy: the
+// caller has to overwrite every live slot before anything releases the table.
+// `runtime/clone.c` is the one caller and does exactly that in the loop that
+// follows the call, which cannot throw.
+//
+// Only a table keyed by a number or a string: those hash and compare by value,
+// so a key the caller replaces with a copy lands in the slot the index already
+// points at. An object key hashes by address, and a copy of one is a different
+// address, so that table is rebuilt the slow way.
+TsMap *tsi_map_dense_copy(const TsMap *m) {
+  if (m->key_kind == TS_MAP_KEY_OBJ) return NULL;
+  TsMap *d = tsi_xalloc_uninit_k(sizeof(TsMap), TS_K_MAP);
+  d->rc = 1;
+  d->kind = TS_OBJ_MAP;
+  d->key_kind = m->key_kind;
+  // Node's clone answers an ordinary object for one made without a prototype,
+  // the copy getting `%Object.prototype%` whatever the source had.
+  d->null_proto = 0;
+  d->len = m->len;
+  d->used = m->used;
+  d->cap = m->cap;
+  d->index_cap = m->index_cap;
+  d->kops = m->kops;
+  d->vops = m->vops;
+  if (m->entries == m->inline_entries) {
+    d->entries = d->inline_entries;
+  } else {
+    d->entries = tsi_xalloc_uninit_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
+  }
+  memcpy(d->entries, m->entries, sizeof(MapEntry) * (size_t)m->used);
+  if (m->index == m->inline_index) {
+    d->index = d->inline_index;
+  } else {
+    d->index = tsi_xalloc_uninit_k(sizeof(int64_t) * (size_t)m->index_cap, TS_K_MAP);
+  }
+  memcpy(d->index, m->index, sizeof(int64_t) * (size_t)m->index_cap);
+  return d;
+}
+
+// One live entry's key and value, written over what `tsi_map_dense_copy` left
+// there. The slot's hash and its place in the index are the source's and stay
+// as they are, the two keys being equal by value.
+void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val) {
+  MapEntry *e = &m->entries[i];
+  e->ks = ks;
+  memcpy(&e->val, &val, sizeof val);
 }
 
 void tsi_map_key_drop(TsMap *m, void *k) {

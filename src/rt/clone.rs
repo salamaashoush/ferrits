@@ -24,6 +24,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // nothing. It throws where a buffer is shared or already detached, which
     // is what `tsi_buffer_hand_over` answers those with.
     rt("ts_clone_value_with", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
+    // The same walk for a copy that stays on this thread, which is every
+    // `structuredClone`. What differs is the leaf: a string and a bigint are
+    // *shared* for a send, because two threads then hold them, and a copy the
+    // caller keeps needs no atomic count at all. Four times the walk over a
+    // `string[]`, and one flag on the memo rather than a second family of
+    // emitted walks.
+    rt("ts_copy_value", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
     // A string is shared rather than copied, so this is the one clone that
     // answers what it was given.
     rt("ts_clone_str", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
@@ -53,6 +60,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // buffer and views the copy at the same offset. An array that owns its
     // payload falls through to `ts_clone_plain`.
     rt("ts_clone_view", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A `Blob`, whose bytes are copied. Immutable, so sharing one would be
+    // observationally the copy but for `===`, which node answers false on.
+    rt("ts_clone_blob", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // An `Error`, which is the one class a message may hold: node's clone
     // drops the prototype, and `message` and `name` are the shape that
     // survives it.
