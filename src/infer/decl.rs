@@ -599,12 +599,11 @@ impl<'a> Infer<'a> {
                 // module exports and the binding is the program's own. Without
                 // this an aliased builtin class read as "unknown class `B`",
                 // which is a program `tsc` accepts.
-                if let Some(sym) = self.sym_of(id) {
-                    if let Some(exported) = self.a.ns_imports.get(&sym) {
-                        if crate::api::module_with_class(exported).is_some() {
-                            return Some(exported.clone());
-                        }
-                    }
+                if let Some(sym) = self.sym_of(id)
+                    && let Some(exported) = self.a.ns_imports.get(&sym)
+                    && crate::api::module_with_class(exported).is_some()
+                {
+                    return Some(exported.clone());
                 }
                 Some(local.to_string())
             }
