@@ -235,6 +235,25 @@ Right(i)` types. A spread claims its source's fields in the order they
 enumerate rather than in layout order, so `{ ...p }` for an `{ x, y, tag }`
 writes `x, y, tag` and agrees with every literal of the same shape.
 
+## What a member answers, where only its body says
+
+A method with no return annotation answered `void` and a getter was refused
+for having none, so `get free() { return this.limit - this.taken }` needed the
+number written down twice. A signature is built where the class is declared
+and no body has been typed by then, which is why `infer_member_types` is a
+pass of its own rather than a line there: by the time every file is declared,
+typing a body is an ordinary question.
+
+A field with no annotation is the same question about a slot. Only a literal
+could be read at declaration time, because typing an arbitrary initialiser
+asks about classes and functions the declaration pass has not reached; the
+later pass has them. The layout is sorted by name and every slot is one word,
+so a type settled then moves no offset.
+
+Both refusals are held rather than dropped. A getter whose body settles
+nothing and a field whose initialiser says nothing are refused after the pass
+has had its rounds, at the line the member was written on.
+
 ## A `readonly` field written with a literal is that literal
 
 `readonly _tag = "Declaration"` holds the one value it was given and nothing

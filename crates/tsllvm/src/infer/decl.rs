@@ -5860,6 +5860,22 @@ impl<'a> Infer<'a> {
                                     .or_else(|| v.and_then(|e| self.self_describing_fn(e)));
                                 match read {
                                     Some(t) => t,
+                                    // Held rather than reported. Typing an
+                                    // arbitrary initialiser here would ask
+                                    // about classes and functions this pass
+                                    // has not reached, and by the time every
+                                    // file is declared the question is an
+                                    // ordinary one; `infer_member_types` asks
+                                    // it and whatever is still the recovery
+                                    // type is refused after.
+                                    None if p.value.is_some() => {
+                                        self.pending_fields.push((
+                                            name.to_string(),
+                                            fname.clone(),
+                                            p.span,
+                                        ));
+                                        Ty::Error
+                                    }
                                     None => {
                                         self.err(
                                             p.span,
@@ -6091,8 +6107,17 @@ impl<'a> Infer<'a> {
                                 let is_get = m.kind == MethodDefinitionKind::Get;
                                 let ret = match ret_ann {
                                     Some(t) => t,
+                                    // Held rather than reported: no body has
+                                    // been typed yet, and a getter says what
+                                    // it answers by returning something.
+                                    // `infer_params` fills it and whatever is
+                                    // still the recovery type is refused after.
                                     None if is_get => {
-                                        self.err(m.span, "a getter needs a return type");
+                                        self.pending_getters.push((
+                                            name.to_string(),
+                                            pname.clone(),
+                                            m.span,
+                                        ));
                                         Ty::Error
                                     }
                                     None => Ty::Void,

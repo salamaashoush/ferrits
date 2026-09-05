@@ -1860,6 +1860,18 @@ pub struct Infer<'a> {
     pub a: Analysis,
     pub errors: Vec<Error>,
     cur_fn: Option<FnKey>,
+    /// The getters that said nothing about what they answer, waiting to see
+    /// whether their bodies do.
+    ///
+    /// The signature is built where the class is declared and no body has been
+    /// typed by then, so the refusal is held here and reported after
+    /// `infer_params` has had its rounds. What is kept is the class, the
+    /// member and the line, which is all the message needs.
+    pending_getters: Vec<(String, String, Span)>,
+    /// The fields whose type only their initialiser knows, waiting for a pass
+    /// that may ask it. The layout is sorted by name and every slot is one
+    /// word, so a type settled later moves no offset.
+    pending_fields: Vec<(String, String, Span)>,
     /// Whether the expression being typed is written outside every function
     /// and runs inside one.
     ///
@@ -2078,6 +2090,8 @@ fn analyze_once<'a>(
         graph,
         quiet: false,
         runs_elsewhere: false,
+        pending_getters: Vec::new(),
+        pending_fields: Vec::new(),
         file: 0,
         code: Vec::new(),
         aliases: vec![HashMap::default(); n],
@@ -2282,7 +2296,46 @@ fn analyze_once<'a>(
     // after a layout is computed would be a wrong answer rather than a coarse
     // one. Returns settle inside the same walk, the two being mutually
     // recursive.
+    // What a class's own members answer, where they said nothing and their
+    // bodies say something. Before `infer_params`, which does nothing at all
+    // for a program with every parameter annotated, and in rounds because a
+    // member may answer what another one does.
+    for _ in 0..3 {
+        for f in inf.code.clone() {
+            inf.file = f;
+            let body = &graph.unit(f).program.body;
+            inf.infer_member_returns(body);
+        }
+    }
     inf.infer_params();
+    // A getter whose body settled nothing still has none. Reported here rather
+    // than where the class was declared, which is before any body is typed.
+    for (class, field, span) in std::mem::take(&mut inf.pending_fields) {
+        let said = inf
+            .a
+            .classes
+            .get(&class)
+            .and_then(|c| c.field(&field).map(|(_, f)| f.ty.clone()))
+            .is_some_and(|t| !matches!(t, Ty::Error));
+        if !said {
+            inf.err(
+                span,
+                "a field needs a type annotation, or an initialiser simple enough to \
+                 read one from",
+            );
+        }
+    }
+    for (class, prop, span) in std::mem::take(&mut inf.pending_getters) {
+        let said = inf
+            .a
+            .classes
+            .get(&class)
+            .and_then(|c| c.getters.get(&prop))
+            .is_some_and(|g| !matches!(g.ret, Ty::Error));
+        if !said {
+            inf.err(span, "a getter needs a return type, or a body to read one from");
+        }
+    }
     // Twice, because one unannotated function may call another: the first
     // round leaves a caller reading the callee's `void` and the second sees
     // what the callee settled on. Two is not a fixpoint and it is not meant to

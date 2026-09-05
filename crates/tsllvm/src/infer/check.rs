@@ -81,6 +81,108 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The same for a class's own members, which say what they answer as
+    /// plainly as a function does and had nowhere to say it.
+    ///
+    /// A method with no return annotation answered `void` and a getter was
+    /// refused for having none, so `get free() { return this.permits -
+    /// this.taken }` needed the number written down twice. The signature is
+    /// built where the class is declared, before any body is typed, which is
+    /// why this is a round of `infer_params` and not a line there.
+    ///
+    /// Only where the member said nothing and the body says something. A
+    /// `void` answer leaves the signature alone, so a method that returns
+    /// nothing is what it always was.
+    pub(super) fn infer_member_returns(&mut self, body: &'a [Statement<'a>]) {
+        let classes: Vec<(&'a Class<'a>, &'a str)> =
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_class()).collect();
+        for (class, local) in classes {
+            let Some(key) = self.class_key(local).cloned() else { continue };
+            for el in &class.body.body {
+                let ClassElement::MethodDefinition(m) = el else { continue };
+                if m.value.return_type.is_some() || m.value.generator || m.r#static {
+                    continue;
+                }
+                let Some(pname) = crate::infer::prop_name(&m.key) else { continue };
+                let Some(fb) = &m.value.body else { continue };
+                let is_get = m.kind == MethodDefinitionKind::Get;
+                if !is_get && m.kind != MethodDefinitionKind::Method {
+                    continue;
+                }
+                let Some(info) = self.a.classes.get(&key) else { continue };
+                let table = if is_get { &info.getters } else { &info.methods };
+                let Some(sig) = table.get(&pname).cloned() else { continue };
+                // A getter with nothing written answers the recovery type, an
+                // error having been reported where the class was declared; a
+                // method answers `void`. Either is a member that said nothing.
+                if !matches!(sig.ret, Ty::Void | Ty::Error) {
+                    continue;
+                }
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                self.bind_params(&m.value.params, &sig.params);
+                self.this_sym.push(Ty::Class(key.clone()));
+                let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+                let found = self.first_return_ty(&fb.statements);
+                self.in_async = prev_async;
+                self.this_sym.pop();
+                self.quiet = quiet;
+                let Some(t) = found else { continue };
+                if t == Ty::Void || t == Ty::Never || t == Ty::Error {
+                    continue;
+                }
+                let Some(info) = self.a.classes.get_mut(&key) else { continue };
+                let table =
+                    if is_get { &mut info.getters } else { &mut info.methods };
+                if let Some(e) = table.get_mut(&pname) {
+                    e.ret = t;
+                }
+            }
+            // And a field whose type only its initialiser knows. Held where
+            // the class was declared, because typing an arbitrary expression
+            // there asks about files this pass has not reached; by here every
+            // one of them is declared and the question is ordinary. The layout
+            // is sorted by name and every slot is one word, so filling a type
+            // now moves no offset.
+            for el in &class.body.body {
+                let ClassElement::PropertyDefinition(p) = el else { continue };
+                if p.r#static || p.type_annotation.is_some() {
+                    continue;
+                }
+                let Some(init) = &p.value else { continue };
+                // A generic arrow has type parameters with no scope here to
+                // bind them in, and reading one would answer an unknown type
+                // named `T` where the field message is the one a reader can
+                // act on. `tests/types/x_field_arrow_generic.ts` pins it.
+                let generic = match init {
+                    Expression::ArrowFunctionExpression(a) => a.type_parameters.is_some(),
+                    Expression::FunctionExpression(f) => f.type_parameters.is_some(),
+                    _ => false,
+                };
+                if generic {
+                    continue;
+                }
+                let Some(fname) = self.key_name(&p.key) else { continue };
+                let Some(info) = self.a.classes.get(&key) else { continue };
+                let Some((at, f)) = info.field(&fname) else { continue };
+                if !matches!(f.ty, Ty::Error) {
+                    continue;
+                }
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                self.this_sym.push(Ty::Class(key.clone()));
+                let t = self.in_body_elsewhere(init, None);
+                self.this_sym.pop();
+                self.quiet = quiet;
+                if matches!(t, Ty::Error | Ty::Never) || t == PENDING {
+                    continue;
+                }
+                let Some(info) = self.a.classes.get_mut(&key) else { continue };
+                if let Some(slot) = info.fields.get_mut(at) {
+                    slot.ty = t;
+                }
+            }
+        }
+    }
+
     /// What a parameter is, where it did not say, from the calls that reach it.
     ///
     /// The dual of `infer_returns` above, and it exists for somebody else's

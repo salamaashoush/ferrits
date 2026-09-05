@@ -369,6 +369,8 @@ it. Site counts over that set, as the work went:
 | `typeof` a `const` string, `PromiseLike` | 382 |
 | a narrowed member decided once the layout is whole | 368 |
 | two indices for one field list, and the witness flag read off the members | 311 |
+| a name the file imported exported by it | 306 |
+| what a class member answers, read off its body | 293 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
