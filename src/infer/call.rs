@@ -4796,6 +4796,16 @@ impl<'a> Infer<'a> {
                     // never written and trapped on it. Where the promise itself
                     // settles with nothing there is nothing to answer with and
                     // `compatible` says so, so this needs no exception for it.
+                    // A promise that can never fulfil has no value to union
+                    // with, and `never | R` is `R`: `Promise.reject(e)` is a
+                    // `Promise<never>` and `.catch(() => 1)` is a
+                    // `Promise<number>` here as it is in tsc. Comparing the
+                    // two instead reported a union with no representation,
+                    // which is the right answer for two real types and the
+                    // wrong one for the empty one.
+                    if value == Ty::Never {
+                        return Ty::Promise(Box::new(f.ret.clone()));
+                    }
                     if !self.compatible(&f.ret, &value) {
                         let ret = f.ret.clone();
                         self.err(

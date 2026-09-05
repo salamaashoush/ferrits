@@ -1517,6 +1517,19 @@ impl<'a> Infer<'a> {
     /// absent entry reads back as `Int`: `isNaN(Number("zz"))` then held the
     /// NaN as an integer, which is 0, and answered false.
     fn rp_args(&mut self, c: &'a CallExpression<'a>) -> Repr {
+        // An immediately-invoked function is a body nothing else reaches:
+        // nothing names it, so it is not walked as a declaration, and it is
+        // the callee rather than an argument. A `number[]` the runtime fills
+        // inside one was a site the fixpoint missed, and `runtime_array`
+        // reports one of those as a compile error naming the expression, so
+        // `(async () => { await Promise.all([p]); })()` did not build at all.
+        let callee = c.callee.without_parentheses();
+        if matches!(
+            callee,
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+        ) {
+            self.rp_expr(callee);
+        }
         for arg in &c.arguments {
             if let Some(e) = arg.as_expression() {
                 self.rp_expr(e);

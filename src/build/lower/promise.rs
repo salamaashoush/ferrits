@@ -314,6 +314,12 @@ impl<'a> Builder<'a> {
             Ty::Promise(v) => (**v).clone(),
             other => other.clone(),
         };
+        // A source that can never fulfil has no value, so what would be
+        // unpacked here is a type with no values at all. The arm is
+        // unreachable, and reading the bits as the *result* type is the
+        // well-typed way to say so: `Promise.reject(e).catch(() => 1)` is a
+        // `Promise<number>` whose fulfilled half no run reaches.
+        let value = if value == Ty::Never { result.clone() } else { value };
         // A `Promise<void>` has no value, so there is nothing to unpack and
         // nothing to answer with. Making a local of that type and returning it
         // emitted `load void`, which is not IR: `p.catch(() => {})` over one
