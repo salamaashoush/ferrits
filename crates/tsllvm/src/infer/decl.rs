@@ -1330,7 +1330,9 @@ impl<'a> Infer<'a> {
                 }
                 let Some(idx) = self.shape_by_name[file].get(name).copied() else { continue };
                 let methods = Self::all_methods(&lit.members);
+                let outer = self.cur_shape.replace(idx);
                 let mut fields = self.signature_fields(&lit.members);
+                self.cur_shape = outer;
                 let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
                 fields.sort_by(layout_cmp);
                 let sh = &mut self.a.shapes[idx as usize];
@@ -1354,7 +1356,9 @@ impl<'a> Infer<'a> {
             }
             let Some(&idx) = self.shape_by_name[file].get(name) else { continue };
             let methods = Self::all_methods(&d.body.body);
+            let outer = self.cur_shape.replace(idx);
             let mut fields = self.signature_fields(&d.body.body);
+            self.cur_shape = outer;
             let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
             fields.sort_by(layout_cmp);
             let sh = &mut self.a.shapes[idx as usize];
@@ -2638,7 +2642,9 @@ impl<'a> Infer<'a> {
                 let built = match self.index_value(&lit.members) {
                     Some(v) => Some(Ty::Dict(Box::new(v))),
                     None => {
+                        let outer = self.cur_shape.replace(idx);
                         let mut fields = self.signature_fields(&lit.members);
+                        self.cur_shape = outer;
                         let keys =
                             js_key_order(fields.iter().map(|f| f.name.clone()).collect());
                         fields.sort_by(layout_cmp);
@@ -2720,7 +2726,9 @@ impl<'a> Infer<'a> {
         let built = match value {
             Some(v) => Some(Ty::Dict(Box::new(v))),
             None => {
+                let outer = self.cur_shape.replace(idx);
                 let own = self.signature_fields(&d.body.body);
+                self.cur_shape = outer;
                 // The base first, which is the order the declaration reads in
                 // and the order `{ ...base, ...own }` enumerates in. A name
                 // the derived interface declares again is the derived one's.
@@ -4366,7 +4374,27 @@ impl<'a> Infer<'a> {
                         let here = self.file;
                         return self.type_ref(r.span, r.type_arguments.as_deref(), &flat, here);
                     }
+                    // A namespace import with a name of any depth behind it,
+                    // which is the one-level case below with the depth left to
+                    // the declaration: `Schema.Annotations.Annotations` is the
+                    // name `Annotations.Annotations` in the file `Schema`
+                    // stands for, and that file knows it flat. Only past one
+                    // level, so a builtin namespace, `Intl` and every other
+                    // question the shallow path asks keeps asking it.
                     let TSTypeName::IdentifierReference(ns) = &q.left else {
+                        if let Some(head) = leftmost(&r.type_name)
+                            && let Some(f) = self.namespace_file(head)
+                            && let Some(flat) = dotted(&r.type_name)
+                            && let Some((_, rest)) = flat.split_once('.')
+                        {
+                            let rest = rest.to_string();
+                            return self.type_ref(
+                                r.span,
+                                r.type_arguments.as_deref(),
+                                &rest,
+                                f,
+                            );
+                        }
                         self.err(r.span, "a qualified type name is one namespace deep here");
                         return Ty::Error;
                     };
@@ -4439,10 +4467,20 @@ impl<'a> Infer<'a> {
                 let of = self.defining_class.clone().or_else(|| self.cur_class.clone());
                 match of {
                     Some(c) => Ty::Class(c),
-                    None => {
-                        self.err(t.span, "`this` is a type only inside a class");
-                        Ty::Error
-                    }
+                    // An interface writes `this` for the same reason a class
+                    // does, and the layout it stands for is the one being
+                    // filled: reserved before its fields, which is what lets a
+                    // member name it at all.
+                    None => match self.cur_shape {
+                        Some(i) => self.a.shape_ty(i),
+                        None => {
+                            self.err(
+                                t.span,
+                                "`this` is a type only inside a class or an interface",
+                            );
+                            Ty::Error
+                        }
+                    },
                 }
             }
             TSType::TSTypeQuery(q) => {
@@ -7601,6 +7639,16 @@ impl Infer<'_> {
 /// A qualified type name as one dotted string, or nothing where a part of it
 /// is not a name. `N.M.I` is what a namespace inside a namespace declares its
 /// member under, and a dot is a character no identifier has.
+/// The name at the far left of a qualified type name, which is the one a
+/// namespace import binds.
+fn leftmost<'a>(t: &'a TSTypeName<'a>) -> Option<&'a IdentifierReference<'a>> {
+    match t {
+        TSTypeName::IdentifierReference(id) => Some(id),
+        TSTypeName::QualifiedName(q) => leftmost(&q.left),
+        _ => None,
+    }
+}
+
 fn dotted(t: &TSTypeName<'_>) -> Option<String> {
     match t {
         TSTypeName::IdentifierReference(id) => Some(id.name.as_str().to_string()),

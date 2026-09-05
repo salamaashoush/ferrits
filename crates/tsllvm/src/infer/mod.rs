@@ -1758,6 +1758,13 @@ pub struct Infer<'a> {
     runs_elsewhere: bool,
     cur_class: Option<String>,
     defining_class: Option<String>,
+    /// The interface whose members are being resolved, so `this` written in
+    /// one has the answer a class member's does.
+    ///
+    /// The layout is reserved before its fields are filled, which is what lets
+    /// a member name it; monomorphic the way the class answer is, so an
+    /// interface extended by another answers itself and never the extender.
+    cur_shape: Option<u32>,
     changed: bool,
     force_f64: bool,
     /// Compile under TypeScript's default index typing (`a[i]: T`) instead of
@@ -2003,6 +2010,7 @@ fn analyze_once<'a>(
         cur_fn: None,
         cur_class: None,
         defining_class: None,
+        cur_shape: None,
         changed: false,
         force_f64: false,
         unchecked_index: opts.unchecked_index,

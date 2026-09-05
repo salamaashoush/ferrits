@@ -56,6 +56,17 @@ which tag. The detection is a cycle detector rather than a rewrite counter,
 which is what stopped `JSONPrimitive` being blamed for a recursion in the
 `JSONArray` beside it.
 
+`this` in a type position is the layout being declared, in an interface as
+well as in a class, and monomorphic in both: an interface another one extends
+answers itself, so `readonly self: this | null` on a base is the base and
+never the extender. That refuses a program TypeScript accepts and never
+answers a wrong one, which is the trade the contract asks for.
+
+A qualified type name is as deep as the declaration wrote it. `A.B.C` where
+`A` is a namespace import is the name `B.C` in the file `A` stands for, which
+is the one-level case with the depth left to the declaration; a namespace
+holding a namespace inside one file was already flattened whole.
+
 A structural type every member of which is a method is satisfied by any value
 that has those methods: the value travels as a witness carrying the pointer
 and the table of those methods bound to it, which is what `process.stdout`
