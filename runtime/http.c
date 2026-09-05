@@ -2495,7 +2495,7 @@ static void out_pump(TsHttp *c) {
 // The handler, and the request it is handed. The request borrows the read
 // buffer, so nothing here may read again until the handler has returned.
 // Answers whatever the handler answered, which is a `Response` or a promise of
-// one: `Awaitable<Response>` in `src/api/http.rs` is what accepts both, and the
+// one: `Awaitable<Response>` in `crates/tsllvm/src/api/http.rs` is what accepts both, and the
 // kind word in the first eight bytes is what tells them apart here. Nothing had
 // to be passed alongside to say which.
 // The handler, in whichever of the two shapes this server has.

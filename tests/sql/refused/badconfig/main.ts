@@ -1,4 +1,4 @@
 // tsllvm-refuses: `sql` has no key `sqlight`; it takes `sqlite` and `postgres`
-// Every key `tsllvm.toml` may hold is named in `src/config.rs`, so a
+// Every key `tsllvm.toml` may hold is named in `crates/tsllvm/src/config.rs`, so a
 // misspelling is an error naming it rather than a setting that does nothing.
 console.log("this program is fine; its configuration is not");

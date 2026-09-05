@@ -273,7 +273,7 @@ TsMap *ts_uv_error_map(void) {
 
 // -------------------------------------------------------------------- stat
 //
-// The order `src/api/stats.rs` names them. That file and this one are the two
+// The order `crates/tsllvm/src/api/stats.rs` names them. That file and this one are the two
 // halves of one list and the index is all that ties them, so a field added to
 // either has to be added to both, in the same place.
 enum {
@@ -294,7 +294,7 @@ enum {
   TS_STAT_N
 };
 
-// The same four times again, as whole nanoseconds. The order `src/api/stats.rs`
+// The same four times again, as whole nanoseconds. The order `crates/tsllvm/src/api/stats.rs`
 // names the `*Ns` members in.
 enum {
   TS_STAT_NS_ATIME,
@@ -521,7 +521,7 @@ TS_ELEM_OPS(ts_elem_stats, TsStats, ts_stats_dup, ts_stats_drop);
 // ------------------------------------------------------------------ statfs
 
 // Alphabetical, which is the layout order and not node's enumeration order.
-// `src/api/record.rs` carries the other one, and `abi-check` compares the two.
+// `crates/tsllvm/src/api/record.rs` carries the other one, and `abi-check` compares the two.
 typedef struct {
   double bavail;
   double bfree;
@@ -542,7 +542,7 @@ typedef struct {
 // to it for exactly that reason.
 //
 // Alphabetical, which is the layout order and not node's enumeration order.
-// `src/api/record.rs` carries the other one, and `abi-check` compares the two.
+// `crates/tsllvm/src/api/record.rs` carries the other one, and `abi-check` compares the two.
 typedef struct {
   TsArray *buffer;
   double bytesRead;
@@ -709,7 +709,7 @@ enum FsForm {
   FS_CLOSED
 };
 
-// Which of those two, as `src/api/fs_promises.rs` numbers them.
+// Which of those two, as `crates/tsllvm/src/api/fs_promises.rs` numbers them.
 enum { TS_ON_DIR_RM = 1, TS_ON_DIR_CP = 2 };
 
 typedef struct TsDir TsDir;

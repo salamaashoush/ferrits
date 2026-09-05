@@ -1,7 +1,7 @@
 // What a compiled pattern needs from the runtime.
 //
 // The matching itself is emitted by the compiler and is not here: see
-// `src/regex/emit.rs`. What is here is the two things a matcher cannot do
+// `crates/tsllvm/src/regex/emit.rs`. What is here is the two things a matcher cannot do
 // for itself, decoding one character above ASCII and building the strings an
 // operation over a whole subject answers with.
 

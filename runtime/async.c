@@ -832,7 +832,7 @@ void tsi_promise_settle_array(TsPromise *p, TsArray *a) {
 // A number is not counted, so the promise needs no operations for it. What it
 // does need is the representation: a promise carries a `number` as the bits of
 // a double, whether or not the code awaiting it holds numbers as integers, and
-// `build.rs` unpacks it that way at every await.
+// `crates/tsllvm/build.rs` unpacks it that way at every await.
 TsPromise *tsi_promise_for_num(void) { return ts_promise_new_of(NULL); }
 
 void tsi_promise_settle_num(TsPromise *p, double v) {
@@ -932,7 +932,7 @@ static void finish_task(TsTask *t) {
 // current context when it is made and installs it when it is entered, and a
 // timer and a microtask do the same. That is the whole mechanism: there is no
 // hook list, no async id and no resource tree, and the three of those are
-// refused by name in `src/api/async_hooks.rs` rather than approximated.
+// refused by name in `crates/tsllvm/src/api/async_hooks.rs` rather than approximated.
 
 // The storage object itself. It holds nothing: a store lives in the context
 // frames, not here, and what this is for is identity. Two `AsyncLocalStorage`
@@ -1011,7 +1011,7 @@ void tsi_als_restore(TsAlsFrame *was) { cur_loop()->als_cur = was; }
 // `als.run(store, fn)`: the binding is pushed, the body runs, and the binding
 // is popped whether the body returned or threw. The compiler emits the pop
 // twice for that reason, on the ordinary edge and on the landing pad, which is
-// what `src/build/lower/async_hooks.rs` is.
+// what `crates/tsllvm/src/build/lower/async_hooks.rs` is.
 //
 // The frame takes its own reference to the store rather than the caller's,
 // which is what `ts_map_insert` does with a key and for the same reason: the

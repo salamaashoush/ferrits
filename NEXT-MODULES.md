@@ -1,6 +1,6 @@
 # The module graph: what it costs, what it gets wrong, and what to build
 
-`src/loader.rs` is the module graph and this is the record for changing it.
+`crates/tsllvm/src/loader.rs` is the module graph and this is the record for changing it.
 Everything below that carries a number was measured on this machine at a load
 average under three, `RUNS=7` and the median taken, against **node 26.8.1**,
 the version `mise.toml` pins. `benchmarks/modules/run.sh` reproduces the table
@@ -190,7 +190,7 @@ estimate were wrong.** What the work found:
 `Term::Throw` in the MIR comes from a source `throw`, and an `Error` is a
 `Ty::Class` built through the class machinery rather than a runtime helper. A
 throw with no AST behind it therefore needs a new runtime function, a row in
-`src/rt/`'s table that is `NORETURN` and pointedly not `NOUNWIND`, a call site
+`crates/tsllvm/src/rt/`'s table that is `NORETURN` and pointedly not `NOUNWIND`, a call site
 in the builder, and a seed into `mir::unwinding_bodies` exactly as the wasm
 wrappers need one. Call it a hundred and fifty lines across six files.
 
@@ -321,7 +321,7 @@ error, and the same property is what makes section 6 possible at all.
 ### File formats
 
 `.ts`, `.tsx`, `.mts`, `.cts` and their JavaScript spellings are source.
-`.wasm` is compiled by `src/wasm/` and held by index on `Graph::wasm`. `.d.ts`
+`.wasm` is compiled by `crates/tsllvm/src/wasm/` and held by index on `Graph::wasm`. `.d.ts`
 is types with no code. `.json` and raw text are not handled at all. Section 4
 is the whole of this.
 
@@ -482,7 +482,7 @@ A fourth kind of gap, for completeness: `@types/node`'s `index.d.ts` is 82
 `/// <reference path="..." />` directives and no imports. The loader follows
 none of them, so the package that is 89 files and 50,704 lines loads as two
 files and 5 KB. Nothing depends on this today because the node surface is
-`src/api/`, but any package whose `types` entry is written that way is silently
+`crates/tsllvm/src/api/`, but any package whose `types` entry is written that way is silently
 empty rather than refused.
 
 ### What the shape should be
@@ -544,7 +544,7 @@ So the pair buys **calling into** a JavaScript package, and it does not buy
 
 The whole-program answer is the dual of `infer_returns`, and it is now
 attempted: **an unannotated parameter is inferred from its call sites**, in
-`infer_params` beside it in `src/infer/check.rs`. Every call site is in hand by
+`infer_params` beside it in `crates/tsllvm/src/infer/check.rs`. Every call site is in hand by
 construction, which is the assumption an ordinary TypeScript checker cannot
 make.
 
@@ -683,7 +683,7 @@ a `src` one: for JSR there is nothing to map, and for everyone else the
 | `.js` `.mjs` `.cjs` alone | same | inferred, weakly | the same, at whatever the inference reached |
 | `.js` with a `.d.ts` | pair, above | the declaration's | the implementation's code |
 | `.d.ts` alone | pair with `code: None` | the declaration's | nothing; calling it is an error |
-| `.wasm` | `Dep::Wasm`, by index | the module's type section | native functions, `src/wasm/emit.rs` |
+| `.wasm` | `Dep::Wasm`, by index | the module's type section | native functions, `crates/tsllvm/src/wasm/emit.rs` |
 | `.json` | not handled | not handled | not handled |
 | raw text | not handled | not handled | not handled |
 
@@ -911,7 +911,7 @@ The prior art agrees on the mechanism and differs on the input.
   finite string-literal unions.
 
 **The last of those is the one this compiler is already built for.** `Ty::StrLit`
-and `Ty::StrSet` exist in `src/ty.rs` today. A specifier does not have to be a
+and `Ty::StrSet` exist in `crates/tsllvm/src/ty.rs` today. A specifier does not have to be a
 syntactic template literal to fold; it has to have a type that is a finite set
 of strings, and the type checker already computes that and already narrows it
 through `typeof`, a literal comparison and a `switch`. So
@@ -1013,7 +1013,7 @@ diverged.
 
 **Works now.** Relative specifiers in every spelling, `./m`, `./m.ts` and
 `./m.js` alike. `node_modules`, including scoped packages and subpaths. A
-package's `exports`, `module` or `main`. The `node:` builtins that `src/api/`
+package's `exports`, `module` or `main`. The `node:` builtins that `crates/tsllvm/src/api/`
 declares, under both `node:fs` and `fs`. Every export form, including
 `export default`, `export { a as b } from` and `export *`. `import * as m`,
 resolved at compile time so `m.parse(s)` is the direct call. `require("./m")`
@@ -1194,7 +1194,7 @@ Nothing was recorded in this area before, so this is the start of the record.
 | Incrementality now | The analyses are whole-program by construction. See section 3. |
 | An optional dependency compiled to a runtime `MODULE_NOT_FOUND` | Estimated at twenty lines, measured at ~150 across six files, and worth less than that: `require` is only typeable in `tsc` because it answers `any`, which this compiler does not have. |
 | Reordering `conditions`'s fixed list to match node | The order belongs to each package's own `exports` object, not to this compiler. No list is right for two packages that disagree. |
-| Following `/// <reference path>` | Worth doing eventually, worth nothing today: the node surface is `src/api/` and no program here reaches a package that needs it. Noted so the next reader knows it was seen, not missed. |
+| Following `/// <reference path>` | Worth doing eventually, worth nothing today: the node surface is `crates/tsllvm/src/api/` and no program here reaches a package that needs it. Noted so the next reader knows it was seen, not missed. |
 
 ---
 

@@ -1,8 +1,9 @@
 [package]
 name = "pgcheck"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 # The second crate that may hold `unsafe`, and a crate for the same reason
 # `sqlcheck` is one. `unsafe_code` is forbidden in the compiler and a forbid

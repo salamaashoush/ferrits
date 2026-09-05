@@ -182,7 +182,7 @@ static void qs_add(TsMap *m, TsString *key, TsString *value) {
 TsMap *ts_qs_parse(TsString *s, TsString *sep, TsString *eq) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_qs_parse` needs "
-         "`Flag::UNKNOWN` in `src/rt/querystring.rs`");
+         "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/querystring.rs`");
   }
   TsMap *m = ts_map_new(1, NULL, tsi_unknown_ops);
   // Node prints one of these as `[Object: null prototype] { ... }`, and a

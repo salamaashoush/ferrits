@@ -918,6 +918,10 @@ fn runtime_plan(args: &[String]) -> ! {
         "include": vendor_include(),
         "cc": tc.cc,
         "cxx": tc.cxx,
+        "features": C_FEATURE_MACROS,
+        "version": env!("CARGO_PKG_VERSION"),
+        "node_version": NODE_COMPAT,
+        "icu_data": ICU_DATA_UNIT,
         "units": list,
     });
     println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
@@ -2062,11 +2066,11 @@ const VENDOR_UNITS: [&str; 64] = [
 /// SQLite's defines, which are in `sqlite_defines.rs` beside `Cargo.toml`.
 ///
 /// A file rather than a constant because a build script cannot read a `const`
-/// out of the crate it builds, and `sqlcheck/build.rs` compiles the same
+/// out of the crate it builds, and `crates/sqlcheck/build.rs` compiles the same
 /// amalgamation into the compiler so that a statement can be prepared while
 /// compiling. What each define is for, and the other three readers, are
 /// written there.
-const SQLITE_DEFINES: [&str; 15] = include!("../sqlite_defines.rs");
+const SQLITE_DEFINES: [&str; 15] = include!("../../../sqlite_defines.rs");
 
 /// BoringSSL, which is `node:crypto`, `crypto.subtle`, `node:tls` and
 /// `node:https`.

@@ -82,15 +82,15 @@ all eight classes that have instances: five format through
 locale's is its own, and a `Duration` goes through `Intl.DurationFormat`.
 
 `Date.prototype.toTemporalInstant` is built and is the one member of that
-surface living on another one: a row in `src/api/` cannot spell a `lib/`
+surface living on another one: a row in `crates/tsllvm/src/api/` cannot spell a `lib/`
 class's type, so `lib/temporal/extend.ts` declares and defines it through the
-declaration merging `src/infer/extend.rs` already had, and a member name is
+declaration merging `crates/tsllvm/src/infer/extend.rs` already had, and a member name is
 what carries the module into a program that never writes `Temporal`. The four
 `Stats` instants are the same mechanism. `NEXT-TEMPORAL.md` is the area file
 and `NEXT-ICU.md` the other one.
 
 Temporal is a `lib/` module reached by the global rather than nine builtin
-types: `GLOBAL_LIBRARIES` in `src/api/mod.rs` lets a global resolve to a
+types: `GLOBAL_LIBRARIES` in `crates/tsllvm/src/api/mod.rs` lets a global resolve to a
 library module, and a library class is an ordinary program class with no
 `ty::BUILTINS` row and no `t!`, `Display` or `mir::rc_managed` arm.
 
@@ -102,12 +102,12 @@ was then refused by name, and it is built now.
 
 ## How the ledger is built, and why not by grep
 
-The API table is not the whole surface, so a diff against `src/api/` reports
+The API table is not the whole surface, so a diff against `crates/tsllvm/src/api/` reports
 gaps that are not there. Three examples, each verified: `Array.prototype.map`,
 `reduce`, `find`, `flat` and `flatMap` are implemented with no table row,
 because their result type comes from a callback; `Math.PI` and its seven
-siblings are constants in `src/build/mod.rs` and `src/infer/expr.rs`; the global
-functions live under the `""` surface in `src/api/globals.rs`. A grep-built list
+siblings are constants in `crates/tsllvm/src/build/mod.rs` and `crates/tsllvm/src/infer/expr.rs`; the global
+functions live under the `""` surface in `crates/tsllvm/src/api/globals.rs`. A grep-built list
 says all of those are missing.
 
 The oracle that cannot be wrong here is the compiler, so the ledger asks it.
@@ -132,7 +132,7 @@ The oracle that cannot be wrong here is the compiler, so the ledger asks it.
 contract holds across the whole surface: nothing measured here is silently
 absent. What separates `declared` from `undeclared` is not whether a program is
 told, it is whether anyone decided. A `Todo` carries a promise and a line in
-`src/api/`; `is not supported` is the compiler answering from the absence of
+`crates/tsllvm/src/api/`; `is not supported` is the compiler answering from the absence of
 one. Reducing `undeclared` is the working loop, and `declared` is where a member
 goes on the way to `built`.
 
@@ -143,7 +143,7 @@ first time needs an example beside it.
 ## The work, in value order
 
 Declare before building. Every gap named above should be a `Lower::Todo` in
-`src/api/` before it is a built member, so a program reaching one is told which
+`crates/tsllvm/src/api/` before it is a built member, so a program reaching one is told which
 member is missing by name rather than being told the surface has no such method.
 That is the working loop `CLAUDE.md` describes and it is what makes the order
 below safe to interrupt.
@@ -162,7 +162,7 @@ one per scope meaning the answer is always this one.
 the choice `JSON.parse` makes for a `SyntaxError`: `name`, `message` and what
 an uncaught one prints are node's, and `error` and `suppressed` are own
 properties of the instance that this class has no slots for, so both are
-declared in `src/api/dispose.rs` and refused by name.
+declared in `crates/tsllvm/src/api/dispose.rs` and refused by name.
 
 Three things are still refused by name, and each is a sentence naming what to
 write instead. `await using` suspends where its scope exits, so every path out
@@ -192,7 +192,7 @@ source at the same index, so what comes out is a position per source: a tuple
 for the first and a record of the same keys for the second. Neither is
 something a table line can say, a line declaring one parameter type and one
 result, so both are read off the argument as it is written by `tc_zip` in
-`src/infer/call.rs`, the way `Array.of` and `Object.is` are. A `from` rule
+`crates/tsllvm/src/infer/call.rs`, the way `Array.of` and `Object.is` are. A `from` rule
 would have seen the tuple where the argument is annotated as one and nothing
 where it is the array literal nearly every call writes; TypeScript does not
 infer a tuple from `[numbers, strings]` either, it gets one because its
@@ -220,7 +220,7 @@ does do at run time is check its text: an object, an array, whitespace or a
 number the grammar does not admit is a `SyntaxError` naming itself.
 
 The reviver's third argument, which carries `source`, is the other half of the
-same proposal and waits on the reviver, which `src/api/json.rs` refuses by name.
+same proposal and waits on the reviver, which `crates/tsllvm/src/api/json.rs` refuses by name.
 
 **5. Temporal, which is built.** All 243 members, and not nine builtin types:
 that was one route stated as the only one. A plain
@@ -326,7 +326,7 @@ easiest way to waste a session. The ledger exists for this.
 **A class the compiler synthesises can also be a surface, and used to hide it.**
 `Error` is both, and a static call on it stopped at the class half: it found no
 static method and answered "declared but not implemented yet" for whatever the
-table held, built or not. So `src/api/error.rs` was unreachable and its members
+table held, built or not. So `crates/tsllvm/src/api/error.rs` was unreachable and its members
 would have gone on reading as unbuilt however they were lowered. Both halves
 fall through to the table now, `infer` to `tc_surface_call` and `build` to
 `static_table_call`, and the same shape will come up for every future surface
@@ -351,7 +351,7 @@ over the matches did not stop. The two also print apart now, `pattern` against
 `RegExp`: they used to print the same, so `const r = /a/; r.source` said the
 member does not exist while `const r: RegExp = /a/` read it, and eleven built
 members counted as missing because the ledger's probe wrote the first form. A
-compiled pattern's accessors fold, `src/regex/mod.rs`'s `accessor` being the
+compiled pattern's accessors fold, `crates/tsllvm/src/regex/mod.rs`'s `accessor` being the
 one list the checker types them from and the builder folds them with.
 
 **A sum is compared by what its slot holds, in three places and not one.**

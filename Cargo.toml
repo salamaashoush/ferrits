@@ -1,18 +1,26 @@
-[package]
-name = "tsllvm"
+# The workspace: four crates under `crates/`, and what they share.
+#
+# `tsllvm` is the compiler and the only default member, so `cargo build
+# --release` at the root builds it and nothing else; `gate` is the runner
+# behind `just check`, run through the `cargo gate` alias in `.cargo/`. The
+# two small ones exist so that `unsafe_code = "forbid"` below can stay exactly
+# what it says: checking a program's SQL while compiling means calling sqlite
+# and postgres's own parser, and a `forbid` cannot be lifted by an `allow`, so
+# `sqlcheck` and `pgcheck` hold those calls behind a crate boundary.
+#
+# Every version is pinned here, once, and a member writes `workspace = true`.
+[workspace]
+resolver = "3"
+members = ["crates/tsllvm", "crates/sqlcheck", "crates/pgcheck", "crates/gate"]
+default-members = ["crates/tsllvm"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.98"
+publish = false
 
-# Two members, and they exist so that `unsafe_code = "forbid"` below can stay
-# exactly what it says. Checking a program's SQL while compiling means calling
-# sqlite and postgres's own parser, and a `forbid` cannot be lifted by an
-# `allow`; `sqlcheck` and `pgcheck` hold those calls, the first linking the
-# same amalgamation a program links and the second the parser postgres itself
-# is built from.
-[workspace]
-members = ["sqlcheck", "pgcheck", "gate"]
-
-[dependencies]
+[workspace.dependencies]
 oxc_allocator = "=0.147.0"
 oxc_ast = "=0.147.0"
 oxc_ast_visit = "=0.147.0"
@@ -23,73 +31,28 @@ oxc_syntax = "=0.147.0"
 # Node and TypeScript module resolution, which is a specification rather than
 # an algorithm anyone should transcribe twice. It shares the organisation's
 # name and none of its crates, so it is not held to the pin above.
-#
-# What it answers that 193 hand-written lines did not: an `exports` object's
-# conditions in the order the package wrote them rather than in an order we
-# prefer, which was a silent divergence; `exports` subpath patterns;
-# `imports`; `typesVersions`; and `resolve_dts`, which finds the declaration a
-# `.js` is typed by instead of finding it *instead of* the `.js`.
 oxc_resolver = "=11.24.3"
-# The same hasher oxc already pulls in. Keys here are node, symbol and block
-# ids, which are small integers: SipHash exists to survive hostile keys and
-# these come from the file being compiled. It is also seeded rather than
-# random, so what the compiler emits no longer varies between runs.
+# The same hasher oxc already pulls in, seeded rather than random, so what
+# the compiler emits does not vary between runs.
 rustc-hash = "=2.1.3"
-# A package's manifest where one has to be read, and postgres's parse tree for
-# `src/infer/pgbind.rs`, which is the one that decides the version.
-#
-# There used to be a package manager here, `aube`, behind `tsllvm install` and
-# `tsllvm add`. It is gone and nothing replaced it: resolution, fetching, the
-# store, the lockfile and the `node_modules` layout are a package manager's job
-# and there are good ones. `tokio` went with it, having existed only to block
-# on one async call at a time.
-#
-# What replaced the *command* is no command at all. A build that cannot resolve
-# a bare specifier runs the project's own package manager, once, and asks
-# again, which is what `cargo build` does; `src/loader.rs::install_once` is the
-# whole of it and it is reached only after a resolution has already failed.
 serde_json = "=1.0.151"
-
-# The same sqlite a program links, so a statement can be prepared while
-# compiling. `sqlcheck/build.rs` compiles `runtime/vendor/sqlite/sqlite3.c`
-# with the defines in `sqlite_defines.rs`, which is the list `src/main.rs`
-# compiles the program's copy with: an answer from a different build is not an
-# answer about the program that will run.
-sqlcheck = { path = "sqlcheck" }
-
-# postgres's own parser, so a statement written for postgres is checked by the
-# thing that will run it. There is no embeddable postgres the way there is an
-# embeddable sqlite, so this is the syntax half only: `pg_query_parse` resolves
-# no name at all, and the binder that does is `src/infer/pgsql.rs`.
-pgcheck = { path = "pgcheck" }
-
-# The compiler carries `runtime/` inside it, which is 18 MB of C, C++ and
-# assembly across 764 files, and 3.3 MB of it deflated. Pure Rust and no build
-# script of its own: `zstd` is a megabyte smaller and pulls a C build into a
-# compiler whose whole argument is that it does not need one.
-miniz_oxide = "=0.8.9"
-
-# `tsllvm.toml`, which is what this compiler is told about a program that the
-# program's own source cannot say. A file of its own rather than a key in
-# `tsconfig.json`, for the reason `src/config.rs` gives.
-#
-# Six crates, measured by removing it and re-resolving: 121 with and 115
-# without, the six being `toml`, `toml_parser`, `toml_datetime`, `toml_writer`,
-# `serde_spanned` and `winnow`. It was free when `aube` was in this file, which
-# brought it; it is not now, and it is still the right call. Writing a TOML
-# subset by hand would have avoided the six and accepted a file format that is
-# not TOML, and a reader that takes what TOML rejects is a divergence.
+# `tsllvm.toml` and the benchmark manifest. Six crates, measured by removing
+# it: 121 with and 115 without. A TOML subset written by hand would have
+# accepted a file that is not TOML, and a reader that takes what TOML rejects
+# is a divergence.
 toml = "=1.1.5"
+# The compiler carries `runtime/` and `lib/` inside it, 18 MB of C, C++ and
+# assembly and 3.3 MB deflated. Pure Rust and no build script of its own:
+# `zstd` is a megabyte smaller and pulls a C build into a compiler whose whole
+# argument is that it does not need one.
+miniz_oxide = "=0.8.9"
+sqlcheck = { path = "crates/sqlcheck" }
+pgcheck = { path = "crates/pgcheck" }
 
 # The compiler contains no `unsafe`, and this is what keeps it that way. Every
 # pointer trick in this project lives under `runtime/`, where C can be held to
-# it by the warning set rather than hidden behind a Rust block.
-[build-dependencies]
-miniz_oxide = "=0.8.9"
-
-[lints]
-workspace = true
-
+# it by the warning set rather than hidden behind a Rust block. The two crates
+# that must hold `unsafe` lift the forbid for themselves and nothing else.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 absolute_paths_not_starting_with_crate = "deny"

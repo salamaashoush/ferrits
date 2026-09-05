@@ -21,7 +21,7 @@ and the formatter lives in a slot built once for the program, which is what a
 JIT cannot do and is worth 30x on construction. The library is **vendored**
 under `runtime/vendor/icu/`, sources and the 31.6 MB data package both, so a
 program's output stopped being a function of the machine that built it, and
-`--icu` slices that package per program: `src/icu.rs` reads and writes ICU's
+`--icu` slices that package per program: `crates/tsllvm/src/icu.rs` reads and writes ICU's
 own format rather than shelling out to `icupkg`, and a program that formats a
 number in one locale carries 21 of its 4,305 items. All ten surfaces ECMA-402
 has are built, sixty members with seven `Todo`s left, and 147,376 generated
@@ -31,11 +31,11 @@ that file's "what is left, measured".
 
 `NEXT-EXTEND.md` is two built areas that were one brief. What a program may add
 to a surface this compiler laid out, which is TypeScript's four
-declaration-merging forms over four targets, with `src/infer/extend.rs` the
+declaration-merging forms over four targets, with `crates/tsllvm/src/infer/extend.rs` the
 mechanism and `tests/types/merge_*` the gate. And SQL checked while
-compiling, the way sqlx does it without the server or the cache: `src/infer/sql.rs`
+compiling, the way sqlx does it without the server or the cache: `crates/tsllvm/src/infer/sql.rs`
 prepares every statement a program writes out against the schema the program's
-own `CREATE TABLE` carries, and `sqlcheck/` is the sqlite it prepares them
+own `CREATE TABLE` carries, and `crates/sqlcheck/` is the sqlite it prepares them
 with. Its second schema source is built and is a `.sql` file named in
 `tsllvm.toml` rather than in `tsconfig.json`; the section below on what a
 program is told says why.
@@ -57,8 +57,8 @@ and no type change. `Ty::Sql` is the connections a program shares and
 `Ty::SqlConn` is one of them, which is what lets `begin` pin one while the pool
 hands the others out; the borrow ends in `runtime/pg.c` rather than in a
 landing pad, because the release has to happen where a query throws too. And
-the checking is built: `pgcheck/` is postgres's own parser for the syntax and
-`src/infer/pgbind.rs` is the binder for the names and types, which takes a
+the checking is built: `crates/pgcheck/` is postgres's own parser for the syntax and
+`crates/tsllvm/src/infer/pgbind.rs` is the binder for the names and types, which takes a
 `SELECT *` from node's hash table at 180 nanoseconds a row to a laid-out record
 at 91.
 
@@ -79,7 +79,7 @@ is a thread" section before touching `runtime/worker.c`, the bump arena in
 decided about what may cross a port is the rule the rest of that area rests on,
 and it is in the *type*: `Ty::Worker` and `Ty::MessagePort` carry what each end
 sends and what its `message` listener is handed, because a member's signature
-is a function of its receiver and of nothing else. `src/infer/ports.rs` fills
+is a function of its receiver and of nothing else. `crates/tsllvm/src/infer/ports.rs` fills
 the pair from the annotation on the listener at each end, before any body is
 typed, so a `postMessage` is checked against a parameter declared in a file the
 sender never reads. A `number` crosses as a word, a `string` crosses by being
@@ -88,7 +88,7 @@ anything else is a compile error naming the annotation that asked for it.
 
 `tsllvm:parallel` is the other half of that area and is a different mechanism.
 A callback is **lifted into a thread entry point while compiling**, so there is
-no second file, no port and no message: `src/build/lower/parallel.rs` writes a
+no second file, no port and no message: `crates/tsllvm/src/build/lower/parallel.rs` writes a
 kernel per call site whose loop calls the lifted lambda by name, LLVM inlines
 it, and the loop vectorises like one written out. That takes the parallel map
 to 21 ms against rayon's 20 where the worker program is 44, and a recursive
@@ -124,7 +124,7 @@ task's.
 current edition is built, which is declared and refused by name, and which the
 compiler has never heard of. Its counts come from `es/LEDGER.md`, which
 `just ledger` regenerates by compiling a probe per member, so read the ledger
-rather than trusting a number in prose. A grep over `src/api/` is not the same
+rather than trusting a number in prose. A grep over `crates/tsllvm/src/api/` is not the same
 question and gets it wrong in both directions.
 
 ## The compatibility contract
@@ -143,7 +143,7 @@ is what ships, and is what a commit needs. Every check is cached by content,
 so a second run against the same compiler is seconds and a compiler change
 recomputes only the programs whose binary changed. `examples/` holds the
 programs that are examples, and they are checked too; a fixture that exists
-to hold the compiler to something lives under `tests/<group>/`. `gate/README.md`
+to hold the compiler to something lives under `tests/<group>/`. `crates/gate/README.md`
 is the design, the directives a fixture may carry, and the numbers.
 `just bench` is the benchmarks, with instructions retired as the regression
 signal and a baseline to compare against; a number in a brief is one of its
@@ -165,8 +165,8 @@ never an approximation.
 
 ## The API surface is one table
 
-Every method, static, global and node module is declared in `src/api/`, one
-file per service, and `infer.rs` and `build.rs` both read it. A member is a
+Every method, static, global and node module is declared in `crates/tsllvm/src/api/`, one
+file per service, and `infer.rs` and `crates/tsllvm/build.rs` both read it. A member is a
 line carrying its signature and how it lowers, so the two cannot disagree about
 arity, which they used to and which produced IR that verified and then
 miscompiled.
@@ -182,7 +182,7 @@ Four ways a member lowers:
   length, or pass a constant the source never wrote. Most members are this.
 - **`Intrinsic`** is an LLVM intrinsic over doubles, which folds for a constant
   argument and is one instruction otherwise. `Math` is all of these.
-- **`Custom`** names the function that lowers it, in `src/build/lower/`, for
+- **`Custom`** names the function that lowers it, in `crates/tsllvm/src/build/lower/`, for
   the ones that are control flow: `push` growing a payload, `Map.set` storing
   through an interior pointer with the counting either side. The line reads
   `Custom(lower::array::method)`, so a member with nothing behind it and a
@@ -210,7 +210,7 @@ it makes what is left countable, and it keeps the contract: the alternative to
 a divergence is stopping, never an approximation.
 
 `abi-check` is what holds the ends together: a runtime function whose name
-starts `ts_` must be in `src/rt/`'s table with a matching signature, anything
+starts `ts_` must be in `crates/tsllvm/src/rt/`'s table with a matching signature, anything
 internal to the runtime starts `tsi_` instead, and every member's `Rt` lowering
 must name a helper that exists and pass it the number of arguments it takes.
 
@@ -221,11 +221,11 @@ Three sizes of change, and the first is nearly all of them.
 **A member on a surface that exists**, which is also what turning a `Todo` into
 a built member is:
 
-1. The line in `src/api/<service>.rs`, carrying the signature and the lowering.
+1. The line in `crates/tsllvm/src/api/<service>.rs`, carrying the signature and the lowering.
 2. If it calls a helper the runtime does not have, the helper in `runtime/` and
-   its line in `src/rt/<service>.rs`, which sits beside the api file on purpose.
+   its line in `crates/tsllvm/src/rt/<service>.rs`, which sits beside the api file on purpose.
 3. If its lowering is control flow rather than a call, the function in
-   `src/build/lower/<service>.rs`, named by the member:
+   `crates/tsllvm/src/build/lower/<service>.rs`, named by the member:
    `Custom(crate::build::lower::array::method)`.
 
 Nothing else, and in particular no dispatch: a member the table names is found
@@ -235,15 +235,15 @@ arguments the member passes it.
 **A whole new surface** is three files carrying its name and one line
 registering each:
 
-- `src/api/<x>.rs`, plus `mod <x>;` and `<x>::MEMBERS` in `TABLES`, both in
-  `src/api/mod.rs`
-- `src/rt/<x>.rs`, plus `mod <x>;` and `<x>::MEMBERS` in `TABLES`, both in
-  `src/rt/mod.rs`
-- `src/build/lower/<x>.rs` for whatever is `Custom`, plus `pub mod <x>;` in
-  `src/build/lower/mod.rs`
+- `crates/tsllvm/src/api/<x>.rs`, plus `mod <x>;` and `<x>::MEMBERS` in `TABLES`, both in
+  `crates/tsllvm/src/api/mod.rs`
+- `crates/tsllvm/src/rt/<x>.rs`, plus `mod <x>;` and `<x>::MEMBERS` in `TABLES`, both in
+  `crates/tsllvm/src/rt/mod.rs`
+- `crates/tsllvm/src/build/lower/<x>.rs` for whatever is `Custom`, plus `pub mod <x>;` in
+  `crates/tsllvm/src/build/lower/mod.rs`
 
 A surface a program can `import` is also a line in `MODULES`. A new
-`runtime/<x>.c` is a line in `RUNTIME_UNITS` in `src/main.rs`, whose length is
+`runtime/<x>.c` is a line in `RUNTIME_UNITS` in `crates/tsllvm/src/main.rs`, whose length is
 written out beside it.
 
 **A surface of this project's own** goes under the `tsllvm:` prefix, and the
@@ -278,7 +278,7 @@ two of everything it binds. A file an `import` also reaches is not one, and a
 worker reaching a module binding in one is a compile error naming the binding.
 
 **A surface that is TypeScript rather than a table** is a file under `lib/` and
-a line in `LIBRARIES` in `src/api/mod.rs`. `build.rs` packs `lib/` into the
+a line in `LIBRARIES` in `crates/tsllvm/src/api/mod.rs`. `crates/tsllvm/build.rs` packs `lib/` into the
 binary beside `runtime/`, the loader resolves the specifier to the unpacked
 copy, and what a program imports is compiled with it. That is the right shape
 wherever the surface is a data structure and not a syscall: `lib/tui/` is a
@@ -314,7 +314,7 @@ every other global here.
 
 The library is the surface and the table is what has been decided and not
 built: `namespace_of` asks the module for a name first and falls through to
-`src/api/` for one it does not export. `Temporal` has nothing left in the
+`crates/tsllvm/src/api/` for one it does not export. `Temporal` has nothing left in the
 table, all nine classes being built, so the fall-through is there for the next
 global rather than for this one. It is at the namespace level and does not
 reach an instance member, so a class the library exports carries its whole
@@ -326,8 +326,8 @@ on all eight classes that have instances. Five format through
 **A member of a library's surface may live on another one**, and it is not a
 row here. `Date.prototype.toTemporalInstant` answers a `Temporal.Instant`,
 which is an ordinary program class with no `ty::BUILTINS` row and no `t!` arm,
-so no line in `src/api/` can spell its type. What can is TypeScript, and
-`src/infer/extend.rs` is already the mechanism for a member declared and
+so no line in `crates/tsllvm/src/api/` can spell its type. What can is TypeScript, and
+`crates/tsllvm/src/infer/extend.rs` is already the mechanism for a member declared and
 defined in a program over a surface this compiler laid out: `lib/temporal/`
 carries both halves in `extend.ts` and the two tables carry nothing.
 
@@ -344,8 +344,8 @@ three siblings: node has them under `bigint: true` and this compiler has one
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its
 element operations, plus:
 
-- the variant in `src/ty.rs`
-- an arm in the `t!` macro in `src/api/mod.rs`, so the table can spell it
+- the variant in `crates/tsllvm/src/ty.rs`
+- an arm in the `t!` macro in `crates/tsllvm/src/api/mod.rs`, so the table can spell it
 - an arm in `Display` and one in `mir::rc_managed`
 
 Those last two are exhaustive matches, so the compiler refuses to build until
@@ -362,7 +362,7 @@ in that table and still costs an arm in each of the five.
 
 A build that cannot resolve a bare specifier runs the project's own package
 manager, once, and asks again. That is `cargo build`'s shape and it is the
-whole of it: `src/loader.rs::install_once` is reached only where a resolution
+whole of it: `crates/tsllvm/src/loader.rs::install_once` is reached only where a resolution
 has already failed, so a build with everything installed pays nothing. Which
 manager is the project's own comes from its lockfile, `bun.lock` and the four
 others, because that is the file that says which one made `node_modules`; with
@@ -379,7 +379,7 @@ by name now and say that a build already does it. Adding a dependency is
 
 `tsllvm.toml`, the first one at or above the entry, is what this compiler is
 told about a program that the program's own source cannot say.
-`src/config.rs` is the reader, every key it may hold is named in `KEYS` there
+`crates/tsllvm/src/config.rs` is the reader, every key it may hold is named in `KEYS` there
 so a misspelling is an error naming it, and paths in it are relative to the
 file that named them. There is no `extends` chain: `tsconfig.json` has one
 because its ecosystem layers presets, and nothing layers this.
@@ -405,23 +405,23 @@ member of its own rather than a block. `sqlcheck` holds the sqlite that
 prepares a program's statements while it compiles, and `pgcheck` holds
 postgres's own parser, extracted as `libpg_query`, which does the same for
 postgres as far as a parser can: it resolves no name, so the binder that reads
-names and types out of its tree is `src/infer/pgbind.rs`. Every pointer stays
+names and types out of its tree is `crates/tsllvm/src/infer/pgbind.rs`. Every pointer stays
 in each crate's `.c`, so what crosses into Rust is a length, a small integer
 and bytes copied into a buffer the caller owns.
 
 That is the compiler's own boundary and not the runtime's. `runtime/` is C the
-*program* links and has no Rust in it at all, and `build.rs` packs every `.c`
+*program* links and has no Rust in it at all, and `crates/tsllvm/build.rs` packs every `.c`
 and `.h` under it into the binary. So what the *compiler* links lives beside
-the crate that links it, `pgcheck/vendor/`, and not under `runtime/vendor/`:
+the crate that links it, `crates/pgcheck/vendor/`, and not under `runtime/vendor/`:
 nine megabytes of postgres headers inside every binary would be nine megabytes
 nothing reads.
 
 ## WebAssembly is compiled, not interpreted
 
-`src/wasm/` is its own mechanism and does not go through the API table. A
+`crates/tsllvm/src/wasm/` is its own mechanism and does not go through the API table. A
 `.wasm` file is a `Dep::Wasm` in the loader, its type section becomes the
 signatures `infer` reads, and each function becomes an LLVM function
-`src/wasm/emit.rs` writes directly, exactly as `src/regex/` writes a matcher.
+`crates/tsllvm/src/wasm/emit.rs` writes directly, exactly as `crates/tsllvm/src/regex/` writes a matcher.
 Going through the MIR would carry every wasm number as this compiler's
 `number`, which is an `i64` or a `double`, and pay a truncation on every
 `i32.add`.
@@ -447,8 +447,8 @@ compiler declines stops the build; it never runs approximately.
 
 ## A program may add to the surface, and that is not the table
 
-`src/infer/extend.rs` is where a member the *program* declares lives, and it is
-deliberately not `src/api/`. A `Member` is `'static` data whose signature is
+`crates/tsllvm/src/infer/extend.rs` is where a member the *program* declares lives, and it is
+deliberately not `crates/tsllvm/src/api/`. A `Member` is `'static` data whose signature is
 two bare function pointers, so a signature that exists for one compilation has
 nowhere to live in it. There are two stores and one question: `api::method`
 first, then `Analysis::extension`, under `api::surfaces_for`'s order, which is
@@ -463,7 +463,7 @@ another module's export. `tests/types/merge_*.ts` pins all of it and
 `ROADMAP.md`'s "The extension decisions" is why each is the way it is.
 
 **A constructor is still not a member.** `new X(...)` is an arm in `tc_new`
-(`src/infer/call.rs`) and in `new_expr` (`src/build/new.rs`), so those two
+(`crates/tsllvm/src/infer/call.rs`) and in `new_expr` (`crates/tsllvm/src/build/new.rs`), so those two
 halves are written by hand and can disagree. What the table can say is that it
 knows the name and has not built it, which `has_surface` is for. `Array.from`
 is the other one left: it has no static surface at all.

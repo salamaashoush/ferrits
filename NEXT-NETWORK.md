@@ -26,8 +26,8 @@ structural refusal away, and neither of those two is a network problem.
 ## Where to read first, in this order
 
 1. `CLAUDE.md`. The repo's own rules, and they win over anything here. The two
-   that decide most questions: the API surface is one table in `src/api/` with
-   `abi-check` holding it against `src/rt/`, and an unsupported construct is a
+   that decide most questions: the API surface is one table in `crates/tsllvm/src/api/` with
+   `abi-check` holding it against `crates/tsllvm/src/rt/`, and an unsupported construct is a
    compile error naming it rather than an approximation.
 2. `NEXT-HTTP.md`. Sections 3a and 4 are the current ones. 3a is what the three
    frameworks actually stop on, measured rather than predicted; 4 is what the
@@ -39,7 +39,7 @@ structural refusal away, and neither of those two is a network problem.
 4. `ROADMAP.md`, "The crypto and protocol decisions". What BoringSSL is already
    used for, and the rule about one entry point per algorithm family rather than
    a dispatcher. That section replaced `NEXT-CRYPTO.md`, whose list is now the
-   `Lower::Refused` lines in `src/api/`.
+   `Lower::Refused` lines in `crates/tsllvm/src/api/`.
 5. `runtime/vendor/NOTICE`. Every vendored library, why it rather than the
    alternatives, and the measurement behind each. Read this before proposing a
    sixth.
@@ -121,7 +121,7 @@ What it does need, in the order it blocks:
   connection state machine does not have yet. Read `serve_one` and
   `body_finished` before designing it.
 - **A `WebSocket` builtin type** with a closed event set: `open`, `message`,
-  `close`, `error`. `src/api/event.rs` is that mechanism and it needs no general
+  `close`, `error`. `crates/tsllvm/src/api/event.rs` is that mechanism and it needs no general
   `EventEmitter`, which is the same thing `http.ClientRequest` proved at
   `2e093cf`.
 - **The client half**, which is `httpc.c`'s connection with the upgrade
@@ -215,7 +215,7 @@ Hono stops on its own shipped JavaScript, not on any member. Its npm package is
 `dist/*.js` with declarations in a **parallel tree** at `dist/types/*.d.ts`.
 TypeScript's own per-file resolution takes a relative `./http-exception.js` to
 `dist/http-exception.d.ts`, which is not there, so `pair_types` in
-`src/loader.rs` correctly finds nothing and every field and parameter is
+`crates/tsllvm/src/loader.rs` correctly finds nothing and every field and parameter is
 unannotated. tsc never notices because it never compiles `dist/*.js` at all.
 
 Measured errors on a four-line Hono program: eight unannotated parameters,
@@ -251,7 +251,7 @@ Built since: `https.createServer`, `url.fileURLToPath`, `url.pathToFileURL`,
 unchanged and the reasons written beside each are still true.
 
 Countable, and each names itself when a program reaches it. `grep -rn
-'Lower::Todo' src/api/` is the list; these are the network ones:
+'Lower::Todo' crates/tsllvm/src/api/` is the list; these are the network ones:
 
 - `http`: `setEncoding`, `appendHeader`, `flushHeaders`, `blob`, `formData`,
   `Headers.forEach`
@@ -278,7 +278,7 @@ that are plain work rather than a type problem.
 `Readable` and `Writable` are **built**, and they were built without one. This
 section used to say the general emitter blocked them; it did not. Their event
 sets are *closed*, `data`, `end`, `error`, `close`, `drain` and `finish`, which
-is the case `src/api/event.rs` resolves at compile time by naming a helper per
+is the case `crates/tsllvm/src/api/event.rs` resolves at compile time by naming a helper per
 event, and `runtime/nodestream.c` is the adapter over the web streams that
 `node:https` is over `http.serve`. `http.ClientRequest` at `2e093cf` showed the
 same thing first.
@@ -333,7 +333,7 @@ Do not re-derive these. They are in `runtime/vendor/NOTICE`, `ROADMAP.md`'s
   thing this design is arranged to avoid.
 - **A general `EventEmitter` as a prerequisite for `http.request`.** Measured
   and wrong: a `ClientRequest` has two events with known signatures and
-  `src/api/event.rs` resolves them at compile time. Do not assume the same of
+  `crates/tsllvm/src/api/event.rs` resolves them at compile time. Do not assume the same of
   `WebSocket`; check whether its event set is closed before reaching for the
   general one. It is.
 - **The same, as a prerequisite for `node:stream`'s classes.** Wrong twice
@@ -427,7 +427,7 @@ this work will hit first.
 - **Microtasks drain before pool completions in `pump_once`.** That order is
   node's and is load-bearing.
 - **The C test scripts read the unit lists, the include list and the vendored
-  defines from `src/main.rs`.** A new vendored tree means all three agree.
+  defines from `crates/tsllvm/src/main.rs`.** A new vendored tree means all three agree.
 - **`just conformance` compiles `.reference.ts` files too.** One that uses a
   narrowing this compiler rejects needs an `// engines-only:` marker, and one
   where bun disagrees with node needs `// bun-diverges:` with the reason.

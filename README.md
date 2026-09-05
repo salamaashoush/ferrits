@@ -15,7 +15,7 @@ No VM, no JIT, no bytecode: the output is an ordinary Mach-O/ELF binary.
    |                                bounds-check removal, escape analysis
    v
  Analysis (NodeId -> Ty, Repr)
-   |  build.rs                      a control flow graph, no type logic
+   |  crates/tsllvm/build.rs                      a control flow graph, no type logic
    v
  MIR (blocks, places, operands)
    |  rc.rs                         reference counting, placed by liveness
@@ -138,7 +138,7 @@ which runs every check at once on every core and remembers each answer by the
 hash of everything it depends on: node's output for a source file, tsc's
 verdict, the binary a compiler produced, and what that binary printed. A second
 run against the same compiler is seconds; a compiler change recomputes only the
-programs whose binary changed. `just --list` shows the lot, and `gate/README.md`
+programs whose binary changed. `just --list` shows the lot, and `crates/gate/README.md`
 has the design and the numbers. The fixtures are under `tests/`, one directory
 per group; `examples/` holds the programs that are examples, and those are
 checked as well. The compiler is built with `unsafe_code` forbidden and every
@@ -339,7 +339,7 @@ object to link.
 
 What resolves: relative paths, `node_modules` including scoped packages and
 subpaths, a package's `exports`, `module` or `main`, and the `node:` builtins
-in `MODULES` in `src/api/mod.rs`, which is the same list `module.isBuiltin`
+in `MODULES` in `crates/tsllvm/src/api/mod.rs`, which is the same list `module.isBuiltin`
 answers from. A specifier written `./m.js` finds `./m.ts`, which is what
 `moduleResolution: nodenext` does. `export` in every form, including
 `export default`, `export { a as b } from`, and `export *`. `import * as m`
@@ -374,8 +374,8 @@ be.
 
 ## The node surface
 
-Every method, static, global and node module is one line in `src/api/`, and
-`infer.rs` and `build.rs` both read it, so the two cannot disagree about arity
+Every method, static, global and node module is one line in `crates/tsllvm/src/api/`, and
+`infer.rs` and `crates/tsllvm/build.rs` both read it, so the two cannot disagree about arity
 or about what a member lowers to. `tsllvm abi-check` holds that table against
 the runtime's own: a helper a member names has to exist and take the number of
 arguments the member passes it.
@@ -385,7 +385,7 @@ the pieces a first example needed:
 
 - **`node:os`**, every member node has. `cpus()` and `userInfo()` answer
   records the runtime lays out and the compiler counts, which is what
-  `src/api/record.rs` is for: the fields are fixed, so the layout is known
+  `crates/tsllvm/src/api/record.rs` is for: the fields are fixed, so the layout is known
   before any program is read, and the counting operations travel to the
   runtime as an argument rather than the runtime naming a shape. `os.constants`
   is three namespaces of platform numbers, and a signal one platform has and
@@ -1174,24 +1174,24 @@ count of refused constructs rather than a share of programs that run.
 ## Layout
 
 ```
-src/ty.rs      Ty (the TypeScript type) and Repr (i64 or double)
-src/loader.rs  module resolution, parsing, one id space, dependency order
-src/infer/     type check, representation fixpoint, BCE, escape analysis;
+crates/tsllvm/src/ty.rs      Ty (the TypeScript type) and Repr (i64 or double)
+crates/tsllvm/src/loader.rs  module resolution, parsing, one id space, dependency order
+crates/tsllvm/src/infer/     type check, representation fixpoint, BCE, escape analysis;
                one file per pass
-src/mir.rs     the mid-level representation
-src/build/     AST to MIR; the only place that knows about syntax. One file
+crates/tsllvm/src/mir.rs     the mid-level representation
+crates/tsllvm/src/build/     AST to MIR; the only place that knows about syntax. One file
                per syntactic category, and lower/ for the members whose
                lowering is control flow, one file per surface
-src/rc.rs      reference counting, placed by liveness
-src/verify.rs  invariants checked between passes
-src/emit.rs    MIR to LLVM IR; contains no type inference
-src/main.rs    driver
-src/api/       the API surface, one file per service; infer and build read it
-src/wasm/      WebAssembly: the binary decoded, and the LLVM functions a
+crates/tsllvm/src/rc.rs      reference counting, placed by liveness
+crates/tsllvm/src/verify.rs  invariants checked between passes
+crates/tsllvm/src/emit.rs    MIR to LLVM IR; contains no type inference
+crates/tsllvm/src/main.rs    driver
+crates/tsllvm/src/api/       the API surface, one file per service; infer and build read it
+crates/tsllvm/src/wasm/      WebAssembly: the binary decoded, and the LLVM functions a
                module becomes. mod.rs the shapes, parse.rs the format,
                emit.rs the translation, simd.rs the vector proposal,
                wasi.rs what preview 1 declares and which of it is built
-src/rt/        the runtime's C surface, one file per service, beside its api/
+crates/tsllvm/src/rt/        the runtime's C surface, one file per service, beside its api/
 runtime/       strings (ropes), arrays, bump allocator, printing,
                the loop and its poller, the threadpool, files, sockets, HTTP,
                and the Encoding Standard's decoder

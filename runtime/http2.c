@@ -1126,7 +1126,7 @@ double ts_http2_server_port(H2Server *srv) {
 // are written and hands over one value per entry in id order, so there is no
 // object to walk here and no name to recognise. What crosses with each value
 // is the range node accepts for it and the name the program wrote, which is
-// what the message needs; `src/api/http2.rs` holds both, and holding them
+// what the message needs; `crates/tsllvm/src/api/http2.rs` holds both, and holding them
 // again here would be the second list that predicate exists to prevent.
 TsArray *ts_http2_settings_new(double count) {
   return ts_array_new(1, (int64_t)count * 6, NULL);

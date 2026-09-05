@@ -1,6 +1,6 @@
 // tsllvm-refuses: postgres: syntax error at or near "FROM"
 // A statement written out at `prepare` is read before the typecheck, which is
-// where `src/infer/pgsql.rs` runs: a syntax error is a fact about the text and
+// where `crates/tsllvm/src/infer/pgsql.rs` runs: a syntax error is a fact about the text and
 // needs no type at all.
 import { SQL } from "tsllvm:sql";
 

@@ -15,7 +15,7 @@ trips.
    built once: a statement whose column list is written in the source has its
    names before the program runs, so the row is a record the compiler laid out.
    The last five entries there are what a schema read while compiling bought.
-3. `NEXT-EXTEND.md` under **"Item 1: built"**, which is `src/infer/sql.rs`:
+3. `NEXT-EXTEND.md` under **"Item 1: built"**, which is `crates/tsllvm/src/infer/sql.rs`:
    the pass that collects a program's statements, checks them and lays the rows
    out. Postgres is a second backend behind that pass and not a second pass.
 4. `NEXT-IO.md` and `NEXT-NETWORK.md` for the socket and the event loop this
@@ -81,7 +81,7 @@ against the way one is usually written.
 ## The decision
 
 **Speak protocol v3 on the socket this project already has, take the schema
-from the program's own source the way `src/infer/sql.rs` already does for
+from the program's own source the way `crates/tsllvm/src/infer/sql.rs` already does for
 sqlite, and make the API a tagged template so that the statement and its
 parameters are both known while compiling.** Each half of that is below with
 what forced it.
@@ -93,7 +93,7 @@ Three reasons, and the speed of libpq's read loop is not one of them.
 **There is no amalgamation and there is no configure step here.** sqlite ships
 one 269,668-line file; libpq is `src/interfaces/libpq` plus `src/port` plus
 `src/common` plus a generated `pg_config.h`, and this build has nowhere to run
-`configure`. `sqlcheck/build.rs` is what a vendored library looks like here and
+`configure`. `crates/sqlcheck/build.rs` is what a vendored library looks like here and
 it works because sqlite made it possible.
 
 **The send queue has to be ours for the win above to exist.** Pipelining means
@@ -104,7 +104,7 @@ work than the eight message types this needs.
 
 **The row is laid out here, so the decode wants the socket buffer.** With libpq
 the bytes are copied into a `PGresult` and handed back as a `char *` per field,
-and the whole argument of `src/api/sqlite.rs` is that a cell whose type is
+and the whole argument of `crates/tsllvm/src/api/sqlite.rs` is that a cell whose type is
 known while compiling is a straight-line read into a slot. Reading it out of
 somebody else's copy is a second copy for nothing.
 
@@ -130,7 +130,7 @@ It goes under `tsllvm:sql`, because `CLAUDE.md` says a surface of this
 project's own carries the prefix and the prefix is part of its name. `sql` is
 not a name node has, so nothing here is claiming one.
 
-### The checking is `src/infer/sql.rs` with a second backend
+### The checking is `crates/tsllvm/src/infer/sql.rs` with a second backend
 
 That pass already collects the statements a program writes out, checks them,
 records what each answers and falls back to the dynamic row wherever it cannot
@@ -153,7 +153,7 @@ back as postgres's own message and a 1-based `cursorpos`:
 nothing: `SELECT id FROM nosuch` parses clean. So the `CREATE TABLE`s the
 program's own source carries are walked into a catalogue and the parse tree is
 resolved against it, which is the work sqlite did for free. Postgres's own type
-system is large, and the answer to that is the one `src/infer/sql.rs` already
+system is large, and the answer to that is the one `crates/tsllvm/src/infer/sql.rs` already
 gives: what the binder cannot say is `Cell::Any` and the dynamic row, and
 nothing is ever guessed.
 
@@ -165,8 +165,8 @@ only source.
 
 ## The slice, built
 
-`runtime/pg.c` is the protocol, `src/api/pg.rs` the surface, `src/rt/pg.rs` the
-helpers and `src/build/lower/pg.rs` the binds and the field reads.
+`runtime/pg.c` is the protocol, `crates/tsllvm/src/api/pg.rs` the surface, `crates/tsllvm/src/rt/pg.rs` the
+helpers and `crates/tsllvm/src/build/lower/pg.rs` the binds and the field reads.
 `tests/sql/hello.ts` runs and `benchmarks/postgres/run.sh` starts its own
 postgres in docker, loads a hundred thousand rows and prints this:
 
@@ -243,7 +243,7 @@ Two shapes were rejected before that one. **A pipeline scope**,
 `run` whose answer has not arrived. Lying about a return value is not something
 this compiler does, and refusing a `run` whose result is *used* is checkable
 syntactically but not through a function the scope calls, which is the same
-escape `src/infer/sql.rs` drops a database for. **Auto-pipelining**, deferring
+escape `crates/tsllvm/src/infer/sql.rs` drops a database for. **Auto-pipelining**, deferring
 the `Sync` whenever a `run`'s result is discarded, is the fastest of the three
 and surfaces the error from statement *n* at statement *n+k*. Neither is worth
 what it costs when one member says the same thing exactly.
@@ -576,7 +576,7 @@ than absent, so a program that writes it is told which member is missing.
 **Every statement a program writes on a postgres connection is parsed by
 postgres's own parser while the program compiles, and what comes back for one
 postgres will not take is postgres's own message at postgres's own cursor.**
-`pgcheck/` is the crate, `src/infer/pgsql.rs` is the pass, and
+`crates/pgcheck/` is the crate, `crates/tsllvm/src/infer/pgsql.rs` is the pass, and
 `tests/sql/refused/` is what pins it.
 
     SELEC id, name FROM people WHERE id = ${id}
@@ -599,9 +599,9 @@ is the whole of what replaces them.
 
 `vendor/xxhash` is not needed either, that being the fingerprinting.
 
-### It is under `pgcheck/` and not `runtime/vendor/`
+### It is under `crates/pgcheck/` and not `runtime/vendor/`
 
-`build.rs` packs every `.c` and `.h` under `runtime/` into the compiler binary,
+`crates/tsllvm/build.rs` packs every `.c` and `.h` under `runtime/` into the compiler binary,
 because `runtime/` is what a *program* links. This is what the *compiler*
 links, so 9.5 MB of postgres headers there would be nine megabytes inside every
 binary and every unpacked runtime that nothing ever reads. The release binary
@@ -627,12 +627,12 @@ failure this feature could have that is worse than not having it.
 
 So this half reports syntax and nothing else. The binder that will read names
 and types out of the tree has to answer the same question, and the answer it
-will give is the one `src/infer/sql.rs` already gives everywhere it cannot
+will give is the one `crates/tsllvm/src/infer/sql.rs` already gives everywhere it cannot
 speak: nothing at all, and the row stays what it was.
 
 ### Which statements it can see, and where each is checked
 
-`exec` and `prepare` are read before the typecheck, where `src/infer/sql.rs`
+`exec` and `prepare` are read before the typecheck, where `crates/tsllvm/src/infer/sql.rs`
 runs, because a syntax error is a fact about the text and needs no type. **A
 tagged template cannot be**, and that is not an oversight: a query's statement
 is `$1` where the program wrote `${x}` and `(a, b) VALUES ($1, $2)` where it
@@ -657,7 +657,7 @@ written, and there the whole query is what the reader is shown.
 
 ### The pool's name comes from the import, and `DatabaseSync`'s does not
 
-`src/infer/sql.rs` takes the word `DatabaseSync` on trust. This does not:
+`crates/tsllvm/src/infer/sql.rs` takes the word `DatabaseSync` on trust. This does not:
 `SQL` is a name a program might well have of its own, and reporting postgres's
 opinion of somebody else's `exec("...")` would be an error about a program that
 runs. So the walk reads the local names `tsllvm:sql` was imported under, which
@@ -685,7 +685,7 @@ it, where `benchmarks/postgres/run.sh` cannot be.
 **A statement resolved against the `CREATE TABLE` the program's own source
 carries: its result column names, `SELECT *` and a join included, and a cell of
 one member rather than five for every column whose type that schema declares.**
-`src/infer/pgbind.rs` is the walk, `tests/sql/refused/bind_*.ts` are its
+`crates/tsllvm/src/infer/pgbind.rs` is the walk, `tests/sql/refused/bind_*.ts` are its
 refusals, and `tests/sql/hello.ts` is what it answers.
 
 ### What it is worth, which is the same answer sqlite gave
@@ -800,7 +800,7 @@ mapping could have gone wrong.
 ## The second schema source, built, and it is not in `tsconfig.json`
 
 **`tsllvm.toml`, the first one at or above the entry, names the schema a
-program is checked against.** `src/config.rs` is the reader,
+program is checked against.** `crates/tsllvm/src/config.rs` is the reader,
 `tests/sql/schema/` is a whole program using it, and
 `tests/sql/refused/badconfig/` is what pins a misspelled key.
 

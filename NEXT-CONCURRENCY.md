@@ -495,7 +495,7 @@ masks the low three bits, finds zero, and zero is the tag reserved for the
 values that are not there, so the sum's drop has no arm for it and releases
 nothing.
 
-`tagged_member_for` in `src/build/expr.rs` is where it is decided, and the
+`tagged_member_for` in `crates/tsllvm/src/build/expr.rs` is where it is decided, and the
 comment above the arm that fires says this case cannot be done. It fires
 because `Prim::U8B` is not `Prim::U8`: a `Buffer` is a `Uint8Array` by every
 runtime measure and a surface of its own to the checker, `Ty::assignable_to`
@@ -518,7 +518,7 @@ each reads as a gap here rather than as a lie about the surface.
 
 The same for five events, and that one needed a mechanism. `Worker` has
 `online`, `error` and `messageerror`, `MessagePort` has `messageerror` and
-`close`, and an event with no row in `src/api/event.rs` refuses with
+`close`, and an event with no row in `crates/tsllvm/src/api/event.rs` refuses with
 "`Worker` has no `error` event", which is the same lie one rung down. An empty
 `set` on an `Event` is that table's `Lower::Todo`: `abi-check` skips it, and
 both the checker and the lowering refuse it as declared and not built. It has
@@ -1120,7 +1120,7 @@ and `Channel<Msg> | null` laid the optional out as a boxed double and stored a
 pointer into it. That is IR that does not verify, which is the good case.
 
 **What fills the pair is syntax, so there is no fixpoint.**
-`src/infer/ports.rs` reads the annotation on the `message` listener at each
+`crates/tsllvm/src/infer/ports.rs` reads the annotation on the `message` listener at each
 end: `parentPort.on("message", (m: T))` in the worker's own file says what the
 parent sends, and `w.on("message", (m: T))` where the program wrote
 `new Worker` says what comes back. Both are annotations rather than inferred
@@ -1194,7 +1194,7 @@ microseconds by the time it crosses a thread, and the alternative is a rule
 about when identity is observable that would have to be right every time.
 
 **`structuredClone` is the same walk under its own name**, which is the whole
-of why it is one line in `src/api/globals.rs` and no second path. A value that
+of why it is one line in `crates/tsllvm/src/api/globals.rs` and no second path. A value that
 may cross a port is a value it can copy and one that may not is one it cannot;
 two answers to that question is how the two would drift.
 
@@ -1306,7 +1306,7 @@ this loop, `entry` is never called, there is no `online` and no `exit`. What
 that buys is that a channel and a worker's port are one mechanism, so an object
 crosses a channel through exactly the walk it crosses a worker's port through.
 What each end may send is read off the annotation on the other end's listener,
-which is `src/infer/ports.rs` again; a channel has no file to key the pair by,
+which is `crates/tsllvm/src/infer/ports.rs` again; a channel has no file to key the pair by,
 so it is keyed by the `new` that made it.
 
 **`close` goes through the queue every message goes through**, so it cannot
@@ -2035,7 +2035,7 @@ is, which it did not before: an array literal holds one type, and this one
 holds two.
 
 The ordering is the real obstacle, not the `Ret` trait. `ret_rule_on`
-(`src/infer/call.rs`) types every argument before the rule runs and hints only
+(`crates/tsllvm/src/infer/call.rs`) types every argument before the rule runs and hints only
 a callback, because every other hint would narrow what `written_name` can read.
 A rule is a function *of* the typed arguments; a hint is the other direction,
 so it cannot live on `Ret` at all. It would be a new field on `Member` naming

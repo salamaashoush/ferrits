@@ -13,7 +13,7 @@
 // pool and `https`.
 //
 // **The event set is open and the surface's is closed.** A server chooses an
-// `event:` name at run time, and `src/api/event.rs` resolves a listener's
+// `event:` name at run time, and `crates/tsllvm/src/api/event.rs` resolves a listener's
 // parameter types from a name it can see, so there is no signature to resolve
 // for one of those. Every event therefore reaches the `message` listener
 // carrying its own name, which is what a program reads out of `ev.type`

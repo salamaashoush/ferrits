@@ -1,13 +1,13 @@
 // A pattern that was not known where it was written.
 //
-// `src/regex/` compiles a literal pattern to its own function, which is what
+// `crates/tsllvm/src/regex/` compiles a literal pattern to its own function, which is what
 // every pattern in a program that spells them out gets. A pattern built at run
 // time cannot have one, so it is parsed and matched here instead.
 //
 // The subset and the semantics are the compiled path's, deliberately and
 // exactly: `new RegExp("a+")` and `/a+/` are the same question and have to give
 // the same answer, and two engines under one program is a divergence waiting to
-// be found. What that costs is this file mirroring `src/regex/mod.rs`, which
+// be found. What that costs is this file mirroring `crates/tsllvm/src/regex/mod.rs`, which
 // `runtime/tests/regexp_test.c` is what holds together.
 //
 // What it does not do is what the compiled path also refuses: a backreference

@@ -70,7 +70,7 @@ sets of methods, generated from the instantiations the program writes.
 does not have, and nothing is dispatched at run time that was not dispatched
 before.
 
-The pieces are in `src/infer/generic.rs`. `instantiate_class` makes the class
+The pieces are in `crates/tsllvm/src/infer/generic.rs`. `instantiate_class` makes the class
 and queues its bodies, `drain_class_instances` types them, and the scope on
 each instance is what keeps two readings of one piece of syntax apart. The
 representation fixpoint walks each instantiation rather than copying the first

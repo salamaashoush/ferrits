@@ -1,6 +1,6 @@
 // The runtime matcher, held against the compiled one.
 //
-// `src/regex/` compiles a pattern written down where it is used; `runtime/
+// `crates/tsllvm/src/regex/` compiles a pattern written down where it is used; `runtime/
 // regexp.c` matches one that arrives as a string. They have to agree, because
 // `new RegExp("a+")` and `/a+/` are the same question, and two engines under
 // one program is a divergence waiting to be found.

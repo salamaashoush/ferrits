@@ -13,7 +13,7 @@ encoder and the terminal's modes. `runtime/vendor/NOTICE` has the measurements
 that chose it and the two patches the vendored copy carries.
 
 **`runtime/tui.c`** is seventeen `ts_tui_*` helpers and nothing above them, each
-one line of `src/api/tui.rs`. It is the part that has to be C.
+one line of `crates/tsllvm/src/api/tui.rs`. It is the part that has to be C.
 
 **`lib/tui/`** is TypeScript, compiled with the program that imports it. Every
 widget, the layout solver, the text wrapping, the styles and the event shape,
@@ -30,7 +30,7 @@ control, draws no prompt and answers `isatty` with a no.
 **The widgets are TypeScript.** A widget tree is monomorphic classes with
 vtables over reference counting, with no collector to pause a frame, and every
 call from a program into a widget is one the optimiser can see through. The
-alternative was a line of `src/api/tui.rs` per widget method and a call boundary
+alternative was a line of `crates/tsllvm/src/api/tui.rs` per widget method and a call boundary
 in the middle of the render pass. A frame through the whole stack is 17.3 us and
 113 bytes at 120x40, against 9.7 us and 107 for the bare C loop underneath it:
 the entire widget layer costs eight microseconds and six bytes a frame.

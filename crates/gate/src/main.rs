@@ -156,7 +156,7 @@ fn parse(argv: &[String]) -> Args {
 fn repo_root() -> PathBuf {
     let mut dir = std::env::current_dir().unwrap_or_else(|e| fatal(&format!("cwd: {e}")));
     loop {
-        if dir.join("Cargo.toml").is_file() && dir.join("gate").is_dir() && dir.join("runtime").is_dir() {
+        if dir.join("Cargo.toml").is_file() && dir.join("crates/gate").is_dir() && dir.join("runtime").is_dir() {
             return dir;
         }
         if !dir.pop() {

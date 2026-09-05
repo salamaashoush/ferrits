@@ -183,7 +183,7 @@ plain    2.91 ns per call chain
 So it does not lose on speed. It loses on what it puts on you: **100 throw
 sites across 22 of the 36 runtime files, and 869 `ts_` helpers whose signatures
 would each grow a status**, every one of them checked by `abi-check` and named
-by an `Rt` lowering in `src/api/`. Rewriting the entire runtime ABI recovers to
+by an `Rt` lowering in `crates/tsllvm/src/api/`. Rewriting the entire runtime ABI recovers to
 recover 56 bytes of table and one shared library that costs nothing to load
 because everything else already loads it. Rejected: the cost is the whole
 surface and the benefit is a rounding error.

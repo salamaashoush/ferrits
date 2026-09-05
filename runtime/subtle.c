@@ -13,7 +13,7 @@
 //
 // **The algorithm is read at the call and arrives as its name.** WebCrypto
 // spells an algorithm as a string or an object whose shape depends on which
-// algorithm it is, and `src/build/lower/subtle.rs` is what reads one: a name
+// algorithm it is, and `crates/tsllvm/src/build/lower/subtle.rs` is what reads one: a name
 // this file does not implement is refused where it is written rather than
 // here. What crosses is the name and the parameters that name needs, so
 // nothing in this file parses an options bag.
@@ -552,7 +552,7 @@ static void key_done(TsWork *w) {
 }
 
 // The fields in layout order, which is alphabetical and is not the order node
-// enumerates them in. `abi-check` holds both halves to `src/api/record.rs`.
+// enumerates them in. `abi-check` holds both halves to `crates/tsllvm/src/api/record.rs`.
 typedef struct {
   TsCryptoKey *privateKey;
   TsCryptoKey *publicKey;
@@ -1495,7 +1495,7 @@ TS_SUBTLE_RUN(run_export_der_w, run_export_der(s))
 // -------------------------------------------------------------- the entries
 //
 // One per member of `crypto.subtle`. Each takes the parameters that member's
-// algorithms need, in fixed positions, because `src/build/lower/subtle.rs` has
+// algorithms need, in fixed positions, because `crates/tsllvm/src/build/lower/subtle.rs` has
 // read the options object at the call and knows which of them the name it
 // found actually uses. A parameter an algorithm has no use for arrives as null
 // or zero.
@@ -1818,7 +1818,7 @@ TsPromise *ts_subtle_export(double format, TsCryptoKey *key) {
 // entry from it, which is what every other algorithm choice here does.
 
 // The two halves the table declares, in the alphabetical order a layout is in.
-// `src/api/record.rs` carries why that is not the order they enumerate in.
+// `crates/tsllvm/src/api/record.rs` carries why that is not the order they enumerate in.
 typedef struct {
   TsCryptoKey *privateKey;
   TsCryptoKey *publicKey;

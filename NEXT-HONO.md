@@ -2,7 +2,7 @@
 
 Hono is 188 source files and 25,852 lines built on the web surface rather than
 on node's: 177 `Response`, 92 `Request`, 68 `fetch`, 47 `Headers`, 40 `URL`.
-Every one of those is already in `src/api/`. It imports five things from node
+Every one of those is already in `crates/tsllvm/src/api/`. It imports five things from node
 in the whole package. On paper it is the closest thing to a fair target this
 compiler has, and the reason to want it is `benchmarks/todo/run.sh`, where the
 same routes written against `node:http` are 469,034 requests a second here
@@ -197,7 +197,7 @@ one direction this cannot follow it.
 It was 8, and the six were the four `throw`s of it and their consequences: a
 callee already refused answered `never` rather than answering itself, so the
 refusal became `cannot throw a never` one line later. A symbol has no
-representation here on purpose: `src/api/symbol.rs` says every property key is
+representation here on purpose: `crates/tsllvm/src/api/symbol.rs` says every property key is
 a string. Nothing to fix, something to decide, and the rule below is that there
 is no answer to give rather than one nobody has written.
 
@@ -209,7 +209,7 @@ function type, so the cycle is wider than the six shapes and the refusal is
 right. What blocks these three is wall 6.
 
 **8. Regex backtracking. 5 sites.** A count over a group and a lookahead, both
-already refused by name in `src/regex/`, both in the router. Nothing new.
+already refused by name in `crates/tsllvm/src/regex/`, both in the router. Nothing new.
 
 **9. Four small ones that are next, and are not walls.** Each is `tsc`-clean
 and each is measured.

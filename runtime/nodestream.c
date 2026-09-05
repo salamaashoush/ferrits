@@ -1347,7 +1347,7 @@ void ts_stream_pipeline(TsReadable *r, TsNodeWritable *dst, void *cb) {
 // `stream/promises`'s `finished`, for each half.
 //
 // Two helpers rather than one because the argument's type says which it is,
-// and nothing has to be asked at run time to find out; `src/api/` names the
+// and nothing has to be asked at run time to find out; `crates/tsllvm/src/api/` names the
 // pair and the lowering picks between them.
 TsPromise *ts_readable_finished(TsReadable *r) {
   return stream_finished(&r->done, r->done_how, r->done_error);

@@ -11,7 +11,7 @@
 //! sqlite's one amalgamation is 14. The objects are kept in `OUT_DIR` and
 //! reused, so a change to anything else does not pay it again.
 //!
-//! **It is under `pgcheck/` and not `runtime/vendor/`, and that is not
+//! **It is under `crates/pgcheck/` and not `runtime/vendor/`, and that is not
 //! tidiness.** `build.rs` packs every `.c` and `.h` under `runtime/` into the
 //! compiler binary, because that is what a program links; this is what the
 //! *compiler* links, and 9.5 MB of postgres headers inside every binary and

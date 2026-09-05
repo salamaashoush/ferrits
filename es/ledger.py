@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The ECMAScript surface, measured by asking the compiler rather than grepping it.
 
-`src/api/` is not the whole surface, so a diff against it reports gaps that are
+`crates/tsllvm/src/api/` is not the whole surface, so a diff against it reports gaps that are
 not there. `Array.prototype.map`, `reduce`, `find`, `flat` and `flatMap` are
 built with no row in the table, because their result type comes from a
-callback; `Math.PI` and its siblings are constants in `src/build/`; the global
+callback; `Math.PI` and its siblings are constants in `crates/tsllvm/src/build/`; the global
 functions sit under the `""` surface. A grep says all of those are missing and
 every one of them works.
 

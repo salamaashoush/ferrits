@@ -75,7 +75,7 @@ def write(path, engines, members, results, syntax):
     w("contract holds across the whole surface: nothing here is silently absent.")
     w("What separates `declared` from `undeclared` is not whether a program is")
     w("told, it is whether anyone decided. A `Todo` carries a promise and a line")
-    w("in `src/api/`; `is not supported` is the compiler answering from the")
+    w("in `crates/tsllvm/src/api/`; `is not supported` is the compiler answering from the")
     w("absence of one. `undeclared` is the number to reduce, and `declared` is")
     w("where a member goes on the way to `built`.")
     w("")

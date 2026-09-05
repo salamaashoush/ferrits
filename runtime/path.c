@@ -512,7 +512,7 @@ TsString *ts_path_relative(TsString *from_s, TsString *to_s) {
 // ------------------------------------------------------------------- records
 
 // Alphabetical, which is the layout order and not node's enumeration order.
-// `src/api/record.rs` carries the other one.
+// `crates/tsllvm/src/api/record.rs` carries the other one.
 typedef struct {
   TsString *base;
   TsString *dir;

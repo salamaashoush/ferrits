@@ -34,7 +34,7 @@
 #include <unistd.h>
 
 // The fields are in **alphabetical order**, which is the layout the compiler
-// gives the shape; `src/api/record.rs` writes them in the order a program
+// gives the shape; `crates/tsllvm/src/api/record.rs` writes them in the order a program
 // enumerates them and `abi-check` compares the two.
 typedef struct {
   double fd;

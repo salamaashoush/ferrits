@@ -3,7 +3,7 @@
 # `just check` is the inner loop and `just ready` is what a commit needs. Both
 # run every group at once through `gate/`, the runner under `cargo gate`;
 # the rest are the same groups on their own, for when you know which one
-# your change can break. `gate/README.md` is the design and the numbers.
+# your change can break. `crates/gate/README.md` is the design and the numbers.
 
 _default:
     @just --list --unsorted
@@ -123,7 +123,7 @@ gfx:
 linux:
     ./runtime/tests/linux/run.sh --force
 
-# Generated rather than grepped, because `src/api/` is not the whole surface:
+# Generated rather than grepped, because `crates/tsllvm/src/api/` is not the whole surface:
 # every member is probed by compiling a program that reaches it.
 [doc("The ECMAScript surface, probed member by member; writes es/LEDGER.md")]
 ledger: build

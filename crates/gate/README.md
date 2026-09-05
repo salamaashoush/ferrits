@@ -27,7 +27,7 @@ Three things were wrong, and none of them was the work itself.
 **Every program was built `--release` for every check.** A `--release` build
 is 2.4 seconds for a 15 KB program, almost all of it the LTO link against the
 runtime's bitcode; the same program at the default `-O1` builds in 0.11
-seconds, and the compiler's own note in `src/main.rs` says it runs the same.
+seconds, and the compiler's own note in `crates/tsllvm/src/main.rs` says it runs the same.
 `--release --sanitize` was worse: the sanitised runtime cannot be
 `--gc-sections`'d, so every such build re-optimised the whole runtime, 42
 seconds a program even for hello world. That one combination was ten of the
@@ -142,7 +142,7 @@ misspelling cannot become prose that holds the file to nothing.
 `conformance` now compares the exit status as well as the output, which the
 scripts did not; the contract in `CLAUDE.md` names both. The C tests get the
 runtime's unit list from `tsllvm runtime-plan` rather than from `sed` over
-`src/main.rs`.
+`crates/tsllvm/src/main.rs`.
 
 ## What it measures now
 

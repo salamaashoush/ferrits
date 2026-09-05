@@ -1,7 +1,7 @@
 // The matcher for a pattern that was not known where it was written.
 //
 // `runtime/regexp.h` carries why this exists and why it mirrors
-// `src/regex/mod.rs` rather than being an engine of its own choosing.
+// `crates/tsllvm/src/regex/mod.rs` rather than being an engine of its own choosing.
 //
 // The shape is the compiled path's. A pattern is a tree, matched by walking it:
 // a class is one character's test, an alternation tries its branches in order,
@@ -935,7 +935,7 @@ static int64_t search_from(const TsRegExp *r, const unsigned char *d, int64_t le
 
 // The literal every match has to begin with, as far as it goes.
 //
-// Mirrors `first_byte` in `src/regex/emit.rs` and extends it: `^`, `$` and `\b`
+// Mirrors `first_byte` in `crates/tsllvm/src/regex/emit.rs` and extends it: `^`, `$` and `\b`
 // take no characters, so the literal is behind them, and a run of
 // single-character classes is a literal of that length rather than of one.
 // Alternatives have to agree, and only on what they share.

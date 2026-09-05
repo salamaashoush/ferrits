@@ -693,7 +693,7 @@ TsString *ts_tls_peer_issuer(TsWatch *w) { return peer_name(w, 1); }
 // own key on every certificate, in one order, and what differs is the values.
 // `modulus` and `exponent` are a string for an RSA key and undefined for an
 // EC one; `asn1Curve` and `nistCurve` are the other way round. So one interned
-// shape is exact, and `src/build/lower/tls.rs` builds it a field at a time.
+// shape is exact, and `crates/tsllvm/src/build/lower/tls.rs` builds it a field at a time.
 //
 // A record could still not be it: `ca` is a boolean and a record's fields are
 // every one eight bytes. That is why the shape is interned at the call, which

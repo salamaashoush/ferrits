@@ -11,7 +11,7 @@
 // built; what is pinned here is that the rest agree with node exactly, because
 // a refusal is only worth anything if its near neighbours are right.
 //
-// `src/loader.rs` refuses the same key in an imported JSON file, where it
+// `crates/tsllvm/src/loader.rs` refuses the same key in an imported JSON file, where it
 // means the opposite: there it is an own property and here it is not.
 
 // Shorthand. The name is a binding and the property is its own.

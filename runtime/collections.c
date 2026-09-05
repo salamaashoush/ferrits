@@ -711,7 +711,7 @@ static void map_release_entry(TsMap *m, MapEntry *e) {
 // byte loop it replaced was five instructions per byte, and a record's lookup
 // cost grew with the length of its keys where an engine's does not.
 //
-// `src/emit.rs::fnv1a` computes the same answer for a literal at compile time,
+// `crates/tsllvm/src/emit.rs::fnv1a` computes the same answer for a literal at compile time,
 // so a change here is a change there, and `runtime/tests/hash.c` holds the two
 // against the same vectors.
 //

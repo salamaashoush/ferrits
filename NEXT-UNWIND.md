@@ -84,7 +84,7 @@ needs new thinking.
   `landingpad { ptr, i32 } catch ptr null`, which takes everything because
   JavaScript's `catch` does. Pair `__cxa_begin_catch` with `__cxa_end_catch` so
   the unwinder's bookkeeping stays straight.
-- `build.rs::unwind_target` answers for calls outside a `try`, not only inside
+- `crates/tsllvm/build.rs::unwind_target` answers for calls outside a `try`, not only inside
   one. That is what makes the leak stop.
 - Only a frame holding a counted value across an unwinding call needs a pad.
   That is decidable after `rc.rs` has run: if a fallback unwind block ended up
@@ -111,7 +111,7 @@ generated function that switches on that integer. No stack, no register save,
 no `swapcontext`, and the frame is exactly as big as the live set instead of
 128 KB.
 
-**Some of this exists.** `build.rs::build_coroutine` already puts parameters in
+**Some of this exists.** `crates/tsllvm/build.rs::build_coroutine` already puts parameters in
 a heap frame, `Body::coroutine` carries a `Coroutine { frame, param_lls }`, and
 `FieldOwner::Frame` gives that frame a layout like any other. What is missing is
 the rest of the transformation: splitting the body at each `await`, deciding

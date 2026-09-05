@@ -4,12 +4,12 @@ Which library, why it is the one node has rather than the smaller one, and the
 thing this compiler can do with it that node, bun and deno cannot.
 
 **`Intl` is ICU4C, bound directly.** `runtime/intl.c` is the binding,
-`src/build/lower/intl.rs` turns an option bag into an ICU skeleton while
-compiling, `src/intl.rs` is what a construction resolved its options to, and
+`crates/tsllvm/src/build/lower/intl.rs` turns an option bag into an ICU skeleton while
+compiling, `crates/tsllvm/src/intl.rs` is what a construction resolved its options to, and
 there is no locale table in this repository at all.
 
 **All ten surfaces ECMA-402 has are built.** Sixty members over twenty-one
-surfaces in `src/api/intl.rs`, seven of them declared and not built and named
+surfaces in `crates/tsllvm/src/api/intl.rs`, seven of them declared and not built and named
 below. The `toLocaleString` members that waited on this are built too: `Date`'s
 three, and seven of the eight `Temporal` classes that have instances.
 
@@ -181,7 +181,7 @@ error naming what it found:
 
 - **`iso8601`** as a calendar. node fills its wide months, its day before the
   era and its narrow era itself rather than through ICU; bun formats it as ICU
-  does, which is what this would. `no_iso8601` in `src/build/lower/intl.rs`
+  does, which is what this would. `no_iso8601` in `crates/tsllvm/src/build/lower/intl.rs`
   says so at the call.
 - **`Intl.Segmenter` and `Segments` in a type position.** Both carry the
   granularity in the type, a word segment having an `isWordLike` the other two
@@ -274,7 +274,7 @@ measured and declined. The compiler is in a position node, bun and deno are
 not: the API table **is** the surface, so an `Intl.Collator` no program reaches
 is statically visible.
 
-**The data, which is 85% of the weight**, and `src/icu.rs` is the package read
+**The data, which is 85% of the weight**, and `crates/tsllvm/src/icu.rs` is the package read
 and written in Rust rather than by `icupkg`: shelling out to a tool that may
 not be installed would put the machine back in the answer, which is what
 vendoring took out of it. The rules are that tool's own, read out of
@@ -405,7 +405,7 @@ unasked, `da` puts uppercase first, and a `kn` or `kf` keyword on the tag sets
 an attribute too, so `{ numeric: false }` and `{ caseFirst: "false" }` have to
 turn the attribute off rather than leave it where ICU had it. All three travel
 as -1 for absent and 0 or 1 for written, which is what `tristate` in
-`src/build/lower/intl.rs` is for. Folding the absence into `false` is a bug
+`crates/tsllvm/src/build/lower/intl.rs` is for. Folding the absence into `false` is a bug
 `resolvedOptions` reports and `compare` acts on.
 
 **A part is named for the style that asked for it.** ICU reports the `%` of

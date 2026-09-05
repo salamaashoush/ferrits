@@ -525,7 +525,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `Table`, `Gauge`, `Chart`, `Canvas`, `BarChart`, `Sparkline`,
       `Scrollbar` and `Tabs`. A widget tree is monomorphic classes with
       vtables over reference counting with no collector to pause a frame, and
-      the alternative was a line of `src/api/tui.rs` per widget method with a
+      the alternative was a line of `crates/tsllvm/src/api/tui.rs` per widget method with a
       call boundary in the middle of the render pass. The layout solver is one
       pass rather than cassowary, which is what a terminal layout actually
       asks. A frame through the whole stack is 17.3 us and 113 bytes at
@@ -654,7 +654,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `benchmarks/micro/throws.ts` and `awaitthrow.ts` are the two
 - [x] BO. A generic's constraint is checked against what the call inferred.
       `f<T extends string>(x: T)` took a number and `<T extends { n: number }>`
-      took a string, both of which `tsc` refuses: `src/infer/generic.rs` read a
+      took a string, both of which `tsc` refuses: `crates/tsllvm/src/infer/generic.rs` read a
       constraint as the answer for a parameter nothing pinned and never as a
       bound on one that was. Accepting a program `tsc` rejects is the direction
       that compiles a layout the annotation does not license, which is what
@@ -1026,9 +1026,9 @@ Written here rather than in a file of its own. One tracker.
 
 **The standard library, counted.** `just ledger` probes every member the engines
 have by compiling a program that reaches it, and writes `es/LEDGER.md`. It is
-generated rather than grepped because `src/api/` is not the whole surface:
+generated rather than grepped because `crates/tsllvm/src/api/` is not the whole surface:
 `Array.prototype.map` and `flat` are built with no row, `Math.PI` is a constant
-in `src/build/`, and a diff against the table reports all of them missing. Over
+in `crates/tsllvm/src/build/`, and a diff against the table reports all of them missing. Over
 the surface enumerated from node 26.8.1 and bun 1.4.0, and written here by the
 generator rather than copied:
 
@@ -1151,7 +1151,7 @@ through a `response` event.
 
 That second one needed no general `EventEmitter`. A `ClientRequest` has two
 events with known signatures, `response` and `error`, which is what
-`src/api/event.rs` is for; what a general emitter waits on is an *open* set of
+`crates/tsllvm/src/api/event.rs` is for; what a general emitter waits on is an *open* set of
 names, and a client does not have one.
 
 The two write different heads and both are node's, read off it through a raw
@@ -1317,7 +1317,7 @@ what makes a `wss` server reachable, and it is `http.createServer` with a
 context on it.
 
 The event set is closed, which was checked rather than assumed: `open`,
-`message`, `close`, `error`, `ping` and `pong`, and `src/api/event.rs` resolves
+`message`, `close`, `error`, `ping` and `pong`, and `crates/tsllvm/src/api/event.rs` resolves
 every one at compile time. A message is bytes and a flag saying whether the
 frame was binary, which is the shape `ws` has had since version 8 and is the
 one that can be typed here; the Web standard's `MessageEvent.data` is
@@ -1420,7 +1420,7 @@ deployment touches.
 Two of the defaults matter as much as the values, and they are the compiler's
 rather than the runtime's. `ws` documents a number for each bound and a zero
 that turns it off, and the two are not the same answer; the runtime cannot tell
-a zero a program wrote from one nobody did, so `src/build/new.rs` supplies
+a zero a program wrote from one nobody did, so `crates/tsllvm/src/build/new.rs` supplies
 `ws`'s number where nothing was written and passes a written zero through.
 
 `perMessageDeflate` is the one that changes what goes on the wire, and it is
@@ -1555,7 +1555,7 @@ keeps `runtime/httpc.c` out of `runtime/http.c`.
 
 **The client's event set is open and the surface's is closed**, which is the
 one thing here that is not the standard's. A server chooses an `event:` name
-while it is running, and `src/api/event.rs` resolves a listener's parameter
+while it is running, and `crates/tsllvm/src/api/event.rs` resolves a listener's parameter
 types from a name it can see, so there is no signature to resolve for one of
 those. Every event therefore reaches the `message` listener carrying the name
 the server gave it, where node sends a named event only to
@@ -1574,7 +1574,7 @@ sends either way.
 
 **1b'''. `EventTarget`, `Event` and `CustomEvent`, and the collector work
 under them.** Built. Every other emitter here has a closed set of names, so
-`src/api/event.rs` resolves a listener's signature from the name at the call;
+`crates/tsllvm/src/api/event.rs` resolves a listener's signature from the name at the call;
 an `EventTarget` is dispatched at with names nothing knows in advance, and
 that costs nothing because the standard fixes the signature instead. A
 listener takes one `Event` whatever the name is, and a program that wants
@@ -1583,7 +1583,7 @@ rather than a constant: five surfaces share one `TsEvent`, so which one it is
 is a field on it.
 
 What blocked it was the cycle, and the answer is that the collector goes
-through a closure now. `src/cycle.rs` has a node for every captured
+through a closure now. `crates/tsllvm/src/cycle.rs` has a node for every captured
 environment and one for the closure, whose edges are every environment there
 is: a closure the walk can follow must have an environment it can follow, or
 its release would have to let go of a reference the trial decrement had
@@ -1743,8 +1743,8 @@ framing rather than a chunked one.
 
 What is left of HTTP/2 itself is the cleartext server and node's event-shaped
 one, whose `stream` event carries a duplex and so waits on node's own stream
-classes. Both are `Lower::Refused` in `src/api/http2.rs` carrying that reason,
-which is where the list lives now: `grep -rn "Lower::Refused" src/api/` is the
+classes. Both are `Lower::Refused` in `crates/tsllvm/src/api/http2.rs` carrying that reason,
+which is where the list lives now: `grep -rn "Lower::Refused" crates/tsllvm/src/api/` is the
 inventory of what this project has decided not to build and why, and
 `Lower::Todo` beside it is what nobody has got to yet.
 
@@ -1761,7 +1761,7 @@ The data-parallel one is `parMap`, `parFor`, `parReduce` and eight folds whose
 step this compiler supplies; the fork-join one is `join` and `scope`, over a
 work-stealing deque, and a recursive `join` is 6 ms against rayon's 6. The
 callback is lifted into a thread entry point while the program compiles:
-`src/build/lower/parallel.rs` writes a kernel per call site whose loop calls the
+`crates/tsllvm/src/build/lower/parallel.rs` writes a kernel per call site whose loop calls the
 lifted lambda by name, so LLVM inlines it and vectorises the loop. The pool
 behind it is persistent rather than a worker per call, and `configure` settles
 its width, stack and name. The serial column moved with it, 322 ms to 162,
@@ -1859,7 +1859,7 @@ an error.
 
 These settled what a program may add to a surface this compiler laid out, which
 is TypeScript's four declaration-merging forms. `NEXT-EXTEND.md` has the
-measurements; these are what the next change to `src/infer/extend.rs` starts
+measurements; these are what the next change to `crates/tsllvm/src/infer/extend.rs` starts
 from.
 
 **A declaration and an assignment are one member, and both are required.**
@@ -1992,7 +1992,7 @@ numbers go.
 
 **A row is a layout, not a lookup.** A `SELECT` whose column list is written
 out in the source has its arity and its names before the program runs, so
-`src/api/sqlite.rs::result_columns` reads them, the row becomes a record the
+`crates/tsllvm/src/api/sqlite.rs::result_columns` reads them, the row becomes a record the
 compiler laid out, and the reads are a straight line of `sqlite3_column_*`
 into stores at known offsets. Node builds the same row by walking
 `sqlite3_column_name` and hashing a key per cell, which is 371 of the 424
@@ -2137,8 +2137,8 @@ available; `just rc` and `just sanitize` are the gates that would have found
 it, and neither is `cargo build`.
 
 **The statement is prepared while the program compiles, by the same sqlite
-the program will link.** `sqlcheck/` compiles `runtime/vendor/sqlite/sqlite3.c`
-with `sqlite_defines.rs` into the compiler, and `src/infer/sql.rs` opens a
+the program will link.** `crates/sqlcheck/` compiles `runtime/vendor/sqlite/sqlite3.c`
+with `sqlite_defines.rs` into the compiler, and `crates/tsllvm/src/infer/sql.rs` opens a
 `:memory:` connection per database the program opens, applies that program's
 own `CREATE TABLE`s to it, and prepares every statement written out in the
 source. A wrong table, a wrong column, a syntax error and an ambiguous column
@@ -2150,7 +2150,7 @@ an answer about the program that will run, which is the objection to
 object, and 2 MB on a 37.5 MB binary.
 
 **It is a crate because the compiler forbids `unsafe`.** A `forbid` cannot be
-lifted by an `allow`, and every pointer stays in `sqlcheck/sqlcheck.c`: what
+lifted by an `allow`, and every pointer stays in `crates/sqlcheck/sqlcheck.c`: what
 crosses is a length, a small integer and bytes copied into a buffer the caller
 owns. That is the division `runtime/` already makes, where C is held to its
 pointers by the warning set rather than hiding them behind a Rust block.
@@ -2851,7 +2851,7 @@ that nobody wrote down is the failure mode, not the approximation.
   iterable, and answers `has` only for a key the caller is already holding, so
   a strong table gives the same answer to every question. What differs is what
   is kept: a program keyed by objects it goes on creating keeps them all.
-  `src/api/weak.rs` carries the reasoning. `WeakRef` and
+  `crates/tsllvm/src/api/weak.rs` carries the reasoning. `WeakRef` and
   `FinalizationRegistry` are the two that ask about collection itself, and
   both are refused by name rather than approximated.
 - **A wasm arithmetic operation that synthesises a NaN may answer one whose
@@ -2894,7 +2894,7 @@ that nobody wrote down is the failure mode, not the approximation.
   optional pointer wants `Const::Undef`, and passing the other one hands it an
   object it reads as a thing that is there: `unwatchFile(path)` with no
   listener took nothing off the list and so stopped no watcher, silently and
-  with the program then never ending. `src/build/lower/readline.rs` had already
+  with the program then never ending. `crates/tsllvm/src/build/lower/readline.rs` had already
   paid for this one.
 - A typed array is not an array of slots. `ts_array_join` and everything shaped
   like it read one slot per element, which is eight bytes, and a view's element
@@ -2903,7 +2903,7 @@ that nobody wrote down is the failure mode, not the approximation.
   out right, its width being the slot's, so a probe that tried one width proved
   nothing. `ts_bytes_join` and the `RecvWidth` argument beside it are what a
   view's elements are read through.
-- The unit lists in `src/main.rs` are read by `sed` from two shell scripts,
+- The unit lists in `crates/tsllvm/src/main.rs` are read by `sed` from two shell scripts,
   `just runtime` and `runtime/tests/linux/run.sh`, and the second is
   skipped where the host is already Linux on glibc. Moving or renaming one of
   those arrays fails the first loudly and the second not at all.
@@ -2961,7 +2961,7 @@ that nobody wrote down is the failure mode, not the approximation.
 - A digest name BoringSSL lacks must not be approximated. No SHA-3, no BLAKE2.
   Node has them; adding one is a divergence rather than a gap.
 - The compiler carries its runtime inside it. A new file under `runtime/` is
-  picked up by `build.rs`; a new *kind* of file needs its extension in the
+  picked up by `crates/tsllvm/build.rs`; a new *kind* of file needs its extension in the
   filter. And a stale packed runtime is what a mysterious hang usually is:
   `cargo build` is what repacks it.
 - A header name comparison has to fold both sides. `fold_eq` folded the stored
@@ -2972,7 +2972,7 @@ that nobody wrote down is the failure mode, not the approximation.
   program reads them to decide whether a codec or a cipher is there. Node
   reports `nghttp3` and `ngtcp2` as the empty string whether or not its build
   has them, which is the same mistake the other way round.
-- The C test scripts read the unit lists from `src/main.rs`. Both of them do,
+- The C test scripts read the unit lists from `crates/tsllvm/src/main.rs`. Both of them do,
   and the include list and the vendored defines with them; the one that kept
   its own copy stopped every runtime test linking the day zlib-ng arrived.
 - Ask what node *answers*, not what its documentation says, before deciding a

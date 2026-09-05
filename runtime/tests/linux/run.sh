@@ -69,55 +69,41 @@ for f in $ASYNC; do
   CASES="$CASES $c"
 done
 
-# The translation units, read out of the compiler's own list rather than
-# repeated here. A unit added there and forgotten here does not fail to compile,
+# The translation units, from the compiler's own plan rather than a copy of
+# its lists: a unit added there and forgotten here does not fail to compile,
 # it fails to link, which is a worse error a container away.
-UNITS=$(sed -n '/^const RUNTIME_UNITS/,/^];/p' src/main.rs \
-        | grep -o '"[a-z_]*\.c"' | tr -d '"' | tr '\n' ' ')
-[ -n "$UNITS" ] || { echo "cannot read RUNTIME_UNITS from src/main.rs" >&2; exit 1; }
-# The vendored ones, read from the same file and compiled without this
-# project's warnings, exactly as `src/main.rs` compiles them.
-VENDOR=$(sed -n '/^const VENDOR_UNITS/,/^];/p' src/main.rs \
-         | grep -oE '"[A-Za-z0-9_/.-]*\.c"' | tr -d '"' | tr '\n' ' ')
-[ -n "$VENDOR" ] || { echo "cannot read VENDOR_UNITS from src/main.rs" >&2; exit 1; }
-# The C++ ones, read the same way. They are why the link line here asks for
-# the C++ standard library. Both extensions, because the vendored fdlibm is a
-# `.cc`: matching only `.cpp` compiled everything except it and the link then
-# failed on `ts_math_acos`, a container away from the change that added it.
-BORINGSSL=$(sed -n '/^const BORINGSSL_UNITS/,/^];/p' src/main.rs \
-  | grep -oE '"[^"]+"' | tr -d '"' | tr '\n' ' ')
-[ -n "$BORINGSSL" ] || { echo "cannot read BORINGSSL_UNITS from src/main.rs" >&2; exit 1; }
-BORINGSSL_ASM=$(sed -n '/^const BORINGSSL_ASM/,/^];/p' src/main.rs \
-  | grep -oE '"[^"]+"' | tr -d '"' | tr '\n' ' ')
-[ -n "$BORINGSSL_ASM" ] || { echo "cannot read BORINGSSL_ASM from src/main.rs" >&2; exit 1; }
-VENDOR_CXX=$(sed -n '/^const VENDOR_CXX_UNITS/,/;$/p' src/main.rs \
-             | grep -oE '"[a-z_/.0-9]*\.(cpp|cc)"' | tr -d '"' | tr '\n' ' ')
-[ -n "$VENDOR_CXX" ] || { echo "cannot read VENDOR_CXX_UNITS from src/main.rs" >&2; exit 1; }
-# ICU4C, read the same way. `intl.c` is ICU bound directly, so nothing here
-# links without it; the container compiles the vendored copy rather than
-# installing Debian's, because a second ICU is exactly what vendoring it was
-# for. The data unit comes with them: it is an `.incbin` of the package and
-# every resource lookup fails without it.
-ICU=$(sed -n '/^const ICU_UNITS/,/^];/p' src/main.rs \
-      | grep -oE '"[^"]+"' | tr -d '"' | tr '\n' ' ')
-[ -n "$ICU" ] || { echo "cannot read ICU_UNITS from src/main.rs" >&2; exit 1; }
-ICU_DATA=$(sed -n 's/^const ICU_DATA_UNIT: &str = "\(.*\)";/\1/p' src/main.rs | head -1)
-[ -n "$ICU_DATA" ] || { echo "cannot read ICU_DATA_UNIT from src/main.rs" >&2; exit 1; }
+PLAN=$("$BIN" runtime-plan -O2) || { echo "tsllvm runtime-plan failed" >&2; exit 1; }
+plan() { # <python expression over d, the plan>
+  python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" <<<"$PLAN"
+}
+units_of() { plan "' '.join(u['name'] for u in d['units'] if u['kind'] == '$1')"; }
+UNITS=$(units_of runtime)
+VENDOR=$(units_of vendor)
+# The C++ ones are why the link line here asks for the C++ standard library.
+VENDOR_CXX=$(units_of cxx)
+BORINGSSL=$(units_of boringssl)
+BORINGSSL_ASM=$(units_of boringssl-asm)
+# ICU4C: `intl.c` is ICU bound directly, so nothing here links without it;
+# the container compiles the vendored copy rather than installing Debian's,
+# because a second ICU is exactly what vendoring it was for. The data unit
+# comes with them: it is an `.incbin` of the package and every resource
+# lookup fails without it.
+ICU=$(units_of icu)
+ICU_DATA=$(plan "d['icu_data']")
+for v in UNITS VENDOR VENDOR_CXX BORINGSSL BORINGSSL_ASM ICU ICU_DATA; do
+  [ -n "${!v}" ] || { echo "the plan names no $v" >&2; exit 1; }
+done
 
 docker build -q -t tsllvm-linux runtime/tests/linux >/dev/null || exit 1
-# `sys.c` names both of these and the container has neither file: only
-# `runtime/` is copied in. Read them here, where they are, and pass them.
-# The feature macros, read rather than written down. There were three copies of
-# this list and the comment below used to say the literal here was "the same
-# set `src/main.rs` builds the runtime with": it was, until `_XOPEN_SOURCE`
-# joined the real one and `pty.c` compiled everywhere except in here.
-FEATURES=$(sed -n '/^const C_FEATURE_MACROS/,/^];/p' src/main.rs \
-           | grep -o '"-D[^"]*"' | tr -d '"' | tr '\n' ' ')
-[ -n "$FEATURES" ] || { echo "cannot read C_FEATURE_MACROS from src/main.rs" >&2; exit 1; }
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-NODE_VERSION=$(sed -n 's/^const NODE_COMPAT: &str = "\(.*\)";/\1/p' src/main.rs | head -1)
-[ -n "$VERSION" ] && [ -n "$NODE_VERSION" ] || {
-  echo "cannot read the versions from Cargo.toml and src/main.rs" >&2; exit 1; }
+# `sys.c` names both versions and the container has neither file: only
+# `runtime/` is copied in. The feature macros come from the plan too; there
+# were three copies of that list once, and `pty.c` compiled everywhere except
+# in here until `_XOPEN_SOURCE` reached this one.
+FEATURES=$(plan "' '.join(d['features'])")
+VERSION=$(plan "d['version']")
+NODE_VERSION=$(plan "d['node_version']")
+[ -n "$FEATURES" ] && [ -n "$VERSION" ] && [ -n "$NODE_VERSION" ] || {
+  echo "the plan carries no features or versions" >&2; exit 1; }
 
 docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s \
   "$CASES" "$UNITS" "$VENDOR" "$VENDOR_CXX" "$VERSION" "$NODE_VERSION" \
@@ -140,7 +126,7 @@ W="-Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion
    -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2
    -Wcast-function-type-strict -Wmissing-variable-declarations
    -Wmissing-noreturn -Werror"
-# The set `src/main.rs` builds the runtime with, read out of it on the way in
+# The set `crates/tsllvm/src/main.rs` builds the runtime with, read out of it on the way in
 # rather than repeated here. `_DEFAULT_SOURCE` is the Linux half: glibc guards
 # `realpath` behind a macro POSIX 2008 does not set, and without it `fs.c`
 # compiles here and not there. `_XOPEN_SOURCE` is the same story for
@@ -150,7 +136,7 @@ STD="-std=c23 $features"
 # since `process.version` arrived: every unit failed on an undeclared
 # identifier before any of the platform code it exists to check was reached.
 # They arrive as arguments because only `/src` is mounted and the container
-# copies `runtime/` alone, so `Cargo.toml` and `src/main.rs` are not here.
+# copies `runtime/` alone, so `Cargo.toml` and `crates/tsllvm/src/main.rs` are not here.
 STD="$STD -DTSLLVM_VERSION=\"$version\" -DTSLLVM_NODE_VERSION=\"$node_version\""
 UNITS=""
 fail=0
@@ -161,7 +147,7 @@ fail=0
 INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl -Iruntime/vendor/zlib-ng -Iruntime/vendor/nghttp2 -Iruntime/vendor/nghttp2/includes -Iruntime/vendor/termbox2 -Iruntime/vendor/icu/common -Iruntime/vendor/icu/i18n -Iruntime/vendor/icu/data"
 # nghttp2 reads a `config.h` for the four things it asks the platform, and the
 # one beside its sources is written down rather than generated. `vendor_flags`
-# in `src/main.rs` passes the same define.
+# in `crates/tsllvm/src/main.rs` passes the same define.
 VDEF="-DHAVE_CONFIG_H"
 VOBJ=""
 for f in $vendor; do
@@ -226,7 +212,7 @@ else
 fi
 VOBJ="$VOBJ /tmp/icu.a"
 # The C++ one, with the standard swapped and the feature macros dropped, which
-# is what `src/main.rs` does with the same list.
+# is what `crates/tsllvm/src/main.rs` does with the same list.
 for f in $vendor_cxx; do
   o="/tmp/$(basename "$f").o"
   if ! clang -std=c++20 -O2 -c "runtime/$f" -o "$o" 2>/tmp/ve; then

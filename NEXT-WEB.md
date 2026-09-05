@@ -21,13 +21,13 @@ of this file describes them and is still right.
 four `on*` setters and `binaryType`, with `Event`, `MessageEvent`, `CloseEvent`
 and `ErrorEvent` as four surfaces over one `TsEvent` in `runtime/event.c`.
 `MessageEvent.data` is a `Sum` of `string | ArrayBuffer | Blob` and is the one
-member here that is control flow: `src/build/lower/webevent.rs` reads which of
+member here that is control flow: `crates/tsllvm/src/build/lower/webevent.rs` reads which of
 three tags the box holds and widens the value into the union.
 
 Three things there are load-bearing and easy to undo by accident.
 
 - **Both spellings share one listener list per event.** `ws`'s `on` and the
-  standard's `addEventListener` are rows in `src/api/event.rs` under the same
+  standard's `addEventListener` are rows in `crates/tsllvm/src/api/event.rs` under the same
   name, told apart by a `dom` flag, and `runtime/emitter.c` carries each
   listener's shape beside its closure. That is what makes a program mixing
   them run its listeners in registration order, which is what the standard
@@ -39,7 +39,7 @@ Three things there are load-bearing and easy to undo by accident.
   previous assignment made and overwrites it, keeping its position. Appending
   would deliver twice.
 
-**The cycle collector goes through a closure.** `src/cycle.rs` has a node for
+**The cycle collector goes through a closure.** `crates/tsllvm/src/cycle.rs` has a node for
 every captured environment and one for the closure itself, and the closure's
 edges are every environment there is. That last part is deliberate and is what
 makes the release nothing at all: a closure the walk can follow must have an
@@ -128,16 +128,16 @@ narrowing it is the `instanceof` that now works. What is left is the multipart
 encoder and parser, and `File`, which is `Blob` plus `name` and
 `lastModified`. `Blob` is built and `runtime/blob.c` is the file to extend.
 
-`formData()` on a message is still `Todo` in `src/api/http.rs` and the comment
+`formData()` on a message is still `Todo` in `crates/tsllvm/src/api/http.rs` and the comment
 beside it still names the union; fix the comment when the member is built.
 
 ### 2. `structuredClone` and the rest
 
-`structuredClone` is `Todo` in `src/api/globals.rs` and is a deep copy over the
+`structuredClone` is `Todo` in `crates/tsllvm/src/api/globals.rs` and is a deep copy over the
 shapes this compiler already walks. `ByteLengthQueuingStrategy` and
 `CountQueuingStrategy` are two objects with one method each, and both are
 refused by name in `stream_not_built` with the message that says what to write
-instead. `PerformanceEntry` is the buffer `src/api/perf_hooks.rs` refuses by
+instead. `PerformanceEntry` is the buffer `crates/tsllvm/src/api/perf_hooks.rs` refuses by
 name. `MessageChannel`, `MessagePort` and `Worker` want the parallelism work in
 `ROADMAP.md`'s item 5.
 
@@ -248,7 +248,7 @@ New, and each cost an afternoon to find:
   puts what it knows on the `Error`, which is the object the `ws` spelling's
   listener already gets.
 - **Which classes each builtin module exports**, in `MODULE_CLASSES` in
-  `src/api/mod.rs`, read off node 26 by importing each module and asking. Two
+  `crates/tsllvm/src/api/mod.rs`, read off node 26 by importing each module and asking. Two
   answers are worth knowing: `Event`, `EventTarget` and `CustomEvent` are
   globals there and `node:events` exports none of them, and `node:http` is
   where `WebSocket`, `MessageEvent` and `CloseEvent` come from.
@@ -366,7 +366,7 @@ These are the ones this session paid for.
   `MessageEvent.data` is, could not say so.
 - **`stringify!` keeps a raw identifier's prefix.** A member whose name is a
   Rust keyword is written `r#type` in the table and arrives as `"r#type"`;
-  `bare` in `src/api/mod.rs` is what strips it. Without that the member is
+  `bare` in `crates/tsllvm/src/api/mod.rs` is what strips it. Without that the member is
   declared under a name no program can write.
 - **A member's `from` rule did not run for a property.** `prop_rule` is the
   property half of `ret_rule`, and without it a `prop` declaring `_` answered

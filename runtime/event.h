@@ -8,7 +8,7 @@
 // listener declared.
 //
 // `TsEventTarget` is the open-set half. Every other emitter here has a closed
-// set of names, so `src/api/event.rs` resolves each listener's signature at
+// set of names, so `crates/tsllvm/src/api/event.rs` resolves each listener's signature at
 // compile time and `runtime/emitter.c` keeps a list per event; an
 // `EventTarget` is dispatched at with a name nothing knows in advance, so its
 // registrations carry the name and a listener always takes one `Event`.

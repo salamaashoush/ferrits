@@ -5,7 +5,7 @@
 // the same answer by a shorter route, take the shorter route. A widget tree is
 // monomorphic classes with vtables over reference counting, with no collector
 // to pause a frame, and every call from a program into a widget is a call the
-// optimiser can see through. The alternative was a line of `src/api/tui.rs` per
+// optimiser can see through. The alternative was a line of `crates/tsllvm/src/api/tui.rs` per
 // widget method, and a boundary in the middle of the render pass.
 
 export { Rect, Constraint, Layout, centred } from "./geometry.ts";

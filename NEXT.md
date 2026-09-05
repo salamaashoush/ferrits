@@ -31,7 +31,7 @@ compile error.
 
 ## Where this stands
 
-There is one path: `loader.rs` to `build.rs` to `mir.rs` to `rc.rs` to
+There is one path: `loader.rs` to `crates/tsllvm/build.rs` to `mir.rs` to `rc.rs` to
 `emit.rs`, with `infer.rs` doing the type check and the representation
 fixpoint. Reference counting is always on and there is no flag for it.
 `lower.rs`, the direct walk from the AST to LLVM, is deleted; it was 5,800
@@ -134,7 +134,7 @@ after    live=240
 ```
 
 Only a frame that owns a counted value across a call that can throw gets a pad.
-`build.rs::unwind_target` records an edge at every such call, `rc.rs` decides
+`crates/tsllvm/build.rs::unwind_target` records an edge at every such call, `rc.rs` decides
 what dies on it, and `rc::finish_unwind_edges` deletes the edges that earned
 nothing and folds the block back together, so a function with nothing to lose
 emits what it emitted before. Across `benchmarks/run.sh` that costs nothing
@@ -336,7 +336,7 @@ slot to fill (`push`, `Map.get`, `pop`) returns an address inside a counted
 object, and the load or store that follows dereferences it. Liveness has to see
 that as a read of the container, or the container's release lands between the two
 and the store writes into freed memory. `LocalDecl::borrows` records it and
-`rc::through_borrows` expands it; `build.rs::slot_temp` is the only way to make
+`rc::through_borrows` expands it; `crates/tsllvm/build.rs::slot_temp` is the only way to make
 such a local.
 
 **A snapshot outlives what it was taken from.** `for (const k of m.keys())` reads
@@ -405,7 +405,7 @@ reference for it and the map held a dangling pointer.
 after `%TsString`: a struct used before it is defined is opaque, and an
 initialiser for it has the wrong number of elements.
 
-**One place decides a variable's representation.** `build.rs::var_repr` defaults
+**One place decides a variable's representation.** `crates/tsllvm/build.rs::var_repr` defaults
 to `Int`, which is where the demotion fixpoint starts. Defaulting the other way
 is not merely slower: it stops an integer loop folding to its closed form and
 turns `02_loop_overhead` from 0 ms into a hundred million float iterations.

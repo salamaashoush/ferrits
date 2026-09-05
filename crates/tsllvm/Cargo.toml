@@ -1,0 +1,45 @@
+[package]
+name = "tsllvm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_ast_visit.workspace = true
+oxc_parser.workspace = true
+oxc_semantic.workspace = true
+oxc_span.workspace = true
+oxc_syntax.workspace = true
+oxc_resolver.workspace = true
+rustc-hash.workspace = true
+# A package's manifest where one has to be read, and postgres's parse tree for
+# `src/infer/pgbind.rs`, which is the one that decides the version.
+#
+# There used to be a package manager here, `aube`, behind `tsllvm install` and
+# `tsllvm add`. It is gone and nothing replaced it: resolution, fetching, the
+# store, the lockfile and the `node_modules` layout are a package manager's job
+# and there are good ones. A build that cannot resolve a bare specifier runs
+# the project's own package manager, once, and asks again;
+# `src/loader.rs::install_once` is the whole of it.
+serde_json.workspace = true
+# The same sqlite a program links, so a statement can be prepared while
+# compiling: `crates/sqlcheck/build.rs` compiles the vendored amalgamation
+# with the defines in `sqlite_defines.rs`, which is the list this compiler
+# builds the program's copy with.
+sqlcheck.workspace = true
+# postgres's own parser, so a statement written for postgres is checked by the
+# thing that will run it. Syntax only: `pg_query_parse` resolves no name, and
+# the binder that does is `src/infer/pgbind.rs`.
+pgcheck.workspace = true
+miniz_oxide.workspace = true
+# `tsllvm.toml`, for the reason `src/config.rs` gives.
+toml.workspace = true
+
+[build-dependencies]
+miniz_oxide.workspace = true
+
+[lints]
+workspace = true

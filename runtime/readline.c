@@ -445,7 +445,7 @@ void ts_readline_close(TsReadline *r) {
 }
 
 // The two listeners node's interface is usually used through. One helper per
-// event, which is what `src/api/event.rs` names rather than a slot number.
+// event, which is what `crates/tsllvm/src/api/event.rs` names rather than a slot number.
 void ts_readline_on_line(TsReadline *r, void *cb, double mode,
                          const TsElemOps *ops) {
   (void)ops;

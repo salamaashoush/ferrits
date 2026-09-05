@@ -14,23 +14,23 @@
 //! again.
 use std::process::Command;
 
-const DEFINES: &[&str] = &include!("../sqlite_defines.rs");
+const DEFINES: &[&str] = &include!("../../sqlite_defines.rs");
 
 fn main() {
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
     let out = std::path::Path::new(&out);
-    let sqlite = std::path::Path::new("../runtime/vendor/sqlite");
+    let sqlite = std::path::Path::new("../../runtime/vendor/sqlite");
 
     println!("cargo:rerun-if-changed=sqlcheck.c");
-    println!("cargo:rerun-if-changed=../sqlite_defines.rs");
-    println!("cargo:rerun-if-changed=../runtime/vendor/sqlite/sqlite3.c");
-    println!("cargo:rerun-if-changed=../runtime/vendor/sqlite/sqlite3.h");
+    println!("cargo:rerun-if-changed=../../sqlite_defines.rs");
+    println!("cargo:rerun-if-changed=../../runtime/vendor/sqlite/sqlite3.c");
+    println!("cargo:rerun-if-changed=../../runtime/vendor/sqlite/sqlite3.h");
     println!("cargo:rerun-if-env-changed=TSLLVM_CLANG");
 
     let cc = std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into());
     let amalgamation = out.join("sqlite3.o");
     if newer(&sqlite.join("sqlite3.c"), &amalgamation)
-        || newer(std::path::Path::new("../sqlite_defines.rs"), &amalgamation)
+        || newer(std::path::Path::new("../../sqlite_defines.rs"), &amalgamation)
     {
         // `-w` for the reason `src/main.rs` compiles it that way: this
         // project's warning set is not something somebody else's parser

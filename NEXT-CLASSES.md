@@ -21,12 +21,12 @@ getters and setters, statics, `#private` fields, class expressions,
 This is what those amount to at the machine level.
 
 **A class is a name and a row.** `Ty::Class` carries the name;
-`ClassInfo` (`src/infer/mod.rs:87`) carries everything else: the base, the
+`ClassInfo` (`crates/tsllvm/src/infer/mod.rs:87`) carries everything else: the base, the
 fields in alphabetical order, the methods, the `vslots` list, and one boolean
 called `polymorphic`.
 
 **`polymorphic` is set by inheritance and by nothing else.**
-`define_classes` (`src/infer/decl.rs:2573`) walks the classes the program
+`define_classes` (`crates/tsllvm/src/infer/decl.rs:2573`) walks the classes the program
 declares, and for each one carrying `extends` it marks both ends. A class
 nobody extends and which extends nobody stays false. That boolean is the whole
 of the closed-world assumption, and everything below is downstream of it.
@@ -66,7 +66,7 @@ vtables being duplicated across codegen units and deduplicated within one. One
 module for the whole program is what buys it.
 
 **A method call is direct unless more than one implementation could answer
-it.** This is the load-bearing function, `virtual_slot` (`src/build/call.rs`):
+it.** This is the load-bearing function, `virtual_slot` (`crates/tsllvm/src/build/call.rs`):
 
 ```rust
 if !ci.polymorphic { return None; }
@@ -218,7 +218,7 @@ String.prototype.trimLeft = function () {...}   error: a program cannot add `tri
                                                        `String.prototype`; the surface is fixed
                                                        when the program is compiled. `trimLeft`
                                                        is not built here, and the line that
-                                                       would build it goes in src/api/string.rs
+                                                       would build it goes in crates/tsllvm/src/api/string.rs
 globalThis.fetch = myFetch                      error: a program cannot add `fetch` to
                                                        `globalThis` ...
 Object.defineProperty(obj, 'x', {...})          error: `Object.defineProperty` is declared
@@ -238,7 +238,7 @@ refusal carries the line that would fix it.
 
 **`{ __proto__: v }` in an object literal was an own property.** Node answers
 `[]` to `Object.keys` for it and `{}` to `JSON.stringify`; this built a field
-and printed it. `src/loader.rs:891` already refused the same key in imported
+and printed it. `crates/tsllvm/src/loader.rs:891` already refused the same key in imported
 JSON, where it means the opposite, and the literal half was never covered. It
 is refused now on exactly the spelling that diverges: node was enumerated
 first, and `{ __proto__ }`, `{ __proto__() {} }` and a computed key are own
@@ -436,7 +436,7 @@ files and a babel bundle.
 
 **The three genuinely missing members are the answer, not the problem.**
 `Array.prototype.at`, `flat` and `flatMap` are `Todo`. Building them is a line
-in `src/api/array.rs` each. A polyfill for a member that exists is dead code; a
+in `crates/tsllvm/src/api/array.rs` each. A polyfill for a member that exists is dead code; a
 polyfill for one that does not is a gap with a name, and naming gaps is what
 the table is for.
 
@@ -458,13 +458,13 @@ errors about `number`.
 
 Work: make `String`, `Array`, `Object`, `Number`, `Promise`, `Date` and
 `RegExp` known-but-refused rather than undefined, so `String.prototype.x = f`
-is one error naming prototype assignment and pointing at `src/api/string.rs` as
+is one error naming prototype assignment and pointing at `crates/tsllvm/src/api/string.rs` as
 the file that would carry the member. Take GraalVM's shape and print the line
 the user would write:
 
 ```
 error: a program cannot add to `String.prototype`; the surface is fixed at
-       compile time. `trimLeft` is not built. To have it, add to src/api/string.rs:
+       compile time. `trimLeft` is not built. To have it, add to crates/tsllvm/src/api/string.rs:
            fn trimLeft() -> Str = Lower::Rt("ts_str_trim", &[Recv, Const(B(true)), Const(B(false))]);
 ```
 
@@ -491,7 +491,7 @@ packages, on nothing a node program reaches, and four of those seventeen are
 members that already exist. The cost is a second way for a member to enter the
 API table, which `CLAUDE.md` is explicit about not wanting: "The API surface is
 one table ... A member added anywhere else disagrees with it silently."
-Threading a program-declared member through `infer.rs` and `build.rs` alongside
+Threading a program-declared member through `infer.rs` and `crates/tsllvm/build.rs` alongside
 the table means `abi-check` has two sources to reconcile. Worth building when
 something real needs it; the survey says nothing does yet.
 
@@ -508,12 +508,12 @@ The guard is the shape `fold_binary` already handles. This is the whole of
 "trimStart" in String.prototype || (String.prototype.trimStart = String.prototype.trimLeft)
 ```
 
-`fold_bool` (`src/loader.rs:927`) already answers `"Bun" in globalThis` from
+`fold_bool` (`crates/tsllvm/src/loader.rs:927`) already answers `"Bun" in globalThis` from
 `api::global_typeof`. Three things are missing, and they are pinned by running
 programs rather than by reading:
 
 **The `in` fold does not reach a prototype.** `global_typeof`
-(`src/api/mod.rs:1011`) knows fourteen names and `String` is not one of them, so
+(`crates/tsllvm/src/api/mod.rs:1011`) knows fourteen names and `String` is not one of them, so
 `"trimStart" in String.prototype` errors before any fold applies. The API table
 already knows the answer for every surface it declares; this is a lookup, not a
 new mechanism.
@@ -526,7 +526,7 @@ if ("Bun" in globalThis) { globalThis.bunOnly = 1 }    // compiles; the arm is d
 "Bun" in globalThis && (globalThis.bunOnly = 1)        // three errors
 ```
 
-The loader's `visit_logical_expression` (`src/loader.rs:827`) skips the dead
+The loader's `visit_logical_expression` (`crates/tsllvm/src/loader.rs:827`) skips the dead
 side for import collection, but `check.rs:864` and `stmt.rs:405` fold only an
 `IfStatement`. So the expression is still typed, and `globalThis` is refused
 there. **Minified code is all `||` and `&&`**, which is every polyfill bundle
@@ -592,7 +592,7 @@ so a program that wants it says so and a program that does not pays nothing.
 Separate from all of the above, more common in real code by ten to one, and
 much cheaper.
 
-`globalThis` is not a value here at all: `src/api/globalthis.rs` declares one
+`globalThis` is not a value here at all: `crates/tsllvm/src/api/globalthis.rs` declares one
 `Todo` member and the checker answers "`globalThis` is not defined". The
 loader answers *questions about* it, which is why `typeof globalThis.Bun` folds
 and `globalThis.myFlag = 1` does not.
@@ -631,7 +631,7 @@ Items 1, 3, 4 and 5 of the original list are done, and the dispatch work the
 measurement asked for is done with them. What that leaves:
 
 1. **`Array.prototype.at`, `flat` and `flatMap`.** Three lines in
-   `src/api/array.rs`, and three of the four real polyfills the survey found. A
+   `crates/tsllvm/src/api/array.rs`, and three of the four real polyfills the survey found. A
    fourth, `Promise.prototype.finally`, is already built and its guard already
    folds.
 2. **`globalThis` as a synthesised layout**, which is the demand the survey
@@ -668,7 +668,7 @@ one, and the call goes direct to the base's method on a derived receiver. There
 is no assertion on that path.
 
 **A synthesised class has to mark its base polymorphic itself.**
-`define_classes` (`src/infer/decl.rs:2573`) walks only the classes the program
+`define_classes` (`crates/tsllvm/src/infer/decl.rs:2573`) walks only the classes the program
 declares. `Error` and `CancellationError` each do this by hand
 (`decl.rs:2373`, `decl.rs:2433`), and a third synthesised class that forgets
 gets a layout without the header word and a vtable store past the end of it.
@@ -679,7 +679,7 @@ Anything that adds a field to a class, a presence bit included, has to preserve
 "a derived pointer is a base pointer" or `instanceof`, the release and every
 inherited field read are all wrong at once.
 
-**A member added outside `src/api/` disagrees with the table silently.**
+**A member added outside `crates/tsllvm/src/api/` disagrees with the table silently.**
 `just abi` is the only thing that looks at both ends. Option 2 is the item on
 this list most likely to break that, because a program-declared member is
 exactly a member added elsewhere.

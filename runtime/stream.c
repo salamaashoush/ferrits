@@ -125,7 +125,7 @@ struct TsStream {
 };
 
 // The three shapes a source, a sink or a transformer is called in. Every one
-// of them answers nothing, which is what `src/api/stream.rs` declares and why:
+// of them answers nothing, which is what `crates/tsllvm/src/api/stream.rs` declares and why:
 // `void` and `Promise<void>` do not agree about whether anything comes back, so
 // a callback written one way and called the other reads a return register
 // nobody wrote.
@@ -552,7 +552,7 @@ static TsPromise *stream_closed_promise(TsStream *s) {
 // that prompted it finds the chunk already there.
 //
 // It is called as what it is, a function answering nothing, and that is why
-// `src/api/stream.rs` declares it that way rather than as `Awaitable<Void>`.
+// `crates/tsllvm/src/api/stream.rs` declares it that way rather than as `Awaitable<Void>`.
 // The awaitable is what `serve`'s handler uses and it works there because both
 // its arms answer a pointer; `void` and `Promise<void>` do not agree about
 // even that, so a source written one way and called the other reads a return
@@ -1715,7 +1715,7 @@ static void tee_pump(TsTee *t) {
 }
 
 // Two branches, in an array of two, because a tuple is a layout the compiler
-// lays out and the runtime does not know: `build.rs` reads the two out and
+// lays out and the runtime does not know: `crates/tsllvm/build.rs` reads the two out and
 // builds the pair the standard's signature promises.
 TsArray *ts_stream_tee(TsStream *s) {
   ts_stream_lock(s);

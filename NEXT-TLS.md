@@ -41,7 +41,7 @@ licence, which is a purchase rather than a design decision.
 
 ## 2. What exists today
 
-`src/api/crypto.rs` is sixteen lines and every member is `Lower::Todo`:
+`crates/tsllvm/src/api/crypto.rs` is sixteen lines and every member is `Lower::Todo`:
 
 ```
 randomUUID, randomBytes, createHash, timingSafeEqual
@@ -49,7 +49,7 @@ randomUUID, randomBytes, createHash, timingSafeEqual
 
 So a program can do none of it. It compiles to an error naming the member,
 which is the contract working, but the surface is empty. There is no `node:tls`
-file, no `node:https`, and no `crypto.subtle` anywhere in `src/api/`.
+file, no `node:https`, and no `crypto.subtle` anywhere in `crates/tsllvm/src/api/`.
 `NEXT-HTTP.md` already says so in as many words: "There is no TLS anywhere in
 the tree", and names it as larger than the HTTP client it blocks.
 
@@ -203,9 +203,9 @@ Concretely:
 - A `VENDOR_UNITS` entry per unit, taking `vendor_flags`, which is this
   project's set with the warnings removed. That is already how picohttpparser
   is built.
-- `runtime/tls.c` for the surface, `src/rt/tls.c`'s table beside it, and
-  `src/api/tls.rs`, `src/api/https.rs` and the `crypto.subtle` half of
-  `src/api/crypto.rs`. `MODULES` gains `node:tls` and `node:https`.
+- `runtime/tls.c` for the surface, `crates/tsllvm/src/rt/tls.c`'s table beside it, and
+  `crates/tsllvm/src/api/tls.rs`, `crates/tsllvm/src/api/https.rs` and the `crypto.subtle` half of
+  `crates/tsllvm/src/api/crypto.rs`. `MODULES` gains `node:tls` and `node:https`.
 - The archive granularity already in `runtime_objects` is what keeps a
   TLS-free program from paying: the linker pulls an archive member only when
   something still needs it, which is why a hello world contains no URL parser

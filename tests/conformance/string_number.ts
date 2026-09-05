@@ -8,7 +8,7 @@
 // Both were partly declared and partly hand-written somewhere else, which is
 // how a member ends up existing twice and agreeing once. `Number` had its
 // statics checked by a list in `infer.rs` and lowered by a match in
-// `build.rs`, with neither in the table; `String` had eight members the table
+// `crates/tsllvm/build.rs`, with neither in the table; `String` had eight members the table
 // never mentioned and five that dropped the position argument the standard
 // gives them, so `"abcabc".lastIndexOf("b", 2)` was not a call anyone could
 // write.

@@ -13,7 +13,7 @@
 // Which profile `rlgl.h` declares against. raylib's own units are
 // compiled with this on the command line; the shim is one of this
 // project's and is not, so it is said here rather than in
-// `src/main.rs`, where it would have to be repeated for the ABI
+// `crates/tsllvm/src/main.rs`, where it would have to be repeated for the ABI
 // check as well as for the build.
 #ifndef GRAPHICS_API_OPENGL_33
 #define GRAPHICS_API_OPENGL_33 1

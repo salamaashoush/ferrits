@@ -1,6 +1,6 @@
 // The layouts and the allocator every module shares.
 //
-// A type here is one the compiler also knows: `src/emit.rs` writes the same
+// A type here is one the compiler also knows: `crates/tsllvm/src/emit.rs` writes the same
 // struct as an LLVM type and `abi-check` compares the two, so a field added on
 // one side and not the other is a build failure rather than a miscompile.
 #ifndef TS_RT_H
@@ -360,9 +360,9 @@ typedef struct TsString {
 //
 // `number | undefined` is a double, not a pointer to one: a double has no spare
 // value but it has spare NaNs, and every NaN is one value to a program. These
-// two payloads are ones no arithmetic produces. `src/ty.rs` names the same two,
+// two payloads are ones no arithmetic produces. `crates/tsllvm/src/ty.rs` names the same two,
 // and `runtime/tests/hash_test.c` is not what checks that; a helper answering
-// one of these has to say so in `src/rt/`, where the return type is `double`.
+// one of these has to say so in `crates/tsllvm/src/rt/`, where the return type is `double`.
 #define TS_OPT_NUM_UNDEF 0x7FF8000000000011ull
 #define TS_OPT_NUM_NULL 0x7FF8000000000012ull
 
@@ -512,7 +512,7 @@ static inline int64_t u16_len_of(const char *d, int64_t n) {
 // value says only that it is an array, so the array itself has to say what its
 // slots mean before one can be read out as an `unknown` or written back into.
 //
-// `src/rt/mod.rs::any_kind` is the other half and `abi-check` holds the two
+// `crates/tsllvm/src/rt/mod.rs::any_kind` is the other half and `abi-check` holds the two
 // together. Zero is what a payload nobody described answers, and the compiler
 // refuses to widen such a container into an `unknown` rather than letting a
 // read of one guess.
@@ -614,7 +614,7 @@ void tsi_collect_child(TsCounted *c);
 //
 // Written out on both sides rather than derived from an order, so that
 // inserting a width in one cannot silently renumber the other. `Prim::tag` in
-// `src/ty.rs` is the half that has to agree, and
+// `crates/tsllvm/src/ty.rs` is the half that has to agree, and
 // `tests/conformance/typed_widths.ts` is what fails if the two drift: a
 // store reads the width from the type and `fill` reads it from here, so a
 // wrong tag makes those two disagree at one width and nowhere else.
@@ -867,7 +867,7 @@ void tsi_big_free(void *p, size_t n);
 extern void *tsi_null;
 void ts_set_null(void *singleton);
 
-// How an `unknown` holds its member, which is the encoding `src/ty.rs` calls a
+// How an `unknown` holds its member, which is the encoding `crates/tsllvm/src/ty.rs` calls a
 // sum: a pointer whose low three bits name one of six shapes. A string, an
 // array and a record carry the tag in themselves and allocate nothing; `null`
 // is the singleton above, whose low bits are already zero; `true` and `false`
@@ -976,7 +976,7 @@ void *ts_closure_new(void *code, void *env);
 // `sink === process.stdout` the comparison it looks like.
 //
 // Slot zero of the table is the release for `data` and the methods begin at
-// one; `src/emit.rs` writes both.
+// one; `crates/tsllvm/src/emit.rs` writes both.
 typedef struct TsIface {
   void *data;
   void *const *vt;

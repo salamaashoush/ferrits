@@ -2,7 +2,7 @@
 // argument a `Duplex`, node having no WebSocket server, and its `WebSocket`
 // global an `EventTarget` with no `on`. Both are true of node and neither is
 // true here: the socket a program is handed is a `WebSocket` and its events
-// are the closed set `src/api/event.rs` resolves.
+// are the closed set `crates/tsllvm/src/api/event.rs` resolves.
 // tsc-diverges: TS2551 -- the same thing, where `tsc` finds a near miss on the
 // `Duplex` it thought this was.
 // tsc-diverges: TS7006 -- and a listener parameter with no type, for the same
@@ -71,7 +71,7 @@ function bothClosed(): void {
 function standardClient(port: number): void {
   const ws = new WebSocket("ws://127.0.0.1:" + String(port) + "/std");
   // The value it is set to rather than the default it had. Node's default is
-  // `"blob"`, which is what this implements and what `src/api/ws.rs` records;
+  // `"blob"`, which is what this implements and what `crates/tsllvm/src/api/ws.rs` records;
   // bun's is its own `"nodebuffer"`, and a line both engines have to agree on
   // cannot carry a value they disagree about.
   ws.binaryType = "arraybuffer";

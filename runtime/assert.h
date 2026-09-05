@@ -5,7 +5,7 @@
 
 #include "rt.h"
 
-// Which assertion failed, in the order `src/build/lower/assert.rs` numbers
+// Which assertion failed, in the order `crates/tsllvm/src/build/lower/assert.rs` numbers
 // them. The two lists are one thing written twice.
 enum {
   TS_ASSERT_EQUAL = 0,

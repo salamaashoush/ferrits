@@ -2,9 +2,9 @@
 
 This was a prompt. It is now the record: the decisions that were made, the
 traps that were paid for, and the gaps that are left with what is already
-decided about each. Read it before changing anything under `src/wasm/`.
+decided about each. Read it before changing anything under `crates/tsllvm/src/wasm/`.
 
-`src/wasm/mod.rs` is the shapes, `parse.rs` the binary format, `emit.rs` the
+`crates/tsllvm/src/wasm/mod.rs` is the shapes, `parse.rs` the binary format, `emit.rs` the
 translation, `simd.rs` the vector proposal, `wasi.rs` what preview 1 declares,
 and `text.rs` the disassembler `tsllvm wasm <file>` prints.
 
@@ -20,7 +20,7 @@ and answers, control flow is structured, and the operand stack is balanced.
 Each function becomes an LLVM function and `m.add(1, 2)` is a direct call to a
 native symbol. Nothing of the module survives to run time.
 
-That is the same decision `src/regex/` made. A pattern written in the source is
+That is the same decision `crates/tsllvm/src/regex/` made. A pattern written in the source is
 compiled to a matcher rather than fed to an engine, and a module named by an
 `import` is compiled to code rather than fed to one.
 

@@ -2,7 +2,7 @@
 
 What is built, why it is shaped the way it is, and which of the traps have
 already been paid for. Read this before changing anything under `lib/gfx/`,
-`runtime/gfx*.c`, `src/api/gfx/` or `src/rt/gfx/`.
+`runtime/gfx*.c`, `crates/tsllvm/src/api/gfx/` or `crates/tsllvm/src/rt/gfx/`.
 
 ## What exists
 
@@ -16,7 +16,7 @@ Three layers, and which one a program reaches for is the whole of the design.
 ```
 tsllvm:gfx            lib/gfx/*.ts          the shape: texture.draw(at)
 tsllvm:gfx/raylib     lib/gfx/raylib.ts     raylib's own names: drawTexturePro(...)
-tsllvm:gfx/raw/core   src/api/gfx/core.rs   the table: doubles and i64 handles
+tsllvm:gfx/raw/core   crates/tsllvm/src/api/gfx/core.rs   the table: doubles and i64 handles
 ```
 
 Nothing is hidden. A binding whose lower half a program may not reach is one it
@@ -34,8 +34,8 @@ once and writes **five** halves from that one parse:
 
 ```
 runtime/gfx_<module>.c    the C wrappers
-src/rt/gfx/<module>.rs    what the compiler may call
-src/api/gfx/<module>.rs   what a program may call, and how it lowers
+crates/tsllvm/src/rt/gfx/<module>.rs    what the compiler may call
+crates/tsllvm/src/api/gfx/<module>.rs   what a program may call, and how it lowers
 lib/gfx/raw/<module>.ts   the TypeScript over the table
 lib/gfx/all.ts            every generated name, re-exported
 ```
@@ -46,7 +46,7 @@ is the only thing standing between a change and IR that verifies and then
 miscompiles.
 
 **Regenerating is `python3 runtime/vendor/raylib/genshim.py`, and then
-`cargo build` — `lib/` is packed into the compiler binary by `build.rs`, so a
+`cargo build` — `lib/` is packed into the compiler binary by `crates/tsllvm/build.rs`, so a
 TypeScript edit that is not followed by a build is not in the next program you
 compile.** That is half an hour of confusion available to anyone who forgets.
 

@@ -35,15 +35,15 @@ impossible, and says why in a sentence naming the types.
 4. **`NEXT-PERF.md` and `OPTIMIZATIONS.md`** for the performance half.
    `OPTIMIZATIONS.md` is what exists, `NEXT-PERF.md` is what was measured and
    not yet done. Read both before inventing a pass.
-5. **`src/ty.rs`**: `Ty`, `Prim`, `Repr`, `BUILTINS`, `sum_slots`,
+5. **`crates/tsllvm/src/ty.rs`**: `Ty`, `Prim`, `Repr`, `BUILTINS`, `sum_slots`,
    `unknown_members`, `unknown_member_for`, `describable`. The representation
    of every type is here.
-6. **`src/infer/check.rs::compatible`**, the assignability rule, and
-   `src/infer/mod.rs::show`, which is what makes an error name a type rather
+6. **`crates/tsllvm/src/infer/check.rs::compatible`**, the assignability rule, and
+   `crates/tsllvm/src/infer/mod.rs::show`, which is what makes an error name a type rather
    than an interned index.
-7. **`src/infer/decl.rs::resolve`**, type resolution, including the
+7. **`crates/tsllvm/src/infer/decl.rs::resolve`**, type resolution, including the
    distribution added last session.
-8. **`src/api/mod.rs`**: `t!`, `Lower`, `Arg`, `Ret`, `members!`, `thunkable`.
+8. **`crates/tsllvm/src/api/mod.rs`**: `t!`, `Lower`, `Arg`, `Ret`, `members!`, `thunkable`.
 
 ## The work, numbered, in value order
 
@@ -74,7 +74,7 @@ per-type constant and its entries.
 **What it costs, and where it will bite.** `console.log` and `JSON.stringify`
 of an `unknown` walk it; a tag they do not know is a wrong read rather than a
 refusal. `runtime/json.c::ts_json_unknown` and the tagged arm of
-`src/build/lower/console.rs` are the two walkers, and the container guard
+`crates/tsllvm/src/build/lower/console.rs` are the two walkers, and the container guard
 already there (`tsi_unknown_array_check`) is the pattern: ask, and stop the
 program by name when the answer is not one you can read.
 
@@ -95,7 +95,7 @@ give.** A copy at the coercion is sound and loses identity, which is the trade
 this project turned down for the witness and should turn down again.
 Monomorphising the callee on the argument's layout is the whole-program answer:
 `runCommand`'s `io` parameter is read and never stored, so a specialisation per
-call site costs nothing at run time. `src/infer/generic.rs` is where
+call site costs nothing at run time. `crates/tsllvm/src/infer/generic.rs` is where
 monomorphisation lives.
 
 Whichever you pick, say so in `ROADMAP.md`.
@@ -164,7 +164,7 @@ Each of these is a whole-program fact a JIT cannot have:
 - **Escape analysis**, which `Analysis::stack_new` already has the beginning
   of: an object that does not outlive its frame needs no allocation at all.
 - **Devirtualisation**, now including the witness: a call through a table whose
-  concrete type is known at the coercion is a direct call, and `src/devirt.rs`
+  concrete type is known at the coercion is a direct call, and `crates/tsllvm/src/devirt.rs`
   already does this for closures.
 - **The representation fixpoint** that keeps a `number` in an `i64`. It exists;
   what to check is that the new types did not widen anything. `--show-repr`
@@ -188,7 +188,7 @@ order.
 
 - Generics past monomorphisation's current reach: generic classes, generic
   methods on a generic type, inference from a return position, and a type
-  parameter constrained by another. `src/infer/generic.rs` is where this lives.
+  parameter constrained by another. `crates/tsllvm/src/infer/generic.rs` is where this lives.
 - Unions of anything. `sum_slots`' seven tags is the only ceiling now that
   `unknown` is a top type, and a union past seven members should widen to
   `unknown` rather than be refused.
@@ -217,7 +217,7 @@ how much they cost a reader:
   `boolean | string` and `object#8` reads `OutputSink`. It is wired into
   `check_assign`, the comparison errors, `cannot reinterpret` and
   `cannot index into`. Roughly fifty `err(` sites still interpolate a `Ty`
-  directly; `grep -n 'format!("' src/infer/*.rs | grep '{'` finds them.
+  directly; `grep -n 'format!("' crates/tsllvm/src/infer/*.rs | grep '{'` finds them.
 - *An error that says what, not why.* The good ones in this codebase name the
   mechanism: "spreading `X` needs an object with a declared layout", "this
   array reached the `unknown` from a typed value". The bad ones say
@@ -231,7 +231,7 @@ clap-ts, at `e093f85` on `node-surface`, with clap-ts on its branch
 
 - whole-program from `index.ts`: **11 errors**, from 68 two sessions ago.
   `parser.ts` 6, `runner.ts` 5.
-- The error sink caps at **20** (`src/infer/util.rs`), which is why a large
+- The error sink caps at **20** (`crates/tsllvm/src/infer/util.rs`), which is why a large
   module reports exactly twenty. Raise it to census and **restore it before you
   commit**; the tree must not carry that change.
 
@@ -333,7 +333,7 @@ Every one of these cost an hour or a day.
    twenty minutes on this machine; plan to batch a commit's worth of work
    before starting one.
 2. **The error sink caps at 20** and you will raise it. Check
-   `git diff --cached src/infer/util.rs` is empty before every commit. This
+   `git diff --cached crates/tsllvm/src/infer/util.rs` is empty before every commit. This
    nearly landed twice.
 3. **An `RValue` that keeps a value must say so in three places in `rc.rs`**:
    `produces_owned`, `aggregate_elements`, and both arms of the retained-locals
@@ -365,8 +365,8 @@ Every one of these cost an hour or a day.
     permissive way is a slow build; wrong the other way is a null pointer where
     the tags should be.
 12. **A record's C struct is in alphabetical field order** and
-    `src/api/record.rs` writes node's enumeration order. Two different lists.
-13. **`RUNTIME_UNITS` in `src/main.rs` carries its length beside it**, and the
+    `crates/tsllvm/src/api/record.rs` writes node's enumeration order. Two different lists.
+13. **`RUNTIME_UNITS` in `crates/tsllvm/src/main.rs` carries its length beside it**, and the
     object cache keys on the cflags and every runtime source. A new unit that is
     not in the list reuses the previous object set and fails at the link.
 14. **`sum_slots` has seven tags** and returns `None` past that. Tag 6 is the

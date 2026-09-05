@@ -21,6 +21,6 @@ import { build } from "acme-widget";
 // package of 52 files loaded as one and every name in it read as missing,
 // silently. `types` names a package and `path` a file beside this one; `lib`
 // names a TypeScript standard library and is skipped, because that surface is
-// `src/api/` here.
+// `crates/tsllvm/src/api/` here.
 const w: Widget = { label: "gauge", width: 3, shape: { sides: 4, corner: { radius: 1 } } };
 console.log(build(w.label, w.width));

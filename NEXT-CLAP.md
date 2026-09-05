@@ -154,7 +154,7 @@ and 28, `nodeproc` at 10 against 14 and 90, and `nodefs` at 19 against 28 and
   matched field by field against an object literal, which is what lets
   `defineCommand({ args: { ... } })` know its arguments without the literal
   having a type first.
-- **Regular expressions, compiled where they are written.** `src/api/regexp.rs`
+- **Regular expressions, compiled where they are written.** `crates/tsllvm/src/api/regexp.rs`
   carries the measurement that settled vendoring nothing. `examples/regex.ts`
   is byte-identical to bun and node.
 - **Flow analysis.** A store narrows, an `if` joins what its branches proved,
@@ -225,7 +225,7 @@ the bind and the work: the walk then wrote through a freed object. It only
 showed when the call was the final statement.
 
 **A variadic member's arguments past its declared parameters must still be
-typed.** `build.rs` reads the type of each to decide how to write it, and one
+typed.** `crates/tsllvm/build.rs` reads the type of each to decide how to write it, and one
 nobody typed is a literal with no layout. That bit twice, at the module half
 and again at the instance half.
 
@@ -236,7 +236,7 @@ and again at the instance half.
 **A list repeated is a list that drifts.** `RUNTIME_UNITS` had a hand-written
 copy in `just runtime` under a comment asking that the two be kept
 together; `math.c` was added to one and not the other. Both halves read
-`src/main.rs` now. The object cache had the same shape of bug: it hashed every
+`crates/tsllvm/src/main.rs` now. The object cache had the same shape of bug: it hashed every
 source file's contents but not the unit list, so adding a unit reused the
 previous object set and failed at the link.
 

@@ -402,7 +402,7 @@ TsArray *ts_gfx_load_codepoints(TsString *text) {
 
 // A `char **` answer, as the strings it stands for. The runtime is handed the
 // element operations for a string rather than naming a shape, which is what
-// `Ops` in the member's lowering is; `src/api/record.rs` is the same idea one
+// `Ops` in the member's lowering is; `crates/tsllvm/src/api/record.rs` is the same idea one
 // rung up.
 static TsArray *strings(char **from, int64_t n, const TsElemOps *ops) {
   TsArray *out = ts_array_new((int64_t)sizeof(void *), 0, ops);

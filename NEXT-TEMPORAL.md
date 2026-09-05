@@ -7,7 +7,7 @@ which is `Intl` and is `NEXT-ICU.md`.
 
 ## What a global backed by a library is
 
-`LIBRARIES` in `src/api/mod.rs` is reached from an `import` specifier and
+`LIBRARIES` in `crates/tsllvm/src/api/mod.rs` is reached from an `import` specifier and
 nothing else. node's `Temporal` is a global that no program imports, so
 `GLOBAL_LIBRARIES` beside it maps the name to the file:
 
@@ -38,7 +38,7 @@ dependency is filed under `global:Temporal`, which is not a specifier and which
 
 **The library is the surface and the table is what is decided and not built.**
 `namespace_of` asks the module first: a name the module exports resolves to it,
-and a name it does not falls through to `src/api/`. That is the `Todo` contract
+and a name it does not falls through to `crates/tsllvm/src/api/`. That is the `Todo` contract
 kept by a library instead of a lowering, and it is what makes
 `Temporal.ZonedDateTime.from(...)` answer `is declared and not built yet`
 rather than `is not exported by`.
@@ -246,7 +246,7 @@ of data behind it. Everything else is between three and nine times.
 
 ## The traps
 
-**`lib/` is packed into the binary by `build.rs`, so a change to a `.ts` file
+**`lib/` is packed into the binary by `crates/tsllvm/build.rs`, so a change to a `.ts` file
 under it needs `cargo build`.** Running the compiler against the old binary
 compiles the *unpacked* copy in `~/.cache/tsllvm/runtime/<hash>/`, which is the
 previous version, and the error messages name that path rather than the source.
@@ -258,7 +258,7 @@ its whole surface or accept that the ledger counts the rest as undeclared.
 
 **A cycle between library files is allowed now, and it was not.** The five
 plain types name `ZonedDateTime` and it names them back, which is what node's
-own surface looks like and what `tsc` accepts. `src/loader.rs` used to refuse
+own surface looks like and what `tsc` accepts. `crates/tsllvm/src/loader.rs` used to refuse
 any cycle; it now asks whether the importing file *reads* the import as its
 body runs, which a class named inside a method is not. `ROADMAP.md` has the
 rule and the two things that had to come with it.
@@ -274,11 +274,11 @@ takes a nullish one too: `Number(undefined)` is NaN and `Number(null)` is zero.
 
 **A member of this surface may live on another one.** `toTemporalInstant` is on
 `Date.prototype` and the four instants are on `Stats`, and no row in
-`src/api/` can spell what they answer: a class here is an ordinary program
+`crates/tsllvm/src/api/` can spell what they answer: a class here is an ordinary program
 class with no `ty::BUILTINS` row and no `t!` arm. `lib/temporal/extend.ts`
 carries the declaration and the body through the same declaration merging
-`src/infer/extend.rs` gives a program, and `GLOBAL_LIBRARY_MEMBERS` in
-`src/api/mod.rs` is what carries this module into a file that names one of them
+`crates/tsllvm/src/infer/extend.rs` gives a program, and `GLOBAL_LIBRARY_MEMBERS` in
+`crates/tsllvm/src/api/mod.rs` is what carries this module into a file that names one of them
 and never names `Temporal`. The write half is not a use: `X.prototype.m = f` is
 the definition site, so the file defining these does not become its own
 dependency.

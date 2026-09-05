@@ -6,7 +6,7 @@
 // names, so what this file pins is node; bun only has to keep differing.
 //
 // This exists because the surface was declared in two places that disagreed.
-// `src/api/math.rs` said `log10` was an intrinsic and `infer.rs` had never
+// `crates/tsllvm/src/api/math.rs` said `log10` was an intrinsic and `infer.rs` had never
 // heard of it, so the program below did not compile; `sign` was the other way
 // round, declared and refused by the emitter. The table is the only list now
 // and this is what holds it to that.

@@ -1462,7 +1462,7 @@ static void *json_parse_with(TsString *text, jmp_buf *bail, char *err,
                              size_t err_cap) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_parse` needs "
-         "`Flag::UNKNOWN` in `src/rt/json.rs`");
+         "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");
   }
   JsonR r;
   r.base = tsi_bytes(text);
@@ -1681,7 +1681,7 @@ typedef struct {
 void ts_json_unknown(void *w, void *v) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_unknown` needs "
-         "`Flag::UNKNOWN` in `src/rt/json.rs`");
+         "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");
   }
   JsonW small[32];
   JsonW *st = small;

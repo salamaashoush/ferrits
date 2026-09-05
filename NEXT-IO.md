@@ -113,19 +113,19 @@ because glibc and musl hide different things. glibc guards `realpath` behind
 `__USE_XOPEN_EXTENDED`, which `_POSIX_C_SOURCE=200809L` does not set, so
 `fs.c` compiled on macOS and not there; `-D_DEFAULT_SOURCE` is the Linux
 counterpart of the Darwin escape and turns those declarations back on without
-giving up the pinned standard. It is in `src/main.rs` beside the others, which
+giving up the pinned standard. It is in `crates/tsllvm/src/main.rs` beside the others, which
 is the only place that decides how the runtime is built.
 
 ## How a member gets added at all
 
 This changed under the stages below, so read it before writing one.
 
-Every method, static, global and node module is declared in `src/api/`, one
+Every method, static, global and node module is declared in `crates/tsllvm/src/api/`, one
 file per service, and both halves of the compiler read it. A member is a line
 carrying its signature and how it lowers, and `CLAUDE.md` has the four ways it
 can lower. Implementing something is turning one `Todo` into an `Rt`, an
 `Intrinsic` or a `Custom`, plus a runtime helper and its `rt.rs` line where it
-needs one. Neither `infer.rs` nor `build.rs` is touched.
+needs one. Neither `infer.rs` nor `crates/tsllvm/build.rs` is touched.
 
 The whole surface is declared, including what does not exist, so a gap is an
 error naming the member rather than a member that silently is not there. That
@@ -135,7 +135,7 @@ the job is reducing it.
 ## Stage 2: `Uint8Array` grows methods
 
 **Done.** `fill`, `set`, `slice`, `indexOf`, `includes` and `at` are in
-`src/api/bytes.rs` and identical to node, including negative bounds and the
+`crates/tsllvm/src/api/bytes.rs` and identical to node, including negative bounds and the
 `ToUint8` truncation, and `runtime/bytes.c` is their unit. `for...of`, spread
 and `b[i] += 1` all work.
 
@@ -190,7 +190,7 @@ and `cp` are there too, and so is the `FileHandle` half: `close`, `readFile`,
 
 `Stats` and `FileHandle` are types now, alongside `AbortSignal` and the rest:
 counted, built by the completion on the loop thread, and declared in
-`src/api/stats.rs` and `src/api/filehandle.rs`. Neither needed a helper per
+`crates/tsllvm/src/api/stats.rs` and `crates/tsllvm/src/api/filehandle.rs`. Neither needed a helper per
 member. A `Stats` is fourteen numbers behind one accessor and seven mode tests behind
 another, with the index and the `S_IFMT` value passed as constants by the
 table. That is new: a property on a receiver type now comes from the same list
@@ -210,7 +210,7 @@ it elsewhere. `constants` is a namespace of numbers rather than a function.
 Three that were on this list are built, and the reason given for two of them
 was wrong rather than expensive. `read` and `write` on a handle answer
 `{ bytesRead, buffer }`, and this said the runtime cannot build an object type
-it was not given; `src/api/record.rs` exists so that it can, being handed the
+it was not given; `crates/tsllvm/src/api/record.rs` exists so that it can, being handed the
 counting operations for a layout it never names, which is how `statfs` answers
 eight numbers. `opendir` answers a `Dir`, which is a builtin type rather than
 an object the compiler lays out, and `for await` over one is the same
@@ -270,7 +270,7 @@ Three more turned up beside it, in surfaces this work only passed through:
 And one that was not in `fs` at all but was found by the same probe: `await`
 did not yield when the promise had already settled, so the ordering of a task
 against its caller was wrong. `tests/conformance/await_ordering.ts` is the
-file that would have caught it, and `src/coro.rs` says what replaced it.
+file that would have caught it, and `crates/tsllvm/src/coro.rs` says what replaced it.
 
 ### Bytes that are not UTF-8
 
@@ -360,7 +360,7 @@ itself drew between `fs` and `fs/promises`. Every name in it is ours. That is
 what makes `connect` free to answer a promise where node's answers a socket and
 fires an event later: keeping a name node also has behaving the way node's does
 is the contract. Node's own `createServer`, `connect` and the rest are declared
-in `src/api/net.rs` and not built, so a program reaching for one is told which
+in `crates/tsllvm/src/api/net.rs` and not built, so a program reaching for one is told which
 member is missing.
 
 `listen(port, host?)` and `connect(port, host?)` answer a `Listener` and a
@@ -402,7 +402,7 @@ it built. A call that can unwind is already a terminator with a destination, so
 it lands in a local and the release pass sees it die; one that cannot unwind
 stayed an rvalue, and evaluating it in place gave the reference nowhere to go.
 `tests/leaks/typed_arrays.ts` missed it because every call it makes is one
-whose answer it binds. `build.rs` now puts a counted discarded value in a
+whose answer it binds. `crates/tsllvm/build.rs` now puts a counted discarded value in a
 temporary, which is what the static-call path already did.
 
 ## Stage 5: HTTP, and the shape of the handler
@@ -516,7 +516,7 @@ built at run time and a misspelled option is an error rather than a default.
   signature, and neither the table nor the runtime needed two.
 
   The type is `Awaitable<Response>`, which means the value or a promise of it
-  and exists only in `src/api/`. No source syntax produces one, so it cannot
+  and exists only in `crates/tsllvm/src/api/`. No source syntax produces one, so it cannot
   leak into a program; what it buys is that a handler answering directly and a
   handler answering a promise are both assignable to the same parameter, which
   a general `A | B` would also give and at far greater cost. Function return
@@ -981,7 +981,7 @@ and nothing else. Building it once is what stops four half-answers.
 
 `for await (const v of x)` lowers to two calls and a branch: a step answering a
 promise, and a question about whether that promise was the end.
-`build.rs`'s `for_of_async_generator` is the whole of it, written against
+`crates/tsllvm/build.rs`'s `for_of_async_generator` is the whole of it, written against
 `ts_agen_step` and `ts_agen_step_done`. A stream providing the same pair
 reuses that lowering unchanged, so `for await` over one is an arm in a match
 rather than a second loop, and `agen_next` is the same argument for
@@ -1004,7 +1004,7 @@ is a dozen lines across six files and `Ty::Socket` is the worked example.
 constructor takes an underlying source, which is an object literal whose fields
 are functions, and the table cannot spell an object literal in argument
 position. It is the same gap `new Response(body, init)` and
-`decode(bytes, { stream: true })` are behind. `literal_flag` in `build.rs` is
+`decode(bytes, { stream: true })` are behind. `literal_flag` in `crates/tsllvm/build.rs` is
 the shape of the answer for booleans; the general version reads the literal's
 fields at the call site, which is also how a non-literal argument becomes an
 error naming it rather than a silent default. A body stream needs none of it.
@@ -1034,7 +1034,7 @@ The order inside it, and where it has got to:
 1. **Done.** `Ty::ReadableStream(Box<Ty>)`, `runtime/stream.c`, and `req.body`
    filled from an HTTP body as it arrives.
 2. **Done**, both halves. `ts_stream_read` and `ts_stream_read_done` and the
-   `for await` arm, which is a `StepPair` in `build.rs` rather than a second
+   `for await` arm, which is a `StepPair` in `crates/tsllvm/build.rs` rather than a second
    lowering; and `new ReadableStream({ start, pull, cancel })`, whose source is
    read at the call site the way a response init is.
 3. **Done.** `getReader()`, `read()`, `releaseLock()`, `cancel()` and `locked`,
@@ -1354,7 +1354,7 @@ nothing had ever written the boolean one.
 
 The lifted function for a lambda took one parameter per parameter the source
 wrote, and its type had as many as the position asked for: `infer.rs` pads the
-list and said so in a comment, and `build.rs` was not reading the padding.
+list and said so in a comment, and `crates/tsllvm/build.rs` was not reading the padding.
 That is survivable where the compiler is the caller, because it knows what it
 wrote. It is not survivable where the runtime is: `write(chunk)` against a sink
 whose `write` is handed a chunk and a controller is the shape that walks it,
@@ -1794,7 +1794,7 @@ declared; where the runtime is the caller it cannot look, so the lifted
 function takes them all and leaves the extras unnamed.
 
 **A class with field initialisers and no `constructor` still has one.** Both
-the routing in `build.rs` and the call in `emit.rs` asked whether a constructor
+the routing in `crates/tsllvm/build.rs` and the call in `emit.rs` asked whether a constructor
 was declared, and the body that runs the initialisers is emitted whenever there
 are any. So the initialisers were compiled and never called, every field stayed
 at the zero the allocation gave it, and reading a string field was a null

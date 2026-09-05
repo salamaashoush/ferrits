@@ -7,11 +7,11 @@ answer to the second already, which is what makes it a divergence rather than
 a gap.
 
 This was a research brief and both halves are now areas. **Item 2 is built**:
-`src/infer/extend.rs` is the mechanism and `tests/types/merge_*.ts` pins
+`crates/tsllvm/src/infer/extend.rs` is the mechanism and `tests/types/merge_*.ts` pins
 what each of `tsc`, node, bun and this compiler does with all four of
 TypeScript's declaration-merging forms. **Item 1 is built too**:
-`src/infer/sql.rs` prepares every statement a program writes out against the
-schema its own source carries, and `sqlcheck/` is the sqlite it prepares them
+`crates/tsllvm/src/infer/sql.rs` prepares every statement a program writes out against the
+schema its own source carries, and `crates/sqlcheck/` is the sqlite it prepares them
 with. Each item keeps its decision section and gains a built one; where the
 two disagree the built one has the measurement and won.
 
@@ -30,19 +30,19 @@ so, so re-run rather than quote.
    written in the source has its names before the program runs, so the row is
    a record the compiler laid out. That section also carries the numbers you
    will be measured against and the traps already paid for.
-3. `src/api/sqlite.rs::result_columns`, which is the whole of what the compiler
+3. `crates/tsllvm/src/api/sqlite.rs::result_columns`, which is the whole of what the compiler
    currently knows about SQL: a conservative token walk that answers the
    result column names or `None`. It knows no types and no schema. Read
    `column_name` and the `DENY`-shaped refusals around it, and read
    `runtime/sqlite.c::ts_sqlite_pin_columns`, which is what makes trusting it
    sound.
-4. `src/infer/expr.rs::extension_write`. This is the refusal item 2 is about,
+4. `crates/tsllvm/src/infer/expr.rs::extension_write`. This is the refusal item 2 is about,
    and it is already written, already precise, and already names the file a
    member would go in. Whatever replaces it has to be at least as good at
-   saying no. `src/infer/decl.rs::refuse_augmentations` is its module half and
+   saying no. `crates/tsllvm/src/infer/decl.rs::refuse_augmentations` is its module half and
    is the one thing this file has built; read the comment on it for why it
    runs where it does rather than beside every other statement refusal.
-5. `src/api/mod.rs` from the top through `members!`, `MODULES`, `LIBRARIES`
+5. `crates/tsllvm/src/api/mod.rs` from the top through `members!`, `MODULES`, `LIBRARIES`
    and `PREFIX_ONLY`. `LIBRARIES` is the mechanism nobody has connected to
    item 2 yet: a surface that is TypeScript rather than a table, compiled with
    the program that imports it. `lib/tui/` and `lib/test/` are what it looks
@@ -81,7 +81,7 @@ now.
   runs.
 - `declare global { interface Array<T> { last(): T } }` plus
   `Array.prototype.last = ...` was **refused by name** with the message in
-  `extension_write`, which named `src/api/array.rs` as where the line goes.
+  `extension_write`, which named `crates/tsllvm/src/api/array.rs` as where the line goes.
   Item 2 builds it; the message stays for a write with no declaration.
 - **Interface merging works, and it is the floor this file was looking for.**
   `interface Box { height: number }` beside `interface Box { width: number }`
@@ -150,7 +150,7 @@ queries, so there is no second copy of the schema to disagree with. It is the
 least general of the four options and the only one with no way to be stale.
 
 A database the program does not create needs a second source, and that is a
-`.sql` file named in `tsconfig.json`. `src/loader.rs::tsconfig_types` already
+`.sql` file named in `tsconfig.json`. `crates/tsllvm/src/loader.rs::tsconfig_types` already
 opens that file and walks its `extends` chain, so this is a key rather than a
 mechanism. A `.db` on disk is read only where that key names one. A build that
 picks up whatever `./app.db` happens to hold is sqlx's own complaint with the
@@ -289,7 +289,7 @@ Measured on this machine: that translation unit is 269,668 lines of sqlite
 rather than once per compile, taking the binary from 35.5 MB to about 37.5.
 
 `SQLITE_DEFINES` is the trap this file already names and it gets one reader
-worse. It is a `const` in `src/main.rs`, and a build script cannot read a
+worse. It is a `const` in `crates/tsllvm/src/main.rs`, and a build script cannot read a
 `const` out of the crate it builds, so it has to move to a file both `include!`
 while `just runtime` keeps reading the same one with `sed`. Five
 readers then, not four, and the amalgamation the compiler links is the fifth.
@@ -305,7 +305,7 @@ table, a wrong column, a syntax error and an ambiguous column are compile
 errors with sqlite's own message and the offset it points at. Every statement
 that prepares has its result column names, `SELECT *` and a join included. A
 column of a `STRICT` table is read at the type sqlite guarantees, with no tag
-and no box.** `src/infer/sql.rs` is the pass, `sqlcheck/` is the library, and
+and no box.** `crates/tsllvm/src/infer/sql.rs` is the pass, `crates/sqlcheck/` is the library, and
 `tests/types/sql_*.ts` and `tests/conformance/sqlite_{schema,strict}.ts`
 are what pin it.
 
@@ -316,13 +316,13 @@ above did not anticipate. The compiler forbids `unsafe`, and a `forbid` cannot
 be lifted by an `allow`; calling `sqlite3_prepare_v2` is `unsafe` whatever
 shape it takes. So the calls live behind a crate boundary and the compiler
 links a library, which keeps `unsafe_code = "forbid"` in `Cargo.toml` exactly
-what it says. Every pointer stays in `sqlcheck/sqlcheck.c`: what crosses is a
+what it says. Every pointer stays in `crates/sqlcheck/sqlcheck.c`: what crosses is a
 length, a small integer and bytes copied into a buffer the caller owns, so the
 Rust beside it holds `unsafe` calls and dereferences nothing.
 
 `SQLITE_DEFINES` moved as the trap said it would, and to a file rather than a
-second constant: `sqlite_defines.rs`, which `src/main.rs` and
-`sqlcheck/build.rs` both `include!` and which `just runtime` and
+second constant: `sqlite_defines.rs`, which `crates/tsllvm/src/main.rs` and
+`crates/sqlcheck/build.rs` both `include!` and which `just runtime` and
 `benchmarks/sqlite/run.sh` both grep. Five readers, and the benchmark was the
 one this file had not counted: it carried a fourth hand-written copy of the
 list.
@@ -516,7 +516,7 @@ The three languages worth stealing from, and what each would cost here:
   method to a type you do not own, resolved statically, with no runtime
   dispatch and no object mutated. This is the closest fit to what this
   compiler already does: a member is a line in a table, and an extension is a
-  line the *program* contributes rather than `src/api/`. Its own two limits
+  line the *program* contributes rather than `crates/tsllvm/src/api/`. Its own two limits
   are this compiler's two constraints written in someone else's manual: an
   extension may not add a stored property, and it may not override existing
   functionality. A layout that is fixed and a table that wins a tie are the
@@ -542,7 +542,7 @@ naming both.
 neither on its own. Four targets: an instance surface, a static, the global
 object, and a class or a module's interface. It is in effect wherever the file
 carrying it is in the dependency graph, which is what `tsc` and node both
-already mean. The table wins a tie. `src/infer/extend.rs` is the mechanism and
+already mean. The table wins a tie. `crates/tsllvm/src/infer/extend.rs` is the mechanism and
 `tests/types/merge_*.ts` is what pins it.**
 
 Nine programs, each run under `tsc` 7.0.2 with `just conformance`'s flags, node
@@ -842,7 +842,7 @@ interface that module does not declare, is refused naming which.
     [sql]
     sqlite = "./schema.sql"
 
-`src/config.rs` is the reader and `src/infer/sql.rs::apply_sql` is where a
+`crates/tsllvm/src/config.rs` is the reader and `crates/tsllvm/src/infer/sql.rs::apply_sql` is where a
 session takes its statements from. Naming one makes it the schema: the
 program's own `CREATE TABLE` is then setup code and is read past, and the two
 are never merged, because a schema file usually mirrors the setup code and
@@ -941,7 +941,7 @@ a refusal that stops firing is a line to delete rather than a silent pass.
 - **A runtime `.c` change needs `cargo build`, not `just warm`.**
 - **A define that changes a vendored header has to reach every unit that
   includes it.** They are `sqlite_defines.rs` now and five things read it: the
-  amalgamation a program links, `runtime/sqlite.c`, `sqlcheck/build.rs`, and
+  amalgamation a program links, `runtime/sqlite.c`, `crates/sqlcheck/build.rs`, and
   `just runtime` and `benchmarks/sqlite/run.sh` with grep. The
   benchmark was a fourth hand-written copy until item 1 moved the list.
 - **The compiler forbids `unsafe` and a `forbid` cannot be lifted by an
@@ -953,7 +953,7 @@ a refusal that stops firing is a line to delete rather than a silent pass.
   side table keyed on the shape would have answered one statement's readers for
   another's row, and silently.
 - **A schema this compiler cannot see is worse than no schema at all.** Every
-  drop-out in `src/infer/sql.rs` is there because a table missing from the
+  drop-out in `crates/tsllvm/src/infer/sql.rs` is there because a table missing from the
   compiler's copy is `no such table` about a program that runs, which is the
   one failure mode this feature could have that is worse than not having it.
 - **A question asked per column is asked per column.** `pragma_table_list` is

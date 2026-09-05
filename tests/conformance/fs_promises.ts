@@ -14,7 +14,7 @@
 // unlocked global, so a string built off the loop thread would be a race that
 // `--rc-check` cannot see; the bytes cross as plain memory and become a string
 // only once they are back. Every call below is that same shape, which is why
-// each is one line of `src/api/fs_promises.rs` and no code in the compiler.
+// each is one line of `crates/tsllvm/src/api/fs_promises.rs` and no code in the compiler.
 //
 // The message a rejection carries is node's, and node's is libuv's error table
 // rather than `strerror`'s: `EEXIST` is "file already exists" in one and "File

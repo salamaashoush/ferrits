@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What a method call costs, and what giving up the closed world would cost it.
 #
-# `virtual_slot` in `src/build/call.rs` answers `None` unless more than one
+# `virtual_slot` in `crates/tsllvm/src/build/call.rs` answers `None` unless more than one
 # implementation of the method being called is reachable, so most calls are
 # direct and LLVM inlines them. What is left goes through the vtable, and a
 # handful of implementations becomes a compare and direct calls rather than a

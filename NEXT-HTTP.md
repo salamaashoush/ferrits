@@ -70,7 +70,7 @@ The original text follows.
 
 Nothing that reads a request body or a configuration file can be written
 without it. It is also `ROADMAP.md`'s own item 1, and the design was settled
-before this file: **it answers `unknown`**, which `src/ty.rs` already documents
+before this file: **it answers `unknown`**, which `crates/tsllvm/src/ty.rs` already documents
 as "the closed set of shapes a value that came from outside the program can
 have ... which is what `JSON.parse` answers". `unknown` works today, including
 `typeof` narrowing and `Array.isArray`, so nothing in the type system is in the
@@ -81,7 +81,7 @@ twice before writing any C.
 
 **An `unknown` is a low-bit tagged pointer.** It is not a tag in the `kind`
 word: that is `Ty::Union`, and the comment in `ty.rs` about the kind word is
-about that one. `RValue::SumNew` in `src/emit.rs` is the whole of the encoding:
+about that one. `RValue::SumNew` in `crates/tsllvm/src/emit.rs` is the whole of the encoding:
 the member's word is `ptrtoint`-ed and the tag is `or`-ed into the low bits.
 Four slots, from `ty::SumSlot`: a pointer member carries the tag in itself and
 allocates nothing, `null` is the singleton with tag zero, `true` and `false`
@@ -150,7 +150,7 @@ which is what an API request is, not on a 27 KB one, which is what
 
 ### 2. A request body — **built**
 
-`req.on("data")` and `req.on("end")` are rows in `src/api/event.rs` and two
+`req.on("data")` and `req.on("end")` are rows in `crates/tsllvm/src/api/event.rs` and two
 listener lists on `TsMessage`, and the body is handed over from `call_handler`
 after the request listener has returned. It is a surface on the one core and
 not a second one: the bytes come out of `tsi_msg_buffered_bytes`, which is what
@@ -181,7 +181,7 @@ the body is buffered by the time a handler runs, so this is a surface question
 rather than a plumbing one: node's `IncomingMessage` is a `Readable`, so it is
 `req.on("data", chunk)` then `req.on("end")`, and the events have to be
 delivered on a turn after the listener could have been registered. Both are
-rows in `src/api/event.rs` and a slot each on `TsMessage`.
+rows in `crates/tsllvm/src/api/event.rs` and a slot each on `TsMessage`.
 
 Two things to get right. The chunk is a `Buffer` in node and a `Uint8Array`
 here, which is the same object at run time and prints differently; see the type
@@ -236,7 +236,7 @@ precise about why is more useful than a plan that pretends otherwise.
 
 - **A general `EventEmitter`.** Express extends it, and so do its `Request` and
   `Response`. What is built is `on`/`once`/`off` on four builtin surfaces,
-  resolved at compile time from `src/api/event.rs`: the name is a literal and
+  resolved at compile time from `crates/tsllvm/src/api/event.rs`: the name is a literal and
   the receiver's surface is in a table, which is what makes the listener's
   parameter types decidable and the call a store into a known field.
   `class Thing extends EventEmitter` has an open set of names and no signature
@@ -249,7 +249,7 @@ precise about why is more useful than a plan that pretends otherwise.
   every call monomorphic. A fully dynamic `emit(name, ...args)` over a computed
   name is a different question and probably a refusal.
 - **`Buffer`.** Not built at all, and Express touches it everywhere.
-  `src/api/buffer.rs` says it waits on typed arrays growing the rest of their
+  `crates/tsllvm/src/api/buffer.rs` says it waits on typed arrays growing the rest of their
   surface, which is `subarray` and the aliasing decision behind it,
   `NEXT-IO.md` stage 11. A `Buffer` is a `Uint8Array` subclass, so most of it
   is that plus `toString`, `from`, `concat` and the read/write integer family.
@@ -468,7 +468,7 @@ second list is how those four rules stop agreeing.
 references.** `socket.on("data", c => socket.write(c))` is a reference from the
 socket to itself and is what every echo server in node looks like. The
 listeners are released when the object reaches its terminal state rather than
-when its count falls, so the closures let go then. `src/api/events.rs` used to
+when its count falls, so the closures let go then. `crates/tsllvm/src/api/events.rs` used to
 say this waited on weak references; it does not. `tests/leaks/net_events.ts`
 and its three neighbours measure it.
 
@@ -493,7 +493,7 @@ then never reported. `events_sync` asks about `connecting` first for that
 reason.
 
 **A record's fields are laid out alphabetically and enumerated in the order
-they are written.** `src/api/record.rs` carries both halves and `abi-check`
+they are written.** `crates/tsllvm/src/api/record.rs` carries both halves and `abi-check`
 compares the layout against the C struct, because writing the struct in the
 printed order is silent memory corruption rather than a build failure.
 `Srv` is where the two visibly differ. Every field pins `Repr::F64`, or
@@ -503,7 +503,7 @@ representation selection could make a `number` an `i64` under the struct.
 answers `{ priority, exchange }`; node 26 answers a `type` as well, in all
 three of its APIs, and `resolveSoa` answers a `type` that is always
 `undefined`. Both are observable through `console.log` and `Object.keys`. Every
-record in `src/api/record.rs` was written from what node printed.
+record in `crates/tsllvm/src/api/record.rs` was written from what node printed.
 
 **A `const` is bound before its initializer is typed, and held in a cell.**
 `const server = http.createServer((req, res) => { ... server ... })` is how

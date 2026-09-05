@@ -236,7 +236,7 @@ started demoting that should not.
 ## Traps
 
 **A missed demotion is a wrong answer, not a slow one.** Two guards make it a
-compile error instead: `build.rs::elem_convert` refuses to round a double into
+compile error instead: `crates/tsllvm/build.rs::elem_convert` refuses to round a double into
 an integer element, and `runtime_array` refuses to hand back an array the
 runtime filled with doubles while the program holds them as integers. Anything
 new that writes a payload or snapshots one goes through those.

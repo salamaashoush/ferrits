@@ -16,9 +16,12 @@
 use std::io::Write;
 
 fn main() {
-    println!("cargo:rerun-if-changed=runtime");
-    println!("cargo:rerun-if-changed=lib");
-    let root = std::path::Path::new("runtime");
+    // Two directories up: the runtime and the libraries belong to the
+    // workspace, not to this crate, since the gate's C tests and the
+    // benchmarks read them too.
+    println!("cargo:rerun-if-changed=../../runtime");
+    println!("cargo:rerun-if-changed=../../lib");
+    let root = std::path::Path::new("../../runtime");
     let mut files: Vec<std::path::PathBuf> = Vec::new();
     collect(root, &mut files);
     // Only what compiling a program reaches for. `tests/` and `probes/` are
@@ -55,7 +58,7 @@ fn main() {
     // machine. It is compiled with the program that imports it, which is the
     // whole point of writing the widget layer in TypeScript, so what ships is
     // the source and not an object.
-    let lib = std::path::Path::new("lib");
+    let lib = std::path::Path::new("../../lib");
     let mut lib_files: Vec<std::path::PathBuf> = Vec::new();
     collect(lib, &mut lib_files);
     lib_files.retain(|f| f.extension().and_then(|e| e.to_str()) == Some("ts"));
@@ -70,7 +73,7 @@ fn main() {
         .map(|f| (f, f.strip_prefix(root).expect("under runtime/").to_path_buf()))
         // Under `lib/` in the unpacked tree, which is where the loader looks:
         // the name keeps the directory rather than being made relative to it.
-        .chain(lib_files.iter().map(|f| (f, f.to_path_buf())));
+        .chain(lib_files.iter().map(|f| (f, f.strip_prefix("../..").expect("under the workspace").to_path_buf())));
     for (f, rel) in named {
         let rel = rel.to_string_lossy().into_owned();
         let data = std::fs::read(f).unwrap_or_else(|e| panic!("reading {}: {e}", f.display()));

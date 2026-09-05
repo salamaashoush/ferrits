@@ -2457,7 +2457,7 @@ TsString *ts_strip_vt(TsString *s) {
 //
 // The format arrives as an `unknown`, there being no spelling for
 // `string | string[]` in a `'static` api table; `is_style_format` in
-// `src/build/lower/console.rs` is what refuses everything else, before the
+// `crates/tsllvm/src/build/lower/console.rs` is what refuses everything else, before the
 // program runs rather than at the call the way node does.
 static const struct {
   const char *name;

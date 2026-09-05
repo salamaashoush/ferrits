@@ -15,7 +15,7 @@
 // and turning one field of one row into a value this runtime owns. What is
 // deliberately not here is any loop over a result row, for the reason
 // `runtime/sqlite.c` says: a `SELECT` whose column list is written in the
-// source has its arity before the program runs, so `src/build/lower/pg.rs`
+// source has its arity before the program runs, so `crates/tsllvm/src/build/lower/pg.rs`
 // emits the field reads in a straight line and this file never sees a row as
 // a row.
 #include "rt.h"

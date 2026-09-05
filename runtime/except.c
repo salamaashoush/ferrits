@@ -144,7 +144,7 @@ void ts_discard_exc(void) {
 // `JSON.parse` already makes for a `SyntaxError`: `e.name`, `e.message` and
 // what an uncaught one prints are node's, and `e.error` and `e.suppressed` are
 // a compile error naming them rather than fields this class has slots for.
-// `src/api/dispose.rs` is where both are declared and refused.
+// `crates/tsllvm/src/api/dispose.rs` is where both are declared and refused.
 //
 // Both arguments are borrowed: what let them go is the release the emitted
 // code already owes for each. A program with no `Error` class of its own has

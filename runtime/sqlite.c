@@ -4,7 +4,7 @@
 // statement, and turning one column of one row into a value this runtime owns.
 // What is deliberately *not* here is any loop over a result row. A `SELECT`
 // whose column list is written in the source has a known arity before the
-// program runs, so `src/build/lower/sqlite.rs` emits the column reads in a
+// program runs, so `crates/tsllvm/src/build/lower/sqlite.rs` emits the column reads in a
 // straight line and this file never sees a row as a row. That is the whole
 // reason `node:sqlite` is 424 ns a row there and the C underneath it is 28.
 //
@@ -1075,7 +1075,7 @@ void ts_sqlite_authorizer(void *p, void *closure) {
 // Made by the runtime rather than emitted because the null-prototype bit lives
 // on the table: `console.log` prints `[Object: null prototype]` in front of one
 // and a program can see the difference. The cells are still emitted, one at a
-// time, by the loop `src/build/lower/sqlite.rs` writes.
+// time, by the loop `crates/tsllvm/src/build/lower/sqlite.rs` writes.
 TsMap *ts_sqlite_row_new(const TsElemOps *vops) {
   TsMap *m = ts_map_new(1, NULL, vops);
   tsi_map_null_proto(m);

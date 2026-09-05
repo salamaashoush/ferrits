@@ -3,7 +3,7 @@
 //
 // `postMessage`'s parameter is a function of its receiver, so what each end
 // may send is in the type: `Ty::Worker` and `Ty::MessagePort` carry the pair
-// and `src/infer/ports.rs` fills it from the annotation on the `message`
+// and `crates/tsllvm/src/infer/ports.rs` fills it from the annotation on the `message`
 // listener at each end. A worker file and the file that starts it never read
 // each other, so this is the one thing here that only whole-program
 // compilation can do: the `postMessage` below is checked against a parameter

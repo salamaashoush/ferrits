@@ -100,7 +100,7 @@ typedef struct TsConsole {
 
 static TsConsole global_console;
 // Whichever console a call is running on. A method on an instance sets this
-// for the length of the call and puts it back, so the walk `build.rs` emits
+// for the length of the call and puts it back, so the walk `crates/tsllvm/build.rs` emits
 // does not have to thread a receiver through every helper.
 //
 // Resolved rather than optional: `bind` writes the global one here when it is
@@ -995,7 +995,7 @@ double ts_perf_time_origin(void) { return start_wall_ms(); }
 // ---------------------------------------------- `eventLoopUtilization`
 //
 // Alphabetical, which is the layout order rather than node's enumeration
-// order. `src/api/record.rs` carries the other one and `abi-check` compares
+// order. `crates/tsllvm/src/api/record.rs` carries the other one and `abi-check` compares
 // the two.
 typedef struct {
   double active;
@@ -1418,7 +1418,7 @@ void ts_emit_warning(TsString *text, TsString *type) {
 
 // ------------------------------------------------------------ process records
 
-// Alphabetical, which is the layout order. `src/api/record.rs` carries node's
+// Alphabetical, which is the layout order. `crates/tsllvm/src/api/record.rs` carries node's
 // enumeration order, which is not this.
 typedef struct {
   double arrayBuffers;

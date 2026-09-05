@@ -18,7 +18,7 @@ The contract says an unsupported construct is a compile error naming it, and
 every bucket here except `built` is such an error, so the contract holds across
 the whole surface. What separates `declared` from `undeclared` is not whether a
 program is told, it is whether anyone decided: a `Todo` carries a promise and a
-place in `src/api/`, and `is not supported` is the compiler answering from the
+place in `crates/tsllvm/src/api/`, and `is not supported` is the compiler answering from the
 absence of a line. Reducing `undeclared` is the working loop this project runs
 on, and `declared` is where a member goes on the way to `built`.
 
