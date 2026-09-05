@@ -1693,6 +1693,17 @@ pub struct Infer<'a> {
     /// the exit knows to check what the cycle settled on rather than answering
     /// whatever the body happened to rewrite to.
     recursed: HashSet<(FileId, String)>,
+    /// The discriminated union reserved for an alias that names itself through
+    /// a union body, by the file that wrote it.
+    ///
+    /// A union of layouts is a layout, so an alias that is one can be reserved
+    /// before its members are known exactly as a generic interface's shape is,
+    /// and the occurrence inside the body then finds the reservation instead
+    /// of expanding again. Kept past the expansion rather than cleared with
+    /// `expanding`, because a second use of the alias has to reach the same
+    /// index: two reservations would make `Wrap<AST>` two shapes, and the
+    /// union over them two types that no value is both of.
+    alias_unions: HashMap<(FileId, String), u32>,
     shape_by_name: Vec<HashMap<String, u32>>,
     /// An interface whose whole body is a call signature, which is a function
     /// type written the long way. It has no layout, so the name answers the
@@ -1948,6 +1959,7 @@ fn analyze_once<'a>(
         ext_decls: HashMap::default(),
         pending_ext: Vec::new(),
         alias_depth: 0,
+        alias_unions: HashMap::default(),
         expanding: HashSet::default(),
         cells: 0,
         recursed: HashSet::default(),

@@ -43,7 +43,12 @@ map.
 
 Assignability is decided coinductively, so a layout that holds itself has an
 answer, and a two-alias cycle (`type A = { next: B | null }`, `type B = { back:
-A | null }`) reserves layouts for both. A type that resolves into itself with
+A | null }`) reserves layouts for both. A union of layouts is a layout too, so
+an alias that is one reserves the discriminated union before its members are
+known and an arm that names the alias back finds the reservation. `Tree =
+Leaf | Wrap` where `Wrap<A extends Tree = Tree>` needs that, the arm reaching
+the alias through its own default; the reservation is a second pass, after the
+cell below, because an occurrence cannot stand for both at once. A type that resolves into itself with
 no layout between the two occurrences (`type Loop = Loop[]`, `type Nested =
 string | Nested[]`) is refused; `tsc` accepts those because a `Type` there is a
 graph node it never lays out, and here the question is how many bytes and

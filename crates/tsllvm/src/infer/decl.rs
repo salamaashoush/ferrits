@@ -2867,6 +2867,66 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The alias's body resolved a second time, with a layout reserved for
+    /// the alias itself, for a cycle the `unknown` cell did not close.
+    ///
+    /// `None` where the body is not a union or the second pass did not reach
+    /// a discriminated union either, and the caller then refuses the alias the
+    /// way it always did. An attempt this early in the pass can fail for a
+    /// reason that goes away: a generic arm's own layout is reserved empty
+    /// before its fields are resolved, so it carries no discriminant yet and
+    /// the union has nothing to tag its members by. The reservation is kept
+    /// and the next use tries again against it, which is what makes every
+    /// attempt build the same arms; a filled one is answered at the entry and
+    /// never reaches here.
+    fn reserved_union_pass(
+        &mut self,
+        from: FileId,
+        name: &str,
+        body: &'a TSType<'a>,
+    ) -> Option<Ty> {
+        let key = (from, name.to_string());
+        if !matches!(body, TSType::TSUnionType(_)) {
+            return None;
+        }
+        let idx = self.reserve_union(from, name);
+        self.expanding.insert(key.clone());
+        let save = self.file;
+        self.file = from;
+        let t = self.resolve(body);
+        self.file = save;
+        self.expanding.remove(&key);
+        self.recursed.remove(&key);
+        let Ty::Union(built) = *t.inner() else { return None };
+        if built != idx {
+            self.a.unions[idx as usize] = self.a.unions[built as usize].clone();
+            if built as usize == self.a.unions.len() - 1 {
+                self.a.unions.pop();
+            }
+        }
+        Some(opt_if(Ty::Union(idx), t.nullish().unwrap_or_default()))
+    }
+
+    /// The discriminated union an alias that names itself through a union
+    /// body answers, reserved empty and filled when the body has resolved.
+    ///
+    /// One per alias and kept, because two reservations for one name would
+    /// make an arm that carries the alias two layouts and the union over them
+    /// two types no value is both of.
+    fn reserve_union(&mut self, from: FileId, name: &str) -> u32 {
+        if let Some(i) = self.alias_unions.get(&(from, name.to_string())) {
+            return *i;
+        }
+        let i = self.a.unions.len() as u32;
+        self.a.unions.push(UnionInfo {
+            tag: String::new(),
+            members: Vec::new(),
+            numeric: false,
+        });
+        self.alias_unions.insert((from, name.to_string()), i);
+        i
+    }
+
     pub(super) fn cell_sum(&mut self) -> u32 {
         if let Some(i) = self.a.cell_sum {
             return i;
@@ -3573,8 +3633,29 @@ impl<'a> Infer<'a> {
                 // record of itself, so an alias whose expansion is exactly
                 // those shapes is that cell and needs no fixed point of its
                 // own; anything else is the refusal this used to be here.
+                // A filled reservation is the alias's answer, so a later use
+                // reaches it rather than expanding the body again. Without the
+                // memo the arms are rebuilt against a reservation that is
+                // empty the first time and full afterwards, and the same alias
+                // reads as two types.
+                // A filled reservation is the alias's answer, so a later use
+                // reaches it rather than expanding the body again. Without the
+                // memo the arms are rebuilt against a reservation that is
+                // empty the first time and full afterwards, and the same alias
+                // reads as two types.
+                if let Some(i) = self.alias_unions.get(&(from, n.clone()))
+                    && !self.a.unions[*i as usize].members.is_empty()
+                {
+                    return Ty::Union(*i);
+                }
                 if !self.expanding.insert((from, n.clone())) {
                     self.recursed.insert((from, n.clone()));
+                    // The reservation, where `reserved_union_pass` has opened
+                    // one. Otherwise the occurrence stands for the cell, and
+                    // the exit decides which of the two the cycle earned.
+                    if let Some(i) = self.alias_unions.get(&(from, n.clone())) {
+                        return Ty::Union(*i);
+                    }
                     return Self::cycle_shape(body);
                 }
                 let save = self.file;
@@ -3593,6 +3674,10 @@ impl<'a> Infer<'a> {
                 // `type Loop = Loop[]` closes no union and settles on
                 // nothing, and answering `unknown[]` for it would accept
                 // `[5]`, which `tsc` rejects.
+                // The reservation, where the cycle went through one. What
+                // the body settled on is the answer, and it is written into
+                // the slot the occurrences already stand for, so the two are
+                // one type rather than two with the same members.
                 let cell = self.cell_sum();
                 let is_cell = |x: &Ty| *x == Ty::Unknown || *x == Ty::Sum(cell);
                 let settled = self.cells > cells
@@ -3618,6 +3703,17 @@ impl<'a> Infer<'a> {
                         }
                         other => other,
                     };
+                }
+                // The cell is not the only thing a cycle can close on. A
+                // union of layouts is a layout, so an alias that is one has
+                // something to reserve: the discriminated union itself,
+                // filled once the members are known, exactly as `instantiate`
+                // reserves a generic interface's shape before its fields. It
+                // is a second pass rather than the first, because the
+                // occurrence has to stand for the cell to close a cycle on
+                // one and cannot stand for both at once.
+                if let Some(u) = self.reserved_union_pass(from, &n, body) {
+                    return u;
                 }
                 self.err(
                     span,
