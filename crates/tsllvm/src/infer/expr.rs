@@ -1357,7 +1357,16 @@ impl<'a> Infer<'a> {
                     Some(Ty::Union(u)) => {
                         let info = self.a.unions[*u as usize].clone();
                         let written = object_literal_str(o, &info.tag);
-                        match written.as_deref().and_then(|v| info.member_of(v)) {
+                        // A class member has no shape for a literal to take:
+                        // an object literal is not an instance of a class, and
+                        // the check below refuses it by name.
+                        let found = written.as_deref().and_then(|v| info.member_of(v)).and_then(
+                            |o| match o {
+                                crate::mir::FieldOwner::Shape(i) => Some(i),
+                                _ => None,
+                            },
+                        );
+                        match found {
                             Some(i) => Some(i),
                             None => {
                                 self.err(
@@ -3000,9 +3009,9 @@ impl<'a> Infer<'a> {
                 // arm ran.
                 let mut common: Option<Ty> = None;
                 let mut all = true;
-                for (_, sh) in &info.members {
-                    match self.a.shapes[*sh as usize].field(prop) {
-                        Some((_, f)) => match &common {
+                for (_, o) in &info.members {
+                    match self.a.member_fields(o).iter().find(|f| f.name == prop) {
+                        Some(f) => match &common {
                             None => common = Some(f.ty.clone()),
                             Some(t) if *t == f.ty => {}
                             Some(_) => all = false,
@@ -3018,7 +3027,7 @@ impl<'a> Infer<'a> {
                 let shared = info
                     .members
                     .iter()
-                    .all(|(_, sh)| self.a.shapes[*sh as usize].field(prop).is_some());
+                    .all(|(_, o)| self.a.member_fields(o).iter().any(|f| f.name == prop));
                 self.err(
                     m_span,
                     if shared {
@@ -3969,7 +3978,7 @@ impl<'a> Infer<'a> {
         if prop != info.tag {
             return None;
         }
-        let left: Vec<(String, u32)> = info
+        let left: Vec<(String, crate::mir::FieldOwner)> = info
             .members
             .iter()
             .filter(|(l, _)| lits.contains(l) == keep)
@@ -4011,15 +4020,11 @@ impl<'a> Infer<'a> {
         }
         let Ty::Union(u) = cur.inner() else { return None };
         let info = self.a.unions.get(*u as usize)?.clone();
-        let left: Vec<(String, u32)> = info
+        let left: Vec<(String, crate::mir::FieldOwner)> = info
             .members
             .iter()
-            .filter(|(_, sh)| {
-                let has = self
-                    .a
-                    .shapes
-                    .get(*sh as usize)
-                    .is_some_and(|s| s.field(name).is_some());
+            .filter(|(_, o)| {
+                let has = self.a.member_fields(o).iter().any(|f| f.name == name);
                 has == keep
             })
             .cloned()
@@ -4288,10 +4293,14 @@ impl<'a> Infer<'a> {
     /// The type a subset of a union's members makes: one member is that
     /// member's layout, several are a union of them, and none is nothing to
     /// narrow to.
-    pub(super) fn union_of(&mut self, tag: &str, mut members: Vec<(String, u32)>) -> Option<Ty> {
+    pub(super) fn union_of(
+        &mut self,
+        tag: &str,
+        mut members: Vec<(String, crate::mir::FieldOwner)>,
+    ) -> Option<Ty> {
         match members.len() {
             0 => None,
-            1 => Some(Ty::Shape(members.remove(0).1)),
+            1 => Some(self.a.member_ty(&members.remove(0).1)),
             _ => {
                 members.sort();
                 if let Some(u) =

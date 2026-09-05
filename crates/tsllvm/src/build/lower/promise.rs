@@ -837,9 +837,15 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "`Promise.allSettled` answers with a union");
         };
         let info = self.a.unions[u as usize].clone();
+        // Both members are shapes this compiler synthesised in
+        // `settled_union`, so the layout each names is one of them.
+        let shape_of = |m: Option<crate::mir::FieldOwner>| match m {
+            Some(crate::mir::FieldOwner::Shape(i)) => i,
+            _ => unreachable!("`Promise.allSettled` answers a union of two shapes"),
+        };
         let (ok_shape, bad_shape) = (
-            info.member_of("fulfilled").expect("a fulfilled member"),
-            info.member_of("rejected").expect("a rejected member"),
+            shape_of(info.member_of("fulfilled")),
+            shape_of(info.member_of("rejected")),
         );
         let field = |me: &Self, shape: u32, name: &str| -> (u32, Ty, Repr) {
             let sh = &me.a.shapes[shape as usize];

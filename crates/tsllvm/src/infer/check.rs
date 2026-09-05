@@ -709,9 +709,16 @@ impl<'a> Infer<'a> {
                     .iter()
                     .all(|f| self.compatible(&f.ty, &want))
             }
-            (Ty::Shape(i), Ty::Union(u)) => {
-                self.a.unions[*u as usize].members.iter().any(|(_, s)| s == i)
-            }
+            (Ty::Shape(i), Ty::Union(u)) => self.a.unions[*u as usize]
+                .members
+                .iter()
+                .any(|(_, o)| *o == FieldOwner::Shape(*i)),
+            // A class is a member the same way a shape is, which is what
+            // `type AST = Declaration | Null | ...` needs of every arm.
+            (Ty::Class(c), Ty::Union(u)) => self.a.unions[*u as usize]
+                .members
+                .iter()
+                .any(|(_, o)| *o == FieldOwner::Class(c.clone())),
             // Every member of one sum has to be a member of the other, and
             // then the value needs no work at all: the tag in its cell is the
             // member's own and means the same thing in both.

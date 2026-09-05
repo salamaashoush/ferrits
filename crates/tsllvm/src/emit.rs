@@ -4139,20 +4139,18 @@ impl<'a> Emitter<'a> {
     /// and a layout the cycle collector can walk carries its number and the bit
     /// that says the number is there. Nothing else pays for either.
     fn kind_word(&self, owner: &FieldOwner) -> Option<u32> {
-        let union_member = match owner {
-            FieldOwner::Shape(sh) => {
-                self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| m == sh))
-            }
-            _ => false,
-        };
+        let union_member =
+            self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| m == owner));
         let traced = self.cyclic.of(owner);
         if !union_member && traced.is_none() {
             return None;
         }
-        let id = traced.unwrap_or(match owner {
-            FieldOwner::Shape(sh) => *sh,
-            _ => 0,
-        });
+        // One numbering for both, which is what `Analysis::layout_id` is: a
+        // shape and a tuple are their own index and a class takes one past
+        // every shape, so a layout that is both traced and a union member
+        // carries a number that means the same thing to the collector's table
+        // and to the tag the builder compares against.
+        let id = traced.or_else(|| self.a.layout_id(owner)).unwrap_or(0);
         // 1 << 30 is `TS_TRACED` in `runtime/rt.h`.
         let flag = if traced.is_some() { 1u32 << 30 } else { 0 };
         Some(TS_OBJ_PLAIN | (id << 8) | flag)
@@ -4379,11 +4377,11 @@ impl<'a> Emitter<'a> {
     /// union whose count has not reached zero decrements exactly once.
     fn union_drop_body(&mut self, union: u32) -> String {
         let sym = drop_symbol(&FieldOwner::Union(union));
-        let members: Vec<u32> =
-            self.a.unions[union as usize].members.iter().map(|(_, m)| *m).collect();
+        let members: Vec<FieldOwner> =
+            self.a.unions[union as usize].members.iter().map(|(_, m)| m.clone()).collect();
         let drops: Vec<(u32, String)> = members
             .iter()
-            .map(|m| (*m, self.layout_drop(&FieldOwner::Shape(*m))))
+            .filter_map(|m| self.a.layout_id(m).map(|id| (id, self.layout_drop(m))))
             .collect();
 
         let saved = std::mem::take(&mut self.body);
@@ -5146,10 +5144,14 @@ impl<'a> Emitter<'a> {
     fn union_tag_table(&mut self, union: u32) -> String {
         let sym = format!("@ts.union.{union}.tags");
         if self.union_tables.insert(union) {
-            let info = &self.a.unions[union as usize];
-            let n = info.members.iter().map(|(_, m)| *m).max().unwrap_or(0) + 1;
+            let ids: Vec<(String, u32)> = self.a.unions[union as usize]
+                .members
+                .iter()
+                .filter_map(|(l, m)| self.a.layout_id(m).map(|id| (l.clone(), id)))
+                .collect();
+            let n = ids.iter().map(|(_, id)| *id).max().unwrap_or(0) + 1;
             let entries: Vec<String> = (0..n)
-                .map(|shape| match info.members.iter().find(|(_, m)| *m == shape) {
+                .map(|shape| match ids.iter().find(|(_, id)| *id == shape) {
                     // The builder interns every member's literal before asking
                     // for this, so a miss is a bug there rather than a program
                     // this cannot compile.

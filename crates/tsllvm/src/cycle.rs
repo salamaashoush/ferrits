@@ -67,7 +67,7 @@ pub struct Cyclic {
     /// What `Analysis` holds about tuples and unions, carried here so that
     /// asking where a field keeps its count needs nothing else.
     tuple_of: HashMap<Vec<Ty>, u32>,
-    union_members: HashMap<u32, Vec<u32>>,
+    union_members: HashMap<u32, Vec<FieldOwner>>,
 }
 
 impl Cyclic {
@@ -135,10 +135,7 @@ impl Cyclic {
             Ty::Union(u) => self
                 .union_members
                 .get(u)
-                .is_some_and(|ms| {
-                    !ms.is_empty()
-                        && ms.iter().all(|m| self.id.contains_key(&FieldOwner::Shape(*m)))
-                }),
+                .is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| self.id.contains_key(m))),
             _ => false,
         }
     }
@@ -178,14 +175,18 @@ pub fn analyse(a: &Analysis, envs: &[Vec<EnvSlot>], frames: &[Vec<FrameSlot>]) -
     // `kind` word, so the tag and the trace table read the same field. Anything
     // else takes a number past every shape.
     let mut id: HashMap<FieldOwner, u32> = HashMap::default();
-    let mut next = a.shapes.len() as u32;
+    // Past every number `Analysis::layout_id` hands out, which is one per
+    // shape and one per class a discriminated union holds. Taking a number
+    // inside that range would give the collector's table an entry a union tag
+    // already means something else by.
+    let mut next = a.layout_ids();
     let mut rest: Vec<FieldOwner> = Vec::new();
     for o in &traced {
-        match o {
-            FieldOwner::Shape(i) | FieldOwner::Tuple(i) => {
-                id.insert(o.clone(), *i);
+        match a.layout_id(o) {
+            Some(i) => {
+                id.insert(o.clone(), i);
             }
-            _ => rest.push(o.clone()),
+            None => rest.push(o.clone()),
         }
     }
     // Sorted, so the numbers do not depend on hash iteration and
@@ -208,7 +209,7 @@ pub fn analyse(a: &Analysis, envs: &[Vec<EnvSlot>], frames: &[Vec<FrameSlot>]) -
         .unions
         .iter()
         .enumerate()
-        .map(|(i, u)| (i as u32, u.members.iter().map(|(_, m)| *m).collect()))
+        .map(|(i, u)| (i as u32, u.members.iter().map(|(_, m)| m.clone()).collect()))
         .collect();
     Cyclic { id, candidate, table, tuple_of: a.tuple_shape.clone(), union_members }
 }
@@ -349,8 +350,8 @@ impl Graph<'_> {
             }
             Ty::Union(u) => {
                 if let Some(info) = self.a.unions.get(*u as usize) {
-                    for (_, sh) in &info.members {
-                        push(FieldOwner::Shape(*sh), out);
+                    for (_, owner) in &info.members {
+                        push(owner.clone(), out);
                     }
                 }
             }

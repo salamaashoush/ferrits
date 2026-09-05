@@ -713,9 +713,8 @@ impl<'a> Builder<'a> {
             // has decided which layout it is and widening back forgets it
             // again; neither moves anything. Falling through instead kept the
             // original type, so a narrowed read went on looking like a union.
-            (Ty::Shape(_), Ty::Union(_)) | (Ty::Union(_), Ty::Shape(_)) => {
-                (rv, want.clone(), wr)
-            }
+            (Ty::Shape(_) | Ty::Class(_), Ty::Union(_))
+            | (Ty::Union(_), Ty::Shape(_) | Ty::Class(_)) => (rv, want.clone(), wr),
             // One `TsEvent` under five surfaces, so an `Event` narrowed to the
             // one `instanceof` proved it is, is the same pointer: what changes
             // is which members may be read off it. Widening back is the same
@@ -1871,13 +1870,10 @@ impl<'a> Builder<'a> {
                     let hits: Vec<u32> = info
                         .members
                         .iter()
-                        .filter(|(_, sh)| {
-                            self.a
-                                .shapes
-                                .get(*sh as usize)
-                                .is_some_and(|s| s.field(&name).is_some())
+                        .filter(|(_, o)| {
+                            self.a.member_fields(o).iter().any(|f| f.name == name)
                         })
-                        .map(|(_, sh)| *sh)
+                        .filter_map(|(_, o)| self.a.layout_id(o))
                         .collect();
                     if hits.is_empty() {
                         return Ok((

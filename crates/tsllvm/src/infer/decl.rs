@@ -1978,7 +1978,13 @@ impl<'a> Infer<'a> {
             },
             Field { name: "reason".into(), ty: Ty::Class("Error".into()), repr: Repr::F64 },
         ]);
-        self.union_of("status", vec![("fulfilled".into(), ok), ("rejected".into(), bad)])
+        self.union_of(
+            "status",
+            vec![
+                ("fulfilled".into(), FieldOwner::Shape(ok)),
+                ("rejected".into(), FieldOwner::Shape(bad)),
+            ],
+        )
             .expect("two members make a union")
     }
 
@@ -2031,7 +2037,7 @@ impl<'a> Infer<'a> {
             Ty::Sum(i) => out.extend(self.a.sums.get(*i as usize)?.members.clone()),
             Ty::Union(u) => {
                 let ms = self.a.unions.get(*u as usize)?.members.clone();
-                out.extend(ms.into_iter().map(|(_, sh)| self.a.shape_ty(sh)));
+                out.extend(ms.iter().map(|(_, o)| self.a.member_ty(o)));
             }
             // A parameter bound to one type is one test, and the option above
             // is the whole of what distributing over it buys.
@@ -2142,7 +2148,13 @@ impl<'a> Infer<'a> {
                 // cell: the layout is the value and the tag is already in its
                 // header. That is the case worth keeping separate, because it
                 // is the one that costs nothing.
-                let ty = if members.iter().all(|m| matches!(m, Ty::Shape(_))) {
+                //
+                // A class is one of those layouts. `type AST = Declaration |
+                // Null | ...` is a union of classes wherever an interface
+                // stands beside a class of its name, and taking only shapes
+                // made twenty-one of Effect's arms a `Sum` with no tag a
+                // program could read.
+                let ty = if members.iter().all(|m| matches!(m, Ty::Shape(_) | Ty::Class(_))) {
                     let with_spans: Vec<(Span, Ty)> =
                         members.iter().map(|m| (span, m.clone())).collect();
                     self.build_union(span, &with_spans)
@@ -3086,40 +3098,44 @@ impl<'a> Infer<'a> {
     }
 
     fn build_union(&mut self, _span: Span, members: &[(Span, Ty)]) -> Option<Ty> {
-        let idx: Vec<u32> = members
+        let idx: Vec<FieldOwner> = members
             .iter()
             .map(|(_, t)| match t {
-                Ty::Shape(i) => *i,
+                Ty::Shape(i) => FieldOwner::Shape(*i),
+                Ty::Class(c) => FieldOwner::Class(c.clone()),
                 _ => unreachable!("build_union takes object members only"),
             })
             .collect();
 
+        // What each member declares, read once. A class and a shape are both
+        // a field list here, which is the whole of what a discriminant asks
+        // about: `type AST = Declaration | Null | ...` is a union of classes
+        // wherever an interface stands beside a class of its name, and
+        // reading only shapes made twenty-one of those a `Sum`.
+        let fields: Vec<Vec<Field>> =
+            idx.iter().map(|o| self.a.member_fields(o)).collect();
+        let field_of = |at: usize, name: &str| -> Option<Field> {
+            fields[at].iter().find(|f| f.name == name).cloned()
+        };
+
         // A field is a candidate when every member has it with a literal type.
         // `tsc` allows a member to hold a union of literals here; this wants
         // one literal per member, because the tag has to be a single value.
-        let first = &self.a.shapes[idx[0] as usize];
-        let mut candidates: Vec<String> = first
-            .fields
+        let mut candidates: Vec<String> = fields[0]
             .iter()
             .filter(|f| tag_literal(&f.ty).is_some())
             .map(|f| f.name.clone())
             .collect();
         candidates.retain(|name| {
-            idx.iter().all(|i| {
-                self.a.shapes[*i as usize]
-                    .field(name)
-                    .and_then(|(_, f)| tag_literal(&f.ty))
-                    .is_some()
-            })
+            (0..idx.len())
+                .all(|at| field_of(at, name).and_then(|f| tag_literal(&f.ty)).is_some())
         });
         // And the literals it holds must all differ, or the tag does not tell
         // the members apart.
         candidates.retain(|name| {
             let mut seen: Vec<String> = Vec::new();
-            for i in &idx {
-                let Some((_, f)) = self.a.shapes[*i as usize].field(name) else {
-                    return false;
-                };
+            for at in 0..idx.len() {
+                let Some(f) = field_of(at, name) else { return false };
                 let Some(v) = tag_literal(&f.ty) else { return false };
                 if seen.contains(&v) {
                     return false;
@@ -3140,15 +3156,13 @@ impl<'a> Infer<'a> {
 
         // Whether the tag is a whole number, taken from the first member: the
         // candidate filter already made every member agree on the kind.
-        let numeric = idx
-            .first()
-            .and_then(|i| self.a.shapes[*i as usize].field(&tag))
-            .is_some_and(|(_, f)| matches!(f.ty, Ty::NumSet(_)));
-        let mut list: Vec<(String, u32)> = Vec::new();
-        for i in &idx {
-            let Some((_, f)) = self.a.shapes[*i as usize].field(&tag) else { continue };
+        let numeric =
+            field_of(0, &tag).is_some_and(|f| matches!(f.ty, Ty::NumSet(_)));
+        let mut list: Vec<(String, FieldOwner)> = Vec::new();
+        for (at, o) in idx.iter().enumerate() {
+            let Some(f) = field_of(at, &tag) else { continue };
             let Some(v) = tag_literal(&f.ty) else { continue };
-            list.push((v, *i));
+            list.push((v, o.clone()));
         }
         // Two spellings of the same union are one type, so the members are put
         // in a canonical order and an existing entry is reused.
@@ -3348,7 +3362,7 @@ impl<'a> Infer<'a> {
                 );
                 return a;
             }
-            let left: Vec<(String, u32)> = info
+            let left: Vec<(String, FieldOwner)> = info
                 .members
                 .iter()
                 .filter(|(l, _)| want.contains(l) == keep)
@@ -3356,7 +3370,7 @@ impl<'a> Infer<'a> {
                 .collect();
             return match left.len() {
                 0 => Ty::Never,
-                1 => self.a.shape_ty(left[0].1),
+                1 => self.a.member_ty(&left[0].1),
                 _ => self.union_of(&info.tag, left).unwrap_or_else(|| a.clone()),
             };
         }
@@ -4931,8 +4945,9 @@ impl<'a> Infer<'a> {
                         // tag, which is the index each `(tag, shape)` carries.
                         Ty::Union(i) => self.a.unions[*i as usize]
                             .members
+                            .clone()
                             .iter()
-                            .map(|(_, sh)| Ty::Shape(*sh))
+                            .map(|(_, o)| self.a.member_ty(o))
                             .collect(),
                         _ => Vec::new(),
                     };

@@ -917,7 +917,9 @@ pub enum Place {
     Global(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Ordered so that a union's members have one canonical order and two
+/// spellings of the same union intern as one type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FieldOwner {
     Class(String),
     Shape(u32),

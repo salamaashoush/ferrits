@@ -25,6 +25,7 @@ use oxc_syntax::operator::{
 use oxc_syntax::symbol::SymbolId;
 
 use crate::loader::{Dep, FileId, Graph};
+use crate::mir::FieldOwner;
 use crate::ty::{Nullish, Repr, Ty};
 
 mod util;
@@ -479,11 +480,12 @@ impl Analysis {
             },
             Ty::Union(i) => match self.unions.get(*i as usize) {
                 Some(u) if d < 3 => {
-                    for (n, (_, sh)) in u.members.iter().enumerate() {
+                    for (n, (_, o)) in u.members.iter().enumerate() {
                         if n > 0 {
                             f.write_str(" | ")?;
                         }
-                        self.write_ty(f, &Ty::Shape(*sh), d + 1)?;
+                        let m = self.member_ty(o);
+                        self.write_ty(f, &m, d + 1)?;
                     }
                     Ok(())
                 }
@@ -662,6 +664,73 @@ impl Analysis {
         let (a, b) = self.channels.get(&at).cloned().unwrap_or((None, None));
         Ty::message_channel(a.unwrap_or(Ty::Num), b.unwrap_or(Ty::Num))
     }
+
+    /// The number a value of this layout carries in its `kind` word.
+    ///
+    /// One numbering for both halves, because the builder writes the constant
+    /// a tag is compared against and the collector writes the table that
+    /// number indexes, and the two run in different passes. A shape and a
+    /// tuple are their own index; a class takes one past every shape, from
+    /// `union_classes`, and nothing else carries a number at all.
+    pub fn layout_id(&self, owner: &FieldOwner) -> Option<u32> {
+        match owner {
+            FieldOwner::Shape(i) | FieldOwner::Tuple(i) => Some(*i),
+            FieldOwner::Class(c) => self
+                .union_classes
+                .iter()
+                .position(|n| n == c)
+                .map(|k| self.shapes.len() as u32 + k as u32),
+            _ => None,
+        }
+    }
+
+    /// The type a union member is, which is the layout it names.
+    pub fn member_ty(&self, owner: &FieldOwner) -> Ty {
+        match owner {
+            FieldOwner::Class(c) => Ty::Class(c.clone()),
+            FieldOwner::Shape(i) => self.shape_ty(*i),
+            _ => Ty::Error,
+        }
+    }
+
+    /// A union member's fields, wherever the layout keeps them.
+    pub fn member_fields(&self, owner: &FieldOwner) -> Vec<Field> {
+        match owner {
+            FieldOwner::Class(c) => {
+                self.classes.get(c).map(|ci| ci.fields.clone()).unwrap_or_default()
+            }
+            FieldOwner::Shape(i) => {
+                self.shapes.get(*i as usize).map(|s| s.fields.clone()).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// One past the last number `layout_id` hands out, which is where the
+    /// collector's own identifiers start.
+    pub fn layout_ids(&self) -> u32 {
+        self.shapes.len() as u32 + self.union_classes.len() as u32
+    }
+
+    /// Numbers the classes a discriminated union holds, once inference has
+    /// stopped adding shapes.
+    ///
+    /// Sorted, so the numbers do not depend on hash iteration and
+    /// `just reproducible` keeps holding.
+    pub fn number_union_classes(&mut self) {
+        let mut names: Vec<String> = self
+            .unions
+            .iter()
+            .flat_map(|u| u.members.iter())
+            .filter_map(|(_, o)| match o {
+                FieldOwner::Class(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        self.union_classes = names;
+    }
 }
 
 #[derive(Default)]
@@ -772,6 +841,14 @@ pub struct Analysis {
     pub sql_bigints: bool,
     /// Discriminated unions, indexed by `Ty::Union`.
     pub unions: Vec<UnionInfo>,
+    /// Every class that is a member of a discriminated union, sorted.
+    ///
+    /// A shape's layout number is its index, which the builder and the
+    /// collector both already know. A class has no such index, so it takes one
+    /// past every shape, and this list is what makes that number the same on
+    /// every run and the same in both halves. Filled once, after inference has
+    /// stopped adding shapes, by `number_union_classes`.
+    pub union_classes: Vec<String>,
     /// The types this program puts in a described `unknown` box, sorted.
     ///
     /// Empty for a program that never widens past `unknown`'s six shapes, and
@@ -1056,9 +1133,13 @@ pub struct UnionInfo {
     /// The discriminant's field name, the same in every member.
     pub tag: String,
     /// One entry per member: the literal its discriminant holds, and the
-    /// layout it is. In declaration order, and the position is the runtime
-    /// tag written into the object's `kind` word.
-    pub members: Vec<(String, u32)>,
+    /// layout it is. In declaration order, and what the object's `kind` word
+    /// carries is that layout's number, which `Analysis::layout_id` answers.
+    ///
+    /// A layout rather than a shape index, because a class is a layout too and
+    /// a union of classes is what `type AST = Declaration | Null | ...` is
+    /// wherever an interface stands beside a class of its name.
+    pub members: Vec<(String, FieldOwner)>,
     /// The discriminant is a whole number rather than a string. The literal
     /// above is its decimal text either way, the word written into the object
     /// being the member's position and not the literal, so one table serves
@@ -1068,8 +1149,8 @@ pub struct UnionInfo {
 }
 
 impl UnionInfo {
-    pub fn member_of(&self, lit: &str) -> Option<u32> {
-        self.members.iter().find(|(l, _)| l == lit).map(|(_, s)| *s)
+    pub fn member_of(&self, lit: &str) -> Option<FieldOwner> {
+        self.members.iter().find(|(l, _)| l == lit).map(|(_, s)| s.clone())
     }
 }
 
@@ -2296,6 +2377,11 @@ fn analyze_once<'a>(
 
     // Pass D: escape analysis.
     inf.escape_all();
+
+    // The layout numbers for the classes a discriminated union holds, once
+    // nothing else adds a shape: the numbers are taken past the last shape, so
+    // one handed out earlier would collide with a shape interned after it.
+    inf.a.number_union_classes();
 
     *boxed_out = inf.boxed.borrow().iter().cloned().collect();
     Ok(inf.a)

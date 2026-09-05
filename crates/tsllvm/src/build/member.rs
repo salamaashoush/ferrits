@@ -535,12 +535,14 @@ impl<'a> Builder<'a> {
             // which is what checking established before it got here.
             if prop != info.tag {
                 let mut arms: Vec<(Const, BlockId)> = Vec::new();
-                let mut bodies: Vec<(BlockId, u32, usize, crate::infer::Field)> = Vec::new();
-                for (_, sh) in &info.members {
-                    let Some(shape) = self.a.shapes.get(*sh as usize).cloned() else {
+                let mut bodies: Vec<(BlockId, FieldOwner, usize, crate::infer::Field)> =
+                    Vec::new();
+                for (_, owner) in &info.members {
+                    let fields = self.a.member_fields(owner);
+                    let Some(id) = self.a.layout_id(owner) else {
                         return err(self.file, span, "unknown object layout");
                     };
-                    let Some(at) = shape.fields.iter().position(|f| f.name == prop) else {
+                    let Some(at) = fields.iter().position(|f| f.name == prop) else {
                         return err(
                             self.file,
                             span,
@@ -551,8 +553,8 @@ impl<'a> Builder<'a> {
                         );
                     };
                     let b = self.fresh();
-                    arms.push((Const::Int(i64::from(*sh)), b));
-                    bodies.push((b, *sh, at, shape.fields[at].clone()));
+                    arms.push((Const::Int(i64::from(id)), b));
+                    bodies.push((b, owner.clone(), at, fields[at].clone()));
                 }
                 let Some(l) = o.local() else {
                     return err(self.file, span, "this field access is not supported yet in the MIR builder");
@@ -562,13 +564,9 @@ impl<'a> Builder<'a> {
                 let join = self.fresh();
                 let default = self.fresh();
                 self.terminate(Term::Switch { scrutinee: idx, arms, default });
-                for (b, sh, at, f) in bodies {
+                for (b, owner, at, f) in bodies {
                     self.start(b);
-                    let place = Place::Field {
-                        base: l,
-                        index: at as u32,
-                        owner: FieldOwner::Shape(sh),
-                    };
+                    let place = Place::Field { base: l, index: at as u32, owner };
                     let (rv, _, _) =
                         self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr);
                     self.emit(StmtKind::Assign(Place::Local(out), rv));
@@ -601,10 +599,11 @@ impl<'a> Builder<'a> {
                 let join = self.fresh();
                 let mut arms: Vec<(Const, BlockId)> = Vec::new();
                 let mut bodies: Vec<(BlockId, i64)> = Vec::new();
-                for (lit, sh) in &info.members {
+                for (lit, owner) in &info.members {
                     let Ok(v) = lit.parse::<i64>() else { continue };
+                    let Some(id) = self.a.layout_id(owner) else { continue };
                     let b = self.fresh();
-                    arms.push((Const::Int(i64::from(*sh)), b));
+                    arms.push((Const::Int(i64::from(id)), b));
                     bodies.push((b, v));
                 }
                 let default = self.fresh();

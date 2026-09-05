@@ -94,7 +94,14 @@ is missing is the precision.
 
 Five kinds of union exist: `T | null`, `T | undefined`, unions of string
 literals, sets of whole-number literals, and discriminated unions of object
-shapes tagged by one literal field. Anything else that is a union of types
+layouts tagged by one literal field. A class is one of those layouts: what the
+tag needs is a field list and a literal in it, which a class has, so `type
+Node = Leaf | Pair` over two classes is the same pointer with the same word in
+front of it that two shapes would be. `Analysis::layout_id` is the one
+numbering both halves read, a shape being its own index and a class taking one
+past every shape, because the builder writes the constant a tag is compared
+against and the collector writes the table that number indexes, in two
+different passes. Anything else that is a union of types
 with no layout in common is a **sum**, `Ty::Sum`: a word whose low three bits
 carry which member is inside, over a pointer or an inline value. `typeof x ===
 "string"` on one fuses to a compare against the tag, which took 45,000 lines
