@@ -281,6 +281,41 @@ TsBuffer *ts_buffer_transfer(TsBuffer *b, double len, int32_t fixed, int32_t giv
   return out;
 }
 
+// The bytes handed over rather than copied, which is what a `transferList` is
+// for.
+//
+// `ts_buffer_transfer` above copies, and it has to: `ArrayBuffer.prototype.
+// transfer` takes a new length and a new resizability, so the old block is the
+// wrong shape for the answer. A transfer across a port takes neither, so the
+// block moves whole and what the sender is left with is the detached buffer a
+// transfer always leaves.
+//
+// The views are not carried over. They belong to the thread that had them and
+// are detached along with it, which is node's answer too: a `Uint8Array` over
+// a transferred buffer reads zero length afterwards.
+TsBuffer *tsi_buffer_hand_over(TsBuffer *b) {
+  if (b->shared) tsi_throw_named("TypeError", "SharedArrayBuffer cannot be transferred");
+  if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
+  TsBuffer *out = tsi_xalloc_uninit_k(sizeof(TsBuffer), TS_K_OBJECT);
+  out->rc = 1;
+  out->kind = TS_OBJ_BUFFER;
+  out->len = b->len;
+  out->max_len = b->max_len;
+  out->data = b->data;
+  out->views = NULL;
+  out->nviews = 0;
+  out->vcap = 0;
+  out->detached = 0;
+  out->resizable = b->resizable;
+  out->shared = 0;
+  b->data = detached_at;
+  b->len = 0;
+  b->max_len = 0;
+  b->detached = 1;
+  views_refresh(b);
+  return out;
+}
+
 TsArray *ts_buffer_view(TsBuffer *b, int64_t elem_size, double offset, double len,
                         int32_t given) {
   if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");

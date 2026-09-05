@@ -59,9 +59,18 @@ pub fn structured_clone<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
         return err(b.file, cx.span, format!("`structuredClone` cannot copy this: {why}"));
     }
     let v = b.materialise(rv, ty.clone(), r);
+    // `{ transfer }`, or a null where the program wrote none. A buffer named
+    // there is handed over before the walk starts and filed under itself, so
+    // wherever the value reaches it the walk finds the moved buffer and copies
+    // nothing.
+    let opts = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+    let want = Ty::Array(Box::new(Ty::ArrayBuffer));
+    let transfers = b
+        .option_as(opts, "transfer", &want, Repr::F64, cx.span)?
+        .unwrap_or(Operand::Const(Const::Undef));
     let out = b.rt_call(
-        "ts_clone_value",
-        vec![v, Operand::Const(Const::CloneOf(ty.clone()))],
+        "ts_clone_value_with",
+        vec![v, Operand::Const(Const::CloneOf(ty.clone())), transfers],
         ty.clone(),
         r,
     );

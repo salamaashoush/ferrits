@@ -85,6 +85,9 @@ int32_t ts_buffer_detached(TsBuffer *b);
 TsBuffer *ts_buffer_slice(TsBuffer *b, double from, double to);
 void ts_buffer_resize(TsBuffer *b, double len);
 TsBuffer *ts_buffer_transfer(TsBuffer *b, double len, int32_t fixed, int32_t given);
+// The same detach with the bytes handed over rather than copied, which is what
+// a `postMessage` transfer list asks for.
+TsBuffer *tsi_buffer_hand_over(TsBuffer *b);
 
 // The array a view is, made over `buf`. `len` below zero means the view tracks
 // the buffer's length rather than fixing its own.

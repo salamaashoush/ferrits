@@ -145,7 +145,7 @@ enum { TS_END_HOST = 0, TS_END_GUEST = 1 };
 // spans the walk. Declared as a function pointer rather than a `void *`
 // because C has no portable cast between the two and `-Wpedantic` is on.
 typedef void *(*TsCloneFn)(void *, void *);
-void *ts_clone_value(void *p, TsCloneFn f);
+void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers);
 
 // One message, in the receiving loop's completion queue.
 //
@@ -798,12 +798,13 @@ static void send_str(TsWorker *w, int32_t from, void *sv) {
   post_to(w, 1 - from, m);
 }
 
-static void send_obj(TsWorker *w, int32_t from, void *v, const TsElemOps *ops, TsCloneFn f) {
+static void send_obj(TsWorker *w, int32_t from, void *v, const TsElemOps *ops, TsCloneFn f,
+                     void *transfers) {
   if (!sendable(w, from)) return;
   TsMessage *m = message_new(w, 0, 1 - from);
   m->kind = TS_MSG_OBJ;
   m->ops = ops;
-  m->val = ts_clone_value(v, f);
+  m->val = ts_clone_value_with(v, f, transfers);
   post_to(w, 1 - from, m);
 }
 
@@ -811,8 +812,8 @@ void ts_worker_post(void *p, double v) { send_num(p, TS_END_HOST, v); }
 
 void ts_worker_post_str(void *p, void *s) { send_str(p, TS_END_HOST, s); }
 
-void ts_worker_post_obj(void *p, void *v, const TsElemOps *ops, TsCloneFn f) {
-  send_obj(p, TS_END_HOST, v, ops, f);
+void ts_worker_post_obj(void *p, void *v, const TsElemOps *ops, TsCloneFn f, void *transfers) {
+  send_obj(p, TS_END_HOST, v, ops, f, transfers);
 }
 
 void ts_port_post(void *p, double v) {
@@ -825,9 +826,9 @@ void ts_port_post_str(void *p, void *s) {
   send_str(port->w, port->side, s);
 }
 
-void ts_port_post_obj(void *p, void *v, const TsElemOps *ops, TsCloneFn f) {
+void ts_port_post_obj(void *p, void *v, const TsElemOps *ops, TsCloneFn f, void *transfers) {
   TsPort *port = p;
-  send_obj(port->w, port->side, v, ops, f);
+  send_obj(port->w, port->side, v, ops, f, transfers);
 }
 
 void ts_worker_on_message(void *p, void *cb, double mode, const TsElemOps *ops) {

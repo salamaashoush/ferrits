@@ -20,6 +20,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_clone_find", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_clone_add", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_clone_value", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // The same with a transfer list, which is a move under another name and is
+    // the memo's own mechanism: a buffer in the list is handed over before the
+    // walk starts and filed under itself, so the walk finds it and copies
+    // nothing. It throws where a buffer is shared or already detached, which
+    // is what `tsi_buffer_hand_over` answers those with.
+    rt("ts_clone_value_with", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
     // A string is shared rather than copied, so this is the one clone that
     // answers what it was given.
     rt("ts_clone_str", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

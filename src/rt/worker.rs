@@ -75,8 +75,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // copy is the emitter's: the walk for this layout and the counting pair
     // the message releases the result with, neither of which the runtime could
     // write down.
-    rt("ts_worker_post_obj", "void", &["ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_port_post_obj", "void", &["ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // Five, the last being the transfer list: a buffer in it is handed over
+    // rather than copied, which is a move the memo already knows how to
+    // express. It throws where a buffer is shared or already detached, so
+    // neither of these claims `NOUNWIND`.
+    rt("ts_worker_post_obj", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_port_post_obj", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
     rt("ts_worker_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_on_exit", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `online`, which the worker posts through the same queue as a message

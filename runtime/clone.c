@@ -66,6 +66,10 @@ void *ts_clone_memo_new(void) {
   return m;
 }
 
+// Every copy the memo holds is owned by the value it was put into, except a
+// transferred buffer, which the walk found there rather than making. Nothing
+// is released here for that reason: a memo is a map from source to copy and
+// owns neither side.
 void ts_clone_memo_drop(void *p) {
   TsCloneMemo *m = p;
   if (!m) return;
@@ -137,9 +141,45 @@ void *ts_clone_str(void *s, void *memo) {
 
 // The one entry a caller outside this file uses: the memo lives for the call
 // and the copy belongs to whoever asked.
-void *ts_clone_value(void *p, TsCloneFn f) {
+void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers);
+
+void *ts_clone_value(void *p, TsCloneFn f) { return ts_clone_value_with(p, f, NULL); }
+
+// The same with a transfer list, which is a *move* under another name and is
+// the memo's own mechanism rather than a second one.
+//
+// A buffer in the list is handed over before the walk starts and filed under
+// itself, so wherever the value reaches it the walk finds the moved buffer and
+// copies nothing. The sender is left with the detached buffer a transfer
+// always leaves, which is what makes `byteLength` zero there afterwards.
+//
+// A buffer the value never reaches is detached anyway, which is node's answer
+// too: the list says what to take, not what to look for.
+void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers) {
   void *memo = ts_clone_memo_new();
+  TsArray *list = transfers;
+  if (list) {
+    for (int64_t i = 0; i < list->len; i++) {
+      TsBuffer *b = ts_load_ptr(list->data + i * list->elem_size);
+      if (!b) continue;
+      ts_clone_add(memo, b, tsi_buffer_hand_over(b));
+    }
+  }
   void *out = f(p, memo);
+  // The reference the hand-over made, given back once the walk is done with
+  // it. A copy the walk *made* is owned by the slot it went into and there is
+  // nothing here to release; a buffer moved in before the walk started is
+  // owned by nobody until the walk finds it, which is why this one is. Where
+  // the value never reached it, this is its last reference and the bytes go,
+  // which is what a transfer of something the message does not carry means.
+  if (list) {
+    for (int64_t i = 0; i < list->len; i++) {
+      TsBuffer *b = ts_load_ptr(list->data + i * list->elem_size);
+      if (!b) continue;
+      void *moved = ts_clone_find(memo, b);
+      if (moved) ts_buffer_drop(moved);
+    }
+  }
   ts_clone_memo_drop(memo);
   return out;
 }

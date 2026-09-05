@@ -110,11 +110,14 @@ members! {
             Lower::Custom(crate::build::lower::httpc::fetch);
 
         // The copy a `postMessage` makes, under the name a program with no
-        // threads in it calls. Its result is its argument's type and its
+        // threads in it calls. The second argument is node's
+        // `{ transfer }`: a buffer named there is handed over rather than
+        // copied, and the caller is left with the detached buffer a transfer
+        // always leaves. Its result is its argument's type and its
         // refusal is the port's: `src/infer/ports.rs::crossable` is the one
         // place that decides what this compiler can copy, so the two cannot
         // disagree about a type.
-        fn structuredClone(_) -> _ from clone_ty =
+        opt1 structuredClone(_, _) -> _ from clone_ty =
             Lower::Custom(crate::build::lower::globals::structured_clone);
 
         // One helper per direction, and a flag for which of the two members it

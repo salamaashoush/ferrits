@@ -68,13 +68,34 @@ pub fn post<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // emitter writes, and the counting pair the message releases it with once
     // the other end's listener has had it.
     let args = if helper.ends_with("_obj") {
+        // The transfer list, or a null where the program wrote none. A buffer
+        // in it is handed over before the walk starts and filed under itself,
+        // so wherever the value reaches it the walk finds the moved buffer and
+        // copies nothing.
+        let transfers = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let want = Ty::Array(Box::new(Ty::ArrayBuffer));
+                let (rv, ty, r) = b.expr_as(e, &want, Repr::F64)?;
+                b.materialise(rv, ty, r)
+            }
+            None => Operand::Const(Const::Undef),
+        };
         vec![
             recv,
             v,
             Operand::Const(Const::ElemOps(want.inner().clone())),
             Operand::Const(Const::CloneOf(want.clone())),
+            transfers,
         ]
     } else {
+        if cx.call.arguments.len() > 1 {
+            return err(
+                b.file,
+                cx.span,
+                "a transfer list moves buffers, and this message carries none: a `number` and \
+                 a `string` cross without one",
+            );
+        }
         vec![recv, v]
     };
     let rv = b.rt_call(helper, args, Ty::Void, Repr::Int);

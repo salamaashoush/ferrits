@@ -22,6 +22,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // which is a `TypeError` in node rather than a no-op.
     rt("ts_buffer_resize", "void", &["ptr", "double"], Flag::NONE),
     rt("ts_buffer_transfer", "ptr", &["ptr", "double", "i32", "i32"], Flag::NONE),
+    // The same detach with the bytes handed over rather than copied, which is
+    // what a `postMessage` transfer list asks for. Internal, `runtime/clone.c`
+    // being its only caller.
+    // (declared in `arraybuffer.h` as `tsi_buffer_hand_over`)
     // An offset that does not divide the width, or a length past the end, is a
     // `RangeError`.
     rt("ts_buffer_view", "ptr", &["ptr", "i64", "double", "double", "i32"], Flag::NONE),

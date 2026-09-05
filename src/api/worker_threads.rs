@@ -139,7 +139,13 @@ members! {
         // than in two type arguments `tsc --strict` would refuse.
         // `src/infer/ports.rs` is what fills it, off the annotation on the
         // `message` listener at each end.
-        fn postMessage(Sends) -> Void = Lower::Custom(crate::build::lower::worker::post);
+        // The second is node's `transferList`, and it is a *move* under
+        // another name: a buffer in it is handed over rather than copied, and
+        // the sender is left with the detached buffer a transfer always
+        // leaves. What expresses it is the memo the copy already keeps, seeded
+        // with each buffer filed under itself.
+        opt1 postMessage(Sends, [ArrayBuffer]) -> Void =
+            Lower::Custom(crate::build::lower::worker::post);
         // Node's answers a promise carrying the exit code, and so does this:
         // 1 for a worker its parent stopped, which is what node reports for
         // the same call.
@@ -198,7 +204,8 @@ members! {
     // Node has two because it has two heaps; one struct with a listener list
     // at each end says the same thing and cannot get the pairing wrong.
     "MessagePort.prototype" {
-        fn postMessage(Sends) -> Void = Lower::Custom(crate::build::lower::worker::post);
+        opt1 postMessage(Sends, [ArrayBuffer]) -> Void =
+            Lower::Custom(crate::build::lower::worker::post);
 
         fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
