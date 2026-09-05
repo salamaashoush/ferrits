@@ -108,12 +108,11 @@ ldflags = ["-Wl,--icf=all"]
 ```
 
 `--lto thin` is for iterating on a `--release` build. It optimises each
-module apart and caches the result, so relinking the URL fixture after an
-edit is 37 ms with lld and 91 with the default linker, against 1,670 for
-fat; what it costs is measured, on this machine, at 18 to 19% more
-instructions retired on the dispatch benchmarks, 3 to 4% on objects and
-loops, and 5% fewer on allocation, which is why fat is what `--release`
-ships. `just bench --with <a second tsllvm>` is how that was measured and
+module apart and caches the result, so relinking the URL fixture after an edit
+is 37 ms with lld and 91 with the default linker, against 1,670 for fat. What
+it costs is measured, on this machine, at 18 to 19% more instructions retired
+on the dispatch benchmarks, 3 to 4% on objects and loops, and 5% fewer on
+allocation. That is why fat is what `--release` ships. `just bench --with <a second tsllvm>` is how that was measured and
 answers the same question for any pair.
 
 `--target <triple>` builds for another platform. The emitted module carries no
@@ -293,12 +292,13 @@ one outcome a runner may not have.
 
 **The surface is node's and the output is node's.** All seventeen of node's
 exports and all twenty-three members of a test context, checked against
-`node -e` rather than against the documentation: `test`, `it`, `describe`,
-`suite`, the four hooks, `skip`, `todo`, `only`, `expectFailure`,
-`getTestContext`, subtests through `t.test`, `t.waitFor`, `t.log`,
+`node -e` rather than against the documentation. That is `test`, `it`,
+`describe`, `suite`, the four hooks, `skip`, `todo`, `only`, `expectFailure`
+and `getTestContext`. Then subtests through `t.test`, `t.waitFor`, `t.log`,
 `t.diagnostic`, `t.plan`, `t.runOnly`, `t.signal`, `t.filePath`, `t.passed`,
-`t.error`, `t.tags`, `t.workerId`, `t.attempt`, and all twenty of `t.assert`
-including `snapshot` and `fileSnapshot`, in node's own snapshot file format.
+`t.error`, `t.tags`, `t.workerId` and `t.attempt`. And all twenty of
+`t.assert`, including `snapshot` and `fileSnapshot`, in node's own snapshot
+file format.
 
 Four things are declared and refused with the reason rather than built, and
 none of them is effort:
@@ -698,8 +698,8 @@ the runtime table's whole vocabulary is `ptr`, `double`, `i64` and `void`. So
 C wrappers, both Rust tables and the TypeScript over them from that one parse;
 `just abi` then proves 2,574 members and 2,139 helpers agree about arity. A
 value struct of eight fields or fewer is flattened into scalar arguments and a
-bigger one travels through a `Float64Array` window; a `Color` is one `i64` as
-`0xRRGGBBAA`; a struct holding a pointer is boxed and travels as a handle, and
+bigger one travels through a `Float64Array` window. A `Color` is one `i64` as
+`0xRRGGBBAA`. A struct holding a pointer is boxed and travels as a handle, and
 the boxes are remembered so that an interior pointer such as `model.meshes[0]`
 survives being passed to the `unload` its type names.
 
@@ -740,11 +740,11 @@ slower than this, and about 280 exhaustive match arms besides.
 
 **The frame loop does not block and is not paced by a timer.** raylib's own
 loop blocks in the driver until the monitor's next vblank, which would make
-every socket wait a whole frame; pacing with `setTimeout` instead caps the rate
+every socket wait a whole frame. Pacing with `setTimeout` instead caps the rate
 at a number somebody picked, and it clamps to a whole millisecond, so 144 Hz
 asking for 6.94 ms gets 7 and 240 Hz loses 17% of its frames. So the deadline
-comes from `getMonitorRefreshRate` and the wait is `epoll` on the event loop's
-own descriptors with what is left of the frame as its timeout: an arriving byte
+comes from `getMonitorRefreshRate`, and the wait is `epoll` on the event loop's
+own descriptors with what is left of the frame as its timeout. An arriving byte
 wins immediately, a timer due sooner fires on time, and the frame wins
 otherwise. A `fetch` in flight while a game renders completes at its own
 latency.
@@ -994,9 +994,9 @@ Milliseconds for the inner loop, lower is better.
 | both halves together | **351** | 406 | 457 | 585 |
 
 The reader is one pass with the containers on an explicit stack rather than the
-C one, so nesting costs no frame; a string with no escape in it is a view over
-the document rather than a copy; a name is interned, so a page of records reads
-its seven names once and not once a row; and the numbers go through
+C one, so nesting costs no frame. A string with no escape in it is a view over
+the document rather than a copy, and a name is interned, so a page of records
+reads its seven names once and not once a row. The numbers go through
 Eisel-Lemire, which is what took the table of readings from 1,691 ms to 699 and
 took `strtod` and the locale it reads its decimal point from off the path.
 `runtime/tests/dec2flt_test.c` holds that against `strtod` over two million

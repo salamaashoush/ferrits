@@ -159,19 +159,19 @@ default of `= any` is a different case and is read as the constraint
 
 The three answers a checker can give for a construct it cannot lay out are a
 stand-in type, a refusal, and a recovery type, and each answers a different
-question. A stand-in `A` for a written type `T` has to pass two tests: every
-writable type assignable to `A` is assignable to `T`, or a program `tsc`
-rejects compiles against a layout the annotation does not license; and every
-writable type `A` is assignable to is one `T` is assignable to, or a value
-gets into a slot too small for what the annotation admits. `never` fails the
+question. A stand-in `A` for a written type `T` has to pass two tests. Every writable
+type assignable to `A` must be assignable to `T`, or a program `tsc` rejects
+compiles against a layout the annotation does not license. And every writable
+type `A` is assignable to must be one `T` is assignable to, or a value gets
+into a slot too small for what the annotation admits. `never` fails the
 second for every `T`, which is why `never` is never an answer. `unknown` for
 `object` fails the first, `const x: object = 5` being the witness, which is
 why `object` is the narrower cell above. The third condition is that the
-builder can hold every value of `A` and emit every operation it affords: a
-checker that reaches past the builder does not refuse a program, it
-miscompiles one, and three hours of this area's history were paid for that in
-a literal sum member stored untagged, a lambda given its real minimum arity,
-and a record index typed as present. The builder goes first, and running the
+builder can hold every value of `A` and emit every operation it affords. A
+checker that reaches past the builder does not refuse a program, it miscompiles
+one. Three hours of this area's history were paid for that, in a literal sum
+member stored untagged, a lambda given its real minimum arity, and a record
+index typed as present. The builder goes first, and running the
 program against node is the test rather than `check`.
 
 A construct with no such `A` is refused, and after a refusal the checker
@@ -215,10 +215,10 @@ call picks depends on the string written at it.
 
 The method is the same for each: check every file in the reachable set with
 the error cap lifted (`TSLLVM_MAX_ERRORS=100000`) and count distinct
-`file:line: message` sites over the whole set, because the entry point
-reports twenty before and after any fix (an error at the front of the type
-graph hides everything behind it) and a per-file sweep counts a deep error
-once per file that reaches it.
+`file:line: message` sites over the whole set. The entry point reports twenty
+before and after any fix, an error at the front of the type graph hiding
+everything behind it, and a per-file sweep counts a deep error once per file
+that reaches it.
 
 **clap-ts**, an argument parser with no dependencies, chose the first year of
 this work because its central value is `string | number | boolean | string[]`
@@ -262,9 +262,9 @@ is the third wall written out. The generic call signatures above are twenty
 sites and Hono's whole public API.
 
 **zod**, thirty files of `packages/zod/src/v4/core`, read 815 sites at the
-start and two roots held a third of them, both closed since: a qualified type
+start, and two roots held a third of them, both closed since. A qualified type
 name into a user module (`import type * as errors` then `errors.$ZodIssue`)
-reached three of the eight tables a bare name is looked up in, and `extends`
+reached three of the eight tables a bare name is looked up in. And `extends`
 with a generic base had no fields until the arguments were bound. What is
 under those is the second wall again: 833 of what is left is `X is Y here and
 Z in W, and one layout has one slot for a name`, almost every one being two
@@ -288,23 +288,23 @@ this project counts with a shell loop.
 
 ## What is refused, and what is left
 
-Refused by name, each a decision: `any` on a value; `symbol`; an index
-signature beside named properties; a structural type with a data member
-satisfied by another layout; a stored property added to a builtin; a write
+Refused by name, each a decision. `any` on a value. `symbol`. An index
+signature beside named properties. A structural type with a data member
+satisfied by another layout. A stored property added to a builtin. A write
 through an index into a union of records, where a `string[]` into the map of
-strings is a wrong store rather than a wrong type; a generic interface of
-call signatures; a method as a value (`c.m`, write `c.m.bind(c)`); `Function`
-as a callable of anything (`PropertyKey` and `ArrayBufferView` are answered as
-the unions they are).
+strings is a wrong store rather than a wrong type. A generic interface of call
+signatures. A method as a value (`c.m`, write `c.m.bind(c)`). `Function` as a
+callable of anything, `PropertyKey` and `ArrayBufferView` being answered as the
+unions they are.
 
-Not built, each `tsc`-clean and measured: `return p` inside an `async`
+Not built, each `tsc`-clean and measured. `return p` inside an `async`
 function where `p` is a promise, which TypeScript awaits implicitly and this
-compiler hands back unflattened (write `return await`); `then` whose callback
-answers a promise, the same question one level over; the third parameter of
-an array callback, `filter((v, i, a) => ...)`, which is a checker and builder
-change together and an argument per element; a global function read as a
-value (`decodeURI`, `Boolean`), which a generated thunk closing over nothing
-would answer; indexing a union of arrays whose element types differ; a record
-with a type per known key; a rest parameter on a class field's arrow, which
-the parameter walk declines. Structural identity for interned shapes, which
+compiler hands back unflattened; write `return await`. `then` whose callback
+answers a promise, the same question one level over. The third parameter of an
+array callback, `filter((v, i, a) => ...)`, which is a checker and builder
+change together and an argument per element. A global function read as a value
+(`decodeURI`, `Boolean`), which a generated thunk closing over nothing would
+answer. Indexing a union of arrays whose element types differ. A record with a
+type per known key. And a rest parameter on a class field's arrow, which the
+parameter walk declines. Structural identity for interned shapes, which
 is what zod's remaining sites ask for, is a design decision rather than a fix.

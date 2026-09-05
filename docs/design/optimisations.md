@@ -92,16 +92,16 @@ integral and `F64` for the rest of the compilation, so one fractional array
 slows every array, which is the price of never having to ask whether two of
 them agree.
 
-Any one of these costs every array its integer payload:
+Any one of these costs every array its integer payload.
 
-- a fractional literal in an array, or `a[i] = 0.5`, or `a[i] /= 2`
+- A fractional literal in an array, or `a[i] = 0.5`, or `a[i] /= 2`.
 - `map` whose callback is not provably integral, including any callback named
-  rather than written at the call site, since nothing can see its body
-- a literal past 2^53, where a double no longer names every integer
-- `sort` with a comparator, which reads the payload through the closure ABI
-- snapshotting a `Map`, a `Set` or an iterator that holds numbers, because the
-  runtime fills those arrays from raw eight-byte slots
-- `Object.values` over a layout with a number field
+  rather than written at the call site, since nothing can see its body.
+- A literal past 2^53, where a double no longer names every integer.
+- `sort` with a comparator, which reads the payload through the closure ABI.
+- Snapshotting a `Map`, a `Set` or an iterator that holds numbers, because the
+  runtime fills those arrays from raw eight-byte slots.
+- `Object.values` over a layout with a number field.
 
 When a benchmark is unexpectedly slow, count the remainders first:
 `tsllvm build --emit llvm-ir --unchecked-index f.ts | grep -c frem`. An `frem`
@@ -477,14 +477,14 @@ that also writes elements. Without it, every store to `a[i]` might have
 clobbered `a`'s own header, so the header had to be reloaded every iteration.
 
 Two details decide the naming. A field's set is named by the class at the root
-of its hierarchy and the field's index, not by the static type at the access:
-a derived instance *is* a base instance, so `this.name` inside `Circle` and
+of its hierarchy and the field's index, not by the static type at the access.
+A derived instance *is* a base instance, so `this.name` inside `Circle` and
 `s.name` through a `Shape` are one address, and two sets there would let LLVM
 reorder a write through one past a read through the other. And every access
 through a typed array shares one set, `ts.elem.view`, because two views over
 one buffer are the same bytes read at two widths and this metadata is a tree in
 which siblings never alias. That costs reordering between two typed arrays of
-different widths in one loop and nothing in the ordinary case, and it is more
+different widths in one loop, and nothing in the ordinary case. It is more
 precise than what it replaced: `number[]` at `Repr::F64` and `Float64Array`
 both answered `ts.elem.double` and now do not, an `ArrayBuffer` never being
 constructible over an ordinary array's payload.
@@ -553,13 +553,13 @@ fuse at all.
 
 **A fused callback is built where the call would have gone.** A callback whose
 body is a single expression or a single `return` has its parameters bound to
-the loop's own locals and its expression built in place, which removes the
+the loop's own locals and its expression built in place. That removes the
 closure, the call, and the widening the closure ABI would otherwise impose on
 every element: a number crosses that boundary as a double, so an integer
 payload would pay a conversion each way per element per link. `inlinable_shape`
 is the one function that decides this, and `fused_chain` skips building a
 closure for a callback it means to build in place and then expects that build
-to succeed; the two share the one function so they cannot disagree. A
+to succeed. The two share the one function so they cannot disagree. A
 parameter the callback shares with a closure of its own lives in a cell, and
 there is no cell here to share, so such a callback is called rather than built.
 
@@ -569,9 +569,9 @@ is what `findIndex` answers with. `fused_chain` carries a counter per link past
 the first, and the searching sinks carry their own.
 
 **An iterator helper is lazy by specification**, so over an iterator the fused
-loop is the semantics and not an optimisation over them: a chain over one fuses
+loop is the semantics and not an optimisation over them. A chain over one fuses
 whatever its callbacks do, with no two-loop minimum and no purity test, because
-fusing is what makes `take` stop the callbacks in front of it rather than a
+fusing is what makes `take` stop the callbacks in front of it, rather than a
 rearrangement a callback could notice. The walk is over the dense snapshot
 `ts_iter_rest` hands back, and the iterator itself is kept: where the chain
 stops is where the iterator's own cursor belongs, so `it.take(2)` on four
@@ -697,7 +697,7 @@ reuse analysis needs: freeing a value and immediately allocating one the same
 size has to hit the same address. The classes are eight bytes apart rather
 than sixteen, because a block is a payload behind an eight-byte header, so the
 common object sizes land one word past a multiple of sixteen and every one of
-them used to round up; what that costs is the stride, and a walk over millions
+them used to round up. What that costs is the stride, and a walk over millions
 of objects is bound by how many of them share a cache line. Sizes above 1024
 bytes go to `malloc` so a large buffer can be returned to the OS rather than
 pinning a chunk, and arrays use `malloc`/`realloc` throughout because they are

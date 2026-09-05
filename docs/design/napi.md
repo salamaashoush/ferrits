@@ -137,9 +137,10 @@ napi_create_function has not been loaded` and answers `napi_invalid_arg`.
 `--undefined=napi_create_threadsafe_function` anchors `runtime/napi_async.c`
 into every program with an addon. A `dyn-symbols` addon has no undefined
 `napi_*` at all, so a unit nothing else named would be a name that answers "has
-not been loaded" the first time the addon asks, and registration reaches
-`napi_create_threadsafe_function` in 12 of the 22 addons in the corpus below.
-It costs 8 KB and no loop: what starts the loop is `ts_run_loop`, and whether
+not been loaded" the first time the addon asks. Registration reaches
+`napi_create_threadsafe_function` in 12 of the 22 addons in the corpus
+below.
+It costs 8 KB and no loop. What starts the loop is `ts_run_loop`, and whether
 that is called is `drains_loop`'s question rather than the linker's.
 
 Two addons both export `napi_register_module_v1`. A direct reference binds to
@@ -219,12 +220,12 @@ marker and the generated one is taken.
 file's own exports are collected, before the import that names them is bound.
 For each exported function it rewrites every class the addon's own file
 declared into `Ty::Addon`, an object on the other side of the boundary rather
-than a layout here (`addon_ty`, which walks an optional, an array, a record and
-a promise), asks `napi_unbuildable` whether the signature is one the boundary
-can carry, and points the export at `@ts.napi.<addon>.<name>`, the wrapper the
-emitter writes. A signature it cannot carry is not an approximation: the export
-keeps the body it does not have and the import gets a sentence naming the
-parameter and the rule.
+than a layout here. That is `addon_ty`, which walks an optional, an array, a
+record and a promise. It then asks `napi_unbuildable` whether the signature is
+one the boundary can carry, and points the export at
+`@ts.napi.<addon>.<name>`, the wrapper the emitter writes. A signature it
+cannot carry is not an approximation: the export keeps the body it does not
+have, and the import gets a sentence naming the parameter and the rule.
 
 Every `number` an addon answers is a double, and the representation fixpoint
 cannot see a wrapper because it walks bodies. So `napi_demote` decides from the
@@ -297,10 +298,10 @@ so a scope is a mark into an arena, a handle is a pointer past it, opening one
 is reading a counter and closing one is storing it back, releasing the counted
 values in the run on the way. The arena is blocks rather than one array,
 because a handle is a pointer into it and a `realloc` that moved would
-invalidate every one an addon is still holding; the first block is a static and
-the rest are in a vector, so a scope under a thousand handles deep is a constant
-address and no load at all, and an addon answering a large array no longer
-walks a chain from the head for every element. `undefined`, `null`, `true` and
+invalidate every one an addon is still holding. The first block is a static and
+the rest are in a vector, so a scope under a thousand handles deep is a
+constant address and no load at all, and an addon answering a large array no
+longer walks a chain from the head for every element. `undefined`, `null`, `true` and
 `false` are singletons outside the arena, so `napi_get_undefined` costs one
 load and a scope close never reaches them.
 
@@ -351,10 +352,10 @@ one after the first.
 ## A call is the conversions the signature decided
 
 A wrapper is written as IR by `napi_module` in `crates/tsllvm/src/emit.rs` and
-never goes through the MIR: it opens a scope, converts each argument by the
-type the declaration gave it, calls through the handle the export resolved to,
-converts the answer before the scope closes because the handle it is in is one
-of the cells that close releases, and closes the scope. No discovery, no
+never goes through the MIR. It opens a scope, converts each argument by the
+type the declaration gave it, and calls through the handle the export resolved
+to. It converts the answer before the scope closes, because the handle it is in
+is one of the cells that close releases, and then closes the scope. No discovery, no
 dispatch, and nothing at run time asking what a value is.
 
 A member read is the one half that does go through the MIR, in
@@ -457,11 +458,11 @@ is the only thing that knows whether it wants to queue the same work again.
 `napi_cancelled` on the next turn; an addon waiting for it would otherwise
 wait for ever. This is where the two engines differ, and neither is wrong by
 Node-API, which documents the outcome as best effort. A program that starts a
-transform and aborts it in the next statement is a race: node completes the
-transform in eight runs of eight and this cancels it in eight of eight, warm
-pool or cold, because `c.abort()` here is a handful of instructions and under
-V8 it is a spec-shaped event dispatch, so the pool thread wins there and the
-main thread wins here. Matching node would mean matching V8's latency, which is
+transform and aborts it in the next statement is a race. Node completes the
+transform in eight runs of eight, and this cancels it in eight of eight, warm
+pool or cold. `c.abort()` here is a handful of instructions and under V8 it is
+a spec-shaped event dispatch, so the pool thread wins there and the main thread
+wins here. Matching node would mean matching V8's latency, which is
 not a thing to build.
 
 **A threadsafe function** is a queue onto this loop from a thread this program
@@ -489,7 +490,7 @@ identity it can pass back.
 lines that all have to say `ok`. It builds `addon.c` with plain clang against
 node's headers, no node-gyp, and compiles `addon.ts` under `--release`,
 `--rc-check` and `--sanitize`, diffing each against node running `addon.mjs`
-over the same `.node`; the three builds are there because a handle owns a count
+over the same `.node`. The three builds are there because a handle owns a count
 and a scope releases a run of them, so a leak or a double free shows under the
 second and third and nowhere else. It checks the three refusals, an addon with
 no declarations, a parameter of `unknown` and an answer of `Promise<unknown>`,
@@ -509,9 +510,9 @@ the addon itself, which fails to link without one it imports and prints the
 name of one it cannot `dlsym`.
 
 `benchmarks/napi/run.sh` is the research harness the decisions came from, and
-it settles nothing about the compiler: `mini.c` is 447 lines implementing 43
-of the 161 functions, `stubs.py` generates the other 118 from the headers as
-counting stubs, `host.c` links one addon and calls one export, and `hello.c` is
+it settles nothing about the compiler. `mini.c` is 447 lines implementing 43 of
+the 161 functions, and `stubs.py` generates the other 118 from the headers as
+counting stubs. `host.c` links one addon and calls one export, and `hello.c` is
 the smallest real addon there is, five napi symbols, for which `node -e`
 answers 5 too. `--census` runs `census.sh` over every `.node` file on the
 machine, `--bench` times `parseSync` in a loop, and `NAPI_TRACE=1` prints the
@@ -653,10 +654,11 @@ declarations are not beside it. A platform package whose entry is not a
 `.node` file, or one not installed because a package manager skipped the
 optional dependency. Two addons taking their surface from one declaration
 file. And a signature the boundary cannot carry, naming the parameter and the
-rule: a parameter or answer of `unknown` or `any`, a function answered by the
-addon or nested inside one the program passes, a rest parameter, a generator,
-an export declared `async` rather than answering `Promise<T>`, a `Promise<T>`
-in parameter position, a union two of whose members answer one `typeof`, and
+rule. Those are: a parameter or answer of `unknown` or `any`; a function
+answered by the addon or nested inside one the program passes; a rest
+parameter; a generator; an export declared `async` rather than answering
+`Promise<T>`; a `Promise<T>` in parameter position; a union two of whose
+members answer one `typeof`; and
 anything else with no conversion pair in `runtime/napi.c`. The message says
 what does cross: a `number`, a `boolean`, a `string`, bytes, or an object or
 array of those.

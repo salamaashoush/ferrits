@@ -222,11 +222,11 @@ and `JSON.stringify` print, and a name declared again has to be the same type,
 one layout having one slot for a name.
 
 `tests/conformance/class_surface.ts` is one line of output per thing that can
-be got wrong, and five of its lines were once wrong and silent: a static
-method returning a number handed back an integer's bits read as a double, a
-`#private` field's initialiser never ran, an overridden getter or setter was
-reached through the base's, and a class with an `abstract` member emitted a
-module that would not assemble. None is reachable from a program that does
+be got wrong, and five of its lines were once wrong and silent. A static method
+returning a number handed back an integer's bits read as a double. A `#private`
+field's initialiser never ran. An overridden getter or setter was reached
+through the base's. And a class with an `abstract` member emitted a module that
+would not assemble. None is reachable from a program that does
 not use that exact member, which is what let them sit.
 
 A conditional over two classes in one hierarchy joins to their common base

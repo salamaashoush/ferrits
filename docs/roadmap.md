@@ -152,22 +152,22 @@ six base64 and hex members on `Uint8Array`, both upsert pairs on `Map` and
 `WeakMap`, `Iterator.concat`, JSON source text access (`JSON.rawJSON` and
 `isRawJSON`, the brand costing nothing because `Ty::RawJson` carries it), and
 `Array.fromAsync`, which is a coroutine of its own draining the five sources
-`for await` already walks. All four ES2027 proposals are built: `Atomics.pause`,
-Explicit Resource Management (`using` disposes at the end of the scope holding
-it, in reverse declaration order and on the throwing path, each `using`
-opening a scope so the order and the `SuppressedError` fall out of the
-nesting), Joint Iteration (`Iterator.zip` and `zipKeyed`, read off the argument
-as it is written), and Temporal, all 243 members over nine classes as a library
-behind the global ([design/temporal.md](design/temporal.md)). `Float16Array`
+`for await` already walks. All four ES2027 proposals are built. `Atomics.pause`. Explicit Resource
+Management, where `using` disposes at the end of the scope holding it, in
+reverse declaration order and on the throwing path, each `using` opening a
+scope so the order and the `SuppressedError` fall out of the nesting. Joint
+Iteration, `Iterator.zip` and `zipKeyed`, read off the argument as it is
+written. And Temporal, all 243 members over nine classes as a library behind
+the global ([design/temporal.md](design/temporal.md)). `Float16Array`
 was the last ES2025 straggler and is a row in `Prim` rather than a type.
 
-What the language half still refuses, each by name: `await using`, `using` at
+What the language half still refuses, each by name. `await using`, `using` at
 the top level of a module and `for (using x of xs)`, each saying what to write
-instead; `DisposableStack` and `AsyncDisposableStack`, declared and not built;
-`next(v)` into a generator and `return v` out of one; the `JSON.parse`
-reviver; `Symbol` as a value, `Proxy`, `eval` and `new.target`, by decision
-([design/types.md](design/types.md), [design/classes.md](design/classes.md));
-`WeakRef` and `FinalizationRegistry`, which ask about collection itself. The
+instead. `DisposableStack` and `AsyncDisposableStack`, declared and not built.
+`next(v)` into a generator and `return v` out of one. The `JSON.parse` reviver.
+`Symbol` as a value, `Proxy`, `eval` and `new.target`, by decision
+([design/types.md](design/types.md), [design/classes.md](design/classes.md)).
+And `WeakRef` and `FinalizationRegistry`, which ask about collection itself. The
 `no-type` rows are almost all `Symbol.prototype` and the well-known symbols
 read off a prototype, since every property key here is a string.
 
@@ -186,24 +186,31 @@ answers.
 
 What a command-line program and an API server are written against is built
 in full rather than in the pieces a first example needed, and each surface has
-a design document: `node:os`, `node:path`, `process` and the synchronous half of
-`node:fs` with node's own error table ([design/io.md](design/io.md));
-`fs/promises`, sockets as `net/promises`, the HTTP server, the request body and
-the Streams Standard (the same); `node:net`, `node:dgram` and `node:dns` on
-their event surfaces, `http.createServer` as an adapter, `fetch` and
-`http.request` over one client, WebSockets in the `ws` package's shape,
-server-sent events, `EventTarget` ([design/network.md](design/network.md),
-[design/http.md](design/http.md)); `node:crypto`, Web Crypto, `node:tls`,
-`node:https`, `node:http2` and `node:zlib` over BoringSSL, nghttp2 and zlib-ng
-([design/crypto.md](design/crypto.md)); `node:sqlite` with SQL checked while
-compiling ([design/sqlite.md](design/sqlite.md)); `node:ffi`
-([design/ffi.md](design/ffi.md)); Node-API addons linked while compiling
-([design/napi.md](design/napi.md)); `node:worker_threads` as pthreads
-([design/threads.md](design/threads.md)); `node:test` and `node:assert` with
-`tsllvm test` ([design/test-runner.md](design/test-runner.md)); `node:readline`,
-`node:querystring`, `node:string_decoder`, `node:async_hooks`,
-`node:diagnostics_channel`, `node:perf_hooks`, `node:tty`, `node:module`,
-`node:timers/promises`, `node:stream/consumers` and `node:stream/promises`.
+a design document.
+
+- `node:os`, `node:path`, `process` and the synchronous half of `node:fs` with
+  node's own error table, plus `fs/promises`, sockets as `net/promises`, the
+  HTTP server, the request body and the Streams Standard
+  ([design/io.md](design/io.md)).
+- `node:net`, `node:dgram` and `node:dns` on their event surfaces,
+  `http.createServer` as an adapter, `fetch` and `http.request` over one
+  client, WebSockets in the `ws` package's shape, server-sent events and
+  `EventTarget` ([design/network.md](design/network.md),
+  [design/http.md](design/http.md)).
+- `node:crypto`, Web Crypto, `node:tls`, `node:https`, `node:http2` and
+  `node:zlib` over BoringSSL, nghttp2 and zlib-ng
+  ([design/crypto.md](design/crypto.md)).
+- `node:sqlite` with SQL checked while compiling
+  ([design/sqlite.md](design/sqlite.md)), `node:ffi`
+  ([design/ffi.md](design/ffi.md)), and Node-API addons linked while compiling
+  ([design/napi.md](design/napi.md)).
+- `node:worker_threads` as pthreads ([design/threads.md](design/threads.md)),
+  and `node:test` and `node:assert` with `tsllvm test`
+  ([design/test-runner.md](design/test-runner.md)).
+- `node:readline`, `node:querystring`, `node:string_decoder`,
+  `node:async_hooks`, `node:diagnostics_channel`, `node:perf_hooks`,
+  `node:tty`, `node:module`, `node:timers/promises`, `node:stream/consumers`
+  and `node:stream/promises`.
 
 Modules with no table at all, which the ledger reports as `no-module`:
 `node:vm`, `node:v8`, `node:inspector`, `node:repl`, `node:cluster`,
@@ -218,12 +225,12 @@ The two rows that shape most of what is left are a general `EventEmitter` and
 node's own stream classes. `new EventEmitter()` is declared and not built,
 because every emitter here has a closed set of names whose listener signatures
 are resolved at compile time from `crates/tsllvm/src/api/event.rs`, and a user
-class extending one has an open set with no signature for any of them; the
+class extending one has an open set with no signature for any of them. The
 shape that would work is declaring the events in the type, as `@types/node` has
 since node 20. `stream.Readable` and `Writable` have their event surfaces built
-as adapters over the web streams, `Readable.from` and the `toWeb` pair are
-built, and `new Readable()`, `Transform` and `Duplex` are not, because the shape
-a program writes (`cb(null, value)` beside `this.push(value); cb()`) has no
+as adapters over the web streams, and `Readable.from` and the `toWeb` pair are
+built. `new Readable()`, `Transform` and `Duplex` are not, because the shape a
+program writes (`cb(null, value)` beside `this.push(value); cb()`) has no
 single lowering yet. Express and Fastify stop on exactly those two after the
 six modules they wanted were built ([design/http.md](design/http.md)).
 
@@ -249,10 +256,10 @@ its document was written is dropped and one listed twice is listed once.
 Each is a compile error naming itself today.
 
 1. **The type system's frontier**, which is what stops Hono's own source and
-   most of zod: a generic interface of call signatures, structural identity for
+   most of zod. A generic interface of call signatures, structural identity for
    interned generic instantiations, `return p` in an `async` function and a
    `then` callback answering a promise, the third parameter of an array
-   callback, a global function read as a value, indexing a union of arrays
+   callback, a global function read as a value, and indexing a union of arrays
    whose element types differ ([design/types.md](design/types.md)).
 2. **A general `EventEmitter` over a declared event list, and node's stream
    classes** as constructible `Readable`, `Writable`, `Transform` and `Duplex`
@@ -296,11 +303,11 @@ Each is a compile error naming itself today.
     colour quantisation and bracketed paste in the terminal, the compute
     shaders and a Wayland backend in `tsllvm:gfx`.
 
-Refused by decision, and not on the list: an open object model (prototype
-writes to builtins, `Object.setPrototypeOf`, `Proxy`), costed at 7.6x on every
-method call; `any` on a value; `symbol`; `mock` in `node:test`; brotli and zstd;
-relaxed SIMD and a wasm module whose bytes arrive at run time;
-`AbortSignal.timeout`; the `iso8601` calendar under `Intl`; a bundled trust
-store or time zone database. Each is a sentence in the compiler naming what to
+Refused by decision, and not on the list. An open object model, meaning
+prototype writes to builtins, `Object.setPrototypeOf` and `Proxy`, costed at
+7.6x on every method call. `any` on a value, and `symbol`. `mock` in
+`node:test`. Brotli and zstd. Relaxed SIMD, and a wasm module whose bytes
+arrive at run time. `AbortSignal.timeout`. The `iso8601` calendar under `Intl`.
+And a bundled trust store or time zone database. Each is a sentence in the compiler naming what to
 write instead, and [design/contract.md](design/contract.md) names the
 divergences kept beside them.

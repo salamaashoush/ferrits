@@ -6,11 +6,11 @@ size of that live set, and resuming is an ordinary call, so a task owns no
 stack and a dropped one releases what it was holding. `function*` and
 `async function*` are the same machinery driven by `next()` instead of by the
 scheduler. Everything on one thread runs on one event loop whose ordering
-rules were read off node rather than out of its documentation, and the numbers
-that hold it are `benchmarks/micro/`'s: a million awaits of a resolved promise
-in 14 ms against bun's 20 and node's 35, a task started and awaited in 4
-against 8 and 20, and `tests/leaks/` flat at a few hundred bytes whether a
-case runs fifty thousand turns or a hundred thousand. Threads are the other
+rules were read off node rather than out of its documentation. The numbers that
+hold it are `benchmarks/micro/`'s: a million awaits of a resolved promise in 14
+ms against bun's 20 and node's 35, and a task started and awaited in 4 against
+8 and 20. `tests/leaks/` stays flat at a few hundred bytes whether a case runs
+fifty thousand turns or a hundred thousand. Threads are the other
 half of this area and have their own document, [threads.md](threads.md).
 
 ## A body split at its suspension points
@@ -152,11 +152,11 @@ The poller, the threadpool and what each phase does with a descriptor are
 
 `AbortController` and `AbortSignal` are the surface, exactly standard, so
 `tests/conformance/cancellation.ts` matches node, bun and `tsc --strict`.
-`AbortSignal.abort` and `AbortSignal.any` are built; `any` is a list of
-sources each holding the other end, so a source cannot be freed while
-something derived from it is alive and there is no cycle, and its order is the
-standard's: an abort algorithm runs before a signal's own `abort` event and a
-dependent signal is aborted after it, which the first shape got backwards.
+`AbortSignal.abort` and `AbortSignal.any` are built. `any` is a list of
+sources each holding the other end, so a source cannot be freed while something
+derived from it is alive and there is no cycle. Its order is the standard's: an
+abort algorithm runs before a signal's own `abort` event and a dependent signal
+is aborted after it, which the first shape got backwards.
 Two decisions are deliberate. `abort()` requires its reason, because node's
 default `DOMException` reads "This operation was aborted" and bun's "The
 operation was aborted." and no third string agrees with both.
@@ -168,12 +168,11 @@ and cancellation is cooperative, observed at suspension points. It is observed
 in `ts_await_value`, the take block's terminator that already throws for a
 rejected promise, rather than in `ts_task_park`, which is a plain call with no
 unwind edge: raising there would walk past the frame's cleanups into the event
-loop. The bookkeeping is what costs, not the check (a million spawn-and-await
-pairs is 14 ms without the task tree and 16 with), so the tree is armed
-statically by the emitter call that hands over the `CancellationError` layout,
-exactly where the program can reach cancellation at all; arming it on the
-first `new AbortController()` would have left every earlier task outside the
-tree. Children are a tree rather than a list, a flat list being a scan per
+loop. The bookkeeping is what costs, not the check: a million spawn-and-await pairs
+is 14 ms without the task tree and 16 with. So the tree is armed statically by
+the emitter call that hands over the `CancellationError` layout, exactly where
+the program can reach cancellation at all. Arming it on the first `new
+AbortController()` would have left every earlier task outside the tree. Children are a tree rather than a list, a flat list being a scan per
 cancellation. `throwIfAborted()` does what it does everywhere and additionally
 says the signal governs the running task, so from that call on the
 cancellation is observed at every suspension point;

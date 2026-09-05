@@ -1,12 +1,12 @@
 # The Web platform surface
 
 The globals a browser and node share are built here as globals, over the same
-mechanisms the rest of the runtime uses: `URL` over ada, the Encoding Standard's
-decoder, the Streams Standard on the poller, `fetch` on the HTTP client,
-`crypto.subtle` on BoringSSL, `structuredClone` as the emitted copy a
-`postMessage` uses, `EventTarget` on the listener lists every emitter shares,
-`CompressionStream` on zlib-ng, `WebSocket` and `EventSource` on the socket
-layer. Each mechanism has its own document; this one is about the surface as a
+mechanisms the rest of the runtime uses. `URL` over ada, the Encoding
+Standard's decoder, the Streams Standard on the poller, and `fetch` on the HTTP
+client. `crypto.subtle` on BoringSSL, `structuredClone` as the emitted copy a
+`postMessage` uses, and `EventTarget` on the listener lists every emitter
+shares. `CompressionStream` on zlib-ng, and `WebSocket` and `EventSource` on
+the socket layer. Each mechanism has its own document; this one is about the surface as a
 surface, the decisions that are the web platform's rather than one mechanism's,
 and where the row-by-row inventory lives, which is the generated ledger in
 [../roadmap.md](../roadmap.md) rather than a list typed here.
@@ -68,7 +68,7 @@ traverses, the first being an array.
 **`join` writes what each element converts to**, through the conversion
 `String(x)` goes through, so an array of objects is `[object Object]`, a nested
 array is its own elements joined, and a class is whatever `toString` it
-declares answers; a type with no string form is named where it is written
+declares answers. A type with no string form is named where it is written
 rather than printed as `[object]`, and `Date` and `Map` are what that reaches.
 The loop is emitted at the call because what an element converts to is a
 compile-time question all the way down, and a second runtime kind to switch on
@@ -129,7 +129,7 @@ Binding `t.writable` to a local, binding the writer, declaring the handler's
 parameter, or writing `try`/`catch` instead are each clean, so it is the
 temporary in the chain and not the transform. And LeakSanitizer reports a
 module-level object's array where a cycle collection has run in the same
-program; it is not a leak, the object being still reachable and `--stats
-live=` flat, but it means `just sanitize` fails on such a program, so every
-fixture puts a cyclic group inside a function, which is also the only way a
-group is ever released.
+program. It is not a leak, the object being still reachable and `--stats live=`
+flat, but it means `just sanitize` fails on such a program. So every fixture
+puts a cyclic group inside a function, which is also the only way a group is
+ever released.

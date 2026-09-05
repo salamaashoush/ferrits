@@ -63,13 +63,13 @@ large. One array, no simplex, exact in cells.
 renderer's own advance all come from `tb_cluster_next`. A wrapper that measured
 in TypeScript would put every wide glyph in the layout off by one, on the lines
 that have one. The vendored copy carries two patches, both marked in the
-source: `tb_init` answered `TB_ERR_UNSUPPORTED_TERM` for any `TERM` its six
+source. `tb_init` answered `TB_ERR_UNSUPPORTED_TERM` for any `TERM` its six
 built-in tables and the system terminfo could not resolve, so `foot-extra` and
-an unset `TERM` each stopped a program before it drew; and `tb_print_ex` walked
+an unset `TERM` each stopped a program before it drew. And `tb_print_ex` walked
 codepoints rather than grapheme clusters, drawing `U+26A0 U+FE0F` at width 1, a
-ZWJ family at 6 and a skin tone at 4 against the 2 that kitty, foot, wezterm
+ZWJ family at 6 and a skin tone at 4, against the 2 that kitty, foot, wezterm
 and ghostty render. `TB_OPT_ATTR_W` and `TB_OPT_EGC` are forced in the vendored
-header itself, through upstream's own `TB_LIB_OPTS` block: they used to be the
+header itself, through upstream's own `TB_LIB_OPTS` block. They used to be the
 caller's, and a translation unit that set them differently from the one holding
 the implementation agreed with it about no structure at all, `uintattr_t` and
 two fields of every `struct tb_cell` changing width with the first.
@@ -91,9 +91,9 @@ program that wants ctrl-w for something else does not call `onKey` and calls
 `deleteWordLeft()` from its own keys. `Focus.handle(e)` moves focus on tab and
 is one optional line, because `focus.next()` and `focus.set(id)` are public.
 That is ratatui's side of the trade, the program owning the loop, with the
-tedious part written down rather than left out; the defaults exist so a form
-is not two hundred lines of key comparison before it does anything, and they
-are defaults rather than rules because a terminal program's key map is the one
+tedious part written down rather than left out. The defaults exist so a form is
+not two hundred lines of key comparison before it does anything, and they are
+defaults rather than rules because a terminal program's key map is the one
 thing its author always has an opinion about.
 
 Navigation matches `e.name` and reads the modifiers beside it; a chord matches
@@ -159,10 +159,10 @@ lines and characters, SGR through truecolor, OSC titles and cursor reports.
 `tree.ts` is a tree widget whose Nerd Font glyphs measure as one cell, with
 ASCII as the default because a terminal without the font draws a box per icon.
 
-Writing the editor found four compiler bugs, none in the TUI: a closure that
+Writing the editor found four compiler bugs, none in the TUI. A closure that
 named a `const` declared among the statements the escape analysis walked was
-handed a pointer into the frame; a body owning nothing counted still overwrote
-a counted field; `exec` answers `null` and the table said it did not; and an
+handed a pointer into the frame. A body owning nothing counted still overwrote
+a counted field. `exec` answers `null` and the table said it did not. And an
 undo stack needs a depth rather than a flag.
 
 ## What the ceiling is
@@ -173,9 +173,9 @@ when every cell does, 1,600 for a braille field of eighty thousand dots. The
 frame rates a program picks are constants in that program: `examples/tui/monitor.ts`
 draws at thirty because the bytes are what a remote session pays.
 `benchmarks/tui/effects.ts` is TerminalTextEffects' `slide` at the parameters
-`ttfx` published its own number against, 336 frames in 31.2 ms or 10,800 a
-second against the Rust port's 375 frames in 76 ms, writing to a pty where
-theirs writes to `/dev/null`; their engine is general and this is one effect's
+`ttfx` published its own number against: 336 frames in 31.2 ms, or 10,800 a
+second, against the Rust port's 375 frames in 76 ms, writing to a pty where
+theirs writes to `/dev/null`. Their engine is general and this is one effect's
 path, so what the number settles is only that the renderer is not what such a
 port would wait on. The one library bug that mattered was `Canvas.plot`
 building its braille bit table as an array literal inside the method, four

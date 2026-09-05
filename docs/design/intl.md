@@ -49,11 +49,10 @@ serves every LE target.
 
 **A table read out of node** was built, measured and removed. A generator read
 every locale's data back through `formatToParts` and wrote a header that was
-exact for what it covered and cost a day per option group, every rule ICU
-knows having to be rediscovered by a failing differential sweep; it reached
-2.2 MB with currency and compact in it, and it could not do `Collator` or
-`Segmenter` at all, node exposing no way to read collation weights out of
-itself.
+exact for what it covered and cost a day per option group, every rule ICU knows
+having to be rediscovered by a failing differential sweep. It reached 2.2 MB
+with currency and compact in it. And it could not do `Collator` or `Segmenter`
+at all, node exposing no way to read collation weights out of itself.
 
 **The library is vendored**, under `runtime/vendor/icu/` beside BoringSSL,
 raylib and sqlite: 456 translation units from ICU's own `common/sources.txt`
@@ -102,14 +101,14 @@ the call has said what it wants and which are added when it has not.
 
 A written `false` is not the absence of an option. `th` ignores punctuation
 unasked, `da` puts uppercase first, and a `kn` or `kf` keyword on the tag sets
-an attribute too, so `{ numeric: false }` and `{ caseFirst: "false" }` have to
-turn the attribute off rather than leave it where ICU had it; all three travel
-as -1 for absent and 0 or 1 for written (`tristate` in the lowering), and
-folding the absence into `false` changed what `compare` answered. A part is
-named for the style that asked for it: ICU reports the `%` of `{ style:
-"unit", unit: "percent" }` under the same field a percent style writes, node
-calls the first `unit` and the second `percentSign`, and `tsi_number_namer`
-reads the style back off the skeleton.
+an attribute too. So `{ numeric: false }` and `{ caseFirst: "false" }` have to
+turn the attribute off rather than leave it where ICU had it. All three travel
+as -1 for absent and 0 or 1 for written, which is `tristate` in the lowering,
+and folding the absence into `false` changed what `compare` answered. A part is
+named for the style that asked for it. ICU reports the `%` of `{ style: "unit",
+unit: "percent" }` under the same field a percent style writes, and node calls
+the first `unit` and the second `percentSign`. `tsi_number_namer` reads the
+style back off the skeleton.
 
 This is what makes the option bag a compile-time constant, and it is why the
 bag has to be written at the call. `new Intl.NumberFormat(tag, opts)` with
@@ -185,27 +184,27 @@ a tag read at run time              8,293,632          1,601
 ```
 
 A program that reaches no `Intl` carries none of it; the package's own header
-is not in that binary. `--icu` spells the tiers: a locale written at the call
-or bound to a `const` carries that locale and its BCP-47 fallback chain, the
-no-argument form is the host's (a named divergence: a binary built where
-`LANG=de_DE` and run where `LANG=ja_JP` formats as the slice it carries),
-`--icu de,fr,ja` names a set, and `--icu full` carries the world, which is
-what a program reading a locale out of a request header wants.
+is not in that binary. `--icu` spells the tiers. A locale written at the call or bound to a `const`
+carries that locale and its BCP-47 fallback chain. The no-argument form is the
+host's, which is a named divergence: a binary built where `LANG=de_DE` and run
+where `LANG=ja_JP` formats as the slice it carries. `--icu de,fr,ja` names a
+set, and `--icu full` carries the world, which is what a program reading a
+locale out of a request header wants.
 
 The slice is a dependency closure and not a filter, and every edge was found
 by a sweep that formatted differently. A bundle's parent is its name truncated
-at the last `_`, and `root` where there is none; an alias bundle is 96 bytes
+at the last `_`, and `root` where there is none. An alias bundle is 96 bytes
 holding one `%%ALIAS` in a `URES_TABLE16`, and skipping that type left
-`coll/nb.res` unresolved so Norwegian sorted as German and said nothing;
+`coll/nb.res` unresolved, so Norwegian sorted as German and said nothing.
 `%%Parent` is usually pooled, so the pool bundle has to be read to see that
 `en_GB`'s parent is `en_001`, without which every English date lost its month
-names and still formatted; `curr/` is needed by every surface, each ICU
-formatter building a number format inside itself; `rbnf/` writes `ja`'s first
-year of an era as 元年; `nfkc.nrm` is not compiled into the library the way
-NFC and NFD are and the dictionary break iterators normalise before they look
-a word up, so Japanese was one segment rather than four without it;
+names and still formatted. `curr/` is needed by every surface, each ICU
+formatter building a number format inside itself, and `rbnf/` writes `ja`'s
+first year of an era as 元年. `nfkc.nrm` is not compiled into the library the
+way NFC and NFD are, and the dictionary break iterators normalise before they
+look a word up, so Japanese was one segment rather than four without it.
 `timezoneTypes.res` holds every BCP-47 keyword type alias whatever its name
-suggests; and `res_index.res` is the list ICU reads to know which locales it
+suggests, and `res_index.res` is the list ICU reads to know which locales it
 has. The fallback goes up and never down: `de` needs `root` and not `de_DE`,
 and taking every tag the written one is a prefix of kept 245 English currency
 bundles for a program that wrote `en`.

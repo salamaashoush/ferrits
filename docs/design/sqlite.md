@@ -2,17 +2,17 @@
 
 `node:sqlite`, over the amalgamation node itself bundles, and the one place a
 database driver meets this project's argument. The surface is node's and the
-row is not: a `SELECT` whose column list is known before the program runs
+row is not. A `SELECT` whose column list is known before the program runs
 answers a record the compiler laid out, so reading a column is a load at an
-offset, where node walks `sqlite3_column_name` and hashes a key per cell. The
+offset. Node walks `sqlite3_column_name` and hashes a key per cell. The
 second half of the area is what makes the column list known for every
 statement rather than the ones a token walk can read. **Every statement a
 program writes out is prepared by sqlite while the program compiles, against
 the schema the program's own `CREATE TABLE` carries**, by the same sqlite the
 program will link. A wrong table, a wrong column, a syntax error and an
 ambiguous column are compile errors carrying sqlite's own message and the byte
-it points at; every statement that prepares has its column names, `SELECT *`
-and a join included; and a column of a `STRICT` table is read at the type
+it points at. Every statement that prepares has its column names, `SELECT *`
+and a join included. And a column of a `STRICT` table is read at the type
 sqlite guarantees, with no tag and no box.
 
 `runtime/sqlite.c` is the C, `crates/tsllvm/src/api/sqlite.rs` the table,
@@ -102,9 +102,9 @@ them, where node reaches a marshaller that asks each value what it is. Every
 text and blob bind is `SQLITE_TRANSIENT`. Static would hand sqlite a pointer it
 reads until the statement resets, and what is bound is a `TsString` whose count
 belongs to the caller and is released at the end of the statement that bound
-it; nothing here could hold it longer, so the saving is not available, and
-`just rc` and `just sanitize` are the gates that would have found the use after
-free, not `cargo build`.
+it. Nothing here could hold it longer, so the saving is not available. `just
+rc` and `just sanitize` are the gates that would have found the use after free,
+not `cargo build`.
 
 A named parameter is resolved by name and the rest fill what is left. Node
 takes `$a` and `a` for the same parameter, the bare spelling being what a
@@ -165,16 +165,16 @@ jump to zero rather than the no-op it reads as. And `*(void **)&bits` on a
 ## The cell is a union of five, and which of `number` and `bigint` is a run-time question
 
 A column holds node's `SQLOutputValue`, which is `null | number | bigint |
-string | Uint8Array`, and it is a union rather than an `unknown` because two of
-the five are outside the six shapes an `unknown` names: an `INTEGER` too large
-for a double comes back as a `bigint` and a `BLOB` as a `Uint8Array`, and
-neither is something `JSON.parse` could have produced. `ty::sum_slots` gives
+string | Uint8Array`. It is a union rather than an `unknown` because two of the
+five are outside the six shapes an `unknown` names: an `INTEGER` too large for
+a double comes back as a `bigint` and a `BLOB` as a `Uint8Array`, and neither
+is something `JSON.parse` could have produced. `ty::sum_slots` gives
 the five distinct tags and the tag is three bits of the pointer, so narrowing
 one with `typeof` is the same mask and compare every other union here is. What
 a cell holds is the one thing sqlite decides at run time, so that stays a
-switch: `sqlite3_column_type` and then the one reader its answer names, five
-arms emitted at the call, the value going into the union under the tag the
-compiler chose rather than into a box that carries its own type for ever.
+switch. It is `sqlite3_column_type` and then the one reader its answer names,
+five arms emitted at the call. The value goes into the union under the tag the
+compiler chose, rather than into a box that carries its own type for ever.
 
 `setReadBigInts` is a call a program makes after the type is settled, which is
 exactly why the union names both `number` and `bigint`. The flag is read once
@@ -188,10 +188,10 @@ place.
 `SELECT`'s row and an object literal a program wrote with the same fields are
 two layouts rather than one. Without that the second would print `[Object:
 null prototype]` in front of something nothing gave one. The marker is the
-brace and not a prefix, which is what node makes it: `ts_ins_pre` leaves
+brace and not a prefix, which is what node makes it. `ts_ins_pre` leaves
 pending text that is joined with the entry after it, and at the top level of a
-`console.log` there is no entry to join with, so the marker was written for a
-row inside an array and dropped for one on its own until that was fixed.
+`console.log` there is no entry to join with. So the marker was written for a
+row inside an array and dropped for one on its own, until that was fixed.
 
 `run`'s `{ changes, lastInsertRowid }` is an ordinary object, because node's
 `run` answers one where its `get` answers one without a prototype; that is
@@ -221,11 +221,11 @@ the program possibly having let go of the lambda.
 which is what makes a program's answers node's by construction rather than by
 chasing a release's worth of behaviour changes. The define set is node's own,
 read off `PRAGMA compile_options` through `node:sqlite` rather than copied from
-anyone's build file, with two departures. `SQLITE_THREADSAFE=2` where node has
-1: a connection here belongs to one thread by construction, so the mutex node
-takes on every entry point guards nothing, and taking it out is 47 ns a row to
-27 on `select all`; not 0, which is another 8% on insert and leaves sqlite's own
-statics unguarded the moment a helper runs on the pool. And
+anyone's build file, with two departures. `SQLITE_THREADSAFE=2` where node has 1. A connection here belongs to one thread
+by construction, so the mutex node takes on every entry point guards nothing,
+and taking it out is 47 ns a row to 27 on `select all`. Not 0, which is another
+8% on insert and leaves sqlite's own statics unguarded the moment a helper runs
+on the pool. And
 `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`, which node lacks and which is a surface
 exceeding node's rather than a divergence; no example may use it. The speed
 half the tuning lists recommend was measured and moves nothing at either
@@ -235,8 +235,8 @@ amalgamation costs the runtime archive and the compiler binary.
 
 A define that changes a vendored header has to reach every unit that includes
 it. Half of sqlite's set decides what `sqlite3.h` *declares* rather than what
-`sqlite3.c` compiles: without `SQLITE_ENABLE_SESSION` there is no
-`sqlite3_session` type and `runtime/sqlite.c` does not build, and without
+`sqlite3.c` compiles. Without `SQLITE_ENABLE_SESSION` there is no
+`sqlite3_session` type and `runtime/sqlite.c` does not build. Without
 `SQLITE_ENABLE_COLUMN_METADATA` there is no `sqlite3_column_origin_name`, and
 what the linker reports is that the bitcode archive it fell through to has an
 unrecognised format. So the list is written once, in `sqlite_defines.rs`
@@ -301,11 +301,10 @@ cell everywhere. Nothing here is required of a program, and every example in
 the tree with no `CREATE TABLE` compiles unchanged.
 
 **What is applied out of an `exec` is `CREATE` and `ALTER`, in dependency
-order, and nothing else.** `DROP` is deliberately not applied: doing so in
-graph order would make `create, prepare, drop` report a table the program has,
-and skipping it makes the schema the union of everything created, where a
-table dropped and remade differently is caught by its second `CREATE`
-colliding. An `INSERT` naming a table a later `exec` creates fails to prepare
+order, and nothing else.** `DROP` is deliberately not applied. Doing so in
+graph order would make `create, prepare, drop` report a table the program has.
+Skipping it makes the schema the union of everything created, where a table
+dropped and remade differently is caught by its second `CREATE` colliding. An `INSERT` naming a table a later `exec` creates fails to prepare
 here and is a perfectly good program, so a statement this is not applying is
 not this pass's to judge and the rest of that text is read past. A `CREATE`
 that will not prepare **is** the program's own error and is reported as one,
@@ -469,10 +468,10 @@ than a build failure. `SELECT id, v, s` over a `STRICT` table then emits three
 
 `benchmarks/sqlite/run.sh` has a fourth column, the same statement over a
 `STRICT` table, and both `all` columns walk the table twenty times inside the
-program: one pass over a hundred thousand rows is about five milliseconds and
-`Date.now()` ticks in whole ones, so at a hundred thousand rows its tick is ten
-nanoseconds a row and the two columns used to differ by less than the
-quantisation. Nine runs, ns per row, this machine:
+program. One pass over a hundred thousand rows is about five milliseconds and
+`Date.now()` ticks in whole ones. At a hundred thousand rows its tick is
+therefore ten nanoseconds a row, and the two columns used to differ by less
+than the quantisation. Nine runs, ns per row, this machine:
 
 ```
 engine       select all   strict all

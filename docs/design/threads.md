@@ -1,10 +1,10 @@
 # Workers, ports and tsllvm:parallel
 
 There is more than one thread, and the decision was made knowing what it
-commits to: a worker is a `pthread` running an entry point this binary already
-has rather than an isolate, the bump arena and the event loop are per thread,
-what may cross a thread is a question the type answers before any body is
-typed, and the reference count encoding's negative half is the shared count.
+commits to. A worker is a `pthread` running an entry point this binary already
+has rather than an isolate. The bump arena and the event loop are per thread.
+What may cross a thread is a question the type answers before any body is
+typed. And the reference count encoding's negative half is the shared count.
 Two surfaces sit on that. `node:worker_threads` is node's, with a message
 protocol between threads; `tsllvm:parallel` is this project's own, where the
 callback is lifted into a thread entry point while the program compiles, so
@@ -40,9 +40,9 @@ share the machine and the wall clock cannot see a 2% change on a loaded box.
 
 **A thread that ends hands its arena to the next.** A chunk can never go back
 to the OS, since a block moved across a port is freed by the thread that
-received it and a block this thread allocated may still be alive elsewhere, so
-reuse bounds what workers cost at the peak number alive at once rather than the
-number ever started.
+received it and a block this thread allocated may still be alive elsewhere.
+Reuse therefore bounds what workers cost at the peak number alive at once,
+rather than at the number ever started.
 
 **A worker body is `is_worker`, not `is_entry`.** `is_entry` carries `main`'s
 signature and prologue (`argc`, an `i32` result, the wasm instantiations, the
@@ -122,15 +122,15 @@ transfer list is a move expressed through the memo: a buffer named in
 `postMessage(value, [buf])` is filed under itself before the walk starts, and
 the sender is left with the detached buffer a transfer always leaves.
 
-What crosses, each by the copy or the share its shape asks for: records,
-tuples and arrays of those; typed arrays and `ArrayBuffer` as a `memcpy`, and a
+What crosses, each by the copy or the share its shape asks for. Records,
+tuples and arrays of those. Typed arrays and `ArrayBuffer` as a `memcpy`, and a
 view over a buffer by cloning the buffer and viewing the copy at the source's
-offset, so two views over one buffer arrive over one; `Map`, `Set` and `Record`
-key by key, a table keyed by numbers or strings as a `memcpy` of entries and
-index since both hash by value; `Date` as its instant; `RegExp` as source and
-flags with `lastIndex` at zero; `Blob` with its parts copied one for one;
-`Error` as `message` and `name`; a `SharedArrayBuffer` shared, its bytes being
-what both threads are meant to read. A class instance is copied into its class,
+offset, so two views over one buffer arrive over one. `Map`, `Set` and `Record`
+key by key, with a table keyed by numbers or strings as a `memcpy` of entries
+and index, since both hash by value. `Date` as its instant, `RegExp` as source
+and flags with `lastIndex` at zero, `Blob` with its parts copied one for one,
+and `Error` as `message` and `name`. And a `SharedArrayBuffer` shared, its
+bytes being what both threads are meant to read. A class instance is copied into its class,
 which is the one divergence: node's clone drops the prototype so `instanceof`
 answers false at the far end, and here the layout is known and a method is
 resolved from the static type, so a copy of the fields is a whole instance.

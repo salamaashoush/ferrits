@@ -82,9 +82,9 @@ different answers because the calendar walk starts where it is told to: from
 29 February 2020 to 28 February 2021 is eleven months and thirty days one way
 and a year less a day the other, and the specification computes `until` and
 negates it. Whether a month too many has been counted is asked of the
-unconstrained landing, which is `ISODateSurpasses`: a year from 29 February
+unconstrained landing, which is `ISODateSurpasses`. A year from 29 February
 lands on an unconstrained 29 February the calendar has not got, which is past
-28 February, so node answers eleven months and thirty days, and asking the
+28 February, so node answers eleven months and thirty days. Asking the
 constrained date answers a year, which is wrong and looks right. A string
 always rejects and a property bag constrains: `overflow` is about the bag, node
 constraining `{ month: 13 }` to December and refusing `"2026-13-01"`, with the

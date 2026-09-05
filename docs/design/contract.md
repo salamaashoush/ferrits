@@ -41,37 +41,38 @@ not there, and what is left is countable.
 
 `crates/gate/` is one Rust runner behind `cargo gate`, and every check the
 project holds itself to is a group in it. `just check` is the inner loop, every
-group with programs built at the default `-O1`, under a minute warm; `just
+group with programs built at the default `-O1`, under a minute warm. `just
 ready` is the same with every program built `--release`, which is what ships,
 plus the container gate, and is what a commit needs. Every answer is cached by
 the hash of everything it depends on, so a second run against the same
 compiler is seconds and a compiler change recomputes only the programs whose
-binary changed. `crates/gate/README.md` is the design, and `just --list` the
-groups: `conformance` and `tsc`, `types` (each type-system construct against
-tsc, and what is still refused), `rc` (every program agrees with itself under
-`--rc-check`), `leaks` (live bytes at exit flat in the turn count), `ir` (the
-module through the LLVM verifier at three levels), `reproducible` (the same
-source compiled twice is the same module and the same binary), `testrunner`,
-`runtime`, `sanitize`, `tsan`, `tui`, `verify` (every benchmark byte-identical
-to node), `pg`, `gfx`, `values`, `napi`, `abi`, `clippy`, `unit` and `linux`.
+binary changed. `crates/gate/README.md` is the design, and `just --list` the groups.
+`conformance` and `tsc`. `types`, each type-system construct against tsc, and
+what is still refused. `rc`, every program agreeing with itself under
+`--rc-check`. `leaks`, live bytes at exit flat in the turn count. `ir`, the
+module through the LLVM verifier at three levels. `reproducible`, the same
+source compiled twice being the same module and the same binary. Then
+`testrunner`, `runtime`, `sanitize`, `tsan`, `tui`, `verify` (every benchmark
+byte-identical to node), `pg`, `gfx`, `values`, `napi`, `abi`, `clippy`, `unit`
+and `linux`.
 
 A fixture under `tests/<group>/` says what it needs in `// name: value` lines,
 and the names are a closed set, so a misspelling fails the file rather than
-holding it to nothing: `stdin`, `exits`, `engines-only` (this compiler declines
-it and node runs it), `not-in-conformance` (no engine can be compared against),
-`engine-lacks: node X` (node has not shipped the member), `tsc-diverges: TS2345`
-(tsc reports this and the code must still fire, so a declaration cannot rot
-into a suppression), `tsllvm-refuses: <message>` (declined, with the message
-pinned), `tsc-rejects: TS2322` (tsc refuses it and this compiler must too),
-`output-diverges` and `irreconcilable`. Where node cannot run a program, a
+holding it to nothing. They are `stdin`, `exits`, `engines-only` (this compiler
+declines it and node runs it), `not-in-conformance` (no engine can be compared
+against), and `engine-lacks: node X` (node has not shipped the member). Then
+`tsc-diverges: TS2345`, where tsc reports this and the code must still fire, so
+a declaration cannot rot into a suppression; `tsllvm-refuses: <message>`,
+declined with the message pinned; `tsc-rejects: TS2322`, which tsc refuses and
+this compiler must too; and `output-diverges` and `irreconcilable`. Where node cannot run a program, a
 `.reference.ts` beside it is the same program in plain TypeScript with the
 construct written out by hand, and the gate runs this compiler on one and node
 on the other. The `tsc` half is real only where `@types/node` resolves, which
 `bun install` provides and the gate checks before it counts anything.
 
 The standard-library and node-module surfaces are held by a ledger rather than
-a claim: `just ledger` probes every member node and bun have by compiling a
-program that reaches it and reads the compiler's answer, in the six verdicts
+a claim. `just ledger` probes every member node and bun have by compiling a
+program that reaches it and reads the compiler's answer. The six verdicts are
 `built`, `declared` (the table names it and has not built it), `undeclared`
 (refused with no line behind it), `no-type`, `no-module` and `unclear`. Every
 verdict but the first is a compile error naming the member, so the contract
@@ -85,12 +86,12 @@ the counts.
 Every method, static, global and node module is one line in
 `crates/tsllvm/src/api/`, carrying its signature and how it lowers, and the
 checker and the builder both read it, so the two cannot disagree about arity.
-Four lowerings: `Rt` calls a runtime helper, naming its arguments by position;
-`Intrinsic` is an LLVM intrinsic over doubles; `Custom` names the function
-under `crates/tsllvm/src/build/lower/` that lowers a member whose lowering is
-control flow; and `Todo` is declared and not built, with `Refused(reason)`
-beside it for a member declared and not going to be built, whose sentence is
-what a program is told. `just abi` holds the table against the runtime's C
+There are four lowerings. `Rt` calls a runtime helper, naming its arguments by
+position. `Intrinsic` is an LLVM intrinsic over doubles. `Custom` names the
+function under `crates/tsllvm/src/build/lower/` that lowers a member whose
+lowering is control flow. And `Todo` is declared and not built, with
+`Refused(reason)` beside it for a member declared and not going to be built,
+whose sentence is what a program is told. `just abi` holds the table against the runtime's C
 surface in-process: a helper a member names must exist and take the number of
 arguments the member passes it. `CLAUDE.md` is the how-to for adding a member,
 a surface, a `tsllvm:` module or a library under `lib/`.

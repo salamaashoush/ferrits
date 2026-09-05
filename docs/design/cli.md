@@ -79,11 +79,11 @@ Every command but `clean` takes the same four groups, resolved once into
 for shipping, `-O3` with the runtime inlined across the link. `-O0` to `-O3`
 and `-Os` set the level outright and win over `--release` whichever side of it
 they are written on, so `--release -O2` means what it says. `--lto` is how the
-runtime is linked: `fat` is one optimiser pass over the program and the runtime
-as one module and is what `--release` means; `thin` optimises each module apart
-and caches the result, so a second build links in a tenth of the time, at up to
-19% more instructions on method-call-heavy code; `off` links the runtime's
-objects as they are and is the default without `--release`. `--linker` is what
+runtime is linked. `fat` is one optimiser pass over the program and the runtime
+as one module, and is what `--release` means. `thin` optimises each module
+apart and caches the result, so a second build links in a tenth of the time, at
+up to 19% more instructions on method-call-heavy code. `off` links the
+runtime's objects as they are and is the default without `--release`. `--linker` is what
 `-fuse-ld` is handed, `lld`, `gold`, `bfd`, `mold` or a path. `--cflag` adds a
 flag for every C and C++ unit and the program's own object, `--ldflag` one for
 the link line, each after this compiler's own and each repeatable. `--fast-math`
@@ -211,9 +211,9 @@ a schema is written in a dialect: a `CREATE TABLE` in sqlite's fed to
 postgres's parser is a compile error about a program that runs, which is the
 one failure that area takes the most care to avoid. Each takes a path, or a
 list of them in the order they are applied. A path that names a directory is
-every `.sql` file directly in it, in name order and every one of them, which
-is stated rather than guessed because it is the one place here that reads a
-convention rather than a path: a `down` migration beside its `up` is a file
+every `.sql` file directly in it, in name order and every one of them. That is
+stated rather than guessed because it is the one place here that reads a
+convention rather than a path. A `down` migration beside its `up` is a file
 this will apply, so a project with reversible migrations names the `up`
 directory or writes the list out. It does not recurse, because a directory of
 directories is a layout this would be guessing at. Naming a schema makes it

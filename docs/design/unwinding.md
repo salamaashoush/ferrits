@@ -46,18 +46,17 @@ and exits 1.
 The thrown value never lives in the header. It travels in two thread-locals,
 `tsi_exc` and `tsi_exc_ops`, the value and the element operations that count
 it, set before the search begins and read back by whichever handler wins. An
-exception carries no tag: an `unknown` is a word the compiler lays out and the
-runtime only borrows one, so `ts_exc_unknown_of` builds the tagged value at
-the `catch` from the operations, which know which of the six shapes the value
-is. Building it there rather than at the `throw` means a throw nobody catches
+exception carries no tag. An `unknown` is a word the compiler lays out and the
+runtime only borrows one, so `ts_exc_unknown_of` builds the tagged value at the
+`catch` from the operations, which know which of the six shapes the value is. Building it there rather than at the `throw` means a throw nobody catches
 pays nothing and the runtime's own raises need no boxing at every site. The
 operations travel at all because a rejected promise hands the same value to
 every `await` of it and each one takes ownership. `catch (e)` gives the
-reference `ts_throw` handed over to a local, and the release pass drops it
-when the local dies; `catch { }` binds nothing, so `ts_discard_exc` drops it
-instead, without which every caught exception leaked the value it carried,
-128 bytes a throw and invisible to `--rc-check` because no count went wrong,
-only one that never came back down.
+reference `ts_throw` handed over to a local, and the release pass drops it when
+the local dies. `catch { }` binds nothing, so `ts_discard_exc` drops it
+instead. Without that, every caught exception leaked the value it carried, 128
+bytes a throw, and invisible to `--rc-check` because no count went wrong, only
+one that never came back down.
 
 The two thread-locals are per thread because `tsllvm:parallel` makes two
 threads raising at once ordinary rather than exotic: a body that throws throws
@@ -107,20 +106,20 @@ used to strand both, 192 bytes a throw without bound, and
 `tests/leaks/throw_across_frames.ts` is the shape.
 
 `rc::insert` then places drops. `insert_edge_drops` runs before
-`place_after_call`, and the order is load-bearing: the second interposes
-blocks, the first measures liveness over the graph as it was, and the other
-way round hides every edge whose target was just created, so a value live
-across a throwing call is released only on the way back. Where an edge has
+`place_after_call`, and the order is load-bearing. The second interposes
+blocks and the first measures liveness over the graph as it was. The other way
+round hides every edge whose target was just created, so a value live across a
+throwing call is released only on the way back. Where an edge has
 something to drop, the pass interposes a block of its own and that block
 becomes the edge's target; an edge still pointing straight at the fallback pad
 released nothing. `rc::finish_unwind_edges` (`crates/tsllvm/src/rc.rs`) reads
-that back: it deletes every bare edge into a fallback pad that is neither a
-handler nor holds a drop, fuses a call with no edge left back into its block so
-it stops being a terminator, empties every block nothing reaches any more so a
-stranded `Resume` does not ask for a landing pad value the function no longer
-has, and gives a pad its own way in wherever an ordinary branch also reaches
-it, because LLVM requires that a `landingpad` block be entered only by
-unwinding. `crates/tsllvm/src/verify.rs` checks that last invariant after the
+that back. It deletes every bare edge into a fallback pad that is neither a
+handler nor holds a drop, and fuses a call with no edge left back into its
+block so it stops being a terminator. It empties every block nothing reaches
+any more, so a stranded `Resume` does not ask for a landing pad value the
+function no longer has. And it gives a pad its own way in wherever an ordinary
+branch also reaches it, because LLVM requires that a `landingpad` block be
+entered only by unwinding. `crates/tsllvm/src/verify.rs` checks that last invariant after the
 pass. The result is that a function with nothing to lose emits exactly the IR
 it emitted before unwinding existed, keeps `nounwind`, and keeps the
 optimisation that comes with it. Pads are numbered in `BTreeSet` order because
@@ -176,10 +175,10 @@ statement and can throw there, so the entry body inherits the seed.
 
 The attribute sets say the rest. `#0 = { nounwind mustprogress }` is every
 function nothing can leave. `#1 = { mustprogress uwtable }` is a function an
-exception can leave, whether or not it has a pad of its own, and `uwtable` is
-not optional: without it LLVM emits no unwind information for the function at
-all, and a table-driven unwinder walking a frame it has no table for finds
-nothing and reports the throw as uncaught. A function with a pad adds
+exception can leave, whether or not it has a pad of its own. `uwtable` is not
+optional: without it LLVM emits no unwind information for the function at all,
+and a table-driven unwinder walking a frame it has no table for finds nothing
+and reports the throw as uncaught. A function with a pad adds
 `personality ptr @tsi_personality`. Across every example at the time the
 personality was replaced, the claim was already accurate enough that it cost
 nothing to make honest:
@@ -247,8 +246,8 @@ builds four variants of the same three-frame program in LLVM IR, one frame
 with a cleanup and two with catch-alls where the inner handler raises again,
 and runs each. It hardcoded `-lc++abi`, which is where `__gxx_personality_v0`
 lives on macOS and which nobody installs on Linux, so the probe that decided
-the catch pad had not run since the Linux port and exited 1 every time; it
-picks the library by platform now and carries a fourth variant, `ours`, which
+the catch pad had not run since the Linux port and exited 1 every time. It
+picks the library by platform now, and carries a fourth variant, `ours`, which
 is the same pad under `tsi_personality`, compiled from `runtime/personality.c`
 so a change there is measured here. All four run:
 
@@ -419,10 +418,10 @@ is the contract rather than luck: a catch-all never matches a type, so a
 foreign exception is taken exactly as one of ours is. What does change is
 narrower and worth naming. A C++ exception thrown by `ada` and caught by a
 `try` in TypeScript is caught, and its destructor chain is not run, because
-this personality enters a catch pad without `__cxa_begin_catch`; that was
-already true under the C++ personality for the same reason, it is what
-`nested_foreign_catch.sh` chose deliberately, and nothing in `ada`'s C surface
-lets an exception escape into a caller's frame, so no such program exists. A
+this personality enters a catch pad without `__cxa_begin_catch`. That was
+already true under the C++ personality for the same reason, and it is what
+`nested_foreign_catch.sh` chose deliberately. Nothing in `ada`'s C surface lets
+an exception escape into a caller's frame, so no such program exists. A
 forced unwind runs cleanups and is not caught, where `__gxx_personality_v0`
 would do the same.
 
@@ -461,13 +460,13 @@ and `emit.rs` writes a `store` to each thread-local and a `br` instead of the
 `invoke`.
 
 Only a pad that stops the exception qualifies, which is what `pad_catches`
-already answers: a `finally` with nothing catching under it ends in a
-`resume`, and a `resume` needs the `_Unwind_Exception` the raise allocated,
-which a branch never made, so the answer there stays the raise. The pad is
+already answers. A `finally` with nothing catching under it ends in a `resume`,
+and a `resume` needs the `_Unwind_Exception` the raise allocated, which a
+branch never made. The answer there stays the raise. The pad is
 written in two halves for it, because a `landingpad` may be entered only from
-an unwind edge: the pad itself, which takes the unwinder's exception object
-apart and frees the header, and a `.body` label after it that both ways in
-reach, so the releases between the throw and the handler are the same block
+an unwind edge. First the pad itself, which takes the unwinder's exception
+object apart and frees the header. Then a `.body` label after it that both ways
+in reach, so the releases between the throw and the handler are the same block
 either way rather than a copy that could drift.
 
 One more thing was needed for the fold to happen. While `tsi_exc` and
@@ -569,7 +568,7 @@ there is one the search walks straight past.
 
 The `take` block after an `await`, the one that reads the value out once the
 promise has settled, is a `Term::Call` to `ts_await_value` carrying the unwind
-edge the `Term::Await` had, which is how a rejection inside an `async` body
+edge the `Term::Await` had. That is how a rejection inside an `async` body
 reaches the `catch` around it, and how it reaches the checked twin above where
 that `catch` is in the same frame. A module's top level can `await` with no
 coroutine to park, so `ts_await` drives the loop until the promise settles and

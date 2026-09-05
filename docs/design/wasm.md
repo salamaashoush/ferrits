@@ -2,13 +2,13 @@
 
 `import * as m from "./add.wasm"` reads the module and compiles it. The bytes
 are on disk when `tsllvm build` runs, so everything an engine discovers at run
-time is known: the type section says what every export takes and answers,
+time is known. The type section says what every export takes and answers,
 control flow is structured, and the operand stack is balanced. Each function
 becomes an LLVM function, `m.add(1, 2)` is a direct call to a native symbol,
 and nothing of the module survives to run time. That is the same decision
 `crates/tsllvm/src/regex/` made for a pattern written in the source, and it is
 its own mechanism under `crates/tsllvm/src/wasm/` rather than a path through
-the API table: `mod.rs` is the shapes, `parse.rs` the binary format, `emit.rs`
+the API table. `mod.rs` is the shapes, `parse.rs` the binary format, `emit.rs`
 the translation, `simd.rs` the vector proposal, `wasi.rs` what preview 1
 declares, and `text.rs` a printer for a module, which is how a fixture checked
 in as bytes is read.
@@ -17,12 +17,12 @@ in as bytes is read.
 
 Everything here is below what the mid-level representation describes. A wasm
 value is an `i32`, an `i64`, a `float`, a `double` or a `<16 x i8>` in a
-register, and going through the MIR would carry every wasm number as this
+register. Going through the MIR would carry every wasm number as this
 compiler's `number`, an `i64` or a `double`, and pay a truncation on every
 `i32.add`. So `emit.rs` writes LLVM functions directly. The operand stack is a
 compile-time list of SSA names, so `local.get 0; local.get 1; i32.add` is one
-instruction; `block`, `loop` and `if` become labels and slots that `mem2reg`
-turns back into the phi nodes they always were; and the vector proposal is
+instruction. `block`, `loop` and `if` become labels and slots that `mem2reg`
+turns back into the phi nodes they always were. And the vector proposal is
 LLVM's own vectors, one bitcast and one instruction per opcode, so a target
 with the instruction gets the instruction.
 
@@ -69,27 +69,28 @@ stops the build and never runs approximately.
 
 ## What is built
 
-The whole of WebAssembly 2.0: the core instruction set, structured control
-flow, `br_table` and `call_indirect`, sign extension, non-trapping
-float-to-int, multi-value blocks, reference types and the tables
-`call_indirect` goes through, bulk memory (`memory.copy`, `memory.fill`,
+The whole of WebAssembly 2.0. That is the core instruction set, structured
+control flow, `br_table` and `call_indirect`, sign extension, non-trapping
+float-to-int, multi-value blocks, and reference types with the tables
+`call_indirect` goes through. Then bulk memory (`memory.copy`, `memory.fill`,
 `memory.init`, `data.drop` and the table operations beside them), and all 236
-opcodes of the vector proposal. From 3.0: tail calls, so a loop written as
-recursion runs in constant stack; extended constant expressions; multiple
-memories and a 64-bit address space, which are two shapes of one refactor,
-every memory instruction naming its memory and every address being the width
-that memory declared, with a cross-memory `memory.copy` counting at the
-narrower index type; and exception handling as `try_table`, `throw` and
-`throw_ref`.
+opcodes of the vector proposal.
+
+From 3.0: tail calls, so a loop written as recursion runs in constant stack;
+and extended constant expressions. Multiple memories and a 64-bit address
+space, which are two shapes of one refactor, every memory instruction naming
+its memory and every address being the width that memory declared, with a
+cross-memory `memory.copy` counting at the narrower index type. And exception
+handling as `try_table`, `throw` and `throw_ref`.
 
 A `try_table` is a landing pad and a switch on the tag, and what its clause
 list does not name is raised again rather than swallowed, which is what keeps a
 trap uncatchable. The pad is `catch ptr null`, because the personality routine
-has no notion of a wasm tag and must select the frame for every exception, and
-the pass path raises the exception again through `ts_wasm_resume` rather than
-`resume`, since a `resume` from there left the two phases of the unwind
-disagreeing about which frame handles it and a `catch_all` took a trap it had
-decided not to. Whether the unwinder carries a wasm exception is asked of the
+has no notion of a wasm tag and must select the frame for every exception. The
+pass path raises the exception again through `ts_wasm_resume` rather than
+`resume`: a `resume` from there left the two phases of the unwind disagreeing
+about which frame handles it, and a `catch_all` took a trap it had decided not
+to. Whether the unwinder carries a wasm exception is asked of the
 counting pair the throw site handed over, `tsi_exc_ops == &ts_elem_wasm_exn`,
 because a kind word at an offset reads an `Error`'s own first field. An
 `exnref` has no destructor, wasm never releasing one, so the frame that caught
@@ -146,14 +147,14 @@ byte.
   program is compiled and no code to call. An interpreter is two thousand lines
   and slow by construction, and vendoring one is a positioning decision the
   first paragraph of `README.md` has already made.
-- **The smaller ones**: an imported memory, table or global, a module's own
-  being built; `table.init`, since an element segment is laid out at compile
-  time and that is why a table costs nothing to instantiate; a table of more
-  than 2^20 entries and a 64-bit table, a table being three arrays in the
-  module's own storage; an export answering more than one value, which would
-  want a `Ty::Tuple` and a rule for the order; a `v128` or a reference crossing
-  into TypeScript in either direction; a tag carrying a `v128` or an `exnref`;
-  and WASI preview 2 and the component model, which are an interface type
+- **The smaller ones.** An imported memory, table or global, a module's own
+  being built. `table.init`, since an element segment is laid out at compile
+  time, which is why a table costs nothing to instantiate. A table of more than
+  2^20 entries, and a 64-bit table, a table being three arrays in the module's
+  own storage. An export answering more than one value, which would want a
+  `Ty::Tuple` and a rule for the order. A `v128` or a reference crossing into
+  TypeScript in either direction, and a tag carrying a `v128` or an `exnref`.
+  And WASI preview 2 and the component model, which are an interface type
   system and a canonical ABI wearing the same name.
 
 ## The one divergence

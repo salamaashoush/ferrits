@@ -82,11 +82,11 @@ direction that compiles a layout the annotation does not license, so
 `tests/types/g_constraint_refused.ts` pins the refusal.
 
 `satisfies_bound` is the predicate and is deliberately not assignability. A
-body is monomorphised on the type that arrives, so a bound asks for a shape
-and never for a slot the pointer can be reused in: `string` satisfies
-`{ length: number }` and no `string` may sit in one, `("a" | "b")[]` satisfies
-`string[]` and assigning one would let a plain `string` be written into it,
-and `unknown` asks for nothing at all. What a receiver's members are comes
+body is monomorphised on the type that arrives, so a bound asks for a shape and
+never for a slot the pointer can be reused in. `string` satisfies `{ length:
+number }` and no `string` may sit in one. `("a" | "b")[]` satisfies `string[]`,
+and assigning one would let a plain `string` be written into it. And `unknown`
+asks for nothing at all. What a receiver's members are comes
 from `tc_member_of` rather than from a second copy of the rule that makes
 `length` a member of a `string`, which is the difference between one answer
 and two that drift. [types.md](types.md) has the rest of what that predicate

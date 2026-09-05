@@ -123,8 +123,8 @@ answered that in a frame.
 `Animation`; `assets.ts` carries `Texture`, `Image`, `Canvas`, `Font` and
 `Shader`; `gl.ts` is rlgl's 162 entry points under the same shape. The noun
 comes first (`texture.draw(at)`, `window.width`, `music.playing`) and what
-varies goes in an options bag rather than in five function names; a raygui
-control answers its new value instead of writing through an `int *`; a pair
+varies goes in an options bag rather than in five function names. A raygui
+control answers its new value instead of writing through an `int *`. And a pair
 that must not be split takes what goes between it, so an early `return` cannot
 leave the camera pushed or the render target bound.
 
@@ -174,9 +174,9 @@ appearing would mean the escape analysis had regressed.
 ## Facts about raylib the binding rests on
 
 Each of these was learned by running a program rather than by reading the
-source, which gave a confident wrong answer six times: a regex matched a
-commented-out line, a `bounds.width /= itemCount` sat inside an `if` the grep
-did not show, `checksX` turned out to be a size rather than a count, and
+source, which gave a confident wrong answer six times. A regex matched a
+commented-out line. A `bounds.width /= itemCount` sat inside an `if` the grep
+did not show. `checksX` turned out to be a size rather than a count. And
 `ImageAlphaClear` does the opposite of what its name reads as.
 
 - An empty `TsArray` is not a null pointer unless made one. raylib pairs every
@@ -245,11 +245,12 @@ rpng, rini and rres, whose jobs `node:fs`, `node:zlib` and `JSON` already do.
 ## How it is checked
 
 `benchmarks/gfx/golden.sh`, which `just gfx` runs and `just ready` runs the
-display-free half of, is five things in order: the allocation count (chaining
-`Vector2` and `Color` adds nothing to a baseline), 103 maths identities, 193
-pixel checks in `golden.ts` over 2D, 3D, collision, shaders, rlgl and audio,
-the frame loop in `coexist.ts`, and 33 interaction checks in `interact.ts`,
-where raygui is clicked by automation events; then every example type-checks.
+display-free half of, is five things in order. The allocation count, where
+chaining `Vector2` and `Color` adds nothing to a baseline. 103 maths
+identities. 193 pixel checks in `golden.ts` over 2D, 3D, collision, shaders,
+rlgl and audio. The frame loop in `coexist.ts`. And 33 interaction checks in
+`interact.ts`, where raygui is clicked by automation events. Then every example
+type-checks.
 The first two need no display; the rest skip rather than fail on a machine
 with none, and the audio block skips where no device opens. Every pixel check
 is on flat colour with no filtering, because a value the GPU decides differs
