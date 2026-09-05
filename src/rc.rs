@@ -2444,7 +2444,20 @@ fn stable_globals(bodies: &[Body]) -> HashSet<String> {
     let mut writes: HashMap<String, u32> = HashMap::default();
     let mut at_init: HashSet<String> = HashSet::default();
     for body in bodies {
-        let init = body.name == "main";
+        // A worker's module top level is an initialiser exactly as `main` is:
+        // it runs once, before anything else on that thread, and the bindings
+        // it writes are that thread's own. Reading `main` alone meant a global
+        // a worker's own file bound was never stable, so every read of it took
+        // a reference: `benchmarks/threads/map.ts` paid an `ts_array_dup` and
+        // an `ts_array_drop` per element of eight million.
+        // The teardown writes a null over every binding its worker's files
+        // made, and it runs once the thread's loop has drained: every frame
+        // that could be borrowing one is gone by then, so its stores say
+        // nothing about whether a binding is stable while the program runs.
+        if body.is_teardown {
+            continue;
+        }
+        let init = body.name == "main" || body.is_worker;
         let cycles = if init { blocks_on_a_cycle(body) } else { HashSet::default() };
         for (b, blk) in body.blocks.iter().enumerate() {
             let mut wrote = |place: &Place| {

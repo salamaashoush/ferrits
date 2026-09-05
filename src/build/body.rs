@@ -192,6 +192,7 @@ impl<'a> Builder<'a> {
     fn build_worker_end(&mut self, entry: FileId) -> Body {
         self.body = Body::new(crate::build::worker_end_name(entry), (Ty::Void, Repr::Int));
         self.body.is_worker = true;
+        self.body.is_teardown = true;
         let block = self.fresh();
         self.reachable.clear();
         self.start_entry(block);

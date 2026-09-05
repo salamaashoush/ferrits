@@ -80,6 +80,14 @@ pub struct Body {
     /// being `ts_worker_start` through a pointer, so it has to be a root of the
     /// dead-code walk.
     pub is_worker: bool,
+    /// Whether this is a worker's teardown rather than its module top level.
+    ///
+    /// It writes a null over every binding that worker's files made, and it
+    /// runs once the thread's loop has drained, which is after every frame
+    /// that could be borrowing one is gone. So its stores are not a reason to
+    /// call a binding unstable, which is the one thing that distinguishes it
+    /// from the body it is paired with.
+    pub is_teardown: bool,
     /// The environment this body reads is alive for the whole call, so a value
     /// taken out of it needs no reference of its own.
     ///
@@ -122,6 +130,7 @@ impl Body {
             coroutine: None,
             is_entry: false,
             is_worker: false,
+            is_teardown: false,
             env_borrowed: false,
             fallback_pad: None,
         }
