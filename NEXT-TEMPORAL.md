@@ -120,12 +120,45 @@ asymmetry is node's.
 against that length rather than against 24 hours. `startOfDay` is not midnight
 on a day whose midnight was skipped, which `America/Havana` does.
 
-## What is not built, and why each
+## The epoch limits, which are five messages rather than one
 
-**`toLocaleString`**, on every class. That is `Intl`, and there is no locale
-data here. It is left undefined rather than aliased to `toString`, so calling
-one is a compile error naming the method rather than an answer in a locale
-nobody asked for.
+What this surface can represent is a `Date`'s span with a day of slack either
+side: 10^8 days from the epoch, and the extra day so that a `PlainDate` at the
+edge is still readable in a zone west of UTC. Every class used to accept
+anything and answer something, which was a divergence in each of them rather
+than a range this library simply did not police.
+
+Which message a program sees is observable. `iso.ts` holds all five and each
+is node's own text.
+
+- A constructor handed a count says the *count* is out of range. A member that
+  computed one says the *instant* is.
+- A date outside the span says the date is not within the ISO limits. A
+  date-time whose instant is outside says the date-time is not.
+- Exactly one date-time falls in the gap between those two, which is midnight
+  on the earliest date. That is why the second check is a comparison rather
+  than the multiplication the rule is written as.
+- Date arithmetic that ran off the end says the epoch days did, one day wider
+  than a date may be. So `.add({ days: 1 })` on the last date reports the date
+  limits and `.add({ days: 2 })` reports these.
+- A `PlainYearMonth` says only that it exceeded the range. Its bound is on the
+  year and the month rather than on a day.
+- A `Duration` field past 2^53 says the duration was not valid. Past 64 bits it
+  says something different in each of the three paths that supply one, and a
+  sum past `maxTimeDuration` says so by name.
+
+**A field a member's own arithmetic answers is not held to the 2^53 bound.**
+`round({ largestUnit: "nanoseconds" })` over three thousand hours is past it
+and node answers rather than refusing, so the checks are on the constructor,
+where node has them, and `balanced` is how the arithmetic in `duration.ts` gets
+past them.
+
+**The checks are one comparison in the common case.** The year decides a date's
+range except in the two years the limits fall in, and every `PlainDate` and
+`PlainDateTime` this surface builds goes through the check: walking to the
+epoch day on each of them was measurable for a test that cannot fire.
+
+## What is not built, and why each
 
 **Every calendar but ISO 8601.** `withCalendar` takes the literal type
 `"iso8601"` and no other string, so asking for another is a compile error
@@ -179,11 +212,37 @@ just rc           # ./rc-test.sh
 just ready        # everything, once, on the final state
 ```
 
-`examples/conformance/temporal.ts` holds the surface against node and
-`examples/leaks/temporal.ts` holds what it gives back. A randomised sweep of
-220 dates, 110 differences, 60 times, 60 instants and 40 durations was compared
-byte for byte while it was being written; it is not committed, because a
-committed random sweep is a test nobody can read the failure of.
+`examples/conformance/temporal.ts` holds the surface against node,
+`examples/conformance/temporal_range.ts` holds the epoch limits and their five
+messages, `examples/conformance/temporal_instant_of.ts` holds the two members
+that live on other surfaces, and `examples/leaks/temporal.ts` holds what it all
+gives back. `benchmarks/micro/temporal.ts` is the six loops the timings below
+come from.
+
+A randomised sweep of 220 dates, 110 differences, 60 times, 60 instants and 40
+durations was compared byte for byte while it was being written, and a later
+one of 320 dates through `toTemporalInstant` and eight members apiece, 1,920
+lines at zero differences. Neither is committed, because a committed random
+sweep is a test nobody can read the failure of.
+
+## What it costs, against node
+
+`benchmarks/micro/temporal.ts`, 200,000 turns a loop, `--release` on both
+sides. node's Temporal is Rust behind a C++ boundary; this is TypeScript this
+compiler compiled.
+
+| loop | tsllvm | node |
+| --- | --- | --- |
+| whole benchmark | 230 ms | 733 ms |
+| `toTemporalInstant` | 6 ms | 54 ms |
+| `Instant.add` | 32 ms | 107 ms |
+| `Instant.toString` | 58 ms | 188 ms |
+| `PlainDate.add` | 27 ms | 116 ms |
+| `PlainDate.toString` | 35 ms | 143 ms |
+| `ZonedDateTime.add` | 67 ms | 125 ms |
+
+The zone lookup is the narrowest of them and is the one with a syscall's worth
+of data behind it. Everything else is between three and nine times.
 
 ## The traps
 
@@ -210,4 +269,23 @@ lives: `P1M1Y` is not a duration and a pattern allowing each part independently
 would have taken it.
 
 **`Number(x)` used to take a string and nothing else.** It converts every shape
-with a numeric form now, which this surface needed for `Number(bigint)`.
+with a numeric form now, which this surface needed for `Number(bigint)`, and it
+takes a nullish one too: `Number(undefined)` is NaN and `Number(null)` is zero.
+
+**A member of this surface may live on another one.** `toTemporalInstant` is on
+`Date.prototype` and the four instants are on `Stats`, and no row in
+`src/api/` can spell what they answer: a class here is an ordinary program
+class with no `ty::BUILTINS` row and no `t!` arm. `lib/temporal/extend.ts`
+carries the declaration and the body through the same declaration merging
+`src/infer/extend.rs` gives a program, and `GLOBAL_LIBRARY_MEMBERS` in
+`src/api/mod.rs` is what carries this module into a file that names one of them
+and never names `Temporal`. The write half is not a use: `X.prototype.m = f` is
+the definition site, so the file defining these does not become its own
+dependency.
+
+**A `Stats` instant is nanoseconds and `atimeMs` is a double**, which is short
+about four hundred of them for any date since 1970. So the four read `atimeNs`
+and its siblings, which are node's own names under `bigint: true` and are
+always here. Adding them found the other half: `birthtime` fell back to the
+change time on Linux, where node asks `statx` for a real creation time, so
+`runtime/fs.c` asks for it too.

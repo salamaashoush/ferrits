@@ -13,8 +13,8 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **596** built
-- **110** declared and refused by name
+- **601** built
+- **105** declared and refused by name
 - **13** refused, and not in the API table at all
 - **110** on a type that does not exist here
 - **61** known to the checker, no probe could call them
@@ -368,12 +368,10 @@ is not there yet, with the sentence the compiler answers with.
 ### BigInt — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### BigInt.prototype — 0 built, 3 declared, 0 undeclared, 1 no type, 0 unclear
+### BigInt.prototype — 2 built, 1 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toStringTag)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `toLocaleString` declared — `BigInt.prototype.toLocaleString` is declared and not built: it groups the digits of a value a double cannot hold, and the formatter here takes one; `Number.prototype.toLocaleString` is the built half and is exact below 2^53
-- `toString` declared — `BigInt.prototype.toString` is declared and not built yet
-- `valueOf` declared — `BigInt.prototype.valueOf` is declared and not built yet
 
 ### BigInt64Array — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
@@ -389,10 +387,8 @@ is not there yet, with the sentence the compiler answers with.
 ### BigUint64Array.prototype — 1 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
 
-### Boolean.prototype — 0 built, 2 declared, 0 undeclared, 0 no type, 0 unclear
+### Boolean.prototype — 2 built, 0 declared, 0 undeclared, 0 no type, 0 unclear
 
-- `toString` declared — `Boolean.prototype.toString` is declared and not built yet
-- `valueOf` declared — `Boolean.prototype.valueOf` is declared and not built yet
 
 ### DataView — 0 built, 0 declared, 1 undeclared, 0 no type, 0 unclear
 
@@ -406,7 +402,7 @@ is not there yet, with the sentence the compiler answers with.
 
 - `parse` declared — `Date.parse` is declared and not built yet
 
-### Date.prototype — 24 built, 23 declared, 0 undeclared, 1 no type, 0 unclear
+### Date.prototype — 25 built, 22 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `Symbol(Symbol.toPrimitive)` no-type — `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `getYear` declared — `Date.prototype.getYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
@@ -429,7 +425,6 @@ is not there yet, with the sentence the compiler answers with.
 - `toDateString` declared — `Date.prototype.toDateString` is declared and not built yet
 - `toGMTString` declared — `Date.prototype.toGMTString` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
 - `toString` declared — `Date.prototype.toString` is declared and not built yet
-- `toTemporalInstant` declared — `Date.prototype.toTemporalInstant` is declared and not built yet
 - `toTimeString` declared — `Date.prototype.toTimeString` is declared and not built yet
 - `toUTCString` declared — `Date.prototype.toUTCString` is declared and not built yet
 

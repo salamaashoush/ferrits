@@ -998,10 +998,6 @@ These are compile errors with a specific message, never silent divergence:
   is a different enumeration and three are not keyword lists at all, the zones
   being the region's, the text info the script's direction and the week info
   three numbers out of the supplemental data. The rest of the surface is built
-- `Date.prototype.toTemporalInstant`, and the four `Stats` properties node
-  answers as a `Temporal.Instant`. One mechanism rather than five members: a
-  row in `src/api/` has no way to spell a `lib/` class's type, and the loader
-  has no reason to carry `Temporal` into a program that never writes the name
 - `Intl.Segmenter` and `Segments` in a *type* position. Both carry the
   granularity in the type, a word segment having an `isWordLike` the other two
   do not, so neither name stands for one type; the construction gives a value
@@ -1037,8 +1033,8 @@ generator rather than copied:
 <!-- ledger:counts -->
 
 ```
- 596  built
- 110  declared and refused by name
+ 601  built
+ 105  declared and refused by name
   13  refused, and not in the API table at all
  110  on a type that does not exist here
   61  known to the checker, no probe could call them

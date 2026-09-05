@@ -434,7 +434,3 @@ string here is UTF-8 and cannot carry an unpaired surrogate:
    ICU's `LocaleMatcher` rather than a walk. 43 cases of 7,248.
 2. A range's parts for a three-fraction-digit currency, 280 of 3,328.
 3. `Intl.Locale`'s seven `get*` members, each a different enumeration.
-4. `Date.prototype.toTemporalInstant` and the four `Stats` instant properties,
-   which are one mechanism rather than four members: a row in `src/api/` has no
-   way to answer a `lib/` class's type, and the loader has no reason to carry
-   `Temporal` into a program that never writes the name.

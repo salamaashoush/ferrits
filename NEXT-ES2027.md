@@ -58,8 +58,8 @@ members are Temporal.
 <!-- ledger:counts -->
 
 ```
- 596  built
- 110  declared and refused by name
+ 601  built
+ 105  declared and refused by name
   13  refused, and not in the API table at all
  110  on a type that does not exist here
   61  known to the checker, no probe could call them
@@ -73,17 +73,21 @@ ES2027   215 of 258 built
 `Error.isError`, all six base64 and hex members, both upsert pairs,
 `Iterator.concat`, JSON source text access, and `Array.fromAsync`.
 
-**All four ES2027 proposals are built or nearly so**: `Atomics.pause`, which is
-the only member of that surface needing no threads, Explicit Resource
-Management, Joint Iteration, and Temporal, which is 211 of its 243 members.
-`ZonedDateTime` is built and so is `toLocaleString` on all eight classes that
-have instances: five format through `Intl.DateTimeFormat`, a `PlainYearMonth`
-and a `PlainMonthDay` throw the `RangeError` node throws for them, their
-calendar being `iso8601` where every locale's is its own, and a `Duration` goes
-through `Intl.DurationFormat`. What is left of Temporal is
-`Date.prototype.toTemporalInstant`, which is a mechanism rather than a member:
-a row in `src/api/` has no way to spell a `lib/` class's type.
-`NEXT-TEMPORAL.md` is the area file and `NEXT-ICU.md` the other one.
+**All four ES2027 proposals are built**: `Atomics.pause`, which is the only
+member of that surface needing no threads, Explicit Resource Management, Joint
+Iteration, and Temporal. `ZonedDateTime` is built and so is `toLocaleString` on
+all eight classes that have instances: five format through
+`Intl.DateTimeFormat`, a `PlainYearMonth` and a `PlainMonthDay` throw the
+`RangeError` node throws for them, their calendar being `iso8601` where every
+locale's is its own, and a `Duration` goes through `Intl.DurationFormat`.
+
+`Date.prototype.toTemporalInstant` is built and is the one member of that
+surface living on another one: a row in `src/api/` cannot spell a `lib/`
+class's type, so `lib/temporal/extend.ts` declares and defines it through the
+declaration merging `src/infer/extend.rs` already had, and a member name is
+what carries the module into a program that never writes `Temporal`. The four
+`Stats` instants are the same mechanism. `NEXT-TEMPORAL.md` is the area file
+and `NEXT-ICU.md` the other one.
 
 Temporal is a `lib/` module reached by the global rather than nine builtin
 types: `GLOBAL_LIBRARIES` in `src/api/mod.rs` lets a global resolve to a
@@ -218,8 +222,8 @@ number the grammar does not admit is a `SyntaxError` naming itself.
 The reviver's third argument, which carries `source`, is the other half of the
 same proposal and waits on the reviver, which `src/api/json.rs` refuses by name.
 
-**5. Temporal, which is built but for one class.** 163 of 243 members, and not
-nine builtin types: that was one route stated as the only one. A plain
+**5. Temporal, which is built.** All 243 members, and not nine builtin types:
+that was one route stated as the only one. A plain
 TypeScript class carries the whole shape here, statics that construct, getters,
 methods answering new instances and `BigInt` nanoseconds, so `lib/temporal/` is
 five files and the surface costs no row and no arm at all.
@@ -231,11 +235,12 @@ unresolved references name it, and three name walks fall back to it through one
 `namespace_file` helper on each side. There is no importable spelling, because
 `Temporal` is ECMAScript's name and not this project's.
 
-`ZonedDateTime` is what is left, and it is the time zone database rather than
-the type: an instant, a calendar and a **time zone**, where a time zone is the
-offset at a moment, the transitions either side and the two readings a repeated
-hour has. `NEXT-TEMPORAL.md` carries what that would take and the four calendar
-rules that were measured rather than guessed.
+`ZonedDateTime` was the last of it, and it was the time zone database rather
+than the type: an instant, a calendar and a **time zone**, where a time zone is
+the offset at a moment, the transitions either side and the two readings a
+repeated hour has. `NEXT-TEMPORAL.md` carries what that took, the four calendar
+rules that were measured rather than guessed, and the epoch limits every class
+is held to.
 
 **6. `Float16Array`, which is built and was the last ES2025 straggler.** Not a
 type after all: every typed array here is `Ty::TypedArray(Prim)` and a width is

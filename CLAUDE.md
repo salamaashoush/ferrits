@@ -310,11 +310,22 @@ on all eight classes that have instances. Five format through
 `Intl.DateTimeFormat`, two throw the `RangeError` node throws for them, and a
 `Duration` goes through `Intl.DurationFormat`.
 
-What that shape still cannot do is answer *with* a library's class.
-`Date.prototype.toTemporalInstant` is declared and not built for that reason
-and no other: a row in `src/api/` has no way to spell `Temporal.Instant`, and
-the loader has no reason to carry the module into a program that never writes
-the name. The four `Stats` instant properties are the same one gap.
+**A member of a library's surface may live on another one**, and it is not a
+row here. `Date.prototype.toTemporalInstant` answers a `Temporal.Instant`,
+which is an ordinary program class with no `ty::BUILTINS` row and no `t!` arm,
+so no line in `src/api/` can spell its type. What can is TypeScript, and
+`src/infer/extend.rs` is already the mechanism for a member declared and
+defined in a program over a surface this compiler laid out: `lib/temporal/`
+carries both halves in `extend.ts` and the two tables carry nothing.
+
+The loader is the other half of it. A program writing
+`new Date(0).toTemporalInstant()` never writes `Temporal`, so the
+unresolved-reference scan finds no reason to pull the module in;
+`GLOBAL_LIBRARY_MEMBERS` is the list of member names that carry it as well, and
+the four `Stats` instants are on it for the same reason. What those four needed
+from the table was a number rather than a type, which is `atimeNs` and its
+three siblings: node has them under `bigint: true` and this compiler has one
+`Stats` rather than two shapes of it.
 
 **A new builtin type** that carries no type of its own, which is most of them,
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its
