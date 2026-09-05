@@ -1423,8 +1423,22 @@ impl<'a> Infer<'a> {
         let own_keys = self.a.shapes[idx as usize].keys.clone();
         let mut keys: Vec<String> = Vec::new();
         for h in clauses {
+            // A base written with a namespace on it, `Equal.Equal`, is the
+            // same name resolved the way a type reference resolves one. It is
+            // always another file's, so the cycle and ordering machinery below
+            // has nothing to say about it: that file built the layout before
+            // this one was read.
             let TSTypeName::IdentifierReference(id) = &h.type_name else {
-                self.err(h.span, "a base has to name an interface");
+                let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
+                let Ty::Shape(base) = *built.inner() else {
+                    if !matches!(built.inner(), Ty::Error) {
+                        self.err(h.span, "a base has to name an interface");
+                    }
+                    continue;
+                };
+                let name = dotted(&h.type_name).unwrap_or_default();
+                let inherited = self.a.shapes[base as usize].clone();
+                Self::merge_base(self, &mut fields, &mut keys, &inherited, &name, span);
                 continue;
             };
             let name = id.name.as_str().to_string();
@@ -2766,8 +2780,22 @@ impl<'a> Infer<'a> {
     ) -> Vec<Field> {
         let mut out: Vec<Field> = Vec::new();
         for h in extends {
+            // The same as `inherit`: a qualified base is a name another file
+            // declares, and `named_ty` is where a name is resolved.
             let TSTypeName::IdentifierReference(id) = &h.type_name else {
-                self.err(h.span, "a base has to name an interface");
+                let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
+                let Ty::Shape(bi) = *built.inner() else {
+                    if !matches!(built.inner(), Ty::Error) {
+                        self.err(h.span, "a base has to name an interface");
+                    }
+                    continue;
+                };
+                for f in self.a.shapes[bi as usize].fields.clone() {
+                    match out.iter().position(|b: &Field| b.name == f.name) {
+                        Some(i) => out[i] = f,
+                        None => out.push(f),
+                    }
+                }
                 continue;
             };
             let written: Vec<&'a TSType<'a>> = match &h.type_arguments {
@@ -4212,6 +4240,126 @@ impl<'a> Infer<'a> {
             Ty::Error
     }
 
+    /// The type a written name stands for, plain or qualified.
+    ///
+    /// One place, because a name is written in more than one position: a
+    /// type reference, and the `extends` clause of an interface, which is the
+    /// same syntax without a `TSTypeReference` around it. Reading a base by
+    /// its bare name instead is what made `interface Cron extends
+    /// Equal.Equal` a base that had to name an interface.
+    fn named_ty(
+        &mut self,
+        span: Span,
+        tn: &'a TSTypeName<'a>,
+        targs: Option<&'a TSTypeParameterInstantiation<'a>>,
+    ) -> Ty {
+        match tn {
+            TSTypeName::IdentifierReference(id) => {
+                let n = id.name.as_str().to_string();
+                let here = self.file;
+                self.type_ref(span, targs, &n, here)
+            }
+            // `net.Socket`, which is how every node program annotates a
+            // builtin: the left half names a module the program imported
+            // and the right half a type that module exports.
+            //
+            // `import * as errors from "./errors"` and then
+            // `errors.$ZodIssue` is the other shape, and it resolves by
+            // switching files and asking the same question. It used to
+            // ask a shorter one, three tables out of the eight a bare
+            // name is looked up in, so an alias, a generic alias, a call
+            // interface and a generic class each read as "qualified type
+            // names are not supported here" in a file that had them.
+            // zod's core reports that 220 times.
+            TSTypeName::QualifiedName(q) => {
+                // `N.M.I`, where a namespace holds a namespace, is the
+                // same name with two prefixes. Flattened whole, so the
+                // depth is the declaration's rather than this compiler's.
+                if let Some(flat) = dotted(tn)
+                    && self.knows_type(&flat, self.file)
+                {
+                    let here = self.file;
+                    return self.type_ref(span, targs, &flat, here);
+                }
+                // A namespace import with a name of any depth behind it,
+                // which is the one-level case below with the depth left to
+                // the declaration: `Schema.Annotations.Annotations` is the
+                // name `Annotations.Annotations` in the file `Schema`
+                // stands for, and that file knows it flat. Only past one
+                // level, so a builtin namespace, `Intl` and every other
+                // question the shallow path asks keeps asking it.
+                let TSTypeName::IdentifierReference(ns) = &q.left else {
+                    if let Some(head) = leftmost(tn)
+                        && let Some(f) = self.namespace_file(head)
+                        && let Some(flat) = dotted(tn)
+                        && let Some((_, rest)) = flat.split_once('.')
+                    {
+                        let rest = rest.to_string();
+                        return self.type_ref(
+                            span,
+                            targs,
+                            &rest,
+                            f,
+                        );
+                    }
+                    self.err(span, "a qualified type name is one namespace deep here");
+                    return Ty::Error;
+                };
+                if let Some(t) = self.qualified_builtin(ns, &q.right.name) {
+                    return t;
+                }
+                // A builtin whose surface is a bare name is the same type
+                // written either way, and a type that carries another type
+                // has no row in `ty::BUILTINS` for the qualified lookup
+                // above to find: `dc.Channel<Msg>` and
+                // `wt.MessagePort` were refused as "names no module this
+                // file imported as a namespace" while the bare spelling of
+                // each resolved. The program's own declaration wins where
+                // it has one, which is what keeps this from claiming a
+                // name it does not own.
+                if self.builtin_namespace(ns).is_some()
+                    && !self.knows_type(q.right.name.as_str(), self.file)
+                {
+                    let here = self.file;
+                    return self.type_ref(
+                        span,
+                        targs,
+                        q.right.name.as_str(),
+                        here,
+                    );
+                }
+                // `Intl.NumberFormat` in a type position, which nothing
+                // above resolves: the global is not a module, so there is
+                // no namespace to look the right half up in. Guarded on
+                // the name being unbound, so a program with an `Intl` of
+                // its own keeps it.
+                if ns.name == "Intl" && self.sym_of(ns).is_none() {
+                    if let Some(t) = crate::infer::call::intl_type(&q.right.name) {
+                        return t;
+                    }
+                    let why = crate::infer::call::no_such_intl_type(&q.right.name);
+                    self.err(span, why);
+                    return Ty::Error;
+                }
+                let Some(f) = self.namespace_file(ns) else {
+                    self.err(
+                        span,
+                        format!(
+                            "`{}` names no module this file imported as a namespace",
+                            ns.name
+                        ),
+                    );
+                    return Ty::Error;
+                };
+                self.type_ref(span, targs, q.right.name.as_str(), f)
+            }
+            _ => {
+                self.err(span, "a qualified type name is one namespace deep here");
+                Ty::Error
+            }
+        }
+    }
+
     pub(super) fn resolve(&mut self, t: &'a TSType<'a>) -> Ty {
         // A type that resolves into itself has no answer to settle on, and
         // there is more than one way to write one: a generic alias that names
@@ -4346,111 +4494,9 @@ impl<'a> Infer<'a> {
             // is a `Sum`, which is the general case and the only one that
             // costs an allocation.
             TSType::TSUnionType(u) => self.union_ty(u.span, &u.types),
-            TSType::TSTypeReference(r) => match &r.type_name {
-                TSTypeName::IdentifierReference(id) => {
-                    let n = id.name.as_str().to_string();
-                    let here = self.file;
-                    self.type_ref(r.span, r.type_arguments.as_deref(), &n, here)
-                }
-                // `net.Socket`, which is how every node program annotates a
-                // builtin: the left half names a module the program imported
-                // and the right half a type that module exports.
-                //
-                // `import * as errors from "./errors"` and then
-                // `errors.$ZodIssue` is the other shape, and it resolves by
-                // switching files and asking the same question. It used to
-                // ask a shorter one, three tables out of the eight a bare
-                // name is looked up in, so an alias, a generic alias, a call
-                // interface and a generic class each read as "qualified type
-                // names are not supported here" in a file that had them.
-                // zod's core reports that 220 times.
-                TSTypeName::QualifiedName(q) => {
-                    // `N.M.I`, where a namespace holds a namespace, is the
-                    // same name with two prefixes. Flattened whole, so the
-                    // depth is the declaration's rather than this compiler's.
-                    if let Some(flat) = dotted(&r.type_name)
-                        && self.knows_type(&flat, self.file)
-                    {
-                        let here = self.file;
-                        return self.type_ref(r.span, r.type_arguments.as_deref(), &flat, here);
-                    }
-                    // A namespace import with a name of any depth behind it,
-                    // which is the one-level case below with the depth left to
-                    // the declaration: `Schema.Annotations.Annotations` is the
-                    // name `Annotations.Annotations` in the file `Schema`
-                    // stands for, and that file knows it flat. Only past one
-                    // level, so a builtin namespace, `Intl` and every other
-                    // question the shallow path asks keeps asking it.
-                    let TSTypeName::IdentifierReference(ns) = &q.left else {
-                        if let Some(head) = leftmost(&r.type_name)
-                            && let Some(f) = self.namespace_file(head)
-                            && let Some(flat) = dotted(&r.type_name)
-                            && let Some((_, rest)) = flat.split_once('.')
-                        {
-                            let rest = rest.to_string();
-                            return self.type_ref(
-                                r.span,
-                                r.type_arguments.as_deref(),
-                                &rest,
-                                f,
-                            );
-                        }
-                        self.err(r.span, "a qualified type name is one namespace deep here");
-                        return Ty::Error;
-                    };
-                    if let Some(t) = self.qualified_builtin(ns, &q.right.name) {
-                        return t;
-                    }
-                    // A builtin whose surface is a bare name is the same type
-                    // written either way, and a type that carries another type
-                    // has no row in `ty::BUILTINS` for the qualified lookup
-                    // above to find: `dc.Channel<Msg>` and
-                    // `wt.MessagePort` were refused as "names no module this
-                    // file imported as a namespace" while the bare spelling of
-                    // each resolved. The program's own declaration wins where
-                    // it has one, which is what keeps this from claiming a
-                    // name it does not own.
-                    if self.builtin_namespace(ns).is_some()
-                        && !self.knows_type(q.right.name.as_str(), self.file)
-                    {
-                        let here = self.file;
-                        return self.type_ref(
-                            r.span,
-                            r.type_arguments.as_deref(),
-                            q.right.name.as_str(),
-                            here,
-                        );
-                    }
-                    // `Intl.NumberFormat` in a type position, which nothing
-                    // above resolves: the global is not a module, so there is
-                    // no namespace to look the right half up in. Guarded on
-                    // the name being unbound, so a program with an `Intl` of
-                    // its own keeps it.
-                    if ns.name == "Intl" && self.sym_of(ns).is_none() {
-                        if let Some(t) = crate::infer::call::intl_type(&q.right.name) {
-                            return t;
-                        }
-                        let why = crate::infer::call::no_such_intl_type(&q.right.name);
-                        self.err(r.span, why);
-                        return Ty::Error;
-                    }
-                    let Some(f) = self.namespace_file(ns) else {
-                        self.err(
-                            r.span,
-                            format!(
-                                "`{}` names no module this file imported as a namespace",
-                                ns.name
-                            ),
-                        );
-                        return Ty::Error;
-                    };
-                    self.type_ref(r.span, r.type_arguments.as_deref(), q.right.name.as_str(), f)
-                }
-                _ => {
-                    self.err(r.span, "a qualified type name is one namespace deep here");
-                    Ty::Error
-                }
-            },
+            TSType::TSTypeReference(r) => {
+                self.named_ty(r.span, &r.type_name, r.type_arguments.as_deref())
+            }
             // `typeof f` in a type position: the type of the value that name
             // holds. A function, whether it was declared here, bound to a
             // `const`, or imported from a node module, which is what

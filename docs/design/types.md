@@ -5,9 +5,9 @@ memory out according to them anyway. What makes that safe is that it accepts a
 subset: every type it accepts has one representation, every value it holds has
 a type the builder can hold, and a type it cannot lay out is a compile error
 naming it rather than a box with a tag. This document is what that subset is
-today, how the pieces are represented, and the measurements against three real
-libraries (clap-ts, Hono, zod) that decided most of it. Generics have their own
-document ([generics.md](generics.md)); classes theirs
+today, how the pieces are represented, and the measurements against five real
+libraries (clap-ts, Hono, zod, itty-router, Effect) that decided most of it.
+Generics have their own document ([generics.md](generics.md)); classes theirs
 ([classes.md](classes.md)).
 
 The one rule under all of it is the one `README.md` calls the second wall:
@@ -59,8 +59,8 @@ which is what stopped `JSONPrimitive` being blamed for a recursion in the
 `this` in a type position is the layout being declared, in an interface as
 well as in a class, and monomorphic in both: an interface another one extends
 answers itself, so `readonly self: this | null` on a base is the base and
-never the extender. That refuses a program TypeScript accepts and never
-answers a wrong one, which is the trade the contract asks for.
+never the extender. Refusing a program TypeScript accepts and never answering
+a wrong one is the trade the contract asks for.
 
 A qualified type name is as deep as the declaration wrote it. `A.B.C` where
 `A` is a namespace import is the name `B.C` in the file `A` stands for, which
@@ -212,8 +212,8 @@ late-bound name read off the key's type: a string literal, a number literal or
 a unique symbol names a property and anything else has none until the program
 runs. `[TypeId]` where `TypeId` is `"~effect/Cause"` is the property
 `~effect/Cause`, a name no identifier can collide with, which is the whole of
-what a brand written that way is. It is read rather than typed, the way
-`[Symbol.iterator]` already is: a string expression widens to `string` and a
+what a brand written that way is. Reading rather than typing it is what `[Symbol.iterator]`
+already does: a string expression widens to `string` and a
 `const` bound to one widens with it, so what the key needs is the text. The
 answer is recorded in `Analysis::key_names`, `index_key` being the same
 arrangement for the reading side, so the builder cannot spell a slot the
@@ -240,7 +240,7 @@ Hono measured it: the 67 call signatures of `HandlerInterface`, which is
 widest, each extracting the path parameters from a template literal by
 conditional type, so the signature depends on the string written at it.
 
-## Measured against three libraries
+## Measured against five libraries
 
 The method is the same for each: check every file in the reachable set with
 the error cap lifted (`TSLLVM_MAX_ERRORS=100000`) and count distinct
@@ -304,6 +304,29 @@ that number.
 **itty-router**, 39 files and 611 lines, read 13 sites: `ResponseInit` as a
 type name, an index signature beside named properties, and a type-only
 import cycle, none of them a wall.
+
+**Effect** is the level past all four. `packages/effect/src` at `9bbe1a5`, which is `effect@4.0.0-rc.112`, is 468
+files and 351,631 lines, and `import { Effect } from "effect"` reaches most of
+it. Site counts over that set, as the work went:
+
+| | sites |
+|---|---:|
+| first reading with the cap lifted | 1,909 |
+| a signature binding the type parameters it declares | 897 |
+| a member's overloads widening to one entry | 697 |
+| a computed key being the name the program wrote | 640 |
+| a qualified name as deep as the declaration wrote it | 599 |
+| `this` in an interface | 540 |
+| a qualified base | 530 |
+
+Over half of the first reading is one shape: a method in an interface, a call
+signature and a `(a: A) => B` written as a type each resolved with their own
+type parameters unbound, which is `Function.ts` and `Pipeable.ts` entire, 1,043
+sites. Four roots hold the rest. `type AST = Declaration | Null | ...` is
+109, a union of twenty-one layouts that are classes rather than shapes, which
+the discriminated union does not take. Seventy-one are the second wall again. Then 45
+for `class X extends Data.TaggedError("X")<{...}>`, whose base is a call rather
+than a name, and 46 for `any`, refused by decision.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to

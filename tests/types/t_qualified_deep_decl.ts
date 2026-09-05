@@ -1,3 +1,7 @@
+export interface Sized {
+  readonly width: number;
+}
+
 export declare namespace Sizes {
   export interface Small {
     readonly width: number;
