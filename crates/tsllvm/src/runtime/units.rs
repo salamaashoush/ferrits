@@ -1,0 +1,1067 @@
+//! Every translation unit the runtime is made of, and the flags each takes.
+
+use std::path::{Path, PathBuf};
+
+use super::objects::{C_FEATURE_MACROS, C_WARNINGS};
+use super::pack::{
+    locate_boringssl, locate_boringssl_asm, locate_icu, locate_runtime, locate_vendor,
+    locate_vendor_cxx,
+};
+use crate::toolchain::Toolchain;
+
+/// One translation unit of the runtime: where it is, what it is compiled with,
+/// and whether anyone here edits it.
+pub struct Unit {
+    pub src: PathBuf,
+    pub obj: String,
+    pub flags: Vec<String>,
+    pub vendored: bool,
+    /// The unit is C++, so it takes the C++ driver. Only `zig cc` and
+    /// `zig c++` are different programs; clang is one either way and reads the
+    /// suffix itself.
+    pub cxx: bool,
+}
+
+impl Unit {
+    fn new(src: &Path, name: &str, flags: &[String]) -> Unit {
+        Unit {
+            src: src.to_path_buf(),
+            obj: format!("{}.o", name.replace('/', "_")),
+            flags: flags.to_vec(),
+            // By path rather than by list: `dtoa.cpp` and `math.cpp` sit
+            // beside the vendored C++ in `VENDOR_CXX_UNITS` and are this
+            // project's own, so the list cannot answer this and the directory
+            // can.
+            vendored: src.components().any(|c| c.as_os_str() == "vendor"),
+            cxx: matches!(
+                src.extension().and_then(|e| e.to_str()),
+                Some("cc") | Some("cpp") | Some("cxx")
+            ),
+        }
+    }
+}
+
+/// Every translation unit the runtime is made of, each with the flags it
+/// takes at this level. What `runtime_objects` compiles, and what
+/// `tsllvm runtime-plan` prints for a build that is not this compiler's own,
+/// which is how the C tests under `runtime/tests/` compile the same units
+/// with the same flags rather than a copy of the list.
+pub fn runtime_units(
+    cflags: &[String],
+    opt_level: &str,
+    sanitize: bool,
+    sanitize_flags: &[&str],
+    fips_module: bool,
+    tc: &Toolchain,
+) -> Vec<Unit> {
+    let sources = locate_runtime();
+    let vendored = locate_vendor();
+    let vendored_cxx = locate_vendor_cxx();
+    let boringssl = locate_boringssl();
+    let boringssl_asm = locate_boringssl_asm();
+    let icu = locate_icu();
+
+    // The vendored ones are compiled from the same flags with this project's
+    // warnings taken back out, which is the only difference between them.
+    let mut vendor_flags: Vec<String> =
+        cflags.iter().filter(|f| !C_WARNINGS.contains(&f.as_str())).cloned().collect();
+    // nghttp2 reads a `config.h` for the four things it asks the platform, and
+    // the one beside its sources is written down rather than generated. Its
+    // own build defines this the same way; without it the library compiles
+    // with no `<arpa/inet.h>` and calls `htonl` undeclared.
+    vendor_flags.push("-DHAVE_CONFIG_H".into());
+    // The C++ ones take the same set again with the standard swapped and the
+    // feature macros dropped. Those narrow what libc's headers declare, which
+    // is what the C half wants and what the C++ standard library's own headers
+    // are not written against; `ada` asks nothing of POSIX either way.
+    let cxx_flags: Vec<String> = vendor_flags
+        .iter()
+        .filter(|f| f.as_str() != "-std=c23" && !C_FEATURE_MACROS.contains(&f.as_str()))
+        .cloned()
+        .chain(["-std=c++20".to_string()])
+        .collect();
+    // The same again for the units that cannot throw, which is every C++ one
+    // except `ada`.
+    //
+    // This is worth a flag of its own because of what one reference costs.
+    // Compiled as C++, `dtoa.cpp` names a personality routine even though
+    // Dragonbox neither allocates nor throws, and `text.c` calls it for every
+    // number a program prints. That reference reaches libstdc++'s
+    // `eh_personality.o`, which reaches `terminate`, `__cxa_throw` and
+    // `eh_alloc.o` behind it: 24,792 bytes and 21.6 microseconds of startup in
+    // a hello world, for a handler nothing can reach. Measured with
+    // `-Wl,-y,__gxx_personality_v0`, which names `dtoa.cpp.o` as the only
+    // thing asking.
+    let cxx_nothrow_flags: Vec<String> =
+        cxx_flags.iter().cloned().chain(["-fno-exceptions".to_string()]).collect();
+
+    // BoringSSL, which takes a set of its own because almost none of the
+    // above applies to it.
+    //
+    // Every flag here was measured against a working TLS client, from the
+    // 2,608,784 bytes a stock cmake `Release` build produces down to
+    // 1,408,104, and `NEXT-TLS.md` carries the ladder:
+    //
+    // - `-ffunction-sections -fdata-sections` is the whole story and worth
+    //   1,551,120 bytes to 30,944 on a program that only hashes. Without it
+    //   `bcm.cc.o`, the module holding every primitive, is one 740 KB
+    //   translation unit the linker must take whole for a single `SHA256`.
+    // - `-fno-exceptions -fno-rtti` leaves two compiler-emitted references to
+    //   the C++ standard library, which `cxxshim.cc` answers, so no program
+    //   here links libstdc++ for crypto any more than for a `throw`.
+    // - `-DOPENSSL_SMALL` drops the P-256 and curve25519 precomputed tables,
+    //   204,800 bytes, and costs nothing symmetric: AES-GCM measured 27,027
+    //   MB/s against 26,771 without it, and SHA-256 2,605 against 2,579.
+    // - `-fvisibility=hidden` and `-DNDEBUG` are what BoringSSL's own build
+    //   passes, and leaving them out cost 24,584 bytes on the same program.
+    //
+    // `-flto` is deliberately not here even when the rest of the build has it.
+    // It is worth 4,112 bytes on a hashing program and costs 176,152 on one
+    // that opens a connection, because inlining across the protocol code grows
+    // it faster than dead stripping shrinks it.
+    let mut bssl_flags: Vec<String> = vec![
+        "-std=gnu++17".into(),
+        opt_level.into(),
+        "-DNDEBUG".into(),
+        "-DOPENSSL_SMALL".into(),
+        "-DBORINGSSL_IMPLEMENTATION".into(),
+        "-fno-exceptions".into(),
+        "-fno-rtti".into(),
+        "-fvisibility=hidden".into(),
+        "-fno-common".into(),
+        "-fno-strict-aliasing".into(),
+        "-fno-asynchronous-unwind-tables".into(),
+        "-Wa,--noexecstack".into(),
+    ];
+    // Not instrumented, even under `--sanitize`.
+    //
+    // What that gate is for is this project's own memory operations, and
+    // BoringSSL is somebody else's code with its own. Instrumenting it puts an
+    // ASan module constructor and destructor in each of 405 translation units,
+    // and under `-flto` the combined object references them from
+    // `.init_array` while their sections are discarded, so every program that
+    // reaches C++ fails to link. Sanitised code calling uninstrumented code is
+    // ordinary; what is lost is coverage of a library this gate never claimed.
+    // The assembly takes none of the C++ half of that, and is where the speed
+    // is: SHA on the SHA extensions, AES-GCM on VAES, the bignum cores.
+    let mut bssl_asm_flags: Vec<String> = vec![
+        opt_level.into(),
+        "-DNDEBUG".into(),
+        "-fno-asynchronous-unwind-tables".into(),
+        "-Wa,--noexecstack".into(),
+    ];
+
+    // ICU4C, which takes a set of its own for the reason BoringSSL does:
+    // almost none of the C set applies to it.
+    //
+    // `-frtti` is not optional and is why this is not `bssl_flags` with the
+    // standard swapped. `unifiedcache.h` compares `typeid(*this)` and
+    // `uniset_props.cpp` reaches for a `dynamic_cast`, so the library does not
+    // compile without it. Exceptions it genuinely does not need: ICU carries
+    // every failure in a `UErrorCode`, and `-fno-exceptions` compiles all 456
+    // units without one `try` in the way.
+    //
+    // `-ffunction-sections -fdata-sections` is worth here what it is there.
+    // ICU is one library whose members reach each other, so a program that
+    // formats a number takes 1,420,896 bytes of it with them and 5,614,576
+    // without, measured on the same program against the same data.
+    //
+    // `-flto` is deliberately absent, as it is for BoringSSL: 456 C++
+    // translation units through the link would be paid on every cold build
+    // for inlining across a library this project calls at seven entry points.
+    //
+    // Nor instrumented under `--sanitize`, which is what building this set
+    // from nothing rather than from `cflags` says: the sanitiser flags never
+    // reach it. The mechanism is BoringSSL's, one ASan module constructor per
+    // translation unit referenced from `.init_array` while its section is
+    // discarded, and so is the argument. What that gate is for is this
+    // project's own memory operations, and ICU is somebody else's code with
+    // its own; what is lost is coverage it never claimed.
+    let mut icu_flags: Vec<String> = vec![
+        // ICU 78 is a C++17 library. The rest of the C++ here is `-std=c++20`,
+        // which it also compiles under; the standard it documents is the one
+        // it gets, so an upgrade is not also a language change.
+        "-std=c++17".into(),
+        opt_level.into(),
+        "-DNDEBUG".into(),
+        // What tells the headers there is no shared library on the other side
+        // of them, so nothing is declared `__declspec(dllimport)` and the
+        // symbols resolve inside this link.
+        "-DU_STATIC_IMPLEMENTATION=1".into(),
+        "-fno-exceptions".into(),
+        "-fvisibility=hidden".into(),
+        // Somebody else's code, and this project's warning set is C's. ICU
+        // builds clean under its own and reports things nobody here can act on
+        // under ours.
+        "-w".into(),
+    ];
+
+    // Per-function sections are what make a hashing program 30,944 bytes
+    // rather than 1,551,120, and they are also what a FIPS build cannot have:
+    // the module is validated as one contiguous image, so the linker must not
+    // be able to take it apart. `--fips-module` keeps it whole and pays the
+    // size, for a build that wants to go on to BoringSSL's own delocate step.
+    // It is not a validated build on its own and does not claim to be.
+    //
+    // And not under the sanitisers either. ASan puts its module constructor in
+    // a `.text.asan.module_ctor` section and references it from `.init_array`;
+    // with per-function sections the linker discards the one and keeps the
+    // reference, and every program that reaches C++ fails to link with
+    // "defined in discarded section". Size is not what `--sanitize` is for.
+    if !fips_module && !sanitize {
+        bssl_flags.push("-ffunction-sections".into());
+        bssl_flags.push("-fdata-sections".into());
+        bssl_asm_flags.push("-ffunction-sections".into());
+        bssl_asm_flags.push("-fdata-sections".into());
+        icu_flags.push("-ffunction-sections".into());
+        icu_flags.push("-fdata-sections".into());
+    }
+
+    // Every unit, with the flags it takes and the name its object gets.
+    let mut units: Vec<Unit> = Vec::new();
+    // `runtime/sqlite.c` takes the same defines the amalgamation does, because
+    // half of them decide what `sqlite3.h` declares rather than what
+    // `sqlite3.c` compiles: without `SQLITE_ENABLE_SESSION` there is no
+    // `sqlite3_session` type at all, and the file that uses one does not
+    // build. Anything that includes a vendored header has to see the flags
+    // that header was configured with.
+    let runtime_sqlite: Vec<String> =
+        cflags.iter().cloned().chain(SQLITE_DEFINES.iter().map(|d| (*d).into())).collect();
+    for (i, p) in sources.iter().enumerate() {
+        let name = RUNTIME_UNITS[i];
+        let flags = if name == "sqlite.c" { &runtime_sqlite } else { cflags };
+        units.push(Unit::new(p, name, flags));
+    }
+    // raylib takes the vendor flags and four defines of its own: which platform
+    // backend `rcore.c` compiles in, which GL profile `rlgl.h` targets, and
+    // which window system GLFW builds against. Without the first two it
+    // compiles to a library with no platform at all, and `rglfw.c` refuses
+    // outright with "Cannot disable Wayland and X11 at the same time".
+    //
+    // `-fno-strict-aliasing` is raylib's own Makefile's and stays: its image
+    // and mesh code reads the same buffer through more than one element type.
+    // Wayland is not built. It needs `wayland-scanner` and the protocol XML at
+    // build time, which is a code generator this project would have to carry
+    // and run; X11 through XWayland is what a Wayland session gives a program
+    // that asks for X11, and that is what this does today.
+    let raylib_flags: Vec<String> = vendor_flags
+        .iter()
+        .cloned()
+        .chain([
+            "-DPLATFORM_DESKTOP_GLFW".to_string(),
+            "-DGRAPHICS_API_OPENGL_33".to_string(),
+            "-D_GLFW_X11".to_string(),
+            "-D_GNU_SOURCE".to_string(),
+            "-fno-strict-aliasing".to_string(),
+            // Somebody else's code, and clang warns about it by default even
+            // with this project's own set filtered out: a tautological pointer
+            // comparison in stb_vorbis, which nobody here can act on and which
+            // would otherwise print on every build a program ever does.
+            "-w".to_string(),
+        ])
+        .collect();
+    // `rglfw.c` defines `_GNU_SOURCE` itself, guarded on not already having
+    // one, and then warns that ours redefined it. It is the one raylib unit
+    // that wants the macro left alone, which is what raylib's own Makefile
+    // says too.
+    let rglfw_flags: Vec<String> =
+        raylib_flags.iter().filter(|f| *f != "-D_GNU_SOURCE").cloned().collect();
+    let sqlite_flags: Vec<String> =
+        vendor_flags.iter().cloned().chain(SQLITE_DEFINES.iter().map(|d| (*d).into())).collect();
+    for (i, p) in vendored.iter().enumerate() {
+        let name = VENDOR_UNITS[i];
+        let flags = match name {
+            "vendor/raylib/rglfw.c" => &rglfw_flags,
+            n if n.starts_with("vendor/raylib/") || n.starts_with("vendor/raygui/") => {
+                &raylib_flags
+            }
+            "vendor/sqlite/sqlite3.c" => &sqlite_flags,
+            _ => &vendor_flags,
+        };
+        units.push(Unit::new(p, name, flags));
+    }
+    // `cxxshim.cc` is the one unit that must not be bitcode. Its
+    // `__throw_out_of_range_fmt` is weak so that libstdc++'s real one wins
+    // wherever `ada` puts that library on the line, and weak resolution
+    // against an archive is something the linker does and the LTO plugin does
+    // not: as bitcode the symbol is claimed before libstdc++ is consulted and
+    // the link fails with a duplicate definition, which is what every URL
+    // program did.
+    // Nor instrumented, for a reason that follows from not being bitcode. An
+    // ASan-instrumented object that is not bitcode puts its module constructor
+    // in a comdat the LTO object also defines, and the linker keeps the
+    // reference while discarding the definition: "defined in discarded
+    // section", on every program that reaches C++. There is nothing here for a
+    // sanitiser to find anyway, the whole file being `free` and `abort`.
+    let shim_flags: Vec<String> = cxx_nothrow_flags
+        .iter()
+        .filter(|f| f.as_str() != "-flto" && !sanitize_flags.contains(&f.as_str()))
+        .cloned()
+        .collect();
+    for (i, p) in vendored_cxx.iter().enumerate() {
+        let name = VENDOR_CXX_UNITS[i];
+        let flags = match name {
+            "cxxshim.cc" => &shim_flags,
+            n if CXX_THROWS.contains(&n) => &cxx_flags,
+            _ => &cxx_nothrow_flags,
+        };
+        units.push(Unit::new(p, name, flags));
+    }
+    for (i, p) in boringssl.iter().enumerate() {
+        units.push(Unit::new(p, BORINGSSL_UNITS[i], &bssl_flags));
+    }
+    for (i, p) in boringssl_asm.iter().enumerate() {
+        units.push(Unit::new(p, BORINGSSL_ASM[i], &bssl_asm_flags));
+    }
+    // One define per library, which is the whole of what ICU's own build
+    // system contributes here. Each says which of the two a unit is compiling
+    // into, and the headers read it to decide what is exported; a `common`
+    // unit built as `i18n` links and then resolves the wrong visibility.
+    let icu_common: Vec<String> =
+        icu_flags.iter().cloned().chain(["-DU_COMMON_IMPLEMENTATION=1".to_string()]).collect();
+    let icu_i18n: Vec<String> =
+        icu_flags.iter().cloned().chain(["-DU_I18N_IMPLEMENTATION=1".to_string()]).collect();
+    for (i, p) in icu.iter().enumerate() {
+        let name = ICU_UNITS[i];
+        // The stub is the common library's symbol, so it takes that define.
+        let flags = if name.starts_with("vendor/icu/i18n/") { &icu_i18n } else { &icu_common };
+        units.push(Unit::new(p, name, flags));
+    }
+    // The data is not here. It is sliced to the program that asked for it, so
+    // it is compiled beside that program's own object rather than shared: the
+    // archive is one per machine and the package is one per program.
+    // raylib reaches the window system's own headers, `X11/Xlib.h` on Linux
+    // and Cocoa on macOS, and those belong to the machine rather than to any
+    // compiler: zig bundles a libc for every target it knows and no target's
+    // X11. So a cross build leaves them out, and `gl_libraries` refuses a
+    // program that reaches one by name rather than letting the link say it
+    // eight hundred symbols later.
+    if tc.cross() {
+        units.retain(|u| {
+            let n = u.obj.as_str();
+            !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
+        });
+    }
+
+    units
+}
+
+/// The runtime's translation units, in the order a reader should meet them.
+///
+/// `core` holds the counts and the allocator every other one calls into, so it
+/// is compiled with the program rather than prebuilt: `-flto` is what lets a
+/// dup and a drop inline into the code the emitter wrote, and that only works
+/// while the runtime is bitcode at link time.
+pub const RUNTIME_UNITS: [&str; 76] = [
+    "core.c", "cycle.c", "atomics.c", "text.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
+    "bigint.c", "buffer.c", "blob.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
+    "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
+    "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
+    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c", "pty.c", "assert.c",
+    // The structured clone's runtime half: the memo, and the three array
+    // shapes. Its own unit because `structuredClone` is a global a program
+    // with no threads in it calls, so it cannot live beside `postMessage`,
+    // and because a program that calls neither should link neither.
+    "clone.c",
+    // `node:worker_threads`. A worker is a `pthread` running an entry point
+    // this binary already has, with a loop of its own and the completion queue
+    // that already existed between two loops as the port between them.
+    "worker.c",
+    // `tsllvm:parallel`. Its own unit because nothing in it may carry
+    // `Flag::LOOP`: a `parMap` returns with every slice finished, so a program
+    // that writes one must not gain an event loop it would otherwise not have.
+    "parallel.c",
+    // `tsllvm:sql`, which is postgres over protocol version 3 on the socket
+    // this project already has. `NEXT-POSTGRES.md` measures why it is not
+    // libpq, and it is not that libpq is slow.
+    "pg.c",
+    // `Intl`, which is ICU4C bound directly: `vendor/icu/` is the library and
+    // this is the binding over it. Its own unit because a program that never
+    // writes `Intl` should take neither the wrappers nor, through them, the
+    // 31.6 MB data package the archive holds beside them.
+    "intl.c",
+    // `node:sqlite`, over the amalgamation in `vendor/sqlite/`. What is here is
+    // opening a connection, stepping a statement and reading one cell; a result
+    // row never crosses this boundary as a row, because the column list is
+    // known before the program runs and the reads are emitted.
+    "sqlite.c",
+    // `node:ffi`. Three calls and no marshalling: what a foreign call costs is
+    // the instruction the emitter wrote through the address this resolved.
+    "ffi.c",
+    // Node-API. Its own unit because it is two things nothing else here wants:
+    // an object model on the addon's side of the boundary, and the `napi_*`
+    // symbols a published addon resolves against this program. A program that
+    // imports no `.node` file reaches none of it.
+    //
+    // `napi_todo.c` is the rest of that surface, generated from the headers by
+    // `benchmarks/napi/gen-todo.py` and refusing by name. It is not padding: an
+    // addon that imports a symbol rather than resolving it with `dlsym` does
+    // not link without one, and `swc` imports 45 while calling 6.
+    "napi.c", "napi_todo.c",
+    // Node-API's asynchronous half, which is a unit of its own for one reason:
+    // `LOOP` is a property of the unit rather than of the helper, so a promise
+    // helper in `napi.c` would mark every conversion beside it and any program
+    // calling an addon would drain the loop. That is 105 KB against 409 on
+    // `benchmarks/napi/addon.ts`.
+    "napi_async.c",
+    // `node:stream`'s own shape over the web streams, and the file that feeds
+    // one. Its own unit because neither half belongs to the other two:
+    // `stream.c` is the Streams Standard and knows nothing of listeners, and
+    // `fs.c` would pull the whole stream layer into every program that opens a
+    // file if it named it.
+    "nodestream.c",
+    // `node:child_process`'s synchronous half. Its own unit because it is on
+    // no other program's path: nothing else here spawns, and `posix_spawn`,
+    // `waitpid` and a poll over three descriptors belong nowhere near the
+    // file layer that would otherwise have carried them.
+    "child.c",
+    // `tsllvm:gfx`. One unit per capability, all six generated from `raylib.h`
+    // by `runtime/vendor/raylib/genshim.py`, with the hand-written half in
+    // front of them: 568 wrappers nobody should read and 23 that had to be
+    // written.
+    "gfx.c", "gfx_core.c", "gfx_shapes.c", "gfx_textures.c", "gfx_text.c",
+    "gfx_models.c", "gfx_audio.c",
+    // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode
+    // UI. Both are libraries raylib ships beside itself and both are bound by
+    // the same generator from the same parse.
+    "gfx_gl.c", "gfx_gui.c",
+];
+
+/// The vendored ones, which are somebody else's code and are compiled without
+/// this project's warning set.
+///
+/// `-Werror` over generated C reports things nobody here can act on, and
+/// turning a single warning off for everyone to accommodate it would be worse.
+/// The standard, the optimisation level and `-flto` are still the same, so the
+/// object is the same kind of object every other unit produces.
+pub const VENDOR_UNITS: [&str; 64] = [
+    "vendor/picohttpparser/picohttpparser.c",
+    // zlib-ng, which is `node:zlib` and HTTP content encoding.
+    //
+    // The portable half of it: no runtime dispatch, no per-file vector flags
+    // and so no `cpu_features` table to keep, which is what made it vendorable
+    // the way BoringSSL was. `runtime/vendor/NOTICE` carries the measurement
+    // against zlib and against zlib-ng's own vector build.
+    "vendor/zlib-ng/adler32.c", "vendor/zlib-ng/arch/generic/adler32_c.c",
+    "vendor/zlib-ng/arch/generic/chunkset_c.c",
+    "vendor/zlib-ng/arch/generic/compare256_c.c",
+    "vendor/zlib-ng/arch/generic/crc32_braid_c.c",
+    "vendor/zlib-ng/arch/generic/crc32_chorba_c.c",
+    "vendor/zlib-ng/arch/generic/slide_hash_c.c", "vendor/zlib-ng/compress.c",
+    "vendor/zlib-ng/cpu_features.c", "vendor/zlib-ng/crc32_braid_comb.c",
+    "vendor/zlib-ng/crc32.c", "vendor/zlib-ng/deflate.c", "vendor/zlib-ng/deflate_fast.c",
+    "vendor/zlib-ng/deflate_huff.c", "vendor/zlib-ng/deflate_medium.c",
+    "vendor/zlib-ng/deflate_quick.c", "vendor/zlib-ng/deflate_rle.c",
+    "vendor/zlib-ng/deflate_slow.c", "vendor/zlib-ng/deflate_stored.c",
+    "vendor/zlib-ng/functable.c", "vendor/zlib-ng/infback.c", "vendor/zlib-ng/inflate.c",
+    "vendor/zlib-ng/inftrees.c", "vendor/zlib-ng/insert_string.c", "vendor/zlib-ng/trees.c",
+    "vendor/zlib-ng/uncompr.c", "vendor/zlib-ng/zutil.c",
+    // nghttp2, which is `node:http2`. MIT, twenty-six plain C files, one
+    // hand-written `config.h` of four defines and one generated version
+    // header: no cmake, and 151,976 bytes linked into a program that opens a
+    // session. `runtime/vendor/NOTICE` carries the comparison.
+    "vendor/nghttp2/nghttp2_alpn.c", "vendor/nghttp2/nghttp2_buf.c",
+    "vendor/nghttp2/nghttp2_callbacks.c", "vendor/nghttp2/nghttp2_debug.c",
+    "vendor/nghttp2/nghttp2_extpri.c", "vendor/nghttp2/nghttp2_frame.c",
+    "vendor/nghttp2/nghttp2_hd.c", "vendor/nghttp2/nghttp2_hd_huffman.c",
+    "vendor/nghttp2/nghttp2_hd_huffman_data.c", "vendor/nghttp2/nghttp2_helper.c",
+    "vendor/nghttp2/nghttp2_http.c", "vendor/nghttp2/nghttp2_map.c",
+    "vendor/nghttp2/nghttp2_mem.c", "vendor/nghttp2/nghttp2_option.c",
+    "vendor/nghttp2/nghttp2_outbound_item.c", "vendor/nghttp2/nghttp2_pq.c",
+    "vendor/nghttp2/nghttp2_priority_spec.c", "vendor/nghttp2/nghttp2_queue.c",
+    "vendor/nghttp2/nghttp2_ratelim.c", "vendor/nghttp2/nghttp2_rcbuf.c",
+    "vendor/nghttp2/nghttp2_session.c", "vendor/nghttp2/nghttp2_stream.c",
+    "vendor/nghttp2/nghttp2_submit.c", "vendor/nghttp2/nghttp2_time.c",
+    "vendor/nghttp2/nghttp2_version.c", "vendor/nghttp2/sfparse.c",
+    // termbox2, which is `tsllvm:tui`. The header is the library and this is
+    // the one unit that asks it for the implementation; see the NOTICE beside
+    // it for the two patches the vendored copy carries.
+    "vendor/termbox2/termbox2.c",
+    // raylib, which is `tsllvm:gfx`. Seven units, zlib licence, pure C: no
+    // libstdc++, which is what makes it compatible with a runtime that goes
+    // out of its way not to link one.
+    //
+    // What is vendored is the desktop GLFW platform and nothing else: no
+    // Android, DRM, RGFW, SDL, web or win32 `rcore`, no Wayland or Win32 half
+    // of GLFW, no GLES loader and no software rasteriser. 15 MB of raylib's
+    // `src/` became 11, and 1.9 of it compressed into this binary.
+    //
+    // Every `SUPPORT_FILEFORMAT_*` in `config.h` is on, which is the opposite
+    // trim and deliberate: the formats are code that is already vendored, and
+    // a game whose textures happen to be JPEG should not meet a refusal that
+    // exists only because raylib's default build is sized for a demo.
+    "vendor/raylib/rcore.c", "vendor/raylib/rshapes.c",
+    "vendor/raylib/rtextures.c", "vendor/raylib/rtext.c",
+    "vendor/raylib/rmodels.c", "vendor/raylib/raudio.c",
+    "vendor/raylib/rglfw.c",
+    // raygui, which is `tsllvm:gfx/gui`. One header, 61 controls, and the
+    // reason a tool with a properties panel is a hundred lines of TypeScript.
+    // A vendored unit rather than one of ours, so raygui's own warnings are
+    // not this project's to answer.
+    "vendor/raygui/raygui.c",
+    // SQLite, which is `node:sqlite`. One translation unit of 269,668 lines,
+    // public domain, generated by `vendor/sqlite/update.sh` rather than taken
+    // from the zip sqlite.org publishes: two of the defines only take effect
+    // while the parser is being generated. `runtime/vendor/NOTICE` carries the
+    // define set, what each half of it measured, and why `THREADSAFE` is 2.
+    "vendor/sqlite/sqlite3.c",
+];
+
+/// SQLite's defines, which are in `sqlite_defines.rs` beside `Cargo.toml`.
+///
+/// A file rather than a constant because a build script cannot read a `const`
+/// out of the crate it builds, and `crates/sqlcheck/build.rs` compiles the same
+/// amalgamation into the compiler so that a statement can be prepared while
+/// compiling. What each define is for, and the other three readers, are
+/// written there.
+pub const SQLITE_DEFINES: [&str; 15] = include!("../../../../sqlite_defines.rs");
+
+/// BoringSSL, which is `node:crypto`, `crypto.subtle`, `node:tls` and
+/// `node:https`.
+///
+/// The list is `gen/sources.json`'s, which is BoringSSL's own manifest and is
+/// vendored beside the sources so the next update regenerates this rather than
+/// curating it. Three of its targets are taken: `bcm` (the module holding the
+/// primitives), `crypto` and `ssl`.
+///
+/// Nothing here needs cmake, Go or perl, which is what made it vendorable at
+/// all: `gen/` holds the pre-generated assembly and error tables that
+/// BoringSSL's own build would otherwise produce, so plain clang compiles all
+/// 405 of these.
+pub const BORINGSSL_UNITS: [&str; 282] = [
+    "vendor/boringssl/crypto/aes/aes.cc", "vendor/boringssl/crypto/asn1/a_bitstr.cc",
+    "vendor/boringssl/crypto/asn1/a_bool.cc", "vendor/boringssl/crypto/asn1/a_d2i_fp.cc",
+    "vendor/boringssl/crypto/asn1/a_dup.cc", "vendor/boringssl/crypto/asn1/a_gentm.cc",
+    "vendor/boringssl/crypto/asn1/a_i2d_fp.cc", "vendor/boringssl/crypto/asn1/a_int.cc",
+    "vendor/boringssl/crypto/asn1/a_mbstr.cc", "vendor/boringssl/crypto/asn1/a_object.cc",
+    "vendor/boringssl/crypto/asn1/a_octet.cc", "vendor/boringssl/crypto/asn1/a_strex.cc",
+    "vendor/boringssl/crypto/asn1/a_strnid.cc", "vendor/boringssl/crypto/asn1/a_time.cc",
+    "vendor/boringssl/crypto/asn1/a_type.cc", "vendor/boringssl/crypto/asn1/a_utctm.cc",
+    "vendor/boringssl/crypto/asn1/asn1_lib.cc", "vendor/boringssl/crypto/asn1/asn1_par.cc",
+    "vendor/boringssl/crypto/asn1/asn_pack.cc", "vendor/boringssl/crypto/asn1/f_int.cc",
+    "vendor/boringssl/crypto/asn1/f_string.cc", "vendor/boringssl/crypto/asn1/posix_time.cc",
+    "vendor/boringssl/crypto/asn1/tasn_dec.cc", "vendor/boringssl/crypto/asn1/tasn_enc.cc",
+    "vendor/boringssl/crypto/asn1/tasn_fre.cc", "vendor/boringssl/crypto/asn1/tasn_new.cc",
+    "vendor/boringssl/crypto/asn1/tasn_typ.cc", "vendor/boringssl/crypto/asn1/tasn_utl.cc",
+    "vendor/boringssl/crypto/base64/base64.cc", "vendor/boringssl/crypto/bio/bio.cc",
+    "vendor/boringssl/crypto/bio/bio_mem.cc", "vendor/boringssl/crypto/bio/connect.cc",
+    "vendor/boringssl/crypto/bio/errno.cc", "vendor/boringssl/crypto/bio/fd.cc",
+    "vendor/boringssl/crypto/bio/file.cc", "vendor/boringssl/crypto/bio/hexdump.cc",
+    "vendor/boringssl/crypto/bio/pair.cc", "vendor/boringssl/crypto/bio/printf.cc",
+    "vendor/boringssl/crypto/bio/socket.cc", "vendor/boringssl/crypto/bio/socket_helper.cc",
+    "vendor/boringssl/crypto/blake2/blake2.cc", "vendor/boringssl/crypto/bn/bn_asn1.cc",
+    "vendor/boringssl/crypto/bn/convert.cc", "vendor/boringssl/crypto/bn/div.cc",
+    "vendor/boringssl/crypto/bn/exponentiation.cc", "vendor/boringssl/crypto/bn/sqrt.cc",
+    "vendor/boringssl/crypto/buf/buf.cc", "vendor/boringssl/crypto/bytestring/asn1_compat.cc",
+    "vendor/boringssl/crypto/bytestring/ber.cc", "vendor/boringssl/crypto/bytestring/cbb.cc",
+    "vendor/boringssl/crypto/bytestring/cbs.cc", "vendor/boringssl/crypto/bytestring/unicode.cc",
+    "vendor/boringssl/crypto/chacha/chacha.cc", "vendor/boringssl/crypto/cipher/derive_key.cc",
+    "vendor/boringssl/crypto/cipher/e_aesctrhmac.cc",
+    "vendor/boringssl/crypto/cipher/e_aeseax.cc",
+    "vendor/boringssl/crypto/cipher/e_aesgcmsiv.cc",
+    "vendor/boringssl/crypto/cipher/e_chacha20poly1305.cc",
+    "vendor/boringssl/crypto/cipher/e_des.cc", "vendor/boringssl/crypto/cipher/e_null.cc",
+    "vendor/boringssl/crypto/cipher/e_rc2.cc", "vendor/boringssl/crypto/cipher/e_rc4.cc",
+    "vendor/boringssl/crypto/cipher/e_tls.cc", "vendor/boringssl/crypto/cipher/get_cipher.cc",
+    "vendor/boringssl/crypto/cipher/tls_cbc.cc", "vendor/boringssl/crypto/cms/cms.cc",
+    "vendor/boringssl/crypto/conf/conf.cc", "vendor/boringssl/crypto/cpu_aarch64_apple.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_fuchsia.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_linux.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_openbsd.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_sysreg.cc",
+    "vendor/boringssl/crypto/cpu_aarch64_win.cc", "vendor/boringssl/crypto/cpu_arm_freebsd.cc",
+    "vendor/boringssl/crypto/cpu_arm_linux.cc", "vendor/boringssl/crypto/cpu_intel.cc",
+    "vendor/boringssl/crypto/crypto.cc", "vendor/boringssl/crypto/curve25519/curve25519.cc",
+    "vendor/boringssl/crypto/curve25519/curve25519_64_adx.cc",
+    "vendor/boringssl/crypto/curve25519/spake25519.cc", "vendor/boringssl/crypto/des/des.cc",
+    "vendor/boringssl/crypto/dh/dh_asn1.cc", "vendor/boringssl/crypto/dh/params.cc",
+    "vendor/boringssl/crypto/digest/digest_extra.cc", "vendor/boringssl/crypto/dsa/dsa.cc",
+    "vendor/boringssl/crypto/dsa/dsa_asn1.cc", "vendor/boringssl/crypto/ec/ec_asn1.cc",
+    "vendor/boringssl/crypto/ec/ec_derive.cc", "vendor/boringssl/crypto/ec/hash_to_curve.cc",
+    "vendor/boringssl/crypto/ecdh/ecdh.cc", "vendor/boringssl/crypto/ecdsa/ecdsa_asn1.cc",
+    "vendor/boringssl/crypto/ecdsa/ecdsa_p1363.cc", "vendor/boringssl/crypto/engine/engine.cc",
+    "vendor/boringssl/crypto/err/err.cc", "vendor/boringssl/crypto/evp/evp.cc",
+    "vendor/boringssl/crypto/evp/evp_asn1.cc", "vendor/boringssl/crypto/evp/evp_ctx.cc",
+    "vendor/boringssl/crypto/evp/evp_kem.cc", "vendor/boringssl/crypto/evp/p_dh.cc",
+    "vendor/boringssl/crypto/evp/p_dsa.cc", "vendor/boringssl/crypto/evp/p_ec.cc",
+    "vendor/boringssl/crypto/evp/p_ed25519.cc", "vendor/boringssl/crypto/evp/p_hkdf.cc",
+    "vendor/boringssl/crypto/evp/p_mldsa.cc", "vendor/boringssl/crypto/evp/p_mlkem.cc",
+    "vendor/boringssl/crypto/evp/p_rsa.cc", "vendor/boringssl/crypto/evp/p_x25519.cc",
+    "vendor/boringssl/crypto/evp/p_xwing.cc", "vendor/boringssl/crypto/evp/pbkdf.cc",
+    "vendor/boringssl/crypto/evp/print.cc", "vendor/boringssl/crypto/evp/scrypt.cc",
+    "vendor/boringssl/crypto/evp/sign.cc", "vendor/boringssl/crypto/ex_data.cc",
+    "vendor/boringssl/crypto/fipsmodule/bcm.cc",
+    "vendor/boringssl/crypto/fipsmodule/fips_shared_support.cc",
+    "vendor/boringssl/crypto/fuzzer_mode.cc", "vendor/boringssl/crypto/hpke/hpke.cc",
+    "vendor/boringssl/crypto/hrss/hrss.cc", "vendor/boringssl/crypto/lhash/lhash.cc",
+    "vendor/boringssl/crypto/md4/md4.cc", "vendor/boringssl/crypto/md5/md5.cc",
+    "vendor/boringssl/crypto/mem.cc", "vendor/boringssl/crypto/mldsa/mldsa.cc",
+    "vendor/boringssl/crypto/mlkem/mlkem.cc", "vendor/boringssl/crypto/obj/obj.cc",
+    "vendor/boringssl/crypto/obj/obj_xref.cc", "vendor/boringssl/crypto/pem/pem_all.cc",
+    "vendor/boringssl/crypto/pem/pem_info.cc", "vendor/boringssl/crypto/pem/pem_lib.cc",
+    "vendor/boringssl/crypto/pem/pem_oth.cc", "vendor/boringssl/crypto/pem/pem_pk8.cc",
+    "vendor/boringssl/crypto/pem/pem_pkey.cc", "vendor/boringssl/crypto/pem/pem_x509.cc",
+    "vendor/boringssl/crypto/pem/pem_xaux.cc", "vendor/boringssl/crypto/pkcs7/pkcs7.cc",
+    "vendor/boringssl/crypto/pkcs7/pkcs7_x509.cc", "vendor/boringssl/crypto/pkcs8/p5_pbev2.cc",
+    "vendor/boringssl/crypto/pkcs8/pkcs8.cc", "vendor/boringssl/crypto/pkcs8/pkcs8_x509.cc",
+    "vendor/boringssl/crypto/poly1305/poly1305.cc",
+    "vendor/boringssl/crypto/poly1305/poly1305_arm.cc",
+    "vendor/boringssl/crypto/poly1305/poly1305_vec.cc", "vendor/boringssl/crypto/pool/pool.cc",
+    "vendor/boringssl/crypto/rand/deterministic.cc",
+    "vendor/boringssl/crypto/rand/fork_detect.cc", "vendor/boringssl/crypto/rand/forkunsafe.cc",
+    "vendor/boringssl/crypto/rand/getentropy.cc", "vendor/boringssl/crypto/rand/ios.cc",
+    "vendor/boringssl/crypto/rand/rand.cc", "vendor/boringssl/crypto/rand/trusty.cc",
+    "vendor/boringssl/crypto/rand/urandom.cc", "vendor/boringssl/crypto/rand/windows.cc",
+    "vendor/boringssl/crypto/rc4/rc4.cc", "vendor/boringssl/crypto/refcount.cc",
+    "vendor/boringssl/crypto/rsa/rsa_asn1.cc", "vendor/boringssl/crypto/rsa/rsa_crypt.cc",
+    "vendor/boringssl/crypto/rsa/rsa_extra.cc", "vendor/boringssl/crypto/rsa/rsa_print.cc",
+    "vendor/boringssl/crypto/sha/sha1.cc", "vendor/boringssl/crypto/sha/sha256.cc",
+    "vendor/boringssl/crypto/sha/sha512.cc", "vendor/boringssl/crypto/siphash/siphash.cc",
+    "vendor/boringssl/crypto/slhdsa/slhdsa.cc",
+    "vendor/boringssl/crypto/spake2plus/spake2plus.cc", "vendor/boringssl/crypto/stack/stack.cc",
+    "vendor/boringssl/crypto/thread.cc", "vendor/boringssl/crypto/thread_none.cc",
+    "vendor/boringssl/crypto/thread_pthread.cc", "vendor/boringssl/crypto/thread_win.cc",
+    "vendor/boringssl/crypto/trust_token/pmbtoken.cc",
+    "vendor/boringssl/crypto/trust_token/trust_token.cc",
+    "vendor/boringssl/crypto/trust_token/voprf.cc", "vendor/boringssl/crypto/x509/a_digest.cc",
+    "vendor/boringssl/crypto/x509/a_sign.cc", "vendor/boringssl/crypto/x509/a_verify.cc",
+    "vendor/boringssl/crypto/x509/algorithm.cc", "vendor/boringssl/crypto/x509/asn1_gen.cc",
+    "vendor/boringssl/crypto/x509/by_dir.cc", "vendor/boringssl/crypto/x509/by_file.cc",
+    "vendor/boringssl/crypto/x509/i2d_pr.cc", "vendor/boringssl/crypto/x509/name_print.cc",
+    "vendor/boringssl/crypto/x509/policy.cc", "vendor/boringssl/crypto/x509/rsa_pss.cc",
+    "vendor/boringssl/crypto/x509/t_crl.cc", "vendor/boringssl/crypto/x509/t_req.cc",
+    "vendor/boringssl/crypto/x509/t_x509.cc", "vendor/boringssl/crypto/x509/t_x509a.cc",
+    "vendor/boringssl/crypto/x509/v3_akey.cc", "vendor/boringssl/crypto/x509/v3_akeya.cc",
+    "vendor/boringssl/crypto/x509/v3_alt.cc", "vendor/boringssl/crypto/x509/v3_bcons.cc",
+    "vendor/boringssl/crypto/x509/v3_bitst.cc", "vendor/boringssl/crypto/x509/v3_conf.cc",
+    "vendor/boringssl/crypto/x509/v3_cpols.cc", "vendor/boringssl/crypto/x509/v3_crld.cc",
+    "vendor/boringssl/crypto/x509/v3_enum.cc", "vendor/boringssl/crypto/x509/v3_extku.cc",
+    "vendor/boringssl/crypto/x509/v3_genn.cc", "vendor/boringssl/crypto/x509/v3_ia5.cc",
+    "vendor/boringssl/crypto/x509/v3_info.cc", "vendor/boringssl/crypto/x509/v3_int.cc",
+    "vendor/boringssl/crypto/x509/v3_lib.cc", "vendor/boringssl/crypto/x509/v3_ncons.cc",
+    "vendor/boringssl/crypto/x509/v3_ocsp.cc", "vendor/boringssl/crypto/x509/v3_pcons.cc",
+    "vendor/boringssl/crypto/x509/v3_pmaps.cc", "vendor/boringssl/crypto/x509/v3_prn.cc",
+    "vendor/boringssl/crypto/x509/v3_purp.cc", "vendor/boringssl/crypto/x509/v3_skey.cc",
+    "vendor/boringssl/crypto/x509/v3_utl.cc", "vendor/boringssl/crypto/x509/x509.cc",
+    "vendor/boringssl/crypto/x509/x509_att.cc", "vendor/boringssl/crypto/x509/x509_cmp.cc",
+    "vendor/boringssl/crypto/x509/x509_d2.cc", "vendor/boringssl/crypto/x509/x509_def.cc",
+    "vendor/boringssl/crypto/x509/x509_ext.cc", "vendor/boringssl/crypto/x509/x509_lu.cc",
+    "vendor/boringssl/crypto/x509/x509_mtc.cc", "vendor/boringssl/crypto/x509/x509_obj.cc",
+    "vendor/boringssl/crypto/x509/x509_req.cc", "vendor/boringssl/crypto/x509/x509_set.cc",
+    "vendor/boringssl/crypto/x509/x509_trs.cc", "vendor/boringssl/crypto/x509/x509_txt.cc",
+    "vendor/boringssl/crypto/x509/x509_v3.cc", "vendor/boringssl/crypto/x509/x509_vfy.cc",
+    "vendor/boringssl/crypto/x509/x509_vpm.cc", "vendor/boringssl/crypto/x509/x509cset.cc",
+    "vendor/boringssl/crypto/x509/x509name.cc", "vendor/boringssl/crypto/x509/x509rset.cc",
+    "vendor/boringssl/crypto/x509/x509spki.cc", "vendor/boringssl/crypto/x509/x_algor.cc",
+    "vendor/boringssl/crypto/x509/x_all.cc", "vendor/boringssl/crypto/x509/x_attrib.cc",
+    "vendor/boringssl/crypto/x509/x_crl.cc", "vendor/boringssl/crypto/x509/x_exten.cc",
+    "vendor/boringssl/crypto/x509/x_name.cc", "vendor/boringssl/crypto/x509/x_pubkey.cc",
+    "vendor/boringssl/crypto/x509/x_req.cc", "vendor/boringssl/crypto/x509/x_sig.cc",
+    "vendor/boringssl/crypto/x509/x_spki.cc", "vendor/boringssl/crypto/x509/x_x509.cc",
+    "vendor/boringssl/crypto/x509/x_x509a.cc", "vendor/boringssl/crypto/xwing/xwing.cc",
+    "vendor/boringssl/gen/crypto/err_data.cc", "vendor/boringssl/ssl/bio_ssl.cc",
+    "vendor/boringssl/ssl/d1_both.cc", "vendor/boringssl/ssl/d1_lib.cc",
+    "vendor/boringssl/ssl/d1_pkt.cc", "vendor/boringssl/ssl/d1_srtp.cc",
+    "vendor/boringssl/ssl/dtls_method.cc", "vendor/boringssl/ssl/dtls_record.cc",
+    "vendor/boringssl/ssl/encrypted_client_hello.cc", "vendor/boringssl/ssl/extensions.cc",
+    "vendor/boringssl/ssl/handoff.cc", "vendor/boringssl/ssl/handshake.cc",
+    "vendor/boringssl/ssl/handshake_client.cc", "vendor/boringssl/ssl/handshake_server.cc",
+    "vendor/boringssl/ssl/s3_both.cc", "vendor/boringssl/ssl/s3_lib.cc",
+    "vendor/boringssl/ssl/s3_pkt.cc", "vendor/boringssl/ssl/ssl_aead_ctx.cc",
+    "vendor/boringssl/ssl/ssl_asn1.cc", "vendor/boringssl/ssl/ssl_buffer.cc",
+    "vendor/boringssl/ssl/ssl_cert.cc", "vendor/boringssl/ssl/ssl_cipher.cc",
+    "vendor/boringssl/ssl/ssl_credential.cc", "vendor/boringssl/ssl/ssl_file.cc",
+    "vendor/boringssl/ssl/ssl_key_share.cc", "vendor/boringssl/ssl/ssl_lib.cc",
+    "vendor/boringssl/ssl/ssl_privkey.cc", "vendor/boringssl/ssl/ssl_session.cc",
+    "vendor/boringssl/ssl/ssl_stat.cc", "vendor/boringssl/ssl/ssl_transcript.cc",
+    "vendor/boringssl/ssl/ssl_versions.cc", "vendor/boringssl/ssl/ssl_x509.cc",
+    "vendor/boringssl/ssl/t1_enc.cc", "vendor/boringssl/ssl/tls13_both.cc",
+    "vendor/boringssl/ssl/tls13_client.cc", "vendor/boringssl/ssl/tls13_enc.cc",
+    "vendor/boringssl/ssl/tls13_server.cc", "vendor/boringssl/ssl/tls_method.cc",
+    "vendor/boringssl/ssl/tls_record.cc"
+];
+
+/// The assembly beside it, which is where the speed is: SHA on the SHA
+/// extensions, AES-GCM on VAES, and the bignum cores.
+///
+/// Every one of these is compiled on every platform, because each guards
+/// itself (`#if !defined(OPENSSL_NO_ASM) && defined(OPENSSL_X86_64) &&
+/// defined(__ELF__)`) and the ones that do not apply produce an empty object.
+/// That is why there is no per-platform list here to rot.
+pub const BORINGSSL_ASM: [&str; 123] = [
+    "vendor/boringssl/crypto/curve25519/asm/x25519-asm-arm.S",
+    "vendor/boringssl/crypto/hrss/asm/poly_rq_mul.S",
+    "vendor/boringssl/crypto/poly1305/poly1305_arm_asm.S",
+    "vendor/boringssl/gen/bcm/aes-gcm-avx2-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/aes-gcm-avx2-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/aes-gcm-avx512-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/aes-gcm-avx512-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/aesni-gcm-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/aesni-gcm-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/aesni-x86-apple.S", "vendor/boringssl/gen/bcm/aesni-x86-linux.S",
+    "vendor/boringssl/gen/bcm/aesni-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/aesni-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/aesv8-armv7-linux.S",
+    "vendor/boringssl/gen/bcm/aesv8-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/aesv8-armv8-linux.S", "vendor/boringssl/gen/bcm/aesv8-armv8-win.S",
+    "vendor/boringssl/gen/bcm/aesv8-gcm-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/aesv8-gcm-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/aesv8-gcm-armv8-win.S",
+    "vendor/boringssl/gen/bcm/armv4-mont-linux.S", "vendor/boringssl/gen/bcm/armv8-mont-apple.S",
+    "vendor/boringssl/gen/bcm/armv8-mont-linux.S", "vendor/boringssl/gen/bcm/armv8-mont-win.S",
+    "vendor/boringssl/gen/bcm/bn-586-apple.S", "vendor/boringssl/gen/bcm/bn-586-linux.S",
+    "vendor/boringssl/gen/bcm/bn-armv8-apple.S", "vendor/boringssl/gen/bcm/bn-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/bn-armv8-win.S", "vendor/boringssl/gen/bcm/bsaes-armv7-linux.S",
+    "vendor/boringssl/gen/bcm/co-586-apple.S", "vendor/boringssl/gen/bcm/co-586-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-armv4-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-neon-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/ghash-neon-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-neon-armv8-win.S",
+    "vendor/boringssl/gen/bcm/ghash-ssse3-x86-apple.S",
+    "vendor/boringssl/gen/bcm/ghash-ssse3-x86-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-ssse3-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/ghash-ssse3-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-x86-apple.S", "vendor/boringssl/gen/bcm/ghash-x86-linux.S",
+    "vendor/boringssl/gen/bcm/ghash-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/ghash-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/ghashv8-armv7-linux.S",
+    "vendor/boringssl/gen/bcm/ghashv8-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/ghashv8-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/ghashv8-armv8-win.S",
+    "vendor/boringssl/gen/bcm/p256-armv8-asm-apple.S",
+    "vendor/boringssl/gen/bcm/p256-armv8-asm-linux.S",
+    "vendor/boringssl/gen/bcm/p256-armv8-asm-win.S",
+    "vendor/boringssl/gen/bcm/p256-x86_64-asm-apple.S",
+    "vendor/boringssl/gen/bcm/p256-x86_64-asm-linux.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-armv8-asm-apple.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-armv8-asm-linux.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-armv8-asm-win.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-x86_64-asm-apple.S",
+    "vendor/boringssl/gen/bcm/p256_beeu-x86_64-asm-linux.S",
+    "vendor/boringssl/gen/bcm/rdrand-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/rdrand-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/rsaz-avx2-apple.S", "vendor/boringssl/gen/bcm/rsaz-avx2-linux.S",
+    "vendor/boringssl/gen/bcm/sha1-586-apple.S", "vendor/boringssl/gen/bcm/sha1-586-linux.S",
+    "vendor/boringssl/gen/bcm/sha1-armv4-large-linux.S",
+    "vendor/boringssl/gen/bcm/sha1-armv8-apple.S", "vendor/boringssl/gen/bcm/sha1-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/sha1-armv8-win.S", "vendor/boringssl/gen/bcm/sha1-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/sha1-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/sha256-586-apple.S", "vendor/boringssl/gen/bcm/sha256-586-linux.S",
+    "vendor/boringssl/gen/bcm/sha256-armv4-linux.S",
+    "vendor/boringssl/gen/bcm/sha256-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/sha256-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/sha256-armv8-win.S",
+    "vendor/boringssl/gen/bcm/sha256-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/sha256-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/sha512-586-apple.S", "vendor/boringssl/gen/bcm/sha512-586-linux.S",
+    "vendor/boringssl/gen/bcm/sha512-armv4-linux.S",
+    "vendor/boringssl/gen/bcm/sha512-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/sha512-armv8-linux.S",
+    "vendor/boringssl/gen/bcm/sha512-armv8-win.S",
+    "vendor/boringssl/gen/bcm/sha512-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/sha512-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/vpaes-armv7-linux.S",
+    "vendor/boringssl/gen/bcm/vpaes-armv8-apple.S",
+    "vendor/boringssl/gen/bcm/vpaes-armv8-linux.S", "vendor/boringssl/gen/bcm/vpaes-armv8-win.S",
+    "vendor/boringssl/gen/bcm/vpaes-x86-apple.S", "vendor/boringssl/gen/bcm/vpaes-x86-linux.S",
+    "vendor/boringssl/gen/bcm/vpaes-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/vpaes-x86_64-linux.S", "vendor/boringssl/gen/bcm/x86-mont-apple.S",
+    "vendor/boringssl/gen/bcm/x86-mont-linux.S", "vendor/boringssl/gen/bcm/x86_64-mont-apple.S",
+    "vendor/boringssl/gen/bcm/x86_64-mont-linux.S",
+    "vendor/boringssl/gen/bcm/x86_64-mont5-apple.S",
+    "vendor/boringssl/gen/bcm/x86_64-mont5-linux.S",
+    "vendor/boringssl/gen/crypto/aes128gcmsiv-x86_64-apple.S",
+    "vendor/boringssl/gen/crypto/aes128gcmsiv-x86_64-linux.S",
+    "vendor/boringssl/gen/crypto/chacha-armv4-linux.S",
+    "vendor/boringssl/gen/crypto/chacha-armv8-apple.S",
+    "vendor/boringssl/gen/crypto/chacha-armv8-linux.S",
+    "vendor/boringssl/gen/crypto/chacha-armv8-win.S",
+    "vendor/boringssl/gen/crypto/chacha-x86-apple.S",
+    "vendor/boringssl/gen/crypto/chacha-x86-linux.S",
+    "vendor/boringssl/gen/crypto/chacha-x86_64-apple.S",
+    "vendor/boringssl/gen/crypto/chacha-x86_64-linux.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_armv8-apple.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_armv8-linux.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_armv8-win.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_x86_64-apple.S",
+    "vendor/boringssl/gen/crypto/chacha20_poly1305_x86_64-linux.S",
+    "vendor/boringssl/gen/crypto/md5-586-apple.S", "vendor/boringssl/gen/crypto/md5-586-linux.S",
+    "vendor/boringssl/gen/crypto/md5-x86_64-apple.S",
+    "vendor/boringssl/gen/crypto/md5-x86_64-linux.S",
+    "vendor/boringssl/third_party/fiat/asm/fiat_curve25519_adx_mul.S",
+    "vendor/boringssl/third_party/fiat/asm/fiat_curve25519_adx_square.S",
+    "vendor/boringssl/third_party/fiat/asm/fiat_p256_adx_mul.S",
+    "vendor/boringssl/third_party/fiat/asm/fiat_p256_adx_sqr.S"
+];
+
+/// ICU4C's two libraries, which are what `Intl` is.
+///
+/// The lists are `common/sources.txt` and `i18n/sources.txt` read in order,
+/// and both manifests are vendored beside the sources so the next upgrade
+/// regenerates this rather than curating it, exactly as BoringSSL's
+/// `gen/sources.json` does. Nothing here needs ICU's configure: `platform.h`
+/// is checked in rather than generated, so the only thing its build system
+/// contributes is one define per library, which `objects` passes.
+///
+/// Whole rather than pared down. What a program does not reach costs it
+/// nothing, the archive being taken a member at a time and `--gc-sections`
+/// taking the rest. `NEXT-ICU.md` has the two axes `--icu` slices along, and
+/// neither of them is a shorter list than this: the code axis was measured at
+/// 4,136 bytes of 2,374,912 and declined.
+pub const ICU_UNITS: [&str; 457] = [
+    // ICU's own empty package, which is here for the archive's sake rather
+    // than for any program's. A program that reaches `Intl` carries its own
+    // sliced package and defines `icudt78_dat` before the archive is read, so
+    // this member is never taken; the runtime's C tests link every unit and
+    // define none, and without it they do not link at all.
+    "vendor/icu/stubdata/stubdata.cpp",
+    "vendor/icu/common/appendable.cpp", "vendor/icu/common/bmpset.cpp",
+    "vendor/icu/common/brkeng.cpp", "vendor/icu/common/brkiter.cpp",
+    "vendor/icu/common/bytesinkutil.cpp", "vendor/icu/common/bytestream.cpp",
+    "vendor/icu/common/bytestrie.cpp", "vendor/icu/common/bytestriebuilder.cpp",
+    "vendor/icu/common/bytestrieiterator.cpp", "vendor/icu/common/caniter.cpp",
+    "vendor/icu/common/characterproperties.cpp", "vendor/icu/common/chariter.cpp",
+    "vendor/icu/common/charstr.cpp", "vendor/icu/common/cmemory.cpp", "vendor/icu/common/cstr.cpp",
+    "vendor/icu/common/cstring.cpp", "vendor/icu/common/cwchar.cpp",
+    "vendor/icu/common/dictbe.cpp", "vendor/icu/common/dictionarydata.cpp",
+    "vendor/icu/common/dtintrv.cpp", "vendor/icu/common/edits.cpp",
+    "vendor/icu/common/emojiprops.cpp", "vendor/icu/common/errorcode.cpp",
+    "vendor/icu/common/filteredbrk.cpp", "vendor/icu/common/filterednormalizer2.cpp",
+    "vendor/icu/common/fixedstring.cpp", "vendor/icu/common/icudataver.cpp",
+    "vendor/icu/common/icuplug.cpp", "vendor/icu/common/loadednormalizer2impl.cpp",
+    "vendor/icu/common/localebuilder.cpp", "vendor/icu/common/localematcher.cpp",
+    "vendor/icu/common/localeprioritylist.cpp", "vendor/icu/common/locavailable.cpp",
+    "vendor/icu/common/locbased.cpp", "vendor/icu/common/locdispnames.cpp",
+    "vendor/icu/common/locdistance.cpp", "vendor/icu/common/locdspnm.cpp",
+    "vendor/icu/common/locid.cpp", "vendor/icu/common/loclikely.cpp",
+    "vendor/icu/common/loclikelysubtags.cpp", "vendor/icu/common/locmap.cpp",
+    "vendor/icu/common/locresdata.cpp", "vendor/icu/common/locutil.cpp",
+    "vendor/icu/common/lsr.cpp", "vendor/icu/common/lstmbe.cpp",
+    "vendor/icu/common/messagepattern.cpp", "vendor/icu/common/mlbe.cpp",
+    "vendor/icu/common/normalizer2.cpp", "vendor/icu/common/normalizer2impl.cpp",
+    "vendor/icu/common/normlzr.cpp", "vendor/icu/common/parsepos.cpp",
+    "vendor/icu/common/patternprops.cpp", "vendor/icu/common/pluralmap.cpp",
+    "vendor/icu/common/propname.cpp", "vendor/icu/common/propsvec.cpp",
+    "vendor/icu/common/punycode.cpp", "vendor/icu/common/putil.cpp", "vendor/icu/common/rbbi.cpp",
+    "vendor/icu/common/rbbi_cache.cpp", "vendor/icu/common/rbbidata.cpp",
+    "vendor/icu/common/rbbinode.cpp", "vendor/icu/common/rbbirb.cpp",
+    "vendor/icu/common/rbbiscan.cpp", "vendor/icu/common/rbbisetb.cpp",
+    "vendor/icu/common/rbbistbl.cpp", "vendor/icu/common/rbbitblb.cpp",
+    "vendor/icu/common/resbund.cpp", "vendor/icu/common/resbund_cnv.cpp",
+    "vendor/icu/common/resource.cpp", "vendor/icu/common/restrace.cpp",
+    "vendor/icu/common/ruleiter.cpp", "vendor/icu/common/schriter.cpp",
+    "vendor/icu/common/serv.cpp", "vendor/icu/common/servlk.cpp", "vendor/icu/common/servlkf.cpp",
+    "vendor/icu/common/servls.cpp", "vendor/icu/common/servnotf.cpp",
+    "vendor/icu/common/servrbf.cpp", "vendor/icu/common/servslkf.cpp",
+    "vendor/icu/common/sharedobject.cpp", "vendor/icu/common/simpleformatter.cpp",
+    "vendor/icu/common/static_unicode_sets.cpp", "vendor/icu/common/stringpiece.cpp",
+    "vendor/icu/common/stringtriebuilder.cpp", "vendor/icu/common/uarrsort.cpp",
+    "vendor/icu/common/ubidi.cpp", "vendor/icu/common/ubidi_props.cpp",
+    "vendor/icu/common/ubidiln.cpp", "vendor/icu/common/ubiditransform.cpp",
+    "vendor/icu/common/ubidiwrt.cpp", "vendor/icu/common/ubrk.cpp", "vendor/icu/common/ucase.cpp",
+    "vendor/icu/common/ucasemap.cpp", "vendor/icu/common/ucasemap_titlecase_brkiter.cpp",
+    "vendor/icu/common/ucat.cpp", "vendor/icu/common/uchar.cpp",
+    "vendor/icu/common/ucharstrie.cpp", "vendor/icu/common/ucharstriebuilder.cpp",
+    "vendor/icu/common/ucharstrieiterator.cpp", "vendor/icu/common/uchriter.cpp",
+    "vendor/icu/common/ucln_cmn.cpp", "vendor/icu/common/ucmndata.cpp",
+    "vendor/icu/common/ucnv.cpp", "vendor/icu/common/ucnv2022.cpp",
+    "vendor/icu/common/ucnv_bld.cpp", "vendor/icu/common/ucnv_cb.cpp",
+    "vendor/icu/common/ucnv_cnv.cpp", "vendor/icu/common/ucnv_ct.cpp",
+    "vendor/icu/common/ucnv_err.cpp", "vendor/icu/common/ucnv_ext.cpp",
+    "vendor/icu/common/ucnv_io.cpp", "vendor/icu/common/ucnv_lmb.cpp",
+    "vendor/icu/common/ucnv_set.cpp", "vendor/icu/common/ucnv_u16.cpp",
+    "vendor/icu/common/ucnv_u32.cpp", "vendor/icu/common/ucnv_u7.cpp",
+    "vendor/icu/common/ucnv_u8.cpp", "vendor/icu/common/ucnvbocu.cpp",
+    "vendor/icu/common/ucnvdisp.cpp", "vendor/icu/common/ucnvhz.cpp",
+    "vendor/icu/common/ucnvisci.cpp", "vendor/icu/common/ucnvlat1.cpp",
+    "vendor/icu/common/ucnvmbcs.cpp", "vendor/icu/common/ucnvscsu.cpp",
+    "vendor/icu/common/ucnvsel.cpp", "vendor/icu/common/ucol_swp.cpp",
+    "vendor/icu/common/ucptrie.cpp", "vendor/icu/common/ucurr.cpp", "vendor/icu/common/udata.cpp",
+    "vendor/icu/common/udatamem.cpp", "vendor/icu/common/udataswp.cpp",
+    "vendor/icu/common/uenum.cpp", "vendor/icu/common/uhash.cpp", "vendor/icu/common/uhash_us.cpp",
+    "vendor/icu/common/uidna.cpp", "vendor/icu/common/uinit.cpp", "vendor/icu/common/uinvchar.cpp",
+    "vendor/icu/common/uiter.cpp", "vendor/icu/common/ulist.cpp", "vendor/icu/common/uloc.cpp",
+    "vendor/icu/common/uloc_keytype.cpp", "vendor/icu/common/uloc_tag.cpp",
+    "vendor/icu/common/ulocale.cpp", "vendor/icu/common/ulocbuilder.cpp",
+    "vendor/icu/common/umapfile.cpp", "vendor/icu/common/umath.cpp",
+    "vendor/icu/common/umutablecptrie.cpp", "vendor/icu/common/umutex.cpp",
+    "vendor/icu/common/unames.cpp", "vendor/icu/common/unifiedcache.cpp",
+    "vendor/icu/common/unifilt.cpp", "vendor/icu/common/unifunct.cpp",
+    "vendor/icu/common/uniset.cpp", "vendor/icu/common/uniset_closure.cpp",
+    "vendor/icu/common/uniset_props.cpp", "vendor/icu/common/unisetspan.cpp",
+    "vendor/icu/common/unistr.cpp", "vendor/icu/common/unistr_case.cpp",
+    "vendor/icu/common/unistr_case_locale.cpp", "vendor/icu/common/unistr_cnv.cpp",
+    "vendor/icu/common/unistr_props.cpp", "vendor/icu/common/unistr_titlecase_brkiter.cpp",
+    "vendor/icu/common/unorm.cpp", "vendor/icu/common/unormcmp.cpp",
+    "vendor/icu/common/uobject.cpp", "vendor/icu/common/uprops.cpp",
+    "vendor/icu/common/ures_cnv.cpp", "vendor/icu/common/uresbund.cpp",
+    "vendor/icu/common/uresdata.cpp", "vendor/icu/common/usc_impl.cpp",
+    "vendor/icu/common/uscript.cpp", "vendor/icu/common/uscript_props.cpp",
+    "vendor/icu/common/uset.cpp", "vendor/icu/common/uset_props.cpp",
+    "vendor/icu/common/usetiter.cpp", "vendor/icu/common/ushape.cpp",
+    "vendor/icu/common/usprep.cpp", "vendor/icu/common/ustack.cpp",
+    "vendor/icu/common/ustr_cnv.cpp", "vendor/icu/common/ustr_titlecase_brkiter.cpp",
+    "vendor/icu/common/ustr_wcs.cpp", "vendor/icu/common/ustrcase.cpp",
+    "vendor/icu/common/ustrcase_locale.cpp", "vendor/icu/common/ustrenum.cpp",
+    "vendor/icu/common/ustrfmt.cpp", "vendor/icu/common/ustring.cpp",
+    "vendor/icu/common/ustrtrns.cpp", "vendor/icu/common/utext.cpp",
+    "vendor/icu/common/utf_impl.cpp", "vendor/icu/common/util.cpp",
+    "vendor/icu/common/util_props.cpp", "vendor/icu/common/utrace.cpp",
+    "vendor/icu/common/utrie.cpp", "vendor/icu/common/utrie2.cpp",
+    "vendor/icu/common/utrie2_builder.cpp", "vendor/icu/common/utrie_swap.cpp",
+    "vendor/icu/common/uts46.cpp", "vendor/icu/common/utypes.cpp", "vendor/icu/common/uvector.cpp",
+    "vendor/icu/common/uvectr32.cpp", "vendor/icu/common/uvectr64.cpp",
+    "vendor/icu/common/wintz.cpp", "vendor/icu/i18n/alphaindex.cpp",
+    "vendor/icu/i18n/anytrans.cpp", "vendor/icu/i18n/astro.cpp", "vendor/icu/i18n/basictz.cpp",
+    "vendor/icu/i18n/bocsu.cpp", "vendor/icu/i18n/brktrans.cpp", "vendor/icu/i18n/buddhcal.cpp",
+    "vendor/icu/i18n/calendar.cpp", "vendor/icu/i18n/casetrn.cpp", "vendor/icu/i18n/cecal.cpp",
+    "vendor/icu/i18n/chnsecal.cpp", "vendor/icu/i18n/choicfmt.cpp", "vendor/icu/i18n/coleitr.cpp",
+    "vendor/icu/i18n/coll.cpp", "vendor/icu/i18n/collation.cpp",
+    "vendor/icu/i18n/collationbuilder.cpp", "vendor/icu/i18n/collationcompare.cpp",
+    "vendor/icu/i18n/collationdata.cpp", "vendor/icu/i18n/collationdatabuilder.cpp",
+    "vendor/icu/i18n/collationdatareader.cpp", "vendor/icu/i18n/collationdatawriter.cpp",
+    "vendor/icu/i18n/collationfastlatin.cpp", "vendor/icu/i18n/collationfastlatinbuilder.cpp",
+    "vendor/icu/i18n/collationfcd.cpp", "vendor/icu/i18n/collationiterator.cpp",
+    "vendor/icu/i18n/collationkeys.cpp", "vendor/icu/i18n/collationroot.cpp",
+    "vendor/icu/i18n/collationrootelements.cpp", "vendor/icu/i18n/collationruleparser.cpp",
+    "vendor/icu/i18n/collationsets.cpp", "vendor/icu/i18n/collationsettings.cpp",
+    "vendor/icu/i18n/collationtailoring.cpp", "vendor/icu/i18n/collationweights.cpp",
+    "vendor/icu/i18n/compactdecimalformat.cpp", "vendor/icu/i18n/coptccal.cpp",
+    "vendor/icu/i18n/cpdtrans.cpp", "vendor/icu/i18n/csdetect.cpp", "vendor/icu/i18n/csmatch.cpp",
+    "vendor/icu/i18n/csr2022.cpp", "vendor/icu/i18n/csrecog.cpp", "vendor/icu/i18n/csrmbcs.cpp",
+    "vendor/icu/i18n/csrsbcs.cpp", "vendor/icu/i18n/csrucode.cpp", "vendor/icu/i18n/csrutf8.cpp",
+    "vendor/icu/i18n/curramt.cpp", "vendor/icu/i18n/currfmt.cpp", "vendor/icu/i18n/currpinf.cpp",
+    "vendor/icu/i18n/currunit.cpp", "vendor/icu/i18n/dangical.cpp", "vendor/icu/i18n/datefmt.cpp",
+    "vendor/icu/i18n/dayperiodrules.cpp", "vendor/icu/i18n/dcfmtsym.cpp",
+    "vendor/icu/i18n/decContext.cpp", "vendor/icu/i18n/decNumber.cpp",
+    "vendor/icu/i18n/decimfmt.cpp", "vendor/icu/i18n/displayoptions.cpp",
+    "vendor/icu/i18n/double-conversion-bignum-dtoa.cpp",
+    "vendor/icu/i18n/double-conversion-bignum.cpp",
+    "vendor/icu/i18n/double-conversion-cached-powers.cpp",
+    "vendor/icu/i18n/double-conversion-double-to-string.cpp",
+    "vendor/icu/i18n/double-conversion-fast-dtoa.cpp",
+    "vendor/icu/i18n/double-conversion-string-to-double.cpp",
+    "vendor/icu/i18n/double-conversion-strtod.cpp", "vendor/icu/i18n/dtfmtsym.cpp",
+    "vendor/icu/i18n/dtitvfmt.cpp", "vendor/icu/i18n/dtitvinf.cpp", "vendor/icu/i18n/dtptngen.cpp",
+    "vendor/icu/i18n/dtrule.cpp", "vendor/icu/i18n/erarules.cpp", "vendor/icu/i18n/esctrn.cpp",
+    "vendor/icu/i18n/ethpccal.cpp", "vendor/icu/i18n/fmtable.cpp",
+    "vendor/icu/i18n/fmtable_cnv.cpp", "vendor/icu/i18n/format.cpp",
+    "vendor/icu/i18n/formatted_string_builder.cpp", "vendor/icu/i18n/formattedval_iterimpl.cpp",
+    "vendor/icu/i18n/formattedval_sbimpl.cpp", "vendor/icu/i18n/formattedvalue.cpp",
+    "vendor/icu/i18n/fphdlimp.cpp", "vendor/icu/i18n/fpositer.cpp", "vendor/icu/i18n/funcrepl.cpp",
+    "vendor/icu/i18n/gender.cpp", "vendor/icu/i18n/gregocal.cpp", "vendor/icu/i18n/gregoimp.cpp",
+    "vendor/icu/i18n/hebrwcal.cpp", "vendor/icu/i18n/indiancal.cpp",
+    "vendor/icu/i18n/inputext.cpp", "vendor/icu/i18n/islamcal.cpp",
+    "vendor/icu/i18n/iso8601cal.cpp", "vendor/icu/i18n/japancal.cpp",
+    "vendor/icu/i18n/listformatter.cpp", "vendor/icu/i18n/measfmt.cpp",
+    "vendor/icu/i18n/measunit.cpp", "vendor/icu/i18n/measunit_extra.cpp",
+    "vendor/icu/i18n/measure.cpp", "vendor/icu/i18n/msgfmt.cpp",
+    "vendor/icu/i18n/messageformat2.cpp", "vendor/icu/i18n/messageformat2_arguments.cpp",
+    "vendor/icu/i18n/messageformat2_checker.cpp", "vendor/icu/i18n/messageformat2_data_model.cpp",
+    "vendor/icu/i18n/messageformat2_errors.cpp", "vendor/icu/i18n/messageformat2_evaluation.cpp",
+    "vendor/icu/i18n/messageformat2_formatter.cpp",
+    "vendor/icu/i18n/messageformat2_formattable.cpp",
+    "vendor/icu/i18n/messageformat2_function_registry.cpp",
+    "vendor/icu/i18n/messageformat2_parser.cpp", "vendor/icu/i18n/messageformat2_serializer.cpp",
+    "vendor/icu/i18n/name2uni.cpp", "vendor/icu/i18n/nfrs.cpp", "vendor/icu/i18n/nfrule.cpp",
+    "vendor/icu/i18n/nfsubs.cpp", "vendor/icu/i18n/nortrans.cpp", "vendor/icu/i18n/nultrans.cpp",
+    "vendor/icu/i18n/number_affixutils.cpp", "vendor/icu/i18n/number_asformat.cpp",
+    "vendor/icu/i18n/number_capi.cpp", "vendor/icu/i18n/number_compact.cpp",
+    "vendor/icu/i18n/number_currencysymbols.cpp", "vendor/icu/i18n/number_decimalquantity.cpp",
+    "vendor/icu/i18n/number_decimfmtprops.cpp", "vendor/icu/i18n/number_fluent.cpp",
+    "vendor/icu/i18n/number_formatimpl.cpp", "vendor/icu/i18n/number_grouping.cpp",
+    "vendor/icu/i18n/number_integerwidth.cpp", "vendor/icu/i18n/number_longnames.cpp",
+    "vendor/icu/i18n/number_mapper.cpp", "vendor/icu/i18n/number_modifiers.cpp",
+    "vendor/icu/i18n/number_multiplier.cpp", "vendor/icu/i18n/number_notation.cpp",
+    "vendor/icu/i18n/number_output.cpp", "vendor/icu/i18n/number_padding.cpp",
+    "vendor/icu/i18n/number_patternmodifier.cpp", "vendor/icu/i18n/number_patternstring.cpp",
+    "vendor/icu/i18n/number_rounding.cpp", "vendor/icu/i18n/number_scientific.cpp",
+    "vendor/icu/i18n/number_simple.cpp", "vendor/icu/i18n/number_skeletons.cpp",
+    "vendor/icu/i18n/number_symbolswrapper.cpp", "vendor/icu/i18n/number_usageprefs.cpp",
+    "vendor/icu/i18n/number_utils.cpp", "vendor/icu/i18n/numfmt.cpp",
+    "vendor/icu/i18n/numparse_affixes.cpp", "vendor/icu/i18n/numparse_compositions.cpp",
+    "vendor/icu/i18n/numparse_currency.cpp", "vendor/icu/i18n/numparse_decimal.cpp",
+    "vendor/icu/i18n/numparse_impl.cpp", "vendor/icu/i18n/numparse_parsednumber.cpp",
+    "vendor/icu/i18n/numparse_scientific.cpp", "vendor/icu/i18n/numparse_symbols.cpp",
+    "vendor/icu/i18n/numparse_validators.cpp", "vendor/icu/i18n/numrange_capi.cpp",
+    "vendor/icu/i18n/numrange_fluent.cpp", "vendor/icu/i18n/numrange_impl.cpp",
+    "vendor/icu/i18n/numsys.cpp", "vendor/icu/i18n/olsontz.cpp", "vendor/icu/i18n/persncal.cpp",
+    "vendor/icu/i18n/pluralranges.cpp", "vendor/icu/i18n/plurfmt.cpp",
+    "vendor/icu/i18n/plurrule.cpp", "vendor/icu/i18n/quant.cpp",
+    "vendor/icu/i18n/quantityformatter.cpp", "vendor/icu/i18n/rbnf.cpp", "vendor/icu/i18n/rbt.cpp",
+    "vendor/icu/i18n/rbt_data.cpp", "vendor/icu/i18n/rbt_pars.cpp", "vendor/icu/i18n/rbt_rule.cpp",
+    "vendor/icu/i18n/rbt_set.cpp", "vendor/icu/i18n/rbtz.cpp", "vendor/icu/i18n/regexcmp.cpp",
+    "vendor/icu/i18n/regeximp.cpp", "vendor/icu/i18n/regexst.cpp", "vendor/icu/i18n/regextxt.cpp",
+    "vendor/icu/i18n/region.cpp", "vendor/icu/i18n/reldatefmt.cpp", "vendor/icu/i18n/reldtfmt.cpp",
+    "vendor/icu/i18n/rematch.cpp", "vendor/icu/i18n/remtrans.cpp", "vendor/icu/i18n/repattrn.cpp",
+    "vendor/icu/i18n/rulebasedcollator.cpp", "vendor/icu/i18n/scientificnumberformatter.cpp",
+    "vendor/icu/i18n/scriptset.cpp", "vendor/icu/i18n/search.cpp", "vendor/icu/i18n/selfmt.cpp",
+    "vendor/icu/i18n/sharedbreakiterator.cpp", "vendor/icu/i18n/simpletz.cpp",
+    "vendor/icu/i18n/smpdtfmt.cpp", "vendor/icu/i18n/smpdtfst.cpp", "vendor/icu/i18n/sortkey.cpp",
+    "vendor/icu/i18n/standardplural.cpp", "vendor/icu/i18n/string_segment.cpp",
+    "vendor/icu/i18n/strmatch.cpp", "vendor/icu/i18n/strrepl.cpp", "vendor/icu/i18n/stsearch.cpp",
+    "vendor/icu/i18n/taiwncal.cpp", "vendor/icu/i18n/timezone.cpp", "vendor/icu/i18n/titletrn.cpp",
+    "vendor/icu/i18n/tmunit.cpp", "vendor/icu/i18n/tmutamt.cpp", "vendor/icu/i18n/tmutfmt.cpp",
+    "vendor/icu/i18n/tolowtrn.cpp", "vendor/icu/i18n/toupptrn.cpp", "vendor/icu/i18n/translit.cpp",
+    "vendor/icu/i18n/transreg.cpp", "vendor/icu/i18n/tridpars.cpp", "vendor/icu/i18n/tzfmt.cpp",
+    "vendor/icu/i18n/tzgnames.cpp", "vendor/icu/i18n/tznames.cpp",
+    "vendor/icu/i18n/tznames_impl.cpp", "vendor/icu/i18n/tzrule.cpp",
+    "vendor/icu/i18n/tztrans.cpp", "vendor/icu/i18n/ucal.cpp", "vendor/icu/i18n/ucln_in.cpp",
+    "vendor/icu/i18n/ucol.cpp", "vendor/icu/i18n/ucol_res.cpp", "vendor/icu/i18n/ucol_sit.cpp",
+    "vendor/icu/i18n/ucoleitr.cpp", "vendor/icu/i18n/ucsdet.cpp", "vendor/icu/i18n/udat.cpp",
+    "vendor/icu/i18n/udateintervalformat.cpp", "vendor/icu/i18n/udatpg.cpp",
+    "vendor/icu/i18n/ufieldpositer.cpp", "vendor/icu/i18n/uitercollationiterator.cpp",
+    "vendor/icu/i18n/ulistformatter.cpp", "vendor/icu/i18n/ulocdata.cpp",
+    "vendor/icu/i18n/umsg.cpp", "vendor/icu/i18n/unesctrn.cpp", "vendor/icu/i18n/uni2name.cpp",
+    "vendor/icu/i18n/units_data.cpp", "vendor/icu/i18n/units_complexconverter.cpp",
+    "vendor/icu/i18n/units_converter.cpp", "vendor/icu/i18n/units_router.cpp",
+    "vendor/icu/i18n/unum.cpp", "vendor/icu/i18n/unumsys.cpp", "vendor/icu/i18n/upluralrules.cpp",
+    "vendor/icu/i18n/uregex.cpp", "vendor/icu/i18n/uregexc.cpp", "vendor/icu/i18n/uregion.cpp",
+    "vendor/icu/i18n/usearch.cpp", "vendor/icu/i18n/uspoof.cpp",
+    "vendor/icu/i18n/uspoof_build.cpp", "vendor/icu/i18n/uspoof_conf.cpp",
+    "vendor/icu/i18n/uspoof_impl.cpp", "vendor/icu/i18n/utf16collationiterator.cpp",
+    "vendor/icu/i18n/utf8collationiterator.cpp", "vendor/icu/i18n/utmscale.cpp",
+    "vendor/icu/i18n/utrans.cpp", "vendor/icu/i18n/vtzone.cpp", "vendor/icu/i18n/vzone.cpp",
+    "vendor/icu/i18n/windtfmt.cpp", "vendor/icu/i18n/winnmfmt.cpp",
+    "vendor/icu/i18n/wintzimpl.cpp", "vendor/icu/i18n/zonemeta.cpp", "vendor/icu/i18n/zrule.cpp",
+    "vendor/icu/i18n/ztrans.cpp",
+];
+
+/// The data package, as the one object that is not compiled from anything.
+///
+/// `icudata.S` is an `.incbin` of `icudt78l.dat` under the name
+/// `U_ICUDATA_ENTRY_POINT` expands to, which is ICU's static data packaging.
+/// It is 31.6 MB against 1.4 MB for all the code a formatting program takes,
+/// so it is the whole of what `--icu` has to slice, and it is not per target:
+/// one little-endian package answers every LE machine where a Rust staticlib
+/// would have been rebuilt for each.
+/// The assembly that includes the package, compiled per program rather than
+/// into the archive: the code is the same everywhere and the data is not.
+pub const ICU_DATA_UNIT: &str = "vendor/icu/icudata.S";
+
+/// The C++ units, which are why the link line asks for the
+/// C++ standard library rather than for the unwinder alone.
+///
+/// `ada` is the URL parser node itself uses, so what this answers for a URL is
+/// what node answers by construction rather than by chasing its edge cases.
+/// `ieee754.cc` is the same argument for `Math`, and `math.cpp` the C surface
+/// over it: the machine's own `libm` disagrees with node on a quarter of the
+/// values tried, and a last-ulp difference is still a different answer.
+/// `dtoa.cpp` is thirty lines of ours over Dragonbox, which is the shortest
+/// round-trip digits of a double: what was there before ran `snprintf` and
+/// `strtod` up to eighteen times each and cost about 1050 nanoseconds a
+/// number against Dragonbox's 7.
+///
+/// Both are compiled with the standard swapped and this project's warning set
+/// off, because the set is C's.
+pub const VENDOR_CXX_UNITS: [&str; 5] =
+    ["vendor/ada/ada.cpp", "vendor/fdlibm/ieee754.cc", "dtoa.cpp", "math.cpp", "cxxshim.cc"];
+
+/// The C++ units that can raise, which is the one that allocates.
+///
+/// `ada` builds `std::string`, so a failed allocation there throws and the
+/// frames it passes have to be able to carry it. The other three are
+/// arithmetic over doubles: Dragonbox and fdlibm allocate nothing, hold no
+/// state and have no I/O, so `-fno-exceptions` says what is already true of
+/// them rather than taking anything away.
+pub const CXX_THROWS: &[&str] = &["vendor/ada/ada.cpp"];

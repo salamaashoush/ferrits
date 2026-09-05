@@ -1,0 +1,646 @@
+//! The runtime and the program as objects: compiled once per distinct set of
+//! flags, keyed on everything that reaches the compiler, and reused after that.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::pack::{runtime_dir, vendor_include};
+use super::units::{runtime_units, Unit, ICU_DATA_UNIT};
+use crate::cache::{cache_root, lock_steal, sweep_stale, touch, Heartbeat, ARCHIVE_STALE, MODULE_STALE};
+use crate::fail;
+use crate::icu;
+use crate::toolchain::Toolchain;
+
+/// What the runtime is held to. `-Wcast-align` and `-Wcast-qual` are the two
+/// that matter most here: the count living in the eight bytes before a pointer
+/// is the load-bearing pun in the whole layout, and both of them watch it.
+pub const C_WARNINGS: &[&str] = &[
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Wcast-align",
+    "-Wcast-qual",
+    "-Wdouble-promotion",
+    "-Wsign-conversion",
+    "-Wshadow",
+    "-Wstrict-prototypes",
+    "-Wvla",
+    "-Wformat=2",
+    // Calling through a function pointer of a different type is undefined even
+    // where every ABI passes the arguments the same way, and it is what a
+    // control-flow integrity check looks for.
+    "-Wcast-function-type-strict",
+    "-Wmissing-variable-declarations",
+    "-Wmissing-noreturn",
+    // Nothing in the runtime may warn. The suppression that used to sit here
+    // was hiding `ucontext`, which is now a hand-written switch.
+    "-Werror",
+];
+
+/// What `-std=c23` takes away and the runtime needs back.
+///
+/// Pinning the standard sets `__STRICT_ANSI__`, and libc then hides
+/// `clock_gettime` behind a feature macro, so the runtime did not compile on
+/// Linux at all. `_POSIX_C_SOURCE` asks for POSIX 2008, which is most of what
+/// it uses, and the Darwin escape keeps kqueue visible once that narrows the
+/// namespace; it is an unknown macro on Linux. POSIX alone is still not
+/// enough, because glibc guards `realpath` behind `__USE_XOPEN_EXTENDED`,
+/// which POSIX 2008 does not set, so `_DEFAULT_SOURCE` is the Linux
+/// counterpart of the Darwin escape.
+///
+/// One list rather than three: these used to be literals in the build path,
+/// matched again by string where the C++ path drops them, and absent from
+/// `abi-check` entirely. That last omission is why `abi-check` could not
+/// compile `poll.c` on glibc while every other gate was green.
+pub const C_FEATURE_MACROS: &[&str] = &[
+    "-D_POSIX_C_SOURCE=200809L",
+    "-D_DARWIN_C_SOURCE",
+    "-D_DEFAULT_SOURCE",
+    // The XSI half, which POSIX 2008 does not imply: `posix_openpt`,
+    // `grantpt`, `unlockpt` and `ptsname` are all behind it, and `pty.c` is
+    // four undeclared identifiers without it. Here rather than at the top of
+    // that one file for the reason the list exists at all -- a feature macro
+    // the build path knows and `abi-check` does not is how `poll.c` came to
+    // compile in one and not the other.
+    "-D_XOPEN_SOURCE=700",
+];
+
+/// What `process.version` and `process.versions` answer, from the one place
+/// this project's version is written. A literal in `rt.h` would be a second
+/// copy of it, and `object_cache` hashes the flags, so changing the version
+/// rebuilds the unit that reads it.
+pub fn version_define() -> String {
+    format!("-DTSLLVM_VERSION=\"{}\"", env!("CARGO_PKG_VERSION"))
+}
+
+/// The node this compiler answers `process.versions.node` with.
+///
+/// A compatibility claim rather than a boast, and the same one bun and deno
+/// make: both report `26.3.0` beside their own key, so a cross-runtime program
+/// that compares this against a floor lands in the same bucket as the other
+/// two node-compatible runtimes rather than in one of its own.
+///
+/// Reporting it at all is the point. The field is how such a program asks
+/// whether the node API surface is present, not whose binary is running.
+/// Answering `undefined`, which this used to, sent every one of them past its
+/// bun, deno and node branches into the browser branch, which is the surface
+/// supported least here.
+///
+/// It is deliberately not `mise.toml`'s pin. That pin says which node
+/// `just conformance` compares output against, which is a question about the
+/// test bench; this says which node's API a program may expect, which is a
+/// question about the runtime. Tying them would move this every time the
+/// bench moved.
+pub const NODE_COMPAT: &str = "26.3.0";
+
+pub fn node_version_define() -> String {
+    format!("-DTSLLVM_NODE_VERSION=\"{NODE_COMPAT}\"")
+}
+
+/// Everything that reaches the C and does not depend on a flag the caller
+/// passed. `warm` and an ordinary build must agree about this exactly, because
+/// it is most of the cache key: a difference here warms a directory nothing
+/// will ever look in.
+pub fn base_cflags(opt: &str) -> Vec<String> {
+    let mut cflags: Vec<String> = vec![
+        opt.to_string(),
+        // The runtime is compiled with the C standard pinned and every warning
+        // that has ever caught something here turned on. Without `-std` it was
+        // whatever the toolchain happened to default to, so a compiler upgrade
+        // could change the language under it.
+        "-std=c23".into(),
+    ];
+    cflags.extend(C_FEATURE_MACROS.iter().map(|s| (*s).to_string()));
+    cflags.push(version_define());
+    cflags.push(node_version_define());
+    cflags.extend(C_WARNINGS.iter().map(|s| (*s).to_string()));
+    // C has no exceptions, so clang marks every function in the runtime
+    // `nounwind`. Under LTO that is fatal rather than untidy: `ts_throw`
+    // inlines into its caller, the caller inherits the claim, and LLVM deletes
+    // the unwind edge of every `invoke` reaching it, which deletes the cleanup
+    // pads and the releases in them. The throw then reports itself uncaught.
+    // This says what is true, that an exception passes through the runtime.
+    cflags.push("-fexceptions".into());
+    cflags.push("-fno-math-errno".into());
+    // A section per function and per object, so `--gc-sections` can strip what
+    // a program does not reach.
+    //
+    // Under LTO this changes nothing: the whole runtime is one module by then
+    // and the optimiser has already dropped it. Without LTO it is the whole
+    // difference, because the linker takes an archive member whole: a hello
+    // world was 1,885,672 bytes in a default build and 17,824 in a release
+    // one, and every byte of the gap was BoringSSL arriving behind one symbol
+    // in `crypto.c`. BoringSSL has carried these flags since it was vendored,
+    // for the same reason and with the same number beside it.
+    cflags.push("-ffunction-sections".into());
+    cflags.push("-fdata-sections".into());
+    cflags
+}
+
+/// The runtime, compiled once per distinct set of flags and reused after that.
+///
+/// Two thirds of every build used to be recompiling four thousand lines of C
+/// that had not changed, which the test suites pay several hundred times over.
+/// Under `-flto` an object is a bitcode wrapper, so the optimiser is handed
+/// exactly what it was handed when the sources went in directly and the output
+/// is byte for byte the same.
+///
+/// The key is the whole correctness argument. It covers the compiler binary,
+/// every flag that reaches the C, and the bytes of every runtime source and
+/// header. Miss one of those and a build links a stale runtime against fresh
+/// IR, which is a wrong answer rather than a slow build.
+pub fn runtime_objects(
+    cflags: &[String],
+    opt_level: &str,
+    sanitize: bool,
+    sanitize_flags: &[&str],
+    fips_module: bool,
+    tc: &Toolchain,
+) -> Vec<PathBuf> {
+    let units = runtime_units(cflags, opt_level, sanitize, sanitize_flags, fips_module, tc);
+    // Two caches, split by whether anyone here edits the source.
+    //
+    // `ada.cpp` is 4.7 seconds of a 5.3 second build and it has not changed
+    // since it was vendored. One cache over everything meant that editing any
+    // runtime file changed the key for all of it, so every edit paid for ada
+    // again: that was the whole of the iteration loop for anyone working on
+    // the C. Nothing under `runtime/vendor` includes a project header, which
+    // is what makes the split sound rather than merely convenient.
+    let (vendor_units, own_units): (Vec<&Unit>, Vec<&Unit>) =
+        units.iter().partition(|u| u.vendored);
+    let vendor_dir = object_key(&vendor_units, "v", tc);
+    let own_dir = object_key(&own_units, "p", tc);
+
+    // One archive rather than a list of objects, because the linker pulls a
+    // member out of an archive only when something still needs it. A hello
+    // world then contains the allocator, the strings and the console and none
+    // of the URL parser, the JSON writer or the collections: 4312 bytes of
+    // code became 2436, and the binary 53624 bytes became 51432.
+    let stem = format!(
+        "a-{}-{}",
+        vendor_dir.file_name().unwrap_or_default().to_string_lossy(),
+        own_dir.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let cache = cache_root().join("archives").join(stem);
+    let archive = cache.join(RUNTIME_ARCHIVE);
+    // Asked before the objects are, because the archive is what the link
+    // wants and the objects are only how one is made. It used to be asked
+    // after, and the objects are swept by age, so an hour of quiet cost 16
+    // seconds of recompiling 449 units to rebuild an archive that was sitting
+    // beside them the whole time.
+    if archive.is_file() {
+        touch(&cache);
+        return vec![archive];
+    }
+    // Only what is about to be added is swept, so a hit costs no directory
+    // walk. Weeks rather than the hour the objects get: this is the artifact
+    // every later build answers from, and 55 MB apiece is what made an
+    // unswept directory here 64 GB.
+    sweep_stale(&cache_root().join("archives"), ARCHIVE_STALE);
+    let vendor_dir = object_cache(vendor_dir, &vendor_units, tc);
+    let own_dir = object_cache(own_dir, &own_units, tc);
+    let staging = cache.with_extension(format!("{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&staging) {
+        fail(&format!("creating {}: {e}", staging.display()));
+    }
+    let objects: Vec<PathBuf> = units
+        .iter()
+        .map(|u| if u.vendored { vendor_dir.join(&u.obj) } else { own_dir.join(&u.obj) })
+        .collect();
+    let staged_archive = staging.join(RUNTIME_ARCHIVE);
+    let status = Command::new("ar").arg("rcs").arg(&staged_archive).args(&objects).status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => fail("ar failed to archive the runtime"),
+        Err(e) => fail(&format!("could not run ar: {e}")),
+    }
+    let _ = std::fs::create_dir_all(cache.parent().unwrap_or(&cache));
+    // Another build may have won the race, in which case its archive is as
+    // good as this one: the key is the content.
+    if std::fs::rename(&staging, &cache).is_err() && !archive.is_file() {
+        return vec![staged_archive];
+    }
+    vec![archive]
+}
+
+/// The program's own module, assembled once per distinct module.
+///
+/// This compiler is whole program on purpose: escape analysis, the
+/// representation fixpoint and devirtualisation each need every call site, so
+/// there is no per-file object to cache and this is not one. What it is keyed
+/// on is the module the emitter produced, which is the only thing the assembly
+/// depends on. Editing a comment, a type annotation, a piece of formatting or
+/// a body nothing reaches leaves that module identical, and the whole-program
+/// cache above it does not: that one is keyed on every source the loader
+/// reached, so any of those rebuilds and relinks.
+///
+/// It is worth having because assembling is where a build's time goes.
+/// Measured on a twenty-file suite against `node:test`, 250 ms of a 300 ms
+/// build; the link that follows is 34.
+///
+/// Content addressed, so there is no lock. Two builds racing on one key write
+/// the same bytes and the rename settles which copy stays; what a lock would
+/// save is one duplicated assembly, and what it would cost is every build in
+/// every worktree waiting out a directory some cancelled run left behind.
+/// Each piece of the module as an object, assembled at once and each kept
+/// under a key of its own.
+///
+/// The key being one piece rather than the whole module is worth more than it
+/// sounds: a piece whose text did not change is a piece already on disk, so an
+/// edit reaching one of eight reassembles one of eight.
+pub fn program_objects(
+    dir: &Path,
+    chunks: &[String],
+    flags: &[String],
+    tc: &Toolchain,
+) -> Vec<PathBuf> {
+    let cache = cache_root().join("modules");
+    // Whatever a previous run abandoned, and whatever nobody has wanted for an
+    // hour. One object is up to a few megabytes and a session compiles
+    // hundreds of distinct modules, so this is bounded by age the way the
+    // runtime's objects are.
+    sweep_stale(&cache, MODULE_STALE);
+    if let Err(e) = std::fs::create_dir_all(&cache) {
+        fail(&format!("creating {}: {e}", cache.display()));
+    }
+
+    let mut objects: Vec<PathBuf> = Vec::with_capacity(chunks.len());
+    let mut running: Vec<(usize, PathBuf, std::process::Child)> = Vec::new();
+    for (i, text) in chunks.iter().enumerate() {
+        let key = module_key(text, flags, tc);
+        let object = cache.join(format!("{key}.o"));
+        objects.push(object.clone());
+        if object.is_file() {
+            touch(&object);
+            continue;
+        }
+        let ll = dir.join(format!("out{i}.ll"));
+        if let Err(e) = std::fs::write(&ll, text) {
+            fail(&format!("writing {}: {e}", ll.display()));
+        }
+        let staging = cache.join(format!("{key}.{}.o", std::process::id()));
+        match tc
+            .command(false)
+            .args(flags)
+            .arg("-c")
+            .arg(&ll)
+            .arg("-o")
+            .arg(&staging)
+            .spawn()
+        {
+            Ok(child) => running.push((i, staging, child)),
+            Err(e) => fail(&format!("could not run clang: {e}")),
+        }
+    }
+    for (i, staging, mut child) in running {
+        match child.wait() {
+            Ok(s) if s.success() => {}
+            Ok(_) => fail("clang failed to assemble the module"),
+            Err(e) => fail(&format!("could not wait for clang: {e}")),
+        }
+        // Another build may have won the race, in which case its object is as
+        // good as this one: the key is the content. A rename that fails leaves
+        // this copy where the sweep will find it, and the link uses it as it
+        // stands.
+        if std::fs::rename(&staging, &objects[i]).is_err() && !objects[i].is_file() {
+            objects[i] = staging;
+        }
+    }
+    objects
+}
+
+/// How many pieces to divide a module into.
+///
+/// One below a size where dividing pays for itself: each piece re-reads the
+/// type definitions and the `declare` lines, which is a few milliseconds it
+/// would otherwise not spend, and a module small enough is over before that
+/// matters. Above it, one piece per core up to eight, which measured 5.7x on
+/// the suite's module where sixteen measured 7.0 and asked half again as much
+/// of the machine.
+pub fn shard_count(ir: &str) -> usize {
+    const FLOOR: usize = 256 * 1024;
+    if ir.len() < FLOOR {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    (ir.len() / (FLOOR / 2)).min(cores).clamp(1, 8)
+}
+
+/// What one piece of a module is keyed on: the piece, the flags that reach the
+/// assembly, and which compiler is doing it.
+fn module_key(text: &str, flags: &[String], tc: &Toolchain) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // The same parts `object_key` covers and for the same reason: a toolchain
+    // upgrade has to move the key, or a build links an object an older clang
+    // produced.
+    tc.hash_into(&mut h);
+    flags.hash(&mut h);
+    text.len().hash(&mut h);
+    text.hash(&mut h);
+    format!("m-{:016x}", h.finish())
+}
+
+/// The runtime, as one archive. Named here because the cache checks for it and
+/// the build writes it.
+const RUNTIME_ARCHIVE: &str = "libtsruntime.a";
+
+/// Where a set of objects lives, by a key that is their contents.
+///
+/// The key covers the compiler, the flags, the unit names and every source and
+/// header those units can see. A header changes the objects of each unit that
+/// includes it and nothing here tracks which, so the whole directory is
+/// hashed; a unit added to the list changes nothing under `runtime/` that the
+/// content hash has already seen, which is why the names are in it too.
+///
+/// Answering without building is what lets the caller ask for the archive
+/// first. The archive's name is made of these two keys and nothing else, so it
+/// is knowable before a single object exists, and the objects are only ever
+/// wanted to make one.
+fn object_key(units: &[&Unit], tag: &str, tc: &Toolchain) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tc.hash_into(&mut h);
+    for u in units {
+        u.obj.hash(&mut h);
+        u.flags.hash(&mut h);
+    }
+    // Every source and header a unit in this set can reach. The two sets are
+    // rooted at different directories, so editing one does not disturb the
+    // other's key.
+    let dir = runtime_dir();
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    collect_sources(&dir, &mut inputs);
+    inputs.retain(|p| {
+        let is_vendor = p.components().any(|c| c.as_os_str() == "vendor");
+        is_vendor == units.first().is_some_and(|u| u.vendored)
+    });
+    inputs.sort();
+    for p in &inputs {
+        // Relative to the unpacked runtime, so the key is the sources and not
+        // where this machine keeps them: a cache pointed elsewhere by
+        // `TSLLVM_CACHE_DIR` holds the same objects under the same names.
+        p.strip_prefix(&dir).unwrap_or(p).hash(&mut h);
+        match std::fs::read(p) {
+            Ok(bytes) => {
+                bytes.len().hash(&mut h);
+                bytes.hash(&mut h);
+            }
+            Err(e) => fail(&format!("reading {}: {e}", p.display())),
+        }
+    }
+    cache_root().join("objects").join(format!("{tag}-{:016x}", h.finish()))
+}
+
+/// The objects themselves, compiled if they are not already there.
+///
+/// Reached only when the archive made of them is missing, which is what makes
+/// the lock below rare: on a machine that has built this runtime once, every
+/// later build answers from the archive and never comes here at all.
+fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
+    if units.iter().all(|u| cache.join(&u.obj).is_file()) {
+        return cache;
+    }
+    // Whatever a previous run abandoned, on the way past, and whatever nobody
+    // has wanted for an hour. A staging directory is `<key>.<pid>` beside the
+    // cache it was going to become. Swept here rather than on the way in
+    // because this is the only path that adds one, and an hour is right for
+    // an intermediate: what outlives it is the archive.
+    if let Some(objects) = cache.parent() {
+        sweep_stale(objects, std::time::Duration::from_secs(3600));
+    }
+
+    // One builder at a time, across processes. See `Heartbeat` for why the
+    // holder says so while it works.
+    //
+    // The bound below is per process, and the gates run many of these at
+    // once: `just conformance`, `just conformance` and the `sanitize` recipe each compile
+    // as many programs in parallel as the machine has cores. On a cold cache
+    // every one of them misses, so every one of them compiles the whole
+    // runtime, and bounding each at the core count still asks for the core
+    // count squared. Whoever creates this directory does the work and the rest
+    // wait for what it produces, which also removes the duplicated work.
+    let lock = cache.with_extension("lock");
+    let mut held = std::fs::create_dir(&lock).ok().map(|()| Heartbeat::start(&lock));
+    if held.is_none() {
+        // Someone else holds the same key. Wait for their answer rather than
+        // racing them for the memory, for as long as they keep saying they are
+        // there: a holder that has gone quiet is one that has gone, and taking
+        // the lock over is what stops a cancelled run in one worktree from
+        // stalling every build in the next.
+        loop {
+            if units.iter().all(|u| cache.join(&u.obj).is_file()) {
+                return cache;
+            }
+            if !lock.is_dir() {
+                // The holder finished between the check above and this one, so
+                // look once more before deciding to do the work again. Without
+                // the second look fifteen waiters all lose that race at once,
+                // which is most of the duplicated compiling this exists to
+                // remove.
+                if units.iter().all(|u| cache.join(&u.obj).is_file()) {
+                    return cache;
+                }
+                break;
+            }
+            if let Some(h) = lock_steal(&lock) {
+                held = Some(h);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    let staging = cache.with_extension(format!("{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&staging) {
+        let _ = std::fs::remove_dir_all(&lock);
+        fail(&format!("creating {}: {e}", staging.display()));
+    }
+
+    // Several at once rather than one after another, but never more than the
+    // machine has cores for. These are independent translation units and
+    // nothing about one is needed to compile the next, so doing them in turn
+    // was one core's worth of work on a machine with many; doing all of them
+    // at once is worse, and the bound is what this got wrong.
+    //
+    // It used to spawn every unit and then wait, which was fine at the 41
+    // units this had before a TLS stack was vendored. BoringSSL makes it 449,
+    // and the gates run 32 builds at a time, so a cold cache asked for about
+    // fourteen thousand concurrent clang processes. What that does on a
+    // 60 GB machine is exhaust memory, take the OOM killer through the
+    // session, and stop the machine: it did, three times.
+    //
+    // The longest unit is started first so the short ones fill in behind it.
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by_key(|&i| {
+        std::fs::metadata(&units[i].src).map(|m| std::cmp::Reverse(m.len())).ok()
+    });
+    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let mut running: Vec<(usize, std::process::Child)> = Vec::new();
+    let done = |slot: (usize, std::process::Child)| {
+        let (i, mut child) = slot;
+        match child.wait() {
+            Ok(s) if s.success() => {}
+            Ok(_) => {
+                let _ = std::fs::remove_dir_all(&lock);
+                fail(&format!("clang failed to compile {}", units[i].src.display()))
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&lock);
+                fail(&format!("could not wait for clang: {e}"))
+            }
+        }
+    };
+    for &i in &order {
+        // Oldest first, which is the one most likely to have finished. Waiting
+        // on it rather than polling keeps this loop off the processor.
+        if running.len() >= jobs {
+            done(running.remove(0));
+        }
+        let u = units[i];
+        match tc
+            .command(u.cxx)
+            .args(&u.flags)
+            .args(vendor_include())
+            .arg("-c")
+            .arg(&u.src)
+            .arg("-o")
+            .arg(staging.join(&u.obj))
+            .spawn()
+        {
+            Ok(child) => running.push((i, child)),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&lock);
+                fail(&format!("could not run clang: {e}"))
+            }
+        }
+    }
+    for slot in running {
+        done(slot);
+    }
+    let _ = std::fs::create_dir_all(cache.parent().unwrap_or(&cache));
+    let renamed = std::fs::rename(&staging, &cache).is_ok();
+    // Released after the rename, so a waiter sees a finished cache rather than
+    // a half-populated staging directory.
+    drop(held);
+    let _ = std::fs::remove_dir_all(&lock);
+    if !renamed && !cache.is_dir() {
+        return staging;
+    }
+    cache
+}
+
+fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_sources(&p, out);
+        } else if matches!(
+            p.extension().and_then(|x| x.to_str()),
+            Some("c") | Some("h") | Some("cpp")
+        ) {
+            out.push(p);
+        }
+    }
+}
+
+/// The program's own copy of ICU's data, sliced to what it reaches.
+///
+/// `None` where the program reaches no `Intl` at all, which is nearly all of
+/// them: the object is 31.6 MB before slicing and nothing links it by
+/// accident, the archive member holding the binding not being taken either.
+///
+/// The slice is written into the program's build directory under the name ICU
+/// gave the package, because `icudata.S` includes it by that name and because
+/// ICU derives an item's expected prefix from it. The assembly is the vendored
+/// one, compiled here rather than in the shared archive: the code is the same
+/// for every program and the data is not.
+pub fn icu_data_object(
+    dir: &Path,
+    ir: &str,
+    needs: &icu::Needs,
+    asked: &IcuSlice,
+    opt_level: &str,
+    tc: &Toolchain,
+) -> Option<PathBuf> {
+    let surfaces = icu::Surfaces::of(ir);
+    if !surfaces.any() {
+        return None;
+    }
+    let source = runtime_dir().join("vendor/icu/data/icudt78l.dat");
+    let bytes = std::fs::read(&source)
+        .unwrap_or_else(|e| fail(&format!("reading {}: {e}", source.display())));
+    let package = icu::Package::read(&bytes).unwrap_or_else(|e| fail(&e));
+    let all: Vec<String> = package.items.iter().map(|i| i.name.clone()).collect();
+    // What the call sites asked for, widened by what `--icu` named.
+    let mut needs = needs.clone();
+    let mut every = false;
+    match asked {
+        IcuSlice::Reached => {}
+        // The world, which is what a program reading a tag out of a request
+        // header wants and is the package ICU ships.
+        IcuSlice::Full => every = true,
+        IcuSlice::Named(tags) => {
+            for t in tags {
+                needs.saw(t);
+            }
+        }
+    }
+    let keep = if every {
+        all.iter().cloned().collect()
+    } else {
+        package.closure(&icu::roots(&package, &needs, &surfaces, &all))
+    };
+    let sliced = package.write(&keep);
+    if std::env::var_os("TSLLVM_ICU").is_some() {
+        eprintln!(
+            "icu: {} of {} items, {:.2} MB of {:.2}",
+            keep.len(),
+            all.len(),
+            sliced.len() as f64 / 1_048_576.0,
+            bytes.len() as f64 / 1_048_576.0
+        );
+        if std::env::var_os("TSLLVM_ICU_LIST").is_some() {
+            for n in &keep {
+                eprintln!("  {n}");
+            }
+        }
+    }
+    let data = dir.join("icudt78l.dat");
+    if let Some(keep_at) = std::env::var_os("TSLLVM_ICU_SAVE") {
+        let _ = std::fs::write(PathBuf::from(keep_at), &sliced);
+    }
+    std::fs::write(&data, &sliced)
+        .unwrap_or_else(|e| fail(&format!("writing {}: {e}", data.display())));
+    let obj = dir.join("icudata.o");
+    let asm = runtime_dir().join(ICU_DATA_UNIT);
+    // The build directory first on the include path, so the `.incbin` finds
+    // this program's package rather than the whole one beside the assembly.
+    let status = tc
+        .command(false)
+        .arg(opt_level)
+        .arg(format!("-I{}", dir.display()))
+        .arg("-c")
+        .arg(&asm)
+        .arg("-o")
+        .arg(&obj)
+        .status();
+    match status {
+        Ok(s) if s.success() => Some(obj),
+        _ => fail("could not assemble the ICU data for this program"),
+    }
+}
+
+/// What `--icu` asked for.
+pub enum IcuSlice {
+    /// The locales the program writes, which is the default and is what makes
+    /// a formatting program small.
+    Reached,
+    /// A set named at the command line, for a program whose tag arrives in a
+    /// request rather than in its source.
+    Named(Vec<String>),
+    /// Every locale ICU carries.
+    Full,
+}
