@@ -1384,6 +1384,45 @@ landed rather than what it does.
 which `parSort` taking one made an odd gap. Both go through one stable merge
 with the order passed in, and the sequential sort came out 621 ms against 633.
 
+### What a copy costs
+
+Measured 2026-09-05 on the machine the rest of this file measures on, at
+`--release`, nanoseconds per clone and the minimum of three runs. Node 26.8.1
+is the column beside it, running the same file.
+
+| what is copied | here | node |
+|-|-|-|
+| `{ id: number, n: number }` | **4 ns** | 535 |
+| `{ id: number, name: string }` | **4 ns** | 545 |
+| `{ id, name, tags: string[], inner: { a, b } }` | **18 ns** | 926 |
+| two fields holding one object | **7 ns** | 644 |
+| `number[]`, a thousand | **60 ns** | 10,090 |
+| `Float64Array`, eight thousand | **780 ns** | 3,800 |
+| `{ id, n }[]`, a thousand | **6,350 ns** | 182,900 |
+| `string[]`, a thousand | **7,500 ns** | 17,300 |
+| `Map<string, number>`, a thousand | **19,600 ns** | 84,200 |
+
+The gap is the mechanism rather than the tuning. Node's `structuredClone`
+serialises to a byte stream and reads it back, which is why an array of a
+thousand records is 183 microseconds there; here it is a walk the compiler
+wrote for that layout, so it is an allocation, a `memcpy` and a memo entry per
+element.
+
+**What the shapes say.** A record with no counted field is one allocation and
+one `memcpy`, and the memo lives on the stack of the call, so four
+nanoseconds is nearly all allocator. A string field costs nothing at all,
+being shared rather than copied. Every array of an uncounted element is one
+allocation and one `memcpy`: a thousand numbers is 0.06 nanoseconds an element
+and eight thousand doubles is 0.1, which is memory bandwidth and not a walk.
+The three that scale with the element are memory-bound rather than
+compute-bound, a thousand scattered source objects being a thousand cache
+lines: 6.4 nanoseconds a record, 7.5 a string, 19.6 a table entry.
+
+**Against the thing it is for, the copy is not the cost.** An object across a
+port and back is 3.05 microseconds here against node's 5.3, and the two copies
+in it are about forty nanoseconds of that. What a message costs is the thread
+waking up.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
