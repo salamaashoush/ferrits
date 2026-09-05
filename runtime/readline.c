@@ -10,7 +10,7 @@
 // Node's `Interface` is an `EventEmitter` over a stream, and this is not that.
 // What it has to answer the same way is the order the lines come out in, what
 // `question` resolves with, and what a `for await` sees at the end of the
-// input, and those are the three things `examples/conformance/readline.ts`
+// input, and those are the three things `tests/conformance/readline.ts`
 // pins.
 //
 // One thing here is deliberately not node's, and it is worth writing down
@@ -365,8 +365,10 @@ static void rl_write(TsReadline *r, const char *p, size_t n) {
   // Through the console's own buffer, so a prompt and a `console.log` come out
   // in the order the program wrote them.
   tsi_log_flush();
+  tsi_stdio_lock(r->out);
   tsi_stdio_put(r->out, p, n);
   tsi_stdio_flush(r->out);
+  tsi_stdio_unlock(r->out);
 }
 
 void ts_readline_write(TsReadline *r, TsString *s) {
@@ -470,8 +472,10 @@ void ts_readline_on_close(TsReadline *r, void *cb, double mode,
 static void esc(TsStdio *s, const char *p, size_t n) {
   if (!s || !tsi_stdio_is_tty_of(s)) return;
   tsi_log_flush();
+  tsi_stdio_lock(s);
   tsi_stdio_put(s, p, n);
   tsi_stdio_flush(s);
+  tsi_stdio_unlock(s);
 }
 
 void ts_readline_cursor_to(TsStdio *s, double x, double y, int32_t has_y) {

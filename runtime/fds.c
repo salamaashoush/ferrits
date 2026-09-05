@@ -22,6 +22,7 @@
 #include "fds.h"
 #include "text.h"
 
+#include <pthread.h>
 #include <errno.h>
 #include <string.h>
 #include "except.h"
@@ -35,22 +36,25 @@
 // One per descriptor, and never freed: they outlive every value that names
 // them, so a count on them would only ever go up.
 static TsStdio streams[3];
-static int ready;
 
 // Answered lazily and then remembered; the definition is further down, beside
 // the properties that ask it.
 static int is_tty(TsStdio *s);
 
-static void ensure(void) {
-  if (ready) return;
+// Once for the process, whichever thread asks first: a worker and the main
+// thread reaching `process.stdout` together used to each run this, and the
+// second put a resolved `tty` back to unknown under the first.
+static pthread_once_t streams_once = PTHREAD_ONCE_INIT;
+static void streams_init(void) {
   for (int i = 0; i < 3; i++) {
     streams[i].rc = TS_RC_PERSISTENT;
     streams[i].kind = TS_OBJ_STDIO;
     streams[i].fd = i;
     streams[i].tty = -1;
+    pthread_mutex_init(&streams[i].lock, NULL);
   }
-  ready = 1;
 }
+static void ensure(void) { pthread_once(&streams_once, streams_init); }
 
 // The three standard streams are persistent and cost nothing to count. A
 // stream a program opened over a descriptor of its own is not: it is allocated,
@@ -105,6 +109,7 @@ TsStdio *ts_tty_open(double fd) {
     tsi_throw_named("Error", "the descriptor cannot be a terminal stream");
   }
   TsStdio *s = ts_alloc((int64_t)sizeof(TsStdio));
+  pthread_mutex_init(&s->lock, NULL);
   memset(s, 0, sizeof *s);
   s->rc = 1;
   s->kind = TS_OBJ_STDIO;
@@ -188,15 +193,19 @@ int32_t ts_stdio_write(TsStdio *s, TsString *chunk) {
   // Whatever a console line has built goes first, so the two stay in the
   // order the program wrote them.
   tsi_log_flush();
+  tsi_stdio_lock(s);
   tsi_stdio_put(s, ts_str_flatten(chunk), (size_t)chunk->len);
   tsi_stdio_flush(s);
+  tsi_stdio_unlock(s);
   return 1;
 }
 
 int32_t ts_stdio_write_bytes(TsStdio *s, TsArray *chunk) {
   tsi_log_flush();
+  tsi_stdio_lock(s);
   tsi_stdio_put(s, (const char *)chunk->data, (size_t)chunk->len);
   tsi_stdio_flush(s);
+  tsi_stdio_unlock(s);
   return 1;
 }
 

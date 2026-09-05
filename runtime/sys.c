@@ -16,6 +16,7 @@
 #include <limits.h>
 #include <locale.h>
 #include <signal.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,14 +106,20 @@ static TsConsole global_console;
 // Resolved rather than optional: `bind` writes the global one here when it is
 // given nothing, so opening a line is a load and not a null check and a
 // ternary. That was two branches on a path taken once per line.
-static TsConsole *active;
+//
+// Per thread, as is everything below that belongs to the line being built: a
+// worker's `console.log` and the main thread's are two lines in flight at
+// once, and one buffer between them wrote the main thread's line twice, the
+// second time from the worker's flush. Each thread resolves the global
+// console for itself the first time it opens a line.
+static _Thread_local TsConsole *active;
 
 static void console_init(void);
-static int log_first = 1;
+static _Thread_local int log_first = 1;
 // `util.format` is `console.log` without the write, so the sink is swapped for
 // a buffer rather than the walk being written twice.
-static TsBuf capture;
-static int capturing;
+static _Thread_local TsBuf capture;
+static _Thread_local int capturing;
 
 // `new Console(out, err)`. A counted object, unlike the global one, because a
 // program can make as many as it likes and drop them.
@@ -178,12 +185,18 @@ void ts_console_unbind(void *was) {
   active = was ? was : &global_console;
 }
 
-static void console_init(void) {
+// The global console is one object for the process and is set up once,
+// whichever thread opens the first line; `active` is that thread's.
+static pthread_once_t console_once = PTHREAD_ONCE_INIT;
+static void global_console_init(void) {
   global_console.rc = TS_RC_PERSISTENT;
   global_console.kind = TS_OBJ_CONSOLE;
   global_console.out = ts_stdio(1);
   global_console.err = ts_stdio(2);
   global_console.group_width = 2;
+}
+static void console_init(void) {
+  pthread_once(&console_once, global_console_init);
   active = &global_console;
 }
 
@@ -207,17 +220,19 @@ static inline TsConsole *console_now(void) {
 // the top of `ts_stdio_write` is what makes that true rather than merely
 // likely.
 #define TS_LINE_CAP 8192
-static char cbuf[TS_LINE_CAP];
-static size_t clen;
+static _Thread_local char cbuf[TS_LINE_CAP];
+static _Thread_local size_t clen;
 // Where the line goes: one of the active console's two streams.
-static TsStdio *ctarget;
+static _Thread_local TsStdio *ctarget;
 
 static void console_flush(void) {
   if (!clen || !ctarget) {
     clen = 0;
     return;
   }
+  tsi_stdio_lock(ctarget);
   tsi_stdio_big(ctarget, cbuf, clen);
+  tsi_stdio_unlock(ctarget);
   clen = 0;
 }
 
@@ -240,7 +255,9 @@ static void out_put_slow(const char *p, size_t n) {
   }
   console_flush();
   if (n >= TS_LINE_CAP) {
+    tsi_stdio_lock(ctarget);
     tsi_stdio_big(ctarget, p, n);
+    tsi_stdio_unlock(ctarget);
     return;
   }
   tsi_copy_small(cbuf, p, n);
@@ -1549,7 +1566,7 @@ TsMap *ts_versions(void) {
   }
   // `node` first, because that is the key a cross-runtime program reads and
   // node itself writes it first. It is the version this compiler is held
-  // identical to by `conformance.sh`, not a version of node that is running:
+  // identical to by `just conformance`, not a version of node that is running:
   // there is none. Every node-compatible runtime answers this the same way,
   // bun and deno included, because the question it is asked is whether the
   // node API surface is there.

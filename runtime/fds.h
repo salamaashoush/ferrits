@@ -16,6 +16,7 @@
 
 #include "buf.h"
 
+#include <pthread.h>
 #include <termios.h>
 
 // Open here rather than behind a pointer because `console.log` appends to it
@@ -35,6 +36,10 @@ typedef struct TsStdio {
   int32_t raw;
   struct termios saved;
   TsBuf buf;
+  // Held around a write. A worker and the main thread share the three
+  // standard streams, and a line from each is two `write` calls on one
+  // descriptor, which is fine, and two hands on one buffer, which is not.
+  pthread_mutex_t lock;
 } TsStdio;
 
 #define TS_FDS_HIGH 8192
@@ -58,6 +63,12 @@ int tsi_stdio_is_tty_of(TsStdio *s);
 // Raw mode, and putting back what was there. `ts_stdio_drop` calls this so a
 // stream that goes out of scope cannot leave the terminal in it.
 void tsi_stdio_raw(TsStdio *s, int on);
+
+// Around a `tsi_stdio_put`/`tsi_stdio_flush` pair, or a `tsi_stdio_big`.
+// The three below take the stream as they find it and lock nothing, so one
+// write is one lock rather than one per piece.
+static inline void tsi_stdio_lock(TsStdio *s) { pthread_mutex_lock(&s->lock); }
+static inline void tsi_stdio_unlock(TsStdio *s) { pthread_mutex_unlock(&s->lock); }
 
 static inline void tsi_stdio_put(TsStdio *s, const char *p, size_t n) {
   if (n >= TS_FDS_HIGH) {
