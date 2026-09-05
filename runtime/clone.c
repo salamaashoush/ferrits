@@ -57,27 +57,32 @@ static size_t memo_slot(void **keys, size_t cap, void *k) {
   return i;
 }
 
-void *ts_clone_memo_new(void) {
-  TsCloneMemo *m = bump(sizeof(TsCloneMemo));
-  memset(m, 0, sizeof *m);
+// On the caller's stack rather than the allocator's, and only the keys are
+// zeroed.
+//
+// A clone of a two-field record is nine nanoseconds and an allocation and a
+// free of three hundred bytes was most of it: the memo is the same size
+// whatever is being copied, so the smallest message paid the most for it. A
+// value slot is read only where its key is set, so the other half of the table
+// does not have to arrive zeroed either.
+static void memo_init(TsCloneMemo *m) {
   m->keys = m->ik;
   m->vals = m->iv;
   m->cap = MEMO_INLINE;
-  return m;
+  m->n = 0;
+  memset(m->ik, 0, sizeof m->ik);
 }
 
 // Every copy the memo holds is owned by the value it was put into, except a
 // transferred buffer, which the walk found there rather than making. Nothing
 // is released here for that reason: a memo is a map from source to copy and
-// owns neither side.
-void ts_clone_memo_drop(void *p) {
-  TsCloneMemo *m = p;
-  if (!m) return;
+// owns neither side. What goes back is the table itself, where it grew past
+// what the stack holds.
+static void memo_free(TsCloneMemo *m) {
   if (m->keys != m->ik) {
     free(m->keys);
     free(m->vals);
   }
-  tsi_bump_free(m, sizeof(TsCloneMemo));
 }
 
 void *ts_clone_find(void *p, void *key) {
@@ -156,7 +161,9 @@ void *ts_clone_value(void *p, TsCloneFn f) { return ts_clone_value_with(p, f, NU
 // A buffer the value never reaches is detached anyway, which is node's answer
 // too: the list says what to take, not what to look for.
 void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers) {
-  void *memo = ts_clone_memo_new();
+  TsCloneMemo on_stack;
+  memo_init(&on_stack);
+  void *memo = &on_stack;
   TsArray *list = transfers;
   if (list) {
     for (int64_t i = 0; i < list->len; i++) {
@@ -180,7 +187,7 @@ void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers) {
       if (moved) ts_buffer_drop(moved);
     }
   }
-  ts_clone_memo_drop(memo);
+  memo_free(&on_stack);
   return out;
 }
 

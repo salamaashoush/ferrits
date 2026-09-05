@@ -12,11 +12,9 @@
 use super::{Flag, Rt, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
-    // The memo lives for one clone. `ts_clone_value` is the whole of its life
-    // for a caller that wants a copy and nothing else; the emitted walks are
-    // handed one and pass it down.
-    rt("ts_clone_memo_new", "ptr", &[], Flag::NOUNWIND),
-    rt("ts_clone_memo_drop", "void", &["ptr"], Flag::NOUNWIND),
+    // The memo lives for one clone, on the stack of the call that makes it.
+    // The emitted walks are handed one and pass it down, and these two are the
+    // whole of what is reached from outside `runtime/clone.c`.
     rt("ts_clone_find", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_clone_add", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_clone_value", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
