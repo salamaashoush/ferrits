@@ -210,8 +210,8 @@ h1 {
   letter-spacing: -0.034em;
 }
 h2 {
-  font-size: clamp(1.5rem, 1.2rem + 1.1vw, 2rem);
-  letter-spacing: -0.028em;
+  font-size: clamp(1.65rem, 1.2rem + 1.7vw, 2.4rem);
+  letter-spacing: -0.03em;
   margin-top: 4rem;
   margin-bottom: 1rem;
 }
@@ -390,6 +390,48 @@ tbody tr:last-child td {
 td.num,
 th.num {
   text-align: right;
+}
+
+/* --------------------------------------------------------- announce bar */
+
+.announce {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  background: var(--ink);
+  color: var(--bg);
+  font-size: 0.8rem;
+  font-weight: 550;
+  padding: 0.5rem 1.25rem;
+  text-align: center;
+}
+.announce:hover {
+  text-decoration: none;
+}
+.announce:hover .arrow {
+  transform: translateX(3px);
+}
+.announce .arrow {
+  transition: transform 0.18s var(--ease);
+  display: inline-block;
+}
+.announce .tag {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-radius: 999px;
+  padding: 0.12rem 0.5rem;
+}
+@media (max-width: 560px) {
+  .announce {
+    font-size: 0.72rem;
+    padding-inline: 0.75rem;
+  }
 }
 
 /* ---------------------------------------------------------------- header */
@@ -605,8 +647,8 @@ footer {
   height: 130%;
   background-image: radial-gradient(circle at 1px 1px, var(--line-strong) 1px, transparent 0);
   background-size: 26px 26px;
-  opacity: 0.65;
-  mask-image: radial-gradient(ellipse 75% 60% at 30% 25%, #000 0%, transparent 70%);
+  opacity: 0.85;
+  mask-image: radial-gradient(ellipse 80% 65% at 28% 22%, #000 0%, transparent 72%);
   pointer-events: none;
 }
 .hero::after {
@@ -662,9 +704,10 @@ footer {
 
 .hero h1 {
   margin: 1.35rem 0 0;
-  font-size: clamp(2.4rem, 1.3rem + 3.6vw, 4.1rem);
-  letter-spacing: -0.04em;
-  line-height: 1.04;
+  font-size: clamp(2.5rem, 1.2rem + 4.4vw, 4.9rem);
+  font-weight: 760;
+  letter-spacing: -0.042em;
+  line-height: 1;
 }
 /* The accent word carries a soft rule under it rather than only a colour, so
    the emphasis survives a reader who cannot separate the two hues. */

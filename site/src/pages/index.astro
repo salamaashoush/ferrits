@@ -3,6 +3,7 @@ import Base from '../layouts/Base.astro';
 import Bar from '../components/Bar.astro';
 import Chart from '../components/Chart.astro';
 import Examples from '../components/Examples.astro';
+import Copy from '../components/Copy.astro';
 import { data, REALMS, pct } from '../lib/ledger';
 import { REPO } from '../site';
 
@@ -59,6 +60,9 @@ const rps = [
             <li>6 MB resident</li>
             <li>Nothing else on the machine</li>
           </ul>
+          <div class="get">
+            <Copy cmd="git clone https://github.com/salamaashoush/tsllvm && cargo build --release" label="No installer yet. Build it in one command." />
+          </div>
         </div>
 
         <div class="reveal">
@@ -105,13 +109,13 @@ const rps = [
       </div>
       <div class="three-charts">
         <div class="card">
-          <Chart items={startup} caption="Startup · hello world" lower />
+          <Chart items={startup} caption="Startup · hello world" axis="21.9 ms" lower how="Mean of 200 runs after 20 warm-ups, on one idle Linux machine." />
         </div>
         <div class="card">
-          <Chart items={memory} caption="Peak resident memory" lower />
+          <Chart items={memory} caption="Peak resident memory" axis="98.3 MB" lower how="The peak the kernel reports, with the 1.5 MB measuring floor included in every column." />
         </div>
         <div class="card">
-          <Chart items={rps} caption="GET /todos · requests a second" />
+          <Chart items={rps} caption="GET /todos · requests a second" axis="469,034" how="Three routes with a JSON body, 64 connections, answers compared before timing." />
         </div>
       </div>
       <p class="muted" style="font-size:.84rem;margin-top:1.25rem">
@@ -297,6 +301,10 @@ const rps = [
     }
     .three-charts .card {
       padding: 1.5rem 1.6rem 1.4rem;
+    }
+    .get {
+      margin-top: 1.6rem;
+      max-width: 34rem;
     }
     .cta-end {
       text-align: center;

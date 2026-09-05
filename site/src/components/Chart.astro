@@ -15,8 +15,12 @@ interface Props {
   /** Lower is better, so the shortest bar is the winner. */
   lower?: boolean;
   max?: number;
+  /** The units the axis is in, printed at its right end. */
+  axis?: string;
+  /** One line saying exactly how the numbers were produced. */
+  how?: string;
 }
-const { items, caption, lower = false, max } = Astro.props;
+const { items, caption, lower = false, max, axis, how } = Astro.props;
 const top = max ?? Math.max(...items.map((i) => i.value), 1);
 const fmt = (n: number) => n.toLocaleString('en-US');
 ---
@@ -39,7 +43,17 @@ const fmt = (n: number) => n.toLocaleString('en-US');
       ))
     }
   </div>
+  {
+    axis && (
+      <div class="axis">
+        <span>0</span>
+        <span class="rule" />
+        <span>{axis}</span>
+      </div>
+    )
+  }
   <p class="dir">{lower ? 'Shorter is better' : 'Longer is better'}</p>
+  {how && <p class="how">{how}</p>}
 </figure>
 
 <style>
@@ -107,12 +121,33 @@ const fmt = (n: number) => n.toLocaleString('en-US');
     color: var(--ink-3);
     margin: 0.4rem 0 0;
   }
+  .axis {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    margin-top: 0.9rem;
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .axis .rule {
+    flex: 1;
+    height: 1px;
+    background: var(--line-strong);
+  }
   .dir {
     font-family: var(--font-mono);
     font-size: 0.66rem;
     letter-spacing: 0.1em;
     text-transform: uppercase;
     color: var(--ink-3);
-    margin: 1.1rem 0 0;
+    margin: 0.85rem 0 0;
+  }
+  .how {
+    font-size: 0.76rem;
+    color: var(--ink-3);
+    line-height: 1.5;
+    margin: 0.7rem 0 0;
   }
 </style>

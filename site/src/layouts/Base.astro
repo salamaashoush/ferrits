@@ -45,6 +45,12 @@ const wrapClass = wide ? 'wrap-wide' : 'wrap';
   <body>
     <a class="skip" href="#main">Skip to content</a>
 
+    <a class="announce" href="/compatibility/">
+      <span class="tag">Ledger</span>
+      {data.counts.all.total.toLocaleString()} members probed, none typed by hand
+      <span class="arrow">&rarr;</span>
+    </a>
+
     <header class="top" data-top>
       <div class="wrap-wide">
         <a class="brand" href="/"><Logo size={22} /> tsllvm</a>
