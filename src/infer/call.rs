@@ -1882,16 +1882,7 @@ impl<'a> Infer<'a> {
         if cname == "Promise" {
             let t = match &n.type_arguments {
                 Some(a) => self.resolve(&a.params[0]),
-                // `const p: Promise<number> = new Promise((res) => res(1))`
-                // writes the type once, on the binding, which is where `tsc`
-                // reads it from too. Without it the executor's `resolve` took
-                // a `void` and the call inside it was an error naming a type
-                // the program never wrote, so every one of these had to
-                // repeat itself as `new Promise<number>`.
-                None => match hint.map(Ty::inner) {
-                    Some(Ty::Promise(inner)) => (**inner).clone(),
-                    _ => Ty::Void,
-                },
+                None => Ty::Void,
             };
             // A `Promise<void>` settles with a value a call may leave out
             // rather than with no value at all, which is one parameter of the
@@ -4763,7 +4754,7 @@ impl<'a> Infer<'a> {
                     {
                         self.err(
                             e.span(),
-                            format!("`then`'s callback takes `{}`, but the                                          promise settles with `{value}`", self.a.show(want)),
+                            format!("`then`'s callback takes `{}`, but the promise settles with `{value}`", self.a.show(want)),
                         );
                     }
                     return Ty::Promise(Box::new(f.ret.clone()));
@@ -4796,16 +4787,6 @@ impl<'a> Infer<'a> {
                     // never written and trapped on it. Where the promise itself
                     // settles with nothing there is nothing to answer with and
                     // `compatible` says so, so this needs no exception for it.
-                    // A promise that can never fulfil has no value to union
-                    // with, and `never | R` is `R`: `Promise.reject(e)` is a
-                    // `Promise<never>` and `.catch(() => 1)` is a
-                    // `Promise<number>` here as it is in tsc. Comparing the
-                    // two instead reported a union with no representation,
-                    // which is the right answer for two real types and the
-                    // wrong one for the empty one.
-                    if value == Ty::Never {
-                        return Ty::Promise(Box::new(f.ret.clone()));
-                    }
                     if !self.compatible(&f.ret, &value) {
                         let ret = f.ret.clone();
                         self.err(

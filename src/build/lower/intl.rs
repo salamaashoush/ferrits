@@ -816,7 +816,7 @@ pub fn display_args<'a>(
         return err(
             b.file,
             n.span,
-            "`new Intl.DisplayNames` needs a `type` written beside it, one of              language, region, script, currency, calendar or dateTimeField",
+            "`new Intl.DisplayNames` needs a `type` written beside it, one of language, region, script, currency, calendar or dateTimeField",
         );
     }
     let kind = index(b, opts, "type", DISPLAY_TYPE, 0, n.span)?;
@@ -970,7 +970,7 @@ fn datetime_operands<'a>(
         return err(
             b.file,
             span,
-            "`dateStyle` and `timeStyle` cannot be written beside the field options;              they are the locale's own pattern and the fields are a skeleton",
+            "`dateStyle` and `timeStyle` cannot be written beside the field options; they are the locale's own pattern and the fields are a skeleton",
         );
     }
     // -1 is `UDAT_NONE`, so a style the call did not write leaves that half of

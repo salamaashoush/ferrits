@@ -93,7 +93,7 @@ impl<'a> Builder<'a> {
                     self.file,
                     span,
                     format!(
-                        "`{prop}` with a comparator over a `{}` needs a body over bigints,                          which this does not build yet",
+                        "`{prop}` with a comparator over a `{}` needs a body over bigints, which this does not build yet",
                         prim.name()
                     ),
                 );

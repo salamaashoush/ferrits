@@ -167,6 +167,26 @@ impl<'a> Builder<'a> {
             }
         }));
         let (crv, ct, cr) = self.expr(cb)?;
+        // What the callback actually answers, which for a `then` may be a
+        // *promise* of the chained one's value: `p.then(step)` where `step`
+        // answers a `Promise<R>` settles with `R` and not with the promise, so
+        // the body has to await what it gets back. The checker flattened the
+        // type on its side and this is the other half of the same fact.
+        let chained = matches!(kind, Reaction::Then | Reaction::Catch)
+            && matches!(ct.inner(), Ty::Fn(f) if f.ret.inner() == &Ty::Promise(Box::new(result.clone())));
+        let cb_ty = if chained {
+            let params = match kind {
+                Reaction::Catch => vec![Ty::Class("Error".into())],
+                _ if *value == Ty::Void => Vec::new(),
+                _ => vec![value.clone()],
+            };
+            Ty::Fn(Box::new(crate::ty::FnTy::new(
+                params,
+                Ty::Promise(Box::new(result.clone())),
+            )))
+        } else {
+            cb_ty
+        };
         let callback = self.materialise(crv, ct, cr);
 
         // The frame carries what the reaction needs: the promise to await and
@@ -181,7 +201,7 @@ impl<'a> Builder<'a> {
         let name = format!("ts.{}.{frame_idx}", kind.tag());
 
         let saved = self.swap_out();
-        let built = self.reaction_body(&name, frame_idx, &src_ty, &cb_ty, &result, kind);
+        let built = self.reaction_body(&name, frame_idx, &src_ty, &cb_ty, &result, kind, chained);
         self.swap_in(saved);
         self.extra.push(built?);
 
@@ -239,6 +259,56 @@ impl<'a> Builder<'a> {
         Ok((call, ty.clone(), repr))
     }
 
+    /// What a callback that answered with a promise costs: the chained promise
+    /// adopts it rather than settling with it.
+    ///
+    /// Two suspension points and not one, which is node's count rather than
+    /// the obvious one. Resolving a promise *with* a promise enqueues a job
+    /// that goes and calls `then` on it, and the reaction that job registers
+    /// is a second: a chained `then` therefore lands two microtasks after an
+    /// unchained one, and awaiting the inner promise alone landed one early.
+    /// `examples/conformance/promise_chains.ts` counts them.
+    fn await_chained(&mut self, inner: Operand, result: &Ty) {
+        let tick = self.rt_call(
+            "ts_promise_resolved",
+            vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Undef)],
+            Ty::Promise(Box::new(Ty::Void)),
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_promise_resolved");
+        let tick = self.materialise(tick, Ty::Promise(Box::new(Ty::Void)), Repr::F64);
+        let spent = self.body.new_temp(Ty::Num, Repr::Int);
+        let after_tick = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: tick,
+            dest: Some(Place::Local(spent)),
+            ret: after_tick,
+            unwind,
+        });
+        self.start(after_tick);
+        let bits = self.body.new_temp(Ty::Num, Repr::Int);
+        let joined = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: inner,
+            dest: Some(Place::Local(bits)),
+            ret: joined,
+            unwind,
+        });
+        self.start(joined);
+        if *result == Ty::Void {
+            self.terminate(Term::Return(None));
+            return;
+        }
+        let v = self.into_temp(
+            RValue::FromBits(Operand::Copy(Place::Local(bits)), result.clone()),
+            result.clone(),
+            Repr::F64,
+        );
+        self.terminate(Term::Return(Some(v)));
+    }
+
     /// The reaction's body: `await` the source, call the callback, return.
     /// Hand-built rather than compiled from a source function, because there is
     /// no source for it; everything after this is the ordinary coroutine
@@ -252,6 +322,7 @@ impl<'a> Builder<'a> {
         cb_ty: &Ty,
         result: &Ty,
         kind: Reaction,
+        chained: bool,
     ) -> R<Body> {
         let param_lls = vec!["ptr", "ptr"];
         self.body = Body::new(format!("{name}.body"), (result.clone(), Repr::F64));
@@ -338,13 +409,21 @@ impl<'a> Builder<'a> {
         match kind {
             Reaction::Then => {
                 let args = if empty { Vec::new() } else { vec![raw] };
+                let ret = if chained {
+                    Ty::Promise(Box::new(result.clone()))
+                } else {
+                    result.clone()
+                };
                 let out = self.indirect_call(
                     Callee::Closure(Operand::Copy(Place::Local(cb))),
                     args,
-                    result.clone(),
+                    ret.clone(),
                     Repr::F64,
                 );
-                if answers {
+                if chained {
+                    let inner = self.materialise(out, ret, Repr::F64);
+                    self.await_chained(inner, result);
+                } else if answers {
                     let answer = self.materialise(out, result.clone(), Repr::F64);
                     self.terminate(Term::Return(Some(answer)));
                 } else {
@@ -393,13 +472,23 @@ impl<'a> Builder<'a> {
             let e = self.into_temp(exc, err_ty, Repr::F64);
             match kind {
                 Reaction::Catch => {
+                    let ret = if chained {
+                        Ty::Promise(Box::new(result.clone()))
+                    } else {
+                        result.clone()
+                    };
                     let out = self.indirect_call(
                         Callee::Closure(Operand::Copy(Place::Local(cb))),
                         vec![e],
-                        result.clone(),
+                        ret.clone(),
                         Repr::F64,
                     );
-                    if *result == Ty::Void {
+                    if chained {
+                        // A handler answering with a promise chains, the same
+                        // way `then`'s callback does.
+                        let inner = self.materialise(out, ret, Repr::F64);
+                        self.await_chained(inner, result);
+                    } else if *result == Ty::Void {
                         self.emit(StmtKind::Eval(out));
                         self.terminate(Term::Return(None));
                     } else {

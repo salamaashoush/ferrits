@@ -659,7 +659,7 @@ pub fn fh_moved<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             return err(
                 b.file,
                 cx.span,
-                "`write` writes a string as UTF-8 here, which is node's default and                  the only encoding a `TsString` already holds",
+                "`write` writes a string as UTF-8 here, which is node's default and the only encoding a `TsString` already holds",
             );
         }
         let (rv, t, r) = b.expr_as(data, &Ty::Str, Repr::F64)?;

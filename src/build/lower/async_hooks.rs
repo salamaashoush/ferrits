@@ -175,7 +175,7 @@ pub fn run<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 return err(
                     b.file,
                     cx.span,
-                    "`runInAsyncScope`'s `this` argument is not built: a function here has                      no receiver to bind one to",
+                    "`runInAsyncScope`'s `this` argument is not built: a function here has no receiver to bind one to",
                 );
             }
             let (callee, args, ret) = body_of(b, &cx, 0)?;

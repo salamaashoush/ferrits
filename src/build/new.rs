@@ -176,7 +176,7 @@ impl<'a> Builder<'a> {
             return err(
                 self.file,
                 span,
-                "`new WebSocket`'s options are written out at the call, as                  `{ ca, servername, rejectUnauthorized }`",
+                "`new WebSocket`'s options are written out at the call, as `{ ca, servername, rejectUnauthorized }`",
             );
         };
         for p in &o.properties {
@@ -194,7 +194,7 @@ impl<'a> Builder<'a> {
                     self.file,
                     span,
                     format!(
-                        "`new WebSocket` reads `ca`, `servername`,                          `rejectUnauthorized` and `perMessageDeflate`, and this                          object has a `{name}`"
+                        "`new WebSocket` reads `ca`, `servername`, `rejectUnauthorized` and `perMessageDeflate`, and this object has a `{name}`"
                     ),
                 );
             }
@@ -651,7 +651,7 @@ impl<'a> Builder<'a> {
                                 self.file,
                                 n.span,
                                 format!(
-                                    "`perMessageDeflate` takes `threshold`,                                      `serverNoContextTakeover`, `clientNoContextTakeover`,                                      `serverMaxWindowBits` and `clientMaxWindowBits`, and                                      this object has a `{name}`"
+                                    "`perMessageDeflate` takes `threshold`, `serverNoContextTakeover`, `clientNoContextTakeover`, `serverMaxWindowBits` and `clientMaxWindowBits`, and this object has a `{name}`"
                                 ),
                             );
                         }

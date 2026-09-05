@@ -150,7 +150,7 @@ pub fn https_server<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
         return err(
             b.file,
             cx.span,
-            "`https.createServer` needs a `cert` and a `key`: a server with no              certificate has nothing to present",
+            "`https.createServer` needs a `cert` and a `key`: a server with no certificate has nothing to present",
         );
     }
     let ctx = b.rt_call(

@@ -193,7 +193,7 @@ fn byte_source<'a>(b: &mut Builder<'a>, e: &'a Expression<'a>, what: &str) -> R<
                 b.file,
                 span,
                 format!(
-                    "`{what}` reads bytes: a `Uint8Array`, a `Buffer` or an                      `ArrayBuffer`, and this is a `{other}`"
+                    "`{what}` reads bytes: a `Uint8Array`, a `Buffer` or an `ArrayBuffer`, and this is a `{other}`"
                 ),
             )
         }
