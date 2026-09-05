@@ -72,6 +72,20 @@ node: two names for one object share, a class instance or an array passed
 into a function shares, an object nested in two objects shares, a number
 copies, and a spread is shallow.
 
+## A type parameter list is one scope
+
+`<T extends B, B extends { kind: string }>` names a parameter its own list
+declares later, which is legal and which `passthroughSupertype` writes.
+Binding them in order read `B` as the `unknown` it had not been given a
+constraint for yet, so `T` was an `unknown` no value of `B` fits, and the
+lambda a program put in that slot verified and then segfaulted.
+
+Every name is seeded first and the list is bound twice: the first round reads
+a forward name as its seed and says nothing, the second reads what that name
+settled on and reports what it still cannot resolve. A cycle between two
+constraints settles on the first round's answer, which is the `unknown` an
+unconstrained parameter has anyway.
+
 ## A constraint is checked against what the call inferred
 
 `f<T extends string>(x: T)` used to take a number and

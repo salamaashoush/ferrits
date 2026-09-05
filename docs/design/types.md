@@ -373,6 +373,7 @@ it. Site counts over that set, as the work went:
 | what a class member answers, read off its body | 293 |
 | a class indexed by a key | 292 |
 | `typeof` a member of a surface the table has | 280 |
+| a base its namespace writes unqualified, a forward type parameter | 275 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own

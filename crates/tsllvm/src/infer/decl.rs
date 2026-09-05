@@ -1501,6 +1501,19 @@ impl<'a> Infer<'a> {
                     Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
                     continue;
                 }
+                // A name its own namespace writes unqualified, which is what
+                // `interface Offset extends Proto` inside `namespace DateTime`
+                // is: `shape_by_name` files it under the dotted name and
+                // `type_ref` is what knows the short one. Quietly, because the
+                // sentence below is the one to print if it answers nothing.
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
+                self.quiet = quiet;
+                if let Ty::Shape(base) | Ty::Iface(base) = *built.inner() {
+                    let inherited = self.a.shapes[base as usize].clone();
+                    Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
+                    continue;
+                }
                 self.err(span, format!("`{name}` is not an interface in this file"));
                 continue;
             };
@@ -1725,8 +1738,35 @@ impl<'a> Infer<'a> {
         &mut self,
         ps: &'a TSTypeParameterDeclaration<'a>,
     ) -> HashMap<String, Ty> {
-        let mut out: HashMap<String, Ty> = HashMap::default();
-        for p in type_params_of(ps) {
+        let params = type_params_of(ps);
+        // Every name first, because a list may name one of its own later
+        // members: `<T extends E, E>` is what `passthroughSupertype` writes,
+        // and a type parameter list is one scope rather than a sequence of
+        // them. Twice, because the first round reads a forward name as the
+        // `unknown` it was seeded with and the second reads what that name
+        // settled on: `<T extends B, B extends { kind: string }>` is `B`'s
+        // own constraint on both of them, and taking the first round's answer
+        // made `T` an `unknown` a value of `B` does not fit.
+        let mut out: HashMap<String, Ty> =
+            params.iter().map(|p| (p.name.clone(), Ty::Unknown)).collect();
+        out = self.bind_own_params(&params, out, true);
+        self.bind_own_params(&params, out, false)
+    }
+
+    /// One round of `own_type_params`, each parameter under what the round
+    /// before it settled.
+    ///
+    /// The first round is quiet: a forward name is the `unknown` it was seeded
+    /// with there, and a constraint written over one would report about a type
+    /// the second round resolves. The second round says what it cannot.
+    fn bind_own_params(
+        &mut self,
+        params: &[crate::infer::TypeParam<'a>],
+        seed: HashMap<String, Ty>,
+        first: bool,
+    ) -> HashMap<String, Ty> {
+        let mut out = seed;
+        for p in params.iter().cloned() {
             // `<T extends any>` is a declaration declining to constrain
             // itself, and `any` is refused as a value's type, so reading the
             // constraint would report an error about a position no value
@@ -1735,7 +1775,10 @@ impl<'a> Infer<'a> {
                 None | Some(TSType::TSAnyKeyword(_)) => Ty::Unknown,
                 Some(c) => {
                     self.type_params.push(out.clone());
+                    let hush = self.quiet || first;
+                    let quiet = std::mem::replace(&mut self.quiet, hush);
                     let t = self.resolve(c);
+                    self.quiet = quiet;
                     self.type_params.pop();
                     t
                 }
