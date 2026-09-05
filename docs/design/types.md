@@ -204,12 +204,13 @@ refused. The set travels beside the type rather than inside it, because `FnTy`
 is a key in the shape interning and a field taking part in equality would
 split every layout the type keys.
 
-A generic interface of call signatures, `interface H { <T>(x: T): T }`, is
-refused as outside the supported subset. That is the largest single feature
-between this compiler and Hono: `HandlerInterface`, which is `app.get`, is 67
-call signatures across `types.ts`, each generic and each extracting the path
-parameters from a template literal by conditional type, so the signature a
-call picks depends on the string written at it.
+Type parameters a call signature declares for itself are bound the way
+[generics.md](generics.md) binds them, so a generic signature joins the set
+like any other. That used to be refused as outside the supported subset, and
+Hono measured it: the 67 call signatures of `HandlerInterface`, which is
+`app.get`, resolve now. Which of the 67 a call picks is still beyond the
+widest, each extracting the path parameters from a template literal by
+conditional type, so the signature depends on the string written at it.
 
 ## Measured against three libraries
 
@@ -292,10 +293,9 @@ Refused by name, each a decision. `any` on a value. `symbol`. An index
 signature beside named properties. A structural type with a data member
 satisfied by another layout. A stored property added to a builtin. A write
 through an index into a union of records, where a `string[]` into the map of
-strings is a wrong store rather than a wrong type. A generic interface of call
-signatures. A method as a value (`c.m`, write `c.m.bind(c)`). `Function` as a
-callable of anything, `PropertyKey` and `ArrayBufferView` being answered as the
-unions they are.
+strings is a wrong store rather than a wrong type. A method as a value (`c.m`,
+write `c.m.bind(c)`). `Function` as a callable of anything, `PropertyKey` and
+`ArrayBufferView` being answered as the unions they are.
 
 Not built, each `tsc`-clean and measured. `return p` inside an `async`
 function where `p` is a promise, which TypeScript awaits implicitly and this

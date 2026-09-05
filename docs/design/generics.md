@@ -92,6 +92,48 @@ from `tc_member_of` rather than from a second copy of the rule that makes
 and two that drift. [types.md](types.md) has the rest of what that predicate
 carries.
 
+## A signature declares its own type parameters wherever it is written
+
+`function f<A>(a: A): A` is monomorphised at the call, and for a long time
+that was the only syntax whose type parameters entered scope at all. A method
+in an interface, a call signature and a `(a: A) => B` written as a type each
+resolved their parameters and their return with nothing bound, so
+`m<A>(a: A): A` read as `unknown type A` once per occurrence of a name its own
+declaration binds. That was 1,043 of the 1,909 sites Effect read, and all of
+`Function.ts` and `Pipeable.ts`, which is `pipe` and `flow`.
+
+`declared_signature` is the one place those enter scope now, and every syntax
+that writes a signature goes through it, which is what `tsc` does with a single
+`getSignatureFromDeclaration` over every signature declaration.
+
+What the parameters are bound to is decided by what a value in the position
+is. A closure is one value with one entry, so a signature written as a type has
+no instantiation to make and nothing to read an argument off: the position
+holds the widest the declaration admits, which is the constraint where a
+parameter has one and `unknown` where it has none. That is the sentence
+`bind_type_args` already says for a use that writes no argument, and it only
+ever refuses programs `tsc` accepts.
+
+The declared default is deliberately not read. `<A, B = never>` is how a
+signature says a call infers `B`, and `never` is not a type a value has, so
+reading it would answer with a parameter nothing fits.
+
+**Repeated method names in one members list are that member's overload set.**
+`Pipeable` declares `pipe` twenty times, and a layout has one slot for a name,
+so they are gathered before any of them is resolved and the slot takes the
+widest, exactly as repeated call signatures already did. Resolving them one at
+a time gave `Pipeable` twenty fields called `pipe`, and every interface
+extending it was told the name was two types at once.
+
+What this does not buy is precision at a call. `id.same(3)` where `same` is
+`<A>(a: A): A` answers `unknown` and not `number`, because the slot holds one
+closure and two calls would want two entries. The precise answer is one slot
+per set of type arguments, the way a generic method on a class already is, and
+it is not built. A value put in such a slot has to be as wide as the slot, so
+`{ show: (a: string) => a.toUpperCase() }` satisfies
+`show<A extends string>(a: A): string` and an unconstrained parameter has
+nothing but `unknown` to write.
+
 ## `= any` on a constrained parameter is the constraint
 
 `any` is refused as a value's type, and `README.md`'s first wall says why. A

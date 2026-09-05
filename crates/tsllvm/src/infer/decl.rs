@@ -1563,6 +1563,84 @@ impl<'a> Infer<'a> {
             && members.iter().all(|m| matches!(m, TSSignature::TSMethodSignature(_)))
     }
 
+    /// What a signature's own type parameters stand for, where the signature
+    /// is a type rather than a call.
+    ///
+    /// A closure is one value with one entry, so a signature written as a type
+    /// has no instantiation to make and no argument to read one off: what the
+    /// position holds is the widest the declaration admits. That is the
+    /// constraint where a parameter has one and `unknown` where it has none,
+    /// which is the sentence `bind_type_args` already says for a use that
+    /// writes no argument.
+    ///
+    /// The declared default is deliberately not consulted. `<A, B = never>` is
+    /// how a signature says a call infers `B`, and `never` is not a type a
+    /// value has, so reading it would answer with a parameter nothing fits and
+    /// a return nothing can hold. A default is what a *use* writing nothing
+    /// means, and a type is not a use.
+    ///
+    /// In order, each under what the ones before it settled on, so
+    /// `<T, K extends keyof T>` sees `T`.
+    fn own_type_params(
+        &mut self,
+        ps: &'a TSTypeParameterDeclaration<'a>,
+    ) -> HashMap<String, Ty> {
+        let mut out: HashMap<String, Ty> = HashMap::default();
+        for p in type_params_of(ps) {
+            // `<T extends any>` is a declaration declining to constrain
+            // itself, and `any` is refused as a value's type, so reading the
+            // constraint would report an error about a position no value
+            // occupies. `unknown` is what the parameter already is without it.
+            let t = match p.constraint {
+                None | Some(TSType::TSAnyKeyword(_)) => Ty::Unknown,
+                Some(c) => {
+                    self.type_params.push(out.clone());
+                    let t = self.resolve(c);
+                    self.type_params.pop();
+                    t
+                }
+            };
+            out.insert(p.name, t);
+        }
+        out
+    }
+
+    /// The one entry a signature declaration is, resolved under whatever type
+    /// parameters it declares for itself.
+    ///
+    /// Every syntax that writes a signature reaches this: a method in an
+    /// interface, a call signature, and `(a: A) => B` written as a type. What
+    /// each of them may carry that a plain function type cannot is type
+    /// parameters of its own, and this is the one place those enter scope.
+    /// Without it, `m<A>(a: A): A` reported an unknown type once per
+    /// occurrence of a name its own declaration binds.
+    ///
+    /// A `this` parameter is not one of `params`, oxc carrying it beside them,
+    /// so a signature that pins a type parameter through its receiver still
+    /// has the arity it was written with.
+    fn declared_signature(
+        &mut self,
+        tps: Option<&'a TSTypeParameterDeclaration<'a>>,
+        params: &'a FormalParameters<'a>,
+        ret: Option<&'a TSType<'a>>,
+    ) -> crate::ty::FnTy {
+        let scope = tps.map(|ps| self.own_type_params(ps));
+        let pushed = scope.is_some();
+        if let Some(s) = scope {
+            self.type_params.push(s);
+        }
+        let ptys = self.param_types(params);
+        let r = match ret {
+            Some(t) => self.resolve(t),
+            None => Ty::Void,
+        };
+        if pushed {
+            self.type_params.pop();
+        }
+        let min = type_min_args(params, ptys.len());
+        crate::ty::FnTy::with_rest(ptys, r, min, params.rest.is_some())
+    }
+
     /// The function type a members list is, where call signatures are all of
     /// it: `interface Fmt { (v: number): string }` is a way of writing
     /// `(v: number) => string` and nothing a value has fields at.
@@ -1576,24 +1654,19 @@ impl<'a> Infer<'a> {
     /// checked against, in declaration order, which is `tsc`'s rule and what
     /// stops the widest from accepting a call no signature does.
     ///
-    /// A generic signature is not one of these. What a call picks there depends
-    /// on the type arguments it infers, so the widest says nothing, and the
-    /// member stays refused by name.
+    /// A signature carrying type parameters of its own is one of these, under
+    /// what `declared_signature` binds them to: a closure has one entry
+    /// however the signature was written, so a generic one contributes the
+    /// widest it admits the same way a plain one contributes itself.
     fn call_signature(&mut self, members: &'a [TSSignature<'a>]) -> Option<crate::ty::FnTy> {
         let mut sigs: Vec<crate::ty::FnTy> = Vec::new();
         for m in members {
             let TSSignature::TSCallSignatureDeclaration(c) = m else { return None };
-            if c.type_parameters.is_some() {
-                return None;
-            }
-            let params = self.param_types(&c.params);
-            let ret = match &c.return_type {
-                Some(a) => self.resolve(&a.type_annotation),
-                None => Ty::Void,
-            };
-            let min = type_min_args(&c.params, params.len());
-            let rest = c.params.rest.is_some();
-            sigs.push(crate::ty::FnTy::with_rest(params, ret, min, rest));
+            sigs.push(self.declared_signature(
+                c.type_parameters.as_deref(),
+                &c.params,
+                c.return_type.as_ref().map(|a| &a.type_annotation),
+            ));
         }
         match sigs.len() {
             0 => None,
@@ -1681,6 +1754,22 @@ impl<'a> Infer<'a> {
     }
 
     fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
+        // Method signatures repeating one name are that member's overload set,
+        // the same way repeated call signatures are the type's. A layout has
+        // one slot for a name, so they are gathered before any is resolved and
+        // the slot takes the widest of them; resolving them one at a time gave
+        // `Pipeable` twenty fields called `pipe`, and every interface
+        // extending it was told the name was two types at once.
+        let mut overloads: HashMap<String, Vec<&'a TSMethodSignature<'a>>> =
+            HashMap::default();
+        for m in members {
+            if let TSSignature::TSMethodSignature(m2) = m
+                && let Some(name) = prop_name(&m2.key)
+            {
+                overloads.entry(name).or_default().push(m2);
+            }
+        }
+        let mut done: HashSet<String> = HashSet::default();
         let mut fields: Vec<Field> = Vec::new();
         for m in members {
             match m {
@@ -1701,18 +1790,36 @@ impl<'a> Infer<'a> {
                 }
                 TSSignature::TSMethodSignature(m2) => {
                     let Some(name) = prop_name(&m2.key) else { continue };
-                    let params = self.param_types(&m2.params);
-                    let ret = match &m2.return_type {
-                        Some(a) => self.resolve(&a.type_annotation),
-                        None => Ty::Void,
+                    if !done.insert(name.clone()) {
+                        continue;
+                    }
+                    let decls = overloads.get(&name).cloned().unwrap_or_default();
+                    let sigs: Vec<crate::ty::FnTy> = decls
+                        .iter()
+                        .map(|d| {
+                            self.declared_signature(
+                                d.type_parameters.as_deref(),
+                                &d.params,
+                                d.return_type.as_ref().map(|a| &a.type_annotation),
+                            )
+                        })
+                        .collect();
+                    let one = sigs.len() == 1;
+                    let mut sigs = sigs;
+                    let widest = if one { sigs.pop() } else { self.widest_signature(sigs) };
+                    let Some(sig) = widest else {
+                        self.err(
+                            m2.span,
+                            format!(
+                                "`{name}` is declared as overloads with no one entry                                  to widen to, and a slot holds one closure with one                                  entry"
+                            ),
+                        );
+                        continue;
                     };
-                    let min = type_min_args(&m2.params, params.len());
-                    let rest = m2.params.rest.is_some();
                     // `setup?(ctx): void` is optional the same way
                     // `setup?: (ctx) => void` is. Dropping the mark made every
                     // literal that left one out miss a required property.
-                    let mut ty =
-                        Ty::Fn(Box::new(crate::ty::FnTy::with_rest(params, ret, min, rest)));
+                    let mut ty = Ty::Fn(Box::new(sig));
                     if m2.optional {
                         ty = ty.opt_with(Nullish::UNDEF);
                     }
@@ -4045,11 +4152,12 @@ impl<'a> Infer<'a> {
                 self.a.shape_ty(i)
             }
             TSType::TSFunctionType(f) => {
-                let params = self.param_types(&f.params);
-                let ret = self.resolve(&f.return_type.type_annotation);
-                let min = type_min_args(&f.params, params.len());
-                let rest = f.params.rest.is_some();
-                Ty::Fn(Box::new(crate::ty::FnTy::with_rest(params, ret, min, rest)))
+                let sig = self.declared_signature(
+                    f.type_parameters.as_deref(),
+                    &f.params,
+                    Some(&f.return_type.type_annotation),
+                );
+                Ty::Fn(Box::new(sig))
             }
             // Every union goes through one place. `T | null`, a set of
             // string literals and a discriminated union of object types each
@@ -6320,11 +6428,24 @@ impl<'a> Infer<'a> {
             // Registering it would overwrite the implementation, which is the
             // only one of them with a body to call.
             if f.body.is_none() && implemented.contains(&local) {
+                // Under its own type parameters, where it declares any. An
+                // overload signature is a shape a call may have rather than a
+                // body to enter, so what it says about one is the widest it
+                // admits, which is what `declared_signature` binds a
+                // signature written as a type to.
+                let scope = f.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+                let pushed = scope.is_some();
+                if let Some(sc) = scope {
+                    self.type_params.push(sc);
+                }
                 let params = self.param_types(&f.params);
                 let ret = match &f.return_type {
                     Some(a) => unwrap_async(self.resolve(&a.type_annotation), f.r#async),
                     None => Ty::Void,
                 };
+                if pushed {
+                    self.type_params.pop();
+                }
                 let over = Overload {
                     params,
                     min_args: required_args(&f.params),
