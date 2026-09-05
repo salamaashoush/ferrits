@@ -97,27 +97,31 @@ const tsl = data.counts.realms.tsllvm;
       <p class="eyebrow">Node</p>
       <h2>Where the node surface stands</h2>
       <p>
-        {done.length} modules answer every member the ledger can reach for them, {partial.length} answer some, and{' '}
-        {notYet.length} answer none yet. A member that is not built refuses by name, so nothing here is silently
-        absent.
+        {partial.length} modules answer some of what the ledger reaches for, {notYet.length} answer none yet, and{' '}
+        {done.length} answer all of it. A member that is not built refuses by name, so nothing here is silently
+        absent, and <code>node:os</code> at 145 of 146 is the closest to finished.
       </p>
     </div>
 
     <div class="mods">
-      <section>
-        <h3 class="mh"><span class="verdict" data-v="built">complete</span> {done.length} modules</h3>
-        <div class="modgrid">
-          {
-            done.map((g) => (
-              <div class="mod">
-                <span class="mn">{g.name}</span>
-                <Bar c={g.c} />
-                <span class="mv">{g.c.total}</span>
-              </div>
-            ))
-          }
-        </div>
-      </section>
+      {
+        done.length > 0 && (
+          <section>
+            <h3 class="mh">
+              <span class="verdict" data-v="built">complete</span> {done.length} modules
+            </h3>
+            <div class="modgrid">
+              {done.map((g) => (
+                <div class="mod">
+                  <span class="mn">{g.name}</span>
+                  <Bar c={g.c} />
+                  <span class="mv">{g.c.total}</span>
+                </div>
+              ))}
+            </div>
+          </section>
+        )
+      }
 
       <section>
         <h3 class="mh"><span class="verdict" data-v="declared">in progress</span> {partial.length} modules</h3>
