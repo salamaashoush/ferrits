@@ -41,8 +41,10 @@ TsRegExp *ts_regexp_new(TsString *source, TsString *flags);
 TsRegExp *tsi_regexp_try(TsString *source, TsString *flags);
 
 // A second object over the same pattern, with `lastIndex` back at zero, which
-// is what node's structured clone of a `RegExp` answers.
-TsRegExp *tsi_regexp_clone(TsRegExp *r);
+// is what node's structured clone of a `RegExp` answers. `share` says the
+// copy is bound for another thread, so the two strings it takes a reference
+// on are marked shared and counted atomically from then on.
+TsRegExp *tsi_regexp_clone(TsRegExp *r, int32_t share);
 
 // The same object over a matcher the compiler wrote, for a pattern that was
 // statically known even though it was spelled as a constructor call.

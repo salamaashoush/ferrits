@@ -1200,20 +1200,30 @@ TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
 // The re-parse cannot fail: these are the bytes that parsed when the object
 // was made. It is an invariant rather than a case, so it traps rather than
 // throwing, which is also what keeps the clone walk `nounwind`.
-TsRegExp *tsi_regexp_clone(TsRegExp *r) {
+TsRegExp *tsi_regexp_clone(TsRegExp *r, int32_t share) {
   if (!r) return NULL;
+  TsRegExp *d;
   if (!r->fn) {
-    TsRegExp *d = tsi_regexp_try(r->source, r->flags_text);
+    d = tsi_regexp_try(r->source, r->flags_text);
     if (!d) trap("a RegExp that parsed once would not parse again");
-    return d;
+  } else {
+    d = tsi_bump_k(sizeof(TsRegExp), TS_K_OBJECT);
+    memcpy(d, r, sizeof *d);
+    d->rc = 1;
+    d->last_index = 0;
+    d->last_byte = 0;
+    ts_str_dup(d->source);
+    ts_str_dup(d->flags_text);
   }
-  TsRegExp *d = tsi_bump_k(sizeof(TsRegExp), TS_K_OBJECT);
-  memcpy(d, r, sizeof *d);
-  d->rc = 1;
-  d->last_index = 0;
-  d->last_byte = 0;
-  ts_str_dup(d->source);
-  ts_str_dup(d->flags_text);
+  // Both halves are the sender's strings, now held by the receiver too. A
+  // string that crosses on its own is marked shared by `ts_clone_str`; one
+  // that crosses inside a `RegExp` has to be marked here, or the sender's
+  // drop is a plain decrement beside the receiver's atomic read, which
+  // `tsan` reports and which loses an update.
+  if (share) {
+    ts_share_str(d->source);
+    ts_share_str(d->flags_text);
+  }
   return d;
 }
 

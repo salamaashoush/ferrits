@@ -441,6 +441,8 @@ void *ts_clone_bigint(void *p, void *memo) {
 // A `RegExp` copies as its source and its flags, with `lastIndex` back at
 // zero. `runtime/regexp.c` holds the copy itself, being the file that knows
 // which half of one is owned and which the emitter wrote.
+// A copy bound for another thread shares the two strings it takes a
+// reference on, the way `ts_clone_str` shares one crossing on its own.
 void *ts_clone_regexp(void *p, void *memo) {
   if (!p) return NULL;
   void *hit = ts_clone_find(memo, p);
@@ -448,7 +450,7 @@ void *ts_clone_regexp(void *p, void *memo) {
     ts_regexp_dup(hit);
     return hit;
   }
-  TsRegExp *d = tsi_regexp_clone(p);
+  TsRegExp *d = tsi_regexp_clone(p, ((const TsCloneMemo *)memo)->share);
   ts_clone_add(memo, p, d);
   return d;
 }
