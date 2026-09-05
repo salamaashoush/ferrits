@@ -1,0 +1,152 @@
+---
+// The pipeline, drawn. It was an ASCII block in a `<pre>`, which is what the
+// repository's own markdown carries and is the wrong thing on a page that can
+// draw. Coordinates are computed here rather than typed, so a stage added to
+// the list below lays itself out.
+const stages = [
+  { k: 'app.ts', s: 'every file\nthe imports reach' },
+  { k: 'oxc', s: 'parsed once, into one\nnode and symbol space' },
+  { k: 'infer/', s: 'types, representation,\nescape, bounds' },
+  { k: 'MIR', s: 'a control flow graph;\ncounting by liveness' },
+  { k: 'LLVM IR', s: 'clang -O3 and LTO\nunder --release' },
+  { k: 'binary', s: 'an ordinary ELF\nor Mach-O' },
+];
+
+const BW = 132;
+const BH = 54;
+const GAP = 34;
+const PAD = 14;
+const W = PAD * 2 + stages.length * BW + (stages.length - 1) * GAP;
+const TOP = 30;
+const H = 186;
+const x = (i: number) => PAD + i * (BW + GAP);
+const mid = TOP + BH / 2;
+---
+
+<figure class="pipe">
+  <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="The pipeline: app.ts and every file it imports, parsed by oxc, type checked in infer, lowered to MIR with reference counting placed by liveness, emitted as LLVM IR, compiled by clang and linked with the C runtime into a binary.">
+    <defs>
+      <marker id="pt" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0 0 L8 4 L0 8 z" fill="currentColor"></path>
+      </marker>
+    </defs>
+
+    <text class="phase" x={PAD} y={16}>source</text>
+    <text class="phase" x={x(2)} y={16}>analysis</text>
+    <text class="phase" x={x(4)} y={16}>code generation</text>
+
+    {
+      stages.slice(0, -1).map((_, i) => (
+        <line
+          class="arrow"
+          x1={x(i) + BW + 5}
+          y1={mid}
+          x2={x(i + 1) - 7}
+          y2={mid}
+          marker-end="url(#pt)"
+        />
+      ))
+    }
+
+    {
+      stages.map((st, i) => (
+        <>
+          <rect class={`box${i === stages.length - 1 ? ' out' : ''}`} x={x(i)} y={TOP} width={BW} height={BH} rx="10" />
+          <text class={`k${i === stages.length - 1 ? ' out' : ''}`} x={x(i) + BW / 2} y={TOP + BH / 2 + 5}>
+            {st.k}
+          </text>
+          {st.s.split('\n').map((line, j) => (
+            <text class="s" x={x(i) + BW / 2} y={TOP + BH + 20 + j * 14}>
+              {line}
+            </text>
+          ))}
+        </>
+      ))
+    }
+
+    <rect class="box aux" x={x(4)} y={H - 34} width={BW} height={28} rx="8" />
+    <text class="k aux" x={x(4) + BW / 2} y={H - 15}>runtime/*.c</text>
+    <path
+      class="arrow"
+      d={`M ${x(4) + BW / 2} ${H - 34} L ${x(4) + BW / 2} ${H - 46} Q ${x(4) + BW / 2} ${H - 54} ${x(4) + BW / 2 + 8} ${H - 54} L ${x(5) + BW / 2 - 8} ${H - 54} Q ${x(5) + BW / 2} ${H - 54} ${x(5) + BW / 2} ${H - 62} L ${x(5) + BW / 2} ${TOP + BH + 8}`}
+      fill="none"
+      marker-end="url(#pt)"
+    />
+  </svg>
+  <figcaption>
+    Nothing of the intermediate representation survives to run time. The only thing linked in beside the program is a C
+    runtime, which occupies the position libc does for a C program.
+  </figcaption>
+</figure>
+
+<style>
+  .pipe {
+    margin: 1.75rem 0 2.25rem;
+    padding: 0;
+  }
+  .pipe svg {
+    display: block;
+    width: 100%;
+    min-width: 42rem;
+    height: auto;
+    color: var(--ink-3);
+  }
+  /* The diagram is wider than a phone; it scrolls rather than shrinking its
+     labels below reading size. */
+  .pipe {
+    overflow-x: auto;
+  }
+  .box {
+    fill: var(--raised);
+    stroke: var(--line-strong);
+    stroke-width: 1.2;
+  }
+  .box.out {
+    fill: var(--accent-tint);
+    stroke: var(--accent);
+  }
+  .box.aux {
+    fill: var(--surface);
+    stroke-dasharray: 4 3;
+  }
+  .k {
+    fill: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 650;
+    text-anchor: middle;
+  }
+  .k.out {
+    fill: var(--accent);
+  }
+  .k.aux {
+    font-size: 11.5px;
+    font-weight: 500;
+    fill: var(--ink-3);
+  }
+  .s {
+    fill: var(--ink-3);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    text-anchor: middle;
+  }
+  .phase {
+    fill: var(--ink-3);
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+  .arrow {
+    stroke: var(--line-strong);
+    stroke-width: 1.4;
+  }
+  figcaption {
+    color: var(--ink-3);
+    font-size: 0.86rem;
+    line-height: 1.55;
+    max-width: var(--measure);
+    margin-top: 0.5rem;
+  }
+</style>

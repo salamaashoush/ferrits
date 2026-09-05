@@ -1,11 +1,31 @@
 ---
 import type { Counts } from '../lib/ledger';
-const { c } = Astro.props as { c: Counts };
+
+// Every verdict gets a segment, so the bar is the whole tally rather than
+// three of six categories with the rest left to the gap. The widths are the
+// real proportions in the markup, and the reveal is a wipe over the finished
+// bar rather than a width animation, so a bar is correct with no script and
+// still arrives by being measured out.
+interface Props {
+  c: Counts;
+  lg?: boolean;
+}
+const { c, lg = false } = Astro.props;
 const w = (n: number) => `${(100 * n) / Math.max(c.total, 1)}%`;
-const other = c['no-type'] + c['no-module'] + c.unclear;
+const segs = [
+  ['b', c.built, 'built'],
+  ['d', c.declared, 'declared and refused by name'],
+  ['u', c.undeclared, 'refused with no line behind them'],
+  ['t', c['no-type'], 'on a type that does not exist here'],
+  ['m', c['no-module'], 'on a module this compiler does not implement'],
+  ['x', c.unclear, 'that no probe could call'],
+] as const;
+const label = segs
+  .filter(([, n]) => n > 0)
+  .map(([, n, name]) => `${n} ${name}`)
+  .join(', ');
 ---
-<div class="bar" role="img" aria-label={`${c.built} built, ${c.declared} declared, ${c.undeclared} undeclared, ${other} out of reach, of ${c.total}`}>
-  <span class="b" style={`width:${w(c.built)}`}></span>
-  <span class="d" style={`width:${w(c.declared)}`}></span>
-  <span class="u" style={`width:${w(c.undeclared)}`}></span>
+
+<div class={`bar${lg ? ' lg' : ''}`} role="img" aria-label={`${label}, of ${c.total}`}>
+  {segs.map(([k, n]) => (n > 0 ? <span class={k} style={`width:${w(n)}`}></span> : null))}
 </div>

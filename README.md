@@ -865,6 +865,30 @@ version. In short:
 
 ## Benchmarks
 
+### What a compiled program costs to start and to hold
+
+The thing an ahead-of-time compiler decides that an engine cannot. Nothing is
+parsed, no bytecode is produced and no heap is warmed: the process is an
+ordinary executable whose entry point runs the program's first statement.
+
+`console.log("hello")`, built `--release`, Linux, one idle machine.
+`hyperfine --warmup 20 --min-runs 200` for the wall clock, `wait4`'s
+`ru_maxrss` through a forking C wrapper for the peak, whose own floor on this
+machine is 1,576 KiB.
+
+| | tsllvm | bun 1.4.0 | node 26.8.1 |
+|---|---:|---:|---:|
+| startup, mean | **211 us** | 1.9 ms | 21.9 ms |
+| against tsllvm | 1x | 8.9x | 104x |
+| peak RSS | **6,364 KiB** | 12,564 KiB | 100,612 KiB |
+| what has to be on the machine to run it | **39,552 B** | 80.8 MB | 224.3 MB |
+
+The last row is what a deployment carries. For tsllvm it is the whole
+artifact, one statically linked executable with the C runtime inside it; for
+the other two it is the installed engine, which the program then needs beside
+it. `05_fibonacci.ts` builds to 36 KB here against scriptc's 398 KB and
+perry's 7.9 MB.
+
 Perry's own benchmark suite, vendored unchanged in `benchmarks/suite`
 (MIT, see `benchmarks/NOTICE`), so the comparison runs on their definitions
 rather than a transcription. Apple silicon, macOS 26.6, `perry 0.5.1220`,

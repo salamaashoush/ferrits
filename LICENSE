@@ -1,0 +1,42 @@
+MIT License
+
+Copyright (c) 2026 Salama Ashoush
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+This repository vendors third-party code under its own terms. Each vendored
+directory keeps the licence text it came with, and `runtime/vendor/NOTICE` and
+`benchmarks/NOTICE` say what each one is and why it is here.
+
+  runtime/vendor/ada            MIT
+  runtime/vendor/boringssl      Apache-2.0
+  runtime/vendor/dragonbox      Boost Software License 1.0
+  runtime/vendor/fdlibm         adapted from fdlibm, via V8
+  runtime/vendor/icu            Unicode Licence V3
+  runtime/vendor/nghttp2        MIT
+  runtime/vendor/picohttpparser MIT
+  runtime/vendor/raygui         zlib
+  runtime/vendor/raylib         zlib
+  runtime/vendor/sqlite         public domain
+  runtime/vendor/termbox2       MIT
+  runtime/vendor/zlib-ng        zlib
+  crates/pgcheck/vendor/libpg_query  BSD-3-Clause, with PostgreSQL parts
+  benchmarks/suite              MIT, from the Perry project

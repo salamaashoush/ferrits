@@ -1,7 +1,7 @@
 ---
 import Verdict from './Verdict.astro';
 import Bar from './Bar.astro';
-import { tally, spell, type Row } from '../lib/ledger';
+import { tally, spell, pct, type Row } from '../lib/ledger';
 
 interface Props {
   title: string;
@@ -12,29 +12,49 @@ interface Props {
 const { title, rows, open = false, note } = Astro.props;
 const c = tally(rows);
 const sorted = [...rows].sort((a, b) => spell(a).localeCompare(spell(b)));
+const id = `g-${title.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`;
+// A group with nothing built and one sentence behind every member says it
+// once rather than repeating it down a column of forty rows.
 const oneReason = c.built === 0 && new Set(rows.map((r) => r.reason ?? '')).size === 1 ? rows[0]?.reason : undefined;
 ---
-<details class="group" data-group={title} open={open}>
+
+<details class="group" id={id} data-group={title} open={open}>
   <summary>
+    <span class="caret" aria-hidden="true">
+      <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+        ><path d="M4.5 2.5 8.5 6l-4 3.5"></path></svg
+      >
+    </span>
     <h3>{title}</h3>
-    <span class="tally">{c.built} of {c.total} built</span>
+    <span class="tally">
+      <span class="pc">{pct(c.built, c.total)}</span>
+      {c.built.toLocaleString()} of {c.total.toLocaleString()}
+    </span>
     <Bar c={c} />
-    {note && <div class="reason" style="grid-column: 1 / -1">{note}</div>}
-    {oneReason && <div class="reason" style="grid-column: 1 / -1">{c.total} members, one reason: {oneReason}</div>}
+    {note && <div class="reason">{note}</div>}
+    {oneReason && <div class="reason">{c.total} members, one reason: {oneReason}</div>}
   </summary>
-  <div class="scroll"><table class="rows">
-    <thead>
-      <tr><th>member</th><th>kind</th><th>verdict</th><th>what the compiler says</th></tr>
-    </thead>
-    <tbody>
-      {sorted.map((r) => (
-        <tr data-v={r.verdict} data-name={spell(r).toLowerCase()}>
-          <td>{spell(r)}</td>
-          <td class="k">{r.kind}</td>
-          <td><Verdict v={r.verdict} /></td>
-          <td class="muted">{r.reason ?? ''}</td>
-        </tr>
-      ))}
-    </tbody>
-  </table></div>
+  <div class="body">
+    <div class="scroll">
+      <table class="rows">
+        <thead>
+          <tr><th>member</th><th>kind</th><th>verdict</th><th>what the compiler says</th></tr>
+        </thead>
+        <tbody>
+          {
+            sorted.map((r) => (
+              <tr data-v={r.verdict} data-name={spell(r).toLowerCase()}>
+                <td>{spell(r)}</td>
+                <td class="k">{r.kind}</td>
+                <td>
+                  <Verdict v={r.verdict} />
+                </td>
+                <td class="why">{r.reason ?? ''}</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+  </div>
 </details>

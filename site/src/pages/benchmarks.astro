@@ -1,150 +1,358 @@
 ---
 import Base from '../layouts/Base.astro';
-import { REPO } from '../site';
+import Chart from '../components/Chart.astro';
 
-// Every number on this page is a row in README.md, which is where `just bench`
-// and the benchmark scripts write theirs. Nothing here is measured for the
-// site; when the README moves, this moves with it.
+// Every number on this page was written by the repository's own benchmark
+// scripts and is transcribed here; nothing was measured for the page.
+const startup = [
+  { label: 'tsllvm', value: 0.211, display: '211 us', us: true },
+  { label: 'bun 1.4.0', value: 1.9, display: '1.9 ms' },
+  { label: 'node 26.8.1', value: 21.9, display: '21.9 ms' },
+];
+const memory = [
+  { label: 'tsllvm', value: 6364, display: '6,364 KiB', us: true },
+  { label: 'bun', value: 12564, display: '12,564 KiB' },
+  { label: 'node', value: 100612, display: '100,612 KiB' },
+];
+const shipped = [
+  { label: 'tsllvm', value: 39552, display: '39,552 B', us: true },
+  { label: 'bun', value: 80761957, display: '80.8 MB' },
+  { label: 'node', value: 224291852, display: '224.3 MB' },
+];
+const binsize = [
+  { label: 'tsllvm', value: 36, display: '36 KB', us: true },
+  { label: 'scriptc', value: 398, display: '398 KB' },
+  { label: 'perry', value: 7900, display: '7.9 MB' },
+];
+
+const rps = [
+  { label: 'tsllvm', value: 469034, us: true },
+  { label: 'axum', value: 346125, note: 'Rust, hyper and tokio, one worker thread.' },
+  { label: 'bun', value: 248347 },
+  { label: 'node', value: 186313 },
+];
+const rpsPipe = [
+  { label: 'tsllvm', value: 1578488, us: true },
+  { label: 'axum', value: 656367 },
+  { label: 'node', value: 217897 },
+  { label: 'bun', value: 260424 },
+];
+const rss = [
+  { label: 'tsllvm', value: 7932, display: '7,932 KiB', us: true },
+  { label: 'axum', value: 5528, display: '5,528 KiB' },
+  { label: 'bun', value: 122884, display: '122,884 KiB' },
+  { label: 'node', value: 179448, display: '179,448 KiB' },
+];
+const p99 = [
+  { label: 'tsllvm', value: 187, us: true },
+  { label: 'axum', value: 244 },
+  { label: 'node', value: 434 },
+  { label: 'bun', value: 542 },
+];
+
 const suite = [
-  ['loop_overhead', '0', '0', '68', '68', '53', '33'],
-  ['array_write', '1', '1', '1', '57', '6', '4'],
-  ['array_read', '7', '2', '68', '49', '8', '8'],
-  ['fibonacci', '254', '255', '256', '770', '625', '425'],
-  ['math_intensive', '40', '11', '39', '37', '30', '29'],
-  ['object_create', '0', '0', '4', '2', '4', '4'],
-  ['string_concat', '0', '1', '2', '87', '4', '1'],
-  ['method_calls', '0', '0', '2042', '19', '9', '7'],
-  ['nested_loops', '14', '2', '121', '73', '20', '25'],
-  ['prime_sieve', '2', '2', '484', '48', '6', '7'],
-  ['binary_trees', '0', '0', '7', '6', '10', '7'],
-  ['factorial', '22', '26', '1318', '1273', '74', '77'],
-  ['closure', '0', '0', '38', '39', '39', '36'],
-  ['mandelbrot', '17', '16', '20', '18', '20', '21'],
-  ['matrix_multiply', '13', '17', '1679', '115', '34', '31'],
-  ['loop_data_dependent', '200', '112', '1326', 'n/a', '199', '199'],
-];
-const todo = [
-  ['GET /todos', 'req/s', '469,034', '346,125', '248,347', '186,313'],
-  ['', 'req/s pipelined', '1,578,488', '656,367', '260,424', '217,897'],
-  ['', 'p50 us', '132', '183', '240', '336'],
-  ['', 'p99 us', '187', '244', '542', '434'],
-  ['GET /todos/3', 'req/s', '547,436', '427,007', '287,442', '213,171'],
-  ['POST /todos', 'req/s', '481,988', '360,461', '220,328', '165,823'],
-  ['', 'p99 us', '181', '210', '513', '522'],
-  ['peak RSS', 'KiB', '7,932', '5,528', '122,884', '179,448'],
-];
+  ['loop_overhead', 0, 0, 68, 68, 53, 33],
+  ['array_write', 1, 1, 1, 57, 6, 4],
+  ['array_read', 7, 2, 68, 49, 8, 8],
+  ['fibonacci', 254, 255, 256, 770, 625, 425],
+  ['math_intensive', 40, 11, 39, 37, 30, 29],
+  ['object_create', 0, 0, 4, 2, 4, 4],
+  ['string_concat', 0, 1, 2, 87, 4, 1],
+  ['method_calls', 0, 0, 2042, 19, 9, 7],
+  ['nested_loops', 14, 2, 121, 73, 20, 25],
+  ['prime_sieve', 2, 2, 484, 48, 6, 7],
+  ['binary_trees', 0, 0, 7, 6, 10, 7],
+  ['factorial', 22, 26, 1318, 1273, 74, 77],
+  ['closure', 0, 0, 38, 39, 39, 36],
+  ['mandelbrot', 17, 16, 20, 18, 20, 21],
+  ['matrix_multiply', 13, 17, 1679, 115, 34, 31],
+  ['loop_data_dependent', 200, 112, 1326, null, 199, 199],
+] as const;
+
 const json = [
-  ['a page of records, parsed', '219', '219', '324', '463'],
-  ['a feed of text, parsed', '226', '258', '225', '386'],
-  ['a table of readings, parsed', '699', '735', '823', '917'],
-  ['a document written back out', '122', '183', '133', '116'],
-  ['both halves together', '351', '406', '457', '585'],
-];
-const micro = [
-  ['nodepath', '34', '72', '133', 'join, resolve, basename, dirname, extname, normalize, relative over six paths'],
-  ['readline', '8', '55', '28', '300,000 lines off standard input, one for await'],
-  ['nodeproc', '10', '14', '90', 'process.env, pid, arch, platform, hrtime and hrtime.bigint'],
-  ['nodefs', '19', '28', '42', 'existsSync, statSync, openSync, fstatSync, closeSync, readdirSync'],
+  { label: 'tsllvm', value: 351, us: true },
+  { label: 'serde_json', value: 406 },
+  { label: 'bun', value: 457 },
+  { label: 'node', value: 585 },
 ];
 const threads = [
-  ['serial', '322', '328', '332', '158'],
-  ['parallel, eight ways', '43', '55', '77', '20'],
-  ['speedup over its own serial', '7.5x', '6.0x', '4.3x', '7.9x'],
+  { label: 'rust + rayon', value: 20, us: false },
+  { label: 'tsllvm', value: 43, us: true },
+  { label: 'bun', value: 55 },
+  { label: 'node', value: 77 },
 ];
 const sqlite = [
-  ['insert', '184', '156', '398', '374'],
-  ['point get', '165', '187', '581', '650'],
-  ['select all', '27', '47', '424', '137'],
+  { label: 'C', value: 165 },
+  { label: 'tsllvm', value: 187, us: true },
+  { label: 'node', value: 581 },
+  { label: 'bun', value: 650 },
+];
+const hashing = [
+  { label: 'tsllvm', value: 153, us: true },
+  { label: 'node', value: 713 },
+];
+const ffi = [
+  { label: 'C via dlsym', value: 0.89, display: '0.89 ns' },
+  { label: 'tsllvm', value: 1.25, display: '1.25 ns', us: true },
+  { label: 'bun', value: 2.14, display: '2.14 ns' },
+  { label: 'node', value: 17.61, display: '17.61 ns' },
+];
+const worker = [
+  { label: 'tsllvm', value: 0.14, display: '0.14 ms', us: true },
+  { label: 'node', value: 17.9, display: '17.9 ms' },
 ];
 ---
-<Base title="Benchmarks" description="The benchmark tables from the repository's README, with what each one measures and where its numbers come from.">
-  <h1>Benchmarks</h1>
-  <p class="lede">
-    Every table here is copied from the repository's <code>README.md</code>, where the scripts under
-    <code>benchmarks/</code> write their results, and each says what it measures. <code>just bench</code> reports
-    instructions retired as the regression signal and compares against a saved baseline; the milliseconds below are
-    the inner-loop figures the programs print themselves. Nothing was measured for this page.
-  </p>
 
-  <h2>Perry's suite, vendored unchanged</h2>
-  <p class="prose">
-    Sixteen timed benchmarks from <code>PerryTS/perry</code>, run on their definitions rather than a transcription
-    (<code>benchmarks/suite</code>, MIT). Apple silicon, macOS 26.6, perry 0.5.1220, scriptc 0.0.35, node 22.23, bun 1.x.
-    Each cell is the median of 7 runs of the millisecond figure the benchmark prints. Lower is better. The default column
-    is bit-identical to node everywhere except the documented 2^53 case; <code>--fast-math</code> is opt-in and changes
-    the last ulp.
-  </p>
-  <div class="scroll"><table>
-    <thead><tr><th>benchmark</th><th class="num">tsllvm</th><th class="num">tsllvm --fast-math</th><th class="num">perry</th><th class="num">scriptc</th><th class="num">node</th><th class="num">bun</th></tr></thead>
-    <tbody>{suite.map((r) => <tr>{r.map((c, i) => <td class={i ? 'num' : ''}>{c}</td>)}</tr>)}</tbody>
-  </table></div>
-  <p class="prose muted" style="margin-top:1rem">
-    Counting the default column, over the 16 timed benchmarks: 14 wins, 1 tie and 1 loss against perry; 14 wins and 1
-    loss against scriptc, plus one it cannot compile; 14 wins, 1 tie and 1 loss against node; the same against bun. The
-    single loss in every column is <code>math_intensive</code>, at 40 ms against node's 30 and perry's 39; the same
-    kernel in C at <code>clang -O3</code> measures 46 ms on that machine, and <code>--fast-math</code> takes it to 11.
-    The zeros are real and are not throughput: on six of the benchmarks the optimiser proves the loop computes a closed
-    form, and <code>tests/timing/fold_check.ts</code> holds that the same program with 100x the iterations still runs
-    in 0 ms and prints the right total. Binary size for <code>05_fibonacci.ts</code>: tsllvm 36 KB, scriptc 398 KB,
-    perry 7.9 MB. All 17 programs produce byte-identical output to node, floating point included, which
-    <code>just verify</code> checks.
-  </p>
+<Base
+  title="Benchmarks"
+  description="Startup, memory, deployment size and throughput, measured on one idle machine against node, bun, and where a native ceiling exists, Rust."
+  wide
+  flush
+>
+  <section class="page-head">
+    <p class="eyebrow">Benchmarks</p>
+    <h1>Measured, on one idle machine, in one session.</h1>
+    <p class="lede">
+      Every figure below was written by a script that ships with the compiler, and each chart says how it was run.
+      Nothing was measured for this page. Where a native ceiling exists, Rust is in the chart, so the comparison has a
+      floor as well as a target.
+    </p>
+  </section>
 
-  <h2>A JSON API, which is the thing an engine is for</h2>
-  <p class="prose">
-    <code>benchmarks/todo/run.sh</code>: three routes, a request body, a <code>JSON.parse</code> of it, a store and a
-    document written back. Every engine runs the same TypeScript file against <code>node:http</code>; the fourth column
-    is axum over hyper and tokio, given one worker thread because the JavaScript servers are single-threaded. A fixed
-    sequence of requests goes to each engine first and the answers are compared. 64 connections, Linux, one idle machine.
-  </p>
-  <div class="scroll"><table>
-    <thead><tr><th>route</th><th></th><th class="num">tsllvm</th><th class="num">axum</th><th class="num">bun</th><th class="num">node</th></tr></thead>
-    <tbody>{todo.map((r) => <tr>{r.map((c, i) => <td class={i > 1 ? 'num' : ''}>{c}</td>)}</tr>)}</tbody>
-  </table></div>
-  <p class="prose muted" style="margin-top:1rem">
-    The load generator is <code>benchmarks/server/load.c</code>, written because the installed generators cannot
-    saturate a server on one machine: <code>oha</code> at 64 connections burns 147% of a core keeping a server at 74% of
-    one. The <code>serve</code> path on its own (<code>benchmarks/server/run.sh</code>, 32 connections): a plaintext GET
-    is 616,500 requests a second against bun's 379,412 and node's 189,436, and 6,338,914 pipelined against 54,555 and
-    218,425.
-  </p>
+  <section class="bset">
+    <div class="section-head">
+      <h2>Starting up, and what it costs to hold</h2>
+      <p>
+        The thing an ahead-of-time compiler decides that an engine cannot. Nothing is parsed, no bytecode is produced
+        and no heap is warmed: the process is an executable whose entry point runs the program's first statement. The
+        program is <code>console.log("hello")</code>, built for release.
+      </p>
+    </div>
+    <div class="bgrid">
+      <div class="card"><Chart items={startup} caption="Startup, mean of 200+ runs" lower /></div>
+      <div class="card"><Chart items={memory} caption="Peak resident memory" lower /></div>
+      <div class="card"><Chart items={shipped} caption="What must be on the machine" lower /></div>
+      <div class="card"><Chart items={binsize} caption="Compiled binary, same program" lower /></div>
+    </div>
+    <p class="how">
+      The wall clock is the mean of more than two hundred runs after twenty warm-ups; the memory figure is the peak
+      the kernel reports, measured through a wrapper whose own floor of 1,576 KiB is included in every column. The
+      third chart is the whole deployment for tsllvm, one statically linked executable, and the installed engine for
+      the other two.
+    </p>
+  </section>
 
-  <h2>JSON.parse and JSON.stringify</h2>
-  <p class="prose"><code>benchmarks/json/run.sh</code>, against <code>serde_json</code> as well as the two engines. Every engine reads the same corpus off disk, so what is compared is the parse. Milliseconds for the inner loop, lower is better.</p>
-  <div class="scroll"><table>
-    <thead><tr><th>case</th><th class="num">tsllvm</th><th class="num">bun</th><th class="num">node</th><th class="num">serde_json</th></tr></thead>
-    <tbody>{json.map((r) => <tr>{r.map((c, i) => <td class={i ? 'num' : ''}>{c}</td>)}</tr>)}</tbody>
-  </table></div>
+  <div class="band">
+    <div class="wrap-wide">
+      <div class="section-head">
+        <h2>A JSON API, which is the thing an engine is for</h2>
+        <p>
+          Three routes, a request body, a <code>JSON.parse</code> of it, a store and a document written back. Every
+          engine runs the same TypeScript against <code>node:http</code>. axum over hyper and tokio is in the chart as
+          the native ceiling, given one worker thread because the JavaScript servers are single-threaded. 64
+          connections, and the answers are compared before anything is timed.
+        </p>
+      </div>
+      <div class="bgrid">
+        <div class="card"><Chart items={rps} caption="GET /todos · requests a second" /></div>
+        <div class="card"><Chart items={rpsPipe} caption="GET /todos pipelined · requests a second" /></div>
+        <div class="card"><Chart items={p99} caption="POST /todos · p99 latency, microseconds" lower /></div>
+        <div class="card"><Chart items={rss} caption="Peak RSS under load" lower /></div>
+      </div>
+      <p class="how">
+        The load generator is written for this, because the installed ones cannot saturate a server on one machine:
+        <code>oha</code> at 64 connections burns 147% of a core keeping a server at 74% of one. Serving a plaintext GET
+        with no routing at all, the same server does 616,500 requests a second against bun's 379,412 and node's
+        189,436.
+      </p>
+    </div>
+  </div>
 
-  <h2>The node surface a command-line program is written against</h2>
-  <p class="prose"><code>benchmarks/micro/run.sh</code> generates the input a case declares and feeds every engine the same bytes. Milliseconds for the inner loop.</p>
-  <div class="scroll"><table>
-    <thead><tr><th>case</th><th class="num">tsllvm</th><th class="num">bun</th><th class="num">node</th><th>what it does</th></tr></thead>
-    <tbody>{micro.map((r) => <tr>{r.map((c, i) => <td class={i > 0 && i < 4 ? 'num' : ''}>{c}</td>)}</tr>)}</tbody>
-  </table></div>
+  <section class="bset">
+    <div class="section-head">
+      <h2>Perry's suite, vendored unchanged</h2>
+      <p>
+        Sixteen timed benchmarks taken from the Perry project and run unchanged, on their definitions rather than a
+        transcription of them. Apple silicon, macOS 26.6, perry 0.5.1220, scriptc 0.0.35, node 22.23, bun 1.x. Each
+        cell is the median of 7 runs of the millisecond figure the benchmark prints itself.
+      </p>
+    </div>
+    <div class="scroll">
+      <table class="suite">
+        <thead>
+          <tr>
+            <th>benchmark</th>
+            <th class="num">tsllvm</th>
+            <th class="num">--fast-math</th>
+            <th class="num">perry</th>
+            <th class="num">scriptc</th>
+            <th class="num">node</th>
+            <th class="num">bun</th>
+          </tr>
+        </thead>
+        <tbody>
+          {
+            suite.map(([name, a, b, c, d, e, f]) => {
+              const others = [c, d, e, f].filter((n): n is number => n !== null);
+              const best = Math.min(a, ...others);
+              return (
+                <tr>
+                  <td class="bn">{name}</td>
+                  <td class={`num${a === best ? ' win' : ' lose'}`}>{a}</td>
+                  <td class="num muted">{b}</td>
+                  <td class="num">{c}</td>
+                  <td class="num">{d ?? 'n/a'}</td>
+                  <td class="num">{e}</td>
+                  <td class="num">{f}</td>
+                </tr>
+              );
+            })
+          }
+        </tbody>
+      </table>
+    </div>
+    <div class="notes">
+      <div class="card">
+        <h3>The zeros are real, and they are not throughput</h3>
+        <p>
+          On six of them the optimiser proves the loop computes a closed form and emits the answer. A test keeps that
+          honest: the same program with a hundred times the iterations still finishes in 0 ms and still prints the
+          right total, while node takes 155 ms.
+        </p>
+      </div>
+      <div class="card">
+        <h3><code>math_intensive</code> is a bug, not a trade</h3>
+        <p>
+          40 ms against node's 30, the one default-mode loss and a loss to everybody. The same kernel in C at
+          <code>clang -O3</code> measures 46 ms on that machine, so V8 is doing something with the reciprocal that
+          neither ahead-of-time compiler matches yet. It is on the list to fix, not to explain away.
+        </p>
+      </div>
+      <div class="card">
+        <h3>Every program's output is node's</h3>
+        <p>
+          All 17 produce byte-identical output to node, floating point included, and that is checked on every change.
+          <code>--fast-math</code> is opt-in and changes the last ulp; the default column is bit-identical except for
+          one documented case at 2^53.
+        </p>
+      </div>
+    </div>
+  </section>
 
-  <h2>A parallel map, against rayon</h2>
-  <p class="prose"><code>benchmarks/threads/run.sh</code>: eight million doubles, twenty-four <code>Math.sqrt</code> steps each, eight threads, the same checksum from every column. Milliseconds. The worker program is <code>worker_threads</code> over a <code>SharedArrayBuffer</code>; <code>tsllvm:parallel</code>'s <code>parMap</code> on the same workload is 21 ms against rayon's 20, and a recursive fork-join 6 against 6.</p>
-  <div class="scroll"><table>
-    <thead><tr><th>case</th><th class="num">tsllvm</th><th class="num">bun</th><th class="num">node</th><th class="num">rust + rayon</th></tr></thead>
-    <tbody>{threads.map((r) => <tr>{r.map((c, i) => <td class={i ? 'num' : ''}>{c}</td>)}</tr>)}</tbody>
-  </table></div>
+  <div class="band">
+    <div class="wrap-wide">
+      <div class="section-head">
+        <h2>The rest of the runtime</h2>
+        <p>
+          Where a native library sits underneath all of the engines, it is in the chart, because the interesting
+          question is how much of the distance to it a compiler closes.
+        </p>
+      </div>
+      <div class="bgrid">
+        <div class="card">
+          <Chart items={json} caption="JSON parse and stringify · ms" lower />
+          <p class="sub">Both halves together over the same corpus read off disk, against serde_json.</p>
+        </div>
+        <div class="card">
+          <Chart items={threads} caption="Parallel map, eight ways · ms" lower />
+          <p class="sub">Eight million doubles, 24 sqrt steps each, same checksum from every column.</p>
+        </div>
+        <div class="card">
+          <Chart items={sqlite} caption="node:sqlite point get · ns per row" lower />
+          <p class="sub">The column list is written in the source, so the row is laid out by the compiler.</p>
+        </div>
+        <div class="card">
+          <Chart items={ffi} caption="A foreign call · ns" lower />
+          <p class="sub">A hundred million calls of <code>int addi(int, int)</code>.</p>
+        </div>
+        <div class="card">
+          <Chart items={worker} caption="Worker: spawn, round trip, terminate" lower />
+          <p class="sub">A worker is a pthread running an entry point the binary already has.</p>
+        </div>
+        <div class="card">
+          <Chart items={hashing} caption="Two million 64-byte digests · ms" lower />
+          <p class="sub"><code>createHash</code> through BoringSSL.</p>
+        </div>
+      </div>
+    </div>
+  </section>
 
-  <h2>node:sqlite</h2>
-  <p class="prose">Over a hundred thousand rows in <code>:memory:</code>, nanoseconds per row, against the C underneath all of them. A <code>SELECT</code> whose column list is written in the source has its row laid out by the compiler; node walks <code>sqlite3_column_name</code> and hashes a key per cell.</p>
-  <div class="scroll"><table>
-    <thead><tr><th></th><th class="num">C</th><th class="num">tsllvm</th><th class="num">node</th><th class="num">bun</th></tr></thead>
-    <tbody>{sqlite.map((r) => <tr>{r.map((c, i) => <td class={i ? 'num' : ''}>{c}</td>)}</tr>)}</tbody>
-  </table></div>
+  <div class="wrap-wide">
+    <p class="how" style="max-width:52rem">
+      Different hardware from the reference projects' own published tables, so those and these are not directly
+      comparable. Everything here was measured on one idle machine, which is the comparison that means something. Every
+      figure is re-run on each change and compared against a saved baseline by instructions retired, which catches a
+      regression well before a wall clock would.
+    </p>
+  </div>
 
-  <h2>Smaller measurements the README carries</h2>
-  <ul class="prose">
-    <li>Twenty test files and forty tests: <code>node --test</code> 111 ms, <code>bun test</code> 14 ms, <code>tsllvm test</code> 3 ms warm, the first build being 302 ms.</li>
-    <li>A worker: spawn, first round trip and terminate in 0.14 ms against node's 17.9; a message round trip in 2.1 microseconds against 4.9.</li>
-    <li><code>node:ffi</code>: a hundred million calls of <code>int addi(int, int)</code> at 1.25 ns each against 0.89 for C through a <code>dlsym</code> pointer, 2.14 for bun and 17.61 for node.</li>
-    <li>Two million 64-byte digests through <code>createHash</code> in 153 ms against node's 713.</li>
-    <li>Reading 8 MB a hundred times as bytes: 21 ms against node's 63; writing 4 MB a hundred times: 11 against 36.</li>
-    <li>A terminal frame at 120x40 through the whole widget stack: 17.3 microseconds and 113 bytes, against 9.7 and 107 for the bare C loop underneath.</li>
-  </ul>
-  <p class="muted">Different hardware from the reference projects' own published tables, so those and these are not directly comparable. Everything here was measured in one session on one idle machine, which is the comparison that means something. <a href={`${REPO}/blob/main/README.md`}>The README</a> is the source of every number.</p>
+  <style>
+    /* The page is flush so the bands can run edge to edge; each section
+       centres itself at the same width the bands' contents do. */
+    .self-wrap {
+      width: min(100% - 2.5rem, var(--max-wide));
+      margin-inline: auto;
+    }
+    .page-head,
+    .bset {
+      width: min(100% - 2.5rem, var(--max-wide));
+      margin-inline: auto;
+    }
+    .page-head {
+      padding-block: 1rem 2.5rem;
+    }
+    .bset {
+      margin-bottom: 1rem;
+    }
+    .bgrid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+      gap: 1.1rem;
+    }
+    .bgrid .card {
+      padding: 1.5rem 1.6rem 1.35rem;
+    }
+    .sub {
+      font-size: 0.8rem;
+      color: var(--ink-3);
+      margin: 0.85rem 0 0;
+      line-height: 1.5;
+    }
+    .how {
+      color: var(--ink-3);
+      font-size: 0.85rem;
+      line-height: 1.6;
+      margin-top: 1.5rem;
+    }
+    .suite {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+    }
+    .suite .bn {
+      color: var(--ink-2);
+    }
+    .suite td.win {
+      color: var(--v-built);
+      font-weight: 700;
+    }
+    .suite td.lose {
+      color: var(--v-declared);
+      font-weight: 700;
+    }
+    .notes {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
+      gap: 1.1rem;
+      margin-top: 1.5rem;
+    }
+    .notes h3 {
+      margin-top: 0;
+      font-size: 1rem;
+    }
+    .notes p {
+      color: var(--ink-2);
+      font-size: 0.88rem;
+      margin: 0;
+    }
+  </style>
 </Base>

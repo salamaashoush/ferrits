@@ -1,0 +1,254 @@
+---
+import { Code } from 'astro:components';
+
+// Four programs, each compiled and run on the machine this was written on;
+// the terminal under each is what it printed and the size is what the linker
+// wrote. Highlighting is Shiki at build time through Astro's own `Code`, so
+// there is no highlighter on the page.
+interface Line {
+  cmd?: string;
+  out?: string;
+  note?: boolean;
+}
+interface Example {
+  id: string;
+  tab: string;
+  file: string;
+  blurb: string;
+  code: string;
+  term: Line[];
+}
+
+const EXAMPLES: Example[] = [
+  {
+    id: 'wc',
+    tab: 'Counting words',
+    file: 'wc.ts',
+    blurb: 'Ordinary TypeScript against node:fs, with a Map, a spread and a sort.',
+    code: `import { readFileSync } from "node:fs";
+
+const lines = readFileSync(process.argv[2]!, "utf8").split("\\n");
+const counts = new Map<string, number>();
+for (const line of lines) {
+  for (const word of line.split(/\\s+/)) {
+    if (word) counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+}
+const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 3);
+console.log(top);`,
+    term: [
+      { cmd: 'tsllvm build wc.ts --release -o wc' },
+      { out: 'wrote wc  ·  105,344 bytes' },
+      { cmd: './wc pride-and-prejudice.txt' },
+      { out: "[ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]" },
+      { cmd: 'node wc.ts pride-and-prejudice.txt' },
+      { out: "[ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]" },
+      { out: 'the same bytes, and no engine on the machine', note: true },
+    ],
+  },
+  {
+    id: 'http',
+    tab: 'An HTTP server',
+    file: 'server.ts',
+    blurb: "node's own http module, compiled to a binary that listens.",
+    code: `import { createServer } from "node:http";
+
+const todos = [{ id: 1, title: "ship it" }];
+
+createServer((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify(todos));
+}).listen(3000, () => console.log("listening on :3000"));`,
+    term: [
+      { cmd: 'tsllvm build server.ts --release -o server' },
+      { out: 'wrote server  ·  343,480 bytes' },
+      { cmd: './server &' },
+      { out: 'listening on :3000' },
+      { cmd: 'curl -s localhost:3000' },
+      { out: '[{"id":1,"title":"ship it"}]' },
+      { out: '469,034 requests a second on the full benchmark', note: true },
+    ],
+  },
+  {
+    id: 'sql',
+    tab: 'SQLite',
+    file: 'db.ts',
+    blurb: 'Statements are prepared by sqlite itself while the program compiles.',
+    code: `import { DatabaseSync } from "node:sqlite";
+
+const db = new DatabaseSync(":memory:");
+db.exec(\`CREATE TABLE todo (id INTEGER PRIMARY KEY, title TEXT, done INTEGER)\`);
+
+const add = db.prepare(\`INSERT INTO todo (title, done) VALUES (?, ?)\`);
+add.run("write the compiler", 1);
+add.run("write the site", 0);
+
+const rows = db.prepare(\`SELECT id, title FROM todo WHERE done = ?\`).all(0);
+console.log(rows);`,
+    term: [
+      { cmd: 'tsllvm build db.ts --release -o db' },
+      { out: 'wrote db' },
+      { cmd: './db' },
+      { out: "[ [Object: null prototype] { id: 2, title: 'write the site' } ]" },
+      { cmd: 'node db.ts' },
+      { out: "[ [Object: null prototype] { id: 2, title: 'write the site' } ]" },
+      { out: 'a typo in that SQL would have failed the build', note: true },
+    ],
+  },
+  {
+    id: 'par',
+    tab: 'Eight threads',
+    file: 'par.ts',
+    blurb: 'The callback is lifted into a thread entry point while compiling.',
+    code: `import { parMap } from "tsllvm:parallel";
+
+const xs = new Float64Array(8_000_000);
+for (let i = 0; i < xs.length; i++) xs[i] = i + 1;
+
+const roots = parMap(xs, (x) => Math.sqrt(x));
+
+let sum = 0;
+for (const r of roots) sum += r;
+console.log(sum.toFixed(3));`,
+    term: [
+      { cmd: 'tsllvm build par.ts --release -o par' },
+      { out: 'wrote par  ·  80,760 bytes' },
+      { cmd: './par' },
+      { out: '15084946079.319' },
+      { out: 'the same workload measures 21 ms against rayon’s 20', note: true },
+    ],
+  },
+];
+---
+
+<div class="ex">
+  <div class="tabs" role="tablist" aria-label="Example programs">
+    {
+      EXAMPLES.map((e, i) => (
+        <button
+          class="tab"
+          role="tab"
+          id={`tab-${e.id}`}
+          aria-controls={`p-${e.id}`}
+          aria-selected={i === 0 ? 'true' : 'false'}
+          tabindex={i === 0 ? 0 : -1}
+          data-tab={e.id}
+        >
+          {e.tab}
+        </button>
+      ))
+    }
+  </div>
+
+  {
+    EXAMPLES.map((e, i) => (
+      <section class="panel" id={`p-${e.id}`} role="tabpanel" aria-labelledby={`tab-${e.id}`} hidden={i !== 0}>
+        <div class="panel-head">
+          <span class="lights">
+            <i />
+            <i />
+            <i />
+          </span>
+          {e.file}
+          <span class="blurb">{e.blurb}</span>
+        </div>
+        <div class="panel-body">
+          <Code code={e.code} lang="ts" themes={{ light: 'github-light', dark: 'github-dark-dimmed' }} defaultColor={false} />
+          <div class="panel-sep" />
+          <div class="term">
+            {e.term.map((l) =>
+              l.cmd ? (
+                <div>
+                  <span class="p">$</span> <span class="c">{l.cmd}</span>
+                </div>
+              ) : (
+                <div class={l.note ? 'ok' : 'o'}>{l.out}</div>
+              ),
+            )}
+          </div>
+        </div>
+      </section>
+    ))
+  }
+</div>
+
+<script>
+  const root = document.querySelector('.ex');
+  if (root) {
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const show = (id: string) => {
+      for (const t of tabs) {
+        const on = t.dataset.tab === id;
+        t.setAttribute('aria-selected', String(on));
+        t.tabIndex = on ? 0 : -1;
+        const panel = root.querySelector<HTMLElement>(`#p-${t.dataset.tab}`);
+        if (panel) panel.hidden = !on;
+      }
+    };
+    for (const t of tabs) t.addEventListener('click', () => show(t.dataset.tab!));
+    // Arrow keys move between tabs, which is what a tablist is expected to do.
+    root.addEventListener('keydown', (e) => {
+      const k = (e as KeyboardEvent).key;
+      if (k !== 'ArrowRight' && k !== 'ArrowLeft') return;
+      const i = tabs.findIndex((t) => t.getAttribute('aria-selected') === 'true');
+      const next = tabs[(i + (k === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+      show(next.dataset.tab!);
+      next.focus();
+    });
+  }
+</script>
+
+<style>
+  .ex {
+    min-width: 0;
+  }
+  .tabs {
+    display: flex;
+    gap: 0.25rem;
+    margin-bottom: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .tab {
+    font: inherit;
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--ink-3);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 0.32rem 0.75rem;
+    cursor: pointer;
+    transition:
+      color 0.15s var(--ease),
+      background 0.15s var(--ease),
+      border-color 0.15s var(--ease);
+  }
+  .tab:hover {
+    color: var(--ink);
+  }
+  .tab[aria-selected='true'] {
+    color: var(--accent);
+    background: var(--accent-tint);
+    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+  .panel-head .blurb {
+    margin-left: auto;
+    color: var(--ink-3);
+    font-family: var(--font-sans);
+    font-size: 0.74rem;
+    text-align: right;
+  }
+  @media (max-width: 640px) {
+    .panel-head .blurb {
+      display: none;
+    }
+  }
+  .ex :global(.astro-code) {
+    border: 0;
+    padding: 0;
+    background: transparent !important;
+    font-size: 0.79rem;
+    margin: 0;
+  }
+</style>

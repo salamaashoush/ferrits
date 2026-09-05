@@ -1,83 +1,209 @@
 ---
 import Base from '../layouts/Base.astro';
-import { getCollection } from 'astro:content';
-const design = (await getCollection('design')).sort((a, b) => a.id.localeCompare(b.id));
-const order = ['contract', 'types', 'classes', 'generics', 'refcount', 'optimisations', 'unwinding', 'concurrency', 'threads', 'modules', 'io', 'http', 'network', 'crypto', 'web', 'extend', 'sqlite', 'postgres', 'ffi', 'napi', 'test-runner', 'cli', 'intl', 'temporal', 'gfx', 'tui', 'wasm'];
-const titles: Record<string, string> = {
-  contract: 'The compatibility contract', types: 'The type system', classes: 'Classes and the closed world', generics: 'Generics',
-  refcount: 'Reference counting', optimisations: 'What the types buy', unwinding: 'Exceptions and unwinding',
-  concurrency: 'Async, timers and the loop', threads: 'Workers, ports and tsllvm:parallel', modules: 'Modules',
-  io: 'The runtime a server needs', http: 'HTTP, JSON and the API server', network: 'Sockets, events and WebSockets',
-  crypto: 'Crypto, TLS and compression', web: 'The Web platform surface', extend: 'Extending a surface',
-  sqlite: 'SQLite, and SQL checked while compiling', postgres: 'Postgres over the project\'s own socket', ffi: 'Foreign functions',
-  napi: 'Node-API addons', 'test-runner': 'The test runner', cli: 'The command line', intl: 'Intl over ICU', temporal: 'Temporal',
-  gfx: 'Graphics: raylib bound whole', tui: 'The terminal', wasm: 'WebAssembly',
-};
-const sorted = order.filter((id) => design.some((d) => d.id === id));
----
-<Base title="How it works" description="The pipeline from a TypeScript file to a native binary: oxc, a two-pass analyser, a mid-level representation with reference counting, LLVM.">
-  <h1>How it works</h1>
-  <p class="lede">
-    The shape is rustc's: source to a typed analysis, to a mid-level representation, to LLVM IR, to an object.
-    "IR" is an intermediate representation and not an intermediate machine; nothing of it survives to run time.
-    The only thing linked in beside the program is a C runtime, which occupies the position libc does for a C program.
-  </p>
-  <pre class="astro-code"><code>{` app.ts and every file it imports
-   |  loader.rs                     resolve specifiers, parse each file,
-   |  oxc_parser + oxc_semantic     one node and symbol space, dependency order
-   v
- the module graph
-   |  infer/                        type check, representation fixpoint,
-   |                                bounds-check removal, escape analysis
-   v
- Analysis (NodeId -> Ty, Repr)
-   |  build/                        a control flow graph, no type logic
-   v
- MIR (blocks, places, operands)
-   |  rc.rs                         reference counting, placed by liveness
-   |  verify.rs                     the graph is still a graph
-   v
- MIR + dup/drop
-   |  emit.rs                       LLVM IR
-   v
- LLVM IR  ->  clang -O1, or -O3 and LTO under --release  ->  object
-              + runtime/*.c  ->  binary`}</code></pre>
+import Pipeline from '../components/Pipeline.astro';
+import Chart from '../components/Chart.astro';
+import { DEEP_DIVES } from '../lib/docs';
 
-  <div class="prose">
-    <h2>One program, one module</h2>
-    <p>
-      A program is as many files as its imports reach, and all of them are compiled into one MIR module. That is not a
-      convenience: the escape analysis, the representation fixpoint and the devirtualisation each need to see every call
-      site, so a second file is another set of statements rather than another object to link. A <code>.wasm</code> file
-      in the graph is compiled to LLVM functions beside the TypeScript, and a <code>.node</code> addon is linked in.
+const shipped = [
+  { label: 'tsllvm', value: 39552, display: '39 KB', us: true },
+  { label: 'bun', value: 80761957, display: '80.8 MB' },
+  { label: 'node', value: 224291852, display: '224.3 MB' },
+];
+---
+
+<Base
+  title="How it works"
+  description="The pipeline from a TypeScript file to a native binary: oxc, a two-pass analyser, a mid-level representation with reference counting placed by liveness, then LLVM."
+  wide
+  flush
+>
+  <section class="page-head">
+    <p class="eyebrow">How it works</p>
+    <h1>Source in, an executable out, and nothing in between at run time.</h1>
+    <p class="lede">
+      The shape is rustc's: source to a typed analysis, to a mid-level representation, to LLVM IR, to an object. An
+      intermediate representation is not an intermediate machine, and none of it survives to run time.
     </p>
-    <h2>The analysis decides the layout</h2>
-    <p>
-      Every <code>number</code> is an <code>i64</code> or a double by a fixpoint over the whole program. Every class and
-      object shape is a layout with fixed offsets, interned once. Every value that does not escape its frame is an
-      <code>alloca</code>. Bounds checks a loop's shape makes redundant are not emitted, so the loop vectorises. What the
-      analysis cannot type is a compile error naming the construct.
-    </p>
-    <h2>Counting placed by liveness</h2>
-    <p>
-      Reference counting in the shape Koka and Lean use: a dup where a value is stored and a drop at its last read,
-      with borrowing wherever the container or the caller already holds the reference. A throw releases what the frames
-      it passes through were holding, through table-driven unwinding and a personality routine of the project's own.
-      An <code>async</code> function is a state machine over a counted heap frame, and a worker is a pthread.
-    </p>
-    <h2>The runtime is C, and the surface is one table</h2>
-    <p>
-      Strings, arrays, an event loop with kqueue and epoll behind one interface, a threadpool, sockets, HTTP/1.1 and
-      HTTP/2, TLS over BoringSSL, sqlite, postgres over its own protocol client, ICU for <code>Intl</code>. Every method,
-      static, global and node module is one line in the API table carrying its signature and how it lowers, and the
-      checker and the builder both read it, so they cannot disagree about arity. A gate holds the table against the
-      runtime's C surface, and every fixture's output against node's, byte for byte.
-    </p>
+  </section>
+
+  <div class="pipe-wrap"><Pipeline /></div>
+
+  <div class="band">
+    <div class="wrap-wide">
+      <div class="hero-grid" style="align-items:center">
+        <div>
+          <p class="eyebrow">What ships</p>
+          <h2>The binary is the whole deployment</h2>
+          <p class="lede" style="font-size:1.02rem">
+            One statically linked executable with the C runtime inside it. There is no engine to install beside it and
+            no runtime for a container image to carry, which is the difference between a 39 KB artifact and a 224 MB
+            one.
+          </p>
+          <p class="muted" style="font-size:.88rem">
+            <code>console.log("hello")</code> built <code>--release</code>. For the other two the figure is the
+            installed engine, which the program then needs on the machine.
+          </p>
+        </div>
+        <div class="card reveal" style="padding:1.7rem">
+          <Chart items={shipped} caption="What has to be on the machine" lower />
+        </div>
+      </div>
+    </div>
   </div>
 
-  <h2>The design, area by area</h2>
-  <p class="muted">Each document describes how the area works today, the decisions in it and their reasons, and the measurements that decided them. They are the repository's own <code>docs/design/</code>.</p>
-  <ul class="toc">
-    {sorted.map((id) => <li><a href={`/docs/${id}/`}>{titles[id] ?? id}</a></li>)}
-  </ul>
+  <div class="stage-grid">
+    <article class="stage reveal">
+      <div class="idx">01</div>
+      <h3>One program, one module</h3>
+      <p>
+        A program is as many files as its imports reach, and all of them become one module. The escape analysis, the
+        representation fixpoint and the devirtualisation each need every call site in front of them, so a second file
+        is more statements rather than another object to link.
+      </p>
+      <p class="kicker">A <code>.wasm</code> file becomes LLVM functions beside the TypeScript.</p>
+    </article>
+    <article class="stage reveal">
+      <div class="idx">02</div>
+      <h3>The analysis decides the layout</h3>
+      <p>
+        Every <code>number</code> becomes an <code>i64</code> or a double. Every class and object shape becomes fixed
+        offsets, interned once. Every value that does not escape its frame becomes stack space rather than an
+        allocation.
+      </p>
+      <p class="kicker">Bounds checks a loop makes redundant are never emitted, so it vectorises.</p>
+    </article>
+    <article class="stage reveal">
+      <div class="idx">03</div>
+      <h3>Counting placed by liveness</h3>
+      <p>
+        A retain where a value is stored and a release at its last read, in the shape Koka and Lean use, with borrowing
+        wherever the container or the caller already holds the reference. There is no collector and no pause.
+      </p>
+      <p class="kicker">A throw releases what the frames it unwinds were holding.</p>
+    </article>
+    <article class="stage reveal">
+      <div class="idx">04</div>
+      <h3>A C runtime, and one table</h3>
+      <p>
+        Strings, arrays, an event loop, a threadpool, sockets, HTTP/1.1 and HTTP/2, TLS, sqlite, postgres and ICU.
+        Every method, static and module is one declaration carrying its signature and how it compiles.
+      </p>
+      <p class="kicker">The checker and the code generator read that one declaration, so they cannot disagree.</p>
+    </article>
+  </div>
+
+  <div class="band">
+    <div class="wrap-wide">
+      <div class="section-head">
+        <p class="eyebrow">What is built</p>
+        <h2>Twenty-seven areas, each with its own design decided and measured</h2>
+        <p>
+          A compiler is not one idea. Each of these is a part of the machine with its own trade-offs settled, from how
+          a throw finds its landing pad to how a SELECT gets its row laid out while compiling.
+        </p>
+      </div>
+      <ul class="areas">
+        {
+          DEEP_DIVES.map((d) => (
+            <li>
+              <h3>{d.title}</h3>
+              <p>{d.blurb}</p>
+            </li>
+          ))
+        }
+      </ul>
+    </div>
+  </div>
+
+  <style>
+    /* The page is flush so the bands can run edge to edge; each section
+       centres itself at the same width the bands' contents do. */
+    .self-wrap {
+      width: min(100% - 2.5rem, var(--max-wide));
+      margin-inline: auto;
+    }
+    .page-head,
+    .pipe-wrap,
+    .stage-grid {
+      width: min(100% - 2.5rem, var(--max-wide));
+      margin-inline: auto;
+    }
+    .page-head {
+      padding-block: 1rem 2.5rem;
+    }
+    .areas {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
+      gap: 1.6rem 2.25rem;
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+    .areas li {
+      margin: 0;
+      border-top: 1px solid var(--line-strong);
+      padding-top: 0.85rem;
+    }
+    .areas h3 {
+      margin: 0 0 0.3rem;
+      font-size: 0.95rem;
+      letter-spacing: -0.015em;
+    }
+    .areas p {
+      margin: 0;
+      font-size: 0.84rem;
+      color: var(--ink-3);
+      line-height: 1.55;
+    }
+    /* Two by two, so the fourth stage is not an orphan on a row of its own. */
+    .stage-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.1rem;
+      margin-block: 1rem 0;
+    }
+    @media (max-width: 860px) {
+      .stage-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .stage {
+      position: relative;
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      background: var(--raised);
+      padding: 1.6rem 1.75rem 1.5rem;
+      display: flex;
+      flex-direction: column;
+    }
+    .stage .idx {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      color: var(--accent);
+      background: var(--accent-tint);
+      border-radius: 999px;
+      width: 2.15rem;
+      height: 2.15rem;
+      display: grid;
+      place-items: center;
+      margin-bottom: 1rem;
+    }
+    .stage h3 {
+      margin: 0 0 0.6rem;
+      font-size: 1.2rem;
+    }
+    .stage p {
+      color: var(--ink-2);
+      margin: 0;
+      font-size: 0.95rem;
+    }
+    .stage .kicker {
+      margin-top: auto;
+      padding-top: 1rem;
+      color: var(--ink-3);
+      font-size: 0.85rem;
+    }
+  </style>
 </Base>

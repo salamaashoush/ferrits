@@ -2,16 +2,20 @@
 import '../styles/global.css';
 import Logo from '../components/Logo.astro';
 import { NAV, REPO } from '../site';
+import { data } from '../lib/ledger';
 
 interface Props {
   title: string;
   description: string;
   wide?: boolean;
+  flush?: boolean;
 }
-const { title, description, wide = false } = Astro.props;
+const { title, description, wide = false, flush = false } = Astro.props;
 const path = Astro.url.pathname;
-const full = title === 'tsllvm' ? title : `${title} · tsllvm`;
+const full = title === 'tsllvm' ? 'tsllvm — TypeScript compiled to a native binary' : `${title} · tsllvm`;
+const wrapClass = wide ? 'wrap-wide' : 'wrap';
 ---
+
 <!doctype html>
 <html lang="en">
   <head>
@@ -20,64 +24,161 @@ const full = title === 'tsllvm' ? title : `${title} · tsllvm`;
     <title>{full}</title>
     <meta name="description" content={description} />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta name="color-scheme" content="light dark" />
     <meta property="og:title" content={full} />
     <meta property="og:description" content={description} />
     <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
     <script is:inline>
+      // Before the first paint, so the page never flashes the other theme.
       (() => {
+        const root = document.documentElement;
         const stored = localStorage.getItem('theme');
         const dark = stored ? stored === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
-        if (dark) document.documentElement.dataset.theme = 'dark';
+        if (dark) root.dataset.theme = 'dark';
+        // Everything that animates in is hidden only under this class, so a
+        // page with no script is the finished page rather than an empty one.
+        root.classList.add('js');
       })();
     </script>
   </head>
   <body>
     <a class="skip" href="#main">Skip to content</a>
-    <header class="top">
-      <div class="wrap">
-        <a class="brand" href="/"><Logo /> tsllvm</a>
+
+    <header class="top" data-top>
+      <div class="wrap-wide">
+        <a class="brand" href="/"><Logo size={22} /> tsllvm</a>
         <nav class="nav" aria-label="Site">
-          {NAV.map((n) => (
-            <a href={n.href} aria-current={path.startsWith(n.href) ? 'page' : undefined}>{n.label}</a>
-          ))}
-          <a href={REPO}>GitHub</a>
+          {
+            NAV.map((n) => (
+              <a href={n.href} aria-current={path === n.href || (n.href !== '/' && path.startsWith(n.href)) ? 'page' : undefined}>
+                {n.label}
+              </a>
+            ))
+          }
         </nav>
-        <button class="theme menu-toggle" type="button" aria-label="Menu" aria-expanded="false" data-menu>
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12" /></svg>
-        </button>
-        <button class="theme" type="button" aria-label="Toggle dark mode" data-theme-toggle>
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="8" cy="8" r="3.5" /><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1" /></svg>
-        </button>
+        <div class="actions">
+          <a class="icon-btn" href={REPO} aria-label="Source on GitHub">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"
+              ><path
+                d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+              ></path></svg
+            >
+          </a>
+          <button class="icon-btn" type="button" aria-label="Toggle dark mode" data-theme-toggle>
+            <svg class="sun" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
+              ><circle cx="8" cy="8" r="3.2"></circle><path
+                d="M8 .9v1.7M8 13.4v1.7M.9 8h1.7M13.4 8h1.7M2.98 2.98l1.2 1.2M11.82 11.82l1.2 1.2M2.98 13.02l1.2-1.2M11.82 4.18l1.2-1.2"
+                stroke-linecap="round"></path></svg
+            >
+            <svg class="moon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
+              ><path d="M13.5 9.6A5.8 5.8 0 0 1 6.4 2.5a5.8 5.8 0 1 0 7.1 7.1Z" stroke-linejoin="round"></path></svg
+            >
+          </button>
+          <button class="icon-btn menu-toggle" type="button" aria-label="Menu" aria-expanded="false" data-menu>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"
+              ><path d="M2 4.5h12M2 8h12M2 11.5h12"></path></svg
+            >
+          </button>
+        </div>
       </div>
     </header>
-    <main id="main">
-      <div class={wide ? 'wrap' : 'wrap'}>
-        <slot />
-      </div>
+
+    <main id="main" class={flush ? 'flush' : ''}>
+      {flush ? <slot /> : <div class={wrapClass}><slot /></div>}
     </main>
+
     <footer>
-      <div class="wrap">
-        <span>tsllvm compiles TypeScript ahead of time to a native binary through LLVM.</span>
-        <a href={REPO}>Source</a>
-        <a href="/docs/">Design documents</a>
-        <a href="/compatibility/">Compatibility, generated from the compiler</a>
+      <div class="wrap-wide foot">
+        <div>
+          <a class="brand" href="/"><Logo size={22} /> tsllvm</a>
+          <p class="about">
+            TypeScript compiled ahead of time to a native binary through LLVM. No interpreter, no JIT, no garbage
+            collector. What a program cannot compile to is a compile error naming it.
+          </p>
+        </div>
+        <div>
+          <h4>Compatibility</h4>
+          <ul>
+            <li><a href="/compatibility/">Every member</a></li>
+            <li><a href="/compatibility/ecmascript/">ECMAScript</a></li>
+            <li><a href="/compatibility/node/">Node</a></li>
+            <li><a href="/compatibility/tsllvm/">tsllvm:</a></li>
+          </ul>
+        </div>
+        <div>
+          <h4>Reading</h4>
+          <ul>
+            <li><a href="/how-it-works/">How it works</a></li>
+            <li><a href="/benchmarks/">Benchmarks</a></li>
+            <li><a href="/roadmap/">Roadmap</a></li>
+            <li><a href="/compare/">Against the alternatives</a></li>
+          </ul>
+        </div>
+        <div>
+          <h4>Project</h4>
+          <ul>
+            <li><a href={REPO}>Source</a></li>
+            <li><a href="/compare/">Compare</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="wrap-wide" style="margin-top:2rem;font-family:var(--font-mono);font-size:.72rem;color:var(--ink-3)">
+        Compatibility measured against {data.engines.join(' and ')} by compiling a program for every member.
+        No status on this site is typed by a person.
       </div>
     </footer>
+
     <script>
       const root = document.documentElement;
+
       document.querySelector('[data-theme-toggle]')?.addEventListener('click', () => {
         const dark = root.dataset.theme === 'dark';
         if (dark) delete root.dataset.theme;
         else root.dataset.theme = 'dark';
         localStorage.setItem('theme', dark ? 'light' : 'dark');
       });
-      const top = document.querySelector('.top') as HTMLElement | null;
+
+      const top = document.querySelector('[data-top]') as HTMLElement | null;
       const menu = document.querySelector('[data-menu]');
       menu?.addEventListener('click', () => {
         const open = top?.dataset.open === 'true';
         if (top) top.dataset.open = open ? 'false' : 'true';
         menu.setAttribute('aria-expanded', String(!open));
       });
+
+      // The header takes its hairline only once the page has moved under it.
+      const onScroll = () => {
+        if (top) top.dataset.scrolled = String(window.scrollY > 8);
+      };
+      onScroll();
+      window.addEventListener('scroll', onScroll, { passive: true });
+
+      // Anything marked `reveal` fades up once, when it is first seen; the
+      // proportion bars fill to the width they were given at the same moment,
+      // so a bar animates to its measurement rather than decoratively.
+      const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (reduce || !('IntersectionObserver' in window)) {
+        root.classList.add('no-motion');
+      } else {
+        const io = new IntersectionObserver(
+          (entries) => {
+            for (const e of entries) {
+              if (!e.isIntersecting) continue;
+              e.target.classList.add('in');
+              io.unobserve(e.target);
+            }
+          },
+          { rootMargin: '0px 0px -8% 0px', threshold: 0.05 },
+        );
+        const watched = document.querySelectorAll('.reveal, .bar, .cmp, .chart');
+        for (const el of watched) io.observe(el);
+        // Whatever the observer has not reached within a moment is shown
+        // anyway: a section left blank is worse than one that did not animate.
+        setTimeout(() => {
+          for (const el of watched) el.classList.add('in');
+        }, 1800);
+      }
     </script>
   </body>
 </html>

@@ -1,0 +1,118 @@
+---
+// A horizontal bar chart. The label and the value sit on one line and the bar
+// spans the full width beneath them, because a bar squeezed into a middle
+// column is too short to show the distance that is the whole point of it.
+export interface Item {
+  label: string;
+  value: number;
+  display?: string;
+  note?: string;
+  us?: boolean;
+}
+interface Props {
+  items: Item[];
+  caption?: string;
+  /** Lower is better, so the shortest bar is the winner. */
+  lower?: boolean;
+  max?: number;
+}
+const { items, caption, lower = false, max } = Astro.props;
+const top = max ?? Math.max(...items.map((i) => i.value), 1);
+const fmt = (n: number) => n.toLocaleString('en-US');
+---
+
+<figure class="chart">
+  {caption && <figcaption class="eyebrow">{caption}</figcaption>}
+  <div class="rows">
+    {
+      items.map((it) => (
+        <div class={`row${it.us ? ' us' : ''}`}>
+          <div class="line">
+            <span class="k">{it.label}</span>
+            <span class="v">{it.display ?? fmt(it.value)}</span>
+          </div>
+          <div class="track">
+            <i style={`width:${Math.max((100 * it.value) / top, 1.2)}%`} />
+          </div>
+          {it.note && <p class="note">{it.note}</p>}
+        </div>
+      ))
+    }
+  </div>
+  <p class="dir">{lower ? 'Shorter is better' : 'Longer is better'}</p>
+</figure>
+
+<style>
+  .chart {
+    margin: 0;
+  }
+  .chart > .eyebrow {
+    margin-bottom: 1.1rem;
+  }
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+  .line {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-bottom: 0.3rem;
+  }
+  .k {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .v {
+    font-family: var(--font-mono);
+    font-size: 0.86rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-2);
+    white-space: nowrap;
+    font-weight: 600;
+  }
+  .us .k {
+    color: var(--ink);
+    font-weight: 700;
+  }
+  .us .v {
+    color: var(--accent);
+    font-weight: 700;
+    font-size: 0.95rem;
+  }
+  .track {
+    height: 0.7rem;
+    border-radius: 999px;
+    background: var(--sunken);
+    overflow: hidden;
+    transition: clip-path 0.9s var(--ease);
+  }
+  .track i {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--v-unclear);
+  }
+  .us .track i {
+    background: var(--accent);
+  }
+  .note {
+    font-size: 0.76rem;
+    color: var(--ink-3);
+    margin: 0.4rem 0 0;
+  }
+  .dir {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    margin: 1.1rem 0 0;
+  }
+</style>

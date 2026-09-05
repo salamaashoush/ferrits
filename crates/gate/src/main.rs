@@ -56,6 +56,7 @@ const GROUPS: &[Group] = &[
     Group { name: "napi", doc: "a Node-API addon linked while compiling, byte-identical to node", in_check: true, build: groups::scripts::napi },
     Group { name: "linux", doc: "the runtime compiled and run on linux in a container", in_check: false, build: groups::scripts::linux },
     Group { name: "ledger", doc: "the committed ledger is what the compiler answers today", in_check: false, build: ledger::checks },
+    Group { name: "site", doc: "the site builds to static files with no warnings", in_check: true, build: groups::site::checks },
 ];
 
 /// Stops the run with a message. For the runner's own failures, not a

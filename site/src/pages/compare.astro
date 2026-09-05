@@ -1,94 +1,309 @@
 ---
 import Base from '../layouts/Base.astro';
+import Chart from '../components/Chart.astro';
 import { data, pct } from '../lib/ledger';
+
 const es = data.counts.realms.ecmascript;
 const node = data.counts.realms.node;
+
+// Every statement about another project on this page is quoted or closely
+// paraphrased from that project's own README or site, and each carries where
+// it came from. Where a project does not state something, this page says so
+// rather than filling the cell in. Nothing about another project was measured
+// here, and nothing was inferred from reading its source.
+const PROJECTS = [
+  {
+    name: 'tsllvm',
+    us: true,
+    kind: 'Compiler · no fallback',
+    one: 'TypeScript compiled whole-program to a native binary through LLVM. No interpreter, no JIT, no garbage collector.',
+    fallback: 'None. A construct that cannot be laid out statically is a compile error naming it and pointing at the line.',
+    memory: 'Reference counting decided while compiling, placed by liveness, with a cycle collector over the layouts that can form one.',
+    proof: `Every member of the ECMAScript, Web and node surfaces probed by compiling a program that reaches it: ${es.built.toLocaleString()} of ${es.total.toLocaleString()} ECMAScript and ${node.built.toLocaleString()} of ${node.total.toLocaleString()} node members built.`,
+    src: 'Measured on this machine',
+  },
+  {
+    name: 'scriptc',
+    kind: 'Compiler · embedded engine',
+    one: 'Compiles TypeScript and JavaScript to typed IR, readable C, textual LLVM IR, native assembly and objects, native executables, and WebAssembly modules, using the TypeScript compiler for parsing and type checking.',
+    fallback:
+      'Code that cannot compile statically is reported as a diagnostic. For npm packages and any-typed code, --dynamic embeds quickjs-ng explicitly.',
+    memory: 'Static builds include a small native runtime, but no Node or JavaScript engine. The collection strategy is not stated in its README.',
+    proof: 'A Node compatibility ledger with evidence-aware statuses, 3,662 API rows on its site, and a per-program coverage report that names every dynamic or unsupported site.',
+    src: 'scriptc README and site',
+  },
+  {
+    name: 'Perry',
+    kind: 'Compiler · garbage collected',
+    one: 'Compiles TypeScript into machine-code executables for macOS, Windows, Linux, iOS, Android, watchOS and TV, with SWC parsing and LLVM compiling. It can also target the web as JavaScript or WebAssembly.',
+    fallback: 'Not stated as a single mechanism in its README; its focus is the breadth of targets rather than a static-only boundary.',
+    memory: 'LLVM-optimised machine code with escape analysis, scalar replacement, and a generational GC.',
+    proof: 'A runtime parity document in its repository and a compare page on its site, with published benchmark tables.',
+    src: 'Perry README',
+  },
+  {
+    name: 'Porffor',
+    kind: 'Engine · compiled ahead of time',
+    one: 'A 100% AOT compiled JS engine and runtime. Nothing is interpreted or compiled just-in-time; it compiles JavaScript to C, with an IR in between.',
+    fallback: 'It runs the code: the goal is a complete JavaScript engine, not a static subset.',
+    memory: 'Not stated in its README.',
+    proof: 'test262 pass rates as the headline number, charted per commit on its site, alongside memory and distribution size.',
+    src: 'Porffor README and site',
+  },
+  {
+    name: 'node, bun',
+    kind: 'Engine · JIT',
+    one: 'A JavaScript engine with a just-in-time compiler and a garbage collector, shipped as an installed runtime the program then needs beside it.',
+    fallback: 'Everything runs. That is what a JIT is for.',
+    memory: 'A tracing garbage collector.',
+    proof: 'The reference the other four are measured against.',
+    src: 'Widely documented',
+  },
+];
+
+// Each project's own figure for a hello-world binary, in its own words. Only
+// three of the five state one.
+const helloBin = [
+  { label: 'Porffor', value: 33.7, display: '33.7 KB', note: 'From its README: compiled hello.js, 33.7 KB.' },
+  { label: 'tsllvm', value: 38.6, display: '38.6 KB', us: true, note: 'Measured here: 39,552 bytes, built for release.' },
+  { label: 'Perry', value: 330, display: '~330 KB', note: 'From its README: a standalone native binary, from ~330 KB.' },
+];
+
+const startup = [
+  { label: 'tsllvm', value: 0.211, display: '211 us', us: true },
+  { label: 'bun', value: 1.9, display: '1.9 ms' },
+  { label: 'node', value: 21.9, display: '21.9 ms' },
+];
 ---
-<Base title="Compare" description="How tsllvm relates to scriptc, Perry, Porffor, node and bun: what each is, how each handles dynamic code, and where each refuses.">
-  <h1>Compare</h1>
-  <p class="lede">
-    Four projects compile TypeScript or JavaScript ahead of time and two engines run it. What separates them is not
-    speed but what each does with the part of a program that cannot be laid out statically. Each row below is taken from
-    the project's own README or documentation; nothing about another project is inferred.
-  </p>
 
-  <div class="scroll"><table>
-    <thead>
-      <tr><th></th><th>tsllvm</th><th>scriptc</th><th>Perry</th><th>Porffor</th><th>node, bun</th></tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td>What it is</td>
-        <td>TypeScript compiled whole-program to a native binary through LLVM.</td>
-        <td>TypeScript and JavaScript compiled to typed IR, C, LLVM IR, native objects and executables, or WebAssembly; the TypeScript compiler does the parsing and checking.</td>
-        <td>TypeScript compiled to native executables for macOS, Windows, Linux, iOS, Android, watchOS and TV, with native UI toolkits, through LLVM.</td>
-        <td>A JavaScript engine and runtime that is entirely ahead-of-time compiled: JavaScript to C through its own IR, then to a native binary.</td>
-        <td>A JavaScript engine with a JIT (V8 in node, JavaScriptCore in bun) and a garbage collector.</td>
-      </tr>
-      <tr>
-        <td>Memory</td>
-        <td>Reference counting decided at compile time, Perceus-style over the compiler's own IR; a cycle collector over the layouts that can form one.</td>
-        <td>A small native runtime; details in its documentation.</td>
-        <td>A generational garbage collector.</td>
-        <td>Every value carried as a pair, the value and a type tag; details in its documentation.</td>
-        <td>A tracing garbage collector.</td>
-      </tr>
-      <tr>
-        <td>Code that cannot compile statically</td>
-        <td>A compile error naming the construct. There is no fallback tier: <code>any</code>, <code>Proxy</code>, <code>eval</code> and prototype writes to builtins are refused by name.</td>
-        <td>Reported as a diagnostic in static builds; <code>--dynamic</code> embeds quickjs-ng for npm packages and <code>any</code>-typed code. Static coverage is reported per program.</td>
-        <td>A universal boxed value with a runtime type tag; annotations are recovered where they hold and the rest runs dynamically.</td>
-        <td>Runs it: a union annotation is the set of tags a slot may hold and the generated code switches on the tag.</td>
-        <td>Runs everything; that is what a JIT is for.</td>
-      </tr>
-      <tr>
-        <td>How compatibility is stated</td>
-        <td>A ledger the gate generates: every member of the ECMAScript, Web and node surfaces probed through the compiler, six verdicts, no hand-typed status. {es.built.toLocaleString()} of {es.total.toLocaleString()} ECMAScript rows and {node.built.toLocaleString()} of {node.total.toLocaleString()} node rows built today.</td>
-        <td>A Node compatibility ledger pinned to a node release, with evidence-aware statuses (supported and partial need test evidence, refused needs a diagnostic), 3,662 API rows on its site.</td>
-        <td>A runtime parity document in its repository and a compare page on its site.</td>
-        <td>test262 pass percentages as the headline number, tracked per commit in its repository.</td>
-        <td>The reference.</td>
-      </tr>
-      <tr>
-        <td>Behaviour against node</td>
-        <td>Byte-identical output and exit status on every fixture, checked against node and bun by the gate; the divergences that remain are named with their reason.</td>
-        <td>Node APIs compile to its runtime where supported.</td>
-        <td>Its own runtime semantics; a parity document tracks the gaps.</td>
-        <td>ECMAScript conformance by test262.</td>
-        <td></td>
-      </tr>
-      <tr>
-        <td>Beyond node's API</td>
-        <td><code>tsllvm:parallel</code> lifts callbacks into thread entry points at compile time; <code>tsllvm:sql</code> checks SQL against the schema while compiling; <code>tsllvm:gfx</code> is raylib bound whole; <code>tsllvm:tui</code> is a terminal UI library.</td>
-        <td>FFI, native objects, a WASI target.</td>
-        <td>Native UI (AppKit, UIKit, Android Views, Win32, GTK4), mobile and TV targets, threads.</td>
-        <td>A WebAssembly target and a self-hosting compiler.</td>
-        <td>Their own APIs beside the standard's: bun's <code>Bun.*</code>, node's internals.</td>
-      </tr>
-    </tbody>
-  </table></div>
+<Base
+  title="Compare"
+  description="Where tsllvm sits among the ahead-of-time TypeScript compilers and the JavaScript engines, with every claim about another project taken from that project's own documentation."
+  wide
+  flush
+>
+  <section class="self page-head">
+    <p class="eyebrow">Compare</p>
+    <h1>Everyone else keeps a way out.</h1>
+    <p class="lede">
+      Four projects compile TypeScript or JavaScript ahead of time, and two engines run it. What separates them is not
+      speed. It is what each does with the part of a program that cannot be laid out statically, and every answer but
+      this one is some form of keeping a fallback: an embedded engine, a garbage collector, a JIT.
+    </p>
+  </section>
 
-  <h2>What the difference amounts to</h2>
-  <div class="prose">
-    <p>
-      Read together, scriptc, Perry, Porffor and AssemblyScript answer the same question the same way: each accepts
-      more source than this compiler does, and each does it by having a universal box to fall back to, an embedded
-      engine, a NaN-boxed or tagged value, a managed heap. None solves structural typing without a canonical layout;
-      each arranges never to need one. This compiler refuses the fallback, which leaves it one lever, making the static
-      answer wider, and one measure of progress, the count of refused constructs rather than a share of programs that
-      run. The <a href="/compatibility/">compatibility page</a> is that count.
-    </p>
-    <p>
-      What the refusal buys is written in the numbers: a method call is direct unless the whole program shows two
-      implementations could answer, an object is a layout with fixed offsets, a number is an <code>i64</code> where the
-      fixpoint proves it can be, and nothing at run time asks a value what it is. The <a href="/benchmarks/">benchmarks</a>
-      run Perry's own suite unchanged and beat each of the four other columns on 14 of 16, losing one to all of them.
-    </p>
-    <p>
-      The honest comparison is also the unflattering one. Perry runs on phones and draws native windows; scriptc
-      compiles npm packages through its dynamic tier; Porffor runs JavaScript that was never annotated; node and bun run
-      everything. A program that needs any of that does not compile here, and the compiler says so at the line that
-      needs it.
-    </p>
+  <div class="self">
+    <div class="pgrid">
+      {
+        PROJECTS.map((p) => (
+          <article class={`proj${p.us ? ' us' : ''}`}>
+            <header>
+              <h2>{p.name}</h2>
+              <span class="kind">{p.kind}</span>
+            </header>
+            <p class="one">{p.one}</p>
+            <dl>
+              <dt>When static fails</dt>
+              <dd>{p.fallback}</dd>
+              <dt>Memory</dt>
+              <dd>{p.memory}</dd>
+              <dt>How compatibility is stated</dt>
+              <dd>{p.proof}</dd>
+            </dl>
+            <p class="attr">{p.src}</p>
+          </article>
+        ))
+      }
+    </div>
   </div>
+
+  <div class="band">
+    <div class="wrap-wide">
+      <div class="section-head">
+        <h2>What removing the fallback buys</h2>
+        <p>
+          A fallback tier is not free. It is an engine, a collector or a tagged value that every other value in the
+          program has to stay compatible with. Taking it out is what lets a number be an <code>i64</code>, an object be
+          fixed offsets, and a process start with nothing to do but the program.
+        </p>
+      </div>
+      <div class="two">
+        <div class="card">
+          <Chart items={helloBin} caption="Hello world binary, as each project states it" lower />
+        </div>
+        <div class="card">
+          <Chart items={startup} caption="Startup, measured here on one machine" lower />
+          <p class="sub">
+            scriptc and Perry do not publish a startup figure and none was measured for them here, so they are not in
+            this chart.
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="self">
+    <div class="section-head">
+      <h2>The honest version</h2>
+      <p>
+        The comparison that flatters this project is not the whole of it, so here is the part that does not.
+      </p>
+    </div>
+    <div class="honest">
+      <div class="card">
+        <h3>What the others do that this cannot</h3>
+        <p>
+          Perry runs on phones and watches and draws native windows with AppKit, UIKit, Android Views, Win32 and GTK4.
+          scriptc compiles npm packages through its dynamic tier and targets WASI. Porffor aims at running JavaScript
+          that was never annotated at all. node and bun run everything. A program that needs any of that does not
+          compile here.
+        </p>
+      </div>
+      <div class="card">
+        <h3>Where the binary size race actually stands</h3>
+        <p>
+          Porffor's own hello world is smaller than this one, and it is a whole JavaScript engine. Small binaries are
+          what ahead-of-time compilation gives all of us; the interesting gap is against an installed engine, where it
+          is three orders of magnitude rather than a few kilobytes.
+        </p>
+      </div>
+      <div class="card">
+        <h3>What that leaves as the only lever</h3>
+        <p>
+          Making the static answer wider. Progress here is counted as the number of constructs still refused rather
+          than a share of programs that happen to run, which is why {pct(es.built, es.total)} of the ECMAScript surface
+          being built is the number that matters and not a pass rate.
+        </p>
+      </div>
+    </div>
+    <p class="src">
+      Every statement about another project on this page is taken from that project's own README or site and says so.
+      Where a project does not state something, this page leaves it unstated rather than guessing. Nothing about
+      another project was measured here.
+    </p>
+    <div class="hero-cta" style="margin-top:2rem">
+      <a class="btn btn-primary" href="/compatibility/">What is built, member by member <span class="arrow">→</span></a>
+      <a class="btn btn-ghost" href="/benchmarks/">The measurements</a>
+    </div>
+  </div>
+
+  <style>
+    .self {
+      width: min(100% - 2.5rem, var(--max-wide));
+      margin-inline: auto;
+    }
+    .page-head {
+      padding-block: 1rem 2.5rem;
+    }
+    .pgrid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(16.5rem, 1fr));
+      gap: 1rem;
+    }
+    .proj {
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      background: var(--raised);
+      padding: 1.4rem 1.5rem 1.3rem;
+      display: flex;
+      flex-direction: column;
+    }
+    .proj.us {
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+      box-shadow: var(--shadow-2);
+    }
+    .proj header {
+      margin-bottom: 0.9rem;
+    }
+    .proj h2 {
+      font-size: 1.25rem;
+      margin: 0;
+      font-family: var(--font-mono);
+      letter-spacing: -0.02em;
+    }
+    .proj.us h2 {
+      color: var(--accent);
+    }
+    .kind {
+      display: inline-block;
+      margin-top: 0.45rem;
+      font-family: var(--font-mono);
+      font-size: 0.64rem;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 0.16rem 0.55rem;
+    }
+    .one {
+      color: var(--ink);
+      font-size: 0.92rem;
+      font-weight: 550;
+      margin: 0 0 1.1rem;
+      line-height: 1.55;
+    }
+    .proj dl {
+      margin: 0;
+      border-top: 1px solid var(--line);
+      padding-top: 0.9rem;
+      flex: 1;
+    }
+    .proj dt {
+      font-family: var(--font-mono);
+      font-size: 0.62rem;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      margin-bottom: 0.25rem;
+    }
+    .proj dd {
+      margin: 0 0 1rem;
+      font-size: 0.84rem;
+      color: var(--ink-2);
+      line-height: 1.55;
+    }
+    .attr {
+      margin: 0.9rem 0 0;
+      padding-top: 0.8rem;
+      border-top: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      letter-spacing: 0.05em;
+      color: var(--ink-3);
+    }
+    .src {
+      color: var(--ink-3);
+      font-size: 0.84rem;
+      margin-top: 1.5rem;
+    }
+    .sub {
+      font-size: 0.8rem;
+      color: var(--ink-3);
+      margin: 1rem 0 0;
+      line-height: 1.55;
+    }
+    .two {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+      gap: 1.1rem;
+    }
+    .two .card {
+      padding: 1.6rem 1.7rem 1.45rem;
+    }
+    .honest {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
+      gap: 1.1rem;
+    }
+    .honest h3 {
+      margin-top: 0;
+      font-size: 1.05rem;
+    }
+    .honest p {
+      color: var(--ink-2);
+      margin: 0;
+      font-size: 0.92rem;
+    }
+  </style>
 </Base>

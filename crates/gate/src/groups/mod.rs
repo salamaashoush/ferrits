@@ -10,6 +10,7 @@ pub mod reproducible;
 pub mod runtime;
 pub mod sanitize;
 pub mod scripts;
+pub mod site;
 pub mod testrunner;
 pub mod tsc;
 pub mod tui;

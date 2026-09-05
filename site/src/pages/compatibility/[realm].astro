@@ -1,8 +1,8 @@
 ---
 import Base from '../../layouts/Base.astro';
 import Group from '../../components/Group.astro';
-import Verdict from '../../components/Verdict.astro';
-import { data, REALMS, VERDICTS, rows, tally, groupBy, pct, type Row } from '../../lib/ledger';
+import Bar from '../../components/Bar.astro';
+import { data, REALMS, VERDICTS, VERDICT_LABEL, rows, tally, groupBy, pct, type Row } from '../../lib/ledger';
 
 export function getStaticPaths() {
   return REALMS.map((r) => ({ params: { realm: r.id } }));
@@ -12,9 +12,18 @@ const realm = REALMS.find((r) => r.id === Astro.params.realm)!;
 const rs = rows(realm.id);
 const c = tally(rs);
 
-// The ECMAScript realm is arranged by edition, the language's syntax first and
-// then the library by proposal; everything else by module or global.
-type Section = { title: string; note?: string; groups: { title: string; rows: Row[]; note?: string }[] };
+const SHORT: Record<string, string> = {
+  built: 'built',
+  declared: 'declared',
+  undeclared: 'undeclared',
+  'no-type': 'no type',
+  'no-module': 'no module',
+  unclear: 'unclear',
+};
+
+// ECMAScript is arranged by edition, the syntax first and then the library by
+// proposal; every other realm by the module or global that owns the member.
+type Section = { title: string; note?: string; groups: { title: string; rows: Row[] }[] };
 const sections: Section[] = [];
 
 if (realm.id === 'ecmascript') {
@@ -27,85 +36,214 @@ if (realm.id === 'ecmascript') {
   });
   const members = rs.filter((r) => r.surface !== '(syntax)');
   const recent = members.filter((r) => r.edition);
-  const byProposal = groupBy(recent, (r) => `ES${r.edition}: ${r.proposal}`);
   sections.push({
     title: 'ES2026 and ES2027, by proposal',
     note: 'The proposals the two newest editions added, each listed whole. ES2027 is cumulative, so ES2026 is part of it.',
-    groups: [...byProposal.entries()].sort().map(([title, list]) => ({ title, rows: list })),
+    groups: [...groupBy(recent, (r) => `ES${r.edition}: ${r.proposal}`).entries()]
+      .sort()
+      .map(([title, list]) => ({ title, rows: list })),
   });
-  const older = members.filter((r) => !r.edition);
-  const byIntrinsic = groupBy(older, (r) => r.group);
   sections.push({
     title: 'The standard library through ES2025, by intrinsic',
     note: 'Statics and prototype members together under the intrinsic that owns them.',
-    groups: [...byIntrinsic.entries()].sort().map(([title, list]) => ({ title, rows: list })),
+    groups: [...groupBy(members.filter((r) => !r.edition), (r) => r.group).entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([title, list]) => ({ title, rows: list })),
   });
 } else {
-  const byGroup = groupBy(rs, (r) => r.group);
-  const groups = [...byGroup.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([title, list]) => ({ title, rows: list }));
-  sections.push({ title: realm.id === 'node' ? 'By module' : realm.id === 'web' ? 'By global' : 'By module', groups });
+  sections.push({
+    title: realm.id === 'web' ? 'By global' : 'By module',
+    groups: [...groupBy(rs, (r) => r.group).entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([title, list]) => ({ title, rows: list })),
+  });
 }
+
+const allGroups = sections.flatMap((s) => s.groups);
+const jumpable = allGroups.length > 6;
 ---
-<Base title={`${realm.title} compatibility`} description={`${realm.title}: ${c.built} of ${c.total} members built, member by member, as the compiler answers.`}>
-  <p><a href="/compatibility/">Compatibility</a> / {realm.title}</p>
-  <h1>{realm.title}</h1>
-  <p class="lede">{realm.blurb}</p>
-  <p class="muted">
-    {c.built.toLocaleString()} of {c.total.toLocaleString()} built ({pct(c.built, c.total)}).
-    Compiler {data.compiler.version}, surface from {data.engines.join(' and ')}.
-  </p>
-  <div class="legend">
-    {VERDICTS.map((v) => <span><Verdict v={v} /> {c[v].toLocaleString()}</span>)}
+
+<Base
+  title={`${realm.title} compatibility`}
+  description={`${realm.title}: ${c.built} of ${c.total} members built, member by member, as the compiler answers for each.`}
+  wide
+  flush
+>
+  <section class="compat-head">
+    <div class="wrap-wide">
+      <p class="crumb"><a href="/compatibility/">Compatibility</a> / {realm.title}</p>
+      <div class="ch-grid">
+        <div>
+          <h1>{realm.title}</h1>
+          <p class="lede">{realm.blurb}</p>
+        </div>
+        <div class="ch-score">
+          <div class="pcbig">{pct(c.built, c.total)}</div>
+          <div class="pcsub">
+            {c.built.toLocaleString()} of {c.total.toLocaleString()} built
+          </div>
+          <Bar c={c} lg />
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="toolbar">
+    <div class="wrap-wide toolbar-in">
+      <label class="search">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
+          ><circle cx="7" cy="7" r="4.5"></circle><path d="M10.5 10.5 14 14" stroke-linecap="round"></path></svg
+        >
+        <input type="search" placeholder={`Filter ${c.total.toLocaleString()} members`} aria-label="Filter members by name" data-filter />
+        <kbd>/</kbd>
+      </label>
+      <div class="chips" role="group" aria-label="Filter by verdict">
+        {
+          VERDICTS.filter((v) => c[v] > 0).map((v) => (
+            <button class="chip" type="button" data-v={v} aria-pressed="false" title={VERDICT_LABEL[v]}>
+              {SHORT[v]} <span class="cn">{c[v].toLocaleString()}</span>
+            </button>
+          ))
+        }
+      </div>
+      <span class="tool-count" data-count></span>
+      <button class="tool-btn" type="button" data-expand>Expand all</button>
+      <button class="tool-btn" type="button" data-collapse>Collapse all</button>
+    </div>
   </div>
 
-  <div class="controls" role="search">
-    <input type="search" placeholder="Filter by name" aria-label="Filter members by name" data-filter />
-    <select aria-label="Filter by verdict" data-verdict>
-      <option value="">every verdict</option>
-      <option value="not-built">not built</option>
-      {VERDICTS.map((v) => <option value={v}>{v}</option>)}
-    </select>
-    <span class="count" data-count></span>
-  </div>
+  <div class="wrap-wide compat-body">
+    {
+      jumpable && (
+        <nav class="jump" aria-label="Jump to a group">
+          {allGroups.map((g) => (
+            <a href={`#g-${g.title.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`}>{g.title}</a>
+          ))}
+        </nav>
+      )
+    }
 
-  {sections.map((s) => (
-    <section>
-      <h2>{s.title}</h2>
-      {s.note && <p class="muted">{s.note}</p>}
-      {s.groups.map((g) => <Group title={g.title} rows={g.rows} note={g.note} />)}
-    </section>
-  ))}
+    {
+      sections.map((s) => (
+        <section class="sec">
+          <h2>{s.title}</h2>
+          {s.note && <p class="note">{s.note}</p>}
+          {s.groups.map((g) => (
+            <Group title={g.title} rows={g.rows} />
+          ))}
+        </section>
+      ))
+    }
+
+    <p class="empty" hidden data-empty>Nothing matches that filter.</p>
+  </div>
 
   <script>
     const input = document.querySelector<HTMLInputElement>('[data-filter]')!;
-    const select = document.querySelector<HTMLSelectElement>('[data-verdict]')!;
+    const chips = [...document.querySelectorAll<HTMLButtonElement>('.chip')];
     const count = document.querySelector<HTMLElement>('[data-count]')!;
+    const empty = document.querySelector<HTMLElement>('[data-empty]')!;
     const groups = [...document.querySelectorAll<HTMLDetailsElement>('.group')];
+    const sections = [...document.querySelectorAll<HTMLElement>('.sec')];
+    const jump = document.querySelector<HTMLElement>('.jump');
     const total = document.querySelectorAll('.rows tr[data-v]').length;
+
+    const active = () => new Set(chips.filter((ch) => ch.getAttribute('aria-pressed') === 'true').map((ch) => ch.dataset.v!));
 
     function apply() {
       const q = input.value.trim().toLowerCase();
-      const v = select.value;
+      const want = active();
+      const filtering = q.length > 0 || want.size > 0;
       let shown = 0;
       for (const g of groups) {
         let visible = 0;
+        const groupMatches = !q || (g.dataset.group ?? '').toLowerCase().includes(q);
         for (const tr of g.querySelectorAll<HTMLTableRowElement>('tr[data-v]')) {
-          const okName = !q || (tr.dataset.name ?? '').includes(q) || (g.dataset.group ?? '').toLowerCase().includes(q);
-          const okV = !v || (v === 'not-built' ? tr.dataset.v !== 'built' : tr.dataset.v === v);
+          const okName = !q || groupMatches || (tr.dataset.name ?? '').includes(q);
+          const okV = want.size === 0 || want.has(tr.dataset.v ?? '');
           const ok = okName && okV;
           tr.hidden = !ok;
           if (ok) visible++;
         }
         g.hidden = visible === 0;
-        if ((q || v) && visible > 0) g.open = true;
+        // A filter that hits one member should not make the reader open the
+        // group to see it; an unfiltered page stays closed so the index is
+        // readable at a glance.
+        if (filtering) g.open = visible > 0;
         shown += visible;
       }
-      count.textContent = q || v ? `${shown.toLocaleString()} of ${total.toLocaleString()} members` : `${total.toLocaleString()} members`;
+      for (const s of sections) s.hidden = ![...s.querySelectorAll('.group')].some((g) => !(g as HTMLElement).hidden);
+      if (jump) jump.hidden = filtering;
+      empty.hidden = shown > 0;
+      count.textContent = filtering
+        ? `${shown.toLocaleString()} of ${total.toLocaleString()}`
+        : `${total.toLocaleString()} members`;
     }
+
     input.addEventListener('input', apply);
-    select.addEventListener('change', apply);
+    for (const ch of chips) {
+      ch.addEventListener('click', () => {
+        ch.setAttribute('aria-pressed', ch.getAttribute('aria-pressed') === 'true' ? 'false' : 'true');
+        apply();
+      });
+    }
+    document.querySelector('[data-expand]')?.addEventListener('click', () => {
+      for (const g of groups) if (!g.hidden) g.open = true;
+    });
+    document.querySelector('[data-collapse]')?.addEventListener('click', () => {
+      for (const g of groups) g.open = false;
+    });
+    // `/` is where a reader's hand already is on a page that is a filter.
+    addEventListener('keydown', (e) => {
+      if (e.key === '/' && document.activeElement !== input) {
+        e.preventDefault();
+        input.focus();
+      }
+      if (e.key === 'Escape' && document.activeElement === input) {
+        input.value = '';
+        apply();
+      }
+    });
     apply();
   </script>
+
+  <style>
+    .ch-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 20rem);
+      gap: 2rem;
+      align-items: end;
+    }
+    @media (max-width: 820px) {
+      .ch-grid {
+        grid-template-columns: 1fr;
+        gap: 1.25rem;
+      }
+    }
+    .ch-grid h1 {
+      font-size: clamp(2rem, 1.4rem + 2.4vw, 3rem);
+      margin-bottom: 0.6rem;
+    }
+    .ch-grid .lede {
+      margin: 0;
+      max-width: 34rem;
+    }
+    .pcbig {
+      font-size: 2.6rem;
+      font-weight: 750;
+      letter-spacing: -0.04em;
+      line-height: 1;
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+    }
+    .pcsub {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--ink-3);
+      margin: 0.4rem 0 0.7rem;
+    }
+    .compat-body {
+      padding-block: 1.5rem 2rem;
+    }
+  </style>
 </Base>
