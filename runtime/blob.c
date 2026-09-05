@@ -22,6 +22,7 @@
 #include "stream.h"
 #include "text.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -33,12 +34,21 @@ typedef struct BlobPart {
 struct TsBlob {
   int32_t rc;
   int32_t kind;
+  // Whether this is a `File`, which is a blob with a name and a modification
+  // time and nothing else. One object rather than two, because everything a
+  // program does with the bytes is the same: the surface differs by two
+  // members and the two types differ so that `blob.name` is not a thing.
+  int32_t is_file;
   BlobPart *parts;
   int64_t nparts;
   int64_t size;
   // Normalised at construction and never after: lower-cased where every byte
   // is one the standard allows in a type, and empty where any is not.
   TsString *type;
+  // A file's, and null for a blob. The time is node's `Date.now()` at
+  // construction where the call left it out, which is what the standard says.
+  TsString *name;
+  double last_modified;
 };
 
 void ts_blob_dup(void *p) {
@@ -54,6 +64,7 @@ void ts_blob_drop(void *p) {
   for (int64_t i = 0; i < b->nparts; i++) free(b->parts[i].data);
   free(b->parts);
   ts_str_drop(b->type);
+  ts_str_drop(b->name);
   ts_free(b, (int64_t)sizeof(TsBlob));
 }
 
@@ -116,6 +127,12 @@ static void blob_add(TsBlob *b, const char *p, int64_t n) {
 TsBlob *tsi_blob_copy(const TsBlob *b) {
   TsBlob *d = blob_alloc(b->nparts, b->type);
   for (int64_t i = 0; i < b->nparts; i++) blob_add(d, b->parts[i].data, b->parts[i].len);
+  d->is_file = b->is_file;
+  d->last_modified = b->last_modified;
+  if (b->name) {
+    ts_str_dup(b->name);
+    d->name = b->name;
+  }
   return d;
 }
 
@@ -292,3 +309,50 @@ void *ts_blob_stream(TsBlob *b) {
   tsi_stream_close(s);
   return s;
 }
+
+// ------------------------------------------------------------------ File
+//
+// A `File` is a blob with a name and a modification time, which is the whole
+// of the difference: the bytes, the type, the readers and the slice are the
+// blob's. So it is the same object with two fields filled in and a flag, and
+// the two are separate *types* only so that `blob.name` is not a thing a
+// program can write.
+
+// The name and the time put on a blob the three constructors above just made,
+// which is what turns it into a file. `when` is NaN where the call left it
+// out, and the standard says that is the moment of construction.
+int64_t ts_now_ms(void);
+
+static TsBlob *as_file(TsBlob *b, TsString *name, double when) {
+  b->is_file = 1;
+  if (name) {
+    ts_str_dup(name);
+    b->name = name;
+  } else {
+    b->name = ts_str_new_lit("");
+  }
+  b->last_modified = isnan(when) ? (double)ts_now_ms() : when;
+  return b;
+}
+
+TsBlob *ts_file_from_strings(TsArray *parts, TsString *type, TsString *name, double when) {
+  return as_file(ts_blob_from_strings(parts, type), name, when);
+}
+
+TsBlob *ts_file_from_bytes(TsArray *parts, TsString *type, TsString *name, double when) {
+  return as_file(ts_blob_from_bytes(parts, type), name, when);
+}
+
+TsBlob *ts_file_from_blobs(TsArray *parts, TsString *type, TsString *name, double when) {
+  return as_file(ts_blob_from_blobs(parts, type), name, when);
+}
+
+TsString *ts_file_name(TsBlob *b) {
+  if (b && b->name) {
+    ts_str_dup(b->name);
+    return b->name;
+  }
+  return ts_str_new_lit("");
+}
+
+double ts_file_last_modified(TsBlob *b) { return b ? b->last_modified : 0; }

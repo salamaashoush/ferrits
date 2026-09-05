@@ -97,6 +97,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_subtle_unwrap_kw", "ptr",
        &["double", "ptr", "ptr", "ptr", "ptr", "ptr", "ptr", "i32", "ptr", "i32"],
        Flag::NONE),
+    // A second key over the same material, which is what a structured clone of
+    // one is. Here rather than in `clone.c` because a `TsCryptoKey` is
+    // `runtime/subtle.c`'s and opaque everywhere else.
+    rt("ts_clone_cryptokey", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_dup", "void", &["ptr"], Flag::NOUNWIND),
     // node's own key API over the same `TsCryptoKey`. One generator per family
     // rather than one taking the name, so the algorithm is chosen at the call

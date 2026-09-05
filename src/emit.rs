@@ -3668,9 +3668,15 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_clone_regexp");
                 "@ts_clone_regexp".into()
             }
-            Ty::Blob => {
+            // A file is a blob with two more fields, and the copy carries
+            // them: one object, one walk.
+            Ty::Blob | Ty::File => {
                 self.rt_used("ts_clone_blob");
                 "@ts_clone_blob".into()
+            }
+            Ty::CryptoKey => {
+                self.rt_used("ts_clone_cryptokey");
+                "@ts_clone_cryptokey".into()
             }
             // The one class a message may hold. Node's clone drops the
             // prototype for this exactly as it does for a class of the

@@ -268,6 +268,8 @@ pub fn crossable_pointer(t: &Ty) -> bool {
             | Ty::RegExp
             | Ty::BigInt
             | Ty::Blob
+            | Ty::File
+            | Ty::CryptoKey
             | Ty::Class(_)
     )
 }
@@ -316,7 +318,12 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
         // A `Blob`'s bytes are copied. It is immutable, so sharing one would
         // be observationally the copy but for `===`, which for an object is
         // identity and which node answers false on.
-        Ty::Blob => Ok(()),
+        Ty::Blob | Ty::File => Ok(()),
+        // A `CryptoKey` copies its material, which node does too and which a
+        // non-extractable key takes as well: what `extractable` governs is
+        // `exportKey`, and a clone hands the material to another thread rather
+        // than to the program.
+        Ty::CryptoKey => Ok(()),
         Ty::Map(k, v) => {
             carriable(a, k, seen)?;
             carriable(a, v, seen)

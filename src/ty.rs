@@ -591,6 +591,16 @@ pub enum Ty {
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
     Blob,
+    /// `File`, which is a blob with a name and a modification time and nothing
+    /// else: the bytes, the media type, the readers and the slice are all the
+    /// blob's, and `runtime/blob.c` holds one object for both.
+    ///
+    /// A type of its own rather than a flag, so that `blob.name` is not a
+    /// thing a program can write. That it is *assignable* to a `Blob` is the
+    /// other half of the same fact, and `compatible` is where that is said:
+    /// a `File` is a `Blob` in the standard and everything that takes one
+    /// takes the other.
+    File,
     /// A WebSocket, RFC 6455, on either side of the connection. One type for
     /// both because what may be asked of them does not differ: the direction
     /// decides which frames are masked and nothing above the wire can see it.
@@ -1503,6 +1513,7 @@ impl Ty {
             | Ty::MessagePort(..)
             | Ty::MessageChannel(..)
             | Ty::Blob
+            | Ty::File
             | Ty::WebSocket
             | Ty::ServerSentEvents
             | Ty::EventSource
@@ -1713,6 +1724,7 @@ impl std::fmt::Display for Ty {
             Ty::ServerSentEvents => f.write_str("ServerSentEvents"),
             Ty::EventSource => f.write_str("EventSource"),
             Ty::Blob => f.write_str("Blob"),
+            Ty::File => f.write_str("File"),
             Ty::Timeout => f.write_str("Timeout"),
             Ty::Immediate => f.write_str("Immediate"),
             Ty::Worker(..) => f.write_str("Worker"),
@@ -2039,6 +2051,9 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::CustomEvent, Some("CustomEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::EventTarget, Some("EventTarget.prototype"), ("ts_target_dup", "ts_target_drop"), "@ts_elem_target"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
+    // The same object and the same pair: a file is a blob with two more
+    // fields, and what tells them apart is the surface.
+    b(Ty::File, Some("File.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     b(Ty::Timeout, Some("Timeout.prototype"), ("ts_timeout_dup", "ts_timeout_drop"), "@ts_elem_timeout"),
     b(
         Ty::Immediate,

@@ -224,7 +224,19 @@ impl<'a> Builder<'a> {
         let named = match &n.callee {
             Expression::Identifier(id) => {
                 let local = id.name.as_str();
-                Some(self.class_key(local).cloned().unwrap_or_else(|| local.to_string()))
+                match self.class_key(local) {
+                    Some(k) => Some(k.clone()),
+                    // `import { Blob as B }`, where the class is the name the
+                    // module exports and the binding is the program's own.
+                    // `new_target` resolves it the same way on the checker's
+                    // side, and the two have to agree.
+                    None => self
+                        .sym_of_ref(id)
+                        .and_then(|sym| self.a.ns_imports.get(&sym))
+                        .filter(|n| crate::api::module_with_class(n).is_some())
+                        .cloned()
+                        .or_else(|| Some(local.to_string())),
+                }
             }
             Expression::StaticMemberExpression(m) => match self.module_of(&m.object) {
                 Some(Dep::File(f)) => self.a.exports[f as usize]
@@ -475,6 +487,52 @@ impl<'a> Builder<'a> {
         // from the array's element type, which the checker settled: a runtime
         // that had to work it out would need the element's tag, and an array of
         // strings does not carry one.
+        // `new File(parts, name, { type, lastModified })`, which is the blob
+        // above with two more fields. The same three helpers by element type,
+        // and a NaN where the call left `lastModified` out: the standard says
+        // that is the moment of construction, and only the runtime knows it.
+        if cname == "File" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "`new File` needs its parts");
+            };
+            let (rv, ty, repr) = self.expr(e)?;
+            let parts = self.materialise(rv, ty.clone(), repr);
+            let helper = match ty.inner() {
+                Ty::Array(el) => match el.inner() {
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "ts_file_from_strings",
+                    Ty::TypedArray(_) => "ts_file_from_bytes",
+                    Ty::Blob | Ty::File => "ts_file_from_blobs",
+                    other => {
+                        return err(
+                            self.file,
+                            n.span,
+                            format!("`new File` cannot take an array of `{other}`"),
+                        )
+                    }
+                },
+                other => {
+                    return err(
+                        self.file,
+                        n.span,
+                        format!("`new File` takes an array of parts and this is a `{other}`"),
+                    )
+                }
+            };
+            let Some(ne) = n.arguments.get(1).and_then(|a| a.as_expression()) else {
+                return err(self.file, n.span, "`new File` needs a name");
+            };
+            let (nrv, nt, nr) = self.expr_as(ne, &Ty::Str, Repr::F64)?;
+            let name = self.materialise(nrv, nt, nr);
+            let opts = n.arguments.get(2).and_then(|a| a.as_expression());
+            let ty_opt = self.literal_string(opts, "type", n.span)?;
+            let when = match self.option_as(opts, "lastModified", &Ty::Num, Repr::F64, n.span)? {
+                Some(v) => v,
+                None => Operand::Const(Const::F64(f64::NAN.to_bits())),
+            };
+            let rv =
+                self.rt_call(helper, vec![parts, ty_opt, name, when], Ty::File, Repr::F64);
+            return Ok((rv, Ty::File, Repr::F64));
+        }
         if cname == "Blob" {
             let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
                 return err(self.file, n.span, "`new Blob` needs its parts");
@@ -485,7 +543,7 @@ impl<'a> Builder<'a> {
                 Ty::Array(el) => match el.inner() {
                     Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "ts_blob_from_strings",
                     Ty::TypedArray(_) => "ts_blob_from_bytes",
-                    Ty::Blob => "ts_blob_from_blobs",
+                    Ty::Blob | Ty::File => "ts_blob_from_blobs",
                     other => {
                         return err(
                             self.file,

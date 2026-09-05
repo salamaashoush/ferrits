@@ -2112,6 +2112,58 @@ impl<'a> Infer<'a> {
         // are all strings, all bytes or all blobs; node's own type allows the
         // three mixed in one array, and that is a union this compiler does not
         // have, so a mixed literal is refused where it is written.
+        // `new File(parts, name, { type, lastModified })`, which is a blob
+        // with two more things said about it. The parts are the blob's three
+        // element types, and the name is required where a blob's options are
+        // not: the standard puts it second and makes it mandatory.
+        if cname == "File" {
+            match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, None);
+                    let ok = match got.inner() {
+                        Ty::Array(el) => matches!(
+                            el.inner(),
+                            Ty::Str
+                                | Ty::StrLit(_)
+                                | Ty::StrSet(_)
+                                | Ty::TypedArray(_)
+                                | Ty::Blob
+                                | Ty::File
+                        ),
+                        _ => false,
+                    };
+                    if !ok {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`new File` takes an array of strings, of bytes or of \
+                                 blobs, and this is a `{}`",
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                }
+                None => self.err(n.span, "`new File` needs its parts"),
+            }
+            match n.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Str));
+                    self.check_assign(e.span(), &got, &Ty::Str);
+                }
+                None => self.err(n.span, "`new File` needs a name"),
+            }
+            if let Some(e) = n.arguments.get(2).and_then(|a| a.as_expression()) {
+                self.check_options(
+                    e,
+                    &[("type", Ty::Str), ("lastModified", Ty::Num)],
+                    "new File",
+                );
+            }
+            if n.arguments.len() > 3 {
+                self.err(n.span, "`new File` takes its parts, its name and its options");
+            }
+            return Ty::File;
+        }
         if cname == "Blob" {
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
@@ -2124,6 +2176,7 @@ impl<'a> Infer<'a> {
                                 | Ty::StrSet(_)
                                 | Ty::TypedArray(_)
                                 | Ty::Blob
+                                | Ty::File
                         ),
                         _ => false,
                     };
@@ -4313,6 +4366,44 @@ impl<'a> Infer<'a> {
                             return Ty::Num;
                         };
                         let t = self.tc_expr(e, None);
+                        // `Array.from(xs, f)`, whose answer is what *`f`*
+                        // answers rather than what the source holds. The
+                        // second argument used to be read by neither half of
+                        // this compiler, so the map was silently dropped:
+                        // `Array.from([5, 6], (v, i) => v * 100 + i)` came
+                        // back `5,6`.
+                        if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                            let value = match t.inner() {
+                                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => (**x).clone(),
+                                Ty::Str => Ty::Str,
+                                Ty::TypedArray(p) => p.elem_ty(),
+                                // The `{ length: n }` form has no values in
+                                // it: node hands the callback `undefined` and
+                                // the index, which is what makes the idiom a
+                                // range rather than a map.
+                                _ => Ty::Undef,
+                            };
+                            let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                                vec![value, Ty::Num],
+                                Ty::Never,
+                            )));
+                            let got = self.tc_expr(cb, Some(&want));
+                            let Ty::Fn(f) = got.inner() else {
+                                self.err(
+                                    cb.span(),
+                                    format!(
+                                        "`Array.from`'s second argument is the map, and this \
+                                         is a `{}`",
+                                        self.a.show(&got)
+                                    ),
+                                );
+                                return Ty::Error;
+                            };
+                            if f.params.len() > 2 {
+                                self.err(cb.span(), "`Array.from`'s map takes a value and an index");
+                            }
+                            return Ty::Array(Box::new(f.ret.clone()));
+                        }
                         return match t.inner() {
                             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => Ty::Array(x.clone()),
                             Ty::Str => Ty::Array(Box::new(Ty::Str)),

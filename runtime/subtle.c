@@ -22,6 +22,7 @@
 // the loop thread and may not touch a counted value, so every input is copied
 // into plain bytes before submission and every counted answer is built in
 // `done`.
+#include "clone.h"
 #include "rt.h"
 #include "async.h"
 #include "collections.h"
@@ -230,6 +231,50 @@ void ts_cryptokey_drop(void *p) {
 }
 
 TS_ELEM_OPS(ts_elem_cryptokey, void, ts_cryptokey_dup, ts_cryptokey_drop);
+
+// A second key over the same material, which is what a structured clone of one
+// is: node answers a distinct `CryptoKey` with the same algorithm, the same
+// usages and the same `extractable`, and a *non*-extractable key clones too.
+// That is not a hole in the flag: what `extractable` governs is `exportKey`,
+// and a clone hands the material to another thread rather than to the program.
+//
+// The bytes are copied and the `EVP_PKEY` is reference counted, because
+// OpenSSL has no deep copy for one and needs none: a key is never written
+// after it is made.
+static TsCryptoKey *cryptokey_copy(const TsCryptoKey *k) {
+  TsCryptoKey *d = ts_alloc((int64_t)sizeof(TsCryptoKey));
+  memcpy(d, k, sizeof *d);
+  d->rc = 1;
+  d->raw = NULL;
+  d->pkey = NULL;
+  if (k->raw && k->raw_len) {
+    d->raw = malloc(k->raw_len);
+    if (!d->raw) trap("out of memory copying a key");
+    memcpy(d->raw, k->raw, k->raw_len);
+  } else {
+    d->raw_len = 0;
+  }
+  if (k->pkey) {
+    EVP_PKEY_up_ref(k->pkey);
+    d->pkey = k->pkey;
+  }
+  return d;
+}
+
+// The same through the memo, which is what a `postMessage` and a
+// `structuredClone` reach. Here rather than in `clone.c` because a
+// `TsCryptoKey` is this file's and opaque everywhere else.
+void *ts_clone_cryptokey(void *p, void *memo) {
+  if (!p) return NULL;
+  void *hit = ts_clone_find(memo, p);
+  if (hit) {
+    ts_cryptokey_dup(hit);
+    return hit;
+  }
+  TsCryptoKey *d = cryptokey_copy(p);
+  ts_clone_add(memo, p, d);
+  return d;
+}
 
 static TsCryptoKey *key_alloc(int type, int alg) {
   TsCryptoKey *k = ts_alloc((int64_t)sizeof(TsCryptoKey));

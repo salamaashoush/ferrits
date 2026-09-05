@@ -1505,6 +1505,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::ServerSentEvents
         | Ty::EventSource
         | Ty::Blob
+        | Ty::File
         | Ty::Timeout
         | Ty::Immediate
         | Ty::Worker(..)

@@ -592,7 +592,21 @@ impl<'a> Infer<'a> {
         match callee {
             Expression::Identifier(id) => {
                 let local = id.name.as_str();
-                Some(self.class_key(local).cloned().unwrap_or_else(|| local.to_string()))
+                if let Some(k) = self.class_key(local) {
+                    return Some(k.clone());
+                }
+                // `import { Blob as B }`, where the class is the name the
+                // module exports and the binding is the program's own. Without
+                // this an aliased builtin class read as "unknown class `B`",
+                // which is a program `tsc` accepts.
+                if let Some(sym) = self.sym_of(id) {
+                    if let Some(exported) = self.a.ns_imports.get(&sym) {
+                        if crate::api::module_with_class(exported).is_some() {
+                            return Some(exported.clone());
+                        }
+                    }
+                }
+                Some(local.to_string())
             }
             Expression::StaticMemberExpression(m) => {
                 // `new Intl.NumberFormat(...)`, where the class is a surface
@@ -3617,6 +3631,10 @@ impl<'a> Infer<'a> {
                 "URLSearchParams" => return Ty::SearchParams,
                 "Headers" => return Ty::Headers,
                 "Blob" => return Ty::Blob,
+                // A blob with a name and a modification time, which is what
+                // `formData` hands back and what a program writing one out
+                // names in a parameter.
+                "File" => return Ty::File,
                 // The types this compiler grew for the network surface.
                 // A name that cannot be written in an annotation is a
                 // value a program cannot pass to a function of its own,

@@ -557,6 +557,7 @@ macro_rules! t {
     ($r:expr, ServerSentEvents) => { Ty::ServerSentEvents };
     ($r:expr, EventSource) => { Ty::EventSource };
     ($r:expr, Blob) => { Ty::Blob };
+    ($r:expr, File) => { Ty::File };
     ($r:expr, Timeout) => { Ty::Timeout };
     ($r:expr, Signal) => { Ty::Signal };
     ($r:expr, Immediate) => { Ty::Immediate };
@@ -847,6 +848,7 @@ mod assert;
 mod async_hooks;
 mod bigint;
 mod blob;
+mod file;
 pub mod buffer;
 mod bytes;
 mod child_process;
@@ -935,6 +937,7 @@ static TABLES: &[&[Member]] = &[
     async_hooks::MEMBERS,
     bigint::MEMBERS,
     blob::MEMBERS,
+    file::MEMBERS,
     buffer::MEMBERS,
     bytes::MEMBERS,
     child_process::MEMBERS,

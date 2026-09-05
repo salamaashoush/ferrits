@@ -20,4 +20,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_blob_array_buffer", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_blob_slice", "ptr", &["ptr", "double", "double", "ptr"], Flag::NOUNWIND),
     rt("ts_blob_stream", "ptr", &["ptr"], Flag::NOUNWIND),
+    // A `File`, which is a blob with a name and a modification time. The same
+    // three constructors with the two extra fields, and the two readers for
+    // them; everything else about one is the blob's above.
+    rt("ts_file_from_strings", "ptr", &["ptr", "ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_file_from_bytes", "ptr", &["ptr", "ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_file_from_blobs", "ptr", &["ptr", "ptr", "ptr", "double"], Flag::NOUNWIND),
+    rt("ts_file_name", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_file_last_modified", "double", &["ptr"], Flag::NOUNWIND),
 ];

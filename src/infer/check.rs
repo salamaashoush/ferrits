@@ -663,6 +663,11 @@ impl<'a> Infer<'a> {
             // exactly that value, so `resolve(undefined)` is what tsc accepts
             // beside `resolve()`, and only the second used to compile here.
             (Ty::Undef, Ty::Void) => true,
+            // A `File` is a `Blob` in the standard, and it is one here too:
+            // the same object with two more fields, so everything that takes a
+            // blob takes a file and needs no conversion to do it. Not the
+            // other way round, which is what keeps `blob.name` unwritable.
+            (Ty::File, Ty::Blob) => true,
             // A member of a union is a value of it. Nothing goes the other
             // way: which member a union holds is not known until it narrows.
             // Every property of the literal has to be a value the record

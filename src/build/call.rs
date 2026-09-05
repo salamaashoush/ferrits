@@ -742,6 +742,10 @@ impl<'a> Builder<'a> {
                             else {
                                 return err(self.file, m.span, "`Array.from` takes one argument");
                             };
+                            // The map, which node applies per element with the
+                            // index beside it. Read by neither half of this
+                            // compiler before, so it was silently dropped.
+                            let mapper = c.arguments.get(1).and_then(|a| a.as_expression());
                             // `Array.from({ length: n })`, whose argument is a
                             // length rather than something to read values out
                             // of. The object never exists at run time: only
@@ -788,6 +792,16 @@ impl<'a> Builder<'a> {
                                         );
                                     };
                                     let len = self.to_int(len);
+                                    if let Some(cb) = mapper {
+                                        // Nothing to read the values out of,
+                                        // so the callback is handed the
+                                        // `undefined` node hands it and the
+                                        // index, which is what makes this
+                                        // idiom a range.
+                                        return self.array_from_map(
+                                            None, len, cb, &ty, m.span,
+                                        );
+                                    }
                                     let rv = self.rt_call(
                                         "ts_array_new",
                                         vec![
@@ -803,6 +817,19 @@ impl<'a> Builder<'a> {
                             }
                             let (rv, at, ar) = self.expr(e)?;
                             let o = self.materialise(rv, at.clone(), ar);
+                            // The source array the map reads, which for a
+                            // mapped call is the *source's* element type and
+                            // not the answer's.
+                            let src_ty = match at.inner() {
+                                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => {
+                                    Ty::Array(Box::new((**x).clone()))
+                                }
+                                Ty::Str => Ty::Array(Box::new(Ty::Str)),
+                                Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
+                                _ => ty.clone(),
+                            };
+                            let built = if mapper.is_some() { &src_ty } else { &ty };
+                            let ty = built.clone();
                             let rv = match at.inner() {
                                 Ty::Str => self.rt_call("ts_str_chars", vec![o], ty.clone(), repr),
                                 Ty::Array(_) => RValue::Use(o),
@@ -855,6 +882,22 @@ impl<'a> Builder<'a> {
                                     )
                                 }
                             };
+                            if let Some(cb) = mapper {
+                                let src = self.into_temp(rv, ty.clone(), repr);
+                                let len = self.into_temp(
+                                    RValue::Len(src.clone()),
+                                    Ty::Num,
+                                    Repr::Int,
+                                );
+                                let out_ty = self.node_ty(c.node_id());
+                                return self.array_from_map(
+                                    Some((src, ty)),
+                                    len,
+                                    cb,
+                                    &out_ty,
+                                    m.span,
+                                );
+                            }
                             return Ok((rv, ty, repr));
                         }
                         // Any static the table names. `Object`, `Promise`,
@@ -1030,6 +1073,119 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
     }
 
+
+    /// `Array.from(x, f)`'s second half, which is the map node applies per
+    /// element with the index beside it.
+    ///
+    /// Written out here rather than by reaching `Array.prototype.map`, because
+    /// the `{ length: n }` form has no source to read at all: node hands the
+    /// callback `undefined` and the index, and that is what makes the idiom a
+    /// range rather than a map. `src` is `None` for exactly that case.
+    fn array_from_map(
+        &mut self,
+        src: Option<(Operand, Ty)>,
+        len: Operand,
+        cb: &'a Expression<'a>,
+        ty: &Ty,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Ty::Array(out_elem) = ty.inner().clone() else {
+            return err(self.file, span, "`Array.from` answers an array");
+        };
+        let out_elem = *out_elem;
+        let out_repr = self.elem_r(&out_elem);
+        let (size, _) = out_elem.layout(out_repr);
+        let (crv, ct, cr) = self.expr(cb)?;
+        let cb_ret = match ct.inner() {
+            Ty::Fn(f) => f.ret.clone(),
+            _ => out_elem.clone(),
+        };
+        let callback = self.materialise(crv, ct, cr);
+        // The whole length up front, because every slot is written: the map
+        // answers one element for one, so there is nothing to push.
+        let seed = self.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(size as i64)),
+                len.clone(),
+                Operand::Const(Const::AnyOps(out_elem.clone())),
+            ],
+            ty.clone(),
+            Repr::F64,
+        );
+        let out = self.materialise(seed, ty.clone(), Repr::F64);
+        let Some(out_l) = out.local() else {
+            return err(self.file, span, "`Array.from` needs its answer in a local");
+        };
+        let i = self.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(i),
+            RValue::Use(Operand::Const(Const::Int(0))),
+        ));
+        let head = self.fresh();
+        let body_b = self.fresh();
+        let end = self.fresh();
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), len),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: end });
+
+        self.start(body_b);
+        let value = match &src {
+            Some((arr, arr_ty)) => {
+                let Ty::Array(el) = arr_ty.inner().clone() else {
+                    return err(self.file, span, "`Array.from` reads from an array");
+                };
+                let el = *el;
+                let er = self.elem_r(&el);
+                let Some(base) = arr.local() else {
+                    return err(self.file, span, "`Array.from` needs its source in a local");
+                };
+                let item = self.into_temp(
+                    RValue::Load(Place::Index {
+                        base,
+                        index: Box::new(Operand::Copy(Place::Local(i))),
+                    }),
+                    el.clone(),
+                    er,
+                );
+                self.coerce(item, el, er, Repr::F64)
+            }
+            // What node passes for the length form, which is the whole reason
+            // a program writes `(_, i) => ...` there.
+            None => Operand::Const(Const::Undef),
+        };
+        let index = self.coerce(Operand::Copy(Place::Local(i)), Ty::Num, Repr::Int, Repr::F64);
+        let rv = self.indirect_call(
+            Callee::Closure(callback),
+            vec![value, index],
+            cb_ret.clone(),
+            Repr::F64,
+        );
+        let (conv, ct2, cr2) = self.convert(rv, cb_ret, Repr::F64, &out_elem, out_repr);
+        let v = self.materialise(conv, ct2, cr2);
+        self.emit(StmtKind::Assign(
+            Place::Index { base: out_l, index: Box::new(Operand::Copy(Place::Local(i))) },
+            RValue::Use(v),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Local(i),
+            RValue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::Local(i)),
+                Operand::Const(Const::Int(1)),
+            ),
+        ));
+        self.terminate(Term::Goto(head));
+
+        self.start(end);
+        Ok((RValue::Use(out), ty.clone(), Repr::F64))
+    }
 
     /// The conversion functions that are not attached to anything: String(x),
     /// Number(s), parseInt and friends.

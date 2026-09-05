@@ -30,4 +30,16 @@ int64_t tsi_blob_size(const TsBlob *b);
 // Borrowed, and the caller takes a reference if it keeps it.
 TsString *tsi_blob_type(const TsBlob *b);
 
+// `File`, which is a blob with a name and a modification time and nothing
+// else. The same object with two fields filled in, and a separate *type* in
+// the compiler only so that `blob.name` is not a thing a program can write.
+//
+// `when` is NaN where the call left `lastModified` out, and the standard says
+// that is the moment of construction.
+TsBlob *ts_file_from_strings(TsArray *parts, TsString *type, TsString *name, double when);
+TsBlob *ts_file_from_bytes(TsArray *parts, TsString *type, TsString *name, double when);
+TsBlob *ts_file_from_blobs(TsArray *parts, TsString *type, TsString *name, double when);
+TsString *ts_file_name(TsBlob *b);
+double ts_file_last_modified(TsBlob *b);
+
 #endif

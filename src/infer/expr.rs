@@ -1457,7 +1457,17 @@ impl<'a> Infer<'a> {
                         }
                         None => got,
                     };
-                    fields.push(Field { name, ty, repr: Repr::Int });
+                    // A name already there is *replaced* rather than added
+                    // again, which is what the standard says and what the
+                    // spread arm above already did: `{ ...o, b: 9 }` where `o`
+                    // has a `b` is one property, at the position the first
+                    // occurrence had and with the last value. Pushing gave the
+                    // layout two of them, so `Object.keys` answered `a,b,b`
+                    // and `JSON.stringify` wrote the key twice.
+                    match fields.iter_mut().find(|g| g.name == name) {
+                        Some(g) => g.ty = ty,
+                        None => fields.push(Field { name, ty, repr: Repr::Int }),
+                    }
                 }
                 let written: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
                 // Under a union hint the answer is the member layout, not the
