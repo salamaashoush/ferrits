@@ -56,6 +56,9 @@ void ts_bigint_drop(TsBigInt *b);
 // because the emitter has no arbitrary-precision arithmetic of its own and a
 // second implementation of one is what that would be.
 TsBigInt *ts_bigint_parse(TsString *s);
+// `BigInt("...")`, whose grammar is not a literal's: whitespace is trimmed,
+// nothing but whitespace is zero, and `_` is not a separator here.
+TsBigInt *ts_bigint_from_str(TsString *s);
 // The same parse behind a slot the emitter declares per literal, so the answer
 // is built once however many times the literal is evaluated.
 TsBigInt *ts_bigint_literal(TsBigInt **slot, TsString *digits);
@@ -72,6 +75,8 @@ TsBigInt *tsi_bigint_from_words(int32_t negative, int64_t nwords,
 void tsi_bigint_words(const TsBigInt *b, int32_t *negative, int64_t *nwords,
                       uint64_t *out);
 TsString *ts_bigint_to_str(TsBigInt *b);
+// The same in a radix a program named, which is `toString`'s argument.
+TsString *ts_bigint_to_radix(TsBigInt *b, double radix);
 TsString *ts_bigint_inspect(TsBigInt *b);
 double ts_bigint_to_f64(TsBigInt *b);
 // The low 64 bits, two's complement, which is what a `BigInt64Array` stores

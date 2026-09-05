@@ -8,12 +8,16 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The digits as the source wrote them, which is a `SyntaxError` when they
     // are not digits of the radix they claim.
     rt("ts_bigint_parse", "ptr", &["ptr"], Flag::NONE),
+    // `BigInt("...")`, whose grammar is not a literal's.
+    rt("ts_bigint_from_str", "ptr", &["ptr"], Flag::NONE),
     rt("ts_bigint_literal", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_bigint_from_i64", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_bigint_from_u64", "ptr", &["i64"], Flag::NOUNWIND),
     // `BigInt(x)` refuses a number that is not an integer.
     rt("ts_bigint_from_f64", "ptr", &["double"], Flag::NONE),
     rt("ts_bigint_to_str", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The radix form, which throws for one outside two to thirty-six.
+    rt("ts_bigint_to_radix", "ptr", &["ptr", "double"], Flag::NONE),
     // What `console.log` writes, which is the digits and an `n`. `String(10n)`
     // is `"10"`, so the two conversions are not the same one.
     rt("ts_bigint_inspect", "ptr", &["ptr"], Flag::NOUNWIND),

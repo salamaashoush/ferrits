@@ -129,16 +129,6 @@ static TsBigInt *mag_mul(const uint32_t *a, int32_t an, const uint32_t *b, int32
   return r;
 }
 
-// One bit left, in place, on a magnitude with room for the carry out.
-static void mag_shl1(uint32_t *m, int32_t n) {
-  uint32_t carry = 0;
-  for (int32_t i = 0; i < n; i++) {
-    uint32_t next = m[i] >> 31;
-    m[i] = m[i] << 1 | carry;
-    carry = next;
-  }
-}
-
 // The value where it fits a machine word, which is nearly every one a program
 // writes: two limbs is sixty-four bits.
 static int mag_u64(const uint32_t *m, int32_t n, uint64_t *out) {
@@ -158,14 +148,12 @@ static TsBigInt *from_u64_mag(uint64_t v) {
   return b;
 }
 
-// Shift and subtract, which is the general case and is only reached by a
-// division neither of the two above answers.
+// Division, in three shapes: both sides in a machine word, a divisor of one
+// limb, and the general case.
 //
-// Knuth's algorithm D is the faster one and is also the one whose corrections
-// are easy to get subtly wrong. This is O(bits) passes of an O(limbs)
-// subtract. What made that worth replacing for the common shapes is a
-// measurement: `benchmarks/micro/bigint64.ts` spent 118 of its 163
-// milliseconds inside this loop, dividing two-limb values by a one-limb one
+// The first two are worth having separately because they are nearly every
+// division a program does: `benchmarks/micro/bigint64.ts` spent 118 of its 163
+// milliseconds in the general path, dividing two-limb values by a one-limb one
 // three hundred times over per operation.
 static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn,
                        TsBigInt **quot, TsBigInt **rem) {
@@ -207,36 +195,92 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
     }
     return;
   }
-  TsBigInt *q = make(an);
-  memset(q->limbs, 0, (size_t)an * sizeof(uint32_t));
-  TsBigInt *r = make(an + 1);
-  memset(r->limbs, 0, (size_t)(an + 1) * sizeof(uint32_t));
-  for (int32_t bit = an * 32 - 1; bit >= 0; bit--) {
-    mag_shl1(r->limbs, an + 1);
-    r->limbs[0] |= a[bit / 32] >> (bit % 32) & 1u;
-    // The remainder never exceeds the divisor by more than a factor of two
-    // here, so one subtraction per bit is enough and there is no correction
-    // step to get wrong.
-    // The working remainder is a fixed-width buffer and carries leading
-    // zeros, which `mag_cmp` reads as length. Trimming to the significant
-    // limbs first is what makes the comparison the one it looks like.
-    int32_t rn = an + 1;
-    while (rn > 0 && r->limbs[rn - 1] == 0) rn--;
-    if (mag_cmp(r->limbs, rn, b, bn) >= 0) {
-      int64_t borrow = 0;
-      for (int32_t i = 0; i < an + 1; i++) {
-        int64_t v = (int64_t)r->limbs[i] - borrow - (i < bn ? (int64_t)b[i] : 0);
-        if (v < 0) {
-          v += (int64_t)1 << 32;
-          borrow = 1;
-        } else {
-          borrow = 0;
-        }
-        r->limbs[i] = (uint32_t)v;
-      }
-      q->limbs[bit / 32] |= 1u << (bit % 32);
+  // Knuth's algorithm D, base 2^32: one estimated digit and one
+  // multiply-and-subtract per limb of quotient, against the shift-and-subtract
+  // loop's one pass per *bit* of dividend. A `% 987654321987654321n` in a
+  // three hundred thousand turn loop was 111 milliseconds against node's 14,
+  // and a two-limb divisor is all it takes to be here.
+  //
+  // The divisor is normalised so its top limb has its high bit set, which is
+  // what makes the estimate wrong by at most two and the one correction step
+  // below enough. `bn` is at least two, the single-limb case having answered
+  // above, so `v[n - 2]` is a limb that exists.
+  int32_t n = bn;
+  int32_t m = an - bn;
+  int shift = 0;
+  for (uint32_t top = b[n - 1]; (top & 0x80000000u) == 0; top <<= 1) shift++;
+  uint32_t *u = tsi_xalloc_k((size_t)(an + 1) * sizeof(uint32_t), TS_K_MISC);
+  uint32_t *v = tsi_xalloc_k((size_t)n * sizeof(uint32_t), TS_K_MISC);
+  if (shift == 0) {
+    memcpy(u, a, (size_t)an * sizeof(uint32_t));
+    u[an] = 0;
+    memcpy(v, b, (size_t)n * sizeof(uint32_t));
+  } else {
+    u[an] = a[an - 1] >> (32 - shift);
+    for (int32_t i = an - 1; i > 0; i--) {
+      u[i] = (a[i] << shift) | (a[i - 1] >> (32 - shift));
     }
+    u[0] = a[0] << shift;
+    for (int32_t i = n - 1; i > 0; i--) {
+      v[i] = (b[i] << shift) | (b[i - 1] >> (32 - shift));
+    }
+    v[0] = b[0] << shift;
   }
+  TsBigInt *q = make(m + 1);
+  for (int32_t j = m; j >= 0; j--) {
+    uint64_t num = ((uint64_t)u[j + n] << 32) | u[j + n - 1];
+    uint64_t qhat = num / v[n - 1];
+    uint64_t rhat = num % v[n - 1];
+    // The estimate is at most two too large after normalisation, and this is
+    // what takes those two off. The first test is what keeps the product on
+    // the second from overflowing.
+    while (qhat > 0xffffffffull
+           || qhat * v[n - 2] > ((rhat << 32) | u[j + n - 2])) {
+      qhat--;
+      rhat += v[n - 1];
+      if (rhat > 0xffffffffull) break;
+    }
+    uint64_t carry = 0;
+    int64_t borrow = 0;
+    for (int32_t i = 0; i < n; i++) {
+      uint64_t p = qhat * v[i] + carry;
+      carry = p >> 32;
+      int64_t diff = (int64_t)u[i + j] - (int64_t)(uint32_t)p - borrow;
+      borrow = diff < 0;
+      if (diff < 0) diff += (int64_t)1 << 32;
+      u[i + j] = (uint32_t)diff;
+    }
+    int64_t diff = (int64_t)u[j + n] - (int64_t)carry - borrow;
+    int over = diff < 0;
+    if (over) diff += (int64_t)1 << 32;
+    u[j + n] = (uint32_t)diff;
+    if (over) {
+      // One too large after all, which is about two divisors in 2^32: put the
+      // divisor back and take one off the digit.
+      qhat--;
+      uint64_t c = 0;
+      for (int32_t i = 0; i < n; i++) {
+        uint64_t sum = (uint64_t)u[i + j] + v[i] + c;
+        u[i + j] = (uint32_t)sum;
+        c = sum >> 32;
+      }
+      u[j + n] = (uint32_t)((uint64_t)u[j + n] + c);
+    }
+    q->limbs[j] = (uint32_t)qhat;
+  }
+  TsBigInt *r = make(n);
+  if (shift == 0) {
+    memcpy(r->limbs, u, (size_t)n * sizeof(uint32_t));
+  } else {
+    for (int32_t i = 0; i < n - 1; i++) {
+      r->limbs[i] = (u[i] >> shift) | (u[i + 1] << (32 - shift));
+    }
+    r->limbs[n - 1] = u[n - 1] >> shift;
+  }
+  tsi_stat_release((size_t)(an + 1) * sizeof(uint32_t));
+  free(u);
+  tsi_stat_release((size_t)n * sizeof(uint32_t));
+  free(v);
   trim(q);
   trim(r);
   // The general path builds both because the algorithm needs both; only the
@@ -333,6 +377,75 @@ static TsBigInt *copy_of(TsBigInt *a) {
   return r;
 }
 
+// `acc = acc * radix + digit`, in place, on a value sized for the digits it
+// will hold. Shared by the two parsers below, which differ in their grammar
+// and not in their arithmetic.
+static void mul_add_small(TsBigInt *acc, uint32_t radix, uint32_t digit) {
+  uint64_t carry = digit;
+  for (int32_t k = 0; k < acc->nlimbs; k++) {
+    uint64_t x = (uint64_t)acc->limbs[k] * (uint64_t)radix + carry;
+    acc->limbs[k] = (uint32_t)x;
+    carry = x >> 32;
+  }
+  if (carry) acc->limbs[acc->nlimbs++] = (uint32_t)carry;
+}
+
+// node names the text it could not read, which is what a program printing the
+// message sees.
+[[noreturn]] static void tsi_bigint_bad(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  char buf[160];
+  int64_t n = s->len < 96 ? s->len : 96;
+  snprintf(buf, sizeof buf, "Cannot convert %.*s to a BigInt", (int)n, d);
+  tsi_throw_named("SyntaxError", buf);
+}
+
+// `BigInt("...")`, which is not the same grammar a literal is written in.
+//
+// A literal takes `_` separators and no surrounding space; this trims ASCII
+// whitespace, answers zero for nothing but space, takes a sign only in front
+// of decimal digits and takes `0x`, `0o` and `0b` only without one. Sharing
+// `ts_bigint_parse` would have made `BigInt("1_0")` ten where node throws.
+TsBigInt *ts_bigint_from_str(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  int64_t n = s->len;
+  int64_t i = 0;
+  while (i < n && (d[i] == ' ' || d[i] == '\t' || d[i] == '\n' || d[i] == '\r'
+                   || d[i] == '\f' || d[i] == '\v')) i++;
+  while (n > i && (d[n - 1] == ' ' || d[n - 1] == '\t' || d[n - 1] == '\n'
+                   || d[n - 1] == '\r' || d[n - 1] == '\f' || d[n - 1] == '\v')) n--;
+  if (i == n) return ts_bigint_from_i64(0);
+  int32_t sign = 1;
+  int radix = 10;
+  if (d[i] == '-' || d[i] == '+') {
+    sign = d[i] == '-' ? -1 : 1;
+    i++;
+  } else if (i + 1 < n && d[i] == '0') {
+    char c = d[i + 1];
+    if (c == 'x' || c == 'X') { radix = 16; i += 2; }
+    else if (c == 'o' || c == 'O') { radix = 8; i += 2; }
+    else if (c == 'b' || c == 'B') { radix = 2; i += 2; }
+  }
+  if (i >= n) tsi_bigint_bad(s);
+  TsBigInt *acc = make((int32_t)((n - i) / 8 + 2));
+  acc->nlimbs = 0;
+  for (; i < n; i++) {
+    unsigned char c = (unsigned char)d[i];
+    int v;
+    if (c >= '0' && c <= '9') v = c - '0';
+    else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+    else v = 99;
+    if (v >= radix) {
+      ts_bigint_drop(acc);
+      tsi_bigint_bad(s);
+    }
+    mul_add_small(acc, (uint32_t)radix, (uint32_t)v);
+  }
+  acc->sign = acc->nlimbs == 0 ? 0 : sign;
+  return acc;
+}
+
 TsBigInt *ts_bigint_parse(TsString *s) {
   const char *d = ts_str_flatten(s);
   int64_t n = s->len;
@@ -370,14 +483,7 @@ TsBigInt *ts_bigint_parse(TsString *s) {
       ts_bigint_drop(acc);
       tsi_throw_named("SyntaxError", "Cannot convert to a BigInt");
     }
-    // acc = acc * radix + v, in place.
-    uint64_t carry = (uint64_t)v;
-    for (int32_t k = 0; k < acc->nlimbs; k++) {
-      uint64_t x = (uint64_t)acc->limbs[k] * (uint64_t)radix + carry;
-      acc->limbs[k] = (uint32_t)x;
-      carry = x >> 32;
-    }
-    if (carry) acc->limbs[acc->nlimbs++] = (uint32_t)carry;
+    mul_add_small(acc, (uint32_t)radix, (uint32_t)v);
   }
   trim(acc);
   return from_mag(acc, sign);
@@ -546,6 +652,64 @@ TsString *ts_bigint_to_str(TsBigInt *b) {
   // pointer it holds. Handing over the middle of a larger block would free
   // the wrong address and the wrong size, which is a crash rather than a
   // leak.
+  int64_t len = (int64_t)(end - o) - 1;
+  char *out = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
+  memcpy(out, o, (size_t)len);
+  out[len] = 0;
+  tsi_bump_free(buf, (size_t)cap);
+  return tsi_str_known(out, len, len);
+}
+
+// The same value in a radix a program named, which is `toString`'s argument.
+//
+// Ten goes to the pass above, which divides by a billion and writes nine
+// digits a turn; every other radix divides by the largest power of it that
+// fits a `uint32_t` and writes that many. So the loop is one division per limb
+// per group in both, and the only thing the radix decides is how big a group
+// is.
+TsString *ts_bigint_to_radix(TsBigInt *b, double radix) {
+  int r = (int)radix;
+  if (radix != (double)r || r < 2 || r > 36) {
+    tsi_throw_named("RangeError", "toString() radix argument must be between 2 and 36");
+  }
+  if (r == 10) return ts_bigint_to_str(b);
+  if (b->sign == 0) return ts_str_new_lit("0");
+  // The largest power of the radix below 2^32, and how many digits it is.
+  uint32_t group = 1;
+  int per = 0;
+  while ((uint64_t)group * (uint64_t)r < 4294967296u) {
+    group *= (uint32_t)r;
+    per++;
+  }
+  int32_t n = b->nlimbs;
+  uint32_t *work = tsi_xalloc_k((size_t)n * sizeof(uint32_t), TS_K_MISC);
+  memcpy(work, b->limbs, (size_t)n * sizeof(uint32_t));
+  // Base two is the widest: 32 characters a limb, plus the sign and the
+  // terminator.
+  int64_t cap = (int64_t)b->nlimbs * 32 + 3;
+  char *buf = tsi_bump_k((size_t)cap, TS_K_STR_DATA);
+  char *end = buf + cap;
+  char *o = end;
+  *--o = 0;
+  while (n > 0) {
+    uint64_t rem = 0;
+    for (int32_t i = n - 1; i >= 0; i--) {
+      uint64_t cur = rem << 32 | work[i];
+      work[i] = (uint32_t)(cur / group);
+      rem = cur % group;
+    }
+    while (n > 0 && work[n - 1] == 0) n--;
+    for (int k = 0; k < per; k++) {
+      if (n == 0 && rem == 0 && k > 0) break;
+      uint64_t digit = rem % (uint64_t)r;
+      *--o = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+      rem /= (uint64_t)r;
+    }
+  }
+  while (*o == '0' && o[1] != 0) o++;
+  if (b->sign < 0) *--o = '-';
+  tsi_stat_release((size_t)b->nlimbs * sizeof(uint32_t));
+  free(work);
   int64_t len = (int64_t)(end - o) - 1;
   char *out = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
   memcpy(out, o, (size_t)len);
