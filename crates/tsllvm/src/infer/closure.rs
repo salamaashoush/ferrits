@@ -302,8 +302,8 @@ impl<'a> Infer<'a> {
         // parameters on a `function` had always worked. This is `param_types`'
         // rest arm, said for a lambda.
         if let Some(rest) = &params.rest {
-            if ptys.len() != crate::infer::decl::required_args(params) {
-                self.err(params.span, "a rest parameter cannot follow an optional one");
+            if params.items.iter().any(|p| p.initializer.is_some()) {
+                self.err(params.span, crate::infer::decl::REST_AFTER_DEFAULT);
             }
             let t = match &rest.type_annotation {
                 Some(a) => self.resolve(&a.type_annotation),

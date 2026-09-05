@@ -389,14 +389,14 @@ impl<'a> Builder<'a> {
             self.bind_param(&rest.rest.argument, ty, repr);
         }
 
-        self.reserve_argc(sig.min_args, sig.params.len());
+        self.reserve_argc(sig.min_args, sig.params.len(), sig.rest);
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
         self.create_param_cells();
         self.flush_param_cells();
         self.unpack_params()?;
-        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
+        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args, sig.rest)?;
         self.scoped(&fbody.statements)?;
         if sig.ret == Ty::Void {
             self.terminate(Term::Return(None));
@@ -764,7 +764,7 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
-        self.reserve_argc(info.ctor_min, info.ctor.as_ref().map_or(0, Vec::len));
+        self.reserve_argc(info.ctor_min, info.ctor.as_ref().map_or(0, Vec::len), false);
         // A constructor's parameters can be captured too, and the cells they
         // need are owed here rather than left for whichever body is built
         // next.
@@ -773,7 +773,7 @@ impl<'a> Builder<'a> {
         self.unpack_params()?;
         if let Some((m, _)) = declared {
             let params = info.ctor.clone().unwrap_or_default();
-            self.bind_defaults(&m.value.params, &params, &info.ctor_repr, info.ctor_min)?;
+            self.bind_defaults(&m.value.params, &params, &info.ctor_repr, info.ctor_min, false)?;
         }
         // `super(...)` comes first, so the base has built its half of the
         // object before a field initialiser can read it.
@@ -950,14 +950,14 @@ impl<'a> Builder<'a> {
             self.bind_param(&rest.rest.argument, ty, repr);
         }
 
-        self.reserve_argc(sig.min_args, sig.params.len());
+        self.reserve_argc(sig.min_args, sig.params.len(), sig.rest);
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
         self.create_param_cells();
         self.flush_param_cells();
         self.unpack_params()?;
-        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
+        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args, sig.rest)?;
         self.scoped(&fbody.statements)?;
         if out && optional {
             let no = self.into_temp(
@@ -998,9 +998,17 @@ impl<'a> Builder<'a> {
     /// It is allocated here, with the declared parameters, because the emitter
     /// reads parameters positionally and `bind_defaults` runs after the body
     /// may have taken locals of its own.
-    fn reserve_argc(&mut self, min_args: usize, total: usize) {
+    /// The count of arguments that actually arrived, where the body needs one.
+    ///
+    /// `rest` says the call packed everything past the fixed parameters into
+    /// an array and appended no count, so there is none to read: a signature
+    /// with a rest may carry no default, and an optional beside one is padded
+    /// with `undefined` at the call, which is a value the slot holds. Reserving
+    /// it anyway declared a parameter no caller passes, and what the body read
+    /// for it was whatever the register held.
+    fn reserve_argc(&mut self, min_args: usize, total: usize, rest: bool) {
         self.argc = None;
-        if min_args >= total {
+        if rest || min_args >= total {
             return;
         }
         let l = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
@@ -1014,8 +1022,9 @@ impl<'a> Builder<'a> {
         tys: &[Ty],
         reprs: &[Repr],
         min_args: usize,
+        rest: bool,
     ) -> R<()> {
-        if min_args >= tys.len() {
+        if rest || min_args >= tys.len() {
             return Ok(());
         }
         // Reserved with the declared parameters rather than here: the emitter
@@ -1157,7 +1166,7 @@ impl<'a> Builder<'a> {
             self.bind_param(&rest.rest.argument, ty, repr);
         }
 
-        self.reserve_argc(sig.min_args, sig.params.len());
+        self.reserve_argc(sig.min_args, sig.params.len(), sig.rest);
 
         let entry = self.fresh();
         self.reachable.clear();
@@ -1165,7 +1174,7 @@ impl<'a> Builder<'a> {
         self.create_param_cells();
         self.flush_param_cells();
         self.unpack_params()?;
-        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args)?;
+        self.bind_defaults(params, &sig.params, &sig.param_repr, sig.min_args, sig.rest)?;
         // A concise arrow answers with its expression, so what would be the
         // fall-off-the-end question below is a `return` here.
         if let LamBody::Expr(e) = fbody {

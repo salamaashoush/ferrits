@@ -1442,6 +1442,28 @@ impl<'a> Infer<'a> {
             if d.extends.is_empty() {
                 continue;
             }
+            // An interface with nothing of its own and one base that is not a
+            // layout is a name for that base, which is how a library gives one
+            // to an array or a record: `interface JsonArray extends
+            // ReadonlyArray<Json> {}` has no member for a layout to hold, so
+            // there is nothing to reconcile and the answer is the base. Two
+            // bases is an intersection and stays the refusal it was, a record
+            // and an array having no one representation.
+            if d.body.body.is_empty() && d.extends.len() == 1 {
+                let h = &d.extends[0];
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(name));
+                let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
+                self.ns_scope = outer;
+                self.quiet = quiet;
+                if !matches!(
+                    built.inner(),
+                    Ty::Shape(_) | Ty::Iface(_) | Ty::Error | Ty::Void
+                ) {
+                    self.iface_alias[file].insert(name.to_string(), built);
+                    continue;
+                }
+            }
             bases.push((idx, d.extends.iter().collect::<Vec<_>>(), d.span));
             named.push(name.to_string());
         }
@@ -1449,7 +1471,9 @@ impl<'a> Infer<'a> {
             let mut seen = vec![*idx];
             let clauses = clauses.clone();
             self.defer_to(name);
+            let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(name));
             self.inherit(*idx, &clauses, *span, file, &bases, &mut seen);
+            self.ns_scope = outer;
         }
         self.defer_done();
     }
@@ -1606,7 +1630,9 @@ impl<'a> Infer<'a> {
         let (from, body) = *self.aliases[file].get(name)?;
         let save = self.file;
         self.file = from;
+        let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(name));
         let t = self.resolve(body);
+        self.ns_scope = outer;
         self.file = save;
         match *t.inner() {
             Ty::Shape(i) => Some(i),
@@ -3805,6 +3831,7 @@ impl<'a> Infer<'a> {
             || self.a.enum_scope[file].contains_key(name)
             || self.call_ifaces[file].contains_key(name)
             || self.shape_by_name[file].contains_key(name)
+            || self.iface_alias[file].contains_key(name)
             || self.generic_classes[file].contains_key(name)
             || self.aliases[file].contains_key(name)
             || self.class_key_in(name, home).is_some()
@@ -3888,6 +3915,9 @@ impl<'a> Infer<'a> {
             if let Some(f) = self.call_ifaces[file].get(&n).cloned() {
                 return Ty::Fn(Box::new(f));
             }
+            if let Some(t) = self.iface_alias[file].get(&n).cloned() {
+                return t;
+            }
             if let Some(i) = self.shape_by_name[file].get(&n) {
                 return self.a.shape_ty(*i);
             }
@@ -3947,7 +3977,15 @@ impl<'a> Infer<'a> {
                 let save = self.file;
                 let cells = self.cells;
                 self.file = from;
+                // An alias inside a namespace names that namespace's members
+                // unqualified, which is what its own scope means. `type Check
+                // = (input: CheckInput) => ...` inside `namespace JsonSchema`
+                // is the shape, and the body is resolved here rather than
+                // where it was written, so the scope has to be set from the
+                // name it is filed under.
+                let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(&n));
                 let t = self.resolve(body);
+                self.ns_scope = outer;
                 self.file = save;
                 self.expanding.remove(&(from, n.clone()));
                 if !self.recursed.remove(&(from, n.clone())) {
@@ -4362,6 +4400,16 @@ impl<'a> Infer<'a> {
             if let Some(why) = refused {
                 self.err(span, why);
                 return Ty::Error;
+            }
+            // The namespace this body belongs to, whose own members a bare
+            // name reaches before anything outside it does. That is ordinary
+            // lexical scope, and it is what `ns_bare` cannot say for a name
+            // two namespaces both declare.
+            if let Some(prefix) = self.ns_scope.clone() {
+                let scoped = format!("{prefix}{n}");
+                if scoped != n && self.knows_type(&scoped, home) {
+                    return self.type_ref(span, targs, &scoped, home);
+                }
             }
             // A namespace member written the way its own namespace writes it,
             // which is unqualified. `ns_bare` carries the rewrite and holds
@@ -5464,11 +5512,19 @@ impl<'a> Infer<'a> {
             })
             .collect();
         if let Some(rest) = &params.rest {
-            // A rest parameter is filled at the call site, so a default among
-            // the fixed ones would leave two variable-length things to agree
-            // about how many arguments arrived.
-            if out.len() != required_args(params) {
-                self.err(params.span, "a rest parameter cannot follow an optional one");
+            // A default among the fixed ones is what cannot be there: the
+            // callee decides whether to run it from the count the call
+            // appends, and a rest has no count, the arguments past the fixed
+            // ones having been packed into an array already. A parameter
+            // written `?` needs no count, its absence being a value the slot
+            // holds, so the call pads it with `undefined` and the body reads
+            // it the way it reads every other optional. `console.timeLog` is
+            // node's own signature for exactly that shape.
+            if params.items.iter().any(|p| p.initializer.is_some()) {
+                self.err(
+                    params.span,
+                    REST_AFTER_DEFAULT,
+                );
             }
             let t = match &rest.type_annotation {
                 Some(a) => self.resolve(&a.type_annotation),
@@ -7581,6 +7637,18 @@ fn tag_literal(t: &Ty) -> Option<String> {
     }
 }
 
+/// Why a rest parameter and a default cannot be in one signature.
+///
+/// The body decides whether to run a default from the count the call appends,
+/// and a call that packs a rest appends none: everything past the fixed
+/// parameters is already an array. A parameter written `?` needs no count, its
+/// absence being a value the slot holds, so the call pads it with `undefined`
+/// and the body reads it the way it reads every other optional.
+pub(super) const REST_AFTER_DEFAULT: &str =
+    "a rest parameter cannot follow one with a default: the body decides \
+     whether to run a default from the count the call appends, and a call \
+     packing a rest appends none. Write the parameter `?` and read the absence";
+
 pub(super) fn required_args(params: &FormalParameters<'_>) -> usize {
     params
         .items
@@ -8033,6 +8101,12 @@ impl Infer<'_> {
             }
         }
     }
+}
+
+/// The namespace a flat declaration name belongs to, as its prefix.
+fn ns_prefix(name: &str) -> Option<String> {
+    let (outer, _) = name.rsplit_once('.')?;
+    Some(format!("{outer}."))
 }
 
 /// A qualified type name as one dotted string, or nothing where a part of it

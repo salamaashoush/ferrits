@@ -151,6 +151,18 @@ impl<'a> Builder<'a> {
         if !sig.rest {
             return Ok(out);
         }
+        // A fixed parameter the call left off, which only a rest signature
+        // reaches: `pad_and_count` is what fills one in everywhere else and it
+        // declines a rest, there being no count to append. An optional needs
+        // none, its absence being a value the slot holds, so the padding alone
+        // is the whole of it. Without this `timeLog()` passed the rest array
+        // where `label` goes and the body read an array as a string.
+        while out.len() < fixed {
+            let i = out.len();
+            let want = sig.params[i].clone();
+            let wr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            out.push(zero_of(&want, wr));
+        }
         // A rest whose type is a tuple has a fixed length, so the arguments
         // are packed into one rather than appended to an array. It is the
         // same value a literal `[1, "s"]` builds, so the callee binds an

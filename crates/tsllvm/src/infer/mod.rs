@@ -1798,6 +1798,26 @@ pub struct Infer<'a> {
     /// member of the same name put nothing here, so the reference is refused
     /// rather than answered with whichever was seen first.
     ns_bare: Vec<HashMap<String, String>>,
+    /// The namespace whose body is being resolved, as the prefix its members
+    /// carry.
+    ///
+    /// `ns_bare` is the rewrite for a bare name exactly one namespace
+    /// declares. Two that declare it put nothing there, and `namespace
+    /// DateTime` and `namespace TimeZone` each declaring a `Proto` is what
+    /// that costs: `interface Offset extends Proto` inside one of them named
+    /// its own and was refused. A member's own namespace wins, which is what
+    /// this says and what makes the rewrite unnecessary for it.
+    ns_scope: Option<String>,
+    /// An interface whose whole content is one `extends` naming a type that is
+    /// not a layout, and the type it therefore is.
+    ///
+    /// `interface JsonArray extends ReadonlyArray<Json> {}` is an alias
+    /// written as an interface, which is how a library gives a name to an
+    /// array or a record it means to be one type: there are no members of its
+    /// own for a layout to hold, so there is nothing to reconcile and the
+    /// answer is the base. `call_ifaces` beside this is the same arrangement
+    /// for an interface whose whole content is a call signature.
+    iface_alias: Vec<HashMap<String, Ty>>,
     /// A type a global declaration script declares, and where.
     ///
     /// A `.d.ts` with no top-level `import` or `export` is a script rather
@@ -2200,6 +2220,8 @@ fn analyze_once<'a>(
         aliases: vec![HashMap::default(); n],
         type_ns: vec![HashMap::default(); n],
         ns_bare: vec![HashMap::default(); n],
+        ns_scope: None,
+        iface_alias: vec![HashMap::default(); n],
         global_types: HashMap::default(),
         generic_aliases: vec![HashMap::default(); n],
         generic_shapes: vec![HashMap::default(); n],

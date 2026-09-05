@@ -573,6 +573,24 @@ impl<'a> Builder<'a> {
             let v = self.into_temp(read, ty.clone(), repr);
             self.bind_pattern(&p.pattern, v, &ty, repr)?;
         }
+        // The rest is a field of its own on the parameter list rather than the
+        // last of `items`, so a loop over those alone never bound it. The
+        // frame already carries the slot, the spawner filling one per
+        // `sig.params`, so what was missing was only the name: an `async`
+        // function with a rest read it as "not supported yet in the MIR
+        // builder" against a binding nothing had made.
+        if let Some(rest) = &params.rest {
+            let i = params.items.len();
+            let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let read = RValue::Load(Place::Field {
+                base: fr,
+                index: (i + shift) as u32,
+                owner: FieldOwner::Frame(frame),
+            });
+            let v = self.into_temp(read, ty.clone(), repr);
+            self.bind_pattern(&rest.rest.argument, v, &ty, repr)?;
+        }
 
         self.scoped(&fbody.statements)?;
         self.terminate(Term::Return(None));
