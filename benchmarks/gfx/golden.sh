@@ -37,7 +37,7 @@ BIN=./target/release/tsllvm
 [ -x "$BIN" ] || BIN=./target/debug/tsllvm
 [ -x "$BIN" ] || { echo "gfx: no compiler built"; exit 1; }
 
-# What `lib/gfx/math.ts` rests on, checked before anything that needs a screen:
+# What `lib/@tsllvm/gfx/math.ts` rests on, checked before anything that needs a screen:
 # chaining `Vector2` and `Color` allocates nothing, because the escape analysis
 # puts every intermediate on the stack. That is the whole reason those are
 # ordinary classes rather than rows in `ty::BUILTINS`, and if it regresses the
@@ -59,7 +59,7 @@ if [ "$chain" != "$base" ]; then
 fi
 echo "ok    chaining Vector2 and Color allocates nothing ($base at module load, 0 in the loop)"
 
-# And the maths, which needs no screen either. `lib/gfx/math.ts` is a port of
+# And the maths, which needs no screen either. `lib/@tsllvm/gfx/math.ts` is a port of
 # raymath rather than a binding to it -- raymath is `static inline` in C, so
 # there is nothing to call -- and a port is what needs checking. A transposed
 # matrix still renders, just wrongly.

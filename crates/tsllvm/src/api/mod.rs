@@ -1078,7 +1078,7 @@ pub static MODULES: &[&str] = &[
     // rather than the destination: a different member and not a wrapper, which
     // `src/api/stream_promises.rs` says why.
     "stream/promises",
-    // The drains, which are `lib/consumers/index.ts` rather than a table.
+    // The drains, which are `lib/node/stream/consumers.ts` rather than a table.
     // Here as well as in `LIBRARIES` because this list is
     // `module.builtinModules` and node's carries it.
     "stream/consumers",
@@ -1120,7 +1120,7 @@ pub static MODULES: &[&str] = &[
     // packed colours, `Float64Array` windows and `i64` handles, which is all a
     // table can spell.
     //
-    // What a program imports is `tsllvm:gfx`, the TypeScript in `lib/gfx/`,
+    // What a program imports is `tsllvm:gfx`, the TypeScript in `lib/@tsllvm/gfx/`,
     // where a texture is a class with a `draw` method and a colour is a class
     // that does not allocate. `tsllvm:gfx/raylib` is the same surface under
     // raylib's own C names, one function per entry point, so a raylib example
@@ -1275,9 +1275,8 @@ pub fn module_with_class(name: &str) -> Option<&'static str> {
 /// against the wrong half of a namespace gets: `tsllvm:tui` is the terminal
 /// and `tsllvm:tui/widgets` is the widget layer, and every class is in the
 /// second.
-pub fn library_under(module: &str) -> Option<&'static str> {
-    let prefix = format!("{module}/");
-    LIBRARIES.iter().map(|(n, _)| *n).find(|n| n.starts_with(&prefix))
+pub fn library_under(module: &str) -> Option<String> {
+    libs::library_under(module)
 }
 
 fn all() -> impl Iterator<Item = &'static Member> {
@@ -1916,87 +1915,13 @@ pub const TSLLVM_NS: &str = "tsllvm:";
 /// is node's own and was read off `node -e` rather than out of a list.
 pub static PREFIX_ONLY: &[&str] = &["ffi", "sqlite", "test"];
 
-/// The surfaces that are TypeScript rather than a table, and where each one's
-/// source is in the tree the compiler unpacks.
-///
-/// The widget layer is compiled with the program that draws with it, which is
-/// the decision the whole of `tsllvm:tui` turns on: a widget tree is
-/// monomorphic classes with vtables over reference counting and no collector to
-/// pause a frame, and the alternative was a line of `src/api/tui.rs` per widget
-/// method. It ships inside this binary the way the runtime's C does, and for
-/// the same reason: a path into the tree the compiler was built from exists on
-/// no other machine.
-pub static LIBRARIES: &[(&str, &str)] = &[
-    // node's test runner, and the one entry here that is not this project's
-    // own name. It belongs with the widgets and not with the tables for the
-    // reason written above them: a suite is a tree of closures and a run is a
-    // walk over it, which is a data structure rather than a syscall, and as a
-    // table it would have been a line per method and a call boundary in the
-    // middle of every assertion.
-    //
-    // The specifier carries the prefix because node's does: `require("test")`
-    // is `MODULE_NOT_FOUND` there, so the bare name stays a program's own to
-    // use and this entry cannot shadow a `./test.ts`.
-    ("node:test", "lib/test/index.ts"),
-    // The promise half of the timers, under both spellings: node resolves
-    // `timers/promises` as well as `node:timers/promises`, unlike `test`, so
-    // the bare name cannot be left to a program's own file the way that one is.
-    ("node:timers/promises", "lib/timers/promises.ts"),
-    ("timers/promises", "lib/timers/promises.ts"),
-    // `node:stream/consumers`, under both spellings for the reason
-    // `timers/promises` carries both: node resolves the bare name as well.
-    // TypeScript rather than a table because a drain is a `for await` and a
-    // concatenation, which is a data structure and not a syscall.
-    ("node:stream/consumers", "lib/consumers/index.ts"),
-    ("stream/consumers", "lib/consumers/index.ts"),
-    ("tsllvm:tui/widgets", "lib/tui/widgets.ts"),
-    // Modal editing and the pane that draws it. A surface of its own rather
-    // than more of `widgets`, because a program that wants a form should not
-    // compile a mode machine into itself to get one.
-    ("tsllvm:tui/editor", "lib/tui/editor.ts"),
-    // raylib's whole surface, in TypeScript, over the six table surfaces
-    // above. `Vector2` and `Color` are classes here and neither allocates, so
-    // `a.add(b).scale(0.5)` costs what the scalars cost; that measurement is
-    // what decided against making raylib's 35 structs builtin types, each of
-    // which would have carried a dup/drop pair and so been a heap object.
-    // The surface a program is meant to write against: raylib's capability
-    // under TypeScript's own idioms, where a texture draws itself and a
-    // checkbox answers a boolean instead of writing through a pointer.
-    ("tsllvm:gfx", "lib/gfx/index.ts"),
-    // The same capability under raylib's own C names, one function per entry
-    // point, generated. This is what a raylib example ports onto.
-    ("tsllvm:gfx/raylib", "lib/gfx/raylib.ts"),
-    ("tsllvm:gfx/math", "lib/gfx/math.ts"),
-    ("tsllvm:gfx/loop", "lib/gfx/loop.ts"),
-    // raygui, as an immediate-mode UI a TypeScript program can actually write:
-    // `if (gui.button(r, "Save"))` rather than an `int *` out-parameter.
-    ("tsllvm:gfx/gui", "lib/gfx/gui.ts"),
-];
-
-/// The globals whose surface is a `lib/` module rather than a table, and where
-/// each one's source is.
-///
-/// `LIBRARIES` above is reached from an `import` specifier and nothing else.
-/// `Temporal` is a *global*, and it is ECMAScript's rather than this
-/// project's, so it gets no specifier at all: there is no `tsllvm:temporal` to
-/// import, because inventing one would claim a name of the standard's as a
-/// surface of ours and would be a second spelling for the thing node has one
-/// of. A file naming `Temporal` gets this module as a dependency it did not
-/// write, and the name resolves to that module's namespace: `Temporal.PlainDate`
-/// is the exported class, found by the same walk `import * as T` goes through.
-///
-/// It is not `ns_imports`, which maps a symbol to a surface *name*: there is
-/// no symbol here, the whole point being that the program bound nothing, and
-/// the answer is a file rather than a row in the table. A program that does
-/// bind the name shadows the global and gets its own binding, which is the
-/// rule every other global here follows.
-pub static GLOBAL_LIBRARIES: &[(&str, &str)] = &[("Temporal", "lib/temporal/index.ts")];
+pub mod libs;
 
 /// The members a global-backed library adds to a surface *this* table laid
 /// out, and the global each one belongs to.
 ///
 /// `Date.prototype.toTemporalInstant` answers a `Temporal.Instant`, which is
-/// an ordinary program class in `lib/temporal/`: it has no `ty::BUILTINS` row
+/// an ordinary program class in `lib/global/temporal/`: it has no `ty::BUILTINS` row
 /// and no `t!` arm, so no row here can spell its type. What can is TypeScript,
 /// and `src/infer/extend.rs` is already the mechanism for a member declared
 /// and defined there over a surface laid out here. So the library carries both
@@ -2031,18 +1956,13 @@ pub fn global_library_key(name: &str) -> String {
     format!("global:{name}")
 }
 
-/// Where a global-backed library's source is, where the name is one.
-pub fn global_library(name: &str) -> Option<&'static str> {
-    GLOBAL_LIBRARIES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
-}
-
 /// Every name in this namespace, for the error that follows one that is not.
-pub fn tsllvm_modules() -> Vec<&'static str> {
+pub fn tsllvm_modules() -> Vec<String> {
     MODULES
         .iter()
         .filter(|m| m.starts_with(TSLLVM_NS))
-        .copied()
-        .chain(LIBRARIES.iter().map(|(n, _)| *n))
+        .map(|m| (*m).to_string())
+        .chain(libs::package_specifiers())
         .collect()
 }
 

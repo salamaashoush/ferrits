@@ -23,7 +23,7 @@
 #include <stdint.h>
 
 // A `Color` is 0xRRGGBBAA in one `i64`, in both directions. The order is
-// picked once here and `lib/gfx/math.ts` writes the same one.
+// picked once here and `lib/@tsllvm/gfx/math.ts` writes the same one.
 Color tsi_gfx_color(int64_t rgba);
 int64_t tsi_gfx_color_out(Color c);
 

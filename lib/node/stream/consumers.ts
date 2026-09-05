@@ -1,6 +1,6 @@
 // `node:stream/consumers`: a stream drained into the value it holds.
 //
-// TypeScript here rather than a table, for the reason `lib/test/` is: a drain
+// TypeScript here rather than a table, for the reason `lib/node/test/` is: a drain
 // is a `for await` over the stream and a concatenation, which is a data
 // structure and not a syscall. A table entry would have been a call boundary
 // around a loop the compiler can already see through, and the drain would have

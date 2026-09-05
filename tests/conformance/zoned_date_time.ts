@@ -7,7 +7,7 @@
 // does not have.
 //
 // The data is `/usr/share/zoneinfo`, read as RFC 8536 TZif by
-// `lib/temporal/tzif.ts`: a header, a sorted transition array, the offsets
+// `lib/global/temporal/tzif.ts`: a header, a sorted transition array, the offsets
 // they switch between, and a POSIX rule for the years past the last one. Not
 // ICU4X, which holds a zone timestamp to the quarter hour because its table
 // exists to resolve a zone's *name*; 963 of tzdata 2026c's transitions do not

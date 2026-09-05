@@ -182,7 +182,7 @@ impl<'a> Infer<'a> {
     pub(super) fn namespace_file(&self, ns: &IdentifierReference<'a>) -> Option<crate::loader::FileId> {
         let dep = match self.sym_of(ns) {
             Some(s) => self.a.namespaces.get(&s).copied(),
-            None => crate::api::global_library(ns.name.as_str())
+            None => crate::api::libs::global_source(ns.name.as_str())
                 .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&ns.name))),
         }?;
         match dep {

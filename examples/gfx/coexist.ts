@@ -1,7 +1,7 @@
 // A frame loop and the event loop, sharing one thread and neither giving
 // anything up.
 //
-// This is the design claim `lib/gfx/loop.ts` makes, written as a program that
+// This is the design claim `lib/@tsllvm/gfx/loop.ts` makes, written as a program that
 // checks it. A window draws at the display's rate while an HTTP server runs, a
 // `setInterval` ticks and a `fetch` goes out, and the numbers at the end say
 // whether any of them waited on the others.

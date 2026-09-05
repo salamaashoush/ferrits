@@ -99,7 +99,7 @@ members! {
         // shapes of it, so they are always here.
         //
         // They are what `atimeInstant` and its three siblings are built on,
-        // and those are in `lib/temporal/extend.ts` rather than here: a
+        // and those are in `lib/global/temporal/extend.ts` rather than here: a
         // `Temporal.Instant` is an ordinary program class from a `lib/`
         // module, so a row here has no `t!` arm to spell its type with. What
         // that file needs from this one is the nanoseconds, which is a number

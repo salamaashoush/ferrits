@@ -249,7 +249,7 @@ impl<'a> Infer<'a> {
                     };
                     let elsewhere = crate::api::module_with_class(name)
                         .map(&spec)
-                        .or_else(|| crate::api::library_under(module).map(str::to_string));
+                        .or_else(|| crate::api::library_under(module));
                     // A class the module does export and this compiler has
                     // no surface for is a gap rather than a mistake in the
                     // program, and saying it is not exported would be a claim
@@ -836,7 +836,7 @@ impl<'a> Infer<'a> {
                 // A global whose surface is a `lib/` module. The loader made
                 // it a dependency of this file because the name is written
                 // here, so the specifier is one this unit already resolved.
-                name => crate::api::global_library(name)
+                name => crate::api::libs::global_source(name)
                     .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(name))),
             },
         }
@@ -3876,7 +3876,7 @@ impl<'a> Infer<'a> {
             }
             // A file that only re-exports declares no type of its own, and a
             // namespace pointed at one still has to answer.
-            // `lib/temporal/index.ts` is nine `export { X } from "./y.ts"`
+            // `lib/global/temporal/index.ts` is nine `export { X } from "./y.ts"`
             // lines and nothing else, so `let d: Temporal.PlainDate` lands
             // here: the value half resolved and the type half did not.
             // Registering the name in the file that re-exports it is what
@@ -6034,7 +6034,7 @@ impl<'a> Infer<'a> {
     /// A parameter's default is an expression, though, and it is resolved
     /// there: `function f(tint = WHITE)` typed `tint` as `number`, because
     /// `WHITE` had no type yet and an unknown symbol answers one. Every
-    /// constant in `lib/gfx/math.ts` is that shape and so is every palette
+    /// constant in `lib/@tsllvm/gfx/math.ts` is that shape and so is every palette
     /// anybody writes.
     ///
     /// Only what the declaration says on its own face: an annotation, or a

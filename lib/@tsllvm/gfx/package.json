@@ -1,0 +1,14 @@
+{
+  "name": "@tsllvm/gfx",
+  "version": "0.1.0",
+  "private": true,
+  "description": "raylib's whole surface in TypeScript over the six table surfaces of `tsllvm:gfx`.",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./raylib": "./raylib.ts",
+    "./math": "./math.ts",
+    "./loop": "./loop.ts",
+    "./gui": "./gui.ts"
+  }
+}

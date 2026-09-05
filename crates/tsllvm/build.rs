@@ -61,7 +61,12 @@ fn main() {
     let lib = std::path::Path::new("../../lib");
     let mut lib_files: Vec<std::path::PathBuf> = Vec::new();
     collect(lib, &mut lib_files);
-    lib_files.retain(|f| f.extension().and_then(|e| e.to_str()) == Some("ts"));
+    // The sources, and each package's manifest: `exports` there is what the
+    // compiler resolves a library specifier through.
+    lib_files.retain(|f| {
+        f.extension().and_then(|e| e.to_str()) == Some("ts")
+            || f.file_name().and_then(|n| n.to_str()) == Some("package.json")
+    });
     lib_files.sort();
 
     // Name, then bytes, repeated. A tar reader is a dependency and a format

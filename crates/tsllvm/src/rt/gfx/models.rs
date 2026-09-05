@@ -11,7 +11,7 @@
 //! to spend.
 //!
 //! None of them is `LOOP`. raylib leaves no work behind for the event loop to
-//! come back to; the frame loop is `lib/gfx/loop.ts` over `setTimeout`, so what
+//! come back to; the frame loop is `lib/@tsllvm/gfx/loop.ts` over `setTimeout`, so what
 //! drives a frame is the loop the program already had.
 
 use super::super::{Flag, Rt, rt};

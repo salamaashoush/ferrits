@@ -8,7 +8,7 @@
 //! Seven helpers and no class. A session is a descriptor and a process id,
 //! which are two numbers, and a type of its own would be a row in
 //! `ty::BUILTINS` and five exhaustive matches to carry a pair a record already
-//! holds. What is above this is `lib/tui/vt.ts`, which turns the bytes the
+//! holds. What is above this is `lib/@tsllvm/tui/vt.ts`, which turns the bytes the
 //! child writes into cells; that is TypeScript for the same reason the widgets
 //! are.
 

@@ -2,7 +2,7 @@
 //!
 //! Fifteen helpers over termbox2 and sixteen numbers, and that is the whole of
 //! what has to be C. `Block`, `Paragraph`, `List`, `Table`, `Gauge`, `Chart`,
-//! `Scrollbar`, the layout solver and the text wrapping are in `lib/tui/`,
+//! `Scrollbar`, the layout solver and the text wrapping are in `lib/@tsllvm/tui/`,
 //! written in TypeScript and compiled with the program that imports them: a
 //! widget tree is monomorphic classes with vtables over reference counting,
 //! with no collector to pause a frame, and a line of this table per widget

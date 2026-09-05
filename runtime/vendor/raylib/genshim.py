@@ -11,9 +11,9 @@ cannot disagree about arity:
     runtime/raygen.c    the C wrappers
     crates/tsllvm/src/rt/gfx.rs       what the compiler may call, and with what signature
     crates/tsllvm/src/api/gfx.rs      what a program may call, and how it lowers
-    lib/gfx/types.ts    the structs raylib carries, as classes
-    lib/gfx/gen.ts      the TypeScript over the table, in raylib's own names
-    lib/gfx/consts.ts   the enumerations, as const objects
+    lib/@tsllvm/gfx/types.ts    the structs raylib carries, as classes
+    lib/@tsllvm/gfx/gen.ts      the TypeScript over the table, in raylib's own names
+    lib/@tsllvm/gfx/consts.ts   the enumerations, as const objects
 
 Run it from anywhere:  python3 runtime/vendor/raylib/genshim.py
 
@@ -41,7 +41,7 @@ otherwise.
   * `Color` is the one special case and it earns it: four bytes packed into one
     `i64` as **0xRRGGBBAA**, both directions. 176 parameters and 12 returns are
     a `Color`, and packed makes each one register rather than four.
-    `lib/gfx/math.ts` writes the same order; that pair is what `Color.rgba`
+    `lib/@tsllvm/gfx/math.ts` writes the same order; that pair is what `Color.rgba`
     means, and getting it backwards is a bug you chase through rendered output.
   * A handle struct is `RL_MALLOC`'d by the wrapper and travels as an `i64`
     pointer. `Image`, `Font`, `Model`, `Mesh`, `Shader`, `Sound` and the rest
@@ -81,7 +81,7 @@ RAYGUI = os.path.join(ROOT, "runtime", "vendor", "raygui", "raygui.h")
 #         reason a tool with a properties panel is a hundred lines here.
 #
 # raymath is deliberately *not* one of these. It is `static inline` in C, so a
-# binding would be a call where `lib/gfx/math.ts` is inlined and escape-
+# binding would be a call where `lib/@tsllvm/gfx/math.ts` is inlined and escape-
 # analysed to nothing; the TypeScript is faster as well as nicer.
 #
 # rpng, rini and rres are not bound either. PNG chunk editing, INI files and a
@@ -145,7 +145,7 @@ RUST_KEYWORDS = {
     "try", "typeof", "unsized", "virtual", "yield", "abstract", "become", "gen",
 }
 
-# The math types are hand-written in `lib/gfx/math.ts`, because chaining is
+# The math types are hand-written in `lib/@tsllvm/gfx/math.ts`, because chaining is
 # what makes them worth having and a generator has nothing to say about
 # `a.add(b).scale(0.5)`. Everything else raylib carries is generated.
 HAND_TS = {"Vector2", "Vector3", "Vector4", "Matrix", "Color", "Rectangle"}
@@ -463,7 +463,7 @@ EXTRA_API = [
      "and the loop's own clock count from different moments and an instant "
      "would have to say which. Zero is a drain and nothing else. It is "
      "`runtime/async.c`'s rather than raylib's, and is declared here because "
-     "`lib/gfx/loop.ts` is what calls it."),
+     "`lib/@tsllvm/gfx/loop.ts` is what calls it."),
 ]
 
 class Extra:
@@ -802,7 +802,7 @@ class Fn:
                 # `GuiTextBox` edits one in place and `TextCopy` fills one. A
                 # `TsString` is immutable and handing one over would be a write
                 # into a value something else is holding, so it arrives as the
-                # `Uint8Array` it is. `textBuffer` in `lib/gfx/index.ts` is how
+                # `Uint8Array` it is. `textBuffer` in `lib/@tsllvm/gfx/index.ts` is how
                 # one is made and read back.
                 if not const:
                     self.push("ptr", "Bytes", "TsArray *", pname)
@@ -1235,7 +1235,7 @@ def emit_gfx_h(structs, used):
         "#include <stdint.h>",
         "",
         "// A `Color` is 0xRRGGBBAA in one `i64`, in both directions. The order is",
-        "// picked once here and `lib/gfx/math.ts` writes the same one.",
+        "// picked once here and `lib/@tsllvm/gfx/math.ts` writes the same one.",
         "Color tsi_gfx_color(int64_t rgba);",
         "int64_t tsi_gfx_color_out(Color c);",
         "",
@@ -1288,7 +1288,7 @@ RT_HEAD = """//! `tsllvm:gfx/{module}`, over raylib\'s {module} module.
 //! to spend.
 //!
 //! None of them is `LOOP`. raylib leaves no work behind for the event loop to
-//! come back to; the frame loop is `lib/gfx/loop.ts` over `setTimeout`, so what
+//! come back to; the frame loop is `lib/@tsllvm/gfx/loop.ts` over `setTimeout`, so what
 //! drives a frame is the loop the program already had.
 
 use super::super::{{Flag, Rt, rt}};
@@ -1332,7 +1332,7 @@ API_HEAD = """//! `tsllvm:gfx/{module}`: raylib\'s {module} module, whole.
 //!
 //! This is the table, and it takes what a table can spell: doubles, packed
 //! colours, `Float64Array` windows and `i64` handles. What a program is meant
-//! to write against is `tsllvm:gfx`, the TypeScript over it in `lib/gfx/`,
+//! to write against is `tsllvm:gfx`, the TypeScript over it in `lib/@tsllvm/gfx/`,
 //! where a `Vector2` is a class and a `Color` is a class and neither allocates.
 
 use super::super::*;
@@ -1747,8 +1747,8 @@ def main():
             if f.kind in ("win", "win_at"):
                 used.add(ALIAS.get(f.ctype, f.ctype))
     write("runtime/gfx.h", emit_gfx_h(structs, used))
-    write("lib/gfx/raw/types.ts", emit_types(structs))
-    write("lib/gfx/raw/consts.ts", emit_consts(src))
+    write("lib/@tsllvm/gfx/raw/types.ts", emit_types(structs))
+    write("lib/@tsllvm/gfx/raw/consts.ts", emit_consts(src))
     for i, m in enumerate(MODULES):
         hand = sorted(((c, h) for c, h in HAND.items() if h.module == m),
                       key=lambda p: p[0])
@@ -1762,9 +1762,9 @@ def main():
                       fields[m]))
         write(f"crates/tsllvm/src/api/gfx/{m}.rs",
               emit_api(m, built[m], hand, extra, refused[m], fields[m]))
-        write(f"lib/gfx/raw/{m}.ts",
+        write(f"lib/@tsllvm/gfx/raw/{m}.ts",
               emit_ts(m, structs, built[m], hand, extra, fields[m], windows[m]))
-    write("lib/gfx/all.ts", emit_all(built, fields))
+    write("lib/@tsllvm/gfx/all.ts", emit_all(built, fields))
     write("crates/tsllvm/src/rt/gfx/mod.rs", emit_mod("rt"))
     write("crates/tsllvm/src/api/gfx/mod.rs", emit_mod("api"))
 
@@ -1836,7 +1836,7 @@ MOD_HEAD = {
 //! file layout, one file each, all generated by
 //! `runtime/vendor/raylib/genshim.py` from `raylib.h`.
 //!
-//! What a program imports is `tsllvm:gfx`, which is TypeScript in `lib/gfx/`
+//! What a program imports is `tsllvm:gfx`, which is TypeScript in `lib/@tsllvm/gfx/`
 //! compiled with the program: this is the boundary underneath it.
 """,
 }

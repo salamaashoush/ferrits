@@ -8,7 +8,7 @@
 //
 // It answered 0 for the length of an eleven-byte buffer, and leaked it: the
 // sum's drop reads the same three bits and released nothing. `node:stream`'s
-// file chunks are `Buffer`s, so `lib/consumers/index.ts` widening one into its
+// file chunks are `Buffer`s, so `lib/node/stream/consumers.ts` widening one into its
 // `string | Uint8Array` is how it was found, under the sanitisers rather than
 // by a wrong answer, a 200 KB file leaking 200 KB.
 

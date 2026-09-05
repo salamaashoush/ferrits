@@ -83,7 +83,7 @@ locale's is its own, and a `Duration` goes through `Intl.DurationFormat`.
 
 `Date.prototype.toTemporalInstant` is built and is the one member of that
 surface living on another one: a row in `crates/tsllvm/src/api/` cannot spell a `lib/`
-class's type, so `lib/temporal/extend.ts` declares and defines it through the
+class's type, so `lib/global/temporal/extend.ts` declares and defines it through the
 declaration merging `crates/tsllvm/src/infer/extend.rs` already had, and a member name is
 what carries the module into a program that never writes `Temporal`. The four
 `Stats` instants are the same mechanism. `NEXT-TEMPORAL.md` is the area file
@@ -225,7 +225,7 @@ same proposal and waits on the reviver, which `crates/tsllvm/src/api/json.rs` re
 **5. Temporal, which is built.** All 243 members, and not nine builtin types:
 that was one route stated as the only one. A plain
 TypeScript class carries the whole shape here, statics that construct, getters,
-methods answering new instances and `BigInt` nanoseconds, so `lib/temporal/` is
+methods answering new instances and `BigInt` nanoseconds, so `lib/global/temporal/` is
 five files and the surface costs no row and no arm at all.
 
 What was in the way was one mechanism. `LIBRARIES` is reached only from an

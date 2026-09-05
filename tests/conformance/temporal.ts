@@ -4,7 +4,7 @@
 // that uses it, so the whole surface costs no `ty::BUILTINS` row and no `t!`,
 // `Display` or `mir::rc_managed` arm. What made that possible is one mechanism
 // rather than nine types: `GLOBAL_LIBRARIES` in `crates/tsllvm/src/api/mod.rs` lets a global
-// resolve to a library module, so a file naming `Temporal` gets `lib/temporal/`
+// resolve to a library module, so a file naming `Temporal` gets `lib/global/temporal/`
 // as a dependency it never wrote and the name resolves to that module's
 // namespace. There is no importable spelling: `Temporal` is ECMAScript's
 // global, not a surface this project invented, so it has exactly the one name

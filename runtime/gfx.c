@@ -9,7 +9,7 @@
 //
 // **The frame loop is not here.** raylib's own is `while (!WindowShouldClose())`,
 // which blocks, and this runtime already has an event loop with promises and
-// timers on it. `lib/gfx/loop.ts` is the answer: a frame is a `setTimeout`
+// timers on it. `lib/@tsllvm/gfx/loop.ts` is the answer: a frame is a `setTimeout`
 // callback, so a draw at 60fps and a pending `fetch` interleave the way two
 // timers do, and nothing here has to be `LOOP`. See that file for the
 // measurement and for what vsync costs.
@@ -32,7 +32,7 @@ extern const int tsi_raygui_icon_words;
 
 // --------------------------------------------------------------- the colour
 
-// 0xRRGGBBAA, picked once. `lib/gfx/math.ts` writes the same order and
+// 0xRRGGBBAA, picked once. `lib/@tsllvm/gfx/math.ts` writes the same order and
 // `Color.rgba` is what that pair means; getting it backwards is a bug you
 // chase through rendered output rather than a build failure, which is why
 // there is exactly one of each direction and both are here.

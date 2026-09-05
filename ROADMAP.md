@@ -519,7 +519,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       seventeen helpers over a vendored termbox2, which beat termpaint by 11x
       to 34x on time and by six on the bytes a frame emits; the bytes are the
       number that decides it, being what a session over a network pays. The
-      widget layer above it is TypeScript in `lib/tui/`, compiled with the
+      widget layer above it is TypeScript in `lib/@tsllvm/tui/`, compiled with the
       program that imports it: `Rect`, `Constraint`, `Layout`, `Style`,
       `Span`, `Line`, `Surface`, `Terminal`, `Block`, `Paragraph`, `List`,
       `Table`, `Gauge`, `Chart`, `Canvas`, `BarChart`, `Sparkline`,
@@ -675,7 +675,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       one answer and two that drift
 - [x] BP. `node:stream/consumers`, which is a stream drained into the value it
       holds. Six names over one drain, and TypeScript rather than a table for
-      the reason `lib/test/` is: a drain is a `for await` and a concatenation,
+      the reason `lib/node/test/` is: a drain is a `for await` and a concatenation,
       which is a data structure and not a syscall, and as a table it would have
       been a call boundary around a loop the compiler can see through, with the
       drain written in C for a `ReadableStream` whose `pull` calls back into
@@ -1926,7 +1926,7 @@ inside `node_modules`, and an implementation nothing imports is not in the graph
 at all.
 
 **A `lib/` module may contribute to the surface.** A `declare global` and its
-write inside `lib/temporal/index.ts` reach every program that names `Temporal`,
+write inside `lib/global/temporal/index.ts` reach every program that names `Temporal`,
 because naming it is what puts that file in the graph; a program that does not
 name it has no such member. A program augmenting a `lib/` module's exported
 interface works the same way round. That is the property the whole item is for:
@@ -2701,7 +2701,7 @@ that nobody wrote down is the failure mode, not the approximation.
   purpose. `tests/divergent/intl_astral_exponent.ts` holds the code points
   of both.
 - **The IANA time zone database is the platform's, where node bundles its own.**
-  `lib/temporal/tzif.ts` reads `/usr/share/zoneinfo`, which is RFC 8536 TZif on
+  `lib/global/temporal/tzif.ts` reads `/usr/share/zoneinfo`, which is RFC 8536 TZif on
   every Unix, and node reads the copy ICU carries inside its binary. The two
   agree while the machine is up to date and are 2026c here, which
   `process.versions.tz` and `/usr/share/zoneinfo/tzdata.zi` each say; they part

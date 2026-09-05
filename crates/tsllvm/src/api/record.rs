@@ -238,7 +238,7 @@ records! {
     // of `console.log(e)` wants to see.
     //
     // `mods` is a bitmask rather than three booleans because a record holds
-    // `Str`, `Num` and `Opt<Str>` and nothing else; `lib/tui/` is where it
+    // `Str`, `Num` and `Opt<Str>` and nothing else; `lib/@tsllvm/tui/` is where it
     // becomes `ctrl`, `alt` and `shift`. For a key event `x` and `y` are zero
     // and for a resize so is everything but `type`: the new size is what
     // `width()` and `height()` answer, which termbox has already updated.

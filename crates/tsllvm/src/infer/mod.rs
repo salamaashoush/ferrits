@@ -2043,7 +2043,7 @@ fn analyze_once<'a>(
     // Dependency-first order puts a file after the ones it reads declarations
     // from, and a cycle has no such order: one of its files is walked before
     // the file it imports a function from has had `collect_fns` run, and the
-    // import reads as `is not exported by`. `lib/temporal/` is three files
+    // import reads as `is not exported by`. `lib/global/temporal/` is three files
     // that name each other, `PlainDate.toZonedDateTime` against
     // `ZonedDateTime.toPlainDate`, and this is what that cost. One pass
     // collects everything and the pass below binds against it; the errors it

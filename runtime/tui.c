@@ -1,7 +1,7 @@
 // `tsllvm:tui`: the terminal, over termbox2.
 //
 // Fifteen helpers and nothing above them. What a program draws with is the
-// widget layer in `lib/tui/`, which is TypeScript this compiler compiles: a
+// widget layer in `lib/@tsllvm/tui/`, which is TypeScript this compiler compiles: a
 // layout solver and a `Block` written here would be C nobody can inline into
 // the program calling it, where the same code compiled with the program is
 // monomorphic classes over reference counting with no collector to pause a

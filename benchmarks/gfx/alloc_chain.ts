@@ -1,4 +1,4 @@
-// The measurement the whole of `lib/gfx/math.ts` rests on.
+// The measurement the whole of `lib/@tsllvm/gfx/math.ts` rests on.
 //
 // `Vector2` and `Color` are ordinary TypeScript classes rather than rows in
 // `ty::BUILTINS`, and the reason is that the escape analysis puts every

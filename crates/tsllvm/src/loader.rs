@@ -196,15 +196,7 @@ impl Unit<'_> {
         // is a different path on every machine and after every rebuild.
         if let Ok(rel) = self.path.strip_prefix(crate::runtime_dir()) {
             let rel = rel.to_string_lossy();
-            if let Some((name, _)) = crate::api::LIBRARIES.iter().find(|(_, p)| *p == rel) {
-                return (*name).to_string();
-            }
-            if let Some((name, _)) =
-                crate::api::GLOBAL_LIBRARIES.iter().find(|(_, p)| *p == rel)
-            {
-                return format!("the `{name}` global");
-            }
-            return rel.to_string();
+            return crate::api::libs::display_name(&rel).unwrap_or_else(|| rel.to_string());
         }
         let cwd = std::env::current_dir().unwrap_or_default();
         match self.path.strip_prefix(&cwd) {
@@ -841,11 +833,25 @@ fn resolver() -> oxc_resolver::Resolver {
         // different code quietly, where the CommonJS beside it is refused by
         // name for a `require` this cannot resolve, and a refusal is the
         // better of the two.
+        // `tsllvm` first: a package may keep an entry written for this
+        // compiler beside the one it publishes for node, and this is the one
+        // name that says which compiler this is. A package that does not
+        // write it resolves exactly as before.
         condition_names: vec![
+            "tsllvm".into(),
             "source".into(),
             "import".into(),
             "node".into(),
             "default".into(),
+        ],
+        // The project's own `node_modules`, walked upward as node does, and
+        // then the packages this binary carries: `lib/` in the unpacked tree
+        // is laid out the way `node_modules` is, so `@tsllvm/tui` installed
+        // by the project wins over the embedded copy by the ordinary rule,
+        // and a program that installed nothing gets the embedded one.
+        modules: vec![
+            "node_modules".into(),
+            crate::api::libs::embedded_root().to_string_lossy().into_owned(),
         ],
         tsconfig: Some(oxc_resolver::TsconfigDiscovery::Auto),
         ..oxc_resolver::ResolveOptions::default()
@@ -997,7 +1003,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
             if l.units[id as usize].dep(&key).is_some() {
                 continue;
             }
-            let Some(rel) = crate::api::global_library(name) else { continue };
+            let Some(rel) = crate::api::libs::global_source(name) else { continue };
             let path = crate::runtime_dir().join(rel);
             if let Some(f) = l.add(&path, None) {
                 l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
@@ -1139,8 +1145,23 @@ impl<'a> Loader<'a> {
         // and is also in `MODULES`, which is what `module.builtinModules` is
         // and what node lists it in. Reading `MODULES` first made the import
         // find a table with no members in it.
-        if let Some((_, rel)) = crate::api::LIBRARIES.iter().find(|(n, _)| *n == spec) {
+        // A node module whose implementation is a file this binary carries,
+        // before the table: `timers/promises` is in both, and the table has
+        // no members for it.
+        if let Some(rel) = crate::api::libs::node_source(spec) {
             let path = crate::runtime_dir().join(rel);
+            let id = self.add(&path, Some((from, span)))?;
+            return Some(Dep::File(id));
+        }
+        // This project's own packages, spelled as the package each is and
+        // handed to the resolver like any other bare name: `tsllvm:tui/widgets`
+        // is `@tsllvm/tui/widgets`, found in the project's `node_modules` or
+        // in the tree this binary unpacked. A name no package answers falls
+        // through to the table, which is what `tsllvm:parallel` is.
+        if let Some(package) = crate::api::libs::package_specifier(spec)
+            && let Ok(r) = self.resolver.resolve_file(file, &package)
+        {
+            let path = absolute(r.path());
             let id = self.add(&path, Some((from, span)))?;
             return Some(Dep::File(id));
         }
@@ -2059,7 +2080,7 @@ fn references(program: &Program<'_>, source: &str) -> Vec<(String, Span)> {
 /// in the unresolved set, and the program's own binding is what it means.
 fn globals_used(sem: &Semantic<'_>) -> Vec<&'static str> {
     let free = sem.scoping().root_unresolved_references();
-    crate::api::GLOBAL_LIBRARIES
+    crate::api::libs::GLOBAL_SOURCES
         .iter()
         .map(|(name, _)| *name)
         .filter(|name| free.contains_key(*name))
@@ -2274,7 +2295,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
 
     /// A member whose signature and body live in a `lib/` module a global
     /// stands for. `new Date(0).toTemporalInstant()` names no global, so
-    /// nothing else here would carry `lib/temporal/` and the member would be
+    /// nothing else here would carry `lib/global/temporal/` and the member would be
     /// undeclared in the one program that wanted it.
     ///
     /// Inside the folded walk above, so a member in a branch this target

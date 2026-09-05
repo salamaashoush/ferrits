@@ -110,7 +110,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // was always already past and a sixty-frame budget ran at four thousand.
     //
     // Defined in `async.c`, which owns the loop, so it is `LOOP` for the same
-    // reason `ts_run_loop` is. `lib/gfx/loop.ts` is what calls it.
+    // reason `ts_run_loop` is. `lib/@tsllvm/gfx/loop.ts` is what calls it.
     rt("ts_loop_pump", "void", &["double"], Flag::LOOP),
     rt("ts_timer", "ptr", &["double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_set_timeout", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),

@@ -4,7 +4,7 @@
 // three pieces are a pty pair, a child whose controlling terminal is the far
 // end of it, and a window size the child can be told about; everything above
 // that -- parsing what the child writes back into cells -- is TypeScript, in
-// `lib/tui/vt.ts`, for the same reason the widgets are.
+// `lib/@tsllvm/tui/vt.ts`, for the same reason the widgets are.
 //
 // **`posix_openpt` and not `forkpty`.** `forkpty` is BSD, lives in `libutil`
 // on glibc and would put `-lutil` on a link line this project keeps empty;

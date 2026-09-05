@@ -1,7 +1,7 @@
 # `tsllvm:gfx`: raylib, bound whole
 
 What is built, why it is shaped the way it is, and which of the traps have
-already been paid for. Read this before changing anything under `lib/gfx/`,
+already been paid for. Read this before changing anything under `lib/@tsllvm/gfx/`,
 `runtime/gfx*.c`, `crates/tsllvm/src/api/gfx/` or `crates/tsllvm/src/rt/gfx/`.
 
 ## What exists
@@ -14,17 +14,17 @@ a comment carrying a number is a comment that goes stale, as this one twice did.
 Three layers, and which one a program reaches for is the whole of the design.
 
 ```
-tsllvm:gfx            lib/gfx/*.ts          the shape: texture.draw(at)
-tsllvm:gfx/raylib     lib/gfx/raylib.ts     raylib's own names: drawTexturePro(...)
+tsllvm:gfx            lib/@tsllvm/gfx/*.ts          the shape: texture.draw(at)
+tsllvm:gfx/raylib     lib/@tsllvm/gfx/raylib.ts     raylib's own names: drawTexturePro(...)
 tsllvm:gfx/raw/core   crates/tsllvm/src/api/gfx/core.rs   the table: doubles and i64 handles
 ```
 
 Nothing is hidden. A binding whose lower half a program may not reach is one it
 cannot escape from when the upper half turns out to be wrong.
 
-The shaped layer covers all of it, which it did not always. `lib/gfx/scene.ts`
-carries `Model`, `Mesh`, `Material` and `Animation`; `lib/gfx/assets.ts` carries
-`Texture`, `Image`, `Canvas`, `Font` and `Shader`; `lib/gfx/gl.ts` is rlgl's 162
+The shaped layer covers all of it, which it did not always. `lib/@tsllvm/gfx/scene.ts`
+carries `Model`, `Mesh`, `Material` and `Animation`; `lib/@tsllvm/gfx/assets.ts` carries
+`Texture`, `Image`, `Canvas`, `Font` and `Shader`; `lib/@tsllvm/gfx/gl.ts` is rlgl's 162
 entry points under the same shape. What each of those settled is below.
 
 ## The generator is the source of truth
@@ -36,8 +36,8 @@ once and writes **five** halves from that one parse:
 runtime/gfx_<module>.c    the C wrappers
 crates/tsllvm/src/rt/gfx/<module>.rs    what the compiler may call
 crates/tsllvm/src/api/gfx/<module>.rs   what a program may call, and how it lowers
-lib/gfx/raw/<module>.ts   the TypeScript over the table
-lib/gfx/all.ts            every generated name, re-exported
+lib/@tsllvm/gfx/raw/<module>.ts   the TypeScript over the table
+lib/@tsllvm/gfx/all.ts            every generated name, re-exported
 ```
 
 Editing any of those five by hand is the mistake. Change the generator and run
@@ -70,7 +70,7 @@ otherwise.
   allocates on neither side.
 - **`Color` is one `i64`, `0xRRGGBBAA`,** in both directions and as one window
   slot. 176 parameters and 12 returns are a colour. `runtime/gfx.c` and
-  `lib/gfx/math.ts` write the same order and there is exactly one of each
+  `lib/@tsllvm/gfx/math.ts` write the same order and there is exactly one of each
   direction; getting it backwards is a bug you chase through rendered output.
 - **a handle struct** is `RL_MALLOC`'d into a box and travels as an `i64`.
 
@@ -93,7 +93,7 @@ purpose; nothing is left unbound for want of effort:
 
 - **The audio callbacks.** miniaudio calls them on its own thread and a closure
   here is reference-counted by a scheduler that is not thread-safe. `Stream` in
-  `lib/gfx/sound.ts` is the same capability pull-shaped: `stream.wants` and
+  `lib/@tsllvm/gfx/sound.ts` is the same capability pull-shaped: `stream.wants` and
   `stream.write`, on the thread everything else runs on. **Do not bind
   `SetAudioStreamCallback`.**
 - **Every `Unload*` whose argument this runtime already owns.**
@@ -101,7 +101,7 @@ purpose; nothing is left unbound for want of effort:
 - **A non-const `char *` parameter** is refused by type, so the next output
   buffer raylib adds cannot silently be handed an immutable string. raygui's
   `GuiTextBox` is the exception and takes a `Uint8Array`; `TextBuffer` in
-  `lib/gfx/gui.ts` is how one is kept.
+  `lib/@tsllvm/gfx/gui.ts` is how one is kept.
 - **`GetWindowHandle`, `MemAlloc`, `MemRealloc`, `MemFree` and
   `rlGetProcAddress`** answer or take a raw pointer, which a TypeScript program
   has nothing to do with.
@@ -112,7 +112,7 @@ purpose; nothing is left unbound for want of effort:
 
 ## The frame loop, which is the one open design question and is settled
 
-`lib/gfx/loop.ts`. Two obvious answers are both wrong:
+`lib/@tsllvm/gfx/loop.ts`. Two obvious answers are both wrong:
 
 - **Block in the swap.** Perfect pacing, and every socket waits a whole frame.
 - **Pace with `setTimeout`.** Never blocks, and caps the rate at a number
@@ -262,7 +262,7 @@ default build is sized for a demo.
 
 ## What is not bound, and should stay that way
 
-- **raymath** is `static inline` in C. `lib/gfx/math.ts` is faster as well as
+- **raymath** is `static inline` in C. `lib/@tsllvm/gfx/math.ts` is faster as well as
   nicer: the escape analysis puts every intermediate on the stack, so
   `a.add(b).scale(0.5)` costs what the raw scalars cost. **No `addInPlace`, no
   out-parameter forms, no scratch-vector API.** If one appears, the escape
@@ -276,7 +276,7 @@ default build is sized for a demo.
 
 ```
 the allocation count      chaining Vector2 and Color adds nothing to a baseline
-103 maths identities      lib/gfx/math.ts is a port of raymath, not a binding
+103 maths identities      lib/@tsllvm/gfx/math.ts is a port of raymath, not a binding
 193 pixel checks          golden.ts: 2D, 3D, collision, shaders, rlgl, audio
 the frame loop            coexist.ts: 60 fps beside a timer and a socket
 33 interaction checks     interact.ts: raygui clicked by automation events

@@ -1317,7 +1317,7 @@ export class Doc {
 /// modes.
 ///
 /// **It does no file I/O.** `read`, `write` and `quit` are functions the
-/// program supplies, because `lib/tui/` has no business importing `node:fs`
+/// program supplies, because `lib/@tsllvm/tui/` has no business importing `node:fs`
 /// and because that is what lets a recorded scene drive the same editor over
 /// documents that were never on a disk.
 export class Editor {
@@ -2233,7 +2233,7 @@ export class Shell {
 ///
 /// It knows nothing about `node:fs` either: `list` and `isDir` are the
 /// program's, which is what lets a scene drive it over a directory that was
-/// never on a disk and what keeps `lib/tui/` free of an import it has no
+/// never on a disk and what keeps `lib/@tsllvm/tui/` free of an import it has no
 /// business having.
 export class Explorer {
   tree: Tree;

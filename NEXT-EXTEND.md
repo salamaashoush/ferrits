@@ -45,7 +45,7 @@ so, so re-run rather than quote.
 5. `crates/tsllvm/src/api/mod.rs` from the top through `members!`, `MODULES`, `LIBRARIES`
    and `PREFIX_ONLY`. `LIBRARIES` is the mechanism nobody has connected to
    item 2 yet: a surface that is TypeScript rather than a table, compiled with
-   the program that imports it. `lib/tui/` and `lib/test/` are what it looks
+   the program that imports it. `lib/@tsllvm/tui/` and `lib/node/test/` are what it looks
    like when it works.
 6. `NEXT-MODULES.md` for how a specifier becomes a `Dep`, and
    `NEXT-CLASSES.md` for what a class is here. Both are long; read the parts
@@ -630,7 +630,7 @@ file means. It is not the rule `declare global` has, and the collision rule
 covers the case the import rule was protecting against.
 
 **A `lib/` module may contribute to the surface, and that is the useful case.**
-`lib/temporal/index.ts` was given a `declare global { interface Array<T> {
+`lib/global/temporal/index.ts` was given a `declare global { interface Array<T> {
 firstOrNull(): T | undefined } }` and the write beside it; a program that names
 `Temporal` and nothing else then has the member, because naming `Temporal` is
 what puts that file in the graph. A program that does not name it is told

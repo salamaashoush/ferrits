@@ -3,7 +3,7 @@
 // The registration surface, the walk over what it built, and the flags that
 // select part of it. A test file is a tree of closures and a run is a walk over
 // that tree, which is a data structure and not a syscall: `CLAUDE.md` is where
-// that decision is written down and `lib/tui/` is the other surface it made.
+// that decision is written down and `lib/@tsllvm/tui/` is the other surface it made.
 //
 // **The parallelism is above this file.** `tsllvm test` compiles every
 // discovered file into one binary and runs that binary once per shard, so the

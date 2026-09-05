@@ -277,17 +277,32 @@ its module bindings are emitted `thread_local` so two workers on one file get
 two of everything it binds. A file an `import` also reaches is not one, and a
 worker reaching a module binding in one is a compile error naming the binding.
 
-**A surface that is TypeScript rather than a table** is a file under `lib/` and
-a line in `LIBRARIES` in `crates/tsllvm/src/api/mod.rs`. `crates/tsllvm/build.rs` packs `lib/` into the
-binary beside `runtime/`, the loader resolves the specifier to the unpacked
-copy, and what a program imports is compiled with it. That is the right shape
-wherever the surface is a data structure and not a syscall: `lib/tui/` is a
-widget tree, which as a table would have been a line per method and a call
-boundary in the middle of every render pass, and `lib/test/` is `node:test`,
-where a suite is a tree of closures and a run is a walk over it.
+**A surface that is TypeScript rather than a table** lives under `lib/`, which
+`crates/tsllvm/build.rs` packs into the binary beside `runtime/`, and it is one
+of two things. `lib/@tsllvm/<name>/` is a **package**: an npm package with a
+`package.json` whose `exports` names its entry points, and `tsllvm:<name>` is
+how a program spells `@tsllvm/<name>`. The loader hands that to the resolver
+like any bare name, with the unpacked `lib/` as one more `modules` directory
+after the project's own `node_modules`, so a program that installed
+`@tsllvm/tui`, published or linked from a workspace, gets that copy by the
+ordinary rules and one that installed nothing gets the embedded one. There is
+no path through the loader only these take; an entry point is a line in the
+package's `exports` and nothing in `crates/tsllvm/src/api/`. A name no package
+answers falls through to the table, which is what `tsllvm:parallel` and
+`tsllvm:gfx/raw/*` are. That is the right shape wherever the surface is a data
+structure and not a syscall: `@tsllvm/tui` is a widget tree, which as a table
+would have been a line per method and a call boundary in the middle of every
+render pass.
 
-`node:test` is also the one entry there that is node's name rather than this
-project's, and it carries the prefix because node's does: `require("test")` is
+`lib/node/` and `lib/global/` are **not packages**. They are the source behind
+builtins that happen to be written in TypeScript, and `NODE_SOURCES` and
+`GLOBAL_SOURCES` in `crates/tsllvm/src/api/libs.rs` say which: `node:test`,
+where a suite is a tree of closures and a run is a walk over it,
+`node:timers/promises`, `node:stream/consumers`, and the `Temporal` global. A
+`node:` name never reaches the resolver, the same as `node:fs` does not; node
+has these, so they get no package name and no second spelling.
+
+`node:test` carries the prefix because node's does: `require("test")` is
 `MODULE_NOT_FOUND`, so the bare name stays a program's own. `PREFIX_ONLY` is
 where that asymmetry is written down, and `module.isBuiltin` reads it.
 
@@ -298,10 +313,11 @@ third holding the two statics. `namespace_of` resolves the dotted middle and
 `Temporal` has surfaces under it and nothing at it, `Math` has members and
 nothing under it, and `Intl` is the first with both.
 
-**A surface that is a global rather than a module** is the same file plus a row
-in `GLOBAL_LIBRARIES`, which maps the global's name to it. `Temporal` is the
-one: node has it as a global and no program imports it, so the loader adds the
-module to any file whose *unresolved* references name it, and `module_of`,
+**A surface that is a global rather than a module** is a file under
+`lib/global/` and a row in `GLOBAL_SOURCES`, which maps the global's name to
+it. `Temporal` is the one: node has it as a global and no program imports it,
+so the loader adds the module to any file whose *unresolved* references name
+it, and `module_of`,
 `namespace_of` and `class_value` fall back to it through one `namespace_file`
 helper on each of the checker's and the builder's sides.
 
@@ -328,7 +344,7 @@ row here. `Date.prototype.toTemporalInstant` answers a `Temporal.Instant`,
 which is an ordinary program class with no `ty::BUILTINS` row and no `t!` arm,
 so no line in `crates/tsllvm/src/api/` can spell its type. What can is TypeScript, and
 `crates/tsllvm/src/infer/extend.rs` is already the mechanism for a member declared and
-defined in a program over a surface this compiler laid out: `lib/temporal/`
+defined in a program over a surface this compiler laid out: `lib/global/temporal/`
 carries both halves in `extend.ts` and the two tables carry nothing.
 
 The loader is the other half of it. A program writing

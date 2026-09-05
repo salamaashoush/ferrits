@@ -1,6 +1,6 @@
 // The maths, checked against what it should answer.
 //
-// `lib/gfx/math.ts` is the one hand-written part of this binding that every
+// `lib/@tsllvm/gfx/math.ts` is the one hand-written part of this binding that every
 // program touches and that no picture would obviously catch: a transposed
 // matrix still renders, just wrongly, and a quaternion multiply with two terms
 // swapped is a model that leans. It is a port of raymath rather than a binding

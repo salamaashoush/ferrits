@@ -12,7 +12,7 @@
 //!
 //! This is the table, and it takes what a table can spell: doubles, packed
 //! colours, `Float64Array` windows and `i64` handles. What a program is meant
-//! to write against is `tsllvm:gfx`, the TypeScript over it in `lib/gfx/`,
+//! to write against is `tsllvm:gfx`, the TypeScript over it in `lib/@tsllvm/gfx/`,
 //! where a `Vector2` is a class and a `Color` is a class and neither allocates.
 
 use super::super::*;
@@ -27,7 +27,7 @@ members! {
         // `performance.now` and the loop's own clock count from different
         // moments and an instant would have to say which. Zero is a drain and
         // nothing else. It is `runtime/async.c`'s rather than raylib's, and is
-        // declared here because `lib/gfx/loop.ts` is what calls it.
+        // declared here because `lib/@tsllvm/gfx/loop.ts` is what calls it.
         fn pumpLoop(Num) -> Void =
             Lower::Rt("ts_loop_pump", &[At(0)]);
 

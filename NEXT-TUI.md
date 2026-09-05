@@ -15,7 +15,7 @@ that chose it and the two patches the vendored copy carries.
 **`runtime/tui.c`** is seventeen `ts_tui_*` helpers and nothing above them, each
 one line of `crates/tsllvm/src/api/tui.rs`. It is the part that has to be C.
 
-**`lib/tui/`** is TypeScript, compiled with the program that imports it. Every
+**`lib/@tsllvm/tui/`** is TypeScript, compiled with the program that imports it. Every
 widget, the layout solver, the text wrapping, the styles and the event shape,
 and above them the document, the window tree, the tokeniser and the modes.
 
@@ -103,7 +103,7 @@ time.
 This is the question a TUI library gets wrong most often, so it is settled here
 rather than left to whoever adds the next control.
 
-**Nothing in `lib/tui/` reads an event.** There is no dispatcher, no widget tree
+**Nothing in `lib/@tsllvm/tui/` reads an event.** There is no dispatcher, no widget tree
 to bubble through, and no key that means something before the program says so.
 What a control has instead is `onKey(e)` and `onMouse(e, area)`: methods a
 program calls, that answer whether they used the event, and whose every branch
@@ -160,16 +160,16 @@ takes the flag and an event carries the button and the position, so a `List`
 that selects on a click is TypeScript and not a new helper.
 
 **Colour quantisation for a terminal that is not truecolor.** `setOutputMode`
-takes `"256"`, `"216"` and `"grayscale"`, and the styles in `lib/tui/style.ts`
+takes `"256"`, `"216"` and `"grayscale"`, and the styles in `lib/@tsllvm/tui/style.ts`
 are 24-bit. A terminal in one of the narrower modes gets the low bits of an RGB
 value rather than the nearest colour it has, which is wrong and is a table.
 
 **Widgets that were not built.** ratatui has `Canvas` shapes (lines, rectangles,
-maps), `Calendar` and `LineGauge`. Each is TypeScript in `lib/tui/` and none
+maps), `Calendar` and `LineGauge`. Each is TypeScript in `lib/@tsllvm/tui/` and none
 needs anything from the C.
 
 **The controls that are built** are `Input`, `TextArea`, `Checkbox`,
-`RadioGroup`, `Select` and `Menu`, in `lib/tui/input.ts` and `lib/tui/menu.ts`.
+`RadioGroup`, `Select` and `Menu`, in `lib/@tsllvm/tui/input.ts` and `lib/@tsllvm/tui/menu.ts`.
 Text is held as grapheme clusters from `tsllvm:tui`'s own walk, which is the
 same one that draws: a backspace by codepoint takes one person off a family
 emoji and leaves a bare accent behind an `é`, and a selection by character cuts
@@ -196,7 +196,7 @@ Built against this layer, as the proof it can carry one: `examples/tui/vim.ts`.
 Splits, a file tree, syntax highlighting, modal editing, a menu bar, a command
 line, and a shell in a pane. What it needed that was not here:
 
-**A document that is not `TextArea`.** `lib/tui/rope.ts`. A balanced tree whose
+**A document that is not `TextArea`.** `lib/@tsllvm/tui/rope.ts`. A balanced tree whose
 leaves hold a run of lines, so an edit is a walk of the depth and a copy of one
 leaf. `TextArea` held `string[][]` and rebuilt it, which is right for a form
 field and is 212 us a keystroke on fifty thousand lines wherever in the file the
@@ -221,7 +221,7 @@ second cache of the rows it draws, because it draws a cell at a time.
 Splits put two cursors on one buffer, and two cursors far apart is exactly what
 turns a gap buffer back into a copy of the file per keystroke.
 
-**Windows are a tree over the layout solver**, `lib/tui/split.ts`. `ctrl-w
+**Windows are a tree over the layout solver**, `lib/@tsllvm/tui/split.ts`. `ctrl-w
 hjkl` is geometry and not the tree: two panes can be siblings and not touch,
 and two that touch can be cousins. Found by walking the tree it also answered
 nothing when the cursor sat on the row a separator occupies.
@@ -230,7 +230,7 @@ nothing when the cursor sat on the row a separator occupies.
 and a `View` holds a remembered one, so two windows on one file each stay where
 they were looking. That is vim's own model and it is why `focus`/`sync` exist.
 
-**The tokeniser is a table per language**, `lib/tui/syntax.ts`, with a state
+**The tokeniser is a table per language**, `lib/@tsllvm/tui/syntax.ts`, with a state
 number carried from one line to the next for what a block comment and a
 template literal leave open. Rust's comments nest and C's do not, which is why
 the state is a depth. Five languages, one pass, no backtracking.
@@ -242,13 +242,13 @@ built now, so a regex-driven tokeniser is possible; the hand-written scanner
 stayed because it is one pass and needs no matcher call per pattern per
 position.
 
-**A terminal inside a terminal** is `lib/tui/vt.ts` over `tsllvm:pty`. The
+**A terminal inside a terminal** is `lib/@tsllvm/tui/vt.ts` over `tsllvm:pty`. The
 parser opens nothing, which is what makes it testable: a scene feeding it a
 fixed string records the same frame every time, where one that spawned a shell
 would record that machine's hostname. Real neovim runs in a pane, takes the
 alternate screen and reports its buffer modified.
 
-**A tree widget and its icons** are `lib/tui/tree.ts`. Nerd Font glyphs are one
+**A tree widget and its icons** are `lib/@tsllvm/tui/tree.ts`. Nerd Font glyphs are one
 Private Use Area codepoint and `widthOf` measures them as one cell, so a tree
 drawn with them lines up; the ASCII set is the default, because a terminal
 without the font draws a replacement box for every icon.

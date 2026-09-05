@@ -12,7 +12,7 @@
 //!
 //! This is the table, and it takes what a table can spell: doubles, packed
 //! colours, `Float64Array` windows and `i64` handles. What a program is meant
-//! to write against is `tsllvm:gfx`, the TypeScript over it in `lib/gfx/`,
+//! to write against is `tsllvm:gfx`, the TypeScript over it in `lib/@tsllvm/gfx/`,
 //! where a `Vector2` is a class and a `Color` is a class and neither allocates.
 
 use super::super::*;

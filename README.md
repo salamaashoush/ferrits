@@ -580,7 +580,7 @@ encoder; it was measured against termpaint and beat it 11x to 34x on time and
 by six on the bytes a frame emits, which is the number that decides it because
 it is what a session over a network pays. `runtime/tui.c` is seventeen helpers
 and nothing above them. Everything else (the layout solver, the text wrapping,
-every widget) is TypeScript in `lib/tui/`, compiled with the
+every widget) is TypeScript in `lib/@tsllvm/tui/`, compiled with the
 program that imports it, which is what makes a widget tree monomorphic classes
 with vtables over reference counting and no collector to pause a frame.
 
@@ -693,7 +693,7 @@ stacks, framebuffers, and the blend and depth state, for the pass this layer
 has no name for.
 
 `Vector2`, `Vector3`, `Matrix`, `Color` and `Rectangle` are ordinary TypeScript
-classes in `lib/gfx/math.ts`, not compiler builtins. That is measured rather
+classes in `lib/@tsllvm/gfx/math.ts`, not compiler builtins. That is measured rather
 than assumed: 5,000,000 iterations, `--release`, minimum of fifteen runs.
 
 ```

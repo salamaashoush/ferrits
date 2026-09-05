@@ -1,0 +1,11 @@
+{
+  "name": "@tsllvm/tui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The widget layer over `tsllvm:tui`, compiled with the program that draws with it.",
+  "type": "module",
+  "exports": {
+    "./widgets": "./widgets.ts",
+    "./editor": "./editor.ts"
+  }
+}

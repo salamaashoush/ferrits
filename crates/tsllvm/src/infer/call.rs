@@ -1790,7 +1790,7 @@ impl<'a> Infer<'a> {
         }
         // `new Array<T>(n)`, which is how a program asks for a payload of a
         // length instead of growing one a push at a time. `Canvas` in
-        // `lib/tui/` is what wanted it: a braille grid is one allocation whose
+        // `lib/@tsllvm/tui/` is what wanted it: a braille grid is one allocation whose
         // size the constructor already knows, and reaching it through `push`
         // meant a dozen reallocations per chart.
         //

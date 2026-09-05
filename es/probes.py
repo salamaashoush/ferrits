@@ -234,7 +234,7 @@ WITNESS = {
     "ArrayBuffer": "new ArrayBuffer(8)",
     "Date": "new Date(0)",
     "RegExp": "/a/",
-    # Temporal's types are `lib/temporal/` classes, so the checker names them
+    # Temporal's types are `lib/global/temporal/` classes, so the checker names them
     # by their bare class name rather than by a path. Each is built by a static
     # or a constructor and none of them by a literal, so every one has to be
     # written down here.

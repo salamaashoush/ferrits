@@ -448,7 +448,7 @@ fn renumber(body: &str, n: &mut u64) -> String {
 }
 
 /// Node's own resolution for a duration: whole nanoseconds divided down, so
-/// six decimal places at most. `lib/test/report.ts` rounds the same way.
+/// six decimal places at most. `lib/node/test/report.ts` rounds the same way.
 fn ms(d: f64) -> String {
     let r = (d * 1e6).round() / 1e6;
     format!("{r}")

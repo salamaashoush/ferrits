@@ -2,12 +2,12 @@
 // members of `Temporal` living on surfaces the API table laid out.
 //
 // The point of this file is what it does *not* write. `Temporal` never appears
-// in it, so the unresolved-reference scan that carries `lib/temporal/` finds no
+// in it, so the unresolved-reference scan that carries `lib/global/temporal/` finds no
 // reason to; what carries it is the member name, which is
 // `GLOBAL_LIBRARY_MEMBERS` in `crates/tsllvm/src/api/mod.rs`. A row in `crates/tsllvm/src/api/date.rs`
 // could not have declared these: an `Instant` is an ordinary program class in
 // a `lib/` module, with no `ty::BUILTINS` row and no `t!` arm to spell its
-// type, so the declaration and the body are both in `lib/temporal/extend.ts`
+// type, so the declaration and the body are both in `lib/global/temporal/extend.ts`
 // through the same declaration merging a program's own extension uses.
 import { statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 

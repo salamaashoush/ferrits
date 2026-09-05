@@ -1,6 +1,6 @@
 # Prompt: Temporal, and the time zone database under the last class of it
 
-`Temporal` is `lib/temporal/`, reached as the global node has it. All nine
+`Temporal` is `lib/global/temporal/`, reached as the global node has it. All nine
 classes are built and byte-identical to node. This file is what that cost and
 what it decided; what is left of the surface is `toLocaleString` on each class,
 which is `Intl` and is `NEXT-ICU.md`.
@@ -12,14 +12,14 @@ nothing else. node's `Temporal` is a global that no program imports, so
 `GLOBAL_LIBRARIES` beside it maps the name to the file:
 
 ```rust
-pub static GLOBAL_LIBRARIES: &[(&str, &str)] = &[("Temporal", "lib/temporal/index.ts")];
+pub static GLOBAL_LIBRARIES: &[(&str, &str)] = &[("Temporal", "lib/global/temporal/index.ts")];
 ```
 
 Three things happen from that one row.
 
 **The loader adds the dependency.** After a file is parsed, `globals_used`
 reads oxc's `root_unresolved_references`. A file that names `Temporal` and
-never binds it gets `lib/temporal/index.ts` added to its `deps` and
+never binds it gets `lib/global/temporal/index.ts` added to its `deps` and
 `value_deps`, so the module's body runs and its order is constrained like any
 import's. A file that never writes the name compiles nothing of it.
 
@@ -48,7 +48,7 @@ which is the rule every other global here follows.
 
 ## What the library is
 
-`lib/temporal/`, five files, and the split is the import cycle: this compiler
+`lib/global/temporal/`, five files, and the split is the import cycle: this compiler
 refuses one, and the five plain types name each other, so they share a file.
 
 - `iso.ts` is the calendar as arithmetic over a day number, which is Howard
@@ -275,7 +275,7 @@ takes a nullish one too: `Number(undefined)` is NaN and `Number(null)` is zero.
 **A member of this surface may live on another one.** `toTemporalInstant` is on
 `Date.prototype` and the four instants are on `Stats`, and no row in
 `crates/tsllvm/src/api/` can spell what they answer: a class here is an ordinary program
-class with no `ty::BUILTINS` row and no `t!` arm. `lib/temporal/extend.ts`
+class with no `ty::BUILTINS` row and no `t!` arm. `lib/global/temporal/extend.ts`
 carries the declaration and the body through the same declaration merging
 `crates/tsllvm/src/infer/extend.rs` gives a program, and `GLOBAL_LIBRARY_MEMBERS` in
 `crates/tsllvm/src/api/mod.rs` is what carries this module into a file that names one of them
