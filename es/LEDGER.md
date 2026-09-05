@@ -13,8 +13,8 @@ table is not the whole surface: `Array.prototype.map`, `Math.PI` and the
 global functions are each built with no row in it, and a grep reports all
 three as missing.
 
-- **595** built
-- **111** declared and refused by name
+- **596** built
+- **110** declared and refused by name
 - **13** refused, and not in the API table at all
 - **110** on a type that does not exist here
 - **61** known to the checker, no probe could call them
@@ -322,10 +322,9 @@ built for the first time needs an example beside it.
 Members that build are counted and not listed; what is written out is what
 is not there yet, with the sentence the compiler answers with.
 
-### (globals) — 9 built, 1 declared, 0 undeclared, 1 no type, 0 unclear
+### (globals) — 10 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 
 - `eval` no-type — `eval` is not defined. Did you mean `equal`?
-- `structuredClone` declared — `structuredClone` is declared and not built yet
 
 ### AggregateError.prototype — 0 built, 0 declared, 0 undeclared, 1 no type, 0 unclear
 

@@ -1037,8 +1037,8 @@ generator rather than copied:
 <!-- ledger:counts -->
 
 ```
- 595  built
- 111  declared and refused by name
+ 596  built
+ 110  declared and refused by name
   13  refused, and not in the API table at all
  110  on a type that does not exist here
   61  known to the checker, no probe could call them
