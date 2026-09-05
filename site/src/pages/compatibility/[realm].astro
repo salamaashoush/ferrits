@@ -2,8 +2,7 @@
 import Base from '../../layouts/Base.astro';
 import Group from '../../components/Group.astro';
 import Verdict from '../../components/Verdict.astro';
-import { data, REALMS, VERDICTS, rows, tally, groupBy, pct, shortCommit, type Row } from '../../lib/ledger';
-import { REPO } from '../../site';
+import { data, REALMS, VERDICTS, rows, tally, groupBy, pct, type Row } from '../../lib/ledger';
 
 export function getStaticPaths() {
   return REALMS.map((r) => ({ params: { realm: r.id } }));
@@ -55,8 +54,7 @@ if (realm.id === 'ecmascript') {
   <p class="lede">{realm.blurb}</p>
   <p class="muted">
     {c.built.toLocaleString()} of {c.total.toLocaleString()} built ({pct(c.built, c.total)}).
-    Compiler {data.compiler.version} at <a href={`${REPO}/commit/${data.compiler.commit}`}><code>{shortCommit()}</code></a>,
-    surface from {data.engines.join(' and ')}.
+    Compiler {data.compiler.version}, surface from {data.engines.join(' and ')}.
   </p>
   <div class="legend">
     {VERDICTS.map((v) => <span><Verdict v={v} /> {c[v].toLocaleString()}</span>)}

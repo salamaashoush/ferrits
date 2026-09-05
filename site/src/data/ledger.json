@@ -1,8 +1,7 @@
 {
   "schema": 1,
   "compiler": {
-    "version": "tsllvm 0.1.0",
-    "commit": "e843124329bcbd9d50e953302ff199c38626c8c7"
+    "version": "tsllvm 0.1.0"
   },
   "engines": [
     "node 26.8.1",

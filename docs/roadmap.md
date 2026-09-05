@@ -18,7 +18,7 @@ compiler answers today as follows.
 <!-- ledger:counts -->
 
 ```
-compiler tsllvm 0.1.0 at e843124329, surface from node 26.8.1 and bun 1.4.0
+compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    677       106          13      114          0       41    951

@@ -10,8 +10,8 @@ use super::verdicts::Verdict;
 use super::{Ledger, Row};
 
 /// The rows as JSON, sorted and stable, with the provenance the page prints:
-/// the compiler's version and commit, and the engines the surface was
-/// enumerated from. No timestamp, so two runs against one compiler write the
+/// the compiler's version and the engines the surface was enumerated from.
+/// No timestamp and no commit, so two runs against one compiler write the
 /// same bytes.
 pub fn json(l: &Ledger) -> String {
     let mut realms = serde_json::Map::new();
@@ -54,7 +54,7 @@ pub fn json(l: &Ledger) -> String {
 
     let doc = serde_json::json!({
         "schema": 1,
-        "compiler": { "version": l.compiler_version, "commit": l.compiler_commit },
+        "compiler": { "version": l.compiler_version },
         "engines": l.engines,
         "verdicts": Verdict::ALL.iter().map(|v| serde_json::json!({ "word": v.word(), "label": v.label() })).collect::<Vec<_>>(),
         "counts": { "all": counts_json(&l.counts(None)), "realms": realms, "editions": editions },
@@ -116,9 +116,8 @@ pub fn markdown(l: &Ledger) -> String {
     w(&mut s, "");
     let _ = writeln!(
         s,
-        "Compiler `{}` at `{}`. The ECMAScript surface is enumerated from {} and unioned, because no one engine is the standard; node's surface is enumerated from node alone.",
+        "Compiler `{}`. The ECMAScript surface is enumerated from {} and unioned, because no one engine is the standard; node's surface is enumerated from node alone.",
         l.compiler_version,
-        &l.compiler_commit[..l.compiler_commit.len().min(10)],
         l.engines.join(" and ")
     );
     w(&mut s, "");

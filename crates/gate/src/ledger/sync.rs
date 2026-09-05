@@ -24,9 +24,8 @@ pub fn block(l: &Ledger) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "compiler {} at {}, surface from {}",
+        "compiler {}, surface from {}",
         l.compiler_version,
-        &l.compiler_commit[..l.compiler_commit.len().min(10)],
         l.engines.join(" and ")
     );
     s.push('\n');

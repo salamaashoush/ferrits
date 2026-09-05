@@ -24,11 +24,17 @@
 //!
 //! Every probe's answer is cached under the compiler's hash and the probe's
 //! text, so a run against an unchanged compiler is seconds, and the output is
-//! deterministic: sorted rows, no timestamps, the commit and the engine
-//! versions as provenance. `gate ledger` writes `docs/ledger.md`, the JSON the
-//! site reads, and the counts into `docs/roadmap.md`; `gate ledger --check`
-//! regenerates and fails where the committed JSON differs, which is the
-//! `ledger` group.
+//! deterministic: sorted rows, no timestamps, the compiler's version and the
+//! engine versions as provenance. `gate ledger` writes `docs/ledger.md`, the
+//! JSON the site reads, and the counts into `docs/roadmap.md`; `gate ledger
+//! --check` regenerates and fails where the committed JSON differs, which is
+//! the `ledger` group.
+//!
+//! The provenance names no git commit. It used to name `HEAD`, which made the
+//! `ledger` group unsatisfiable: writing the file and committing it moves
+//! `HEAD` past the value just written, so the next run disagreed with the file
+//! it had itself produced. What identifies the answer is the compiler and the
+//! engines, both of which the documents still carry.
 
 mod editions;
 mod probes;
@@ -175,7 +181,6 @@ fn write(path: &Path, text: &str) {
 pub struct Ledger {
     pub rows: Vec<Row>,
     pub engines: Vec<String>,
-    pub compiler_commit: String,
     pub compiler_version: String,
 }
 
@@ -590,18 +595,7 @@ pub fn measure(ctx: &Ctx) -> Ledger {
     rows.extend(table::rows(&ctx.root));
     rows.sort_by(|a, b| (a.realm, &a.group, &a.surface, &a.name).cmp(&(b.realm, &b.group, &b.surface, &b.name)));
 
-    Ledger { rows, engines, compiler_commit: commit(&ctx.root), compiler_version: version(ctx) }
-}
-
-fn commit(root: &Path) -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+    Ledger { rows, engines, compiler_version: version(ctx) }
 }
 
 fn version(ctx: &Ctx) -> String {

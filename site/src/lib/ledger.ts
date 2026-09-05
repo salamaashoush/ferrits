@@ -46,7 +46,7 @@ export const REALMS = [
 
 export const data = ledger as unknown as {
   schema: number;
-  compiler: { version: string; commit: string };
+  compiler: { version: string };
   engines: string[];
   counts: { all: Counts; realms: Record<string, Counts>; editions: Record<string, { built: number; total: number }> };
   rows: Row[];
@@ -89,8 +89,4 @@ export function spell(r: Row): string {
     return r.surface === r.group ? r.name : `${r.surface}.${r.name}`;
   }
   return `${r.surface}.${r.name}`;
-}
-
-export function shortCommit(): string {
-  return data.compiler.commit.slice(0, 10);
 }
