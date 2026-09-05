@@ -149,6 +149,10 @@ pub struct Emitter<'a> {
     /// The type at every `Const::CloneOf`, which is every walk's starting
     /// point. What it is for is in `memo_free_layouts`.
     clone_roots: Vec<Ty>,
+    /// The classes needing an *exact* clone beside the dispatching one,
+    /// because a base-typed value may be any of them. `hierarchy_clone` says
+    /// why the two are separate symbols.
+    clone_exacts: std::collections::BTreeMap<String, String>,
     /// The layouts whose clone needs no memo entry, by their clone symbol.
     /// Empty until `memo_free_layouts` has run, which is once and before the
     /// first walk is written.
@@ -313,6 +317,7 @@ impl<'a> Emitter<'a> {
             cells: std::collections::BTreeMap::new(),
             clones: std::collections::BTreeMap::new(),
             clone_roots: Vec::new(),
+            clone_exacts: std::collections::BTreeMap::new(),
             memo_free: std::collections::HashSet::new(),
             shares: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
@@ -801,11 +806,18 @@ impl<'a> Emitter<'a> {
                 .filter(|(k, _)| !written.contains(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            let exacts: Vec<(String, String)> = self
+                .clone_exacts
+                .iter()
+                .filter(|(k, _)| !written.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             if pending.is_empty()
                 && cells.is_empty()
                 && fins.is_empty()
                 && clones.is_empty()
                 && shares.is_empty()
+                && exacts.is_empty()
             {
                 break;
             }
@@ -819,7 +831,12 @@ impl<'a> Emitter<'a> {
             // a record holding a record holding an array needs all three.
             for (sym, ty) in clones {
                 written.insert(sym.clone());
-                let text = self.layout_clone_body(&sym, &ty);
+                let text = self.layout_clone_body(&sym, &ty, false);
+                m.push_str(&text);
+            }
+            for (sym, class) in exacts {
+                written.insert(sym.clone());
+                let text = self.layout_clone_body(&sym, &Ty::Class(class), true);
                 m.push_str(&text);
             }
             for (sym, owner) in pending {
@@ -3791,7 +3808,7 @@ impl<'a> Emitter<'a> {
     /// hands over one of three things and only the third is a value to copy.
     /// Putting them here rather than at the field keeps a call to a clone one
     /// instruction wherever the field cannot be either.
-    fn layout_clone_body(&mut self, sym: &str, ty: &Ty) -> String {
+    fn layout_clone_body(&mut self, sym: &str, ty: &Ty, exact: bool) -> String {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
         let undef = self.t();
@@ -3847,7 +3864,24 @@ impl<'a> Emitter<'a> {
                 self.line(format!("ret ptr {out}"));
             }
             other => match self.layout_of(other) {
-                Some(owner) => self.record_clone(other, &owner),
+                Some(owner) => {
+                    // A class a value of this type may be a *subclass* of goes
+                    // through its vtable first, for the reason the release
+                    // beside it does. The exact body is the same function with
+                    // this test off, which is what stops the dispatch calling
+                    // itself for a class that is its own descendant.
+                    let kin = match &owner {
+                        FieldOwner::Class(c) if !exact => self.hierarchy_of(c),
+                        _ => Vec::new(),
+                    };
+                    if kin.is_empty() {
+                        self.record_clone(other, &owner);
+                    } else {
+                        let FieldOwner::Class(c) = &owner else { unreachable!() };
+                        let c = c.clone();
+                        self.hierarchy_clone(&c, &kin);
+                    }
+                }
                 // Refused by `crossable` before it reaches here, and a pointer
                 // handed back unchanged is the one answer that cannot corrupt
                 // anything if that ever stops being true.
@@ -3903,35 +3937,51 @@ impl<'a> Emitter<'a> {
             if !walked.insert(here.clone()) {
                 continue;
             }
-            let mut under = |t: &Ty, held: bool, q: &mut Vec<Ty>| {
+            // Each child of this layout, and whether a container holds it: a
+            // container has as many slots as it likes, so two of them may be
+            // one object whatever the count says.
+            let mut children: Vec<(Ty, bool)> = Vec::new();
+            match &ty {
+                Ty::Array(e) => children.push(((**e).clone(), true)),
+                Ty::Map(k, v) => {
+                    children.push(((**k).clone(), true));
+                    children.push(((**v).clone(), true));
+                }
+                Ty::Dict(v) => children.push(((**v).clone(), true)),
+                Ty::Set(k) => children.push(((**k).clone(), true)),
+                other => {
+                    if let Some(owner) = self.layout_of(other) {
+                        // A class a value may be a *subclass* of is copied by
+                        // whichever walk its vtable names, so every one of
+                        // those layouts is reachable from here and neither end
+                        // is at one position. Both are memoised.
+                        if let FieldOwner::Class(c) = &owner {
+                            for d in self.hierarchy_of(c) {
+                                children.push((Ty::Class(d), true));
+                            }
+                            if !self.hierarchy_of(c).is_empty() {
+                                container.insert(here.clone());
+                            }
+                        }
+                        for (_, fty, _) in self.layout_fields(&owner).0 {
+                            children.push((fty, false));
+                        }
+                    }
+                }
+            }
+            for (t, held) in children {
                 let t = t.inner().clone();
                 if !crate::rc::runtime_counts(&t) {
-                    return;
+                    continue;
                 }
                 let k = clone_symbol_of(&t);
                 if held {
                     container.insert(k.clone());
-                } else if positions.get(&k).is_none_or(|n| *n == 0) {
+                } else if !positions.contains_key(&k) {
                     parent.insert(k.clone(), here.clone());
                 }
                 *positions.entry(k).or_default() += 1;
-                q.push(t);
-            };
-            match &ty {
-                Ty::Array(e) => under(e, true, &mut queue),
-                Ty::Map(k, v) => {
-                    under(k, true, &mut queue);
-                    under(v, true, &mut queue);
-                }
-                Ty::Dict(v) => under(v, true, &mut queue),
-                Ty::Set(k) => under(k, true, &mut queue),
-                other => {
-                    if let Some(owner) = self.layout_of(other) {
-                        for (_, fty, _) in self.layout_fields(&owner).0 {
-                            under(&fty, false, &mut queue);
-                        }
-                    }
-                }
+                queue.push(t);
             }
         }
         // One pass per layout, and a layout whose parent is not yet decided is
@@ -3959,6 +4009,54 @@ impl<'a> Emitter<'a> {
             }
         }
         free
+    }
+
+    /// The classes a value declared as this one may actually be, or nothing
+    /// where there is only ever the one layout.
+    fn hierarchy_of(&self, class: &str) -> Vec<String> {
+        if !self.a.classes.get(class).is_some_and(|i| i.polymorphic)
+            || !crate::infer::Infer::has_descendant(self.a, class)
+        {
+            return Vec::new();
+        }
+        self.descendants(class)
+    }
+
+    /// The copy for a class a value of this type may be a subclass of.
+    ///
+    /// A walk is written from the fields a layout has, and a base's are a
+    /// prefix of a subclass's, so a base-typed copy would leave the rest of a
+    /// subclass behind and allocate the wrong size for it. Which class the
+    /// value *is* is its vtable, which is how the release beside it decides
+    /// too, so this is a test per class and then that class's own walk. It is
+    /// `dyn Clone`'s question in Rust and it takes the same answer.
+    ///
+    /// The memo entry is the exact walk's rather than this one's, so it is
+    /// made once and under the layout that was actually copied.
+    fn hierarchy_clone(&mut self, class: &str, kin: &[String]) {
+        let vp = self.t();
+        self.line(format!("{vp} = getelementptr inbounds %C.{class}, ptr %p, i32 0, i32 0"));
+        let vt = self.t();
+        self.line(format!("{vt} = load ptr, ptr {vp}"));
+        for (i, d) in kin.iter().enumerate() {
+            let sym = clone_exact_symbol_of(d);
+            self.clone_exacts.insert(sym.clone(), d.clone());
+            let last = i + 1 == kin.len();
+            let miss = format!("cm{}_{i}", self.tmp);
+            if !last {
+                let eq = self.t();
+                self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
+                let hit = format!("ch{}_{i}", self.tmp);
+                self.line(format!("br i1 {eq}, label %{hit}, label %{miss}"));
+                let _ = writeln!(self.body, "{hit}:");
+            }
+            let out = self.t();
+            self.line(format!("{out} = call ptr @{sym}(ptr %p, ptr %memo)"));
+            self.line(format!("ret ptr {out}"));
+            if !last {
+                let _ = writeln!(self.body, "{miss}:");
+            }
+        }
     }
 
     /// The body of a record's or a tuple's clone, from the `live` block on.
@@ -6884,6 +6982,15 @@ fn share_symbol_of(ty: &Ty) -> String {
 /// Whether this is one of the three spellings of a string type.
 fn is_str(t: &Ty) -> bool {
     matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+}
+
+/// The walk for exactly this class, with no test of what the value is.
+///
+/// A second symbol beside `clone_symbol_of` rather than a flag, because the
+/// dispatching one names it: a class is in its own descendant list, so one
+/// symbol would be a call to itself.
+fn clone_exact_symbol_of(class: &str) -> String {
+    format!("ts.cloneat.C.{class}")
 }
 
 fn clone_symbol_of(ty: &Ty) -> String {

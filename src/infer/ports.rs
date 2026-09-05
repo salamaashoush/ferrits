@@ -397,18 +397,26 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
             let Some(info) = a.classes.get(c) else {
                 return Err(format!("a `{c}` has no layout in this program"));
             };
-            if info.polymorphic {
-                return Err(format!(
-                    "a `{c}` is part of a class hierarchy, and the copy is written from the \
-                     fields the type names rather than the ones the value has. Send a record \
-                     with the fields it needs"
-                ));
-            }
             seen.push(key);
-            let fields = info.fields.clone();
-            let out = fields.iter().try_for_each(|f| {
-                carriable(a, &f.ty, seen)
-                    .map_err(|why| format!("`{c}`, whose `{}` is the problem: {why}", f.name))
+            // Every class a value declared as this one may be, because the
+            // copy is whichever of their walks the value's vtable names. A
+            // subclass with a field this cannot copy stops the base too, which
+            // is right: the base is what the program would have sent.
+            let kin: Vec<String> = if info.polymorphic {
+                a.class_order
+                    .iter()
+                    .filter(|n| Infer::derives_from(a, n, c))
+                    .cloned()
+                    .collect()
+            } else {
+                vec![c.clone()]
+            };
+            let out = kin.iter().try_for_each(|d| {
+                let fields = a.classes.get(d).map(|i| i.fields.clone()).unwrap_or_default();
+                fields.iter().try_for_each(|f| {
+                    carriable(a, &f.ty, seen)
+                        .map_err(|why| format!("`{d}`, whose `{}` is the problem: {why}", f.name))
+                })
             });
             seen.pop();
             out

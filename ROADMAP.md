@@ -978,13 +978,11 @@ These are compile errors with a specific message, never silent divergence:
   turn. `DisposableStack` and `AsyncDisposableStack` are declared and not built
 - `next(v)` sending a value into a generator, and `return v` out of one
 - cancelling a task, and any scope that owns its children
-- a class *hierarchy* crossing a port, and a `MessagePort` crossing one.
-  Numbers, booleans, strings, records, tuples, arrays, tables, sets, typed
-  arrays, buffers, dates, bigints, regular expressions, blobs, `Error` and a
-  monomorphic class all cross, each by the copy or the share its own shape
-  asks for. A hierarchy is refused because the walk is written from the fields
-  the static type declares, which is `dyn Clone`'s problem in Rust and wants
-  its answer, a clone slot on the vtable. A port is refused because the pair it
+- a `MessagePort` crossing a port. Numbers, booleans, strings, records,
+  tuples, arrays, tables, sets, typed arrays, buffers, dates, bigints, regular
+  expressions, blobs, `Error` and a class all cross, each by the copy or the
+  share its own shape asks for, and a class in a hierarchy is copied as
+  whichever class its vtable says it is. A port is refused because the pair it
   carries is in its type, and two files that never read each other would have
   to agree about a third
 - a `tsllvm:parallel` body that calls out, throws, or is `async`. What it may

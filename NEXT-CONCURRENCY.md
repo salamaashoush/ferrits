@@ -1586,13 +1586,22 @@ which is the mechanism this project already has for a difference it means to
 keep. Refusing was the other honest answer and it is worse: it stops a program
 that would work, over a copy this compiler can make exactly.
 
-**A hierarchy is refused by name**, and that is `dyn Clone`'s problem in Rust
-rather than a gap in the decision. The walk is written from the fields the
-static type declares, so a value that is a subclass has fields it would not
-reach and a vtable the copy would carry into the wrong layout. Rust answers it
-with a clone slot on the trait object; the same answer works here, this
-compiler already emitting a vtable per class, and it is the next thing in this
-area rather than a thing it cannot do.
+**A hierarchy takes `dyn Clone`'s answer**, which is the same question Rust
+asks. A walk is written from the fields a layout has, and a base's are a prefix
+of a subclass's, so a base-typed copy would leave the rest behind and allocate
+the wrong size for it. Which class the value *is* is its vtable, which is how
+the release beside it already decides, so the copy tests that first and then
+runs that class's own walk. No slot was added to the vtable for it: the test is
+a comparison against `@vt.X` per class, which is what `emit_release` does and
+which keeps the vslot indices where they are.
+
+Two symbols per class rather than one, because a class is in its own descendant
+list and one symbol would be a call to itself: `ts.clone.C.X` dispatches and
+`ts.cloneat.C.X` is the layout copy. The memo entry is the exact walk's, so it
+is made once and under the layout that was actually copied, and every class in
+a hierarchy is memoised whatever its position count. `carriable` walks every
+descendant's fields, so a subclass holding something uncopyable stops the base
+too, which is right: the base is what the program would have sent.
 
 **And `Blob` crosses now**, which is the last thing node clones that this had a
 type for and did not copy. Its bytes are copied rather than shared: it is
@@ -1643,10 +1652,6 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   `tsi_exc_ops` went per thread, because LLVM no longer folds
   `ts_current_exc_unknown`'s switch through them. A pad duplicated for the fast
   edge is what would fold again. See the section above for the numbers.
-- **A class hierarchy crossing a port.** A monomorphic class is copied into
-  its class and a hierarchy is refused, because the walk is written from the
-  fields the static type declares. A clone slot on the vtable is the answer,
-  and it is the same one Rust gives `dyn Clone`.
 - **A `MessagePort` crossing a port.** Node transfers one through a
   `transferList`, which is how a program hands a third thread a channel. What
   it needs is that the pair a port carries survive the crossing, and that pair
