@@ -126,6 +126,11 @@ enum {
   TS_MSG_ONLINE = 2,
   TS_MSG_STR = 3,
   TS_MSG_OBJ = 4,
+  // A `boolean`, which is neither a double nor a pointer and so cannot ride
+  // in either of the two above. One word either way; what differs is the
+  // listener's own parameter, and calling a closure through the wrong one is
+  // reading the value out of the wrong register.
+  TS_MSG_BOOL = 6,
   // One end telling the other it has gone. It goes through the queue every
   // message goes through rather than beside it, so `close` cannot arrive
   // before the last message the closing end sent.
@@ -256,6 +261,13 @@ struct TsWorker {
   // Whether each end has been closed. A closed end sends nothing and hears
   // nothing, which is node's answer: `postMessage` after `close` is a silent
   // no-op there and is one here.
+  //
+  // Written by whichever thread closes and read by both, so every access goes
+  // through the atomic builtins. Relaxed is all it needs: the flag is the
+  // whole message, nothing is published alongside it, and a send that misses
+  // one turn is dropped at the delivery instead. That is the same decision
+  // `stop` below was made under, and it is a plain `int32_t` for the same
+  // reason: clang refuses `__atomic_*` on an `_Atomic`-qualified type.
   int32_t closed[2];
   // The messages each end has been sent and has not yet handed over.
   //
@@ -331,7 +343,8 @@ typedef struct TsPort {
 // program wrote nor what node does.
 static void port_hold(TsWorker *w, int32_t side, int take, int give_back) {
   TsQueue *q = queue_at(w, side);
-  if (take && q && !w->holds[side] && !w->port_unrefed && !w->closed[side]) {
+  if (take && q && !w->holds[side] && !w->port_unrefed &&
+      !__atomic_load_n(&w->closed[side], __ATOMIC_RELAXED)) {
     tsi_pool_hold(q, 1);
     w->holds[side] = 1;
   } else if (give_back && w->holds[side] && q) {
@@ -443,6 +456,10 @@ static void emit_message(TsListener **head, int32_t kind, double v, void *val,
     else ts_str_drop(val);
     return;
   }
+  if (kind == TS_MSG_BOOL) {
+    tsi_emit_bool(head, v != 0);
+    return;
+  }
   tsi_emit_num(head, v);
 }
 
@@ -473,13 +490,13 @@ static void inbox_unlink(TsWorker *w, TsMessage *m) {
 static void worker_exited(TsWorker *w, double code);
 static void post_to(TsWorker *w, int32_t to, TsMessage *m);
 
-// Both ends hear it, which is node's answer and was measured rather than
-// assumed: `port1.close()` fires `close` on `port1` and on `port2`. The end
-// that is told gives back its hold, so a program that closes a port stops
-// keeping its loop up.
+// One end told, on that end's own thread and in a turn of its own loop.
+//
+// Freeing the listener lists is what makes a second telling do nothing, which
+// is what lets the closing end mark itself closed straight away and still hear
+// the event when its own message comes round.
 static void end_closed(TsWorker *w, int32_t side) {
-  if (w->closed[side]) return;
-  w->closed[side] = 1;
+  __atomic_store_n(&w->closed[side], 1, __ATOMIC_RELAXED);
   if (w->holds[side]) {
     TsQueue *q = queue_at(w, side);
     if (q) tsi_pool_hold(q, -1);
@@ -533,7 +550,8 @@ static void deliver(TsWork *work) {
     case TS_MSG_ONLINE: tsi_emit0(&w->on_online); break;
     case TS_MSG_CLOSE: end_closed(w, to); break;
     default:
-      if (!w->closed[to]) emit_message(listeners_at(w, to), kind, v, val, ops);
+      if (!__atomic_load_n(&w->closed[to], __ATOMIC_RELAXED))
+        emit_message(listeners_at(w, to), kind, v, val, ops);
       else if (ops && ops->drop) ops->drop(val);
       else if (val) ts_str_drop(val);
       break;
@@ -780,12 +798,20 @@ static void post_to(TsWorker *w, int32_t to, TsMessage *m) {
 //
 // A send on a closed end is a silent no-op, which is what node does.
 static int32_t sendable(TsWorker *w, int32_t from) {
-  return !w->exited && !w->closed[from] && !w->closed[1 - from];
+  return !w->exited && !__atomic_load_n(&w->closed[from], __ATOMIC_RELAXED) &&
+         !__atomic_load_n(&w->closed[1 - from], __ATOMIC_RELAXED);
 }
 
 static void send_num(TsWorker *w, int32_t from, double v) {
   if (!sendable(w, from)) return;
   post_to(w, 1 - from, message_new(w, v, 1 - from));
+}
+
+static void send_bool(TsWorker *w, int32_t from, int32_t v) {
+  if (!sendable(w, from)) return;
+  TsMessage *m = message_new(w, v ? 1 : 0, 1 - from);
+  m->kind = TS_MSG_BOOL;
+  post_to(w, 1 - from, m);
 }
 
 static void send_str(TsWorker *w, int32_t from, void *sv) {
@@ -809,6 +835,13 @@ static void send_obj(TsWorker *w, int32_t from, void *v, const TsElemOps *ops, T
 }
 
 void ts_worker_post(void *p, double v) { send_num(p, TS_END_HOST, v); }
+
+void ts_worker_post_bool(void *p, int32_t v) { send_bool(p, TS_END_HOST, v); }
+
+void ts_port_post_bool(void *p, int32_t v) {
+  TsPort *port = p;
+  send_bool(port->w, port->side, v);
+}
 
 void ts_worker_post_str(void *p, void *s) { send_str(p, TS_END_HOST, s); }
 
@@ -889,21 +922,26 @@ void ts_port_on_close(void *p, void *cb, double mode, const TsElemOps *ops) {
 // Both ends stop, which is what node's `close` does: further sending is
 // disabled on either side of the connection.
 //
-// The other end is told through the same queue every message goes through, so
-// `close` cannot arrive in front of the last message this end sent. This end
-// hears it straight away, there being nothing to order it against.
+// Both ends are *told* through the same queue every message goes through, so
+// a `close` cannot arrive in front of the last message the closing end sent,
+// and this end hears it in a turn of its own loop rather than inside the call.
+// That is node's ordering and a program can see the difference: a `close`
+// fired from inside `close()` would come out in front of messages another
+// channel had already queued.
 void ts_port_close(void *p) {
   TsPort *port = p;
   TsWorker *w = port->w;
   int32_t side = port->side;
-  if (w->closed[side]) return;
+  if (__atomic_exchange_n(&w->closed[side], 1, __ATOMIC_RELAXED)) return;
   int32_t other = 1 - side;
-  if (!w->closed[other] && !w->exited) {
-    TsMessage *m = message_new(w, 0, other);
+  for (int32_t to = 0; to < 2; to++) {
+    if (to == other && (__atomic_load_n(&w->closed[other], __ATOMIC_RELAXED) || w->exited)) {
+      continue;
+    }
+    TsMessage *m = message_new(w, 0, to);
     m->kind = TS_MSG_CLOSE;
-    post_to(w, other, m);
+    post_to(w, to, m);
   }
-  end_closed(w, side);
 }
 
 // `start`, which node's `MessagePort` has for the half of the standard's port

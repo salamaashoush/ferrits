@@ -218,6 +218,10 @@ pub fn crossable(a: &Analysis, t: &Ty) -> Result<(), String> {
         // null pointer and `null` is a singleton, and sharing either is the
         // no-op a persistent count already makes it.
         Ty::Opt(inner, _) if is_str(inner) => Ok(()),
+        // A `boolean` is neither a double nor a pointer, so it travels as
+        // neither: it has an emit shape of its own, which is the whole of what
+        // it needed.
+        Ty::Bool | Ty::BoolLit(_) => Ok(()),
         _ if crossable_pointer(t) => carriable(a, t, &mut Vec::new()),
         Ty::Opt(inner, _) if crossable_pointer(inner) => carriable(a, inner, &mut Vec::new()),
         // What is left is one of two things and the walk tells them apart. A

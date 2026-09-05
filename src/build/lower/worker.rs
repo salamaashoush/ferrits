@@ -28,6 +28,7 @@ fn helper(what: &Ty, port: bool) -> Option<&'static str> {
     let pick = |a, b| Some(if port { b } else { a });
     match what {
         Ty::Num | Ty::NumSet(_) => pick("ts_worker_post", "ts_port_post"),
+        Ty::Bool | Ty::BoolLit(_) => pick("ts_worker_post_bool", "ts_port_post_bool"),
         Ty::Opt(inner, _) if **inner == Ty::Num => pick("ts_worker_post", "ts_port_post"),
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => pick("ts_worker_post_str", "ts_port_post_str"),
         Ty::Opt(inner, _) if matches!(&**inner, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => {
@@ -61,7 +62,8 @@ pub fn post<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`postMessage` needs the message");
     };
-    let (rv, ty, r) = b.expr_as(arg, &want, Repr::F64)?;
+    let vr = if matches!(want.inner(), Ty::Bool | Ty::BoolLit(_)) { Repr::Int } else { Repr::F64 };
+    let (rv, ty, r) = b.expr_as(arg, &want, vr)?;
     let v = b.materialise(rv, ty, r);
     // The copy is made in the runtime rather than here, and the two constants
     // are what it needs to make one: the walk for this layout, which the

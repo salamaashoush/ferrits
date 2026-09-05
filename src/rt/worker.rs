@@ -64,6 +64,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_worker_thread_name", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_post", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_post", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // And for a `boolean`, which is neither a double nor a pointer: what
+    // differs is the listener's own parameter, and calling a closure through
+    // the wrong one reads the value out of the wrong register.
+    rt("ts_worker_post_bool", "void", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_post_bool", "void", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The same two for a string, which is the one counted value that crosses.
     // It is shared rather than copied: a string here is immutable, so what a
     // structured clone would have made is a second one nothing can tell from

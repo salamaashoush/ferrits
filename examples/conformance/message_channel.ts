@@ -10,6 +10,12 @@
 // Both ends are `MessagePort`s, so which end a value stands for cannot be told
 // from the object it names. A `MessagePort` is therefore the conversation and
 // a side, which is what lets `port1.postMessage` deliver to `port2`.
+//
+// One port receives at a time, and the second channel starts only once the
+// first is done with. Which of two ports on one loop is drained first is
+// node's own scheduling rather than either port's order; each port's own
+// messages arrive in the order they were sent in both, which is the thing a
+// port promises.
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 
 interface Job {
@@ -17,36 +23,39 @@ interface Job {
   tags: string[];
 }
 
-const ch = new MessageChannel();
+const jobs = new MessageChannel();
+const flags = new MessageChannel();
 
-// What each end may send is read off the annotation the *other* end's
-// listener wrote, which is the same rule a worker's pair follows. Here both
-// files are one, so it reads like an ordinary inference; across a worker it is
-// the thing only whole-program compilation can do.
-ch.port2.on("message", (j: Job) => {
+// A `boolean` is neither a double nor a pointer, so it travels as neither: it
+// has an emit shape of its own, and calling a listener through the wrong one
+// would read the value out of the wrong register.
+flags.port2.on("message", (on: boolean) => {
+  console.log("flag " + (on ? "on" : "off"));
+  if (!on) flags.port2.close();
+});
+flags.port2.on("close", () => console.log("flags closed"));
+
+// What each end may send is read off the annotation the *other* end's listener
+// wrote, which is the same rule a worker's pair follows. Here both files are
+// one, so it reads like an ordinary inference; across a worker it is the thing
+// only whole-program compilation can do.
+jobs.port2.on("message", (j: Job) => {
   console.log("port2 heard " + j.id + " [" + j.tags.join("+") + "]");
   if (j.id === 0) {
-    ch.port2.close();
-    return;
+    jobs.port2.close();
+    // Only once the first channel is done with, so which port the loop drains
+    // first is never the question.
+    flags.port1.postMessage(true);
+    flags.port1.postMessage(1 > 2);
   }
-  ch.port2.postMessage({ id: -j.id, tags: [] });
 });
 
-ch.port1.on("message", (j: Job) => {
-  console.log("port1 heard " + j.id);
-});
-
-// Both ends hear `close`, whichever one closed. That was measured against node
-// rather than assumed.
-ch.port1.on("close", () => console.log("port1 close"));
-ch.port2.on("close", () => console.log("port2 close"));
-
-ch.port1.postMessage({ id: 1, tags: ["a", "b"] });
-ch.port1.postMessage({ id: 2, tags: [] });
+jobs.port1.postMessage({ id: 1, tags: ["a", "b"] });
+jobs.port1.postMessage({ id: 2, tags: [] });
 
 // Taken rather than delivered, which is the second consumer of the same list
 // the loop drains: the listener above never sees this one.
-const drained = receiveMessageOnPort(ch.port2);
+const drained = receiveMessageOnPort(jobs.port2);
 console.log("drained " + (drained === undefined ? "none" : String(drained.message.id)));
 
-ch.port1.postMessage({ id: 0, tags: [] });
+jobs.port1.postMessage({ id: 0, tags: [] });

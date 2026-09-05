@@ -238,6 +238,12 @@ TSI_EMIT_SHAPE(tsi_emit_at,
                 TS_EMIT_HOOKS),
                call_one(cbs[i], args, n))
 
+// A listener handed one `boolean`, which is neither a pointer nor a double.
+// `postMessage(true)` is what wanted it, and `ws`'s `message(Bytes, Bool)` is
+// the only other shape here that passes one.
+TSI_EMIT_SHAPE(tsi_emit_bool_at, (TsListener **head, bool v, TS_EMIT_HOOKS),
+               ((void (*)(void *, bool))c->code)(c->env, v))
+
 TSI_EMIT_SHAPE(tsi_emit_data_at,
                (TsListener **head, void *bytes, bool binary, TS_EMIT_HOOKS),
                ((void (*)(void *, void *, bool))c->code)(c->env, bytes, binary))
@@ -262,6 +268,10 @@ void tsi_emit_close(TsListener **head, double code, void *reason) {
 
 void tsi_emit_num(TsListener **head, double v) {
   tsi_emit_num_at(head, v, NULL, NULL, NULL, NULL);
+}
+
+void tsi_emit_bool(TsListener **head, bool v) {
+  tsi_emit_bool_at(head, v, NULL, NULL, NULL, NULL);
 }
 
 void tsi_emit(TsListener **head, void *const *args, int32_t n) {
