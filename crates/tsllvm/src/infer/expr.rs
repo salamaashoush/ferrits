@@ -1246,14 +1246,16 @@ impl<'a> Infer<'a> {
                     ArrowFunctionBody::FunctionBody(b) => LamBody::Block(b),
                     other => LamBody::Expr(other.as_expression().unwrap()),
                 };
-                self.tc_lambda(
-                    e.node_id(),
-                    &f.params,
-                    body,
-                    f.return_type.as_deref(),
-                    f.r#async,
-                    hint,
-                )
+                self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+                    me.tc_lambda(
+                        e.node_id(),
+                        &f.params,
+                        body,
+                        f.return_type.as_deref(),
+                        f.r#async,
+                        hint,
+                    )
+                })
             }
             Expression::FunctionExpression(f) => {
                 let Some(b) = &f.body else {
@@ -1295,14 +1297,16 @@ impl<'a> Infer<'a> {
                     let t = Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret)));
                     self.a.var_ty.insert(sym, t);
                 }
-                self.tc_lambda(
-                    e.node_id(),
-                    &f.params,
-                    LamBody::Block(b),
-                    f.return_type.as_deref(),
-                    f.r#async,
-                    hint,
-                )
+                self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+                    me.tc_lambda(
+                        e.node_id(),
+                        &f.params,
+                        LamBody::Block(b),
+                        f.return_type.as_deref(),
+                        f.r#async,
+                        hint,
+                    )
+                })
             }
             Expression::ObjectExpression(o) => {
                 // A record is what the literal is when a record is what the

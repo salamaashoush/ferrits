@@ -1744,7 +1744,7 @@ impl<'a> Infer<'a> {
     ///
     /// In order, each under what the ones before it settled on, so
     /// `<T, K extends keyof T>` sees `T`.
-    fn own_type_params(
+    pub(super) fn own_type_params(
         &mut self,
         ps: &'a TSTypeParameterDeclaration<'a>,
     ) -> HashMap<String, Ty> {

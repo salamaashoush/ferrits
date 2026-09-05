@@ -183,6 +183,27 @@ impl<'a> Infer<'a> {
         None
     }
 
+    /// A function value's own type parameters, in scope while it is typed.
+    ///
+    /// A generic arrow that is not a declaration is one closure with one
+    /// entry, so its parameters take the widest the declaration admits, which
+    /// is the sentence `declared_signature` already says for a signature
+    /// written as a type. Without a scope every `<A>` a lambda declared for
+    /// itself read as an unknown type, and `dual(2, <A, B>(self, f) => ...)`
+    /// is how a library writes the implementation half of a dual signature.
+    pub fn in_own_type_params<R>(
+        &mut self,
+        ps: Option<&'a TSTypeParameterDeclaration<'a>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(ps) = ps else { return f(self) };
+        let scope = self.own_type_params(ps);
+        self.type_params.push(scope);
+        let out = f(self);
+        self.type_params.pop();
+        out
+    }
+
     pub fn tc_lambda(
         &mut self,
         node: NodeId,
