@@ -1,3 +1,7 @@
+// tsc-diverges: TS2339 -- `@types/node` has no `firstDayOfWeek` on
+// `Intl.Locale`. Node has the accessor and answers the `-u-fw-` keyword
+// through it, which this file prints, so the types are behind the runtime.
+//
 // `Intl.Collator`, `Intl.RelativeTimeFormat` and `Intl.DisplayNames`, which
 // are three more ICU surfaces bound the way the first three were: the options
 // are read where they are written and become the constants ICU takes, and the
