@@ -50,6 +50,22 @@ void tsi_random_bytes(void *p, size_t n) {
   exit(1);
 }
 
+// A store through an index that is not a whole number.
+//
+// `a[1.5] = v` puts a property named "1.5" on the array in JavaScript, leaving
+// every element and the length where they were. There are no string-keyed
+// properties on an array here, so what node does cannot be reproduced and the
+// alternative to a divergence is stopping. A *read* needs none of this: it
+// answers `undefined`, which is node's answer exactly.
+[[noreturn]] void ts_frac_index(double index) {
+  fprintf(stderr,
+          "tsllvm: an array index has to be a whole number to name an element, and this is "
+          "%g. JavaScript would put a property of that name on the array, which this compiler "
+          "does not have\n",
+          index);
+  exit(1);
+}
+
 // ------------------------------------------------------------- statistics
 //
 // `bytes` is what the program asked for and `reserved` is what was taken from

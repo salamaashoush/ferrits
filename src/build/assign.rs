@@ -98,7 +98,12 @@ impl<'a> Builder<'a> {
         let (orv, ot, or_) = self.expr(&m.object)?;
         let o = self.materialise(orv, ot, or_);
         let (irv, it, ir) = self.expr(&m.expression)?;
+        let num = it.is_num();
         let idx = self.materialise(irv, it, ir);
+        // Before the truncation: `b[1.5] = 5` names no element, and a store
+        // through an index that names none is a silent no-op in JavaScript
+        // exactly as a store past the end is.
+        let whole = (ir == Repr::F64 && num).then(|| idx.clone());
         let idx = self.to_int(idx);
         let Some(base) = o.local() else {
             return err(
@@ -118,11 +123,16 @@ impl<'a> Builder<'a> {
         );
         let below =
             self.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
-        let in_range = self.into_temp(
+        let mut in_range = self.into_temp(
             RValue::Binary(BinOp::BitAnd, nonneg, below),
             Ty::Bool,
             Repr::Int,
         );
+        if let Some(w) = whole {
+            let ok = self.integral(w, Repr::F64);
+            in_range =
+                self.into_temp(RValue::Binary(BinOp::BitAnd, in_range, ok), Ty::Bool, Repr::Int);
+        }
         Ok((base, idx, Some(in_range)))
     }
 
@@ -255,6 +265,7 @@ impl<'a> Builder<'a> {
         let (orv, ot, or_) = self.expr(&m.object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         let (irv, it, ir) = self.expr(&m.expression)?;
+        let num = it.is_num();
         let idx = self.materialise(irv, it, ir);
         let Some(base_local) = o.local() else {
             return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
@@ -263,6 +274,26 @@ impl<'a> Builder<'a> {
             Ty::Array(elem) => {
                 let e = (**elem).clone();
                 let repr = self.elem_r(&e);
+                // `a[1.5] = v` puts a property named "1.5" on the array in
+                // JavaScript and leaves every element where it was. There are
+                // no string-keyed properties on an array here, so what node
+                // does cannot be reproduced and this stops rather than writing
+                // element 1, which is what the truncation below would do. A
+                // typed array is the other answer and it is node's too: a
+                // store through a non-index is discarded there, which is the
+                // no-op `typed_index_parts` already emits.
+                if ir == Repr::F64 && num {
+                    let ok = self.integral(idx.clone(), Repr::F64);
+                    let fine = self.fresh();
+                    let bad = self.fresh();
+                    self.terminate(Term::If { cond: ok, then: fine, else_: bad });
+                    self.start(bad);
+                    let rv =
+                        self.rt_call("ts_frac_index", vec![idx.clone()], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    self.terminate(Term::Unreachable);
+                    self.start(fine);
+                }
                 let idx = self.to_int(idx);
                 // A store past the end grows the array, and growing it moves
                 // the payload, so the call has to stay inside the loop and

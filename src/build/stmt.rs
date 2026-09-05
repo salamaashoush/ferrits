@@ -790,7 +790,18 @@ impl<'a> Builder<'a> {
             Repr::F64 => Operand::Const(Const::F64(0f64.to_bits())),
         };
         let mut cond =
-            self.into_temp(RValue::Binary(BinOp::Ge, from, zero), Ty::Bool, Repr::Int);
+            self.into_temp(RValue::Binary(BinOp::Ge, from.clone(), zero), Ty::Bool, Repr::Int);
+        // And that the range starts on a whole number, which is what makes
+        // every index inside it one: the step is `i++`, so an integral start
+        // is an integral counter for the whole loop. `a[1.5]` is not an
+        // element, and the fast copy is the one that does not test each one.
+        //
+        // Only a `Repr::F64` bound can be fractional, so a loop whose ends are
+        // integers pays nothing, and this is outside the loop either way.
+        if fr == Repr::F64 {
+            let whole = self.integral(from, fr);
+            cond = self.into_temp(RValue::Binary(BinOp::BitAnd, cond, whole), Ty::Bool, Repr::Int);
+        }
         for a in &g.arrays {
             let Some(arr) = self.array_by_symbol(*a) else { return Ok(None) };
             let len = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);

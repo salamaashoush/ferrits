@@ -940,6 +940,7 @@ impl<'a> Builder<'a> {
             return Ok((rv, ty, repr));
         }
         let (irv, it, ir) = self.expr(index)?;
+        let num = it.is_num();
         let idx = self.materialise(irv, it, ir);
         let Some(l) = o.local() else {
             return err(self.file, span, "this index expression is not supported yet in the MIR builder");
@@ -969,6 +970,11 @@ impl<'a> Builder<'a> {
                     Ty::TypedArray(p) => (p.elem_ty(), p.repr()),
                     _ => (Ty::Num, Repr::Int),
                 };
+                // Kept before the truncation, because a fractional index is
+                // not an element and `to_int` is what would silently make it
+                // one. Only a `Repr::F64` index can be fractional, so a loop
+                // counter costs nothing here.
+                let whole = (ir == Repr::F64 && num).then(|| idx.clone());
                 let idx = self.to_int(idx);
 
                 // Two different readings of the same syntax. Where the index
@@ -978,7 +984,7 @@ impl<'a> Builder<'a> {
                 // `T | undefined` and going outside yields undefined, which
                 // means the read itself is a branch.
                 if !ty.is_opt() || self.proved_in_range(node) {
-                    self.bounds_check(o, idx.clone(), node);
+                    self.bounds_check(o, idx.clone(), node, whole);
                     let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
                     let (load, elem_ty, er) = match ot.inner() {
                         Ty::TypedArray(p) => self.elem_after_load(*p, load),
@@ -999,8 +1005,19 @@ impl<'a> Builder<'a> {
                     Ty::Bool,
                     Repr::Int,
                 );
-                let in_range =
+                let mut in_range =
                     self.into_temp(RValue::Binary(BinOp::BitAnd, below, above), Ty::Bool, Repr::Int);
+                // `a[1.5]` is `undefined` under this typing, which is node's
+                // answer: the index names no element, exactly as `a[10]` names
+                // none.
+                if let Some(w) = whole {
+                    let ok = self.integral(w, Repr::F64);
+                    in_range = self.into_temp(
+                        RValue::Binary(BinOp::BitAnd, in_range, ok),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                }
                 let have = self.fresh();
                 let missing = self.fresh();
                 let join = self.fresh();
@@ -1078,16 +1095,32 @@ impl<'a> Builder<'a> {
 
     /// A read outside the array traps. `infer.rs` marks the accesses it proved
     /// in range, and those skip the check entirely.
-    fn bounds_check(&mut self, arr: Operand, index: Operand, node: NodeId) {
+    ///
+    /// `whole` is the index before it was truncated, where it was written as a
+    /// double: `a[1.5]` is not an element, and this compiler answers a read
+    /// that is not one by trapping rather than by inventing a value, which is
+    /// the position `README.md` already records for `a[10]`.
+    fn bounds_check(
+        &mut self,
+        arr: Operand,
+        index: Operand,
+        node: NodeId,
+        whole: Option<Operand>,
+    ) {
         if self.proved_in_range(node) {
             return;
         }
         let len = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);
-        let in_range = self.into_temp(
+        let mut in_range = self.into_temp(
             RValue::Binary(BinOp::Lt, index.clone(), len.clone()),
             Ty::Bool,
             Repr::Int,
         );
+        if let Some(w) = whole {
+            let whole = self.integral(w, Repr::F64);
+            in_range =
+                self.into_temp(RValue::Binary(BinOp::BitAnd, in_range, whole), Ty::Bool, Repr::Int);
+        }
         let nonneg = self.into_temp(
             RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))),
             Ty::Bool,
@@ -1104,5 +1137,29 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(rv));
         self.terminate(Term::Unreachable);
         self.start(ok);
+    }
+
+    /// Whether a number is a whole one, as `trunc(x) == x`.
+    ///
+    /// Only a `Repr::F64` value can fail it, so nothing is emitted for an
+    /// integer and the caller is what decides. A `NaN` answers false, which is
+    /// the answer that makes `a[NaN]` out of range rather than element zero.
+    pub(in crate::build) fn integral(&mut self, v: Operand, r: Repr) -> Operand {
+        if r == Repr::Int {
+            return Operand::Const(Const::Bool(true));
+        }
+        // The cast outright rather than through `to_int`, which asks the local
+        // what representation it is in. A `number | undefined` narrowed to a
+        // number is held as a double and its local says `Repr::Int`, so that
+        // question has an answer the storage disagrees with;
+        // `examples/conformance/optional_index.ts` is the shape, and the round
+        // trip it produced was `sitofp i64` over a `double`.
+        let back = self.into_temp(
+            RValue::Cast { op: CastOp::F64ToInt, val: v.clone() },
+            Ty::Num,
+            Repr::Int,
+        );
+        let back = self.coerce(back, Ty::Num, Repr::Int, Repr::F64);
+        self.into_temp(RValue::Binary(BinOp::Eq, back, v), Ty::Bool, Repr::Int)
     }
 }

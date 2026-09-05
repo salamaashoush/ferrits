@@ -6,6 +6,9 @@ use super::{Flag, Rt, f, f3, rt};
 pub(super) static MEMBERS: &[Rt] = &[
     // Reference counting. Neither can throw, and neither takes ownership of
     // anything beyond the count it adjusts.
+    // A store through an index that is not a whole number, which JavaScript
+    // answers with a string-keyed property and this compiler does not have.
+    rt("ts_frac_index", "void", &["double"], f3(Flag::NOUNWIND, Flag::NORETURN, Flag::COLD)),
     rt("ts_str_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_dup", "void", &["ptr"], Flag::NOUNWIND),

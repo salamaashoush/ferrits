@@ -1018,6 +1018,13 @@ loop in the project and it is not a threading result.
 - Out-of-range array reads trap instead of returning `undefined`. There is no
   `undefined` in this subset. Writing one past the end extends the array, as in
   JS; a larger gap is zero-filled rather than left as holes.
+- Writing through an index that is not a whole number stops the program.
+  `a[1.5] = v` puts a property named "1.5" on the array in JS and leaves every
+  element where it was, and there are no string-keyed properties on an array
+  here, so the alternative to a divergence is stopping.
+  `examples/divergent/fractional_store.ts` pins it. *Reading* through one
+  diverges from nothing: `a[1.5]` is `undefined` exactly as node answers, which
+  `examples/conformance/fractional_index.ts` pins.
 - `.length` on a string counts UTF-8 bytes, not UTF-16 code units.
 - `Math.min`/`max` on non-integers use `llvm.minnum`/`maxnum`, which return the
   non-NaN operand where JS returns NaN.
