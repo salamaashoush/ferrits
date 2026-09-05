@@ -1,0 +1,5 @@
+---
+const { v } = Astro.props;
+const label = { built: 'built', declared: 'declared', undeclared: 'undeclared', 'no-type': 'no type', 'no-module': 'no module', unclear: 'unclear' }[v] ?? v;
+---
+<span class="verdict" data-v={v}>{label}</span>

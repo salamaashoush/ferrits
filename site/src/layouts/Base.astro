@@ -1,0 +1,83 @@
+---
+import '../styles/global.css';
+import Logo from '../components/Logo.astro';
+import { NAV, REPO } from '../site';
+
+interface Props {
+  title: string;
+  description: string;
+  wide?: boolean;
+}
+const { title, description, wide = false } = Astro.props;
+const path = Astro.url.pathname;
+const full = title === 'tsllvm' ? title : `${title} · tsllvm`;
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{full}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta property="og:title" content={full} />
+    <meta property="og:description" content={description} />
+    <meta property="og:type" content="website" />
+    <script is:inline>
+      (() => {
+        const stored = localStorage.getItem('theme');
+        const dark = stored ? stored === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+        if (dark) document.documentElement.dataset.theme = 'dark';
+      })();
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="top">
+      <div class="wrap">
+        <a class="brand" href="/"><Logo /> tsllvm</a>
+        <nav class="nav" aria-label="Site">
+          {NAV.map((n) => (
+            <a href={n.href} aria-current={path.startsWith(n.href) ? 'page' : undefined}>{n.label}</a>
+          ))}
+          <a href={REPO}>GitHub</a>
+        </nav>
+        <button class="theme menu-toggle" type="button" aria-label="Menu" aria-expanded="false" data-menu>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12" /></svg>
+        </button>
+        <button class="theme" type="button" aria-label="Toggle dark mode" data-theme-toggle>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="8" cy="8" r="3.5" /><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1" /></svg>
+        </button>
+      </div>
+    </header>
+    <main id="main">
+      <div class={wide ? 'wrap' : 'wrap'}>
+        <slot />
+      </div>
+    </main>
+    <footer>
+      <div class="wrap">
+        <span>tsllvm compiles TypeScript ahead of time to a native binary through LLVM.</span>
+        <a href={REPO}>Source</a>
+        <a href="/docs/">Design documents</a>
+        <a href="/compatibility/">Compatibility, generated from the compiler</a>
+      </div>
+    </footer>
+    <script>
+      const root = document.documentElement;
+      document.querySelector('[data-theme-toggle]')?.addEventListener('click', () => {
+        const dark = root.dataset.theme === 'dark';
+        if (dark) delete root.dataset.theme;
+        else root.dataset.theme = 'dark';
+        localStorage.setItem('theme', dark ? 'light' : 'dark');
+      });
+      const top = document.querySelector('.top') as HTMLElement | null;
+      const menu = document.querySelector('[data-menu]');
+      menu?.addEventListener('click', () => {
+        const open = top?.dataset.open === 'true';
+        if (top) top.dataset.open = open ? 'false' : 'true';
+        menu.setAttribute('aria-expanded', String(!open));
+      });
+    </script>
+  </body>
+</html>

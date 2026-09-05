@@ -1,0 +1,113 @@
+---
+import Base from '../../layouts/Base.astro';
+import Group from '../../components/Group.astro';
+import Verdict from '../../components/Verdict.astro';
+import { data, REALMS, VERDICTS, rows, tally, groupBy, pct, shortCommit, type Row } from '../../lib/ledger';
+import { REPO } from '../../site';
+
+export function getStaticPaths() {
+  return REALMS.map((r) => ({ params: { realm: r.id } }));
+}
+
+const realm = REALMS.find((r) => r.id === Astro.params.realm)!;
+const rs = rows(realm.id);
+const c = tally(rs);
+
+// The ECMAScript realm is arranged by edition, the language's syntax first and
+// then the library by proposal; everything else by module or global.
+type Section = { title: string; note?: string; groups: { title: string; rows: Row[]; note?: string }[] };
+const sections: Section[] = [];
+
+if (realm.id === 'ecmascript') {
+  const syntax = rs.filter((r) => r.surface === '(syntax)');
+  const byEdition = groupBy(syntax, (r) => String(r.edition));
+  sections.push({
+    title: 'The language, by edition',
+    note: 'One probe per feature: a program that needs the construct, compiled. A feature refused is a compile error naming it.',
+    groups: [...byEdition.entries()].sort().map(([year, list]) => ({ title: `ES${year}`, rows: list })),
+  });
+  const members = rs.filter((r) => r.surface !== '(syntax)');
+  const recent = members.filter((r) => r.edition);
+  const byProposal = groupBy(recent, (r) => `ES${r.edition}: ${r.proposal}`);
+  sections.push({
+    title: 'ES2026 and ES2027, by proposal',
+    note: 'The proposals the two newest editions added, each listed whole. ES2027 is cumulative, so ES2026 is part of it.',
+    groups: [...byProposal.entries()].sort().map(([title, list]) => ({ title, rows: list })),
+  });
+  const older = members.filter((r) => !r.edition);
+  const byIntrinsic = groupBy(older, (r) => r.group);
+  sections.push({
+    title: 'The standard library through ES2025, by intrinsic',
+    note: 'Statics and prototype members together under the intrinsic that owns them.',
+    groups: [...byIntrinsic.entries()].sort().map(([title, list]) => ({ title, rows: list })),
+  });
+} else {
+  const byGroup = groupBy(rs, (r) => r.group);
+  const groups = [...byGroup.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([title, list]) => ({ title, rows: list }));
+  sections.push({ title: realm.id === 'node' ? 'By module' : realm.id === 'web' ? 'By global' : 'By module', groups });
+}
+---
+<Base title={`${realm.title} compatibility`} description={`${realm.title}: ${c.built} of ${c.total} members built, member by member, as the compiler answers.`}>
+  <p><a href="/compatibility/">Compatibility</a> / {realm.title}</p>
+  <h1>{realm.title}</h1>
+  <p class="lede">{realm.blurb}</p>
+  <p class="muted">
+    {c.built.toLocaleString()} of {c.total.toLocaleString()} built ({pct(c.built, c.total)}).
+    Compiler {data.compiler.version} at <a href={`${REPO}/commit/${data.compiler.commit}`}><code>{shortCommit()}</code></a>,
+    surface from {data.engines.join(' and ')}.
+  </p>
+  <div class="legend">
+    {VERDICTS.map((v) => <span><Verdict v={v} /> {c[v].toLocaleString()}</span>)}
+  </div>
+
+  <div class="controls" role="search">
+    <input type="search" placeholder="Filter by name" aria-label="Filter members by name" data-filter />
+    <select aria-label="Filter by verdict" data-verdict>
+      <option value="">every verdict</option>
+      <option value="not-built">not built</option>
+      {VERDICTS.map((v) => <option value={v}>{v}</option>)}
+    </select>
+    <span class="count" data-count></span>
+  </div>
+
+  {sections.map((s) => (
+    <section>
+      <h2>{s.title}</h2>
+      {s.note && <p class="muted">{s.note}</p>}
+      {s.groups.map((g) => <Group title={g.title} rows={g.rows} note={g.note} />)}
+    </section>
+  ))}
+
+  <script>
+    const input = document.querySelector<HTMLInputElement>('[data-filter]')!;
+    const select = document.querySelector<HTMLSelectElement>('[data-verdict]')!;
+    const count = document.querySelector<HTMLElement>('[data-count]')!;
+    const groups = [...document.querySelectorAll<HTMLDetailsElement>('.group')];
+    const total = document.querySelectorAll('.rows tr[data-v]').length;
+
+    function apply() {
+      const q = input.value.trim().toLowerCase();
+      const v = select.value;
+      let shown = 0;
+      for (const g of groups) {
+        let visible = 0;
+        for (const tr of g.querySelectorAll<HTMLTableRowElement>('tr[data-v]')) {
+          const okName = !q || (tr.dataset.name ?? '').includes(q) || (g.dataset.group ?? '').toLowerCase().includes(q);
+          const okV = !v || (v === 'not-built' ? tr.dataset.v !== 'built' : tr.dataset.v === v);
+          const ok = okName && okV;
+          tr.hidden = !ok;
+          if (ok) visible++;
+        }
+        g.hidden = visible === 0;
+        if ((q || v) && visible > 0) g.open = true;
+        shown += visible;
+      }
+      count.textContent = q || v ? `${shown.toLocaleString()} of ${total.toLocaleString()} members` : `${total.toLocaleString()} members`;
+    }
+    input.addEventListener('input', apply);
+    select.addEventListener('change', apply);
+    apply();
+  </script>
+</Base>

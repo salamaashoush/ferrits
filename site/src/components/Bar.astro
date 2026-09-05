@@ -1,0 +1,11 @@
+---
+import type { Counts } from '../lib/ledger';
+const { c } = Astro.props as { c: Counts };
+const w = (n: number) => `${(100 * n) / Math.max(c.total, 1)}%`;
+const other = c['no-type'] + c['no-module'] + c.unclear;
+---
+<div class="bar" role="img" aria-label={`${c.built} built, ${c.declared} declared, ${c.undeclared} undeclared, ${other} out of reach, of ${c.total}`}>
+  <span class="b" style={`width:${w(c.built)}`}></span>
+  <span class="d" style={`width:${w(c.declared)}`}></span>
+  <span class="u" style={`width:${w(c.undeclared)}`}></span>
+</div>

@@ -1,0 +1,12 @@
+---
+import Base from '../layouts/Base.astro';
+import { getEntry, render } from 'astro:content';
+const entry = await getEntry('docs', 'roadmap');
+const { Content } = await render(entry!);
+---
+<Base title="Roadmap" description="What is built, what is declared and refused by name, and what comes next in order, with counts the compiler generates.">
+  <div class="prose">
+    <Content />
+  </div>
+  <p class="muted" style="margin-top:3rem">This page is <code>docs/roadmap.md</code> in the repository, rendered as it is; the block of counts is written by <code>just ledger</code>.</p>
+</Base>

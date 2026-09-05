@@ -1,0 +1,101 @@
+---
+import Base from '../layouts/Base.astro';
+import { data, pct } from '../lib/ledger';
+import { REPO } from '../site';
+const es = data.counts.realms.ecmascript;
+const node = data.counts.realms.node;
+---
+<Base title="tsllvm" description="TypeScript compiled ahead of time to a native binary through LLVM. No interpreter, no JIT, no garbage collector: reference counting decided at compile time, and an unsupported construct is a compile error, never an approximation.">
+  <section class="hero">
+    <div>
+      <h1>TypeScript, compiled to a native binary.</h1>
+      <p class="lede">
+        No interpreter, no JIT, no garbage collector. The whole program is typed, laid out and reference counted at
+        compile time, then handed to LLVM. What comes out is an ordinary ELF or Mach-O executable that behaves the way
+        node does, and where it cannot, the build stops and says why.
+      </p>
+      <p class="lede">
+        <strong>An unsupported construct is a compile error naming it, never an approximation.</strong>
+        That is the contract, and it is what makes the rest of the design free.
+      </p>
+      <p><a href="/compatibility/">See what is built, member by member</a> · <a href="/how-it-works/">How it works</a></p>
+    </div>
+    <div>
+      <pre class="astro-code"><code>{`import { readFileSync } from "node:fs";
+
+const lines = readFileSync(process.argv[2]!, "utf8").split("\\n");
+const counts = new Map<string, number>();
+for (const line of lines) {
+  for (const word of line.split(/\\s+/)) {
+    if (word) counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+}
+const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 3);
+console.log(top);`}</code></pre>
+      <div class="terminal"><b>$</b> tsllvm build wc.ts --release -o wc
+<b>$</b> ./wc words.txt
+[ [ 'the', 4127 ], [ 'of', 2011 ], [ 'and', 1893 ] ]
+<b>$</b> node wc.ts words.txt
+[ [ 'the', 4127 ], [ 'of', 2011 ], [ 'and', 1893 ] ]</div>
+      <p class="muted" style="margin-top:.75rem;font-size:.9rem">
+        There is no installer yet. Clone the repository and <code>cargo build --release</code>; the compiler is
+        <code>target/release/tsllvm</code>, and carries its C runtime and its TypeScript libraries inside it.
+      </p>
+    </div>
+  </section>
+
+  <div class="stats">
+    <div class="stat">
+      <div class="n">14 of 16</div>
+      <div class="l">benchmarks won against node, and against bun</div>
+      <div class="s">Perry's own suite, vendored unchanged; medians of 7 runs, one machine, one session. <a href="/benchmarks/">The tables.</a></div>
+    </div>
+    <div class="stat">
+      <div class="n">469,034</div>
+      <div class="l">requests a second, a JSON API</div>
+      <div class="s">GET /todos at 64 connections against axum's 346,125, bun's 248,347 and node's 186,313. <code>benchmarks/todo/run.sh</code>.</div>
+    </div>
+    <div class="stat">
+      <div class="n">0.14 ms</div>
+      <div class="l">to start a worker thread</div>
+      <div class="s">Against node's 17.9: a worker is a pthread running an entry point the binary already has.</div>
+    </div>
+    <div class="stat">
+      <div class="n">{pct(es.built, es.total)}</div>
+      <div class="l">of the ECMAScript surface built</div>
+      <div class="s">{es.built.toLocaleString()} of {es.total.toLocaleString()} members and language features, probed through the compiler. <a href="/compatibility/ecmascript/">Every row.</a></div>
+    </div>
+  </div>
+
+  <h2>What the compiler does with the types</h2>
+  <div class="grid2">
+    <div class="card">
+      <h3>Every <code>number</code> picks a machine representation</h3>
+      <p>A demotion fixpoint decides, per variable, parameter, return and field, whether a number lives as an <code>i64</code> or a double. <code>fib</code> compiles to <code>define i64 @fib(i64)</code>.</p>
+    </div>
+    <div class="card">
+      <h3>Objects have fixed layouts</h3>
+      <p>Classes are nominal, object shapes are interned once per program, and a method call is direct unless the whole program shows two implementations could answer. <code>instanceof</code> is a comparison against a constant.</p>
+    </div>
+    <div class="card">
+      <h3>Reference counting placed by liveness</h3>
+      <p>Perceus-style counting over the compiler's own mid-level representation: a borrowed parameter is not counted, an element the container holds is not counted, and an object that never escapes lives on the stack.</p>
+    </div>
+    <div class="card">
+      <h3>The runtime is a C library, and the surface is one table</h3>
+      <p>Every method, static and node module is one line declaring its signature and how it lowers. A member declared and not built refuses by name; <a href="/compatibility/">the ledger</a> counts the difference.</p>
+    </div>
+  </div>
+
+  <h2>Node's API, and more than node's</h2>
+  <p class="prose">
+    {node.built.toLocaleString()} members of node's builtin modules and globals are built today, from <code>fs</code>
+    and <code>http</code> to <code>worker_threads</code>, <code>sqlite</code>, <code>ffi</code> and Node-API addons linked
+    while compiling. Under the <code>tsllvm:</code> prefix, which node does not have, are things a compiler can do and
+    an engine cannot: <code>tsllvm:parallel</code> lifts a callback into a thread entry point at compile time and
+    vectorises the loop around it; <code>tsllvm:sql</code> checks every statement against the schema while compiling;
+    <code>tsllvm:gfx</code> is raylib bound whole from its headers; <code>Intl</code> is ICU4C sliced down to the locales a
+    program names.
+  </p>
+  <p><a href="/roadmap/">The roadmap</a> is what is built, refused and planned, with counts the compiler generates. <a href={REPO}>The source</a> is on GitHub.</p>
+</Base>

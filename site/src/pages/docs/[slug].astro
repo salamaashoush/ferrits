@@ -1,0 +1,20 @@
+---
+import Base from '../../layouts/Base.astro';
+import { getCollection, render } from 'astro:content';
+
+export async function getStaticPaths() {
+  const entries = await getCollection('design');
+  return entries.map((e) => ({ params: { slug: e.id }, props: { entry: e } }));
+}
+const { entry } = Astro.props;
+const { Content, headings } = await render(entry);
+const title = headings.find((h) => h.depth === 1)?.text ?? entry.id;
+const firstParagraph = entry.body?.split('\n\n').find((p) => !p.startsWith('#'))?.replace(/\s+/g, ' ').slice(0, 200) ?? '';
+---
+<Base title={title} description={firstParagraph}>
+  <p><a href="/docs/">Design</a> / {title}</p>
+  <div class="prose">
+    <Content />
+  </div>
+  <p class="muted" style="margin-top:3rem">This page is <code>docs/design/{entry.id}.md</code> in the repository, rendered as it is.</p>
+</Base>

@@ -1,0 +1,83 @@
+---
+import Base from '../layouts/Base.astro';
+import { getCollection } from 'astro:content';
+const design = (await getCollection('design')).sort((a, b) => a.id.localeCompare(b.id));
+const order = ['contract', 'types', 'classes', 'generics', 'refcount', 'optimisations', 'unwinding', 'concurrency', 'threads', 'modules', 'io', 'http', 'network', 'crypto', 'web', 'extend', 'sqlite', 'postgres', 'ffi', 'napi', 'test-runner', 'cli', 'intl', 'temporal', 'gfx', 'tui', 'wasm'];
+const titles: Record<string, string> = {
+  contract: 'The compatibility contract', types: 'The type system', classes: 'Classes and the closed world', generics: 'Generics',
+  refcount: 'Reference counting', optimisations: 'What the types buy', unwinding: 'Exceptions and unwinding',
+  concurrency: 'Async, timers and the loop', threads: 'Workers, ports and tsllvm:parallel', modules: 'Modules',
+  io: 'The runtime a server needs', http: 'HTTP, JSON and the API server', network: 'Sockets, events and WebSockets',
+  crypto: 'Crypto, TLS and compression', web: 'The Web platform surface', extend: 'Extending a surface',
+  sqlite: 'SQLite, and SQL checked while compiling', postgres: 'Postgres over the project\'s own socket', ffi: 'Foreign functions',
+  napi: 'Node-API addons', 'test-runner': 'The test runner', cli: 'The command line', intl: 'Intl over ICU', temporal: 'Temporal',
+  gfx: 'Graphics: raylib bound whole', tui: 'The terminal', wasm: 'WebAssembly',
+};
+const sorted = order.filter((id) => design.some((d) => d.id === id));
+---
+<Base title="How it works" description="The pipeline from a TypeScript file to a native binary: oxc, a two-pass analyser, a mid-level representation with reference counting, LLVM.">
+  <h1>How it works</h1>
+  <p class="lede">
+    The shape is rustc's: source to a typed analysis, to a mid-level representation, to LLVM IR, to an object.
+    "IR" is an intermediate representation and not an intermediate machine; nothing of it survives to run time.
+    The only thing linked in beside the program is a C runtime, which occupies the position libc does for a C program.
+  </p>
+  <pre class="astro-code"><code>{` app.ts and every file it imports
+   |  loader.rs                     resolve specifiers, parse each file,
+   |  oxc_parser + oxc_semantic     one node and symbol space, dependency order
+   v
+ the module graph
+   |  infer/                        type check, representation fixpoint,
+   |                                bounds-check removal, escape analysis
+   v
+ Analysis (NodeId -> Ty, Repr)
+   |  build/                        a control flow graph, no type logic
+   v
+ MIR (blocks, places, operands)
+   |  rc.rs                         reference counting, placed by liveness
+   |  verify.rs                     the graph is still a graph
+   v
+ MIR + dup/drop
+   |  emit.rs                       LLVM IR
+   v
+ LLVM IR  ->  clang -O1, or -O3 and LTO under --release  ->  object
+              + runtime/*.c  ->  binary`}</code></pre>
+
+  <div class="prose">
+    <h2>One program, one module</h2>
+    <p>
+      A program is as many files as its imports reach, and all of them are compiled into one MIR module. That is not a
+      convenience: the escape analysis, the representation fixpoint and the devirtualisation each need to see every call
+      site, so a second file is another set of statements rather than another object to link. A <code>.wasm</code> file
+      in the graph is compiled to LLVM functions beside the TypeScript, and a <code>.node</code> addon is linked in.
+    </p>
+    <h2>The analysis decides the layout</h2>
+    <p>
+      Every <code>number</code> is an <code>i64</code> or a double by a fixpoint over the whole program. Every class and
+      object shape is a layout with fixed offsets, interned once. Every value that does not escape its frame is an
+      <code>alloca</code>. Bounds checks a loop's shape makes redundant are not emitted, so the loop vectorises. What the
+      analysis cannot type is a compile error naming the construct.
+    </p>
+    <h2>Counting placed by liveness</h2>
+    <p>
+      Reference counting in the shape Koka and Lean use: a dup where a value is stored and a drop at its last read,
+      with borrowing wherever the container or the caller already holds the reference. A throw releases what the frames
+      it passes through were holding, through table-driven unwinding and a personality routine of the project's own.
+      An <code>async</code> function is a state machine over a counted heap frame, and a worker is a pthread.
+    </p>
+    <h2>The runtime is C, and the surface is one table</h2>
+    <p>
+      Strings, arrays, an event loop with kqueue and epoll behind one interface, a threadpool, sockets, HTTP/1.1 and
+      HTTP/2, TLS over BoringSSL, sqlite, postgres over its own protocol client, ICU for <code>Intl</code>. Every method,
+      static, global and node module is one line in the API table carrying its signature and how it lowers, and the
+      checker and the builder both read it, so they cannot disagree about arity. A gate holds the table against the
+      runtime's C surface, and every fixture's output against node's, byte for byte.
+    </p>
+  </div>
+
+  <h2>The design, area by area</h2>
+  <p class="muted">Each document describes how the area works today, the decisions in it and their reasons, and the measurements that decided them. They are the repository's own <code>docs/design/</code>.</p>
+  <ul class="toc">
+    {sorted.map((id) => <li><a href={`/docs/${id}/`}>{titles[id] ?? id}</a></li>)}
+  </ul>
+</Base>

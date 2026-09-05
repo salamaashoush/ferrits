@@ -1,0 +1,12 @@
+---
+// The mark: a compiled artefact, a square with one corner cut the way a
+// binary's icon is drawn, carrying the two letters. Currentcolor throughout,
+// so it follows the theme.
+const { size = 26 } = Astro.props;
+---
+<svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true">
+  <path d="M4 4h17l7 7v17H4z" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" />
+  <path d="M21 4v7h7" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" />
+  <path d="M10 13h8M14 13v10" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+  <path d="M20 23l3-3-3-3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

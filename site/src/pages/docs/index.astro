@@ -1,0 +1,11 @@
+---
+import Base from '../../layouts/Base.astro';
+import { getEntry, render } from 'astro:content';
+const entry = await getEntry('docs', 'readme');
+const { Content } = await render(entry!);
+---
+<Base title="Design documents" description="One document per area of the compiler: how it works today, the decisions in it and why, and the measurements that decided them.">
+  <div class="prose">
+    <Content />
+  </div>
+</Base>

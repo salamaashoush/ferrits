@@ -1,0 +1,94 @@
+---
+import Base from '../layouts/Base.astro';
+import { data, pct } from '../lib/ledger';
+const es = data.counts.realms.ecmascript;
+const node = data.counts.realms.node;
+---
+<Base title="Compare" description="How tsllvm relates to scriptc, Perry, Porffor, node and bun: what each is, how each handles dynamic code, and where each refuses.">
+  <h1>Compare</h1>
+  <p class="lede">
+    Four projects compile TypeScript or JavaScript ahead of time and two engines run it. What separates them is not
+    speed but what each does with the part of a program that cannot be laid out statically. Each row below is taken from
+    the project's own README or documentation; nothing about another project is inferred.
+  </p>
+
+  <div class="scroll"><table>
+    <thead>
+      <tr><th></th><th>tsllvm</th><th>scriptc</th><th>Perry</th><th>Porffor</th><th>node, bun</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>What it is</td>
+        <td>TypeScript compiled whole-program to a native binary through LLVM.</td>
+        <td>TypeScript and JavaScript compiled to typed IR, C, LLVM IR, native objects and executables, or WebAssembly; the TypeScript compiler does the parsing and checking.</td>
+        <td>TypeScript compiled to native executables for macOS, Windows, Linux, iOS, Android, watchOS and TV, with native UI toolkits, through LLVM.</td>
+        <td>A JavaScript engine and runtime that is entirely ahead-of-time compiled: JavaScript to C through its own IR, then to a native binary.</td>
+        <td>A JavaScript engine with a JIT (V8 in node, JavaScriptCore in bun) and a garbage collector.</td>
+      </tr>
+      <tr>
+        <td>Memory</td>
+        <td>Reference counting decided at compile time, Perceus-style over the compiler's own IR; a cycle collector over the layouts that can form one.</td>
+        <td>A small native runtime; details in its documentation.</td>
+        <td>A generational garbage collector.</td>
+        <td>Every value carried as a pair, the value and a type tag; details in its documentation.</td>
+        <td>A tracing garbage collector.</td>
+      </tr>
+      <tr>
+        <td>Code that cannot compile statically</td>
+        <td>A compile error naming the construct. There is no fallback tier: <code>any</code>, <code>Proxy</code>, <code>eval</code> and prototype writes to builtins are refused by name.</td>
+        <td>Reported as a diagnostic in static builds; <code>--dynamic</code> embeds quickjs-ng for npm packages and <code>any</code>-typed code. Static coverage is reported per program.</td>
+        <td>A universal boxed value with a runtime type tag; annotations are recovered where they hold and the rest runs dynamically.</td>
+        <td>Runs it: a union annotation is the set of tags a slot may hold and the generated code switches on the tag.</td>
+        <td>Runs everything; that is what a JIT is for.</td>
+      </tr>
+      <tr>
+        <td>How compatibility is stated</td>
+        <td>A ledger the gate generates: every member of the ECMAScript, Web and node surfaces probed through the compiler, six verdicts, no hand-typed status. {es.built.toLocaleString()} of {es.total.toLocaleString()} ECMAScript rows and {node.built.toLocaleString()} of {node.total.toLocaleString()} node rows built today.</td>
+        <td>A Node compatibility ledger pinned to a node release, with evidence-aware statuses (supported and partial need test evidence, refused needs a diagnostic), 3,662 API rows on its site.</td>
+        <td>A runtime parity document in its repository and a compare page on its site.</td>
+        <td>test262 pass percentages as the headline number, tracked per commit in its repository.</td>
+        <td>The reference.</td>
+      </tr>
+      <tr>
+        <td>Behaviour against node</td>
+        <td>Byte-identical output and exit status on every fixture, checked against node and bun by the gate; the divergences that remain are named with their reason.</td>
+        <td>Node APIs compile to its runtime where supported.</td>
+        <td>Its own runtime semantics; a parity document tracks the gaps.</td>
+        <td>ECMAScript conformance by test262.</td>
+        <td></td>
+      </tr>
+      <tr>
+        <td>Beyond node's API</td>
+        <td><code>tsllvm:parallel</code> lifts callbacks into thread entry points at compile time; <code>tsllvm:sql</code> checks SQL against the schema while compiling; <code>tsllvm:gfx</code> is raylib bound whole; <code>tsllvm:tui</code> is a terminal UI library.</td>
+        <td>FFI, native objects, a WASI target.</td>
+        <td>Native UI (AppKit, UIKit, Android Views, Win32, GTK4), mobile and TV targets, threads.</td>
+        <td>A WebAssembly target and a self-hosting compiler.</td>
+        <td>Their own APIs beside the standard's: bun's <code>Bun.*</code>, node's internals.</td>
+      </tr>
+    </tbody>
+  </table></div>
+
+  <h2>What the difference amounts to</h2>
+  <div class="prose">
+    <p>
+      Read together, scriptc, Perry, Porffor and AssemblyScript answer the same question the same way: each accepts
+      more source than this compiler does, and each does it by having a universal box to fall back to, an embedded
+      engine, a NaN-boxed or tagged value, a managed heap. None solves structural typing without a canonical layout;
+      each arranges never to need one. This compiler refuses the fallback, which leaves it one lever, making the static
+      answer wider, and one measure of progress, the count of refused constructs rather than a share of programs that
+      run. The <a href="/compatibility/">compatibility page</a> is that count.
+    </p>
+    <p>
+      What the refusal buys is written in the numbers: a method call is direct unless the whole program shows two
+      implementations could answer, an object is a layout with fixed offsets, a number is an <code>i64</code> where the
+      fixpoint proves it can be, and nothing at run time asks a value what it is. The <a href="/benchmarks/">benchmarks</a>
+      run Perry's own suite unchanged and beat each of the four other columns on 14 of 16, losing one to all of them.
+    </p>
+    <p>
+      The honest comparison is also the unflattering one. Perry runs on phones and draws native windows; scriptc
+      compiles npm packages through its dynamic tier; Porffor runs JavaScript that was never annotated; node and bun run
+      everything. A program that needs any of that does not compile here, and the compiler says so at the line that
+      needs it.
+    </p>
+  </div>
+</Base>

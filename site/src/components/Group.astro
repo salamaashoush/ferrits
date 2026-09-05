@@ -1,0 +1,40 @@
+---
+import Verdict from './Verdict.astro';
+import Bar from './Bar.astro';
+import { tally, spell, type Row } from '../lib/ledger';
+
+interface Props {
+  title: string;
+  rows: Row[];
+  open?: boolean;
+  note?: string;
+}
+const { title, rows, open = false, note } = Astro.props;
+const c = tally(rows);
+const sorted = [...rows].sort((a, b) => spell(a).localeCompare(spell(b)));
+const oneReason = c.built === 0 && new Set(rows.map((r) => r.reason ?? '')).size === 1 ? rows[0]?.reason : undefined;
+---
+<details class="group" data-group={title} open={open}>
+  <summary>
+    <h3>{title}</h3>
+    <span class="tally">{c.built} of {c.total} built</span>
+    <Bar c={c} />
+    {note && <div class="reason" style="grid-column: 1 / -1">{note}</div>}
+    {oneReason && <div class="reason" style="grid-column: 1 / -1">{c.total} members, one reason: {oneReason}</div>}
+  </summary>
+  <div class="scroll"><table class="rows">
+    <thead>
+      <tr><th>member</th><th>kind</th><th>verdict</th><th>what the compiler says</th></tr>
+    </thead>
+    <tbody>
+      {sorted.map((r) => (
+        <tr data-v={r.verdict} data-name={spell(r).toLowerCase()}>
+          <td>{spell(r)}</td>
+          <td class="k">{r.kind}</td>
+          <td><Verdict v={r.verdict} /></td>
+          <td class="muted">{r.reason ?? ''}</td>
+        </tr>
+      ))}
+    </tbody>
+  </table></div>
+</details>
