@@ -35,9 +35,9 @@
   ],
   "counts": {
     "all": {
-      "built": 2785,
+      "built": 2786,
       "declared": 243,
-      "undeclared": 1455,
+      "undeclared": 1454,
       "no-type": 528,
       "no-module": 164,
       "unclear": 646,
@@ -45,9 +45,9 @@
     },
     "realms": {
       "ecmascript": {
-        "built": 677,
+        "built": 678,
         "declared": 106,
-        "undeclared": 13,
+        "undeclared": 12,
         "no-type": 114,
         "no-module": 0,
         "unclear": 41,
@@ -83,7 +83,7 @@
     },
     "editions": {
       "ES2015": {
-        "built": 21,
+        "built": 22,
         "total": 25
       },
       "ES2016": {
@@ -394,8 +394,7 @@
       "surface": "(syntax)",
       "name": "computed property name and shorthand",
       "kind": "syntax",
-      "verdict": "undeclared",
-      "reason": "computed keys are not supported",
+      "verdict": "built",
       "edition": 2015,
       "proposal": "object literals",
       "source": "probe"

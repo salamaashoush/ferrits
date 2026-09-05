@@ -9,9 +9,9 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2785** built
+- **2786** built
 - **243** declared and refused by name
-- **1455** refused, and not in the API table at all
+- **1454** refused, and not in the API table at all
 - **528** on a type that does not exist here
 - **164** on a module this compiler does not implement
 - **646** known to the checker, no probe could call them
@@ -24,7 +24,7 @@ which is the `conformance` group's question.
 
 ## ECMAScript
 
-### ES2015: 21 of 25 built
+### ES2015: 22 of 25 built
 
 **arrow functions**, 1 of 1.
 - `arrow function capturing a variable` built
@@ -65,8 +65,8 @@ which is the `conformance` group's question.
 **number literals**, 1 of 1.
 - `binary and octal literals` built
 
-**object literals**, 1 of 2.
-- `computed property name and shorthand` undeclared: computed keys are not supported
+**object literals**, 2 of 2.
+- `computed property name and shorthand` built
 - `method shorthand` built
 
 **rest and spread**, 3 of 3.
