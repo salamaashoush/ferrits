@@ -81,27 +81,75 @@ export function timeUnitIndex(unit: string): number {
 }
 
 /// One field against the sign the ones before it carried.
+/// What a field may hold, and the messages node gives for each way of missing
+/// it.
+///
+/// Three limits rather than one. A field is a `number` and has to be a whole
+/// one; a duration's fields are held as 64-bit integers, so a value past that
+/// is refused before anything is asked of it; and the specification's own
+/// bound is 2^53, which is where a count of nanoseconds stops being exact.
+///
+/// The message for the middle one is the *path's* rather than the limit's:
+/// node says one thing for a constructor, another for a record of fields and
+/// a third for text, all for the same number. So it is passed in.
+const MAX_FIELD = 9007199254740991;
+const MAX_I64 = 9223372036854775807;
+const HUGE_CTOR = "Temporal error: Integer out of range.";
+const HUGE_FIELDS = "Temporal error: Duration field out of range.";
+const HUGE_TEXT = "Temporal error: Provided Duration field value exceeds supported range.";
+const INVALID = "Temporal error: Duration was not valid.";
+/// 2^53 seconds in nanoseconds, less one, which is the widest length of time
+/// the arithmetic here carries.
+const MAX_TIME = 9007199254740991999999999n;
+
 function agree(seen: number, value: number): number {
   if (value === 0) {
     return seen;
   }
   const sign = value < 0 ? -1 : 1;
   if (seen !== 0 && sign !== seen) {
-    throw rangeError("Mixed-sign values not allowed as duration fields.");
+    throw rangeError(INVALID);
   }
   return sign;
 }
 
-function whole(value: number, what: string): number {
-  if (!Number.isFinite(value) || !Number.isInteger(value)) {
-    throw rangeError("Expected finite integer.");
+/// A construction this file's own arithmetic made, which is checked against
+/// nothing.
+///
+/// node checks a field against 2^53 where a *program* supplies one and does
+/// not where its own arithmetic answers one: `round({ largestUnit:
+/// "nanoseconds" })` over three thousand hours answers a nanosecond count past
+/// 2^53, and node answers it rather than refusing.
+const RAW = "";
+
+function balanced(
+  years: number, months: number, weeks: number, days: number, hours: number,
+  minutes: number, seconds: number, milliseconds: number, microseconds: number,
+  nanoseconds: number,
+): Duration {
+  return new Duration(years, months, weeks, days, hours, minutes, seconds,
+    milliseconds, microseconds, nanoseconds, RAW);
+}
+
+function whole(value: number, huge: string): number {
+  // `Number.isInteger` is false for `NaN` and for either infinity, so it is
+  // the finiteness test as well as the whole-number one.
+  if (!Number.isInteger(value)) {
+    throw rangeError("Temporal error: Expected finite integer.");
   }
-  if (value !== 0) {
-    // Every field carries the duration's one sign, which is what makes `sign`
-    // a property of the whole rather than a question per field.
-    void what;
+  if (value > MAX_FIELD || value < -MAX_FIELD) {
+    throw rangeError(value > MAX_I64 || value < -MAX_I64 ? huge : INVALID);
   }
   return value;
+}
+
+/// A length of time the arithmetic produced, which has its own bound and its
+/// own message: the fields were each in range and their sum is not.
+export function checkTime(nanoseconds: bigint): bigint {
+  if (nanoseconds < -MAX_TIME || nanoseconds > MAX_TIME) {
+    throw rangeError("Temporal error: TimeDuration exceeds maxTimeDuration.");
+  }
+  return nanoseconds;
 }
 
 export class Duration {
@@ -127,17 +175,42 @@ export class Duration {
     milliseconds: number = 0,
     microseconds: number = 0,
     nanoseconds: number = 0,
+    /// The message a field wider than 64 bits gets, which is the *path's*
+    /// rather than the limit's: node says one thing for a constructor, another
+    /// for a record of fields and a third for text, all for the same number.
+    /// `RAW` is this file's own arithmetic and is checked against nothing.
+    ///
+    /// A parameter rather than a flag on the module. A module binding is
+    /// shared between this thread and every worker, so a flag set here would
+    /// be read by a construction on the other one; this cannot be. It is not a
+    /// parameter node's constructor has, and a program cannot reach it: the
+    /// ten before it are what the type declares to anyone writing `new
+    /// Temporal.Duration(...)`.
+    huge: string = HUGE_CTOR,
   ) {
-    this.years = whole(years, "years");
-    this.months = whole(months, "months");
-    this.weeks = whole(weeks, "weeks");
-    this.days = whole(days, "days");
-    this.hours = whole(hours, "hours");
-    this.minutes = whole(minutes, "minutes");
-    this.seconds = whole(seconds, "seconds");
-    this.milliseconds = whole(milliseconds, "milliseconds");
-    this.microseconds = whole(microseconds, "microseconds");
-    this.nanoseconds = whole(nanoseconds, "nanoseconds");
+    if (huge === RAW) {
+      this.years = years;
+      this.months = months;
+      this.weeks = weeks;
+      this.days = days;
+      this.hours = hours;
+      this.minutes = minutes;
+      this.seconds = seconds;
+      this.milliseconds = milliseconds;
+      this.microseconds = microseconds;
+      this.nanoseconds = nanoseconds;
+      return;
+    }
+    this.years = whole(years, huge);
+    this.months = whole(months, huge);
+    this.weeks = whole(weeks, huge);
+    this.days = whole(days, huge);
+    this.hours = whole(hours, huge);
+    this.minutes = whole(minutes, huge);
+    this.seconds = whole(seconds, huge);
+    this.milliseconds = whole(milliseconds, huge);
+    this.microseconds = whole(microseconds, huge);
+    this.nanoseconds = whole(nanoseconds, huge);
     // Written out rather than walked over a list of the ten. Building one
     // allocates an array per construction, and a `Duration` is constructed by
     // every `add`, `until` and `round` in this surface: it was 1.5 million
@@ -175,6 +248,7 @@ export class Duration {
       item.years ?? 0, item.months ?? 0, item.weeks ?? 0, item.days ?? 0,
       item.hours ?? 0, item.minutes ?? 0, item.seconds ?? 0,
       item.milliseconds ?? 0, item.microseconds ?? 0, item.nanoseconds ?? 0,
+      HUGE_FIELDS,
     );
   }
 
@@ -227,7 +301,7 @@ export class Duration {
   }
 
   negated(): Duration {
-    return new Duration(-this.years, -this.months, -this.weeks, -this.days, -this.hours,
+    return balanced(-this.years, -this.months, -this.weeks, -this.days, -this.hours,
       -this.minutes, -this.seconds, -this.milliseconds, -this.microseconds, -this.nanoseconds);
   }
 
@@ -241,6 +315,7 @@ export class Duration {
       part.days ?? this.days, part.hours ?? this.hours, part.minutes ?? this.minutes,
       part.seconds ?? this.seconds, part.milliseconds ?? this.milliseconds,
       part.microseconds ?? this.microseconds, part.nanoseconds ?? this.nanoseconds,
+      HUGE_FIELDS,
     );
   }
 
@@ -258,7 +333,7 @@ export class Duration {
       || o.years !== 0 || o.months !== 0 || o.weeks !== 0) {
       throw rangeError("Largest unit cannot be a calendar unit when adding two durations.");
     }
-    return balance(this.exactNanoseconds() + BigInt(sign) * o.exactNanoseconds(), 0);
+    return balance(checkTime(this.exactNanoseconds() + BigInt(sign) * o.exactNanoseconds()), 0);
   }
 
   /// How many of one unit this duration is, as a fraction.
@@ -336,7 +411,7 @@ function balance(total: bigint, largest: number): Duration {
     out[i] = Number(left / per) * sign;
     left = left % per;
   }
-  return new Duration(0, 0, 0, out[0]!, out[1]!, out[2]!, out[3]!, out[4]!, out[5]!, out[6]!);
+  return balanced(0, 0, 0, out[0]!, out[1]!, out[2]!, out[3]!, out[4]!, out[5]!, out[6]!);
 }
 
 function roundTo(value: bigint, step: bigint, mode: RoundingMode): bigint {
@@ -482,6 +557,7 @@ function parse(text: string): Duration {
     sign * Math.trunc(nanos / 1000000),
     sign * (Math.trunc(nanos / 1000) % 1000),
     sign * (nanos % 1000),
+    HUGE_TEXT,
   );
 }
 

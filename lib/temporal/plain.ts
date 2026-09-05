@@ -14,8 +14,9 @@
 // nothing in either body reads as it runs.
 
 import {
-  dateFromEpochDay, dayOfWeekOf, dayOfYearOf, daysInMonthOf, daysInYearOf, epochDayOf,
-  floorDiv, floorMod, fraction, isLeapYear, noValueOf, pad, padYear, rangeError, weekOfYearOf,
+  checkDate, checkDateTime, checkEpochDays, dateFromEpochDay, dayOfWeekOf, dayOfYearOf,
+  daysInMonthOf, daysInYearOf, epochDayOf, floorDiv, floorMod, fraction, isLeapYear,
+  MAX_EPOCH_DAY, MIN_EPOCH_DAY, noValueOf, pad, padYear, rangeError, weekOfYearOf,
 } from "./iso.ts";
 import { asTimeUnit, Duration, type DurationLike, type RoundingMode, type TimeUnit } from "./duration.ts";
 import {
@@ -211,7 +212,16 @@ class Scan {
 }
 
 export class PlainDate {
-  constructor(readonly year: number, readonly month: number, readonly day: number) {}
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+
+  constructor(year: number, month: number, day: number) {
+    checkDate(year, month, day);
+    this.year = year;
+    this.month = month;
+    this.day = day;
+  }
 
   static from(item: string | PlainDateLike, options?: AssignOptions): PlainDate {
     const how = options?.overflow ?? "constrain";
@@ -499,17 +509,45 @@ export class PlainTime {
 }
 
 export class PlainDateTime {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly second: number;
+  readonly millisecond: number;
+  readonly microsecond: number;
+  readonly nanosecond: number;
+
   constructor(
-    readonly year: number,
-    readonly month: number,
-    readonly day: number,
-    readonly hour: number = 0,
-    readonly minute: number = 0,
-    readonly second: number = 0,
-    readonly millisecond: number = 0,
-    readonly microsecond: number = 0,
-    readonly nanosecond: number = 0,
-  ) {}
+    year: number,
+    month: number,
+    day: number,
+    hour: number = 0,
+    minute: number = 0,
+    second: number = 0,
+    millisecond: number = 0,
+    microsecond: number = 0,
+    nanosecond: number = 0,
+  ) {
+    checkDate(year, month, day);
+    checkDateTime(
+      year,
+      month,
+      day,
+      ((hour * 60 + minute) * 60 + second) * 1000000000
+        + millisecond * 1000000 + microsecond * 1000 + nanosecond,
+    );
+    this.year = year;
+    this.month = month;
+    this.day = day;
+    this.hour = hour;
+    this.minute = minute;
+    this.second = second;
+    this.millisecond = millisecond;
+    this.microsecond = microsecond;
+    this.nanosecond = nanosecond;
+  }
 
   static from(item: string | PlainDateTimeLike, options?: AssignOptions): PlainDateTime {
     const how = options?.overflow ?? "constrain";
@@ -703,7 +741,22 @@ export class PlainDateTime {
 }
 
 export class PlainYearMonth {
-  constructor(readonly year: number, readonly month: number) {}
+  readonly year: number;
+  readonly month: number;
+
+  /// The bound here is on the year and the month rather than on a day, which
+  /// is why it is not `checkDate` with a reference day: `+275760-09` is in
+  /// range and every day of it is not.
+  constructor(year: number, month: number) {
+    if (
+      year < -271821 || year > 275760
+      || (year === -271821 && month < 4) || (year === 275760 && month > 9)
+    ) {
+      throw rangeError("Temporal error: Exceeded valid range.");
+    }
+    this.year = year;
+    this.month = month;
+  }
 
   static from(item: string | PlainDateLike, options?: AssignOptions): PlainYearMonth {
     const how = options?.overflow ?? "constrain";
@@ -962,6 +1015,32 @@ function timeFromNanosecondOfDay(total: number): PlainTime {
 /// `overflow` is about a property bag and not about text: node constrains
 /// `{ month: 13 }` to December and refuses `"2026-13-01"`, and reading the
 /// option here would have taken the second as well.
+/// The moment an ISO date and time name, as an epoch day and a nanosecond of
+/// day, with no `PlainDate` built in between.
+///
+/// `Instant.from` is what wants it, and the reason is a message. A text naming
+/// a date one day past the end is an *instant* out of range and node says so;
+/// reading it through `PlainDateTime.from` reports the date limits instead,
+/// which are a day narrower and a different sentence for the same text.
+export class IsoMoment {
+  constructor(readonly epochDay: number, readonly nanosecondOfDay: number) {}
+}
+
+export function isoMoment(text: string): IsoMoment {
+  const s = new Scan(text);
+  const year = s.year();
+  s.expect("-");
+  const month = checkMonth(s.digits(2), "reject");
+  s.expect("-");
+  const day = checkDay(year, month, s.digits(2), "reject");
+  let nanoseconds = 0;
+  if (s.take("T") || s.take("t") || s.take(" ")) {
+    nanoseconds = readTime(s).nanosecondOfDay;
+  }
+  s.end();
+  return new IsoMoment(epochDayOf(year, month, day), nanoseconds);
+}
+
 function readDate(s: Scan): PlainDate {
   const year = s.year();
   s.expect("-");
@@ -997,7 +1076,9 @@ function readTime(s: Scan): PlainTime {
 /// has nowhere to go on a date.
 function shiftDay(date: PlainDate, amount: Duration, sign: number, how: Overflow): PlainDate {
   const moved = shiftDate(date, amount, sign, how);
-  return dateFrom(moved.epochDay + sign * Math.trunc(clockPart(amount) / NS_PER_DAY));
+  return dateFrom(
+    checkEpochDays(moved.epochDay + sign * Math.trunc(clockPart(amount) / NS_PER_DAY)),
+  );
 }
 
 function asDuration(amount: Duration | DurationLike | string): Duration {
@@ -1032,7 +1113,7 @@ export function shiftDate(date: PlainDate, amount: Duration, sign: number, how: 
   const year = floorDiv(total, 12);
   const month = floorMod(total, 12) + 1;
   const moved = new PlainDate(year, month, checkDay(year, month, date.day, how));
-  return dateFrom(moved.epochDay + sign * (amount.weeks * 7 + amount.days));
+  return dateFrom(checkEpochDays(moved.epochDay + sign * (amount.weeks * 7 + amount.days)));
 }
 
 /// The difference between two dates, in the largest unit asked for.

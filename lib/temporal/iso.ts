@@ -118,6 +118,120 @@ export function rangeError(message: string): TemporalRangeError {
   return new TemporalRangeError(message);
 }
 
+/// What this surface can represent, which is a `Date`'s span with a day of
+/// slack either side of it.
+///
+/// A `Date` covers 10^8 days from the epoch, and every value here has to name
+/// a moment one of those could. The slack is what makes a `PlainDate` at the
+/// edge readable in a zone west of UTC: the day either side is allowed so
+/// that the *instant* it becomes is still inside the range, which is why the
+/// two limits are not symmetric.
+///
+/// node checks this in four places with four messages, and which one a program
+/// sees is observable, so all four are here rather than one:
+///
+/// - a date outside the span says the date is not within the limits;
+/// - a date-time whose instant is outside says the date-time is not;
+/// - date arithmetic that ran off the end says the epoch days are;
+/// - a `PlainYearMonth` says only that it exceeded the range, its own bound
+///   being on the year and month rather than on a day.
+export const MAX_EPOCH_DAY = 100000000;
+export const MIN_EPOCH_DAY = -100000001;
+export const MAX_EPOCH_NS = 8640000000000000000000n;
+const NS_PER_DAY = 86400000000000n;
+
+/// A date is in range where noon on it is, which is what gives the lower end
+/// its extra day.
+///
+/// The year decides it except in the two years the limits fall in, so the
+/// common case is one comparison rather than a walk to the epoch day. Every
+/// `PlainDate` and `PlainDateTime` this surface builds goes through here, and
+/// `epochDayOf` on each of them was a measurable cost for a check that cannot
+/// fire.
+export function checkDate(year: number, month: number, day: number): void {
+  if (year > -271821 && year < 275760) {
+    return;
+  }
+  const epochDay = epochDayOf(year, month, day);
+  if (epochDay < MIN_EPOCH_DAY || epochDay > MAX_EPOCH_DAY) {
+    throw rangeError("Temporal error: Date is not within ISO date time limits.");
+  }
+}
+
+/// The finer check the date one cannot make, for a date it has already
+/// passed.
+///
+/// One date-time in the whole span fails it: midnight on the earliest date is
+/// exactly the limit and the limit is outside, while every later reading of
+/// that day is inside. The top end has no such case, a date one day short of
+/// the limit having every time of day inside it. So this is a comparison
+/// rather than the multiplication the rule is written as, which matters
+/// because every `PlainDateTime` this surface builds goes through it.
+export function checkDateTime(
+  year: number,
+  month: number,
+  day: number,
+  nanosecondOfDay: number,
+): void {
+  if (year !== -271821 || nanosecondOfDay !== 0) {
+    return;
+  }
+  if (epochDayOf(year, month, day) === MIN_EPOCH_DAY) {
+    throw rangeError("Temporal error: IsoDateTime not within a valid range.");
+  }
+}
+
+/// Date arithmetic that ran off the end, which node reports before the date it
+/// would have made is built.
+///
+/// A day either side of the widest a date may be, and symmetric where the date
+/// limits are not: this is a count rather than a date, so nothing about a zone
+/// offset applies to it. A day one past the end is *not* caught here, which is
+/// why `.add({ days: 1 })` on the last date reports the date limits and
+/// `.add({ days: 2 })` reports these.
+export function checkEpochDays(epochDay: number): number {
+  if (Math.abs(epochDay) > MAX_EPOCH_DAY + 1) {
+    throw rangeError("Temporal error: epoch days exceed maximum range.");
+  }
+  return epochDay;
+}
+
+function offEpoch(nanoseconds: bigint): boolean {
+  return nanoseconds < -MAX_EPOCH_NS || nanoseconds > MAX_EPOCH_NS;
+}
+
+/// A nanosecond count a constructor was handed, which node reports as a count.
+export function checkNanoseconds(nanoseconds: bigint): bigint {
+  if (offEpoch(nanoseconds)) {
+    throw rangeError("Temporal error: Nanoseconds out of range.");
+  }
+  return nanoseconds;
+}
+
+/// The same limit for an instant a member computed, which node reports as an
+/// instant rather than as a count. Which of the two messages a program sees is
+/// observable, so the split is here rather than one check for both.
+export function checkInstant(nanoseconds: bigint): bigint {
+  if (offEpoch(nanoseconds)) {
+    throw rangeError(
+      "Temporal error: Instant nanoseconds are not within a valid epoch range.",
+    );
+  }
+  return nanoseconds;
+}
+
+/// A wall clock resolved through a zone, where the offset can carry the
+/// instant past the end of the *day* range before it is past the end of the
+/// nanosecond one, and node says so in its own words.
+export function checkResolved(nanoseconds: bigint): bigint {
+  const day = nanoseconds / NS_PER_DAY;
+  const floored = nanoseconds < 0n && day * NS_PER_DAY !== nanoseconds ? day - 1n : day;
+  if (floored < BigInt(MIN_EPOCH_DAY) || floored > BigInt(MAX_EPOCH_DAY + 1)) {
+    throw rangeError("Temporal error: Not in a valid ISO day range.");
+  }
+  return checkInstant(nanoseconds);
+}
+
 /// A `TypeError` by name, which is the other one this surface throws.
 ///
 /// `valueOf` is the whole of it. A `Temporal` value has no numeric form and

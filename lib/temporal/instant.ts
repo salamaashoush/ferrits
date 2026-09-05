@@ -12,20 +12,33 @@
 // a lookup, and it is the other way round that a transition makes ambiguous.
 
 import { Duration, type DurationLike, type RoundingMode, type TimeUnit } from "./duration.ts";
-import { noValueOf, pad, padYear, rangeError, subsecond } from "./iso.ts";
+import {
+  checkInstant, checkNanoseconds, noValueOf, pad, padYear, rangeError, subsecond,
+} from "./iso.ts";
 import { canonicalZoneId } from "./tzif.ts";
-import { dateFrom, PlainDateTime, type RoundOptions } from "./plain.ts";
+import { dateFrom, isoMoment, PlainDateTime, type RoundOptions } from "./plain.ts";
 import { ZonedDateTime } from "./zoned.ts";
 
 const NS_PER_MS = 1000000n;
 const NS_PER_DAY = 86400000000000n;
+
+/// An instant a member derived, refused with the message node's derivation
+/// gives rather than the one its constructor does. `iso.ts` has both and says
+/// why the surface has two.
+function derived(nanoseconds: bigint): Instant {
+  return new Instant(checkInstant(nanoseconds));
+}
 
 export interface InstantDifferenceOptions {
   largestUnit?: TimeUnit;
 }
 
 export class Instant {
-  constructor(readonly epochNanoseconds: bigint) {}
+  readonly epochNanoseconds: bigint;
+
+  constructor(epochNanoseconds: bigint) {
+    this.epochNanoseconds = checkNanoseconds(epochNanoseconds);
+  }
 
   static from(item: string | Instant): Instant {
     if (item instanceof Instant) {
@@ -35,7 +48,10 @@ export class Instant {
   }
 
   static fromEpochMilliseconds(milliseconds: number): Instant {
-    return new Instant(BigInt(milliseconds) * NS_PER_MS);
+    if (!Number.isInteger(milliseconds)) {
+      throw rangeError("Temporal error: Expected finite integer.");
+    }
+    return derived(BigInt(milliseconds) * NS_PER_MS);
   }
 
   static fromEpochNanoseconds(nanoseconds: bigint): Instant {
@@ -58,11 +74,11 @@ export class Instant {
   }
 
   add(amount: Duration | DurationLike | string): Instant {
-    return new Instant(this.epochNanoseconds + exact(amount));
+    return derived(this.epochNanoseconds + exact(amount));
   }
 
   subtract(amount: Duration | DurationLike | string): Instant {
-    return new Instant(this.epochNanoseconds - exact(amount));
+    return derived(this.epochNanoseconds - exact(amount));
   }
 
   until(other: Instant, options?: InstantDifferenceOptions): Duration {
@@ -82,7 +98,7 @@ export class Instant {
       .round({ smallestUnit: opts.smallestUnit, largestUnit: "nanoseconds",
         roundingIncrement: opts.roundingIncrement ?? 1,
         roundingMode: opts.roundingMode ?? "halfExpand" });
-    return new Instant(day * NS_PER_DAY + BigInt(step.nanoseconds));
+    return derived(day * NS_PER_DAY + BigInt(step.nanoseconds));
   }
 
   equals(other: Instant): boolean {
@@ -176,10 +192,11 @@ function parse(text: string): Instant {
     throw rangeError("`" + text + "` needs a UTC offset to name an instant");
   }
   const offset = readOffset(text.slice(at));
-  const dt = PlainDateTime.from(text.slice(0, at));
-  const day = BigInt(dt.toPlainDate().epochDay);
-  const clock = BigInt(dt.toPlainTime().nanosecondOfDay);
-  return new Instant(day * NS_PER_DAY + clock - BigInt(offset) * 60000000000n);
+  const moment = isoMoment(text.slice(0, at));
+  return derived(
+    BigInt(moment.epochDay) * NS_PER_DAY + BigInt(moment.nanosecondOfDay)
+      - BigInt(offset) * 60000000000n,
+  );
 }
 
 /// Where the offset starts, which is the `Z` or the sign after the time. A

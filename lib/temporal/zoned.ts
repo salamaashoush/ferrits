@@ -16,7 +16,9 @@
 // another one is refused by name rather than accepted and ignored.
 
 import { asTimeUnit, Duration, type DurationLike, type TimeUnit } from "./duration.ts";
-import { noValueOf, pad, padYear, rangeError, subsecond } from "./iso.ts";
+import {
+  checkInstant, checkNanoseconds, checkResolved, noValueOf, pad, padYear, rangeError, subsecond,
+} from "./iso.ts";
 import { Instant } from "./instant.ts";
 import {
   dateFrom, dateDifference, PlainDate, PlainDateTime, PlainTime, shiftDate,
@@ -80,12 +82,15 @@ export class ZonedDateTime {
   private wall: PlainDateTime | undefined;
   private zone: Zone | undefined;
 
+  readonly epochNanoseconds: bigint;
+
   constructor(
-    readonly epochNanoseconds: bigint,
+    epochNanoseconds: bigint,
     readonly timeZoneId: string,
     calendar: "iso8601" = "iso8601",
   ) {
     void calendar;
+    this.epochNanoseconds = checkNanoseconds(epochNanoseconds);
   }
 
   static from(item: string | ZonedDateTimeLike, options?: ZonedAssignOptions): ZonedDateTime {
@@ -105,8 +110,8 @@ export class ZonedDateTime {
     const at = item.offset;
     const written = at === undefined ? undefined : readOffset(at);
     return new ZonedDateTime(
-      resolve(zoneOf(id), dt, written, options?.offset ?? "reject",
-        options?.disambiguation ?? "compatible"),
+      checkResolved(resolve(zoneOf(id), dt, written, options?.offset ?? "reject",
+        options?.disambiguation ?? "compatible")),
       id,
     );
   }
@@ -234,7 +239,7 @@ export class ZonedDateTime {
 
   startOfDay(): ZonedDateTime {
     return new ZonedDateTime(
-      startOfDayIn(this.zoneOf(), this.clock().toPlainDate()),
+      checkResolved(startOfDayIn(this.zoneOf(), this.clock().toPlainDate())),
       this.timeZoneId,
     );
   }
@@ -273,8 +278,8 @@ export class ZonedDateTime {
       ? this.offsetNanoseconds / 1000000000
       : readOffset(part.offset);
     return new ZonedDateTime(
-      resolve(this.zoneOf(), merged, written, options?.offset ?? "prefer",
-        options?.disambiguation ?? "compatible"),
+      checkResolved(resolve(this.zoneOf(), merged, written, options?.offset ?? "prefer",
+        options?.disambiguation ?? "compatible")),
       this.timeZoneId,
     );
   }
@@ -287,8 +292,8 @@ export class ZonedDateTime {
     }
     const at = time instanceof PlainTime ? time : PlainTime.from(time as string | PlainTimeLike);
     return new ZonedDateTime(
-      resolve(this.zoneOf(), this.clock().toPlainDate().toPlainDateTime(at),
-        undefined, "ignore", "compatible"),
+      checkResolved(resolve(this.zoneOf(), this.clock().toPlainDate().toPlainDateTime(at),
+        undefined, "ignore", "compatible")),
       this.timeZoneId,
     );
   }
@@ -346,7 +351,7 @@ export class ZonedDateTime {
       const step = nanosecondsAsDuration(this.epochNanoseconds - start)
         .round({ smallestUnit: "nanoseconds", largestUnit: "nanoseconds",
           roundingIncrement: Number(end - start), roundingMode: opts.roundingMode ?? "halfExpand" });
-      return new ZonedDateTime(start + BigInt(step.nanoseconds), this.timeZoneId);
+      return new ZonedDateTime(checkResolved(start + BigInt(step.nanoseconds)), this.timeZoneId);
     }
     const now = this.clock();
     const day = BigInt(now.toPlainDate().epochDay);
@@ -357,7 +362,8 @@ export class ZonedDateTime {
         roundingMode: opts.roundingMode ?? "halfExpand" });
     const rounded = instantToDateTime(day * NS_PER_DAY + BigInt(step.nanoseconds));
     return new ZonedDateTime(
-      resolve(this.zoneOf(), rounded, this.offsetNanoseconds / 1000000000, "prefer", "compatible"),
+      checkResolved(resolve(this.zoneOf(), rounded, this.offsetNanoseconds / 1000000000,
+        "prefer", "compatible")),
       this.timeZoneId,
     );
   }
@@ -450,13 +456,13 @@ export class ZonedDateTime {
       + BigInt(amount.microseconds) * 1000n + BigInt(amount.nanoseconds)
     );
     if (amount.years === 0 && amount.months === 0 && amount.weeks === 0 && amount.days === 0) {
-      return new ZonedDateTime(this.epochNanoseconds + clock, this.timeZoneId);
+      return new ZonedDateTime(checkInstant(this.epochNanoseconds + clock), this.timeZoneId);
     }
     const now = this.clock();
     const moved = shiftDate(now.toPlainDate(), amount, sign, how);
     const at = resolve(this.zoneOf(), moved.toPlainDateTime(now.toPlainTime()),
       undefined, "ignore", "compatible");
-    return new ZonedDateTime(at + clock, this.timeZoneId);
+    return new ZonedDateTime(checkInstant(at + clock), this.timeZoneId);
   }
 }
 
@@ -702,8 +708,8 @@ function parse(text: string, options?: ZonedAssignOptions): ZonedDateTime {
   // `-06:59` for `Canada/Saskatchewan` in 1903, whose offset is `-06:58:36`,
   // and reading that back has to answer the instant it came from.
   return new ZonedDateTime(
-    resolve(zoneOf(id), dt, written, exact ? "use" : (options?.offset ?? "reject"),
-      options?.disambiguation ?? "compatible", !subMinute(offset)),
+    checkResolved(resolve(zoneOf(id), dt, written, exact ? "use" : (options?.offset ?? "reject"),
+      options?.disambiguation ?? "compatible", !subMinute(offset))),
     id,
   );
 }
