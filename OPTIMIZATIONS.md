@@ -164,16 +164,32 @@ every way the range can fall outside, including both of those.
 
 **It does not vectorise `benchmarks/threads/map.ts`**, and that was known before
 it was written. Its kernel is a `parentPort` listener rather than a top level,
-and its loop has three things in it rather than one: the bounds branch, `@g.data`
-reloaded from the module global every iteration, and an induction variable that
-is a **double**. The last is because `from` and `to` come out of `Math.floor`,
-so the loop counts in a `number` at `Repr::F64`. `fptosi` per element and a
-floating-point increment are each worth more than the branch. Two of the three
-are what is left here.
+and its loop had three things in it rather than one: the bounds branch,
+`@g.data` read from the module global every iteration, and an induction
+variable that is a **double**.
 
-`tsllvm:parallel` reaches the same workload with none of them, its kernel being
-written by the compiler with an `i64` counter and the array in a register, which
-is why that file is 21 ms and this one is 44.
+The second turned out to be worse than a reload. `rc::stable_globals` asked
+whether a binding's one assignment was in `main`, and a worker's module top
+level is not `main`, so no worker binding was ever stable and no local holding
+one could borrow it. Every read took a reference: an `ts_array_dup` and an
+`ts_array_drop` per element of eight million. A worker's top level runs once
+before anything else on that thread, exactly as `main` does, so it is an
+initialiser too, and the program went from 1,244M instructions to 837M.
+
+**The third was measured and left alone.** An `i64` counter is worth 789M
+against 837M, which is 6% of the instructions and nothing at all on the clock:
+the kernel is bound on `sqrt` latency rather than on instruction count, and
+43 ms either way. What it would cost is soundness. `from` comes out of
+`Math.floor`, whose argument here is a division and so a double, and
+`Math.floor` of a double is only an `i64` if it fits one: `Math.floor(1e300)`
+does not, and choosing `Repr::Int` for it would answer a wrong finite number
+where the 2^53 divergence this project does document answers a rounded one.
+Six percent of the instructions on a benchmark that does not move is not worth
+a new class of wrong answer.
+
+`tsllvm:parallel` reaches the same workload with none of the three, its kernel
+being written by the compiler with an `i64` counter and the array in a
+register, which is why that file is 21 ms and this one is 43.
 
 ## 3. Escape analysis: `new` without the heap
 

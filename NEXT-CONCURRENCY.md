@@ -1158,23 +1158,194 @@ decided it, and a program may write one and never send anything. The type is
 recorded anyway so the listener still checks against it, two errors for one
 mistake being worse than one.
 
+### An object crosses a port, and the memo that makes it a clone
+
+Landed 2026-09-05, and it is item one of the fourth brief. A `number` crossed
+as a word and a `string` by being *shared*; everything else was a compile
+error naming the annotation, which stopped a real program at its first send.
+
+**The copy is node's own semantics rather than a concession.** `postMessage`
+structured-clones, so a sender that keeps its value has to see an unchanged
+one, and a *move* where the sender provably does not keep it is the
+optimisation over that rather than the way in. What the copy needs is a
+function per layout, and the emitter is the side that can write one: it is the
+fields and their types, which is the walk `layout_drop_body` already writes for
+a release. `Const::CloneOf(Ty)` is how the MIR names one, exactly as
+`Const::ElemOps(Ty)` names a counting pair, and `runtime/clone.c` holds the
+part no layout decides.
+
+**That part is the memo, and it is what separates a structured clone from a
+deep copy.** Two fields holding one object clone to two fields holding one
+copy, so `c.a === c.b` answers what node answers; an object that reaches itself
+terminates rather than recursing until the stack runs out. It is a hash table
+of source pointer to copy, sixteen entries inline, and it is always used rather
+than being switched on where aliasing looks possible: a message costs
+microseconds by the time it crosses a thread, and the alternative is a rule
+about when identity is observable that would have to be right every time.
+
+**`structuredClone` is the same walk under its own name**, which is the whole
+of why it is one line in `src/api/globals.rs` and no second path. A value that
+may cross a port is a value it can copy and one that may not is one it cannot;
+two answers to that question is how the two would drift.
+
+**What crosses, and why each is what it is.** A record, a tuple and an array of
+those are copied. A typed array's payload is bytes, so a copy of one is the
+`memcpy` an uncounted array already was, and an `ArrayBuffer` is the same. A
+`Map`, a `Set` and a `Record` are copied key by key, the key and the value each
+naming a walk or naming none, since a number is its own word. A
+`SharedArrayBuffer` is *not* copied: its bytes are what both threads are meant
+to read and its count is atomic for exactly that, so it crosses the way a
+string does.
+
+A class instance stays refused, and that is a decision rather than a gap. Node's
+clone drops the prototype, so one arrives at the other end as a plain object and
+`instanceof` answers false there; copying into the class the type names would be
+faster and would answer differently. The refusal says so and says to send a
+record instead.
+
+`examples/modules/objports/` is byte identical to node over ten runs and
+`examples/leaks/objports.ts` is flat at `live=312` at two hundred turns and at
+four hundred.
+
+### `parMap` over anything the threads can be handed
+
+Landed 2026-09-05, and it is items four and five of the fourth brief. Every
+data-parallel call wanted a typed array, with `parMap` over a `string[]` the
+one exception, so a program written with records hit a refusal at its first
+call.
+
+**The share walk is the emitter's now, and it is the clone's mirror.**
+`ts_share_array` reaches an array's elements through the same `eops` the cycle
+collector's traversal uses, which is exact as far as a string and blind past
+one: an array of records has to share every string and every array those
+records hold. So `Const::ShareOf(Ty)` names a function per layout beside
+`Const::CloneOf(Ty)`, and the two differ in what happens at each node and in
+nothing else.
+
+**The mark is the count itself, which is why this one needs no memo.** Sharing
+is one way and never undone, so a count already in the negative half says the
+walk under it is done: a value that reaches itself stops on its second visit
+and a value two fields hold is shared once. `ts_share_mark` and
+`ts_share_head` are that test, two spellings because the count lives before the
+pointer for a value the compiler laid out and as the first field for one the
+runtime did.
+
+**What the kernels read an array through is one type.** `Elems` is either a
+width or an element the array holds as it is, and the load, the store and the
+two conversions between them are the only thing the two differ by; everything
+above that is the same loop. That is what took `parMap`, `parFor`, `parFilter`,
+`parReduce` and the four predicates over counted arrays in one change rather
+than seven.
+
+**What a `parMap` answers follows the body rather than the array.** A typed
+array cannot do that, its output being the same width, so the rule and the hint
+beside it are new. `map_ty` reads the callback's return type, and `map_params`
+hands an unannotated lambda `Never` for its result, which is how `map` on an
+array already says "the body decides".
+
+**A hint is only read where a rule is**, which is not obvious and cost an hour.
+A member with no `from` rule checks its arguments against what the table
+declared, and what the table can declare for a callback over an array is
+`(number) => boolean`. So `parCount`, `parAny`, `parAll` and `parFindIndex`
+have rules whose *result* is a constant: the rule is there for the parameters.
+
+**A counted fold's partials are an array of the element type.** A
+`Float64Array` of `W` cannot hold a string, so `parReduce(words, "", (a, b) =>
+a + b)` needs one seeded with the identity and handed to the threads before
+they wake, the seed being a value they will release. Which answer it gives is
+the program's rather than the schedule's, for the reason a thrown error is: the
+slices divide the range in order and the partials are folded in slot order.
+
+**A class is a layout like any other, with one condition.** The walk is written
+from the fields the *static* type declares, so a value that may be a subclass
+has fields it would not reach. A hierarchy is refused for that rather than
+walked to the wrong depth. A table and a buffer are refused for a different
+reason: `ts_map_dup` reads its count as a plain one and `--rc-check` refuses a
+negative outright, and a buffer's sharing is its own flag rather than the sign.
+
+**And a bug older than any of it.** `str_free` released a rope's children with a
+plain decrement, so a shared string under a rope read -2 as "one left" and was
+freed while two threads still held it. It never showed because the only shared
+string a program could reach was an element of a `parMap`'s array, which is
+short and so is flattened where it is built; `parReduce(words, "", (a, b) => a
++ b)` builds a rope whose right child is one. Releasing through `tsi_rc_release`
+instead costs nothing measurable: `benchmarks/suite/08_string_concat.ts` is
+4,324,70x instructions either side, interleaved over six runs.
+
+`examples/extensions/parobjects.ts` is byte identical to its reference under
+node at one, two, eight and thirty-two threads.
+
+### A port stops being the worker, and four members follow from it
+
+Landed 2026-09-05, and it is item two of the fourth brief. Twenty-one of
+`node:worker_threads` were declared and not built; the four a real program
+reaches for next are built now.
+
+**What they needed first was that a `MessagePort` stop being the `TsWorker`.**
+One struct with a listener list at each end says the pairing cannot be got
+wrong, and that was right while the only port a program could hold was
+`parentPort`. Both ends of a `MessageChannel` are `MessagePort`s, so which end
+a value stands for cannot be told from the object it names. `TsPort` is the
+conversation and a side, and with it every send is `post_to(w, 1 - side, m)`
+and every delivery is one function rather than two that differed only in which
+list they read.
+
+**A channel is that conversation with no thread under it.** Both ends drain
+this loop, `entry` is never called, there is no `online` and no `exit`. What
+that buys is that a channel and a worker's port are one mechanism, so an object
+crosses a channel through exactly the walk it crosses a worker's port through.
+What each end may send is read off the annotation on the other end's listener,
+which is `src/infer/ports.rs` again; a channel has no file to key the pair by,
+so it is keyed by the `new` that made it.
+
+**`close` goes through the queue every message goes through**, so it cannot
+arrive in front of the last message the closing end sent, and *both* ends hear
+it. That both do was measured against node rather than assumed, and so was a
+`postMessage` after it being a silent no-op.
+
+**`receiveMessageOnPort` is a second consumer of the list the loop drains**,
+and the two agree through a flag rather than by one of them removing the work:
+the message is the loop's work item, and taking it off the completion queue is
+not something the other consumer can do. So the take claims the *value* and
+leaves the message, and the delivery finds it claimed and frees it.
+
+That list costs 90 instructions each way, measured over twenty thousand round
+trips against a path of 3,215, and it is of no use to a program that never
+drains a port. Whether one does is a question the emitter can answer, which is
+what `reaches_helper` already asks about `unknown` and about the loop, so the
+runtime is told once before the first statement and skips the bookkeeping
+otherwise.
+
+**`environmentData` is a snapshot rather than a shared table**, which was the
+other thing measured rather than assumed: a `setEnvironmentData` after a worker
+started is invisible to it, and a worker's own is invisible to its parent. So
+each thread's table is its own from the moment `new Worker` runs and nothing
+about it needs a lock. Its values are strings where node's are `any`: a store
+has one type for the whole program and no receiver to carry a pair, so `any`
+would be a tag on every read and a narrowing at every use.
+
+`examples/conformance/message_channel.ts` and `examples/modules/envdata/` are
+byte identical to node over ten runs.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
 
-- **A message that is an array or an object.** A `number` and a `string` cross
-  and a `SharedArrayBuffer` crosses through `workerData`; everything else is a
-  compile error naming the annotation. What it needs is the copy: a function
-  the emitter writes per layout, which is node's own semantics and is what
-  `structuredClone` would share. A *move* where the sender does not keep the
-  value is the optimisation over that rather than the way in, and it needs the
-  whole-program field graph.
-- **The rest of `node:worker_threads`, which is twenty-one lines rather than
-  twenty-six.** `MessageChannel` as a real class, `receiveMessageOnPort`, and
-  `setEnvironmentData`/`getEnvironmentData` are what a program next reaches
-  for. `port.close()` is the one with a decision in it: node disconnects both
-  ends and both hear a `close` event, which is a message from one thread to the
-  other of a kind this queue does not carry.
+- **A `boolean` as a whole message.** It travels as neither a double nor a
+  pointer, so it is refused by name and works as a field of a record, which is
+  one `memcpy` away. What it needs is an emit shape of its own, which
+  `runtime/emitter.c` has for `ws`'s `message(Bytes, Bool)` and for nothing
+  else.
+- **A `transferList`, which is a move under another name.** The memo is what
+  makes it cheap: seeding it with the pointers that move rather than copy is
+  the whole mechanism, and what is missing is the surface and the detach at the
+  sending end.
+- **The rest of `node:worker_threads`, which is sixteen lines rather than
+  twenty-one.** What is left needs something this does not have: `stdio` is
+  three streams over a thread boundary, `resourceLimits` and `performance` are
+  a worker's own accounting, `moveMessagePortToContext` is a `vm` context, and
+  `markAsUntransferable` and its two neighbours are a bit on a value that only
+  a `postMessage` reads.
 - **The message types read off the senders as well as the listeners.**
   `w.postMessage(x)` and `parentPort.postMessage(y)` are the other two of the
   four constraints, and both need the checker, so taking them wants a second
@@ -1201,10 +1372,11 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   `tsi_exc_ops` went per thread, because LLVM no longer folds
   `ts_current_exc_unknown`'s switch through them. A pad duplicated for the fast
   edge is what would fold again. See the section above for the numbers.
-- **A sort with a comparator.** `parSort` orders numerically, which is what a
-  typed array's own `sort` does with no comparator and is the only order the
-  runtime has. One the program writes would be a parallel body per comparison,
-  which is the callback machinery `parMap` has and the sort does not.
+- **A sort with a comparator**, and `parSort` over an array that is not a
+  width. `parSort` orders numerically, which is what a typed array's own `sort`
+  does with no comparator and is the only order the runtime has. One the
+  program writes would be a parallel body per comparison, which is the callback
+  machinery `parMap` has and the sort does not.
 - **`Atomics.waitAsync`**, whose answer is
   `{ async: false, value: string } | { async: true, value: Promise<string> }`.
   A discriminated union of two records is a shape the table cannot spell as a
