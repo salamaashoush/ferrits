@@ -45,6 +45,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // drains. Two helpers rather than one with a tag: the compiler knows which
     // shape a port carries, and `null` is a message a `string | null` may be,
     // so a return value cannot tell a number from a pointer.
+    // Told once before the program's first statement, by the emitter, where
+    // the program reaches any of the three below.
+    rt("ts_port_want_inbox", "void", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_receive_num", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_receive_ptr", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_has_message", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

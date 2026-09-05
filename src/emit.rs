@@ -82,6 +82,13 @@ pub struct Emitter<'a> {
     /// Whether the program reaches a helper that builds an `unknown`, and so
     /// has to hand the runtime that type's encoding before anything runs.
     builds_unknown: bool,
+    /// Whether the program ever drains a port synchronously.
+    ///
+    /// A message goes on two lists: the receiving loop's completion queue, and
+    /// the inbox `receiveMessageOnPort` takes from. The second is 90
+    /// instructions each way and is of no use at all to a program that never
+    /// asks, so the runtime is told once at start-up and skips it otherwise.
+    drains_port: bool,
     builds_sql_cell: bool,
     ffi_pools: std::collections::HashMap<String, usize>,
     sql_cell_tags_written: bool,
@@ -292,6 +299,7 @@ impl<'a> Emitter<'a> {
             shares: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
             builds_unknown: false,
+            drains_port: false,
             builds_sql_cell: false,
             ffi_pools: std::collections::HashMap::new(),
             sql_cell_tags_written: false,
@@ -399,6 +407,9 @@ impl<'a> Emitter<'a> {
         self.sets_exit_code = reaches_helper(bodies, |n| n == "ts_set_exit_code");
         self.builds_unknown = builds_unknown(bodies);
         self.builds_sql_cell = builds_sql_cell(bodies);
+        self.drains_port = reaches_helper(bodies, |n| {
+            matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
+        });
         self.desc_types = described_types(bodies, self.a);
         let mut m = String::new();
         let _ = writeln!(m, "; ModuleID = '{module_name}'");
@@ -984,6 +995,14 @@ impl<'a> Emitter<'a> {
             // `Headers.get` is the first that has to.
             self.rt_used("ts_set_null");
             let _ = writeln!(entry, "  call void @ts_set_null(ptr {NULL_VALUE})");
+            // Whether a message has to go on the inbox as well as on the
+            // receiving loop's queue. `receiveMessageOnPort` is the only thing
+            // that reads one and it costs 90 instructions each way, so a
+            // program that never asks is told so before its first statement.
+            if self.drains_port {
+                self.rt_used("ts_port_want_inbox");
+                let _ = writeln!(entry, "  call void @ts_port_want_inbox()");
+            }
             self.rt_used("ts_set_error_layout");
             let (off, name_off, size, vt, ops) = self.error_layout();
             let _ = writeln!(
