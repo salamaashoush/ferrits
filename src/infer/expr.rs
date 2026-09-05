@@ -1013,7 +1013,15 @@ impl<'a> Infer<'a> {
                     | AssignmentOperator::ShiftRight
                     | AssignmentOperator::ShiftRightZeroFill => {
                         let got = self.tc_expr(&a.right, Some(&target));
+                        // A `bigint` has every operator a `number` has except
+                        // `>>>`, which is a width and it has none. `x op= y`
+                        // is `x = x op y`, so refusing it here where the
+                        // binary form is built was a hole rather than a rule.
+                        let big = target.inner() == &Ty::BigInt
+                            && got.inner() == &Ty::BigInt
+                            && a.operator != AssignmentOperator::ShiftRightZeroFill;
                         let ok = (target.is_num() && got.is_num())
+                            || big
                             || (target == Ty::Str
                                 && a.operator == AssignmentOperator::Addition
                                 && !matches!(got, Ty::Array(_) | Ty::Class(_) | Ty::Void))
@@ -2033,6 +2041,53 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            // `xs[0]! = v`, whose assertion is a fact about the type and
+            // nothing at run time: what it targets is what is inside it.
+            AssignmentTarget::TSNonNullExpression(n) => self.tc_asserted_target(&n.expression),
+            other => {
+                self.err(other.span(), "unsupported assignment target");
+                Ty::Error
+            }
+        }
+    }
+
+    /// The target inside a `!`, which is the same three shapes without it.
+    ///
+    /// The assertion is what the read side does too: `t.inner()`, so
+    /// `n! += 1` on a `number | undefined` writes a `number` rather than being
+    /// refused for the half the assertion just took off.
+    fn tc_asserted_target(&mut self, e: &'a Expression<'a>) -> Ty {
+        self.tc_asserted_inner(e).inner().clone()
+    }
+
+    fn tc_asserted_inner(&mut self, e: &'a Expression<'a>) -> Ty {
+        match e {
+            Expression::Identifier(id) => match self.sym_of(id) {
+                Some(s) => {
+                    if self.a.var_mut.get(&s) == Some(&false) {
+                        self.err(id.span, format!("`{}` is a `const`", id.name));
+                    }
+                    self.var_ty_of(s).cloned().unwrap_or(Ty::Num)
+                }
+                None => self.undefined(id.span, &id.name),
+            },
+            Expression::StaticMemberExpression(m) => self.tc_static_member(m),
+            Expression::ComputedMemberExpression(m) => {
+                let obj = self.tc_expr(&m.object, None);
+                // A record is keyed by a string and holds one type, which is
+                // the same split the unasserted target makes.
+                if let Ty::Dict(v) = obj.inner() {
+                    let v = (**v).clone();
+                    self.tc_expr(&m.expression, Some(&Ty::Str));
+                    return v;
+                }
+                self.tc_expr(&m.expression, Some(&Ty::Num));
+                match obj.inner() {
+                    Ty::Array(el) => (**el).clone(),
+                    Ty::TypedArray(prim) => prim.elem_ty(),
+                    _ => Ty::Num,
+                }
+            }
             other => {
                 self.err(other.span(), "unsupported assignment target");
                 Ty::Error
@@ -2083,6 +2138,9 @@ impl<'a> Infer<'a> {
                     Ty::TypedArray(prim) => prim.elem_ty(),
                     _ => Ty::Num,
                 }
+            }
+            SimpleAssignmentTarget::TSNonNullExpression(n) => {
+                self.tc_asserted_target(&n.expression)
             }
             other => {
                 self.err(other.span(), "unsupported assignment target");

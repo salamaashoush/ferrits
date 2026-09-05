@@ -101,3 +101,71 @@ try {
 } catch {
   console.log("negative exponent", "threw");
 }
+
+// `toString` in a radix, which divides by the largest power of it that fits a
+// limb and writes that many digits a turn: the same loop base ten goes
+// through, and the only thing the radix decides is how big a group is.
+for (const v of [0n, 1n, -1n, 255n, 4294967296n, 18446744073709551616n,
+                 -1234567890123456789012345678901234567890n]) {
+  console.log(v.toString(), v.toString(2), v.toString(8), v.toString(16),
+    v.toString(36), v.toString(3), v.valueOf());
+}
+try {
+  console.log((5n).toString(37));
+} catch (e) {
+  console.log("radix 37", (e as Error).name + ": " + (e as Error).message);
+}
+
+// A `boolean` is one machine bit here and has no wrapper object, so both of
+// these are the value itself rather than a lookup.
+console.log(true.toString(), false.toString(), true.valueOf(), false.valueOf());
+
+// `BigInt` takes four types, and a string is read as digits rather than
+// through a double: the value below is past 2^53 and the double route would
+// round it. Its grammar is not a literal's either, which is why `1_0` is a
+// `SyntaxError` here and ten in `1_0n`.
+console.log(BigInt("9007199254740993"), BigInt("  12  "), BigInt(""), BigInt("0x1f"),
+  BigInt("0o17"), BigInt("0b101"), BigInt("-5"), BigInt(true), BigInt(false), BigInt(7n));
+for (const text of ["1_0", "1.5", "abc", "12abc", "-0x10"]) {
+  try {
+    console.log(text, BigInt(text));
+  } catch (e) {
+    console.log(text, (e as Error).name + ": " + (e as Error).message);
+  }
+}
+
+// `x op= y` is `x = x op y`, and every operator the binary form has belongs
+// here: these were refused as undefined for two `bigint`s, and the one that
+// was not emitted a numeric `add` over two pointers.
+let acc = 10n;
+acc += 5n;
+acc -= 3n;
+acc *= 7n;
+acc /= 2n;
+acc %= 11n;
+acc **= 3n;
+acc &= 0xffn;
+acc |= 0x100n;
+acc ^= 0x0fn;
+acc <<= 4n;
+acc >>= 2n;
+console.log(acc);
+const cells: bigint[] = [1n, 2n];
+cells[0]! += 5n;
+console.log(cells[0], cells[1]);
+
+// A divisor of more than one limb, which is the shape that used to go through
+// a loop over every bit of the dividend and now goes through Knuth's algorithm
+// D. The check is the identity every quotient and remainder satisfy.
+let wrong = 0;
+let hash = 0n;
+let wide = 1n;
+for (let i = 0; i < 200; i++) {
+  wide = wide * 1000003n + 7919n;
+  const divisor = 987654321987654321n + BigInt(i) * 4294967311n;
+  const q = wide / divisor;
+  const r = wide % divisor;
+  if (q * divisor + r !== wide) wrong++;
+  hash = (hash + q * 31n + r) % 1000000000000000003n;
+}
+console.log("division", wrong, hash);

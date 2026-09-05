@@ -558,9 +558,17 @@ impl<'a> Infer<'a> {
         for (p, ty) in params.items.iter().zip(tys) {
             // A default value is an ordinary expression and needs typing, both
             // to check it and so codegen knows its representation.
+            //
+            // Through `in_param_default`, which is what marks a module binding
+            // the default names as captured: the default runs inside the
+            // callee, so `const SIZE = 16` read by `f(n = SIZE)` has to be a
+            // module global rather than a slot in `main`'s frame. Two of the
+            // three paths that type a default already went through it and this
+            // one did not, so a default naming a `const` nothing else read was
+            // refused by the MIR builder.
             if let Some(init) = &p.initializer {
                 let want = ty.inner().clone();
-                let got = self.tc_expr(init, Some(&want));
+                let got = self.in_param_default(init, Some(&want));
                 self.check_assign(init.span(), &got, &want);
             }
             self.bind_pattern(&p.pattern, ty.clone(), true);

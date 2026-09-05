@@ -1556,17 +1556,17 @@ impl<'a> Builder<'a> {
         let (rrv, rt, rr) = self.expr(&b.right)?;
         let r = self.materialise(rrv, rt, rr);
         let helper = match b.operator {
-            B::Addition => "ts_bigint_add",
-            B::Subtraction => "ts_bigint_sub",
-            B::Multiplication => "ts_bigint_mul",
-            B::Division => "ts_bigint_div",
-            B::Remainder => "ts_bigint_rem",
-            B::Exponential => "ts_bigint_pow",
-            B::BitwiseAnd => "ts_bigint_and",
-            B::BitwiseOR => "ts_bigint_or",
-            B::BitwiseXOR => "ts_bigint_xor",
-            B::ShiftLeft => "ts_bigint_shl",
-            B::ShiftRight => "ts_bigint_shr",
+            B::Addition
+            | B::Subtraction
+            | B::Multiplication
+            | B::Division
+            | B::Remainder
+            | B::Exponential
+            | B::BitwiseAnd
+            | B::BitwiseOR
+            | B::BitwiseXOR
+            | B::ShiftLeft
+            | B::ShiftRight => bigint_helper(b.operator).unwrap_or("ts_bigint_add"),
             B::LessThan
             | B::LessEqualThan
             | B::GreaterThan
@@ -1595,6 +1595,21 @@ impl<'a> Builder<'a> {
                     format!("`{}` is not defined for a `bigint`", other.as_str()),
                 )
             }
+        };
+        let rv = self.rt_call(helper, vec![l, r], Ty::BigInt, Repr::F64);
+        Ok((rv, Ty::BigInt, Repr::F64))
+    }
+
+    /// The same eleven helpers for `x op= y`, which is `x = x op y` and so is
+    /// the same call with the target read first.
+    pub(in crate::build) fn bigint_assign(
+        &mut self,
+        op: BinaryOperator,
+        l: Operand,
+        r: Operand,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(helper) = bigint_helper(op) else {
+            return Ok((RValue::Use(l), Ty::BigInt, Repr::F64));
         };
         let rv = self.rt_call(helper, vec![l, r], Ty::BigInt, Repr::F64);
         Ok((rv, Ty::BigInt, Repr::F64))
@@ -3211,14 +3226,14 @@ impl<'a> Builder<'a> {
     fn update(&mut self, u: &'a UpdateExpression<'a>) -> R<(RValue, Ty, Repr)> {
         // A field is a place the same way a name is, so `o.n++` is the same
         // three statements with the field's slot in front of them.
-        let (place, ty, repr) = match &u.argument {
-            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id)?,
-            SimpleAssignmentTarget::StaticMemberExpression(m) => self.member_place(m)?,
+        let (place, ty, repr) = match update_target(&u.argument) {
+            Upd::Ident(id) => self.ident_place(id)?,
+            Upd::Member(m) => self.member_place(m)?,
             // The same two places `x = v` and `x += v` write. They were missing
             // here and nowhere else, so `this.#n += 1` compiled and
             // `this.#n++` did not, which is one operator apart.
-            SimpleAssignmentTarget::PrivateFieldExpression(p) => self.private_place(p)?,
-            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+            Upd::Private(p) => self.private_place(p)?,
+            Upd::Index(m) => {
                 // A typed array is not a place the same way an array is: the
                 // store is bounds-checked and dropped outside, and the read is
                 // `undefined` there, so `b[9]++` is NaN and changes nothing.
@@ -3236,9 +3251,9 @@ impl<'a> Builder<'a> {
                     let wr = self.node_repr(node);
                     return Ok(self.convert(rv, t, r, &want, wr));
                 }
-                self.index_place(m, u.argument.node_id())?
+                self.index_place(m, m.node_id())?
             }
-            _ => {
+            Upd::Other => {
                 return err(
                     self.file,
                     u.span,
@@ -3297,4 +3312,60 @@ fn typeof_literal<'x>(
     }
     let Expression::StringLiteral(sl) = b else { return None };
     Some((&u.argument, sl.value.as_str().to_string()))
+}
+
+/// Which runtime helper an operator on two `bigint`s is.
+///
+/// Shared by the binary form and by `x op= y`, which is the same operation
+/// with the target read first: two tables would be two chances to disagree,
+/// and the compound form having no table at all is what emitted a numeric
+/// `add` over two pointers.
+pub(in crate::build) fn bigint_helper(op: BinaryOperator) -> Option<&'static str> {
+    use BinaryOperator as B;
+    Some(match op {
+        B::Addition => "ts_bigint_add",
+        B::Subtraction => "ts_bigint_sub",
+        B::Multiplication => "ts_bigint_mul",
+        B::Division => "ts_bigint_div",
+        B::Remainder => "ts_bigint_rem",
+        B::Exponential => "ts_bigint_pow",
+        B::BitwiseAnd => "ts_bigint_and",
+        B::BitwiseOR => "ts_bigint_or",
+        B::BitwiseXOR => "ts_bigint_xor",
+        B::ShiftLeft => "ts_bigint_shl",
+        B::ShiftRight => "ts_bigint_shr",
+        _ => return None,
+    })
+}
+
+/// What a `++` or `--` updates, with a `!` around it taken off.
+///
+/// `xs[0]!++` is the same update as `xs[0]++`: the assertion is a fact about
+/// the type and nothing at run time, and it is what a program writes under
+/// `noUncheckedIndexedAccess`. Four shapes rather than the target enum's,
+/// because the assertion holds an `Expression` and every arm below wants the
+/// node inside it.
+enum Upd<'x, 'a> {
+    Ident(&'x IdentifierReference<'a>),
+    Member(&'x StaticMemberExpression<'a>),
+    Private(&'x PrivateFieldExpression<'a>),
+    Index(&'x ComputedMemberExpression<'a>),
+    Other,
+}
+
+fn update_target<'x, 'a>(t: &'x SimpleAssignmentTarget<'a>) -> Upd<'x, 'a> {
+    match t {
+        SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Upd::Ident(id),
+        SimpleAssignmentTarget::StaticMemberExpression(m) => Upd::Member(m),
+        SimpleAssignmentTarget::PrivateFieldExpression(p) => Upd::Private(p),
+        SimpleAssignmentTarget::ComputedMemberExpression(m) => Upd::Index(m),
+        SimpleAssignmentTarget::TSNonNullExpression(n) => match &n.expression {
+            Expression::Identifier(id) => Upd::Ident(id),
+            Expression::StaticMemberExpression(m) => Upd::Member(m),
+            Expression::PrivateFieldExpression(p) => Upd::Private(p),
+            Expression::ComputedMemberExpression(m) => Upd::Index(m),
+            _ => Upd::Other,
+        },
+        _ => Upd::Other,
+    }
 }

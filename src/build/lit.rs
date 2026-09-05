@@ -878,6 +878,70 @@ impl<'a> Builder<'a> {
                 let nan = Operand::Const(Const::F64(f64::NAN.to_bits()));
                 Ok(self.convert(RValue::Use(nan), Ty::Num, Repr::F64, &Ty::Num, want))
             }
+            // `T | undefined` and `T | null`, whose numeric form is decided by
+            // which half the value turns out to be: node answers NaN for the
+            // first and zero for the second, and the rest is the inner type's
+            // own conversion. `counts[word] += 1` on a key the table has not
+            // got is what wanted this, that read being `number | undefined`
+            // and node's answer being NaN.
+            t if t.nullish().is_some() => {
+                let n = t.nullish().unwrap_or_default();
+                let inner = t.inner().clone();
+                // Held as a double throughout and converted once at the
+                // end: the two constants and the inner conversion would
+                // otherwise each have to agree about a representation the
+                // branch has not settled yet.
+                let out = self.temp(Ty::Num, Repr::F64);
+                let join = self.fresh();
+                for (probe, value) in [(Const::Undef, f64::NAN), (Const::Null, 0.0)] {
+                    let wanted = match probe {
+                        Const::Undef => n.undef,
+                        _ => n.null,
+                    };
+                    if !wanted {
+                        continue;
+                    }
+                    let cond = self.into_temp(
+                        RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(probe)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let yes = self.fresh();
+                    let no = self.fresh();
+                    self.terminate(Term::If { cond, then: yes, else_: no });
+                    self.start(yes);
+                    self.emit(StmtKind::Assign(
+                        Place::Local(out),
+                        RValue::Use(Operand::Const(Const::F64(value.to_bits()))),
+                    ));
+                    self.terminate(Term::Goto(join));
+                    self.start(no);
+                }
+                // A nullish value is always held as a NaN-boxed double, which
+                // is what makes the test above a bit compare. The half that
+                // is not nullish is taken out of the box first: a `boolean`
+                // there is one machine bit and the conversion below branches
+                // on it, which a boxed one is not.
+                let ir = if matches!(inner, Ty::Bool | Ty::BoolLit(_)) {
+                    Repr::Int
+                } else {
+                    Repr::F64
+                };
+                let (irv, _, _) =
+                    self.convert(RValue::Use(o), t.clone(), Repr::F64, &inner, ir);
+                let iv = self.materialise(irv, inner.clone(), ir);
+                let (rv, _, _) = self.to_number_op(iv, &inner, ir, Repr::F64, span)?;
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok(self.convert(
+                    RValue::Use(Operand::Copy(Place::Local(out))),
+                    Ty::Num,
+                    Repr::F64,
+                    &Ty::Num,
+                    want,
+                ))
+            }
             other => err(self.file, span, format!("there is no numeric form of a `{other}` yet")),
         }
     }
