@@ -17,9 +17,9 @@ compiler makes once.
 ## The libraries, and why each one
 
 **wolfSSL was refused on its licence before any measurement was taken.** Read
-from a clone at `0827c4bc`, dated 2026-08-31: `LICENSING` is GPLv3, and its
-only exception is a fixed list of named projects (MariaDB, OpenVPN, Fetchmail,
-SWUpdate, RPCS3, VDE, U-Boot from Cisco) allowed to elect GPLv2 instead, which
+from a clone at `0827c4bc`, dated 2026-08-31: `LICENSING` is GPLv3. Its only
+exception is a fixed list of named projects (MariaDB, OpenVPN, Fetchmail,
+SWUpdate, RPCS3, VDE, U-Boot from Cisco) allowed to elect GPLv2 instead. That
 is a version downgrade for those projects and not a linking exception. Every
 source file says "either version 3 of the License, or (at your option) any
 later version", checked in `src/tls.c`, `wolfcrypt/src/aes.c`,
@@ -106,11 +106,11 @@ some OpenSSL-licensed legacy, the text beside the sources under
 `runtime/personality.c` took libstdc++ off it (see
 [the C++ standard library](libcxx.md)), and a TLS stack written in C++ is the
 obvious way to undo that. Built `-fno-exceptions -fno-rtti`, BoringSSL reaches
-for nothing in the standard library by name; what is left is three symbols the
-compiler emits calls to on its own, and `runtime/cxxshim.cc` defines them: the
-sized `operator delete` every destructor path calls,
+for nothing in the standard library by name. What is left is three symbols the
+compiler emits calls to on its own, and `runtime/cxxshim.cc` defines them. The
+sized `operator delete` every destructor path calls.
 `std::__throw_out_of_range_fmt`, which is what libstdc++'s headers compile a
-bounds-checked container access into, and `std::__throw_bad_optional_access`,
+bounds-checked container access into. And `std::__throw_bad_optional_access`,
 which the SSL layer reaches when it reads a `std::optional` the handshake
 filled and an unoptimised build keeps the check the optimiser would have
 folded. The second is weak, because `ada` is C++ that does use the standard
@@ -211,7 +211,7 @@ at 155 ms against node's 329 and bun's 366.
 
 **The streaming half is one struct under two types.** `createHash` and
 `createHmac` answer a `TsHash` holding an `EVP_MD_CTX` or an `HMAC_CTX`, with
-one `update`, one `digest` and one counting pair over both; they are two types,
+one `update`, one `digest` and one counting pair over both. They are two types,
 `Hash` and `Hmac`, because node gives `copy` to a digest and not to a keyed
 one, and declaring them apart is what makes writing `hmac.copy()` an error
 naming it. `digest` finalises: node keeps the object and throws on the next
@@ -267,7 +267,7 @@ the promise or the key object, and takes a string password where the other
 takes bytes, which is node's own split. `randomInt` draws by rejection above
 the largest multiple of the range that fits, because a modulus of a random
 word gives the low values one extra draw each whenever the range does not
-divide it, a bias a program cannot see or correct for; `randomInt(max)` is the
+divide it, a bias a program cannot see or correct for. `randomInt(max)` is the
 one-argument form and is `randomInt(0, max)`, which no positional default can
 express because the argument left off is the first. `randomBytes` and
 `randomUUID` draw from `RAND_bytes`, which is the kernel behind a per-thread
@@ -410,10 +410,10 @@ session ticket can arrive in the middle of either, so an operation carries
 which readiness it is waiting for rather than assuming its own direction:
 `TS_TLS_WANT_READ` and `TS_TLS_WANT_WRITE` map onto the poller and
 `WatchOp::want` in `net.c` is that field. The `close_notify` this side owes is
-sent only if it can go without blocking; a shutdown that would block is
+sent only if it can go without blocking. A shutdown that would block is
 dropped, because the descriptor is about to close and a peer that misses the
 alert reads an unexpected end of stream, which is what it would read if the
-process had died, and waiting would mean a close that cannot finish.
+process had died. Waiting would mean a close that cannot finish.
 
 The record layer has three callers and one implementation. The socket layer
 reaches it through `tls.connect`, `tls.listen` and `server.accept(context)`.
@@ -447,7 +447,7 @@ SSL layer.
 **The context is built from values, not from an object.** `createSecureContext`
 reads `cert`, `key`, `ca`, `ALPNProtocols`, `rejectUnauthorized` and
 `servername` at the call, so an option this does not implement is refused
-where it is written rather than ignored, and the rule that checks them exists
+where it is written rather than ignored. The rule that checks them exists
 because a bare `Opts` with no rule is checked against `unknown`, which widened
 `ALPNProtocols: ["h2"]` into an array of `unknown` cells where the lowering
 read string slots. TLS 1.2 is the floor and 1.3 the ceiling: node's floor is
@@ -455,7 +455,7 @@ read string slots. TLS 1.2 is the floor and 1.3 the ceiling: node's floor is
 certificate is a server's and one without is a client's, which is the only
 thing the two differ in. The ALPN list is set on the context and not on the
 connection, because `SSL_new` copies what the context holds and a list set
-afterwards leaves the ClientHello without one; a server picks the first of its
+afterwards leaves the ClientHello without one. A server picks the first of its
 own that the client offered, which is what BoringSSL does with no callback
 installed. Anything after the leaf in `cert` is the chain the peer needs to
 build a path. `rejectUnauthorized` defaults to true, and turning it off is a
@@ -463,7 +463,7 @@ decision a program has to write down.
 
 **An address literal is not a name.** RFC 6066 says SNI carries a host name and
 never an address, and the certificate check for a literal is against the
-`iPAddress` entries rather than the DNS ones, which is a different call:
+`iPAddress` entries rather than the DNS ones. That is a different call:
 `SSL_set1_host` on `"127.0.0.1"` matches nothing, and every connection to a
 literal failed verification until `X509_VERIFY_PARAM_set1_ip_asc` was the call
 for that case. The name check is not optional where verification is on: without
@@ -471,27 +471,27 @@ it a chain that verifies against the roots but was issued for somebody else is
 accepted, which is the whole of what a man in the middle needs.
 `tls.checkServerIdentity(host, cert)` is the same rule as a function a program
 can run over a certificate it has in hand, RFC 6125 section 6.4 as node
-implements it: the subject alternative names decide, the common name is read
-only where the certificate carried no DNS name at all, and a leading `*.`
+implements it. The subject alternative names decide, and the common name is
+read only where the certificate carried no DNS name at all. A leading `*.`
 matches exactly one label, so `*.example.com` covers `a.example.com` and
 neither `example.com` nor `a.b.example.com`. That is what stops a certificate
 for `*.com` standing for the internet.
 
 **Trust anchors are the platform's, and that is a named divergence.** Node ships
 Mozilla's list inside its binary, which is 69,632 bytes in every program and a
-list that goes stale between releases; `runtime/tls.c` reads the store the
+list that goes stale between releases. `runtime/tls.c` reads the store the
 platform keeps up to date, in the order every other native toolchain looks:
 `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
 `/etc/ssl/ca-bundle.pem`, `/etc/ssl/cert.pem` and
-`/usr/local/share/certs/ca-root-nss.crt`, the first that exists winning, with
-`/etc/ssl/certs` or `/etc/pki/tls/certs` loaded as a directory beside it so a
-site that drops an extra root into the directory works. So the same
+`/usr/local/share/certs/ca-root-nss.crt`, the first that exists winning. A
+directory beside it, `/etc/ssl/certs` or `/etc/pki/tls/certs`, is loaded too,
+so a site that drops an extra root into the directory works. So the same
 certificate can verify here and not under node, or the other way round,
 wherever the two lists differ, and [the contract](contract.md) lists it among
 the divergences. A machine with no store at all is an error naming that rather
 than a connection that trusts nothing. A program that wants an exact set passes
-`ca`, which replaces the store rather than adding to it, and then neither list
-is consulted and the two engines agree by construction, which is what
+`ca`, which replaces the store rather than adding to it. Neither list is then
+consulted and the two engines agree by construction, which is what
 `tests/extensions/tls.ts` does. `tls.rootCertificates` is that store as the
 PEM texts it is kept in, so a program can hand one straight back as `ca`, and
 an empty array on a machine with none: the question is what is trusted and the
@@ -503,7 +503,7 @@ already takes, so `tls.connect(port, host, options)` answers the handshake
 rather than a socket that has not negotiated, a connection with no session
 being nothing a program can use. `tls.listen` is a plain listener and the
 certificate belongs to `accept`, because a server that answers more than one
-name has a context per name and one listener over all of them; a socket whose
+name has a context per name and one listener over all of them. A socket whose
 negotiation failed never reaches the program, the promise rejecting instead,
 which is what stops a server writing a reply into a connection that has no
 session. What the handshake settled is properties, because it is settled once:
@@ -520,20 +520,20 @@ only the values differ: `modulus` and `exponent` are strings for an RSA key
 and undefined for an EC one, `asn1Curve` and `nistCurve` the other way round.
 So one interned shape is exact. It is not a record, for the reason
 `http2.getDefaultSettings` is not: `ca` is a boolean and a record's fields are
-every one eight bytes, so `crates/tsllvm/src/build/lower/tls.rs` interns the
+every one eight bytes. So `crates/tsllvm/src/build/lower/tls.rs` interns the
 shape at the call and builds it a field at a time, and a program that reads one
 field links one accessor. Every accessor gives its `SSL_get_peer_certificate`
 reference back, since a program reading nineteen fields would otherwise leak
 nineteen certificates a connection. Each value is node's spelling of OpenSSL's
-printer: a name's attributes short where OpenSSL has a short name and dotted
-where it does not, `subjectaltname` as one comma-separated string of
-`TYPE:value` pairs, `infoAccess` keyed by method and location type joined with
-`" - "` with values always arrays, `exponent` as `0x10001` with no leading
-zero, `valid_from` as `Jul 29 22:10:08 2026 GMT`, fingerprints as upper-case
-colon-separated hex, `serialNumber` as upper-case hex with the leading zero a
-signed integer's first byte carries, and `ext_key_usage` as dotted OIDs even
-where a short name exists, which is the opposite of what node does for a
-name's attributes. A distinguished name carrying an attribute twice turns the
+printer. A name's attributes are short where OpenSSL has a short name and
+dotted where it does not. `subjectaltname` is one comma-separated string of
+`TYPE:value` pairs, and `infoAccess` is keyed by method and location type
+joined with `" - "`, with values always arrays. `exponent` is `0x10001` with no
+leading zero, `valid_from` is `Jul 29 22:10:08 2026 GMT`, fingerprints are
+upper-case colon-separated hex, and `serialNumber` is upper-case hex with the
+leading zero a signed integer's first byte carries. `ext_key_usage` is dotted
+OIDs even where a short name exists, which is the opposite of what node does
+for a name's attributes. A distinguished name carrying an attribute twice turns the
 value into an array on the repeat, which is `querystring.parse`'s rule and the
 same encoding under it.
 
@@ -726,28 +726,28 @@ Every gap here is undeclared rather than half-built, and a program reaching
 one is told the member is not exported by the module. Verified against the
 compiler at the current commit.
 
-`node:crypto` has the shapes over an `EVP_PKEY` that node spells outside
-`subtle`: `sign`, `verify`, `createSign`, `createVerify`, `publicEncrypt`,
-`privateDecrypt`, `createPublicKey`, `createPrivateKey`, `createECDH`,
-`createDiffieHellman` and `X509Certificate`; the two other stretches,
-`scryptSync` and `hkdfSync` (BoringSSL has both); the callback and promise
-forms `pbkdf2`, `generateKeyPair` and `randomFill`; `randomFillSync`;
-`getHashes`, `getCiphers` and `getCurves`, which are lists this compiler could
-answer as constants; the `webcrypto` export, which is the `crypto` global
-under another name; and `hash(alg, data, "buffer")`, a third argument the
-one-shot does not read. `crypto.subtle.digest` with a name outside `SHA-1`,
+`node:crypto` is missing the shapes over an `EVP_PKEY` that node spells
+outside `subtle`: `sign`, `verify`, `createSign`, `createVerify`,
+`publicEncrypt`, `privateDecrypt`, `createPublicKey`, `createPrivateKey`,
+`createECDH`, `createDiffieHellman` and `X509Certificate`. Also the two other
+stretches, `scryptSync` and `hkdfSync`, which BoringSSL has both of; the
+callback and promise forms `pbkdf2`, `generateKeyPair` and `randomFill`; and
+`randomFillSync`. Then `getHashes`, `getCiphers` and `getCurves`, which are
+lists this compiler could answer as constants; the `webcrypto` export, which is
+the `crypto` global under another name; and `hash(alg, data, "buffer")`, a
+third argument the one-shot does not read. `crypto.subtle.digest` with a name outside `SHA-1`,
 `SHA-256`, `SHA-384` and `SHA-512` is not yet refused at the call the way the
 other `subtle` members refuse an unknown algorithm; the runtime fails the work
 item but still runs it, so the program crashes rather than rejects.
 
 `node:tls` has no `session` option to hand a `getSession` ticket back, so
-resumption is read and not offered; no `minVersion` or `maxVersion` under the
-fixed 1.2 to 1.3 range; no `requestCert` for a server that wants a client
-certificate, though a client passing `cert` and `key` presents one; no
-`SNICallback`, the per-name context being `accept(context)`'s argument
-instead; `new TLSSocket(socket)` over an existing socket is declared and not
-built; and `getCiphers`, `DEFAULT_MIN_VERSION` and the other constants are
-undeclared. `node:zlib` has no `constants` export and no `params`, `reset` or
+resumption is read and not offered. There is no `minVersion` or `maxVersion`
+under the fixed 1.2 to 1.3 range, and no `requestCert` for a server that wants
+a client certificate, though a client passing `cert` and `key` presents one.
+There is no `SNICallback`, the per-name context being `accept(context)`'s
+argument instead. `new TLSSocket(socket)` over an existing socket is declared
+and not built, and `getCiphers`, `DEFAULT_MIN_VERSION` and the other constants
+are undeclared. `node:zlib` has no `constants` export and no `params`, `reset` or
 `close` on its streams; its brotli and zstd families are refused above rather
 than pending, so the six sync and stream names are the whole of what node has
 that a program here cannot spell, and the async `zstdCompress` and the brotli

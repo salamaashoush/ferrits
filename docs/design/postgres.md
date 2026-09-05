@@ -2,9 +2,9 @@
 
 `tsllvm:sql` is a postgres client whose statements are read while the program
 compiles. It speaks protocol version 3 on the socket this project already has,
-with no libpq underneath; the API is bun's tagged template, so that a query's
-text and its parameters are both known to the compiler; and a row comes back as
-a record whose fields are at offsets the compiler chose, held against what
+with no libpq underneath. The API is bun's tagged template, so that a query's
+text and its parameters are both known to the compiler. A row comes back as a
+record whose fields are at offsets the compiler chose, held against what
 postgres describes. The one central decision is where the time is. A client
 that builds nothing at all reads a row in 87 to 94 nanoseconds and postgres's
 own execution is 51 of that, so the `SELECT` everybody benchmarks has almost no
@@ -55,23 +55,23 @@ A hundred thousand rows out of `SELECT id, name, v`, nanoseconds a row:
 34.9 bytes a row on the wire in binary, so a pass is 3.5 MB. A point `SELECT`
 by primary key is 25.7 microseconds a row through libpq and 25.2 through bun.
 
-Three things those say. The read is not where the win is: bun is at 127.5 with
+Three things those say. The read is not where the win is. bun is at 127.5 with
 a JavaScript object built per row, which is 36 above a floor it cannot go
-below, so the whole of what a perfect client can take off bun's read number is
-about a quarter of it, and most of what is left belongs to postgres and the
-kernel. libpq is not slow at reading: its buffered binary path with no field
+below. The whole of what a perfect client can take off bun's read number is
+therefore about a quarter of it, and most of what is left belongs to postgres
+and the kernel. libpq is not slow at reading: its buffered binary path with no field
 access is 91.1 against a raw floor of 87 to 94, and decoding the three fields
 costs it 7, so any case for writing the protocol here that rests on libpq's
-read loop is wrong. And round trips are where the win is, and it is large:
-pipelining takes the same inserts from 13.10 to 1.91, which is 6.9 times, and
-it is a protocol feature rather than a client one, the `Bind` and `Execute`
-messages going out back to back and the results read after. bun's best
+read loop is wrong. And round trips are where the win is, and it is large. Pipelining takes the
+same inserts from 13.10 to 1.91, which is 6.9 times, and it is a protocol
+feature rather than a client one, the `Bind` and `Execute` messages going out
+back to back and the results read after. bun's best
 ergonomic form, `Promise.all` over a batch, is 6.65, so there is 3.5 times
 available against the fastest thing a bun program can be written as and ten
 against the way one is usually written.
 
 Two things about how the measurements were taken are load-bearing. A benchmark
-against a table with no index measures the sequential scan; the first
+against a table with no index measures the sequential scan. The first
 point-`SELECT` figure taken was 1.7 milliseconds a row, which was a hundred
 thousand rows scanned per query and nothing to do with any client. And an
 insert outside a transaction measures the write-ahead log: bun read 2,469
@@ -227,7 +227,7 @@ postgres has no rowid and `RETURNING` is what a program writes instead. `get`
 answers one row or `undefined`, `all` an array of rows, both the members
 `node:sqlite` has under the same names. `values` answers each row as a tuple in
 the statement's column order, so position 0 is a `number` and position 1 a
-`string` with no narrowing; it is a member with its own result type rather than
+`string` with no narrowing. It is a member with its own result type rather than
 bun's `setReturnArrays` mode, because what a statement answers is its type
 here, settled where it was prepared, and a call cannot change one the program
 is already compiled against. A statement whose column list nothing could read
@@ -269,8 +269,8 @@ the way out is worse than none.
 The pad takes the exception and rethrows it rather than branching into the
 enclosing one. A landing pad is entered by the unwinder and never by a branch,
 so jumping into an outer pad is IR the verifier refuses (`bb86: is both a
-landing pad and an ordinary branch target`); `using`'s disposal has the same
-shape for the same reason, catch, clean up, throw what was caught, and the
+landing pad and an ordinary branch target`). `using`'s disposal has the same
+shape for the same reason: catch, clean up, throw what was caught, and the
 ordinary route reaches the same handler. [unwinding.md](unwinding.md) is the
 mechanism.
 
@@ -335,8 +335,8 @@ One connection carries every channel, which is what a session is for: `LISTEN`
 is per session and postgres delivers every channel's notifications down the one
 it was asked on. It comes out of the pool for good, because the loop reads that
 descriptor and a query on it would be two readers of one socket, so `max` has
-to leave room for it; a pool of one that listens has none left for a query,
-and the refusal says so by name, telling a listener from a query that never
+to leave room for it. A pool of one that listens has none left for a query, and
+the refusal says so by name, telling a listener from a query that never
 ended. The last `unlisten` takes the descriptor off the loop and gives the
 connection back, which is what lets a program that has stopped listening exit
 at all: a watched descriptor is work the loop counts.
@@ -430,14 +430,14 @@ the row before this one is not that.
 
 `ts_pg_pin_columns` holds the compiler's prediction against what postgres
 named and typed in its `RowDescription`, once per statement however many times
-the emitted pin is reached, for the reason `ts_sqlite_pin_columns` exists:
-every read after it is positional, and a prediction that was wrong would put
-one column's value under another column's name. A query prepared inside the
+the emitted pin is reached. It exists for the reason `ts_sqlite_pin_columns`
+does: every read after it is positional, and a prediction that was wrong would
+put one column's value under another column's name. A query prepared inside the
 runtime's own cache is pinned the same way. Measured, interleaved, minimum of
-three runs of two thousand point queries, the template loop is 15.0
+three runs of two thousand point queries: the template loop is 15.0
 microseconds a query and the same query through `prepare` is 15.0, against a
-round trip of about fifteen on this machine, so the two small arrays the
-emitted code builds to carry the names and the tags cost nothing that can be
+round trip of about fifteen on this machine. The two small arrays the emitted
+code builds to carry the names and the tags therefore cost nothing that can be
 measured against a round trip.
 
 ## Pipelining is `runMany`, and the API question answered itself
@@ -647,9 +647,9 @@ callbacks in the middle of a statement, which is a reentrancy every other
 member here refuses. So a pool with nothing free is an error naming the bound:
 
     max 1  this pool's one connection is busy, and one connection is one
-           conversation; `new SQL(url, { max: n })` opens more, and an
+           conversation. `new SQL(url, { max: n })` opens more, and an
            `async` body waits for a free one where a script cannot
-    max n  all n of this pool's connections are busy; an `async` body waits
+    max n  all n of this pool's connections are busy. An `async` body waits
            for a free one and a script cannot, so this needs a larger `max`
 
 Giving a connection back when its count falls was rejected for the reason
@@ -780,10 +780,10 @@ the union of everything created. A schema-qualified name, `public.t`, is not
 followed, because `public.t` and `t` are the same table only if the search path
 says so and the search path is not something the source pins. A column
 declared `NOT NULL` or `PRIMARY KEY` leaves `null` out of its cell, and an
-outer join anywhere in the statement puts it back for every column, which is
-blunter than postgres is and is the rule sqlite settled on: the side that may
-be absent is the one a `NOT NULL` says nothing about, and getting it wrong is a
-program that reads `null` out of a type that excluded it.
+outer join anywhere in the statement puts it back for every column. That is
+blunter than postgres is, and it is the rule sqlite settled on: the side that
+may be absent is the one a `NOT NULL` says nothing about, and getting it wrong
+is a program that reads `null` out of a type that excluded it.
 
 Two guards decide what is in the catalogue, and the second is not the obvious
 one. `CREATE TABLE IF NOT EXISTS` contributes nothing, because the table it
@@ -814,11 +814,11 @@ wrong would read one column's value under another column's name. `SELECT
 count(*) AS n` is fine and its cell is the five-member union.
 
 A table the source creates outright is one the compiler knows about, and there
-the binder does report what postgres would: `column "nosuch" does not exist`,
-`column reference "id" is ambiguous` across two tables in scope, and `missing
-FROM-clause entry for table "z"` for a qualifier that names no relation in the
-`FROM`, each as postgres's own message at the tree's own offset
-(`tests/sql/refused/bind_*.ts`). A query is resolved against the same
+the binder does report what postgres would. That is `column "nosuch" does not
+exist`, `column reference "id" is ambiguous` across two tables in scope, and
+`missing FROM-clause entry for table "z"` for a qualifier that names no
+relation in the `FROM`. Each is postgres's own message at the tree's own
+offset, held by `tests/sql/refused/bind_*.ts`. A query is resolved against the same
 catalogue where its text is built, so `${id}` past a misspelt column is refused
 the same way (`bind_template_column.ts`).
 
@@ -909,15 +909,16 @@ value, naming a schema file being an assertion about a database this compiler
 cannot see. And the keys accumulate, so a growing object inside somebody
 else's file gets worse with each one. The `toml` crate was free while `aube`
 was a dependency and is six crates now that it is not, 121 in the tree with it
-and 115 without, measured by removing it and re-resolving; a hand-written TOML
-subset was the other option and is the wrong one at six crates as at zero,
-because a reader that accepts what TOML rejects is a divergence in a file
-format, and a divergence is a bug here.
+and 115 without, measured by removing it and re-resolving. A hand-written TOML
+subset was the other option and is the wrong one at six crates as at zero: a
+reader that accepts what TOML rejects is a divergence in a file format, and a
+divergence is a bug here.
 
 There is no `extends` chain, `tsconfig.json` having one because its ecosystem
-layers presets and nothing layering this; the walk goes up from the entry to
+layers presets and nothing layering this. The walk goes up from the entry to
 the first `tsllvm.toml` and stops, and paths in it are relative to the file
-that named them, which is the only reading that survives the file being moved.
+that named them, which is the only reading that survives the file being
+moved.
 Every key is named in `KEYS`, so a misspelling is an error naming it and what it
 takes instead (`tests/sql/refused/badconfig/`); a config that decides whether a
 program's SQL is checked at all is the last place to accept a key and quietly

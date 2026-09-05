@@ -2,15 +2,15 @@
 
 An API server is a route, a request body, a `JSON.parse` of it, a store and a
 document written back, and `benchmarks/todo/run.sh` is that program on all
-three routes against bun, node and axum: 469,034 requests a second on `GET
-/todos` against axum's 346,125, bun's 248,347 and node's 186,313, 1,578,488
-pipelined against 656,367, and a p50 of 132 microseconds against 183 and 336,
-holding 7.9 MB where bun holds 122 and node 179. This document is the two
+three routes against bun, node and axum. It reads 469,034 requests a second on
+`GET /todos` against axum's 346,125, bun's 248,347 and node's 186,313, and
+1,578,488 pipelined against 656,367. The p50 is 132 microseconds against 183
+and 336, holding 7.9 MB where bun holds 122 and node 179. This document is the two
 halves of that program the server loop does not own: JSON in both directions,
 and the request and response surfaces on both of node's spellings, `serve` and
-`createServer`, plus the client that `fetch` and `http.request` share, HTTP/2
-over nghttp2, and what the three frameworks a node program is written with
-stop on today. The loop, the poller and the server's batching are
+`createServer`. It also covers the client that `fetch` and `http.request`
+share, HTTP/2 over nghttp2, and what the three frameworks a node program is
+written with stop on today. The loop, the poller and the server's batching are
 [io.md](io.md)'s; sockets, WebSockets and the typed emitters are
 [network.md](network.md)'s.
 
@@ -26,13 +26,13 @@ the `Error` layout is, so there is no second source to drift. That is what
 `JSON.parse` answers, and it is what a configuration file holds.
 
 The reader in `runtime/json.c` is one pass over the bytes with the containers
-on an explicit stack rather than the C one, so nesting costs no frame; a string
-with no escape in it is a view over the document rather than a copy; a name is
-interned, so a page of records reads its seven names once and not once a row;
-and the numbers go through Eisel-Lemire, which is what took the table of
+on an explicit stack rather than the C one, so nesting costs no frame. A string
+with no escape in it is a view over the document rather than a copy, and a name
+is interned, so a page of records reads its seven names once and not once a
+row. The numbers go through Eisel-Lemire, which is what took the table of
 readings from 1,691 ms to 699 and took `strtod` and the locale it reads its
-decimal point from off the path, held by `runtime/tests/dec2flt_test.c` against
-`strtod` over two million values. `benchmarks/json/run.sh`, milliseconds for
+decimal point from off the path. `runtime/tests/dec2flt_test.c` holds that
+against `strtod` over two million values. `benchmarks/json/run.sh`, milliseconds for
 the inner loop, every engine reading the same corpus off disk:
 
 | case | tsllvm | bun | node | serde_json |
@@ -77,10 +77,10 @@ arrived with its headers borrowed where it lies and one that did not collected
 across as many reads as it takes; chunked is decoded, framing that cannot be
 trusted is a 400, and 16 MB is the cap. `req.body` is a `ReadableStream` filled
 from the connection as the bytes arrive ([io.md](io.md)). Node's own spelling
-is a surface on the same core: `req.on("data")` and `req.on("end")` are rows in
-`crates/tsllvm/src/api/event.rs` and two listener lists on `TsMessage`, the body
-is handed over after the request listener has returned rather than during it,
-and the bytes come out of `tsi_msg_buffered_bytes`, which is what
+is a surface on the same core. `req.on("data")` and `req.on("end")` are rows in
+`crates/tsllvm/src/api/event.rs` and two listener lists on `TsMessage`, and the
+body is handed over after the request listener has returned rather than during
+it. The bytes come out of `tsi_msg_buffered_bytes`, which is what
 `request.bytes()` reads too, so reading through either marks the body disturbed
 for both. `TsMessage` is what a `Request`, a `Response`, an `IncomingMessage`
 and a `ServerResponse` all are, and one `render` writes every answer.
@@ -137,9 +137,9 @@ when rendered, because `res.headers.get("content-type")` can see it.
 
 The init is `method`, `headers`, `body` (a string, bytes, an `ArrayBuffer`, a
 `URLSearchParams` or a stream framed as it goes), `redirect`, `duplex` and
-`signal`; the response is `status`, `ok`, `statusText`, `url`, `redirected`,
+`signal`. The response is `status`, `ok`, `statusText`, `url`, `redirected`,
 `type`, `headers`, `bodyUsed`, `body`, `text`, `bytes`, `json`, `arrayBuffer`,
-`blob` and `clone`, with `Response.json`, `redirect` and `error` beside them;
+`blob` and `clone`, with `Response.json`, `redirect` and `error` beside them.
 `Headers` has its constructor, the three iterators and `forEach`, which is
 `entries()` with the pair the other way round over a snapshot. `Blob` keeps the
 parts it was made from, because `stream()` yields one chunk per part and a
@@ -160,21 +160,21 @@ member. Fastify wanted three modules, `node:async_hooks`,
 `require`; Hono stopped on its own shipped JavaScript, whose declarations are a
 parallel tree per-file resolution cannot reach. All six modules are built.
 
-`node:querystring` is not `URLSearchParams` under another name: a name written
+`node:querystring` is not `URLSearchParams` under another name. A name written
 twice answers an array, the separator and equals sign are arguments, a
 malformed escape travels unchanged where `decodeURIComponent` throws, and a
-thousand names is a limit rather than an error; `parse` answers a
+thousand names is a limit rather than an error. `parse` answers a
 `Record<unknown>` made without a prototype, which prints as `[Object: null
-prototype]`. `node:string_decoder` is not `TextDecoder` either: node's label
+prototype]`. `node:string_decoder` is not `TextDecoder` either. node's label
 set is its own, its `latin1` is ISO-8859-1 rather than windows-1252, `hex` and
-`base64` are encodings there, and `end` drops a trailing half code unit; the
-decoders are shared in `runtime/encoding.c` and the surface is not, five
-hundred random chunkings across all seven encodings agreeing with node except
+`base64` are encodings there, and `end` drops a trailing half code unit. The
+decoders are shared in `runtime/encoding.c` and the surface is not: five
+hundred random chunkings across all seven encodings agree with node, except
 where the answer is half a surrogate pair. `node:async_hooks` has
-`AsyncLocalStorage` and `AsyncResource`: a store is a slot on the task, every
-task, timer and microtask captures the context in force where it was made and
-installs it where it runs, `run` restores on both edges out of the body, and
-`disable()` moves a generation counter. The hook surface is refused by name,
+`AsyncLocalStorage` and `AsyncResource`. A store is a slot on the task, and
+every task, timer and microtask captures the context in force where it was made
+and installs it where it runs. `run` restores on both edges out of the body,
+and `disable()` moves a generation counter. The hook surface is refused by name,
 an id that is always zero being worse than saying so, and `AsyncResource.bind`
 is refused because it answers a function made at run time.
 `node:diagnostics_channel` is a listener list under a name on
@@ -185,11 +185,11 @@ taken at the same instant so that adding them is `Date.now()`, and `node:tty`
 is `isatty` beside the stream `process.stdout` already is.
 
 Re-run after the six, Express and Fastify answer one error each, both
-structural: Express stops on a computed `require` in `lib/view.js`, which is
-CommonJS conditional loading and is refused by name, and Fastify on a genuine
+structural. Express stops on a computed `require` in `lib/view.js`, which is
+CommonJS conditional loading and is refused by name. Fastify stops on a genuine
 import cycle in `@fastify/ajv-compiler`, two files requiring each other at the
-top of a body, which node runs with partial exports and which has no order
-that runs each module once. Hono's source, as against its `dist`, is the type
+top of a body, which node runs with partial exports and which has no order that
+runs each module once. Hono's source, as against its `dist`, is the type
 system's frontier and is [types.md](types.md)'s.
 
 ## HTTP/2
@@ -201,14 +201,14 @@ down one socket; the server takes `http.serve`'s handler unchanged, as
 `http2.serve(listener, handler, context)`, TLS with ALPN `h2`. Neither goes
 near the HTTP/1.1 connection code, there being nothing to share but the
 request and the response. A response whose body is a stream goes through
-nghttp2's deferred data provider: it asks for bytes whenever it has room, which
+nghttp2's deferred data provider. It asks for bytes whenever it has room, which
 is more often than a stream has any, so the read callback defers the frame and
-the chunk that arrives resumes it; answering zero would be read as the end of
+the chunk that arrives resumes it. Answering zero would be read as the end of
 the body, which is why this used to be a 501. No `content-length` goes out and
 `END_STREAM` is what says the body is over. `getPackedSettings` writes the same
-bytes node does and skips the warning node prints where `maxHeaderSize`
-overwrites `maxHeaderListSize`, a process warning channel this compiler does
-not have, which is a named divergence. `http2.createServer`, the cleartext
+bytes node does. It skips the warning node prints where `maxHeaderSize`
+overwrites `maxHeaderListSize`, that process warning channel being one this
+compiler does not have, and the divergence is named. `http2.createServer`, the cleartext
 server, is refused by name: h2c is a second protocol path on top of node's
 event-shaped server and no browser speaks it. Node's event-shaped server, whose
 `stream` event carries a duplex, waits on node's own stream classes.
@@ -234,9 +234,9 @@ free on the busiest path in the runtime.
 ## What is left
 
 HTTP/3, which is the nghttp2 argument again with ngtcp2 and picotls or quicly,
-plus a UDP path in the poller, and a larger one: QUIC is its own transport
-rather than a framing over the socket that is here, and it wants a connection
-demultiplexed by connection id over one descriptor, which is the opposite of
-every assumption in `runtime/net.c`. `formData()` and `FormData`. The reviver.
+plus a UDP path in the poller. It is a larger argument as well: QUIC is its own
+transport rather than a framing over the socket that is here, and it wants a
+connection demultiplexed by connection id over one descriptor, which is the
+opposite of every assumption in `runtime/net.c`. `formData()` and `FormData`. The reviver.
 Node's event-shaped HTTP/2 server. And the response reuse above, once its
 counts are worked out and measured.

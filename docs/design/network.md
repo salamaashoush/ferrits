@@ -165,16 +165,16 @@ specification requires it. Under the standard's shape registering one function
 twice for one name registers it once, where node's `EventEmitter.on` appends;
 that is why the rule is keyed on the shape rather than being a mode.
 
-Arity is a property of the event and is fixed: `close` takes none, `data`
-takes a chunk, a datagram's `message` takes the bytes and where they came from,
-and an `EventSource`'s `message` takes three, the data, the name the server
+Arity is a property of the event and is fixed. `close` takes none, `data`
+takes a chunk, and a datagram's `message` takes the bytes and where they came
+from. An `EventSource`'s `message` takes three, the data, the name the server
 chose and the id it carried, which is the widest event there is. A closure is
 called through a pointer, so the count has to be the one the type declared and
-not the one the source happened to write; the checker pads a lambda's
+not the one the source happened to write. The checker pads a lambda's
 parameters for exactly that reason, and an emit with more than three arguments
 traps rather than guessing a calling convention. Arguments that are not
 pointers get a shape of their own, because a `boolean` is an `i1` and a
-`number` is a `double` and neither travels in the register a pointer does:
+`number` is a `double`, and neither travels in the register a pointer does.
 `tsi_emit_data(bytes, bool)` is a WebSocket's message, `tsi_emit_close(double,
 reason)` its close, `tsi_emit_num` a worker's message or exit code, and
 `tsi_emit_bool` a `postMessage(true)`. Keeping the call through the pointer at
@@ -329,11 +329,11 @@ with `EBADRESP` rather than read partially: retrying over TCP is what node does
 and is not built, and the records that did fit would answer a question nobody
 asked. Six of the members are one helper with the record type passed as a
 constant the source never wrote, which is what `Arg::Const` in the table is
-for, so the query is built in one place rather than six; `resolveTxt` answers
+for, so the query is built in one place rather than six. `resolveTxt` answers
 an array per record rather than a flat list, because where one TXT record's
-character-strings were split is part of what was published, and `resolveSoa`
-is the one whose promise carries the record itself rather than a list of one,
-which is what node answers.
+character-strings were split is part of what was published. `resolveSoa` is the
+one whose promise carries the record itself rather than a list of one, which is
+what node answers.
 
 `benchmarks/dns/run.sh`, medians in milliseconds of the inner loop, every
 engine on its own fastest path, `--release`: tsllvm 14, bun 42, node 62.
@@ -388,14 +388,14 @@ and `srv_chunk` in `runtime/http.c` record the same decision at the same moment
 node makes it, so the bytes on the wire are node's. `tests/extensions/http_server.ts`
 reads them off a raw socket rather than through a client, because a client
 would hide exactly that. Two refusals follow from the one-write design and both
-say why: `flushHeaders` has no head to send early, and a no-op would make
-`headersSent` say the head had gone when it had not; `appendHeader` would make
-`getHeader` answer `string | string[]` for that name, a union that would
-change what every other `getHeader` in the program answers, and
-`setHeader(name, a + ", " + b)` is the join written where the program means it.
-`setEncoding` on the message is refused for a reason that is this area's:
-it decides the type of the `data` listener's parameter, and that listener was
-compiled before the call runs; `new TextDecoder().decode(chunk)` is the string
+say why. `flushHeaders` has no head to send early, and a no-op would make
+`headersSent` say the head had gone when it had not. `appendHeader` would make
+`getHeader` answer `string | string[]` for that name, a union that would change
+what every other `getHeader` in the program answers, and `setHeader(name, a +
+", " + b)` is the join written where the program means it.
+`setEncoding` on the message is refused for a reason that is this area's.
+It decides the type of the `data` listener's parameter, and that listener was
+compiled before the call runs. `new TextDecoder().decode(chunk)` is the string
 at the point the program wants one. `writeHead` takes all three of node's
 shapes, a status, a status and a reason, and either with an object of headers
 written out at the call.
@@ -481,15 +481,15 @@ and not built: a listener list holds closures the runtime cannot hand back as
 values.
 
 What the protocol requires and what a naive implementation gets wrong are both
-in `tests/extensions/websocket.ts` and its reference: a client masks every
+in `tests/extensions/websocket.ts` and its reference. A client masks every
 frame and a server masks none, and each refuses the other's, an unmasked frame
-reaching a server being a protocol violation rather than a leniency; a control
-frame is never fragmented and an incoming ping is answered whether or not
-anything is listening; a text message that is not valid UTF-8 fails the
-connection rather than being substituted; a length written in other than its
-shortest form is a protocol error; and the end that *started* the close
-handshake is the end that closes the connection while the other waits, which
-is what puts the two `close` events in node's order rather than the reverse.
+reaching a server being a protocol violation rather than a leniency. A control
+frame is never fragmented, and an incoming ping is answered whether or not
+anything is listening. A text message that is not valid UTF-8 fails the
+connection rather than being substituted, and a length written in other than
+its shortest form is a protocol error. The end that *started* the close
+handshake is the end that closes the connection while the other waits, which is
+what puts the two `close` events in node's order rather than the reverse.
 `close` starts that handshake; `terminate` closes the connection now, and both
 ends see 1006 because there was no code on the wire, which is what a server
 does to a client that has stopped answering pings.
@@ -502,7 +502,7 @@ sending before the last of it has been framed, and the continuation path is
 exercised by every program that sends one rather than only by a peer that
 happens to fragment. A program that sets `maxFragments` low and talks to this
 runtime's own client therefore trips a bound that `ws` talking to `ws` would
-not; the default of 16,384 fragments is four hundred times past what
+not. The default of 16,384 fragments is four hundred times past what
 `maxPayload` allows, so nothing reaches it by accident. A compressed message is
 never fragmented, because fragmenting one means a flush per fragment, which is
 most of what the extension saves.
@@ -527,9 +527,9 @@ server adds is three things. `path` decides the target it answers on, compared
 up to the query against the request's target where it lies in the loop's read
 buffer, a `memcmp` and no allocation; a handshake for another target is
 answered 400 before a socket is made for it. `clients` is a `Set` of the open
-sockets, built the first time a program asks for one: the runtime's own list is
+sockets, built the first time a program asks for one. The runtime's own list is
 a pointer on each socket and one on the server, so a server that broadcasts
-through a list of its own pays no hash for a connection, and `clientTracking:
+through a list of its own pays no hash for a connection. `clientTracking:
 false` leaves `clients` empty rather than absent, the property being a `Set` in
 `ws`'s own declarations. And `connection` is handed `(socket, request)`, which
 is `ws`'s order and the reverse of `upgrade`'s, deliberately: a program that
@@ -537,21 +537,21 @@ only wants the socket writes one parameter, and the request is what a program
 routing on the target or reading a cookie off the handshake asks for. A plain
 HTTP request to a server that binds its own port is answered 426 Upgrade
 Required, which is the answer `ws` installs a request handler to give. The
-bind is a turn later than the constructor, and that is not decoration: node's
+bind is a turn later than the constructor, and that is not decoration. node's
 `listen` is always asynchronous and `ws` relies on it, while a bind for a
-numeric host finishes inside the call here, so `wss.on("listening", ...)` on
-the line after the constructor would otherwise be registered after the event
-it was waiting for.
+numeric host finishes inside the call here. Without the delay,
+`wss.on("listening", ...)` on the line after the constructor would be
+registered after the event it was waiting for.
 
 `{ server }` takes the upgrades of a server the program already has and binds
 nothing of its own, which is how an HTTP application and a WebSocket route
 share a port and is the shape `ws` is used in far more often than `{ port }`.
 It takes either server this compiler has, which are one `TsHttp` under two
 types, node's own from `http.createServer` or `https.createServer` and the one
-`serve` answers; a handshake is taken before the handler or the `request`
+`serve` answers. A handshake is taken before the handler or the `request`
 listener sees it either way, so pages and sockets share a port whichever shape
-was written, and a `wss://` server is `https.createServer` with the same
-attachment on it. Several may attach to one server, walked in attachment
+was written. A `wss://` server is `https.createServer` with the same attachment
+on it. Several may attach to one server, walked in attachment
 order, the first whose `path` and `verifyClient` take the handshake getting
 it; that is what `ws` reaches `noServer` and `handleUpgrade` for, and written
 this way it needs no `Duplex` to pass around. `close()` on an attached server
@@ -564,11 +564,11 @@ handshake it refuses is a 400 and no `connection` event, and it is handed the
 request, which is where a token, a cookie or an `authorization` field is read
 from. `handleProtocols` is asked which of the subprotocols a client offered
 this server takes, where without it the first is chosen. `maxPayload`,
-`maxFragments` and `maxBufferedChunks` are the three bounds a peer is held to,
-the whole reason any of them exist being that without them the other end
-decides how much memory this process uses: what one message may be as one
-frame or several, how many frames one message may be made of, and how many
-reads may arrive without a whole frame coming out of them. The second and
+`maxFragments` and `maxBufferedChunks` are the three bounds a peer is held to.
+The whole reason any of them exist is that without them the other end decides
+how much memory this process uses. They are, in order: what one message may be
+as one frame or several, how many frames one message may be made of, and how
+many reads may arrive without a whole frame coming out of them. The second and
 third are what answer a peer that sends a million empty continuations or
 dribbles a byte a read, neither of which `maxPayload` sees. `closeTimeout` is
 how long the close handshake is waited for before the connection is taken
@@ -581,11 +581,12 @@ deployment touches.
 
 Two of the defaults matter as much as the values, and they are the compiler's
 rather than the runtime's. `ws` documents a number for each bound and a zero
-that turns it off, and the two are not the same answer; the runtime cannot
-tell a zero a program wrote from one nobody did, so `crates/tsllvm/src/build/new.rs`
-supplies `ws`'s number where nothing was written and passes a written zero
-through: 104,857,600 bytes for `maxPayload`, 16,384 for `maxFragments`,
-262,144 for `maxBufferedChunks`, 30,000 ms for `closeTimeout`. The checker in
+that turns it off, and the two are not the same answer. The runtime cannot tell
+a zero a program wrote from one nobody did, so
+`crates/tsllvm/src/build/new.rs` supplies `ws`'s number where nothing was
+written and passes a written zero through: 104,857,600 bytes for `maxPayload`,
+16,384 for `maxFragments`, 262,144 for `maxBufferedChunks`, and 30,000 ms for
+`closeTimeout`. The checker in
 `crates/tsllvm/src/infer/call.rs` refuses an option name it does not know,
 `port` and `server` together, and a spread, before the lowering reads any of
 them.
@@ -623,9 +624,9 @@ being declared and refused.
 Measured against the real `ws` client on a 2,600-byte message: 2,733 bytes on
 the socket without the extension, 223 with it, and 306 with both windows reset
 and the server's bounded to twelve bits, which is the trade those parameters
-are; `ws` negotiated, inflated and compressed against this server in both
-directions without a change (`tests/extensions/websocket_deflate.ts` holds the
-protocol half of that). The bound on what a peer can make this process allocate
+are. `ws` negotiated, inflated and compressed against this server in both
+directions without a change, and `tests/extensions/websocket_deflate.ts` holds
+the protocol half of that. The bound on what a peer can make this process allocate
 travels with the extension: `maxPayload` is checked on the inflated length
 rather than the frame, because a kilobyte of zeroes is a few dozen bytes on the
 wire and whatever the sender chose once it is inflated. A compressor that fails
@@ -693,10 +694,10 @@ array for every write; the queue is a `TsArray` now and goes to
 `ts_socket_write` as it stands, with the buffer the last write finished with
 kept for the next one, so a connection settles at the high-water mark of a
 batch and allocates nothing after that. That put libc at 10% and left the
-reading legible, which turned up two more: validating a text message allocated
+reading legible, which turned up two more. Validating a text message allocated
 a string and copied the message into it purely to find out whether it decoded,
-and is a pass over the bytes now; and the step object driving a socket's read
-and write was allocated and freed per operation, two a message, and the socket
+and is a pass over the bytes now. The step object driving a socket's read and
+write was allocated and freed per operation, two a message, and the socket
 keeps the last one. Together those took another seven per cent off the
 processor a message costs.
 
@@ -706,9 +707,9 @@ processor a message costs.
 of that were already here: the stream is the one a `Response` body has been
 since the server was written, and the client's transport is `fetch`. What was
 missing was the framing, and it is in the runtime rather than in a helper each
-program writes because there is one rule everybody gets wrong: a newline inside
-a `data` value starts a second `data:` line rather than travelling as a byte,
-so `"data: " + s + "\n\n"` over a message with a line break in it has written
+program writes because there is one rule everybody gets wrong. A newline inside
+a `data` value starts a second `data:` line rather than travelling as a byte.
+So `"data: " + s + "\n\n"` over a message with a line break in it has written
 two events, one of them malformed. Neither name below is node's. Node has no
 server side at all, its `EventSource` is behind `--experimental-eventsource` in
 node 26, and bun 1.4 has neither, so this was written against the format and
@@ -787,7 +788,7 @@ is the same cycle every emitter makes, but an `EventTarget` has no terminal
 state at which to release its lists. `crates/tsllvm/src/cycle.rs` therefore has
 a node for every captured environment and one for the closure, whose edges are
 every environment there is, because a slot of function type says nothing about
-which lambda is in it; a closure the walk can follow must have an environment
+which lambda is in it. A closure the walk can follow must have an environment
 it can follow, or its release would let go of a reference the trial decrement
 had already taken. `runtime/cycle.c` walks a target's registrations, which
 makes it the second value the runtime lays out that the collector goes through,
@@ -829,14 +830,14 @@ option bags be checked name by name. `--rc-check` traps on a count that goes
 wrong and cannot see a reference never released, which is what `--stats` at two
 sizes under `tests/leaks/` is for.
 
-Every surface here carries the three cases the repository asks of one: a
-program under `tests/conformance/` where node and bun can run the same bytes
-(`net_server.ts`, `dgram_socket.ts`, `dns_service.ts`, `event_target.ts`), one
-under `tests/extensions/` with a `.reference.ts` where they cannot or where bun
-and node disagree and node is the contract (`http_server.ts`, `net_events.ts`,
-`websocket.ts`, `websocket_server.ts`, `websocket_attached.ts`,
-`websocket_deflate.ts`, `websocket_publish.ts`, `websocket_tls.ts`, `sse.ts`),
-and one under `tests/leaks/` if it allocates. `just check` runs every group
+Every surface here carries the three cases the repository asks of one. First a
+program under `tests/conformance/` where node and bun can run the same bytes:
+`net_server.ts`, `dgram_socket.ts`, `dns_service.ts`, `event_target.ts`. Then
+one under `tests/extensions/` with a `.reference.ts` where they cannot, or
+where bun and node disagree and node is the contract: `http_server.ts`,
+`net_events.ts`, `websocket.ts`, `websocket_server.ts`,
+`websocket_attached.ts`, `websocket_deflate.ts`, `websocket_publish.ts`,
+`websocket_tls.ts`, `sse.ts`. And one under `tests/leaks/` if it allocates. `just check` runs every group
 with programs built `-O1`; `just ready` is the same at `--release` and is what
 a commit needs; `just abi` holds every event's helper and every member's
 lowering against the runtime's table.
@@ -879,9 +880,9 @@ over the web streams ([io.md](io.md)), and `Readable.from` is built; but
 and `Duplex` are not exported. The type is not the problem, since one type can
 carry both `stream.Readable.prototype` and `stream.Writable.prototype` the way
 the four `Event` subclasses share one struct. What blocks a `Transform` is the
-shape a program writes: node takes `cb(null, value)` and `this.push(value);
+shape a program writes. node takes `cb(null, value)` and `this.push(value);
 cb()`, and the second is the only one that emits more than one chunk per input,
-which is the reason anyone writes a `Transform` at all; `this` inside a method
+which is the reason anyone writes a `Transform` at all. `this` inside a method
 of an object literal is "`this` outside a method" here, so that form cannot be
 written. What would land without it is a one-in-one-out mapper, which
 `TransformStream` already does in full with a controller that can enqueue as

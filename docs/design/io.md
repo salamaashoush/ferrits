@@ -1,9 +1,9 @@
 # The runtime a server needs
 
 The C runtime a compiled program links occupies the position libc does for a C
-program, and this document is the half of it a server stands on: the event
-loop and the poller under it, the threadpool that absorbs the syscalls POSIX has
-no asynchronous form of, files, sockets, the HTTP server, the request body, the
+program. This document is the half of it a server stands on: the event loop
+and the poller under it, the threadpool that absorbs the syscalls POSIX has no
+asynchronous form of, files, sockets, the HTTP server, the request body, the
 Streams Standard, `URL`, and the strings and bytes all of them move. The one
 decision every part of it rests on is the compatibility contract in
 [contract.md](contract.md): the observable result is node's, and how it is
@@ -40,8 +40,8 @@ is the rest of that half, including the timer heap and the ordering rules.
 its caller can look before it waits again. In order: the `process.nextTick`
 queue to exhaustion, since node drains it before anything else and a tick
 queued from a tick joins the same drain; then one microtask, which is what puts
-the microtask drain between two timer callbacks the way node does; then every
-completion the threadpool has posted, on this thread, each of which settles a
+the microtask drain between two timer callbacks the way node does. Then every
+completion the threadpool has posted, on this thread. Each of those settles a
 promise and puts its waiters on the ready queue without resuming any of them.
 Having run a completion is progress and the turn ends there, because what it
 settled may be exactly what the caller is waiting on. Without that rule a
@@ -100,10 +100,10 @@ files would post a completion to a poller nobody could wake and sleep for ever.
 The wake is `EVFILT_USER` on kqueue and an `eventfd` on epoll.
 
 `tsi_poll_set(p, fd, was, mask, tag)` is the registration, the change and the
-removal in one call, and the caller passes `was` because it already knows: a
-watcher holds its own interest and is the only thing that changes it, which
-keeps the poller free of a table keyed on descriptors, a second lifetime to get
-wrong beside the one that already exists. The two backends disagree about how
+removal in one call. The caller passes `was` because it already knows: a
+watcher holds its own interest and is the only thing that changes it. That
+keeps the poller free of a table keyed on descriptors, which would be a second
+lifetime to get wrong beside the one that already exists. The two backends disagree about how
 a change is spelled, kqueue registering a filter per direction and epoll
 modifying one registration, and the call hides that. On kqueue the add goes
 before the delete, so a failure leaves the registration as it was rather than
@@ -170,13 +170,15 @@ built.
 ### The Linux half runs in a container
 
 Everything here was written on macOS, so the epoll branch, the feature macros
-glibc needs and the link line all rot silently. `just linux` builds a Debian
-trixie image (glibc, because that is what gets deployed; Alpine was the first
-attempt and musl hid a missing `libc++abi` behind a stack-protector relocation
-error that was not the real problem; trixie because bookworm's clang 14
-predates `-std=c23`), runs the readiness probe and the C tests in it, and runs
-compiled programs whose output has to match what the host produced for the
-same IR. It is part of `just ready`.
+glibc needs and the link line all rot silently. `just linux` builds a Debian trixie
+image, runs the readiness probe and the C tests in it, and runs compiled
+programs whose output has to match what the host produced for the same IR. It
+is part of `just ready`.
+
+The image is glibc because that is what gets deployed. Alpine was the first
+attempt, and musl hid a missing `libc++abi` behind a stack-protector relocation
+error that was not the real problem. Trixie rather than bookworm because
+bookworm's clang 14 predates `-std=c23`.
 
 Four things lived only there. Pinning `-std=c23` sets `__STRICT_ANSI__` and
 libc then hides `clock_gettime`, so three units did not compile, and `usleep`
@@ -308,9 +310,9 @@ The message a rejection carries is node's, and node's is libuv's rather than
 `strerror`'s. They disagree: `EEXIST` is "file already exists" in one and "File
 exists" in the other, and `EPERM` is lower case in one and capitalised in the
 other. `util.getSystemErrorMap()` is where the table at the top of `fs.c` came
-from, the socket errors are in it because a failed connect prints the same way,
-and the sync half reads the same table, so `ENOENT: no such file or directory,
-open '/x'` is what both halves say where the sync half used to say `ENOENT:
+from. The socket errors are in it because a failed connect prints the same way,
+and the sync half reads the same table. So `ENOENT: no such file or directory,
+open '/x'` is what both halves say, where the sync half used to say `ENOENT:
 cannot open '/x': No such file or directory`. The syscall named is node's too:
 `truncate` reports against `open`, `readdir` against `scandir`, `utimes` against
 `utime`. The form differs per call as well: two paths for `copyfile` and
@@ -367,11 +369,11 @@ engine.
   pipe, or a Linux `/proc` entry, which reports zero and then hands over
   kilobytes.
 - A large buffer is kept rather than given back. `malloc` of a few megabytes is
-  a fresh anonymous mapping and every page is zero-filled by the kernel before
-  the read overwrites it; reading into a buffer already faulted in measured
-  13.3 ms against 23.1 for twenty 8 MB reads, so blocks from 64 KB go through a
-  small locked cache in `runtime/core.c`, bounded per block at 32 MB and in
-  total at 64 MB.
+  a fresh anonymous mapping, and every page is zero-filled by the kernel before
+  the read overwrites it. Reading into a buffer already faulted in measured
+  13.3 ms against 23.1 for twenty 8 MB reads. Blocks from 64 KB therefore go
+  through a small locked cache in `runtime/core.c`, bounded per block at 32 MB
+  and in total at 64 MB.
 - The UTF-16 length is counted on the pool thread, eight bytes at a time. Byte
   at a time is 30 GB/s, one word is 190, four words is 400, which takes the
   scan out of the cost of a read.
@@ -388,9 +390,9 @@ engine.
 
 The synchronous half's own numbers, from `benchmarks/micro/readbytes.ts` and
 `writebytes.ts`: a read of 8 MB a hundred times is 21 ms as bytes against
-node's 63 and 38 against 66 as text, because the bytes go straight into the
-array's own payload and the pass a string owes to measure and repair its UTF-8
-is a pass a `Buffer` does not owe. Neither of these is atomic against another
+node's 63, and 38 against 66 as text. The bytes go straight into the array's
+own payload, and the pass a string owes to measure and repair its UTF-8 is a
+pass a `Buffer` does not owe. Neither of these is atomic against another
 process reading, which node does not promise either.
 
 Measured and not taken: `mmap` with `MADV_WILLNEED` reads the same 8 MB file in
@@ -528,12 +530,12 @@ written for that reason, and it is why TechEmpower's plaintext test pipelines
 sixteen deep: sixteen requests leave in one `write`, so the client spends a
 sixteenth of the syscalls per request and the server is what runs out first.
 The same C server then answers 846 thousand a second rather than 48. Both
-depths are reported because both are honest about something different: `d=1`
-says whether a server reaches what the loopback allows and on one machine
-cannot separate two that do; `d=16` separates them, and it is also where
+depths are reported because both are honest about something different. `d=1`
+says whether a server reaches what the loopback allows, and on one machine
+cannot separate two that do. `d=16` separates them, and it is also where
 `Bun.serve` falls from 49 thousand to 7, because bun does not optimise
-pipelining, and a table showing only that column would describe one missing
-feature rather than a server.
+pipelining. A table showing only that column would describe one missing feature
+rather than a server.
 
 `llhttp` was the wrong parser, and the first version of this design named it.
 Against `picohttpparser` on the same 142-byte keep-alive GET, 8.13 M requests a
@@ -603,8 +605,8 @@ number measures; the asynchronous one parks through `tsi_promise_continue`, a
 continuation the runtime owns, which is a task whose `resume` is a C function
 and which the scheduler cannot tell from a compiled body with a resume point.
 A handler that has not answered stops the connection reading. Answers go out in
-the order they were asked for, the tail of the batch behind a parked handler is
-parsed where it lies once the handler settles, and answers are held while more
+the order they were asked for, and the tail of a batch behind a parked handler
+is parsed where it lies once that handler settles. Answers are held while more
 of the same batch is out, with the holding bounded by the loop rather than by
 hope: `tsi_http_flush_held` runs in `pump_once` immediately before it would
 sleep. A handler that turns out to be slow therefore costs the answers ahead of
@@ -621,9 +623,9 @@ bun and Deno do needs the call wrapped in a catch-all the compiler would emit.
 The lifted function for a lambda takes one parameter per parameter its type
 has, not per parameter the source wrote. JavaScript ignores trailing
 parameters and TypeScript's assignability allows it, so `() => new
-Response("x")` satisfies a handler that is handed a request; where the compiler
-is the caller it can pass what the callee declared, and where the runtime is
-the caller it cannot look, and calling a function through a pointer of a
+Response("x")` satisfies a handler that is handed a request. Where the compiler
+is the caller it can pass what the callee declared. Where the runtime is the
+caller it cannot look, and calling a function through a pointer of a
 different type is undefined whatever the ABI happens to do. The extras are
 taken and unnamed.
 
@@ -704,11 +706,11 @@ the read that overwrites them.
 The handler runs when the headers do, not when the body is all here, and that
 is what makes `req.body` a stream rather than a view of something finished. A
 body that arrived whole takes exactly the path it always took. A body still
-arriving belongs to the connection reading it, the message holds a borrowed
-pointer to that connection until it is not, and the sink is the connection's
-buffer until something asks for the stream: `req.body` seeds the stream with
-whatever arrived with the headers and switches the sink, and from that moment
-the consumer's appetite decides whether the connection reads. `conn_rearm` is
+arriving belongs to the connection reading it, and the message holds a borrowed
+pointer to that connection until it is not. The sink is the connection's buffer
+until something asks for the stream: `req.body` seeds the stream with whatever
+arrived with the headers and switches the sink. From that moment the consumer's
+appetite decides whether the connection reads. `conn_rearm` is
 the one place that decides what a connection waits for, and it has to be one
 place because four things have an opinion: closing, a body still arriving, the
 consumer of that body having had enough, and a handler being out. It builds a
@@ -788,11 +790,12 @@ hello    tsllvm          52808       849317     0.697
 
 Ten times slower than the same server answering a constant, and 1.08 times
 bun. A profile under load said where, and neither answer was the promise or
-the task a body costs: 57% in one `send` per response, because a batch whose
-handlers park answered one response per turn, so sixteen pipelined requests
-cost sixteen `send`s rather than one; and 20% in `memmove`, because parking
-copied the rest of the batch out to the connection and the next turn copied it
-back, once per request, which is quadratic in the depth of the batch. The tail
+the task a body costs. 57% went to one `send` per response, because a batch
+whose handlers park answered one response per turn, so sixteen pipelined
+requests cost sixteen `send`s rather than one. Another 20% went to `memmove`,
+because parking copied the rest of the batch out to the connection and the next
+turn copied it back, once per request, which is quadratic in the depth of the
+batch. The tail
 of a batch is parsed where it lies now, `partial_off` being an offset that
 moves while the bytes do not, which took 82 thousand to 96. Answers are held
 while more of the same batch is out, flushed before the loop sleeps, which took
@@ -817,10 +820,10 @@ created a timer stopped waiting on descriptors, the `ntimers` question above,
 and a second request on a kept-alive connection is what walks that path,
 because every program before it wrote its requests in one go. `Response.text()`
 was declared `Promise<Str>` against a helper that answered the string itself,
-so `await` read a promise's state field out of a string header; the two halves
-of the table are the only thing that could catch that, since `just abi`
-compares the C against the table's types and both agree a pointer is a pointer,
-so a helper in a promise position answers a settled promise, which costs one
+so `await` read a promise's state field out of a string header. The two halves
+of the table are the only thing that could catch that: `just abi` compares the
+C against the table's types, and both agree a pointer is a pointer. A helper in
+a promise position therefore answers a settled promise, which costs one
 allocation. And two status codes, 431 and 417, had no text.
 
 `tests/conformance/response_body.ts` is the body away from a socket and is
@@ -977,7 +980,7 @@ can be asked about.
 
 A chunk is not always bytes. A `TextDecoderStream` reads out as a
 `ReadableStream<string>`, so a stream carries the counting pair for one chunk
-and hands it to the promise a read answers: a promise is given the pair for
+and hands it to the promise a read answers. A promise is given the pair for
 what it settles with when it is created, and a stream that did not know its
 chunk type would have released a string through an array's destructor. What a
 stream may carry here is `Uint8Array`, which includes `Buffer`, or `string`,
@@ -1047,7 +1050,7 @@ decoded encoding.
 The ordinary UTF-8 decode is a word-at-a-time validation and one `memcpy`,
 because a string here is already UTF-8 and valid input needs no decoding at
 all. A streaming decode finds its incomplete tail from the end in constant
-time, so feeding it 64 KB chunks does not put every chunk on the slow path; a
+time, so feeding it 64 KB chunks does not put every chunk on the slow path. A
 code point split across two chunks comes out once and whole rather than as two
 replacement characters, and the last call turns a sequence that never finished
 into the one replacement the standard says. UTF-16 and windows-1252 count and
@@ -1089,11 +1092,11 @@ and it is more precise than what it replaced: `number[]` at `Repr::F64` and
 
 With that settled, the other widths are a `Prim` variant each in
 `crates/tsllvm/src/ty.rs` and a line of table, because the width is storage and
-the element is a `number` either way: `Int8Array` through `Float64Array`,
-`Uint8ClampedArray` as the same byte under a different store, and node's
-`Buffer` as a width rather than a type of its own, since its payload, counting
-and byte-moving members are a byte array's and what differs is which prototypes
-the lookup walks. `ArrayBuffer` and `DataView` are built over the same buffer,
+the element is a `number` either way. That covers `Int8Array` through
+`Float64Array`, and `Uint8ClampedArray` as the same byte under a different
+store. node's `Buffer` is a width rather than a type of its own: its payload,
+counting and byte-moving members are a byte array's, and what differs is which
+prototypes the lookup walks. `ArrayBuffer` and `DataView` are built over the same buffer,
 and a typed array that was never asked for its `buffer` owns its payload
 outright, so reading `.buffer` is what makes the buffer rather than every array
 carrying one. The ES2026 `toBase64`, `toHex`, `fromBase64` and `fromHex` are
@@ -1130,12 +1133,13 @@ IPv4 shorthand radix rules, the six percent-encoding sets, `file:` URLs and
 IDNA. At 70 nanoseconds against a request that costs 1.1 microseconds of CPU,
 and one URL parsed per route, it is not where a server's time goes.
 
-It was the first C++ in the runtime, and that is what it cost: the link line
+It was the first C++ in the runtime, and that is what it cost. The link line
 had asked for the personality symbol alone and asks for the whole standard
-library, `-lc++` on macOS and `-lstdc++` on Linux, the object cache key had to
-learn `.cpp` or a change to the parser would have linked stale objects, and the
-Linux image needs `g++` for the headers clang reads, named as the metapackage
-rather than as `libstdc++-N-dev`, which dates the way a clang version does.
+library now, `-lc++` on macOS and `-lstdc++` on Linux. The object cache key had
+to learn `.cpp`, or a change to the parser would have linked stale objects. And
+the Linux image needs `g++` for the headers clang reads, named as the
+metapackage rather than as `libstdc++-N-dev`, which dates the way a clang
+version does.
 
 Every string ada hands back points into the URL and dies with the next
 mutation, so every getter copies; a borrowed component is a use-after-free the
@@ -1186,11 +1190,11 @@ slower than node, 307 milliseconds against 37 on two hundred rows of six fields
 written two thousand times, which `benchmarks/micro/json.ts` now holds. Four
 things, each found by measuring rather than by reading. The digits of a double
 were `snprintf` and `strtod` at rising precision until the answer read back,
-about 1050 nanoseconds a number, and not a JSON problem at all but `String(n)`,
-every concatenation and every log line; three ways were measured over the same
-half million values, `snprintf` at 1052 nanoseconds, Ryu at 18, Dragonbox at
-7, and `runtime/dtoa.cpp` is thirty lines over the vendored Dragonbox, with an
-integer small enough to be exact skipping even that. Every property name was
+about 1050 nanoseconds a number. That is not a JSON problem at all: it is
+`String(n)`, every concatenation and every log line. Three ways were measured
+over the same half million values, `snprintf` at 1052 nanoseconds, Ryu at 18
+and Dragonbox at 7. `runtime/dtoa.cpp` is thirty lines over the vendored
+Dragonbox, with an integer small enough to be exact skipping even that. Every property name was
 escaped at run time though a layout's names are constants, and they are quoted
 and escaped at compile time now. Every byte written reloaded the buffer, the
 length and the capacity through a pointer the compiler could not keep in a
@@ -1214,10 +1218,10 @@ Nothing covered the string methods a handler calls between a document and its
 digits, so `benchmarks/micro/strbuild.ts` and `strops.ts` were written, and
 both were slower than node the first time they ran. The profile said the three
 biggest costs were this project's own code being naive rather than anything a
-library would fix: `toUpperCase` called the C library's locale-aware `tolower`
+library would fix. `toUpperCase` called the C library's locale-aware `tolower`
 per byte through the dynamic linker, on a string it had already proved was
-ASCII, for 29% of `strops`; `lastIndexOf` called `memcmp` at every position
-rather than anchoring the way `tsi_find_sub` already does, for 19%; and
+ASCII, for 29% of `strops`. `lastIndexOf` called `memcmp` at every position
+rather than anchoring the way `tsi_find_sub` already does, for 19%. And
 `ts_int_to_str` was the `snprintf` above. SIMD UTF-8 would have bought
 nothing, because `u16_len_of` is already a word-at-a-time scan at memory
 bandwidth and the strings a server handles are ASCII, where it never decodes at
@@ -1333,12 +1337,12 @@ Streams. The BYOB reader in all three of its spellings, `type: "bytes"`,
 refusal still cites the aliasing question `subarray` waited on, and that
 question has been answered, so what remains is the work rather than a decision.
 `ReadableStream.from`, where `new ReadableStream({ start(c) { ... } })` is what
-enqueues a known sequence; `values()`, since `for await` is already the
-iterator; `CountQueuingStrategy`, `ByteLengthQueuingStrategy` and a strategy's
+enqueues a known sequence. `values()`, since `for await` is already the
+iterator. `CountQueuingStrategy`, `ByteLengthQueuingStrategy` and a strategy's
 `size`, where a program is told to write `{ highWaterMark: n }`, which is what a
-chunk counting as one already means here; the options argument of `pipeTo` and
-`pipeThrough`; `WritableStreamDefaultController.signal`, which needs an
-`AbortSignal` raised from the runtime; a transformer's `cancel`. A chunk type
+chunk counting as one already means here. The options argument of `pipeTo` and
+`pipeThrough`. `WritableStreamDefaultController.signal`, which needs an
+`AbortSignal` raised from the runtime. A transformer's `cancel`. A chunk type
 that is not `Uint8Array` or `string`. And the five `async` callbacks, which
 wait on `Awaitable<void>` getting a calling convention.
 
