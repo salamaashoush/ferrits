@@ -334,18 +334,27 @@ impl<'a> Builder<'a> {
                             self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
                         }
                         continue;
-                    } else if matches!(st.inner(), Ty::Map(..) | Ty::Set(_)) {
-                        // Spreading a Set yields its elements and spreading a
-                        // Map its entries; the runtime's dense snapshot is
-                        // already in that order.
-                        let helper: &'static str = if matches!(st.inner(), Ty::Set(_)) {
-                            "ts_map_keys"
-                        } else {
-                            "ts_map_values"
-                        };
+                    } else if let Ty::Map(kty, vty) = st.inner().clone() {
+                        // Spreading a Map yields its entries, and an entry is
+                        // a tuple the runtime never holds one of: the keys and
+                        // the values are two dense snapshots, and the layout
+                        // that zips them into pairs is the compiler's. This
+                        // read `ts_map_values`, which answers the values
+                        // alone, while the element type here says each is a
+                        // pair; every later read of one loaded a `number` and
+                        // used it as a pointer, so `[...m]` compiled, verified
+                        // and then took the bus error `[...m.entries()]` never
+                        // did.
+                        let pair = Ty::Tuple(vec![(*kty).clone(), (*vty).clone()]);
+                        let arr_ty = Ty::Array(Box::new(pair));
+                        let rv = self.map_entries(src, &kty, &vty, sp.span)?;
+                        self.materialise(rv, arr_ty, Repr::F64)
+                    } else if matches!(st.inner(), Ty::Set(_)) {
+                        // A Set's elements are its keys, and the runtime's
+                        // dense snapshot is already in that order.
                         self.runtime_array(&elem, "spreading", sp.span)?;
                         let arr = self.rt_call(
-                            helper,
+                            "ts_map_keys",
                             vec![src],
                             Ty::Array(elem.clone()),
                             Repr::F64,
