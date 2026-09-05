@@ -71,13 +71,18 @@ fn dir_closure(ctx: &Ctx, dir: &Path) -> u64 {
     hash_bytes(&acc)
 }
 
+/// One run over a fixture directory at a time, node's or ours: the fixtures
+/// write snapshots and scratch files beside themselves, and two runs in
+/// the same directory at once lose each other's tests.
 fn node_test(ctx: &Ctx, dir: &Path, extra: &[&str]) -> Output {
     let mut args = vec!["--no-warnings".to_string(), "--test".to_string(), SERIAL.to_string()];
     args.extend(extra.iter().map(|s| (*s).to_string()));
+    let _one_at_a_time = ctx.program_lock(dir);
     crate::oracle::node_with(ctx, dir_closure(ctx, dir), &args, dir, &[], Duration::from_secs(120))
 }
 
 fn ours(ctx: &Ctx, dir: &Path, extra: &[&str]) -> Output {
+    let _one_at_a_time = ctx.program_lock(dir);
     let mut cmd = ctx.tsllvm_bare();
     cmd.arg("test").arg(dir).args(extra);
     ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(120))

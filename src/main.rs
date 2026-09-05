@@ -508,12 +508,12 @@ fn main() {
     // the window system rather than to any compiler. Said here, where the
     // program that reached it is still the subject and before 449 translation
     // units are compiled for a link that cannot happen.
-    if let Some(t) = &tc.target {
-        if ir.contains("@ts_gfx_") {
-            fail(&format!(
-                "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
-            ));
-        }
+    if let Some(t) = &tc.target
+        && ir.contains("@ts_gfx_")
+    {
+        fail(&format!(
+            "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
+        ));
     }
 
     // `run` builds into a cache directory so repeated runs do not litter the
@@ -528,6 +528,14 @@ fn main() {
             p
         }
     };
+    // A test binary is shared by every `tsllvm test` over the same files,
+    // and one of those decides whether to build by whether the file exists.
+    // Linked straight to its name, the file existed while the linker was
+    // still writing it, and a second invocation started at that moment ran
+    // it: `Text file busy` on a good day. So it is linked beside its name
+    // and renamed into place whole.
+    let staged_exe = plan.as_ref().map(|_| exe.with_extension(format!("{}.part", std::process::id())));
+    let link_target = staged_exe.clone().unwrap_or_else(|| exe.clone());
     let dir = scratch_dir();
 
     // Everything that reaches the C. These are the cache key as well as the
@@ -714,12 +722,20 @@ fn main() {
             _ => &[][..],
         })
         .arg("-o")
-        .arg(&exe)
+        .arg(&link_target)
         .status();
     match status {
         Ok(s) if s.success() => {}
         Ok(_) => fail("clang failed to link the module"),
         Err(e) => fail(&format!("could not run clang: {e}")),
+    }
+    if let Some(staged) = &staged_exe {
+        // Another invocation may have won the race, and its binary is as
+        // good as this one: the key is the sources.
+        if std::fs::rename(staged, &exe).is_err() && !exe.is_file() {
+            fail(&format!("could not move the test binary into {}", exe.display()));
+        }
+        let _ = std::fs::remove_file(staged);
     }
 
     // The `.ll` has been consumed by clang and is not wanted again. Every
@@ -2619,15 +2635,15 @@ fn cache_root() -> PathBuf {
     if let Some(d) = std::env::var_os("TSLLVM_CACHE_DIR") {
         return PathBuf::from(d);
     }
-    if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
-        if !d.is_empty() {
-            return PathBuf::from(d).join("tsllvm");
-        }
+    if let Some(d) = std::env::var_os("XDG_CACHE_HOME")
+        && !d.is_empty()
+    {
+        return PathBuf::from(d).join("tsllvm");
     }
-    if let Some(h) = std::env::var_os("HOME") {
-        if !h.is_empty() {
-            return PathBuf::from(h).join(".cache").join("tsllvm");
-        }
+    if let Some(h) = std::env::var_os("HOME")
+        && !h.is_empty()
+    {
+        return PathBuf::from(h).join(".cache").join("tsllvm");
     }
     std::env::temp_dir().join("tsllvm")
 }
@@ -2847,11 +2863,11 @@ fn unpack_runtime(dir: &Path, done: &Path) -> PathBuf {
             break;
         }
         let path = staging.join(&name);
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                let _ = std::fs::remove_dir_all(&lock);
-                fail(&format!("creating {}: {e}", parent.display()));
-            }
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            let _ = std::fs::remove_dir_all(&lock);
+            fail(&format!("creating {}: {e}", parent.display()));
         }
         if let Err(e) = std::fs::write(&path, &raw[at..at + len]) {
             let _ = std::fs::remove_dir_all(&lock);
