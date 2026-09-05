@@ -1,5 +1,6 @@
 mod build;
 mod cache;
+mod commands;
 mod config;
 mod driver;
 mod icu;
@@ -24,20 +25,14 @@ mod verify;
 mod wasm;
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use oxc_allocator::Allocator;
 
 pub use cache::cache_root;
 pub use runtime::pack::runtime_dir;
 
-use runtime::objects::{
-    base_cflags, node_version_define, runtime_objects, version_define, IcuSlice, C_FEATURE_MACROS,
-    NODE_COMPAT,
-};
-use runtime::pack::{locate_runtime, locate_vendor_cxx, vendor_include};
-use runtime::units::{runtime_units, Unit, ICU_DATA_UNIT, RUNTIME_UNITS, SQLITE_DEFINES};
-use toolchain::{clang, Toolchain};
+use runtime::objects::IcuSlice;
+use toolchain::Toolchain;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Cmd {
@@ -126,7 +121,7 @@ fn main() {
             args = vec![entry.to_string_lossy().to_string()];
             Cmd::Build
         }
-        Some("abi-check") => return abi_check(),
+        Some("abi-check") => return commands::abi::run(),
         // Unpacks the runtime and compiles it, so the first real build does
         // not. Everything under `runtime/` is 449 translation units and 15.4
         // seconds of a cold build against 0.07 warm, and none of it depends on
@@ -138,43 +133,21 @@ fn main() {
         // gate starting cold overlaps them instead. See the note there for the
         // numbers. What it is still for is a container layer, or any other
         // place that would rather pay now than on the first build.
-        Some("warm") => return warm_cache(),
+        Some("warm") => return commands::warm::run(),
         // Prints every runtime unit with the flags it takes, as JSON, for a
         // build that is not this compiler's own: the C tests under
         // `runtime/tests/` link the same units and used to read the lists
         // out of this file with `sed`. `-O<n>` and `-D<name>` after it are
         // added to the flags the runtime's own units take.
-        Some("runtime-plan") => runtime_plan(&args[1..]),
-        // Prints a `.wasm` module as text and stops. A fixture checked in as
-        // bytes is otherwise unreadable, and a refusal names a byte offset,
-        // which is only useful next to the instruction at it.
+        Some("runtime-plan") => commands::plan::run(&args[1..]),
         Some("wasm") => {
             let Some(path) = args.get(1) else { fail("`tsllvm wasm` needs a file") };
-            let bytes = match std::fs::read(path) {
-                Ok(b) => b,
-                Err(e) => fail(&format!("{path}: {e}")),
-            };
-            match wasm::parse(&bytes) {
-                Ok(m) => {
-                    print!("{}", wasm::text(&m));
-                    return;
-                }
-                Err(r) => fail(&format!("{path}: {r}")),
-            }
+            return commands::wasm::run(path);
         }
-        // Prints the matcher for one pattern and stops. The generator is below
-        // the mid-level representation and answers in LLVM IR, so this is how
-        // it is exercised without a program around it.
         Some("regex-ir") => {
             let pat = args.get(1).cloned().unwrap_or_default();
             let flags = args.get(2).cloned().unwrap_or_default();
-            match regex::parse(&pat, &flags) {
-                Ok(re) => {
-                    print!("{}", regex::emit::matcher(&re, "ts.re.test"));
-                    return;
-                }
-                Err(e) => fail(&e),
-            }
+            return commands::regex_ir::run(&pat, &flags);
         }
         _ => Cmd::Build,
     };
@@ -443,195 +416,6 @@ OPTIONS
     --emit-llvm   same as the `emit` command
     --run         same as the `run` command"
     );
-}
-
-/// Compiles the runtime for the default flags and stops.
-///
-/// The flag set has to be the one an ordinary build uses or this warms a cache
-/// nothing will read, which is why it goes through `runtime_objects` rather
-/// than assembling a list of its own.
-fn warm_cache() {
-    let started = std::time::Instant::now();
-    let dir = runtime_dir();
-    let unpacked = started.elapsed();
-    // Both sets, because both are what a session compiles against: the
-    // default build wants `-O1` objects and `--release` wants `-O3` bitcode,
-    // and paying for one of them on the first real build is exactly what this
-    // command exists to avoid.
-    let tc = Toolchain::select(None);
-    let dev = base_cflags("-O1");
-    let _ = runtime_objects(&dev, "-O1", false, &[], false, &tc);
-    let mut cflags = base_cflags("-O3");
-    cflags.push("-flto".into());
-    let objects = runtime_objects(&cflags, "-O3", false, &[], false, &tc);
-    eprintln!(
-        "runtime unpacked to {} in {:.2}s, and built in {:.2}s",
-        dir.display(),
-        unpacked.as_secs_f64(),
-        started.elapsed().as_secs_f64() - unpacked.as_secs_f64(),
-    );
-    // The archive on stdout and nothing else, so a script can use it. The C
-    // tests link against this rather than compiling BoringSSL a second time:
-    // they define every `ts_` symbol themselves, so archive granularity means
-    // the only members pulled out of it are the ones nothing else provides.
-    if let Some(a) = objects.first() {
-        println!("{}", a.display());
-    }
-}
-
-/// `tsllvm runtime-plan`: the units and flags `runtime_objects` would
-/// compile, printed rather than compiled.
-fn runtime_plan(args: &[String]) -> ! {
-    let mut opt = "-O2".to_string();
-    let mut defines: Vec<String> = Vec::new();
-    for a in args {
-        if a.starts_with("-O") {
-            opt = a.clone();
-        } else if a.starts_with("-D") {
-            defines.push(a.clone());
-        } else {
-            fail(&format!("runtime-plan: unknown argument {a}"));
-        }
-    }
-    let tc = Toolchain::select(None);
-    let mut cflags = base_cflags(&opt);
-    cflags.extend(defines);
-    let units = runtime_units(&cflags, &opt, false, &[], false, &tc);
-    let dir = runtime_dir();
-    let kind_of = |u: &Unit| -> &'static str {
-        let name = u.src.strip_prefix(&dir).unwrap_or(&u.src).to_string_lossy().into_owned();
-        if name.starts_with("vendor/boringssl/") {
-            if name.ends_with(".S") { "boringssl-asm" } else { "boringssl" }
-        } else if name.starts_with("vendor/icu/") {
-            "icu"
-        } else if u.cxx {
-            "cxx"
-        } else if u.vendored {
-            "vendor"
-        } else {
-            "runtime"
-        }
-    };
-    let list: Vec<serde_json::Value> = units
-        .iter()
-        .map(|u| {
-            serde_json::json!({
-                "src": u.src.display().to_string(),
-                "name": u.src.strip_prefix(&dir).unwrap_or(&u.src).display().to_string(),
-                "obj": u.obj,
-                "flags": u.flags,
-                "cxx": u.cxx,
-                "vendored": u.vendored,
-                "kind": kind_of(u),
-            })
-        })
-        .collect();
-    let doc = serde_json::json!({
-        "runtime_dir": dir.display().to_string(),
-        "include": vendor_include(),
-        "cc": tc.cc,
-        "cxx": tc.cxx,
-        "features": C_FEATURE_MACROS,
-        "version": env!("CARGO_PKG_VERSION"),
-        "node_version": NODE_COMPAT,
-        "icu_data": ICU_DATA_UNIT,
-        "units": list,
-    });
-    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-    std::process::exit(0)
-}
-
-/// Compiles the runtime and checks every helper it exports against the table
-/// the emitter writes its `declare` lines from. A signature that disagrees is
-/// IR that verifies and then miscompiles, so this is the one place both halves
-/// are looked at together.
-fn abi_check() {
-    // One unit at a time, because `-o -` cannot hold more than one output. A
-    // helper and the layout it takes need not live in the same file, so the
-    // table is checked against the runtime's IR as a whole rather than per
-    // unit, and the pieces are concatenated first.
-    //
-    // The C++ units this project wrote are in it too. `math.cpp` exports
-    // `ts_math_*`, which the table declares like any other helper, and without
-    // them here the check passed while the link failed: the whole point of it
-    // is that the two halves cannot disagree.
-    let mut ir = String::new();
-    let cxx: Vec<PathBuf> = locate_vendor_cxx()
-        .into_iter()
-        .filter(|p| !p.components().any(|c| c.as_os_str() == "vendor"))
-        .collect();
-    let c_units = locate_runtime();
-    let c_end = c_units.len();
-    for (i, unit) in c_units.into_iter().chain(cxx).enumerate() {
-        // The same standard and the same feature macros the build uses, and
-        // for the C half the macros are not optional: without them glibc hides
-        // `clock_gettime` and this cannot compile `poll.c` at all, so the
-        // check that holds the ABI together never ran on Linux.
-        let mut flags: Vec<&str> = vec!["-S", "-emit-llvm", "-O0", "-o", "-"];
-        let define = version_define();
-        let node_define = node_version_define();
-        if i < c_end {
-            flags.push("-std=c23");
-            flags.extend(C_FEATURE_MACROS);
-            flags.push(&define);
-            flags.push(&node_define);
-            // The same defines the build gives `sqlite.c`, because half of
-            // them decide what `sqlite3.h` declares: without them this cannot
-            // compile the file at all and the check that holds the two halves
-            // of the ABI together never runs.
-            if RUNTIME_UNITS[i] == "sqlite.c" {
-                flags.extend(SQLITE_DEFINES);
-            }
-        } else {
-            flags.push("-std=c++20");
-        }
-        // This machine's compiler, never a target's: what is being checked is
-        // that the runtime's C surface and the table the emitter writes its
-        // `declare` lines from describe the same ABI, and both are this
-        // build's.
-        let out = Command::new(clang())
-            .args(&flags)
-            .args(vendor_include())
-            .arg(&unit)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => ir.push_str(&String::from_utf8_lossy(&o.stdout)),
-            Ok(o) => fail(&format!(
-                "could not compile {}:\n{}",
-                unit.display(),
-                String::from_utf8_lossy(&o.stderr)
-            )),
-            Err(e) => fail(&format!("could not run clang: {e}")),
-        }
-    }
-    let mut problems = rt::check_abi(&ir);
-    problems.extend(rt::check_layouts(&ir, emit::PRELUDE));
-    // The other end of the same join: a member's lowering names a helper, and
-    // nothing until now compared that name against the runtime's table.
-    problems.extend(api::check_table());
-    // And the record shapes, whose two halves are the compiler's layout rule
-    // and a C struct. A field added on one side and not the other is silent
-    // memory corruption rather than a build failure, which is why this
-    // compares them rather than trusting either.
-    problems.extend(api::record::check(&ir));
-    // And every event's listener helper, which is the same join one rung up:
-    // an event is a member whose signature the literal at the call decides.
-    problems.extend(api::event::check());
-    if problems.is_empty() {
-        eprintln!(
-            "runtime ABI: {} helpers, {} layouts, {} records and {} events agree with the table, and {} members agree with them",
-            rt::count(),
-            rt::shared_layouts(),
-            api::record::count(),
-            api::event::count(),
-            api::member_count()
-        );
-        return;
-    }
-    for p in &problems {
-        eprintln!("tsllvm: {p}");
-    }
-    std::process::exit(1);
 }
 
 pub fn fail(msg: &str) -> ! {

@@ -1,0 +1,103 @@
+//! `tsllvm abi-check`.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use crate::runtime::objects::{node_version_define, version_define, C_FEATURE_MACROS};
+use crate::runtime::pack::{locate_runtime, locate_vendor_cxx, vendor_include};
+use crate::runtime::units::{RUNTIME_UNITS, SQLITE_DEFINES};
+use crate::toolchain::clang;
+use crate::{api, emit, fail, rt};
+
+/// Compiles the runtime and checks every helper it exports against the table
+/// the emitter writes its `declare` lines from. A signature that disagrees is
+/// IR that verifies and then miscompiles, so this is the one place both halves
+/// are looked at together.
+pub fn run() {
+    // One unit at a time, because `-o -` cannot hold more than one output. A
+    // helper and the layout it takes need not live in the same file, so the
+    // table is checked against the runtime's IR as a whole rather than per
+    // unit, and the pieces are concatenated first.
+    //
+    // The C++ units this project wrote are in it too. `math.cpp` exports
+    // `ts_math_*`, which the table declares like any other helper, and without
+    // them here the check passed while the link failed: the whole point of it
+    // is that the two halves cannot disagree.
+    let mut ir = String::new();
+    let cxx: Vec<PathBuf> = locate_vendor_cxx()
+        .into_iter()
+        .filter(|p| !p.components().any(|c| c.as_os_str() == "vendor"))
+        .collect();
+    let c_units = locate_runtime();
+    let c_end = c_units.len();
+    for (i, unit) in c_units.into_iter().chain(cxx).enumerate() {
+        // The same standard and the same feature macros the build uses, and
+        // for the C half the macros are not optional: without them glibc hides
+        // `clock_gettime` and this cannot compile `poll.c` at all, so the
+        // check that holds the ABI together never ran on Linux.
+        let mut flags: Vec<&str> = vec!["-S", "-emit-llvm", "-O0", "-o", "-"];
+        let define = version_define();
+        let node_define = node_version_define();
+        if i < c_end {
+            flags.push("-std=c23");
+            flags.extend(C_FEATURE_MACROS);
+            flags.push(&define);
+            flags.push(&node_define);
+            // The same defines the build gives `sqlite.c`, because half of
+            // them decide what `sqlite3.h` declares: without them this cannot
+            // compile the file at all and the check that holds the two halves
+            // of the ABI together never runs.
+            if RUNTIME_UNITS[i] == "sqlite.c" {
+                flags.extend(SQLITE_DEFINES);
+            }
+        } else {
+            flags.push("-std=c++20");
+        }
+        // This machine's compiler, never a target's: what is being checked is
+        // that the runtime's C surface and the table the emitter writes its
+        // `declare` lines from describe the same ABI, and both are this
+        // build's.
+        let out = Command::new(clang())
+            .args(&flags)
+            .args(vendor_include())
+            .arg(&unit)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => ir.push_str(&String::from_utf8_lossy(&o.stdout)),
+            Ok(o) => fail(&format!(
+                "could not compile {}:\n{}",
+                unit.display(),
+                String::from_utf8_lossy(&o.stderr)
+            )),
+            Err(e) => fail(&format!("could not run clang: {e}")),
+        }
+    }
+    let mut problems = rt::check_abi(&ir);
+    problems.extend(rt::check_layouts(&ir, emit::PRELUDE));
+    // The other end of the same join: a member's lowering names a helper, and
+    // nothing until now compared that name against the runtime's table.
+    problems.extend(api::check_table());
+    // And the record shapes, whose two halves are the compiler's layout rule
+    // and a C struct. A field added on one side and not the other is silent
+    // memory corruption rather than a build failure, which is why this
+    // compares them rather than trusting either.
+    problems.extend(api::record::check(&ir));
+    // And every event's listener helper, which is the same join one rung up:
+    // an event is a member whose signature the literal at the call decides.
+    problems.extend(api::event::check());
+    if problems.is_empty() {
+        eprintln!(
+            "runtime ABI: {} helpers, {} layouts, {} records and {} events agree with the table, and {} members agree with them",
+            rt::count(),
+            rt::shared_layouts(),
+            api::record::count(),
+            api::event::count(),
+            api::member_count()
+        );
+        return;
+    }
+    for p in &problems {
+        eprintln!("tsllvm: {p}");
+    }
+    std::process::exit(1);
+}
