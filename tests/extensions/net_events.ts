@@ -3,7 +3,7 @@
 //
 // The client half is `net/promises`, which no engine has, so this file cannot
 // run under one. `net_events.reference.ts` beside it is the same program with
-// both halves written against node's own `net`, and `test.sh` requires the two
+// both halves written against node's own `net`, and `just conformance` requires the two
 // to print the same thing.
 //
 // What is being pinned is the order, which is the whole of what an event
@@ -23,7 +23,7 @@ async function main(): Promise<void> {
   const server = createServer((socket) => {
     order.push("connection");
     // Every listener here captures `socket`, which is the cycle
-    // `examples/leaks/net_events.ts` measures and this file ignores.
+    // `tests/leaks/net_events.ts` measures and this file ignores.
     socket.on("data", (chunk) => {
       order.push("data " + dec.decode(chunk));
       socket.write(chunk);

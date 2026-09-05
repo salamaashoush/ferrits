@@ -9,7 +9,7 @@ expensive the second one is.
 It was written as a prompt and is now a record: the dispatch work it asked for
 is done, and so is the class surface behind it. Nine divergences and one module
 that would not assemble came out of the two, all of them fixed and pinned by
-`examples/conformance/class_surface.ts`. `NEXT-GENERICS.md` is what comes next,
+`tests/conformance/class_surface.ts`. `NEXT-GENERICS.md` is what comes next,
 which is generics, functions that are values, and the layout a game loop
 needs.
 
@@ -257,7 +257,7 @@ nothing optional pays nothing. A literal sets what it wrote, a store sets the
 bit it wrote, a spread carries the source's word rather than its slots, and
 `delete` clears it, which is the first time `delete` has removed anything here.
 A class has none: a declared field is an own property in JavaScript whether or
-not the constructor assigned it. `examples/conformance/optional_props.ts` pins
+not the constructor assigned it. `tests/conformance/optional_props.ts` pins
 all of it against node, including the two cases that look alike and are not, a
 property left out and one written as `undefined`.
 
@@ -269,7 +269,7 @@ code is all operators, which is every polyfill bundle that ships, so this was
 the difference between the machinery working and working on nothing. All four
 forms now ask `loader::fold_bool` in all three places, and `in` answers over a
 prototype from the API table, so `"trimStart" in String.prototype || (...)`
-drops the patch beside it. `examples/modules/polyfill/shim.js` is `next`'s own
+drops the patch beside it. `tests/modules/polyfill/shim.js` is `next`'s own
 bundle in the shape it ships in and compiles to nothing.
 
 Two smaller things came out of the same pass. A conditional over two classes in
@@ -689,7 +689,7 @@ exactly a member added elsewhere.
 (`decl.rs:2900`), in `emit.rs:371` and in `field_bias`, and two of the three
 agreeing is a build that compiles and frees the wrong bytes.
 
-**The `tsc` half of `conformance.sh` is only real if `@types/node` resolves.**
+**The `tsc` half of `just conformance` is only real if `@types/node` resolves.**
 Without it tsc stops at `TS2688`, says nothing about the file, and that counts
 as a pass. `bun install` first.
 

@@ -1,6 +1,6 @@
 // WebSockets made and let go of again, which is what a server does per client.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/websocket.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/websocket.ts -o /tmp/t
 //   /tmp/t 40 && /tmp/t 80
 //
 // `live=` on the last line has to be the same at both sizes.
@@ -10,7 +10,7 @@
 // interesting half: a listener that captures its own socket is a reference
 // from the socket to itself, which is what every echo written against this
 // looks like, and the lists are released when the socket reaches its terminal
-// state rather than when its count falls. `examples/leaks/net_events.ts`
+// state rather than when its count falls. `tests/leaks/net_events.ts`
 // measures the same rule one layer down.
 //
 // Each turn is a whole connection: an upgrade, a message large enough to be

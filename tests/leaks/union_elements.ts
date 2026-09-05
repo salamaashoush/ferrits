@@ -1,6 +1,6 @@
 // What a discriminated union still holds once it is out of scope.
 //
-//   ./target/release/tsllvm --stats examples/leaks/union_elements.ts -o /tmp/t
+//   ./target/release/tsllvm --stats tests/leaks/union_elements.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `live=` has to be the same at both sizes.

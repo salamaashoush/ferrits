@@ -2,10 +2,10 @@
 // the transform that is one of each back to back, and the three ways one
 // stream reaches another.
 //
-// `examples/conformance/streams.ts` is the readable half on its own. This is
+// `tests/conformance/streams.ts` is the readable half on its own. This is
 // the half that only exists once something can be written to, and every case
 // here runs away from a socket so both engines can be asked the same question.
-// What a stream over a connection adds is in `examples/extensions/serve.ts`
+// What a stream over a connection adds is in `tests/extensions/serve.ts`
 // and `backpressure.ts`.
 //
 // The rule most of the lines below turn on: a lock belongs to the handle that

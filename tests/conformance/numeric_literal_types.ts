@@ -1,6 +1,6 @@
 // bun-diverges: bun's own inspector quotes a string with `"` where node uses
 // `'` and breaks an object across lines at a width node keeps on one, which
-// `examples/conformance/inspect.ts` already records. Every number here is the
+// `tests/conformance/inspect.ts` already records. Every number here is the
 // same number. node is the contract.
 // Numeric literal types, and the sets of them a union makes.
 //

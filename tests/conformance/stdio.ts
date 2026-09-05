@@ -1,6 +1,6 @@
 // bun-diverges: bun centres a table's index column where node left-aligns it,
 // so the two `console.table` calls at the end differ. The formatter those are
-// built on is `examples/conformance/inspect.ts`, which records the same thing.
+// built on is `tests/conformance/inspect.ts`, which records the same thing.
 //
 // The standard descriptors as the stream objects node exposes, and the
 // `Console` class over a pair of them.

@@ -11,14 +11,14 @@ Work in `/Users/sashoush/Workspace/tsllvm`.
 
 ## Non-negotiable, in priority order
 
-1. `./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh`,
-   `./runtime/tests/run.sh` and `./rc-test.sh` stay green, and anything new
+1. `just conformance`, `just conformance`, `just verify`,
+   `just runtime` and `just rc` stay green, and anything new
    gets an example that matches bun, node and `tsc --strict`. `just ready` is
    the whole set.
 2. A construct that is not handled is a compile error naming it, never a silent
    divergence. Three of the things below are silent divergences today and the
    first job of the stage that owns each is to make it not be.
-3. `--rc-check` and `rc-test.sh` both ways. Every stage here adds a place where
+3. `--rc-check` and `just rc` both ways. Every stage here adds a place where
    a value stops being owned, so a mistake is a use-after-free rather than a
    wrong number.
 4. `--stats`. `live=` on the last line is what the program still holds at exit,
@@ -40,7 +40,7 @@ await           14      20      35     one million awaits of a resolved promise
 spawn            4       8      20     start a task, then await it
 ```
 
-Nothing leaks. Every case in `examples/leaks/` is flat at a few hundred bytes
+Nothing leaks. Every case in `tests/leaks/` is flat at a few hundred bytes
 whether it runs fifty thousand turns or a hundred thousand.
 
 What is there to build on, by name:
@@ -173,7 +173,7 @@ were not obvious going in:
   children is quadratic in the size of the group.
 
 `AbortController` and `AbortSignal` are the surface and are exactly standard,
-so `examples/conformance/cancellation.ts` matches node, bun and `tsc --strict`
+so `tests/conformance/cancellation.ts` matches node, bun and `tsc --strict`
 line for line. Two deliberate decisions:
 
 - `abort` requires its reason. Node's default is a `DOMException` reading
@@ -185,7 +185,7 @@ line for line. Two deliberate decisions:
   observed at every suspension point rather than only where the program looks.
   It is opt-in, so a program that never calls it is unaffected, and a program
   that checks right after each `await` -- the idiom -- behaves identically on
-  all three. `examples/divergent/cancellation.ts` is the case where they do
+  all three. `tests/divergent/cancellation.ts` is the case where they do
   differ, which is the feature.
 
 **Structured concurrency.** `taskGroup<T>(async (group) => ...)` with
@@ -197,10 +197,10 @@ started them and are still reachable when the scope is left: without that, a
 child failing after the body had finished left its siblings running.
 
 A deadlocked group exits 13, which is the answer `ts_await` already gives to
-the same question. `examples/extensions/` is how a construct JavaScript does
+the same question. `tests/extensions/` is how a construct JavaScript does
 not have is gated: each file is paired with a `.reference.ts` next to it, the
 same program in plain TypeScript with the scope written out by hand, and
-`test.sh` runs tsllvm on one and node on the other and requires the exit status
+`just conformance` runs tsllvm on one and node on the other and requires the exit status
 and the output to agree. So the semantics are pinned against a real engine
 rather than against a golden file this repository wrote for itself.
 
@@ -252,7 +252,7 @@ parse, no bytecode and no isolate, which is the whole of the gap:
 | spawn, first round trip and terminate | 17.9 ms | 0.141 ms | 127x |
 | one message round trip | 4.9 us | 2.1 us | 2.3x |
 
-Both from `examples/modules/worker`'s shape, 200 spawns and 20,000 message
+Both from `tests/modules/worker`'s shape, 200 spawns and 20,000 message
 pairs, on a machine whose load average was under two. The round trip is within
 five per cent of a bare condvar handshake carrying a `long`, which is the
 floor while a message is a handshake at all, so the message path itself costs
@@ -327,7 +327,7 @@ is no working directory when the program runs, so node's rule is applied where
 the compiler is standing, and `tsllvm a/main.ts` and `node a/main.ts` from one
 shell resolve one file. `new Worker(new URL("./w.ts", import.meta.url))` is
 relative to the file, which is node's other rule and the spelling its own
-documentation recommends. `examples/modules/worker` uses the second, which is
+documentation recommends. `tests/modules/worker` uses the second, which is
 why it matches node and bun from any directory. Both spellings are read by one
 function, `loader::worker_arg_of`, so the loader, the checker and the builder
 cannot disagree about which one this is.
@@ -430,9 +430,9 @@ to this table is take the parallel column to rayon's 20.
   had already freed, and it read them straight away rather than eventually,
   which is the one mercy in it.
 
-`examples/conformance/atomics.ts` pins the arithmetic on one thread, at every
-width, against node and bun; `examples/modules/shared` is the same operations
-with a second thread behind them; and `examples/modules/threadlocal` is the
+`tests/conformance/atomics.ts` pins the arithmetic on one thread, at every
+width, against node and bun; `tests/modules/shared` is the same operations
+with a second thread behind them; and `tests/modules/threadlocal` is the
 claim the whole shape rests on, which is that two workers running one file get
 their own copy of what it binds. Six answers out of two workers reading
 1,3,6 twice rather than 1,3,6,10,15,21 once, and node and bun answer the same
@@ -452,7 +452,7 @@ work and none of them assumed there was one loop.
 
 ### Three bugs a leaks example caught, and one it did not
 
-`examples/leaks/workers.ts` starts a worker, speaks to it and stops it every
+`tests/leaks/workers.ts` starts a worker, speaks to it and stops it every
 turn, and `live=` has to be the same at five hundred turns and at a thousand.
 Writing it found all three of these and nothing else did.
 
@@ -477,7 +477,7 @@ gate was green. `deliver_to_parent` and `deliver_to_child` now take a reference
 before the message gives its back.
 
 **And one this did not catch.** `--sanitize` reports twelve leaked allocations
-in `examples/conformance/stream_consumers.ts`, and the same compiler built
+in `tests/conformance/stream_consumers.ts`, and the same compiler built
 before any of this work reports them too, so it is not a thread. Narrowed, it
 it is a node `Buffer` widened into a union, with no stream and nothing
 asynchronous anywhere near it:
@@ -506,7 +506,7 @@ signature for a chunk being `string | Uint8Array` and a file stream handing it
 
 Not fixed here, and deliberately: `tagged_member_for` decides every union in
 the compiler, so it is its own change with its own gate rather than one tacked
-onto this. No `examples/leaks/` case covers it, which is why nothing found it
+onto this. No `tests/leaks/` case covers it, which is why nothing found it
 before.
 
 ### Four names node has that this said it did not
@@ -528,7 +528,7 @@ and only one of them is true.
 **`online` is built rather than declared**, and the ordering is the whole of
 what there was to decide. The worker posts it from its own thread just before
 its module body runs, through the queue a message goes through, so it cannot
-arrive after an answer to a message sent before it. `examples/modules/online`
+arrive after an answer to a message sent before it. `tests/modules/online`
 pins `online message:1 message:2 message:3 exit:1` against node and bun over
 ten runs, and the case it pins is the one the parent writes:
 `new Worker(f); w.postMessage(1)` on the next line, where the thread has not
@@ -700,7 +700,7 @@ every report was a bug and all three are fixed.
 capture is *owned*: the body binds it to a local, which takes a reference, so
 every slice ran `ts_array_dup` on the same header at once. A module binding is
 not that, the body reading it where it stands, which is why
-`examples/extensions/parallel.ts` was clean and a body one scope down was not.
+`tests/extensions/parallel.ts` was clean and a body one scope down was not.
 The first answer was to refuse a counted capture by name, and it was too
 narrow: a captured *parameter* lives in a heap cell whether the body writes it
 or not, so `parFor(0, n, (i) => { out[i] = f * i })` inside a function was
@@ -759,7 +759,7 @@ is the thing to reach for once `join` is cheap enough for it to show.
 **A `join` tree is deterministic and a `parReduce` is not**, and both are
 rayon's properties rather than this compiler's. The tree's shape is the
 program's, so the answer is bit-identical at one thread and at thirty-two;
-`benchmarks/threads/fork_join.ts` and `examples/extensions/parallel.ts` are
+`benchmarks/threads/fork_join.ts` and `tests/extensions/parallel.ts` are
 both checked that way. A `parReduce`'s partials are one per slice, so its
 answer follows the pool's width. Neither is the left fold a `for` writes,
 summing in a different order being what a parallel reduction is.
@@ -900,7 +900,7 @@ upwards and the slices divide the range in order, so the lowest slice holding
 an error holds the element a serial loop would have stopped at: `publish_err`
 keeps the lowest slot rather than the first to arrive. `join` raises its left
 half's, which is what running the two in order would have done, and a scope its
-earliest-spawned task's. `examples/extensions/parallel_throw.ts` is byte
+earliest-spawned task's. `tests/extensions/parallel_throw.ts` is byte
 identical to a reference under node over twelve runs at one, two, eight and
 thirty-two threads.
 
@@ -925,7 +925,7 @@ without waiting for the tasks or giving back the reference each holds on its
 closure. `scope_drain` is both ways out of a scope now, and it saves and
 restores `tsi_exc` across itself because a task it runs may raise one of its
 own over the exception already in flight. Measured on
-`examples/leaks/parallel.ts`, which grew a turn that does exactly that: 48
+`tests/leaks/parallel.ts`, which grew a turn that does exactly that: 48
 bytes a turn before, `live=90600` at five hundred turns against `114600` at a
 thousand, and flat at `66600` after.
 
@@ -987,7 +987,7 @@ message arrives. So `port.unref()` is an **override** rather than a hold given
 back: without the flag a listener registered after it would take the hold
 again, which is neither what the program wrote nor what node does.
 
-Both are the shape a program can see. `examples/modules/named/main.ts` exits 0
+Both are the shape a program can see. `tests/modules/named/main.ts` exits 0
 where the same program without the `unref` waits for a message nobody is going
 to send, and node does both.
 
@@ -1092,8 +1092,8 @@ so far, and a `hint` clause in `members!` is how a line names one. It decides
 nothing but what the body infers; `map_ty` still validates the call, which is
 what keeps it from growing into a signature language.
 
-`examples/extensions/parallel.ts` is byte identical to its reference over eight
-runs at one, two, eight and thirty-two threads, and `examples/leaks/parallel.ts`
+`tests/extensions/parallel.ts` is byte identical to its reference over eight
+runs at one, two, eight and thirty-two threads, and `tests/leaks/parallel.ts`
 grew two turns of it and stayed flat at `live=66600`.
 
 ### What crosses a port, typed, and the string that does
@@ -1156,9 +1156,9 @@ send, because the receiving thread cannot be the one to publish it.
 
 The message owns a reference and the delivery gives it back, the listener
 borrowing it exactly as every other emitter's pointer argument is borrowed.
-`examples/leaks/strports.ts` is flat at `live=344` at two hundred turns and at
+`tests/leaks/strports.ts` is flat at `live=344` at two hundred turns and at
 four hundred, `just tsan` reports nothing on it, and
-`examples/modules/ports/main.ts` is byte identical to node over five runs.
+`tests/modules/ports/main.ts` is byte identical to node over five runs.
 
 **Everything else is still a compile error, and it names the annotation.** An
 array or an object would have to be copied through a function the emitter does
@@ -1213,8 +1213,8 @@ clone drops the prototype, so one arrives at the other end as a plain object and
 faster and would answer differently. The refusal says so and says to send a
 record instead.
 
-`examples/modules/objports/` is byte identical to node over ten runs and
-`examples/leaks/objports.ts` is flat at `live=312` at two hundred turns and at
+`tests/modules/objports/` is byte identical to node over ten runs and
+`tests/leaks/objports.ts` is flat at `live=312` at two hundred turns and at
 four hundred.
 
 ### `parMap` over anything the threads can be handed
@@ -1282,7 +1282,7 @@ short and so is flattened where it is built; `parReduce(words, "", (a, b) => a
 instead costs nothing measurable: `benchmarks/suite/08_string_concat.ts` is
 4,324,70x instructions either side, interleaved over six runs.
 
-`examples/extensions/parobjects.ts` is byte identical to its reference under
+`tests/extensions/parobjects.ts` is byte identical to its reference under
 node at one, two, eight and thirty-two threads.
 
 ### A port stops being the worker, and four members follow from it
@@ -1334,7 +1334,7 @@ about it needs a lock. Its values are strings where node's are `any`: a store
 has one type for the whole program and no receiver to carry a pair, so `any`
 would be a tag on every read and a narrowing at every use.
 
-`examples/conformance/message_channel.ts` and `examples/modules/envdata/` are
+`tests/conformance/message_channel.ts` and `tests/modules/envdata/` are
 byte identical to node over ten runs.
 
 ### What the rest of the fourth brief settled
@@ -1365,7 +1365,7 @@ message goes through.
 Which of two ports on one loop is drained first is node's own scheduling and
 is not matched. Each port's messages arrive in the order they were sent, which
 is what a port promises; node batches per port and this is FIFO across all of
-them, and `examples/conformance/message_channel.ts` is written so the question
+them, and `tests/conformance/message_channel.ts` is written so the question
 never arises.
 
 **A comparator for `parSort`.** It ordered numerically, which is the only order
@@ -1508,7 +1508,7 @@ where a polymorphic `Error` keeps its vtable.
 loops on `pump_once`, and `pump_once` with an empty ready queue and no timer
 returns at once. An empty ready queue and no timers is the state where nothing
 can change the answer, so it is a deadlock and node's exit code is 13.
-`examples/exit_status/` is checked on exit status, because bun hangs on the
+`tests/exit_status/` is checked on exit status, because bun hangs on the
 same programs and node prints a stack this compiler does not build.
 
 **An unhandled rejection prints and exits non-zero.** `ts_promise_drop`
@@ -1519,8 +1519,8 @@ and `Promise.race` mark every input handled up front, as attaching a reaction
 does in JavaScript, so a loser that rejects is not reported.
 
 **Four leaks in the async surface, none of which moved an answer.** All four
-are pinned by `examples/leaks/rejection_and_all.ts`, and `test.sh` now runs
-every file in `examples/leaks/` at two sizes and fails when `live=` differs, so
+are pinned by `tests/leaks/rejection_and_all.ts`, and `just conformance` now runs
+every file in `tests/leaks/` at two sizes and fails when `live=` differs, so
 this is a gate rather than a ritual.
 
 - `rc::place_after_call` released a value whose last read was a call's argument
@@ -1803,7 +1803,7 @@ turns up, build the hint and the tuple lowering together, and pin
 
 ## How to know it worked
 
-- `examples/conformance/async_api.ts` grows `allSettled`, `any`,
+- `tests/conformance/async_api.ts` grows `allSettled`, `any`,
   `withResolvers` and a `then` chain, and still matches bun and node.
 - A new example covers an async generator, `yield*`, and `for await` over both.
 - A new example cancels a task mid-flight and shows the frames released, with
@@ -1834,8 +1834,8 @@ helper that hands a value out of a container has to do the same.
 
 **An integer has to widen to a double before it is packed.** `await f(3)`
 printed 3e-323 and `yield i * 10` handed over its own bit pattern, both for
-this reason. `examples/conformance/async_values.ts` and
-`examples/conformance/generators.ts` pin every shape.
+this reason. `tests/conformance/async_values.ts` and
+`tests/conformance/generators.ts` pin every shape.
 
 **A helper that calls the program's own code can throw**, and `rt.rs` has to
 say so. `ts_array_sort` claimed `nounwind`, so a `try` around a `sort` got no

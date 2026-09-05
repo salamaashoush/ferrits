@@ -212,10 +212,10 @@ just rc           # ./rc-test.sh
 just ready        # everything, once, on the final state
 ```
 
-`examples/conformance/temporal.ts` holds the surface against node,
-`examples/conformance/temporal_range.ts` holds the epoch limits and their five
-messages, `examples/conformance/temporal_instant_of.ts` holds the two members
-that live on other surfaces, and `examples/leaks/temporal.ts` holds what it all
+`tests/conformance/temporal.ts` holds the surface against node,
+`tests/conformance/temporal_range.ts` holds the epoch limits and their five
+messages, `tests/conformance/temporal_instant_of.ts` holds the two members
+that live on other surfaces, and `tests/leaks/temporal.ts` holds what it all
 gives back. `benchmarks/micro/temporal.ts` is the six loops the timings below
 come from.
 

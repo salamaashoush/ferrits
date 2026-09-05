@@ -1,5 +1,5 @@
-// The worker half of `examples/leaks/workers.ts`. In a directory of its own
-// because `examples/leaks/*.ts` is a glob every gate walks, and this file is
+// The worker half of `tests/leaks/workers.ts`. In a directory of its own
+// because `tests/leaks/*.ts` is a glob every gate walks, and this file is
 // not a program: on the main thread `parentPort` is null and the first line
 // would throw.
 import { parentPort, workerData } from "node:worker_threads";

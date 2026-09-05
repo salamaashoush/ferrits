@@ -80,7 +80,7 @@ def write(path, engines, members, results, syntax):
     w("where a member goes on the way to `built`.")
     w("")
     w("What no probe here can see is a member this compiler accepts and gets")
-    w("wrong. That is `./test.sh` and `./conformance.sh`, and it is why a member")
+    w("wrong. That is `just conformance`, and it is why a member")
     w("built for the first time needs an example beside it.")
     w("")
 

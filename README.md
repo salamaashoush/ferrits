@@ -87,7 +87,7 @@ target triple and nothing architecture-specific, so it assembles for aarch64,
 riscv64, Mach-O and COFF as it stands; what it cannot do on its own is link,
 because clang carries one platform's headers and libc. So a target selects
 `zig cc`, which carries every platform it knows, and needs zig on the path.
-`aarch64-linux-gnu.2.39 examples/conformance/url.ts` is 5.2 seconds from an
+`aarch64-linux-gnu.2.39 tests/conformance/url.ts` is 5.2 seconds from an
 x86_64 machine, C++ and all. Pin the glibc where the machine it will run on is
 older than this one.
 
@@ -114,14 +114,15 @@ live at exit, and `--sanitize` builds under the address and undefined behaviour
 sanitisers and stops at the first thing either finds.
 
 ```
-just ready             # the gate: everything below, and what a commit needs
-just test              # differential test against node, in both repr modes
-just conformance       # every example vs bun AND node AND `tsc --strict`
-just testrunner        # `node:test` and `tsllvm test`, against node's own
+just check             # the inner loop: every group, programs built -O1
+just ready             # the gate: the same, built --release, and what a commit needs
+just conformance       # every program vs node, every example vs `tsc --strict`
+just types             # each type-system construct against tsc
 just rc                # every program with and without --rc-check
-just abi               # the runtime's C surface against what declares it
 just sanitize          # every example under the address and UB sanitisers
-just bench             # the timing table; needs a quiet machine
+just testrunner        # `node:test` and `tsllvm test`, against node's own
+just runtime           # the C tests for the runtime's memory operations
+just bench             # the benchmarks: instructions retired, ms, against a baseline
 just memory            # peak RSS and bytes live at exit, against bun and node
 ```
 
@@ -132,8 +133,15 @@ advance, and it is no longer a step. Twelve builds from an empty cache measure
 22.4 seconds without it and 31.9 with, because it builds the two archives one
 after the other where parallel builds asking for both overlap them.
 
-Every one of those is a shell script that still runs on its own; `just --list`
-shows the lot. The compiler is built with `unsafe_code` forbidden and every
+Every one of those is a group in `gate/`, the Rust runner behind `cargo gate`,
+which runs every check at once on every core and remembers each answer by the
+hash of everything it depends on: node's output for a source file, tsc's
+verdict, the binary a compiler produced, and what that binary printed. A second
+run against the same compiler is seconds; a compiler change recomputes only the
+programs whose binary changed. `just --list` shows the lot, and `gate/README.md`
+has the design and the numbers. The fixtures are under `tests/`, one directory
+per group; `examples/` holds the programs that are examples, and those are
+checked as well. The compiler is built with `unsafe_code` forbidden and every
 clippy lint denied, so `just clippy` fails rather than warns.
 
 The runtime is held to `-std=c23` and fourteen warning flags under `-Werror`,
@@ -146,8 +154,8 @@ lines from describe the same ABI, and neither reads the other.
 ## Conformance
 
 The contract is that a program behaves the same here as it does in a JavaScript
-engine. `conformance.sh` enforces it: every example must produce byte-identical
-output under tsllvm, **bun and node**, and must also pass
+engine. `just conformance` enforces it: every example must produce byte-identical
+output and the same exit status under tsllvm and **node**, and must also pass
 `tsc --strict --noUncheckedIndexedAccess` with no errors. A program this
 compiler accepts that `tsc` rejects is a bug, and so is the reverse.
 
@@ -239,7 +247,7 @@ their symbols, the first because `core.c` walks a backtrace under
 ```
                                           before      after
 examples/hello.ts                         82,304     72,304
-examples/conformance/url.ts            1,069,312    871,816
+tests/conformance/url.ts            1,069,312    871,816
 benchmarks/tui/scenes/one_frame.ts       234,440    172,688
 benchmarks/tui/scenes/widgets.ts         284,192    250,528
 examples/gfx/tetris.ts                 1,290,632  1,137,968
@@ -289,7 +297,7 @@ parameter one as an object in one overload and a function in another, and
 where a function here is not an object. The top-level `skip`, `todo` and
 `only`, which node also has, are the same three registrations.
 
-The `spec`, `tap`, `dot` and `junit` reporters write what node writes: `testrunner.sh`
+The `spec`, `tap`, `dot` and `junit` reporters write what node writes: `just testrunner`
 compares them line by line against `node --test` on the same files and
 normalises exactly two things, the durations and the block node prints under a
 failure. That block is a stack trace and the assertion's own `actual`,
@@ -484,7 +492,7 @@ the pieces a first example needed:
   written while compiling, sixteen per signature, each knowing its own slot;
   libffi writes one at run time and needs memory that is both writable and
   executable to do it. libc's `qsort` sorting through a TypeScript comparator
-  is `examples/conformance/ffi.ts`.
+  is `tests/conformance/ffi.ts`.
 - **`node:worker_threads`**, where a worker is a thread rather than an isolate.
   `new Worker("./w.ts")` names a file the loader resolves while compiling, so
   its module top level becomes a function of this binary and starting a worker
@@ -613,8 +621,8 @@ per cent higher than this port's, so the animations are not identical. Against
 that, theirs writes to `/dev/null` and this writes to a pty. What the number is
 actually good for is the conclusion it supports: at ten thousand frames a
 second the renderer is not what a port of that library would be waiting on. `benchmarks/tui/bench.sh` is
-that table and `benchmarks/tui/golden.sh` is the gate: node has no
-`tsllvm:tui`, so what stands in for `conformance.sh` is the escape bytes
+that table and `just tui` is the gate: node has no
+`tsllvm:tui`, so what stands in for `just conformance` is the escape bytes
 themselves, recorded on a pty. A one-row change is 119 bytes, one cursor move
 and three SGR runs.
 
@@ -873,7 +881,7 @@ into a 3x win. `scriptc` rejects `17_loop_data_dependent`.
 
 Binary size for `05_fibonacci.ts`: tsllvm 36 KB, scriptc 398 KB, perry 7.9 MB.
 
-Every one of the 17 programs compiles, and `./benchmarks/verify.sh` checks that
+Every one of the 17 programs compiles, and `just verify` checks that
 all 17 produce byte-identical output to node, floating point included.
 
 ### A JSON API, which is the thing an engine is for
@@ -994,7 +1002,7 @@ loop in the project and it is not a threading result.
 - **Zeros are real but they are not throughput.** On `loop_overhead`,
   `object_create`, `string_concat`, `method_calls`, `binary_trees` and
   `closure`, the optimizer proves the loop computes a closed form and emits the
-  answer directly. `examples/timing/fold_check.ts` checks this: the same program with 100x
+  answer directly. `tests/timing/fold_check.ts` checks this: the same program with 100x
   the iterations still runs in 0 ms and still prints the right total, while node
   takes 155 ms. That is a genuine consequence of AOT plus integer typing, and it
   is also a statement about how fragile these microbenchmarks are.
@@ -1013,8 +1021,8 @@ loop in the project and it is not a threading result.
 
 - Integers beyond 2^53 are exact rather than rounded, because they are held in
   `i64`. `--strict-f64` disables representation selection entirely and
-  reproduces JS semantics. `examples/divergent/int_edge.ts` pins this, and
-  `test.sh` asserts both directions.
+  reproduces JS semantics. `tests/divergent/int_edge.ts` pins this, and
+  `just conformance` asserts both directions.
 - Out-of-range array reads trap instead of returning `undefined`. There is no
   `undefined` in this subset. Writing one past the end extends the array, as in
   JS; a larger gap is zero-filled rather than left as holes.
@@ -1022,9 +1030,9 @@ loop in the project and it is not a threading result.
   `a[1.5] = v` puts a property named "1.5" on the array in JS and leaves every
   element where it was, and there are no string-keyed properties on an array
   here, so the alternative to a divergence is stopping.
-  `examples/divergent/fractional_store.ts` pins it. *Reading* through one
+  `tests/divergent/fractional_store.ts` pins it. *Reading* through one
   diverges from nothing: `a[1.5]` is `undefined` exactly as node answers, which
-  `examples/conformance/fractional_index.ts` pins.
+  `tests/conformance/fractional_index.ts` pins.
 - `.length` on a string counts UTF-8 bytes, not UTF-16 code units.
 - `Math.min`/`max` on non-integers use `llvm.minnum`/`maxnum`, which return the
   non-NaN operand where JS returns NaN.

@@ -5,9 +5,9 @@
 //
 // It is not `unknown` itself. `unknown` is those six shapes plus the described
 // box, which takes a `Date`, and a JSON document does not; the other half of
-// this pair is `examples/types/json_value_date.ts`, where `tsc` refuses the
+// this pair is `tests/types/json_value_date.ts`, where `tsc` refuses the
 // same line. A cycle missing one of the six is refused by name, which
-// `examples/types/t_alias_recursive_union.ts` pins.
+// `tests/types/t_alias_recursive_union.ts` pins.
 
 type JSONPrimitive = string | boolean | number | null;
 type JSONValue = JSONPrimitive | JSONObject | JSONArray;

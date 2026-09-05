@@ -730,7 +730,7 @@ static int uri_hex(unsigned char c) {
 
 // A lone surrogate is what the specification throws on here, and a string in
 // this runtime cannot hold one: UTF-8 has no spelling for half a pair, which
-// `examples/divergent/surrogates.ts` records. So the encoder has nothing to
+// `tests/divergent/surrogates.ts` records. So the encoder has nothing to
 // check and the decoder has everything to, `%ED%A0%80` being a surrogate
 // written as bytes, which arrives from outside where a literal cannot.
 TsString *ts_uri_encode(TsString *s, int32_t component) {
@@ -942,7 +942,7 @@ TsString *ts_base64_decode(TsString *s) {
   // node's two messages, and it is not the order the standard's prose
   // suggests. It was settled by enumerating every short string over
   // {alphabet, `=`, invalid, space} against the engine, and
-  // `examples/conformance/base64_uri.ts` is what holds it there.
+  // `tests/conformance/base64_uri.ts` is what holds it there.
   //
   // A character outside the alphabet is reported before a length that cannot
   // work, so `atob("Uno!F")` and `atob("abcde")` are five characters with
@@ -1199,7 +1199,7 @@ static TsString *node_decode(int32_t enc, const unsigned char *d, size_t n,
 // unit and hands back a lead surrogate that never got its trail. That last one
 // is the one place this cannot answer what node answers: a string here is
 // UTF-8 and has no spelling for half a pair, so it is the replacement
-// character instead. `examples/divergent/surrogates.ts` is the same trade seen
+// character instead. `tests/divergent/surrogates.ts` is the same trade seen
 // from the other side.
 static TsString *strdec_feed(TsCoder *c, TsArray *bytes, int final) {
   const unsigned char *in =

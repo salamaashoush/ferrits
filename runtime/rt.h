@@ -615,7 +615,7 @@ void tsi_collect_child(TsCounted *c);
 // Written out on both sides rather than derived from an order, so that
 // inserting a width in one cannot silently renumber the other. `Prim::tag` in
 // `src/ty.rs` is the half that has to agree, and
-// `examples/conformance/typed_widths.ts` is what fails if the two drift: a
+// `tests/conformance/typed_widths.ts` is what fails if the two drift: a
 // store reads the width from the type and `fill` reads it from here, so a
 // wrong tag makes those two disagree at one width and nowhere else.
 //

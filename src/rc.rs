@@ -2523,7 +2523,7 @@ fn stable_globals(bodies: &[Body]) -> HashSet<String> {
 ///
 /// Getting this wrong frees a value the array still points at rather than
 /// leaking one, which is what `--rc-check` poisons a block to catch and what
-/// `rc-test.sh` runs every program under.
+/// `just rc` runs every program under.
 fn frozen_globals(bodies: &[Body], stable: &HashSet<String>) -> HashMap<String, Frozen> {
     // What the one write that made the array said about it. Nothing that could
     // change either survives the walk below, so both hold for the whole run.

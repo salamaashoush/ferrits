@@ -8,7 +8,7 @@
 //! `socket.on("data", d => socket.write(d))` being the shape of every echo
 //! server node has, and they release their listeners when the object reaches
 //! its terminal state. The closures go then and the emitter they were holding
-//! goes with them, which `examples/leaks/net_events.ts` measures.
+//! goes with them, which `tests/leaks/net_events.ts` measures.
 //!
 //! What a general one still needs is a name looked up at run time. The builtin
 //! surfaces have a closed set of events with known listener signatures, so the

@@ -7,7 +7,7 @@
 // thing. Answering `unknown` for the alias was the first attempt and this is
 // the line it compiled.
 //
-// `examples/conformance/recursive_json.ts` is the other half: every shape the
+// `tests/conformance/recursive_json.ts` is the other half: every shape the
 // alias does hold, running byte for byte as node and bun run it.
 
 type JSONPrimitive = string | boolean | number | null;

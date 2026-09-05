@@ -10,7 +10,7 @@
 // `user-agent: node`, and bun sends none of those and a different
 // `accept-encoding`. Neither is wrong and no file showing them could be
 // identical under all three, so they are pinned against node alone in
-// `examples/extensions/fetch_wire.ts`.
+// `tests/extensions/fetch_wire.ts`.
 //
 // Ports are the kernel's, so nothing here prints one.
 import http from "node:http";
@@ -24,7 +24,7 @@ const server = http.createServer((req, res) => {
     });
     req.on("end", () => {
       // The method, the target and the body. What the client put in the
-      // header block is `examples/extensions/fetch_wire.ts`, because the two
+      // header block is `tests/extensions/fetch_wire.ts`, because the two
       // engines do not send the same one.
       res.end(req.method + " " + url + " [" + body + "]");
     });

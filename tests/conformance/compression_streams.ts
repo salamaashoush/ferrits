@@ -16,7 +16,7 @@
 // Written in through the writable half rather than piped in, and that is
 // TypeScript rather than taste: these write `BufferSource` and a
 // `ReadableStream<Uint8Array>` pipes `Uint8Array`, which `pipeThrough` will
-// not line up. The same reason `examples/conformance/stream_pipes.ts` writes
+// not line up. The same reason `tests/conformance/stream_pipes.ts` writes
 // into a `TextDecoderStream` rather than piping into one.
 //
 // The buffer is named for the same reason: a bare `Uint8Array` is one over

@@ -1,6 +1,6 @@
 // An object crossing a port, every turn.
 //
-//   ./target/release/tsllvm --stats examples/leaks/objports.ts -o /tmp/t
+//   ./target/release/tsllvm --stats tests/leaks/objports.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes.

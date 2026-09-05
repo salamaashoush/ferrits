@@ -1,6 +1,6 @@
 // Blobs made and let go of again, which is what a body read as one is.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/blob.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/blob.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.

@@ -401,8 +401,8 @@ members removed, so arrays, records and the described box and nothing else. Not
 a new `Ty`: those members are tags in the space `unknown` hands out, so `object`
 crossing into `unknown` moves nothing, and the box in a member list is what
 identifies the type, nothing a program can write putting one there.
-`examples/conformance/object_type.ts` runs it and
-`examples/types/object_primitive.ts` is the refusal `tsc` agrees with.
+`tests/conformance/object_type.ts` runs it and
+`tests/types/object_primitive.ts` is the refusal `tsc` agrees with.
 
 A recursive alias may take a cell of the same kind when the shapes its
 expansion holds, each occurrence in the cycle standing for the shape its own
@@ -412,7 +412,7 @@ answered; the rule is that coincidence and not a resemblance to JSON, and
 were. The answer is its own sum rather than `Ty::Unknown`, because `unknown` is
 those six plus the described box: answering `unknown` compiles
 `const j: JSONValue = new Date()`, which `tsc` rejects.
-`examples/conformance/recursive_json.ts` and `examples/types/json_value_date.ts`
+`tests/conformance/recursive_json.ts` and `tests/types/json_value_date.ts`
 are the pair.
 
 `: any` on a value stays refused, by question 2 rather than by the test. It
@@ -428,7 +428,7 @@ counted as work.
 ## Where `tsc` accepts and this does not, measured
 
 Everything here was run against the vendored `tsc` rather than recalled. The
-acceptance direction is the one that matters and `types.sh` now tests both
+acceptance direction is the one that matters and `just types` now tests both
 halves of it: a `tsc-rejects:` line says the probe is a program `tsc` refuses
 and that this compiler has to refuse it too, which nothing in that file could
 ask before, every other probe in it being a program `tsc` is clean on.
@@ -500,7 +500,7 @@ seeing the record hint, which is why it went unseen.
 ## What was built getting here
 
 Each of these is a compiler gap Hono happened to find first, and each is pinned
-by a probe in `examples/types/` or `examples/modules/`.
+by a probe in `tests/types/` or `tests/modules/`.
 
 - `Exclude` and `Extract` over a set of numeric literals, which read every
   63-member union of status codes as not a union.
@@ -601,7 +601,7 @@ tuple member, and the second arm of a ternary was typed against the first.
 the refusal into a wrong answer for the string case and `ret ptr 204` for the
 numeric one. The builder is what has to be able to hold the value first.
 
-`examples/conformance/sum_literal_member.ts` pins both halves against node and
+`tests/conformance/sum_literal_member.ts` pins both halves against node and
 bun.
 
 ## Traps
@@ -623,7 +623,7 @@ three ways and only one of them is fields, so reserving a layout for
 `type JSONObject = { [key: string]: ... }` turned a record into an error. Check
 the whole set before and after, not the entry point.
 
-**`examples/modules/*/` is swept file by file, not through its `main.ts`.** A
+**`tests/modules/*/` is swept file by file, not through its `main.ts`.** A
 fixture whose second file does not check on its own is a sweep failure even
 when the program runs. A cycle with a value edge has no order at all when the
 entry is inside it, which is the case `NEXT-MODULES.md` still lists as not

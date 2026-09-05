@@ -1,13 +1,13 @@
 // postgres, over the protocol rather than over libpq.
 //
-// Not under `examples/conformance/` and not in `test.sh`'s lists, for the
+// Not under `tests/conformance/` and not in `just conformance`'s lists, for the
 // reason `examples/gfx/` is not: it needs something the gate cannot have, and
 // here that is a server. `benchmarks/postgres/run.sh` starts one in docker and
 // is where this is exercised.
 //
 //   docker run -d --name pg -e POSTGRES_HOST_AUTH_METHOD=trust \
 //     -e POSTGRES_DB=probe -p 55433:5432 postgres:17-alpine
-//   ./target/release/tsllvm run examples/sql/hello.ts
+//   ./target/release/tsllvm run tests/sql/hello.ts
 //
 // What to look at is the row. `SELECT id, name, v` has its column list written
 // out, so the row is a record this compiler laid out and each field is a load

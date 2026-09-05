@@ -1,6 +1,6 @@
 // A typed array allocated and dropped every turn.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/typed_arrays.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/typed_arrays.ts -o /tmp/t
 //   /tmp/t 50000 && /tmp/t 100000
 //
 // `live=` on the last line has to be the same at both sizes. A typed array is

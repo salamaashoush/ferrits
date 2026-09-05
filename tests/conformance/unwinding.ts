@@ -4,7 +4,7 @@
 // `examples/exceptions.ts` covers what a `try` does. This covers what happens
 // to the frames an exception passes *through*: they run landing pads that
 // release whatever they were holding, and the answers have to be node's.
-// `examples/leaks/throw_across_frames.ts` is the same shape measured rather
+// `tests/leaks/throw_across_frames.ts` is the same shape measured rather
 // than compared.
 
 // A constructor is the program's own code and can throw. It is not a call in

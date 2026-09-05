@@ -8,7 +8,7 @@
 // why this probe declares the code `tsc` reports rather than being a program
 // `tsc` is clean on.
 //
-// `examples/conformance/object_type.ts` is the other half: everything `object`
+// `tests/conformance/object_type.ts` is the other half: everything `object`
 // does admit, running byte for byte as node and bun run it.
 
 const x: object = 5;

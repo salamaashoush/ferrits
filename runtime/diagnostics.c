@@ -140,7 +140,7 @@ static TsChannel *suffixed(TsString *name, const char *suffix) {
   // Both literals are held rather than written into the call: a runtime helper
   // borrows its arguments, so `ts_str_concat(ts_str_new_lit(...), name)` made
   // a string nobody ever released. Ten of them per `tracingChannel`, which is
-  // what `examples/leaks/diagnostics_channel.ts` found.
+  // what `tests/leaks/diagnostics_channel.ts` found.
   TsString *head = ts_str_new_lit("tracing:");
   TsString *tail = ts_str_new_lit(suffix);
   TsString *pre = ts_str_concat(head, name);

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The pixel gate for `tsllvm:gfx`.
 #
-# node has no `tsllvm:gfx`, so `conformance.sh` cannot see any of it and there
+# node has no `tsllvm:gfx`, so `just conformance` cannot see any of it and there
 # is no reference answer to compare against. What there is instead is the
 # pixels: `golden.ts` draws known shapes into a render target with no window on
 # the screen and checks what came back, which is what catches a colour packed

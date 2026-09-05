@@ -1152,7 +1152,7 @@ impl<'a> Builder<'a> {
         // what representation it is in. A `number | undefined` narrowed to a
         // number is held as a double and its local says `Repr::Int`, so that
         // question has an answer the storage disagrees with;
-        // `examples/conformance/optional_index.ts` is the shape, and the round
+        // `tests/conformance/optional_index.ts` is the shape, and the round
         // trip it produced was `sitofp i64` over a `double`.
         let back = self.into_temp(
             RValue::Cast { op: CastOp::F64ToInt, val: v.clone() },

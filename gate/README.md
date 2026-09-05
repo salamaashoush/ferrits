@@ -1,0 +1,201 @@
+# gate
+
+Every check this project holds itself to, in one runner. `just check` is the
+inner loop and `just ready` is what a commit needs; `just bench` is the
+benchmarks. This file is what was decided, why, and what it measured.
+
+## What it replaced, and what that cost
+
+The gate was eighteen `just` recipes run one after another, most of them a
+shell script of its own. On a 32-thread machine with nothing else running it
+took about 13 minutes; on a laptop, or beside another worktree's run, half an
+hour. Timed recipe by recipe:
+
+    tui            621s   17 scenes built --release --sanitize, one after another
+    reproducible   140s   inert: hashing the same error message 4,200 times
+    runtime        108s   every runtime unit compiled once per test, serially
+    test            88s   extensions and wasm compared one at a time
+    rc              46s
+    types           32s   211 probes, serially
+    conformance     30s
+    verify          23s
+    tsan            13s
+    (the rest)      35s
+
+Three things were wrong, and none of them was the work itself.
+
+**Every program was built `--release` for every check.** A `--release` build
+is 2.4 seconds for a 15 KB program, almost all of it the LTO link against the
+runtime's bitcode; the same program at the default `-O1` builds in 0.11
+seconds, and the compiler's own note in `src/main.rs` says it runs the same.
+`--release --sanitize` was worse: the sanitised runtime cannot be
+`--gc-sections`'d, so every such build re-optimised the whole runtime, 42
+seconds a program even for hello world. That one combination was ten of the
+thirty minutes.
+
+**Nothing was shared between checks.** `test.sh`, `conformance.sh` and
+`rc-test.sh` each compiled the same programs again, and each ran node again
+for the same file, whose answer had not changed since the file was written.
+
+**Gates ran one after another, and inside most of them programs did too.**
+The scripts that were parallel were parallel with `jobs -r | wc -l` in a
+loop, which is a fork per poll.
+
+And one gate was not checking anything. `reproducible.sh` had put `emit`
+after `--release` since the day `--release` was introduced, six hundred
+commits earlier; the compiler read the word as a file name, and the script
+hashed "no such file" 4,200 times a run and called it reproducible.
+
+## The shape
+
+One Rust binary, `cargo gate`, a workspace member with the compiler's lints
+and two dependencies the compiler already carries. It is not the compiler's
+own test runner on purpose: a gate that tests the compiler with the thing
+under test can pass because of the bug it is looking for, and the old
+`testrunner.sh` said so in its header.
+
+**A check is a name in a group and a body that answers pass, fail or skip.**
+`groups/` holds one module per group and each returns its checks; `main.rs`
+lists the groups and says which profile runs which. The scheduler runs every
+check on a pool the width of the machine, longest first by what it took last
+time, so the tail of a run is short checks and nothing waits on a gate that
+happened to be listed earlier.
+
+**Everything is remembered by content.** Four kinds of thing, each under a
+key that is a hash of everything the answer depends on, so there is no
+invalidation because there is nothing to invalidate:
+
+- what node, bun or tsc said about a source file: keyed on the engine's path
+  and version, the file and every file it reaches, its stdin and arguments;
+- the binary the compiler produced: keyed on the compiler's bytes, the
+  toolchain, the source closure and the flags;
+- what that binary printed: keyed on the bytes of the binary and its input,
+  which is what makes a compiler change that leaves a program's binary
+  identical leave its result known without running it. The `reproducible`
+  group is what makes this key mean anything;
+- an object of the runtime for the C tests: keyed on the source, the flags
+  and every header.
+
+Entries are swept by age. `just cache` shows what is held.
+
+**Two profiles, one difference.** `check` builds programs at `-O1` and
+`ready` at `--release`; both run every group, and `ready` adds the
+container gate. `--sanitize` and `--tsan` builds are `-O1` under both,
+because the sanitised LTO link finds nothing the `-O1` build does not and
+costs a hundred times more.
+
+**One run of a program at a time, whichever build.** The fixtures write
+files beside themselves and in the working directory, and two builds of one
+fixture running together found each other's directory half made. Different
+programs still run together.
+
+**Node is asked twice before it is believed.** Node under load now and then
+loses a worker's last line; a comparison that fails asks node again past the
+cache, and if node's second answer differs from its first the check is
+decided on the second and the cache corrected.
+
+**The machine is shared.** A slot per core, held with a file lock while a
+check runs, and the slots are shared by every gate on the box: two runs in
+two worktrees each get half the cores rather than each taking all of them.
+`TSLLVM_GATE_SLOTS=0` turns it off.
+
+## What a fixture may say
+
+A `// name: value` line anywhere in the file. The names are a closed set
+and a hyphenated name that is not one of them fails the file, so a
+misspelling cannot become prose that holds the file to nothing.
+
+    stdin: one\ntwo\n          what to feed a program that reads its input
+    exits: 3                   the status it exits with on purpose
+    engines-only: <why>        this compiler declines it; node runs it
+    not-in-conformance: <why>  no engine can be compared against
+    engine-lacks: node X       node has not shipped X; not compared
+    tsc-diverges: TS2345       tsc reports this; the code must still fire
+    tsllvm-refuses: <message>  declined, and the message is pinned
+    tsc-rejects: TS2322        tsc refuses it and this compiler must too
+    output-diverges            exit status compared, output only non-empty
+    irreconcilable             a divergent program no flag reconciles
+
+## The groups
+
+    abi           the runtime's C surface against the table the emitter declares from
+    clippy        cargo clippy, every lint denied, the runner included
+    tsc           every example clean under tsc --strict
+    conformance   every program's output and exit status are node's
+    types         each type-system construct against tsc, and what is still refused
+    rc            every program agrees with itself under --rc-check
+    leaks         live bytes at exit are flat in the turn count
+    ir            the IR through the LLVM verifier at -O0, -O2 and -O3
+    reproducible  the same source compiled twice is the same module and binary
+    testrunner    node:test and tsllvm test, against node running the same files
+    runtime       the C tests for the runtime's memory operations
+    sanitize      every example under the address and UB sanitisers
+    tsan          every threaded example under the thread sanitiser
+    tui           golden escape streams, grapheme widths, every TERM
+    verify        every benchmark byte-identical to node
+    pg            what postgres refuses about a program, decided while compiling
+    gfx           the pixel-free half of the graphics gate
+    values        value-style code allocates nothing
+    napi          a Node-API addon linked while compiling, byte-identical to node
+    linux         the runtime compiled and run on linux in a container (ready only)
+
+`conformance` now compares the exit status as well as the output, which the
+scripts did not; the contract in `CLAUDE.md` names both. The C tests get the
+runtime's unit list from `tsllvm runtime-plan` rather than from `sed` over
+`src/main.rs`.
+
+## What it measures now
+
+The same machine, the same 2,793 checks:
+
+    check, warm cache                    28s wall
+    check, after a compiler change       57s wall   (every binary rebuilt at -O1)
+    ready, after a compiler change       85s wall   (every binary rebuilt --release)
+    one group, warm                   0.1 to 5s
+
+The old gate on the same machine was 13 minutes. Two thirds of the remaining
+`ready` time is the `rc` group's 760 LTO links, which is the cost of the
+shipping configuration and not of the runner.
+
+## Benchmarks
+
+`just bench` measures every case in `benchmarks/bench.toml` against node,
+bun and the suite's reference where it has one. Two numbers per case: the
+milliseconds the program prints for its own inner loop, the least of N rounds
+interleaved across engines so a busy machine hurts every engine alike, and
+for the binaries this compiler built the instructions retired in user mode
+from `perf stat`. Instructions move by a tenth of a percent between runs
+where wall clock moves by ten, so a one percent change is a change in the
+code and not in the weather; they are what the regression signal keys on,
+which is what rustc-perf does and for the same reason. The `noise` column is
+how far the slowest round was above the fastest, and a wide one is a reading
+to take again.
+
+Every engine's last line is a checksum held to node's, so a case that got
+faster by doing less work is reported rather than believed.
+
+    just bench                       every measured suite
+    just bench suite dispatch        two suites
+    just bench fib                   every case whose name contains it
+    just bench --save main           keep this table under a name
+    just bench --against main        compare, and flag what moved past 1%
+    just bench --with /path/tsllvm   a second compiler in the same rounds
+    just bench --fail                exit 1 on a regression, for a script
+
+Baselines live under the cache as `bench/<name>.json`; `last` is written on
+every run.
+
+## Found on the way
+
+Three bugs the old gate could not see, found by running everything at once:
+
+- The console's line buffer in `runtime/sys.c` was one static for the
+  process. A worker's `console.log` and the main thread's shared it, and the
+  main thread's line was written twice, the second time from the worker's
+  flush. It is thread-local now, and the standard streams take a lock around
+  a write, which `tsan` had not reported because the two accesses were
+  never close enough in its history.
+- The compiler hashed the absolute path of every runtime source into the
+  archive key, so a cache under `TSLLVM_CACHE_DIR` never matched the default
+  one and rebuilt the runtime; the key is the relative path now.
+- `reproducible.sh`, above.

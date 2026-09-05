@@ -146,8 +146,8 @@ so the shape a versioned bounds check needs is there.
 - **Allocation.** Blocks are eight bytes apart, an object is its header plus
   its fields with nothing rounded away, and under `--rc-check` every block
   carries the size and the line that asked for it, so a free by the wrong
-  measure is reported at the mistake. `rc-test.sh` runs every program that way.
-- **The class surface.** Everything in `examples/conformance/class_surface.ts`,
+  measure is reported at the mistake. `just rc` runs every program that way.
+- **The class surface.** Everything in `tests/conformance/class_surface.ts`,
   and now `generic_classes.ts` and `function_values.ts` beside it.
 
 ## What `= any` on a constrained parameter means
@@ -200,7 +200,7 @@ and the web types. None of those is `any` and none of them needs boxing, which
 is what the option to bound `any` at run time was reserved for. It stays
 unbuilt and unneeded here.
 
-`examples/types/g_default_any_constrained.ts` pins it.
+`tests/types/g_default_any_constrained.ts` pins it.
 
 ## Traps
 
@@ -229,6 +229,6 @@ number: `alloc` is 79 ms under `--release` and 344 without, and the difference
 is entirely `ts_obj_release` not inlining. `uptime` first; above a load average
 of three the machine is what is being measured.
 
-**The `tsc` half of `conformance.sh` is only real if `@types/node` resolves.**
+**The `tsc` half of `just conformance` is only real if `@types/node` resolves.**
 Without it tsc stops at `TS2688`, says nothing, and that counts as a pass.
 `bun install` first.

@@ -748,7 +748,7 @@ impl<'a> Builder<'a> {
                             // of. The object never exists at run time: only
                             // the field is read, so what is emitted is the
                             // same allocation `new Array<T>(n)` is, and the
-                            // payload arrives zeroed. `examples/divergent/
+                            // payload arrives zeroed. `tests/divergent/
                             // array_holes.ts` records what that means for a
                             // slot nothing wrote.
                             if let Some(Ty::Shape(i)) = self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner) {

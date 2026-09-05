@@ -68,7 +68,7 @@ function schedule(): void {
 // It is the mistake this file made first, and it hides: a test whose
 // assertions all run before its first `await` still passes, so every fixture
 // here agreed with node while an assertion after an `await` was invisible.
-// `examples/testrunner/awaited.test.ts` is the one that fails without this.
+// `tests/testrunner/awaited.test.ts` is the one that fails without this.
 
 // ------------------------------------------------------------ the surface
 //
@@ -87,7 +87,7 @@ function schedule(): void {
 /// `await` in the implementation had a `void` to wait for, and the promise was
 /// dropped on the floor. A test whose assertions all ran before its first
 /// `await` still passed, so nothing here noticed until
-/// `examples/testrunner/awaited.test.ts` asked one to fail after one.
+/// `tests/testrunner/awaited.test.ts` asked one to fail after one.
 export function test(name: string, fn?: (t: TestContext) => Promise<void>): void;
 export function test(name: string, fn?: (t: TestContext) => void): void;
 export function test(name: string, fn?: (t: TestContext) => void | Promise<void>): void {

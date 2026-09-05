@@ -1252,7 +1252,7 @@ static TsString *json_string_escaped(JsonR *r, const char *from, const char *quo
 // mapping is direct and the first name in a slot keeps it: a name that
 // collides is read as an ordinary view, which costs that name what it always
 // cost. Nothing is ever replaced, so what this holds is bounded by the table
-// and is a constant rather than a leak — which is the thing `examples/leaks/`
+// and is a constant rather than a leak — which is the thing `tests/leaks/`
 // measures and would otherwise report.
 #define TSI_KEY_SLOTS 1024
 #define TSI_KEY_MAX 48

@@ -78,7 +78,7 @@ async function main(): Promise<void> {
 
   // `Promise.allSettled` waits for every input and reports each outcome as an
   // object rather than throwing on the first rejection. Its result type is the
-  // discriminated union `examples/conformance/discriminated_unions.ts` covers,
+  // discriminated union `tests/conformance/discriminated_unions.ts` covers,
   // and the loop that builds those objects is emitted by the compiler because
   // this shape is generic: `value` is whatever was passed at the call, and its
   // representation is decided per call site, so C would have nothing to write

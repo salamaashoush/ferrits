@@ -4,7 +4,7 @@
 // and every shape below is one way that happens. Each has to keep its count.
 //
 // A borrow that outlived its element reads a block the allocator has taken
-// back, so `--rc-check` is the other half of this file: `rc-test.sh` compiles
+// back, so `--rc-check` is the other half of this file: `just rc` compiles
 // it with the poison on and a wrong answer here is an abort rather than a
 // plausible number.
 

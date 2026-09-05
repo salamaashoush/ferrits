@@ -8,8 +8,8 @@
 // unfinished top-level await, prints nothing and exits 13, which is what
 // `deadlocked_group.reference.ts` does and what this has to match.
 //
-// bun hangs on the reference, which is why `test.sh` checks these against node
-// alone and `conformance.sh` does not run them.
+// bun hangs on the reference, which is why `just conformance` checks these against node
+// alone and `just conformance` does not run them.
 
 function never(): Promise<number> {
   return new Promise<number>(() => {});

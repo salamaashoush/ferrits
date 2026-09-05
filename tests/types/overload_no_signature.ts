@@ -7,7 +7,7 @@
 // declaration order the way `tsc` checks one, and `tsc` calls the same call
 // TS2554.
 //
-// `examples/conformance/function_values.ts` is the other half: the calls each
+// `tests/conformance/function_values.ts` is the other half: the calls each
 // signature does take, running byte for byte as node and bun run them.
 
 interface MakeBody {

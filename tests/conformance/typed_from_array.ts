@@ -9,7 +9,7 @@
 //
 // What made it invisible is that it only happens when the source is a `number`
 // array the compiler chose the integer representation for.
-// `examples/conformance/typed_statics.ts` passes the same literal straight to
+// `tests/conformance/typed_statics.ts` passes the same literal straight to
 // `set`, where it never becomes a payload of its own, so it was right all
 // along and this was not.
 //

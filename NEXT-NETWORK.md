@@ -361,13 +361,12 @@ Do not re-derive these. They are in `runtime/vendor/NOTICE`, `ROADMAP.md`'s
 
 ```
 just ready                      # everything below, and what a commit needs
-./test.sh                       # differential against node, both repr modes
-./conformance.sh                # every example vs node, bun and tsc --strict
-./rc-test.sh                    # every program twice, once with --rc-check
+just conformance                # every program vs node, every example vs tsc --strict
+just rc                         # every program twice, once with --rc-check
 just sanitize                   # ASan and UBSan over every example
-./runtime/tests/run.sh          # the C tests
+just runtime                    # the C tests
 ./runtime/tests/linux/run.sh    # the same runtime in a container
-./benchmarks/verify.sh          # every benchmark byte-identical to node
+just verify          # every benchmark byte-identical to node
 RUNS=7 ./benchmarks/run.sh      # the timing table, on a quiet machine
 ./benchmarks/server/run.sh      # requests a second, against node and bun
 ./benchmarks/http2/run.sh       # the same one protocol version up
@@ -383,10 +382,10 @@ machine rather than a regression, and what holds between runs is the shape: bun
 leads at depth 1 and tsllvm leads once anything is multiplexed. Every new surface carries the
 three cases the repo asks of one:
 
-- one under `examples/conformance/` where all three engines can run it,
-- one under `examples/extensions/` with a `.reference.ts` where they cannot, or
+- one under `tests/conformance/` where all three engines can run it,
+- one under `tests/extensions/` with a `.reference.ts` where they cannot, or
   where bun and node disagree and node is the contract,
-- one under `examples/leaks/` if it allocates, with `live=` identical at two
+- one under `tests/leaks/` if it allocates, with `live=` identical at two
   turn counts.
 
 Judge a run by its exit code. A piped `grep` hides a failure behind grep's.
@@ -424,12 +423,12 @@ this work will hit first.
   honour it: module, method, global and static.
 - **`--rc-check` cannot see a leak.** It traps on a count that goes wrong, and a
   reference never released is not one. `--stats` at two sizes is what finds
-  those, which is what `examples/leaks/` is for.
+  those, which is what `tests/leaks/` is for.
 - **Microtasks drain before pool completions in `pump_once`.** That order is
   node's and is load-bearing.
 - **The C test scripts read the unit lists, the include list and the vendored
   defines from `src/main.rs`.** A new vendored tree means all three agree.
-- **`conformance.sh` compiles `.reference.ts` files too.** One that uses a
+- **`just conformance` compiles `.reference.ts` files too.** One that uses a
   narrowing this compiler rejects needs an `// engines-only:` marker, and one
   where bun disagrees with node needs `// bun-diverges:` with the reason.
 - **Read the answer, not the documentation.** Node's own docs do not say what

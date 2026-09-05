@@ -1,7 +1,7 @@
 // What a union with no layout in common, a record, and a compiled pattern still
 // hold once they are out of scope.
 //
-//   ./target/release/tsllvm --stats examples/leaks/sums_and_patterns.ts -o /tmp/t
+//   ./target/release/tsllvm --stats tests/leaks/sums_and_patterns.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `live=` has to be the same at both sizes.

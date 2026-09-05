@@ -1,6 +1,6 @@
 // What a rejection and a `Promise.all` still hold once they are over.
 //
-//   ./target/release/tsllvm --stats examples/leaks/rejection_and_all.ts -o /tmp/t
+//   ./target/release/tsllvm --stats tests/leaks/rejection_and_all.ts -o /tmp/t
 //   /tmp/t 1000 ; /tmp/t 2000
 //
 // `live=` has to be the same at both sizes. Four separate leaks lived here,

@@ -9,7 +9,7 @@
 //! than a timer with no delay: what the name is for is running after the poll
 //! and before the next batch of timers, and a timer would be ordered against
 //! every other timer in the program instead. `runtime/async.c` has the queue
-//! and `examples/conformance/immediates.ts` holds the ordering.
+//! and `tests/conformance/immediates.ts` holds the ordering.
 
 use super::*;
 

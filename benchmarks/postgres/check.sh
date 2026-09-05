@@ -2,11 +2,11 @@
 #
 # What this compiler refuses about a program's postgres, and what it accepts.
 #
-# A gate of its own for the reason `tsllvm:tui` has one. `types.sh` holds every
+# A gate of its own for the reason `tsllvm:tui` has one. `just types` holds every
 # probe to `tsc --strict` first, so a failure there is always this compiler's;
 # `tsc` cannot resolve `tsllvm:sql` at all, so a probe importing it would fail
 # that check for a reason that says nothing about the type system. And
-# `conformance.sh` runs a program against node and bun, neither of which has
+# `just conformance` runs a program against node and bun, neither of which has
 # this surface.
 #
 # Nothing here needs a server. Every refusal below is decided while compiling:
@@ -26,7 +26,7 @@ pass=0 fail=0
 # the file: without it a gap is a thing somebody remembers, and with it the
 # refusal is pinned to its message and both directions fail. A refusal that
 # stops firing is a line to delete rather than a silent pass.
-for f in examples/sql/refused/*.ts examples/sql/refused/*/main.ts; do
+for f in tests/sql/refused/*.ts tests/sql/refused/*/main.ts; do
   # The directory where one carries a `tsllvm.toml` of its own, which is the
   # only way to hold a configuration error to its message: a config applies to
   # every program at or below it, so a bad one needs a directory nobody else
@@ -56,7 +56,7 @@ done
 # The other direction, and the one that matters more: the example that uses
 # every member of this surface has to stay clean. A checker that refused
 # everything would pass the loop above.
-for f in examples/sql/*.ts examples/sql/schema/*.ts; do
+for f in tests/sql/*.ts tests/sql/schema/*.ts; do
   base=$(basename "$f" .ts)
   if ! out=$("$TSLLVM" check "$f" 2>&1); then
     echo "FAIL  $base: does not compile"

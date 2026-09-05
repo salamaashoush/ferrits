@@ -9,7 +9,7 @@
 //
 // `http2.reference.ts` beside this is the same program against node's own
 // `http2`, where a session is an `EventEmitter` and a request is a duplex
-// stream, and `test.sh` requires the two to print the same thing.
+// stream, and `just conformance` requires the two to print the same thing.
 import { readFileSync } from "node:fs";
 import { listen, createSecureContext } from "node:tls";
 import { serve, connect, getDefaultSettings } from "node:http2";

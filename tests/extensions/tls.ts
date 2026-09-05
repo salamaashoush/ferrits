@@ -9,7 +9,7 @@
 // `tls.connect` answers the handshake rather than a socket that has not
 // negotiated, for the reason `net/promises` answers a connected socket.
 // `tls.reference.ts` beside this is the same program written against node's own
-// event-shaped `tls`, and `test.sh` requires the two to print the same thing.
+// event-shaped `tls`, and `just conformance` requires the two to print the same thing.
 
 const CERT = `-----BEGIN CERTIFICATE-----
 MIIDJzCCAg+gAwIBAgIUZ02/OJKpt0f+GX5IzlsIFyG//cswDQYJKoZIhvcNAQEL

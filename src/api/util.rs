@@ -40,7 +40,7 @@ members! {
         opt2 styleText(Unknown, Str, Opts) -> Str =
             Lower::Custom(crate::build::lower::console::style_text);
         // A string here cannot hold a lone surrogate at all, which
-        // `examples/divergent/surrogates.ts` records, so this is the identity
+        // `tests/divergent/surrogates.ts` records, so this is the identity
         // and says so rather than pretending to repair something.
         fn toUSVString(Str) -> Str = Lower::Rt("ts_str_to_well_formed", &[At(0)]);
 

@@ -282,10 +282,10 @@ Ordering is the fix, not caching. The literal path now goes after the `.js` to
 stay in front, because `./m.js` meaning the `./m.ts` it was compiled from is
 what `moduleResolution: nodenext` does and what every published package is
 written against. After the change all three styles cost one probe,
-`examples/modules/basic` went from 18 candidate paths to 2, and clap-ts is
+`tests/modules/basic` went from 18 candidate paths to 2, and clap-ts is
 unchanged at 14 because it writes `.js` throughout and was already optimal.
 
-This is committed as `2c3094d`. `test.sh` and `conformance.sh` are green either
+This is committed as `2c3094d`. `just conformance` are green either
 way, which is the point: the old order was not protecting anything.
 
 **A trap for whoever changes this next.** The only behaviour that moved is that
@@ -353,7 +353,7 @@ import blocks more programs.**
 
 Dependency-first, depth first, in the order the specifiers are written. This
 matches node and is observable through a top-level side effect;
-`examples/modules/reexport` is the test. Nothing here needs changing, and the
+`tests/modules/reexport` is the test. Nothing here needs changing, and the
 0.2 ms the sort costs on 1,025 files says nothing here needs optimising either.
 
 ### Incrementality and caching
@@ -982,7 +982,7 @@ the set of strings it folded to, which is what the lowering switches on. A
 One ordering rule has to be decided rather than inherited. A statically
 imported module runs its body before the importer's; a dynamically imported one
 runs its body at the first `import()` that reaches it, and node's order is
-observable through a top-level side effect the way `examples/modules/reexport`
+observable through a top-level side effect the way `tests/modules/reexport`
 already tests. Folding every member into the static graph would run all of them
 at startup, which diverges. The answer that keeps node's order is a
 once-flag per module: a folded member that no static import reaches gets its
@@ -1020,7 +1020,7 @@ resolved at compile time so `m.parse(s)` is the direct call. `require("./m")`
 and `await import("./m")` with a literal. `import.meta.url`, `.filename` and
 `.dirname`. `.wasm` imports. Dependency-first evaluation, depth first in
 specifier order, which is observable through a top-level side effect and is
-what `examples/modules/reexport` pins.
+what `tests/modules/reexport` pins.
 
 **Does not work now.** Each of these was run against node 26.8.1 and node
 produced an answer:
@@ -1081,7 +1081,7 @@ whose module had never been loaded, and fixing that left the builder doing the
 same; an arm that is dead for one of the three and alive for another is a
 miscompile rather than an error.
 
-`examples/modules/runtime` is the fixture. Four implementations, one of which
+`tests/modules/runtime` is the fixture. Four implementations, one of which
 imports `bun:sqlite`, and two files loaded out of five.
 
 ### A program that reads its user's config
@@ -1234,12 +1234,12 @@ accident through the resolver.
 - `TSLLVM_PHASES=1 tsllvm check <entry>` for the split and the candidate-path
   count. The probe count is the one that catches a resolution regression,
   because it is exact and does not need a quiet machine.
-- The five programs in sections 4 and 7 belong in `examples/modules/` as
+- The five programs in sections 4 and 7 belong in `tests/modules/` as
   fixtures the moment step 1 lands: the `.js` with a `.d.ts`, the package with
   `main` and `types`, the `exports` subpath pattern, the ordered `exports`
   conditions and the `.json` import. They are the reason the work is happening
   and no gate would notice any of them breaking again. The conditions one
-  belongs in `conformance.sh` rather than `test.sh`, because what is wrong with
+  belongs in `just conformance` rather than `just conformance`, because what is wrong with
   it is that it answers, and only a comparison against node catches that.
 - `just ready`, which is green here except for `just linux`. That one has been
   red since `aa7f983`: `runtime/tests/linux/run.sh` compiles the runtime with
@@ -1265,6 +1265,6 @@ Three commits of code, all measured above, and the rest documentation.
   repository was ever large enough to find it.** The four sizes from 257 to
   1,025 files now build and print what node prints.
 
-`test.sh`, `conformance.sh`, `reproducible.sh`, `rc-test.sh`,
-`runtime/tests/run.sh`, `benchmarks/verify.sh`, `abi-check` and `just sanitize`
+`just conformance`, `just conformance`, `just reproducible`, `just rc`,
+`just runtime`, `just verify`, `abi-check` and `just sanitize`
 are green.

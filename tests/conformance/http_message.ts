@@ -11,7 +11,7 @@
 // capitalisation. A client joins repeats before a server ever sees two, and a
 // socket's chunk is `string | Buffer` to `@types/node` and bytes here, which is
 // the one annotation that cannot be written to satisfy both.
-// `examples/extensions/http_wire.ts` is that half, against node.
+// `tests/extensions/http_wire.ts` is that half, against node.
 import http from "node:http";
 
 const enc = new TextEncoder();
@@ -22,7 +22,7 @@ const server = http.createServer((req, res) => {
   console.log("complete in handler", req.complete);
   // The length rather than the type: what media type a string body carries is
   // `fetch`'s decision and bun makes a different one, which
-  // `examples/extensions/fetch_wire.ts` already pins against node.
+  // `tests/extensions/fetch_wire.ts` already pins against node.
   console.log("content-length", JSON.stringify(req.headers["content-length"]));
 
   // Told what to send, and asked back about it. Nothing has gone out yet.

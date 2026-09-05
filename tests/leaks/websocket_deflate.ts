@@ -1,6 +1,6 @@
 // A compressed conversation, a whole connection a turn.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/websocket_deflate.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/websocket_deflate.ts -o /tmp/t
 //   /tmp/t 40 && /tmp/t 80
 //
 // `live=` on the last line has to be the same at both sizes.

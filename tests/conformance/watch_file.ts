@@ -103,7 +103,7 @@ await change();
 console.log("one off", heard.slice(2).join(" "));
 
 // The handle answers itself from both, which is what lets them chain. `stop`
-// is exercised in `examples/leaks/watch_file.ts` rather than here: node has it
+// is exercised in `tests/leaks/watch_file.ts` rather than here: node has it
 // at run time and node's own types do not declare it, so calling it in a file
 // this suite runs `tsc --strict` over would be an error tsc is right about.
 console.log("chains ", w.unref().ref() === w);

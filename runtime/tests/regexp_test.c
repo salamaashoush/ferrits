@@ -5,7 +5,7 @@
 // `new RegExp("a+")` and `/a+/` are the same question, and two engines under
 // one program is a divergence waiting to be found.
 //
-// Every case below is also in `examples/regex.ts`, which `conformance.sh` runs
+// Every case below is also in `examples/regex.ts`, which `just conformance` runs
 // against node. So a disagreement fails here, and a disagreement with node
 // fails there, and neither engine can drift on its own.
 

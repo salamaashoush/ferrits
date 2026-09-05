@@ -11,8 +11,8 @@ compile error.
 
 ## Non-negotiable, in priority order
 
-1. `./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh`,
-   `./runtime/tests/run.sh` and `./rc-test.sh` stay green. There is no longer a
+1. `just conformance`, `just conformance`, `just verify`,
+   `just runtime` and `just rc` stay green. There is no longer a
    second path to check against, so the references are bun, node and
    `tsc --strict`, which are stronger ones. A program that behaves differently
    under `--rc-check` than without it is a bug in the counting, never in the
@@ -23,7 +23,7 @@ compile error.
 3. Build every counting change against `--rc-check`, which poisons a block
    before it returns to the free list and traps on a count that has gone wrong.
    It found four of the five bugs in the last round at the point of the mistake
-   rather than as a plausible wrong answer several seconds later. `rc-test.sh`
+   rather than as a plausible wrong answer several seconds later. `just rc`
    runs every program both ways.
 4. Measure. `benchmarks/memory.sh` reports peak RSS against bun and node, and
    `--stats` reports bytes allocated and bytes still live at exit. A memory
@@ -112,8 +112,8 @@ polymorphic class in a nullable slot, and `--rc-check` does not catch it either:
 no count was ever wrong, so there was nothing for the poison to find. The
 release itself jumped to nothing.
 
-The references are now 35 programs under `conformance.sh` against bun, node and
-`tsc --strict`, and 55 under `rc-test.sh` both ways. `node` runs them with
+The references are now 35 programs under `just conformance` against bun, node and
+`tsc --strict`, and 55 under `just rc` both ways. `node` runs them with
 `--experimental-transform-types` rather than strip-only, because an enum needs
 code generated for it and strip-only refuses the file.
 
@@ -159,7 +159,7 @@ argued:
   table has to say so. `ts_array_sort` calls the comparator through `qsort` and
   was marked `nounwind`, so a `try` around a `sort` got no landing pad and the
   throw walked out of the process. `setjmp` did not care what the table said,
-  which is why this only surfaced here. `examples/conformance/unwinding.ts`
+  which is why this only surfaced here. `tests/conformance/unwinding.ts`
   pins it.
 - **`nounwind` has to be accurate across the call graph, and the runtime is
   part of that graph.** C has no exceptions, so clang marks every function in
@@ -208,7 +208,7 @@ Resuming takes a value back out of its frame slot and empties it, rather than
 copying it. A container store does not release what was there yet, which is
 section 2's work, so a loop that parks every turn would otherwise strand the
 previous turn's value in the slot it reuses: 128 bytes an iteration, without
-bound. `examples/leaks/await_in_loop.ts` is that shape, and the number it has
+bound. `tests/leaks/await_in_loop.ts` is that shape, and the number it has
 to hold is the same for two thousand turns as for four thousand.
 
 ## 2. Make the counting cheap
@@ -253,10 +253,10 @@ and only the layouts know that. A slot the runtime hands back is left alone:
 `ts_map_insert` releases what it replaces itself, and `ts_array_push_slot`
 hands back a slot that was never anything, which is the distinction between the
 two that had to be made rather than assumed.
-`examples/leaks/container_overwrite.ts` measures all four kinds of slot.
+`tests/leaks/container_overwrite.ts` measures all four kinds of slot.
 
 Two older mistakes were cancelling this one out, and closing it is what made
-them visible. Both are in `examples/conformance/captured_cells.ts`:
+them visible. Both are in `tests/conformance/captured_cells.ts`:
 
 - **Returning a captured variable gave away a reference nobody gave up.** A
   read through a cell borrows, so the caller released a value the cell still
@@ -309,7 +309,7 @@ machinery at all.
 ## 4. Nothing checks one lowering against another any more
 
 `mir-test.sh` compared the two paths, and with one path left it is gone.
-`rc-test.sh` replaces it with a weaker axis: every program with and without
+`just rc` replaces it with a weaker axis: every program with and without
 `--rc-check`.
 
 That is a real loss of coverage, and three miscompiles found in the last round

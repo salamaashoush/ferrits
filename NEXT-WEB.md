@@ -108,7 +108,7 @@ is false and there is no wrapper object here to be the true case.
 
 **Four narrowings that were refused.** A user type predicate (`v is T`), an
 assertion function (`asserts v is T`), `"a" in x` over a discriminated union,
-and a `switch` on a discriminant. `examples/conformance/narrowing.ts` runs all
+and a `switch` on a discriminant. `tests/conformance/narrowing.ts` runs all
 four against node, bun and `tsc --strict`. A predicate travels on the signature
 for a `function`, on the binding for a closure and on the class table for a
 method, and carries which parameter it is about as a position rather than a
@@ -148,7 +148,7 @@ back a cycle with no answer: `socket.on("data", c => socket.write(c))` is a
 reference from the object to itself, and what handles it for the four builtin
 emitters is the terminal state. That is what the collector work above removed.
 A user class holding listeners in an array of closures is collected now, and
-`examples/leaks/closure_cycles.ts` and `examples/leaks/event_target.ts` hold
+`tests/leaks/closure_cycles.ts` and `tests/leaks/event_target.ts` hold
 `live=` flat over it.
 
 What is left is the typing half, which that file describes: an open set of
@@ -232,7 +232,7 @@ New, and each cost an afternoon to find:
   prevented, and `new CustomEvent(t).detail` is `null`.
 - **node's gzip of "hello hello hello hello"** through
   `CompressionStream("gzip")`, twenty-eight bytes, is written out in
-  `examples/conformance/compression_streams.ts`. Its own compressed output is
+  `tests/conformance/compression_streams.ts`. Its own compressed output is
   never printed: zlib-ng and zlib agree on what a stream means and not on
   which valid encoding they write, so a byte count would compare the two
   libraries rather than the two programs.
@@ -242,7 +242,7 @@ New, and each cost an afternoon to find:
 - **Node's `WebSocket` defaults `binaryType` to `"blob"`**, read off
   `new WebSocket(url)` under node 26. bun's default is its own `"nodebuffer"`,
   which is the one thing the two engines disagree about in
-  `examples/extensions/websocket.ts`.
+  `tests/extensions/websocket.ts`.
 - **Node fills neither half of a socket's `ErrorEvent`**: `message` is `""` and
   `error` is a `TypeError` whose message is `""`. This matches `message` and
   puts what it knows on the `Error`, which is the object the `ws` spelling's
@@ -268,7 +268,7 @@ Added by this session:
   spellings, which the specification defines. One list with a shape per
   listener costs one predictable branch per listener at emit.
 - **A `bun-diverges:` marker on an `engines-only` file.** It cannot work:
-  `conformance.sh` makes the first engine that runs the baseline, so bun's own
+  `just conformance` makes the first engine that runs the baseline, so bun's own
   output becomes what node is compared against. A value the two engines
   disagree about cannot be printed by such a file at all.
 - **Matching node's empty `ErrorEvent.error`.** The `ws` spelling already hands
@@ -294,21 +294,20 @@ Added by this session:
 
 ```
 just ready                      # everything below, and what a commit needs
-./test.sh                       # differential against node, both repr modes
-./conformance.sh                # every example vs node, bun and tsc --strict
-./rc-test.sh                    # every program twice, once with --rc-check
+just conformance                # every program vs node, every example vs tsc --strict
+just rc                         # every program twice, once with --rc-check
 just sanitize                   # ASan and UBSan over every example
-./runtime/tests/run.sh          # the C tests
+just runtime                    # the C tests
 ./runtime/tests/linux/run.sh    # the same runtime in a container
-./benchmarks/verify.sh          # every benchmark byte-identical to node
+just verify          # every benchmark byte-identical to node
 ./benchmarks/server/run.sh      # requests a second, against node and bun
 ```
 
 **The bar.** `just ready` green, byte-identical to node on every example, and
 no benchmark row worse than it is at `b62f617`. Every new surface carries the
-three cases the repo asks of one: one under `examples/conformance/` where all
-three engines can run it, one under `examples/extensions/` with a
-`.reference.ts` where they cannot, and one under `examples/leaks/` if it
+three cases the repo asks of one: one under `tests/conformance/` where all
+three engines can run it, one under `tests/extensions/` with a
+`.reference.ts` where they cannot, and one under `tests/leaks/` if it
 allocates, with `live=` identical at two turn counts.
 
 Judge a run by its exit code. A piped `grep` hides a failure behind grep's.
@@ -320,7 +319,7 @@ applies, and so does every trap the previous version of this file listed: the
 server that must hold itself, `--rc-check` finding a reference nobody took, a
 fast path that skips a flag the slow one checked, `cargo build` being what
 repacks the runtime, a reference that cannot use a TypeScript parameter
-property, `conformance.sh` not running `tsc` over an extension's `.ts`, a
+property, `just conformance` not running `tsc` over an extension's `.ts`, a
 transcript across three sockets being a race, the benchmark client being the
 bottleneck, and reading the answer rather than the documentation.
 

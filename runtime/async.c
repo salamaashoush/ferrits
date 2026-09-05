@@ -1291,7 +1291,7 @@ int32_t ts_await_ready(TsPromise *p) {
   //
   // With both answered, yielding to an empty queue and being resumed by the
   // loop is the same program as carrying on, and carrying on is a third
-  // faster. `examples/conformance/await_ordering.ts` holds every line of this
+  // faster. `tests/conformance/await_ordering.ts` holds every line of this
   // paragraph, one section each.
   return lp->from_scheduler && !lp->ready_head && !lp->tick_head;
 }
@@ -1364,7 +1364,7 @@ uint64_t ts_await_value(TsPromise *p) {
 // forever. `Promise.race` over an empty array produces exactly that promise,
 // and so does an executor that never calls its resolve. Node calls this an
 // unfinished top-level await and exits 13 without a message, which is what
-// `examples/divergent/unsettled_await.ts` pins.
+// `tests/divergent/unsettled_await.ts` pins.
 // Defined with the timer heap below, and needed here: `await_settled` asks
 // whether anything can still settle what it is waiting for, and a cancelled
 // timer is not one of the things that can.
@@ -3373,7 +3373,7 @@ TsArray *ts_group_collect(TsGroup *g) {
   // Built with the *result* element operations, not the children's promise
   // ones: the array holds what each child answered with. Getting that wrong is
   // an array that releases its contents as promises, which is the mistake
-  // `Promise.all` made and `examples/leaks/rejection_and_all.ts` pins.
+  // `Promise.all` made and `tests/leaks/rejection_and_all.ts` pins.
   TsArray *out = ts_array_new(8, g->nkids, g->value_ops);
   for (int32_t i = 0; i < g->nkids; i++) {
     uint64_t v = ts_promise_take_value(g->kids[i]);

@@ -1,7 +1,7 @@
 // bun-diverges: bun's own inspector quotes a string with `"` where node uses
 // `'` and breaks an object across lines at a width node keeps on one. The
 // values are the same values; what differs is how the two engines print one,
-// which `examples/conformance/inspect.ts` already records. node is the
+// which `tests/conformance/inspect.ts` already records. node is the
 // contract.
 // `node:async_hooks`, of which `AsyncLocalStorage` is what a framework
 // actually uses: a value that follows a task across an `await`.

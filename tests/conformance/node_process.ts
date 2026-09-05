@@ -65,7 +65,7 @@ console.log(process.umask() === process.umask());
 
 // `exitCode` is `undefined` until something sets it, and setting it is what
 // the process exits with. This one sets it back to zero so the file still
-// passes; `examples/exit_status` is where a non-zero one is checked.
+// passes; `tests/exit_status` is where a non-zero one is checked.
 console.log(process.exitCode);
 process.exitCode = 3;
 console.log(process.exitCode);

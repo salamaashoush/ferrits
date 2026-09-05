@@ -1,10 +1,10 @@
 // Three ways an async generator stops being owned, run in a loop so that a
 // reference left behind shows up as a `live=` that grows with the turn count.
 //
-//   ./target/release/tsllvm --stats examples/leaks/async_generators.ts -o /tmp/t
+//   ./target/release/tsllvm --stats tests/leaks/async_generators.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
-// `test.sh` runs this at both sizes and fails when the two disagree. Every one
+// `just conformance` runs this at both sizes and fails when the two disagree. Every one
 // of these answers correctly whether or not it leaks, which is the point: what
 // is wrong with them is only visible in the allocator's numbers.
 //

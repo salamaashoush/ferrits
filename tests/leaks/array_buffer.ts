@@ -1,6 +1,6 @@
 // A buffer and its views, allocated and dropped every turn.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/array_buffer.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/array_buffer.ts -o /tmp/t
 //   /tmp/t 20000 && /tmp/t 40000
 //
 // `live=` on the last line has to be the same at both sizes. What this catches

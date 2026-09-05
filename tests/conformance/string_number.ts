@@ -48,7 +48,7 @@ console.log(String.fromCodePoint(72, 0x1F600, 0x263A));
 // The values a loop over ordinary text never reaches.
 // Every code point here is one this representation holds whole. Slicing into
 // an astral pair is the one place UTF-8 and UTF-16 cannot agree, and
-// `examples/divergent/surrogates.ts` is where that is written down.
+// `tests/divergent/surrogates.ts` is where that is written down.
 const many = ["", "a", "é", "中文", "abécd", "日本語テキスト"];
 for (const t of many) {
   console.log(t.length + "|" + t.toUpperCase() + "|" + t.slice(1) + "|" + t.charCodeAt(0));

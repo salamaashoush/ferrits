@@ -1,6 +1,6 @@
 // A file read and written as a stream, at two sizes.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/file_streams.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/file_streams.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes. A `Readable` owns

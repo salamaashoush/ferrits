@@ -557,7 +557,7 @@ static const char *hc_framing_error(const HcReq *r) {
 // out of its documentation: `host` and `connection` first, then whatever the
 // program wrote, then the five `fetch` adds, then `content-length` last. A
 // server that echoes what it was sent is what makes that observable, which is
-// what `examples/extensions/fetch.ts` does.
+// what `tests/extensions/fetch.ts` does.
 static void hc_render(HcReq *r, const char *path, size_t path_len,
                       const char *query, size_t query_len) {
   TsArray *a = r->outbuf;

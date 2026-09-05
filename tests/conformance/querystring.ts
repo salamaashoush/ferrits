@@ -1,7 +1,7 @@
 // bun-diverges: bun's own inspector quotes a string with `"` where node uses
 // `'`, keeps a trailing comma, and breaks an object across lines at a width
 // node keeps on one. Every value here is the same value; what differs is how
-// the two engines print one, which `examples/conformance/inspect.ts` already
+// the two engines print one, which `tests/conformance/inspect.ts` already
 // records. node is the contract.
 // `node:querystring`, which is node's own and not the URL standard's.
 //

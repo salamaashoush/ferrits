@@ -1,5 +1,5 @@
 // The eight settings read one at a time, which is the half
-// `examples/extensions/http2.ts` does not do: it prints the object, and this
+// `tests/extensions/http2.ts` does not do: it prints the object, and this
 // reads every field out of it. A wrong offset in the interned shape shows here
 // and nowhere else, the enumeration order being right either way.
 //

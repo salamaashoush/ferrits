@@ -23,7 +23,7 @@ absence of a line. Reducing `undeclared` is the working loop this project runs
 on, and `declared` is where a member goes on the way to `built`.
 
 One thing no probe here can see: a member this compiler accepts and implements
-wrongly. That is `./test.sh` and `./conformance.sh`, and it is why every member
+wrongly. That is `just conformance`, and it is why every member
 built for the first time needs an example beside it.
 """
 

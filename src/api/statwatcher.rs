@@ -22,7 +22,7 @@ members! {
         // no file this project runs `tsc --strict` over calls it: the surface
         // may exceed node's, and an example that used this one would be
         // reporting tsc's disagreement rather than node's.
-        // `examples/leaks/watch_file.ts` is where it is exercised.
+        // `tests/leaks/watch_file.ts` is where it is exercised.
         fn stop() -> Void = Lower::Rt("ts_statwatcher_stop", &[Recv]);
         // A timer that is not referenced still fires if the loop is up for
         // another reason; what it does not do is keep the loop up by itself,

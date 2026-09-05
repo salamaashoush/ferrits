@@ -1,7 +1,7 @@
 // Contexts and channels made and let go of again, which is what a server does
 // per request.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/async_hooks.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/async_hooks.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.

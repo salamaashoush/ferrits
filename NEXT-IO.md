@@ -24,12 +24,12 @@ whatever else pays.
 
 1. `just ready` green, and every new construct gets an example that runs under
    bun, node and `tsc --strict --noUncheckedIndexedAccess`. Byte-identical
-   stdout **and stderr**: `conformance.sh` compares both, which is how a bun
+   stdout **and stderr**: `just conformance` compares both, which is how a bun
    warning on a negative `setTimeout` delay failed a passing example.
 2. An unsupported construct is a compile error naming it. Half a `Uint8Array`
    that silently answers wrongly is worse than one that refuses.
 3. Every counted type stays counted. `--rc-check` both ways, and a case in
-   `examples/leaks/` whose `live=` is flat at two sizes.
+   `tests/leaks/` whose `live=` is flat at two sizes.
 4. A claim about speed comes with the measurement that made it. The timer heap
    is the shape: 1266 ms to 1 ms on twenty thousand creations, against node's 7
    and bun's 2, with `benchmarks/micro/timers.ts` holding it there.
@@ -73,7 +73,7 @@ real sense.
 
 Untested code is worth less than slow code, so this comes before every
 optimisation below. On a Linux box: build, run `runtime/probes/readiness.sh`,
-run `runtime/tests/run.sh`, then `just ready`. The probe is the one that
+run `just runtime`, then `just ready`. The probe is the one that
 matters, because it asks the platform rather than the wrapper.
 
 **Done**, through `just linux`, which builds a Debian image and runs the probe,
@@ -200,7 +200,7 @@ files.
 A `FileHandle` owns its descriptor. `close` gives it back and the drop closes
 it too, so a program that forgets to close one does not leak a descriptor per
 call, which is the failure that takes a process down rather than growing it.
-`examples/leaks/fs_promises.ts` opens one per turn and never closes it.
+`tests/leaks/fs_promises.ts` opens one per turn and never closes it.
 
 What is left is declared `Todo`, so a program reaching one is told which member
 is missing, by name. `glob` and `watch` answer async iterators over objects the
@@ -225,7 +225,7 @@ The form differs per call as well: two paths for `copyfile` and `rename`, no
 path at all for a failed read through a `FileHandle`, and errors of node's own
 rather than the syscall's for `rm` and `cp` on a directory and for any
 operation on a closed handle, which answers "file closed".
-`examples/conformance/fs_promises.ts` checks every one of them.
+`tests/conformance/fs_promises.ts` checks every one of them.
 
 **Which node is the reference is now pinned**, in `mise.toml`, because the
 answer moved: node 26 names the path in a failed `read` and node 22 does not,
@@ -234,7 +234,7 @@ resolve that pin themselves rather than trusting the shell's PATH, since a
 machine's own default is exactly the kind of difference that gets blamed on
 the compiler. 26 is also the first node that cannot run an `enum` at all: it
 strips types rather than transforming them, and the flag that generated an
-enum's code was removed. `conformance.sh` says so on the one file it affects
+enum's code was removed. `just conformance` says so on the one file it affects
 rather than dropping node from the comparison, which is what it did when the
 flag first disappeared: it reported "all identical" about bun alone.
 
@@ -269,7 +269,7 @@ Three more turned up beside it, in surfaces this work only passed through:
 
 And one that was not in `fs` at all but was found by the same probe: `await`
 did not yield when the promise had already settled, so the ordering of a task
-against its caller was wrong. `examples/conformance/await_ordering.ts` is the
+against its caller was wrong. `tests/conformance/await_ordering.ts` is the
 file that would have caught it, and `src/coro.rs` says what replaced it.
 
 ### Bytes that are not UTF-8
@@ -317,7 +317,7 @@ The four platform answers, each where it ended up:
   A read reports the end of the stream only when `recv` itself answers zero;
   `TS_EV_EOF` never settles anything, it only prompts another `recv`.
 - **`SO_ERROR` on a connecting socket**, and the wake is `TS_EV_WRITE`,
-  `TS_EV_ERROR` or `TS_EV_EOF`. `examples/extensions/echo.ts` ends with a
+  `TS_EV_ERROR` or `TS_EV_EOF`. `tests/extensions/echo.ts` ends with a
   refused connection and is one of the programs `just linux` runs in the
   container, which is what proves the epoll half: kqueue calls the socket
   writable with `EV_EOF` and epoll reports `EPOLLERR` alone.
@@ -382,18 +382,18 @@ The error text is node's, and node's is not one shape: `connect ECONNREFUSED
 127.0.0.1:1` carries the code alone, `listen EADDRINUSE: address already in use
 127.0.0.1:8080` carries libuv's words as well, and a failed read carries
 neither an address nor a port. All three were read off node 26 rather than
-guessed, and `examples/extensions/echo.ts` prints one of them.
+guessed, and `tests/extensions/echo.ts` prints one of them.
 
 ### What it cost elsewhere
 
 Two gates had to grow, and one bug came out of the leak case.
 
-`examples/extensions/echo.reference.ts` is the mirror image of what
+`tests/extensions/echo.reference.ts` is the mirror image of what
 `not-in-conformance` was for: a program the engines run and this compiler
 declines, because the construct it stands in for is a syscall rather than
 something a library can do by hand. `// engines-only:` marks one. The engines
-are held against each other, `tsc` still checks it, and `test.sh` compares the
-extension beside it against whichever engine can run it. `rc-test.sh` and `just
+are held against each other, `tsc` still checks it, and `just conformance` compares the
+extension beside it against whichever engine can run it. `just rc` and `just
 sanitize` skip those files for the same reason.
 
 And **a discarded call result was never released**. `b.fill(0);` as a statement
@@ -401,7 +401,7 @@ leaked the array it answers, once per call, and `b.slice(0, 2);` leaked the one
 it built. A call that can unwind is already a terminator with a destination, so
 it lands in a local and the release pass sees it die; one that cannot unwind
 stayed an rvalue, and evaluating it in place gave the reference nowhere to go.
-`examples/leaks/typed_arrays.ts` missed it because every call it makes is one
+`tests/leaks/typed_arrays.ts` missed it because every call it makes is one
 whose answer it binds. `build.rs` now puts a counted discarded value in a
 temporary, which is what the static-call path already did.
 
@@ -569,7 +569,7 @@ One bug in it is worth naming because the benchmark could never have found it:
 sixteen kilobytes and the plaintext body is thirteen, so every number above was
 measured through a path that worked while any real page did not. A body that
 does not fit is now sent on its own, after the head, and
-`examples/extensions/serve.ts` asks for a 128 KB one for that reason. A
+`tests/extensions/serve.ts` asks for a 128 KB one for that reason. A
 benchmark is not a test.
 
 ## Stage 6: the optimisations, each with its measurement
@@ -699,7 +699,7 @@ the standard has and this does not decode is refused by name, because node
 reaches the rest through ICU and answering `shift_jis` wrongly is worse than
 saying so.
 
-`examples/conformance/encoding.ts` is byte-identical under node and bun on
+`tests/conformance/encoding.ts` is byte-identical under node and bun on
 every one of those, `latin1` mapping to windows-1252 included, which surprises
 people and is what the standard says.
 
@@ -727,7 +727,7 @@ and two status codes had no text.
 leaked the array it answers and `b.slice(0, 2);` leaked the one it built. A
 call that can unwind is already a terminator with a destination, so it lands in
 a local the release pass watches; one that cannot stayed an rvalue evaluated in
-place, with nowhere for the reference to go. `examples/leaks/typed_arrays.ts`
+place, with nowhere for the reference to go. `tests/leaks/typed_arrays.ts`
 missed it because every call it made was one whose answer it bound.
 
 **`n++` on a binding from an enclosing scope was refused.** The update looked
@@ -782,18 +782,18 @@ existed could see them:
 
 - `poll_test.c` fires a wake with nothing waiting, makes a registration, and
   requires the wake to still arrive. With the event list back, zero events.
-- `test.sh` reads the output of a program that is *still running* and then
+- `just conformance` reads the output of a program that is *still running* and then
   kills it. Every other program in that file exits promptly and exiting
   flushes, so this was invisible to all of them; without the line buffering it
   reads nothing at all.
-- `examples/extensions/serve.ts` sends something that is not a request, a
+- `tests/extensions/serve.ts` sends something that is not a request, a
   request whose body is followed by another request, and a body larger than the
   write buffer.
 
 The leak cases catch three of them on their own: the discarded result takes
-`examples/leaks/typed_arrays.ts` from a flat 624 bytes to 112 thousand at a
+`tests/leaks/typed_arrays.ts` from a flat 624 bytes to 112 thousand at a
 thousand turns, `Promise.resolve` of a built value trips `--rc-check` in
-`examples/leaks/rejection_and_all.ts`, and `n++` on an outer binding was a
+`tests/leaks/rejection_and_all.ts`, and `n++` on an outer binding was a
 compile error rather than a wrong answer.
 
 ## What is left, in the order it has to arrive in
@@ -963,10 +963,10 @@ server to render through and no example ever called it.
 **Two status codes had no text.** `431` was already sent by `keep_back` and
 `417` by the new `Expect` path, and `status_text` answered "Unknown" for both.
 
-The gates: `examples/conformance/response_body.ts` is the body away from a
-socket and is byte-identical under bun and node, `examples/extensions/serve.ts`
+The gates: `tests/conformance/response_body.ts` is the body away from a
+socket and is byte-identical under bun and node, `tests/extensions/serve.ts`
 carries the server half against `serve.reference.ts` under node, and
-`examples/leaks/http.ts` reads a body, keeps one whose bytes came from the
+`tests/leaks/http.ts` reads a body, keeps one whose bytes came from the
 connection's buffer rather than the loop's, and stays flat at `live=688`.
 
 ### Stage 8: `ReadableStream`
@@ -1099,7 +1099,7 @@ Two things it cost.
 
 **A stream leaked a promise per chunk.** Settling does not consume the
 promise: the reference the stream took when it parked a read is its own, and
-`examples/leaks/http.ts` went from a flat 704 bytes to 65 thousand at two
+`tests/leaks/http.ts` went from a flat 704 bytes to 65 thousand at two
 hundred turns before it was dropped. The four places that settle a parked read
 now all release it.
 
@@ -1126,7 +1126,7 @@ a generator's step are one piece of code.
 
 **`Response.body` is one line of table**, because a body is a body: the
 accessor a request uses answers a stream over bytes that are already whole. It
-is what makes `examples/conformance/streams.ts` possible, and that file is
+is what makes `tests/conformance/streams.ts` possible, and that file is
 where the whole surface is held byte-identical under bun and node, without a
 socket in it.
 
@@ -1257,7 +1257,7 @@ promise chain.
 
 `WritableStream`, `TransformStream`, `pipeTo`, `pipeThrough`, `tee`,
 `TextDecoderStream` and `TextEncoderStream`, which is the whole of what the
-Streams Standard has left. `examples/conformance/stream_pipes.ts` is where it
+Streams Standard has left. `tests/conformance/stream_pipes.ts` is where it
 is held byte-identical under bun and node without a socket in it, and
 `serve.ts` gains a route that pipes a request's own body through a transform
 and answers with the result, which is the half no engine can be asked about.
@@ -1462,7 +1462,7 @@ nothing. A component the standard says cannot hold what it was given is left as
 it was, which is what both engines do.
 
 **`--stats` cannot see the parser's allocations**, because they are `malloc`
-and `new` rather than this runtime's allocator. `examples/leaks/url.ts` is flat
+and `new` rather than this runtime's allocator. `tests/leaks/url.ts` is flat
 at `live=368` either way, and what covers the other half is the system leak
 checker run by hand, proved first on a program that leaks on purpose.
 
@@ -1563,7 +1563,7 @@ The same question again one level up: a derived class with no constructor of
 its own forwards to its base, and the condition for that was whether the base
 took parameters. A base whose only constructor is its field initialisers has
 one and takes none, so `class Kid extends Base {}` skipped the base entirely.
-`examples/conformance/json.ts` prints both, which is what would have caught it.
+`tests/conformance/json.ts` prints both, which is what would have caught it.
 
 ### What the strings underneath cost, and the two benchmarks that found it
 
@@ -1666,10 +1666,10 @@ picotls, plus a UDP path in the poller.
 
 ## How to know it worked
 
-- Every stage adds an example under `examples/conformance/`, byte-identical
+- Every stage adds an example under `tests/conformance/`, byte-identical
   under bun and node on both streams, and clean under the `tsc` flags
-  `conformance.sh` uses rather than the ones that look right.
-- Every stage that allocates adds a case under `examples/leaks/` whose `live=`
+  `just conformance` uses rather than the ones that look right.
+- Every stage that allocates adds a case under `tests/leaks/` whose `live=`
   is identical at two sizes.
 - `--rc-check` clean, and `--stats` flat in the turn count.
 - `benchmarks/micro/run.sh` holds `await` at 9 ms, `spawn` at 2 and `timers`
@@ -1679,7 +1679,7 @@ picotls, plus a UDP path in the poller.
 
 ## Traps, all of which have already cost something
 
-**`conformance.sh` compares stderr.** A bun warning on a negative `setTimeout`
+**`just conformance` compares stderr.** A bun warning on a negative `setTimeout`
 delay failed an example whose behaviour was identical. Negative, `NaN` and
 anything past 2^31-1 all reach the same clamp, so cover the branch with `0` and
 a fraction, which warn nowhere.
@@ -1746,8 +1746,8 @@ pointer. A settled promise costs one allocation and is what a helper in that
 position answers.
 
 **A leak example that opens a connection a turn runs out of loopback, not
-memory.** `test.sh` runs each of them at five hundred turns and then at a
-thousand, so `examples/leaks/sockets.ts` makes fifteen hundred short-lived
+memory.** `just conformance` runs each of them at five hundred turns and then at a
+thousand, so `tests/leaks/sockets.ts` makes fifteen hundred short-lived
 connections to one port in a couple of seconds, and every one of them holds a
 tuple in `TIME_WAIT` for half a minute after it. On a machine that has been
 benchmarking, `connect EADDRNOTAVAIL` is what comes out, and what the gate said
@@ -1758,7 +1758,7 @@ program said when it finds none, which is the difference between half an hour
 and half a minute.
 
 Judging the exit status instead was the wrong fix and is worth writing down:
-`examples/leaks/async_generators.ts` exits 13, which is an unsettled top-level
+`tests/leaks/async_generators.ts` exits 13, which is an unsettled top-level
 await, and has done all along with nothing declaring it. That is a real thing
 to look at and it is not a leak, so it is here rather than fixed in passing.
 

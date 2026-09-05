@@ -2419,7 +2419,7 @@ impl<'a> Specs<'a, '_> {
     /// `new Worker(new URL("./w.ts", import.meta.url))` is relative to the
     /// file, which is node's other rule and the spelling node's own
     /// documentation recommends for a program that has to run from anywhere.
-    /// It is the one `examples/modules/worker` uses, and it is why that
+    /// It is the one `tests/modules/worker` uses, and it is why that
     /// example matches node and bun from any directory.
     ///
     /// Anything else is refused where it is written. The file behind the

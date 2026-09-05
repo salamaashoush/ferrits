@@ -115,7 +115,7 @@ is worth. Who owns a formatter changes with it: one built from a locale the
 compiler could see is shared through a slot and outlives every value that names
 it, so `TsNumberFormat`, `TsDateTimeFormat` and `TsPluralRules` each carry an
 `owned` flag and close nothing they borrowed. `--rc-check` and the sanitisers
-over `examples/conformance/intl*.ts` are what hold that, neither sweep being
+over `tests/conformance/intl*.ts` are what hold that, neither sweep being
 able to see it.
 
 ## What it is measured against
@@ -156,7 +156,7 @@ wrote `hace 1.234,5 años` where node writes `hace 1234,5`. And `Soa` carried a
 presence word the runtime never wrote, which is what taught `abi-check` to
 count one.
 
-`examples/conformance/intl*.ts` is the committed half, nine files, each
+`tests/conformance/intl*.ts` is the committed half, nine files, each
 byte-identical to node.
 
 ## The named divergences
@@ -169,7 +169,7 @@ byte-identical to node.
 - **`Intl.NumberFormat` writes an astral-digit exponent that node cannot.**
   Chakma and Adlam number outside the Basic Multilingual Plane and node writes
   the exponent's digits as interleaved surrogate halves. `ROADMAP.md` has it
-  and `examples/divergent/intl_astral_exponent.ts` holds both.
+  and `tests/divergent/intl_astral_exponent.ts` holds both.
 - **An option bag has to be written at the call.** That is what makes the
   skeleton a constant, and it is a named divergence in `ROADMAP.md`. A test
   cannot loop over option values in a variable; generate the source instead.

@@ -1,12 +1,12 @@
 // The standard spelling of the same connection, which builds an event object
 // per delivery where the `ws` spelling builds none.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/websocket_events.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/websocket_events.ts -o /tmp/t
 //   /tmp/t 40 && /tmp/t 80
 //
 // `live=` on the last line has to be the same at both sizes.
 //
-// `examples/leaks/websocket.ts` measures the sockets; this measures what the
+// `tests/leaks/websocket.ts` measures the sockets; this measures what the
 // standard surface adds on top of them. An event is built inside the emit and
 // released when the walk ends, and it owns what it carries: a `MessageEvent`
 // holds the string, the `ArrayBuffer` or the `Blob` its `data` answers, and a

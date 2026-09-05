@@ -14,7 +14,7 @@
 // destructures an iterator and an array the same way.
 //
 // Four things that belong to this surface are in
-// `examples/extensions/fetch_wire.ts` instead, because bun disagrees with node
+// `tests/extensions/fetch_wire.ts` instead, because bun disagrees with node
 // about three of them and `@types/node` has no name for the fourth: the media
 // type a string body carries, where `set-cookie` sorts, the one
 // `Response.json` sets, and `duplex`.

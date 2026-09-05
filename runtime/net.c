@@ -301,7 +301,7 @@ static void fill_local(TsWatch *w) {
 // shaped like each other either. `connect` prints the code alone,
 // `listen` prints the code and libuv's words, and a failed read prints neither
 // an address nor a port. All three were read off node 26 rather than guessed;
-// `examples/extensions/echo.ts` prints one of each.
+// `tests/extensions/echo.ts` prints one of each.
 
 void tsi_reject_sock(TsPromise *p, const char *call, int err) {
   const char *code;

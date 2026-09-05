@@ -44,7 +44,7 @@ members! {
         // specification puts a hidden slot on an object so that `stringify`
         // can tell one from an ordinary object with a `rawJSON` property, and
         // here the type says it. What a program can see is the same either
-        // way, which is what `examples/conformance/json_raw.ts` holds.
+        // way, which is what `tests/conformance/json_raw.ts` holds.
         //
         // The reviver's third argument, which carries `source`, is the other
         // half of the same proposal and waits on the reviver itself, refused

@@ -62,7 +62,7 @@ members! {
         // it is under node deserves the truth. What that produced was worse:
         // every cross-runtime library fell past its bun, deno and node
         // branches into the browser one, which is the surface this compiler
-        // supports least. `examples/conformance/versions.ts` pins both halves.
+        // supports least. `tests/conformance/versions.ts` pins both halves.
         prop version() -> Str = Lower::Rt("ts_version", &[]);
         prop versions() -> (Record<Str>) = Lower::Rt("ts_versions", &[]);
 

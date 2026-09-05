@@ -5,7 +5,7 @@
 // `taskGroup` is not JavaScript, so this file cannot be run by node or bun and
 // is not in the conformance gate. `task_group.reference.ts` next to it is the
 // same program written in plain TypeScript, with the cancellation done by hand
-// through an `AbortSignal`, and `test.sh` runs that one under both engines and
+// through an `AbortSignal`, and `just conformance` runs that one under both engines and
 // requires the output to be identical. So the semantics are still pinned
 // against a real engine; what differs is the spelling, and what the spelling
 // buys is that a child cannot be forgotten.

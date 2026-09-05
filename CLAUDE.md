@@ -32,7 +32,7 @@ that file's "what is left, measured".
 `NEXT-EXTEND.md` is two built areas that were one brief. What a program may add
 to a surface this compiler laid out, which is TypeScript's four
 declaration-merging forms over four targets, with `src/infer/extend.rs` the
-mechanism and `examples/types/merge_*` the gate. And SQL checked while
+mechanism and `tests/types/merge_*` the gate. And SQL checked while
 compiling, the way sqlx does it without the server or the cache: `src/infer/sql.rs`
 prepares every statement a program writes out against the schema the program's
 own `CREATE TABLE` carries, and `sqlcheck/` is the sqlite it prepares them
@@ -133,8 +133,21 @@ The observable result is node's. How it is produced is ours.
 
 **Behaviour is node's.** Output, property order, promise and timer ordering,
 exit status. A program that behaves differently here has **diverged**, which is
-a bug however much faster it got. `./test.sh` and `./conformance.sh` are where
-that is settled, and `just ready` runs them with everything else.
+a bug however much faster it got. `just conformance` is where that is
+settled, and `just ready` runs it with everything else.
+
+**The gate is `gate/`, a Rust runner, and the fixtures are `tests/`.**
+`just check` is the inner loop: every group, programs built `-O1`, under a
+minute. `just ready` is the same with every program built `--release`, which
+is what ships, and is what a commit needs. Every check is cached by content,
+so a second run against the same compiler is seconds and a compiler change
+recomputes only the programs whose binary changed. `examples/` holds the
+programs that are examples, and they are checked too; a fixture that exists
+to hold the compiler to something lives under `tests/<group>/`. `gate/README.md`
+is the design, the directives a fixture may carry, and the numbers.
+`just bench` is the benchmarks, with instructions retired as the regression
+signal and a baseline to compare against; a number in a brief is one of its
+tables.
 
 **The implementation is free.** Node's internal shape is not the required
 design. Its threadpool, its stream machinery and its C++ builtin boundary exist
@@ -446,7 +459,7 @@ What a program adds is a `declare global { interface X { m(): R } }` and the
 `X.prototype.m = function () { ... }` beside it, both required, over four
 targets: an instance surface, a static under `XConstructor`, a global under
 `declare global { var x }`, and an interface merged into a class or into
-another module's export. `examples/types/merge_*.ts` pins all of it and
+another module's export. `tests/types/merge_*.ts` pins all of it and
 `ROADMAP.md`'s "The extension decisions" is why each is the way it is.
 
 **A constructor is still not a member.** `new X(...)` is an arm in `tc_new`

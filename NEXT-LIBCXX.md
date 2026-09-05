@@ -63,7 +63,7 @@ The fix is therefore two lines of build configuration rather than one.
 | `examples/hello.ts` | 63,704 |
 | `examples/exceptions.ts` | 63,968 |
 | `examples/bench.ts` | 46,984 |
-| `examples/conformance/url.ts` | 1,049,456 |
+| `tests/conformance/url.ts` | 1,049,456 |
 
 Startup, 500 interleaved runs per binary, median, against the fork and exec
 floor measured in the same interleave:
@@ -113,11 +113,11 @@ n=147
 saved in total   2,959,864 bytes   18.1%
 mean saved          20,135 bytes
 most saved          24,736 bytes   examples/bench.ts
-least saved         11,664 bytes   examples/leaks/node_buffer.ts
+least saved         11,664 bytes   tests/leaks/node_buffer.ts
 ```
 
-The two that are not in that set are `examples/conformance/url.ts` and
-`examples/leaks/url.ts`, which still need the C++ standard library. That is
+The two that are not in that set are `tests/conformance/url.ts` and
+`tests/leaks/url.ts`, which still need the C++ standard library. That is
 `ada`, and it is section 5.
 
 | | before | after |
@@ -206,7 +206,7 @@ is, and `personality.c` does not read the exception class at all, on purpose.
 fixing it to say so found it broken. It hardcoded `-lc++abi`, which is where
 `__gxx_personality_v0` lives on macOS and which nobody installs on Linux, so
 the probe that decided the catch pad had not run since the Linux port and
-exited 1 every time. It now picks the library the way `runtime/tests/run.sh`
+exited 1 every time. It now picks the library the way `just runtime`
 does, and carries a fourth variant, `ours`, which is the same pad under
 `tsi_personality`. All four run:
 
@@ -260,7 +260,7 @@ believed:
 `ada` is the whole of the remaining C++, and it is a different size of problem:
 
 ```
-examples/conformance/url.ts   1,049,456 bytes
+tests/conformance/url.ts   1,049,456 bytes
 hello world                      42,616 bytes
 ```
 

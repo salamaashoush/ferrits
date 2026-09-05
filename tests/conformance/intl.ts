@@ -251,7 +251,7 @@ console.log("digits",
 
 // What the standard refuses about the digit options is refused here while
 // compiling rather than caught at run time, the options being written at the
-// call: `examples/types/intl_digits_*.ts` pin the three by their messages.
+// call: `tests/types/intl_digits_*.ts` pin the three by their messages.
 // A tag is the other way round, because a program may build one out of a
 // request header, so those are below and throw.
 // A tag that is not structurally one: three letters after a region is a

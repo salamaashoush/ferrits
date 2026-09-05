@@ -641,7 +641,7 @@ static void *worker_thread(void *arg) {
   // a post between the publish and this loop would land in front of a message
   // that had been waiting since before the thread existed. A port is FIFO, and
   // this showed as `2,1,3` about once in sixty runs of
-  // `examples/modules/threadlocal/main.ts`.
+  // `tests/modules/threadlocal/main.ts`.
   if (q) {
     for (TsMessage *m = queued; m;) {
       TsMessage *next = m->qnext;

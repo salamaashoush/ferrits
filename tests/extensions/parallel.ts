@@ -3,7 +3,7 @@
 //
 // This is a construct JavaScript does not have, so it is paired with
 // `parallel.reference.ts`: the same program with the loops written out, run
-// under node, and `test.sh` requires the exit status and the output to agree.
+// under node, and `just conformance` requires the exit status and the output to agree.
 // That is what pins the semantics against a real engine rather than against a
 // golden file this repository wrote for itself.
 //

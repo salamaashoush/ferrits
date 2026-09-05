@@ -4,7 +4,7 @@
 // `dgram/promises` is not JavaScript, so no engine can run this file.
 // `datagrams.reference.ts` beside it is the same program written against
 // node's own `dgram`, with the receive queue and the sender bookkeeping done by
-// hand out of events, and `test.sh` runs that one under the engine and requires
+// hand out of events, and `just conformance` runs that one under the engine and requires
 // the output to be identical. So the semantics are pinned against a real
 // engine; what differs is the spelling.
 //

@@ -1,0 +1,19 @@
+[package]
+name = "gate"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The runner behind `just check`, `just ready` and `just bench`: every check
+# this project holds itself to, scheduled together and cached by content.
+# `gate/README.md` is the design and the numbers it replaced.
+#
+# Two dependencies, both ones the compiler already carries: the result files
+# and the benchmark baselines are JSON, the benchmark manifest is TOML, and
+# hashing is `std`'s.
+[dependencies]
+serde_json = "=1.0.151"
+toml = "=1.1.5"
+
+[lints]
+workspace = true

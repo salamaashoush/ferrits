@@ -9,7 +9,7 @@
 // the one schema that cannot be stale: the program makes the database it then
 // queries. A wrong table, a wrong column, a syntax error and an ambiguous
 // column each stop the build with sqlite's own message and the offset it
-// points at, which `examples/types/sql_*.ts` pin one at a time.
+// points at, which `tests/types/sql_*.ts` pin one at a time.
 //
 // What that buys here is the names. `SELECT *`, a join and an aggregate say
 // nothing about what they answer, so each used to be node's own record, which

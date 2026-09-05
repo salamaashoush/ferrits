@@ -2,7 +2,7 @@
 // cell `unknown` already is with its four primitive tags taken away: an array,
 // a record, and the described box that carries everything else beside the
 // identity of its type. Answering `unknown` instead would accept
-// `const x: object = 5`, which `tsc` rejects, and `examples/types/object_primitive.ts`
+// `const x: object = 5`, which `tsc` rejects, and `tests/types/object_primitive.ts`
 // is the other half of this pair.
 //
 // The box is also where the identity lives. Widening a value into one is an

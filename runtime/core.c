@@ -402,7 +402,7 @@ static void raw_free(void *p, size_t n) {
 // Under `--rc-check` every block carries the size it was asked for, in the
 // eight bytes after the payload, so a mismatch traps at the free that is wrong
 // rather than at whatever runs into it later. The payload does not move, so
-// nothing else has to know. `rc-test.sh` runs every program this way.
+// nothing else has to know. `just rc` runs every program this way.
 #ifdef TS_RC_CHECK
 #include <execinfo.h>
 static void tag_size(void *raw, size_t n, enum TsAllocKind k, const char *file, int line) {

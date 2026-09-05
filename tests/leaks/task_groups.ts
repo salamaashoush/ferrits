@@ -1,10 +1,10 @@
 // Task groups created and abandoned in a loop, so that anything a cancelled
 // child was holding shows up as a `live=` that grows with the turn count.
 //
-//   ./target/release/tsllvm --stats examples/leaks/task_groups.ts -o /tmp/t
+//   ./target/release/tsllvm --stats tests/leaks/task_groups.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
-// `test.sh` runs this at both sizes and fails when the two disagree.
+// `just conformance` runs this at both sizes and fails when the two disagree.
 //
 // A group abandoned mid-flight holds every frame of every child, which is the
 // worst case for this: each child is a task with a heap frame holding whatever

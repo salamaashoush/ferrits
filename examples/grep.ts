@@ -5,7 +5,7 @@
 // function; this one arrives as `argv[2]`, so there is nothing to compile and
 // the runtime matcher in `runtime/regexp.c` is what runs it.
 //
-// engines-only is not set: node runs this file too, and `conformance.sh`
+// engines-only is not set: node runs this file too, and `just conformance`
 // checks the two agree line for line.
 
 import { readFileSync } from "node:fs";

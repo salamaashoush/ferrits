@@ -1,4 +1,4 @@
-// What stands in for `conformance.sh` here.
+// What stands in for `just conformance` here.
 //
 // node has no `tsllvm:gfx`, so nothing this binding does can be checked against
 // node's answer. What can be checked is the pixels: draw known shapes into a

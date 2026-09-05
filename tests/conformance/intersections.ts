@@ -8,7 +8,7 @@
 // `Array.from({ length: n })` is here too, because it is the other place a
 // program writes an object whose only job is to be read at compile time: the
 // object never exists at run time and what is emitted is the allocation
-// `new Array<T>(n)` is. `examples/divergent/array_holes.ts` records what a
+// `new Array<T>(n)` is. `tests/divergent/array_holes.ts` records what a
 // slot nothing wrote reads back as.
 
 interface Point { x: number; y: number }

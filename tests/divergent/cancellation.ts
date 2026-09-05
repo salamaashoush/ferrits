@@ -16,7 +16,7 @@
 // the loop runs to its end and only notices at the check it never reaches.
 // Both are correct programs; they are different languages.
 //
-// `examples/conformance/cancellation.ts` is the other side of this: the same
+// `tests/conformance/cancellation.ts` is the other side of this: the same
 // feature written the idiomatic way, with the check immediately after each
 // `await`, where the two agree line for line because the throw lands in the
 // same iteration either way. That file is in the conformance gate. This one is

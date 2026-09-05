@@ -960,7 +960,7 @@ impl Prim {
     ///
     /// Written out on both sides rather than derived from `ALL`'s order, so
     /// that inserting a width here cannot silently renumber the C. The two
-    /// lists name each other and `examples/conformance/typed_widths.ts` is
+    /// lists name each other and `tests/conformance/typed_widths.ts` is
     /// what fails if they drift: `fill` reads this and a store does not, so a
     /// wrong tag makes the two disagree at one width and nowhere else.
     pub fn tag(self) -> i64 {

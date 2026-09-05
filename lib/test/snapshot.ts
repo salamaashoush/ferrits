@@ -3,7 +3,7 @@
 // A snapshot file is a run of `exports[`<name> <n>`] = `<value>`;` entries
 // separated by a blank line and sorted by key, and a value is
 // `JSON.stringify(v, null, 2)` between newlines. Both were read off a file node
-// wrote rather than out of its documentation, and `testrunner.sh` compares one
+// wrote rather than out of its documentation, and `just testrunner` compares one
 // this writes against one node wrote for the same values.
 //
 // The serialiser is `JSON.stringify` here as it is there, which means a value

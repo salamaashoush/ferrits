@@ -1,6 +1,6 @@
 // A stat watcher started and stopped every turn.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/watch_file.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/watch_file.ts -o /tmp/t
 //   /tmp/t 2000 && /tmp/t 4000
 //
 // `live=` on the last line has to be the same at both sizes. Three things are

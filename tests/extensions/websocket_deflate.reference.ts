@@ -34,7 +34,7 @@ class Half {
   private reset: boolean;
   // Written out rather than declared in the parameter list: node strips types
   // rather than transforming them and refuses a parameter property outright,
-  // which is what `examples/extensions/class_param_props.ts` is about.
+  // which is what `tests/extensions/class_param_props.ts` is about.
   constructor(deflating: boolean, bits: number, reset: boolean) {
     this.deflating = deflating;
     this.reset = reset;

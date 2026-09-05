@@ -13,7 +13,7 @@
 // no engine has; this one has nothing to write, because node runs the
 // extension unchanged. What makes the pair necessary is that only node is the
 // contract: bun sends a different header set, so the file cannot be a
-// conformance case, and `test.sh` running this under node is what pins the
+// conformance case, and `just conformance` running this under node is what pins the
 // bytes.
 import http from "node:http";
 

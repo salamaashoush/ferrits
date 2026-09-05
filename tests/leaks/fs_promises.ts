@@ -1,6 +1,6 @@
 // A file operation handed to the threadpool every turn, settled and dropped.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/fs_promises.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/fs_promises.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. Each turn makes a

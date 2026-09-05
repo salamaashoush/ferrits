@@ -1,6 +1,6 @@
 // `performance.mark` and `performance.measure`, at two sizes.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/user_timing.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/user_timing.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes. An entry is

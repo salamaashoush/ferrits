@@ -17,12 +17,12 @@ Work in `/Users/sashoush/Workspace/tsllvm`.
 
 ## Non-negotiable, in priority order
 
-1. `./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh`,
-   `./runtime/tests/run.sh` and `./rc-test.sh` stay green, and anything new gets
+1. `just conformance`, `just conformance`, `just verify`,
+   `just runtime` and `just rc` stay green, and anything new gets
    an example that matches bun, node and `tsc --strict`.
 2. A construct that is not handled is a compile error naming it, never a silent
    divergence.
-3. `--rc-check` and `rc-test.sh` both ways. Half of this is where a value stops
+3. `--rc-check` and `just rc` both ways. Half of this is where a value stops
    being owned, so a mistake is a use-after-free rather than a wrong number.
 4. `--stats` is the other gate, and it is the one this work exists for. `live=`
    on the last line is what the program still holds at exit. Two of the numbers
@@ -45,7 +45,7 @@ spawn           29       5      10     start a task, then await it
 Two leaks, both measured with `--stats`:
 
 ```
-examples/leaks/throw_across_frames.ts    live=3,840,632   192 bytes a throw
+tests/leaks/throw_across_frames.ts    live=3,840,632   192 bytes a throw
 benchmarks/micro/await.ts                live≈120 MB      120 bytes an await
 ```
 
@@ -147,13 +147,13 @@ That is a catch-all at the top of the resume function, turning the value into
 
 ## How to know it worked
 
-- `examples/leaks/throw_across_frames.ts` under `--stats` reaches a few hundred
+- `tests/leaks/throw_across_frames.ts` under `--stats` reaches a few hundred
   bytes live, not 3.8 MB.
 - `benchmarks/micro/await.ts` under `--stats` does the same, and its time gets
   near bun's 20 ms rather than 140.
 - `benchmarks/run.sh` has not moved, which is what says accurate `nounwind` cost
   nothing that matters.
-- `examples/async/*.ts` and `examples/conformance/async_values.ts` still match
+- `tests/conformance/*.ts` and `tests/conformance/async_values.ts` still match
   node, and a new example covers `try` around `await`, a throw out of an async
   function, and an await inside a loop.
 
@@ -163,7 +163,7 @@ That is a catch-all at the top of the resume function, turning the value into
 an integer to a double first, or the value arrives as its own bit pattern:
 `await f(3)` printed 3e-323 rather than 6 until `emit.rs` learned that the only
 thing reaching the fallback arm is a number held as an integer.
-`examples/conformance/async_values.ts` pins every shape a body can return.
+`tests/conformance/async_values.ts` pins every shape a body can return.
 
 **`__gxx_personality_v0` handles a foreign exception**, so there is no LSDA to
 parse and no personality routine to write. `runtime/probes/foreign_unwind.sh`

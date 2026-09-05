@@ -8,7 +8,7 @@
 // neither is the code.
 //
 // The two `tsc-diverges` declarations that were here are gone, which is what
-// they said would happen: `conformance.sh` pinned `--lib es2025` and these are
+// they said would happen: `just conformance` pinned `--lib es2025` and these are
 // an ES2026 proposal, so TypeScript reported the instance half and the static
 // half missing under two different codes. The gate now asks for `esnext`,
 // which has both, and a declared code that stops firing is a failure here, so

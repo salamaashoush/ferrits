@@ -31,7 +31,7 @@ async function main(): Promise<void> {
   // it was: the value travels with its own counting operations exactly as it
   // does through any other throw, which is why the runtime takes the pair
   // rather than a type. A catch binding is an `unknown` now, so the difference
-  // is observable; `examples/conformance/thrown_values.ts` is where the whole
+  // is observable; `tests/conformance/thrown_values.ts` is where the whole
   // of that is held against node.
   try {
     await Promise.try((): number => {

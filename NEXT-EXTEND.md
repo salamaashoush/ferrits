@@ -7,7 +7,7 @@ answer to the second already, which is what makes it a divergence rather than
 a gap.
 
 This was a research brief and both halves are now areas. **Item 2 is built**:
-`src/infer/extend.rs` is the mechanism and `examples/types/merge_*.ts` pins
+`src/infer/extend.rs` is the mechanism and `tests/types/merge_*.ts` pins
 what each of `tsc`, node, bun and this compiler does with all four of
 TypeScript's declaration-merging forms. **Item 1 is built too**:
 `src/infer/sql.rs` prepares every statement a program writes out against the
@@ -154,7 +154,7 @@ A database the program does not create needs a second source, and that is a
 opens that file and walks its `extends` chain, so this is a key rather than a
 mechanism. A `.db` on disk is read only where that key names one. A build that
 picks up whatever `./app.db` happens to hold is sqlx's own complaint with the
-daemon taken out and nothing else fixed, and `reproducible.sh` exists in this
+daemon taken out and nothing else fixed, and `just reproducible` exists in this
 repo precisely because a build that depends on a file the source does not pin
 is a build nobody else can repeat.
 
@@ -291,7 +291,7 @@ rather than once per compile, taking the binary from 35.5 MB to about 37.5.
 `SQLITE_DEFINES` is the trap this file already names and it gets one reader
 worse. It is a `const` in `src/main.rs`, and a build script cannot read a
 `const` out of the crate it builds, so it has to move to a file both `include!`
-while `runtime/tests/run.sh` keeps reading the same one with `sed`. Five
+while `just runtime` keeps reading the same one with `sed`. Five
 readers then, not four, and the amalgamation the compiler links is the fifth.
 `SQLITE_ENABLE_COLUMN_METADATA` is already in that list, which is why
 `sqlite3_column_origin_name` and `sqlite3_table_column_metadata` are available
@@ -306,7 +306,7 @@ errors with sqlite's own message and the offset it points at. Every statement
 that prepares has its result column names, `SELECT *` and a join included. A
 column of a `STRICT` table is read at the type sqlite guarantees, with no tag
 and no box.** `src/infer/sql.rs` is the pass, `sqlcheck/` is the library, and
-`examples/types/sql_*.ts` and `examples/conformance/sqlite_{schema,strict}.ts`
+`tests/types/sql_*.ts` and `tests/conformance/sqlite_{schema,strict}.ts`
 are what pin it.
 
 ### The build change, which was the expensive half and was not the hard one
@@ -322,7 +322,7 @@ Rust beside it holds `unsafe` calls and dereferences nothing.
 
 `SQLITE_DEFINES` moved as the trap said it would, and to a file rather than a
 second constant: `sqlite_defines.rs`, which `src/main.rs` and
-`sqlcheck/build.rs` both `include!` and which `runtime/tests/run.sh` and
+`sqlcheck/build.rs` both `include!` and which `just runtime` and
 `benchmarks/sqlite/run.sh` both grep. Five readers, and the benchmark was the
 one this file had not counted: it carried a fourth hand-written copy of the
 list.
@@ -336,7 +336,7 @@ which is what the estimate said.
 
 Two `DatabaseSync`es in a program are two schemas, and conflating them would
 make a `t` in each a duplicate-table error about a program that is fine.
-`examples/conformance/sqlite.ts` has four connections and needed this on the
+`tests/conformance/sqlite.ts` has four connections and needed this on the
 first run.
 
 The schema is read **only** where the program provably makes the database it
@@ -482,7 +482,7 @@ statement everyone writes first, for no type information whatever.
 `@types/node` types every column as `SQLOutputValue`, which is
 `null | number | bigint | string | Uint8Array`, because a declaration cannot say
 that `score` was declared `REAL NOT NULL` in a `STRICT` table.
-`examples/conformance/sqlite_strict.ts` declares `tsc-diverges: TS2365 TS2339
+`tests/conformance/sqlite_strict.ts` declares `tsc-diverges: TS2365 TS2339
 TS18048 TS18049` and those are one cause: the arithmetic, the string method and
 the two absent cases. Both engines run every line of it, so what this diverges
 from is what a `.d.ts` can say rather than what node does, and it is the same
@@ -543,9 +543,9 @@ neither on its own. Four targets: an instance surface, a static, the global
 object, and a class or a module's interface. It is in effect wherever the file
 carrying it is in the dependency graph, which is what `tsc` and node both
 already mean. The table wins a tie. `src/infer/extend.rs` is the mechanism and
-`examples/types/merge_*.ts` is what pins it.**
+`tests/types/merge_*.ts` is what pins it.**
 
-Nine programs, each run under `tsc` 7.0.2 with `conformance.sh`'s flags, node
+Nine programs, each run under `tsc` 7.0.2 with `just conformance`'s flags, node
 26.8.1 and bun 1.4.0. The last column is what this compiler did before any of
 this was built and what it does now:
 
@@ -657,8 +657,8 @@ against the `.d.ts` line inside `node_modules` that wrote it, and node throws
 file nothing imports is not in the graph, so the call is `number[] has no
 method orphan`.
 
-`examples/modules/extension/` is the package shape under `conformance.sh` and
-`examples/types/merge_split_*.ts` is the three-file one under `just types`,
+`tests/modules/extension/` is the package shape under `just conformance` and
+`tests/types/merge_split_*.ts` is the three-file one under `just types`,
 where the declaration half compiled alone is a refusal that names itself.
 
 A file reached only by `import type` is where the two sources could disagree,
@@ -714,7 +714,7 @@ is whether the assignment *runs*, and it emits nothing either way.
 `"m" in X.prototype` and `"x" in globalThis` are answered from the resolved
 surface rather than from the table alone, so a member the program declared two
 lines up reads as present. Neither side of that is a value here, so it is read
-before either is typed. `examples/modules/polyfill/` keeps working unchanged,
+before either is typed. `tests/modules/polyfill/` keeps working unchanged,
 and `"push" in Array.prototype` answers `true` now, which it did not before:
 that arm reached `Array` as a value and refused.
 
@@ -927,9 +927,9 @@ just ready        # everything, once, on the final state
 ```
 
 `./benchmarks/sqlite/run.sh` prints the C floor beside every engine and is
-where item 1's number is. `examples/types/sql_*.ts` are its refusals and
-`examples/conformance/sqlite_{schema,strict}.ts` are what it answers;
-`examples/types/merge_*.ts` is item 2's. `just types` fails in both directions:
+where item 1's number is. `tests/types/sql_*.ts` are its refusals and
+`tests/conformance/sqlite_{schema,strict}.ts` are what it answers;
+`tests/types/merge_*.ts` is item 2's. `just types` fails in both directions:
 a refusal that stops firing is a line to delete rather than a silent pass.
 
 ## The traps
@@ -942,7 +942,7 @@ a refusal that stops firing is a line to delete rather than a silent pass.
 - **A define that changes a vendored header has to reach every unit that
   includes it.** They are `sqlite_defines.rs` now and five things read it: the
   amalgamation a program links, `runtime/sqlite.c`, `sqlcheck/build.rs`, and
-  `runtime/tests/run.sh` and `benchmarks/sqlite/run.sh` with grep. The
+  `just runtime` and `benchmarks/sqlite/run.sh` with grep. The
   benchmark was a fourth hand-written copy until item 1 moved the list.
 - **The compiler forbids `unsafe` and a `forbid` cannot be lifted by an
   `allow`.** Anything the compiler has to call through C is a crate of its

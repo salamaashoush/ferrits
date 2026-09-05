@@ -1,7 +1,7 @@
 // A listener that captured the `EventTarget` it was registered on, made and
 // dropped every turn.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/event_target.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/event_target.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. This is the cycle

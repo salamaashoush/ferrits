@@ -10,7 +10,7 @@
 // both engines run this and the comparison is byte for byte. What a stream
 // over a connection adds is the part no engine can be asked about here: the
 // chunks arrive as the client sends them and a consumer that stops reading
-// stops the reads. `examples/extensions/serve.ts` and `backpressure.ts` are
+// stops the reads. `tests/extensions/serve.ts` and `backpressure.ts` are
 // where those two are held.
 //
 // The rule that decides most of the lines below: holding a stream is not
@@ -131,7 +131,7 @@ if (raw === null) {
 // A response built from another one's body, which is the shape that makes a
 // large answer not a large allocation: over a connection nothing holds more of
 // it than one chunk, and there is no length to declare, so it goes out
-// chunked. `examples/extensions/serve.ts` is where that half is held.
+// chunked. `tests/extensions/serve.ts` is where that half is held.
 const source = new Response("relayed").body;
 if (source === null) {
   console.log("unreachable: a string body is a stream");

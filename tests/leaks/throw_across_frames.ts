@@ -2,7 +2,7 @@
 // rather than argued about. Not part of any suite: it answers correctly, and
 // what is wrong with it is only visible in the allocator's numbers.
 //
-//   ./target/release/tsllvm --stats examples/leaks/throw_across_frames.ts -o /tmp/t
+//   ./target/release/tsllvm --stats tests/leaks/throw_across_frames.ts -o /tmp/t
 //   /tmp/t
 //
 // `live=` on the last line is what the program still holds at exit. It should

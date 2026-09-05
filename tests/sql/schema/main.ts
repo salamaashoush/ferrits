@@ -6,8 +6,8 @@
 //
 //   docker run -d --name pg -e POSTGRES_HOST_AUTH_METHOD=trust \
 //     -e POSTGRES_DB=probe -p 55433:5432 postgres:17-alpine
-//   psql postgres://postgres@127.0.0.1:55433/probe -f examples/sql/schema/schema.sql
-//   ./target/release/tsllvm run examples/sql/schema/main.ts
+//   psql postgres://postgres@127.0.0.1:55433/probe -f tests/sql/schema/schema.sql
+//   ./target/release/tsllvm run tests/sql/schema/main.ts
 import { SQL } from "tsllvm:sql";
 
 const db = new SQL(process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe");

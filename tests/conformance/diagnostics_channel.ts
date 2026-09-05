@@ -88,7 +88,7 @@ trace.error.publish({ id: 7, what: "listener" });
 // channel's own as `void` and the module's as `boolean`, for one operation
 // node returns a boolean from either way; node is the reference the contract
 // names, so a program that *tests* the result is a declared `TS1345` and
-// `examples/leaks/diagnostics_channel.ts` is where one does.
+// `tests/leaks/diagnostics_channel.ts` is where one does.
 const alone = (message: Msg, name: string): void => {
   console.log("alone", name, message.id);
 };

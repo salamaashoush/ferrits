@@ -4,7 +4,7 @@
 //
 // Nothing here opens anything, so both engines run it and the comparison is
 // byte for byte. What a server does with the same object is in
-// `examples/extensions/serve.ts`, which no engine can run at all.
+// `tests/extensions/serve.ts`, which no engine can run at all.
 //
 // The one rule that is easy to miss: reading a body disturbs it. A body is a
 // stream in the standard whether or not anything streamed it, so the second

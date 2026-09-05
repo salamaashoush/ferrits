@@ -6,7 +6,7 @@
 //! agree about arity by construction rather than by review.
 //!
 //! **This is not node's surface**, so nothing here is checked against node and
-//! `conformance.sh` cannot see it. `benchmarks/gfx/golden.sh` is what stands
+//! `just conformance` cannot see it. `benchmarks/gfx/golden.sh` is what stands
 //! in: it renders to a `RenderTexture` with no window on the screen and hashes
 //! the pixels, which is the only gate a binding to a GPU can have.
 //!

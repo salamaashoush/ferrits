@@ -1,5 +1,5 @@
 // The reference for `task_group.ts`: the same program in plain TypeScript,
-// with the scope written out by hand. node and bun run this one, and `test.sh`
+// with the scope written out by hand. node and bun run this one, and `just conformance`
 // requires the output to match what tsllvm produces from the other file.
 //
 // What has to be written out here is exactly what the scope does for free:

@@ -1,5 +1,5 @@
 // bun-diverges: bun has its own `util.inspect` and breaks every object over
-// several lines, which `examples/conformance/console_util.ts` already covers.
+// several lines, which `tests/conformance/console_util.ts` already covers.
 // The keys and the JSON agree; only the formatting of the printed objects does
 // not.
 // An optional property is a property only once something writes one.

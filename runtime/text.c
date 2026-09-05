@@ -49,7 +49,7 @@ static inline int64_t tsi_build_cap(const char *data) {
 /// A decoder allocates the worst case, an escape being up to four bytes for
 /// one input byte, and fills less of it. A flat string frees its buffer by its
 /// length, so a block bigger than that goes back to the wrong size class and
-/// the difference is lost for the rest of the run: `examples/leaks/node_buffer.ts`
+/// the difference is lost for the rest of the run: `tests/leaks/node_buffer.ts`
 /// measured sixteen bytes a turn. Where the block really is a different class,
 /// this copies into an exact one and hands the original back whole.
 TsString *tsi_str_from_buf(char *buf, size_t cap, int64_t len, int64_t u16len) {
@@ -2267,7 +2267,7 @@ TsString *ts_str_new_lit(const char *lit) {
 //
 // Node's rules rather than `dotenv`'s, and each of them differs from at least
 // one other implementation, so they are written out here and pinned by
-// `examples/conformance/util_env.ts`:
+// `tests/conformance/util_env.ts`:
 //
 //   a line whose first non-blank character is `#` is a comment;
 //   otherwise the first `=` splits it, and a line with none is skipped;

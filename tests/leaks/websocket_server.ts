@@ -1,12 +1,12 @@
 // A `WebSocketServer` and the sockets it accepts, a whole connection a turn.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/websocket_server.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/websocket_server.ts -o /tmp/t
 //   /tmp/t 40 && /tmp/t 80
 //
 // `live=` on the last line has to be the same at both sizes.
 //
 // What is being measured is what a connection costs the server rather than
-// what it costs the socket, which `examples/leaks/websocket.ts` already pins.
+// what it costs the socket, which `tests/leaks/websocket.ts` already pins.
 // Three things here are new and each is a way to leak one.
 //
 // The server holds a reference to every socket it accepted and the socket

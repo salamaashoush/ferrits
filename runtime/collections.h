@@ -21,7 +21,7 @@ void ts_share_array(void *p);
 //
 // A payload grown with a bare `realloc` is freed with a size the statistics
 // never saw, so `--stats` reports a live count that has underflowed and
-// `examples/leaks/` reads it as a leak of eighteen quintillion bytes. Anything
+// `tests/leaks/` reads it as a leak of eighteen quintillion bytes. Anything
 // outside this file that fills an array by hand goes through here.
 void tsi_array_reserve(TsArray *a, int64_t want);
 

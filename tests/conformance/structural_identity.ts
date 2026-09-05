@@ -10,7 +10,7 @@
 // So the comparison reads the value the witness carries. Two coercions of one
 // value are two witnesses and equal, a witness and the value it carries are
 // equal, and two names for one object literal are equal because they are one
-// object. `examples/conformance/structural.ts` is the calling half of this.
+// object. `tests/conformance/structural.ts` is the calling half of this.
 import process from "node:process";
 
 interface OutputSink {

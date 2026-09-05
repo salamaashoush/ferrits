@@ -255,11 +255,11 @@ the question its own comment was asking.
 
 ## How to know it worked
 
-- `examples/wasm/*/main.ts`, one per area, byte-identical to node.
-  `conformance.sh` runs a `main.reference.ts` beside one where node cannot run
+- `tests/wasm/*/main.ts`, one per area, byte-identical to node.
+  `just conformance` runs a `main.reference.ts` beside one where node cannot run
   the same file, which is the WASI case: node has no way to hand an import
   object through the ESM integration.
-- `examples/leaks/wasm_memory.ts` and `wasm_exceptions.ts`, whose `live=` has
+- `tests/leaks/wasm_memory.ts` and `wasm_exceptions.ts`, whose `live=` has
   to be flat in the turn count. The second one covers the pair with no
   destructor.
 - `just sanitize`, which is the gate for the bounds checks: a wasm module is

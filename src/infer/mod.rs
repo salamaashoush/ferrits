@@ -1760,7 +1760,7 @@ pub struct Infer<'a> {
     /// declared.
     ///
     /// A `Vec` rather than a map because `infer_params` walks it to a
-    /// fixpoint and `reproducible.sh` holds this compiler to emitting the same
+    /// fixpoint and `just reproducible` holds this compiler to emitting the same
     /// module for the same source: a fixpoint whose result depends on hash
     /// iteration order would break that gate intermittently, which is the
     /// worst way to break it.

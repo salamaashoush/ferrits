@@ -8,10 +8,10 @@
 //
 // Node calls it an unfinished top-level await, prints nothing and exits 13.
 // bun hangs on the same program, so this is checked against node alone rather
-// than living under examples/conformance.
+// than living under tests/conformance.
 //
 // `Promise.race` over an empty array is the same promise by a shorter route,
-// and `examples/exit_status/unsettled_race.ts` pins that one.
+// and `tests/exit_status/unsettled_race.ts` pins that one.
 const never = new Promise<number>((resolve: (v: number) => void) => {});
 const v = await never;
 console.log("unreachable", v);

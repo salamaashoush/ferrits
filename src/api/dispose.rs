@@ -12,7 +12,7 @@
 //! as method names beside the two iteration symbols, and each `using` opens a
 //! scope over what follows it, so the reverse order and the `SuppressedError`
 //! that a disposal throwing over an exception makes both fall out of the
-//! nesting rather than being arranged. `examples/conformance/using_disposal.ts`
+//! nesting rather than being arranged. `tests/conformance/using_disposal.ts`
 //! holds the whole of it against node.
 //!
 //! Three things are still refused by name. `await using` suspends where its

@@ -9,7 +9,7 @@
 // does not use that exact member, so a surface nothing exercised carried them.
 //
 // Parameter properties are not here: node's type stripping refuses them, so
-// they are checked against bun in `examples/extensions/class_param_props.ts`.
+// they are checked against bun in `tests/extensions/class_param_props.ts`.
 
 // --- `this`, including from a lambda written in a method body ---
 class Counter {

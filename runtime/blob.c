@@ -186,7 +186,7 @@ TsString *tsi_blob_type(const TsBlob *b) { return b->type; }
 // `malloc` rather than the runtime's allocator, and the caller frees it: what
 // comes back here is copied into a string or a buffer and never becomes the
 // storage of either, so a block from `tsi_bump_k` would be one `--stats` never
-// sees back. That is what `examples/leaks/blob.ts` measured.
+// sees back. That is what `tests/leaks/blob.ts` measured.
 static char *blob_flat(const TsBlob *b, int64_t *n) {
   char *out = malloc((size_t)b->size + 1);
   if (!out) trap("out of memory reading a blob");

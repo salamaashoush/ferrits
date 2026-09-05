@@ -9,7 +9,7 @@
 //
 // Everything here is node's own API, so bun and node run the same bytes and
 // all three have to agree. What the request looks like on the wire is
-// `examples/extensions/http_client_wire.ts`, where a raw socket is needed to
+// `tests/extensions/http_client_wire.ts`, where a raw socket is needed to
 // see it and node is the only reference.
 import http from "node:http";
 

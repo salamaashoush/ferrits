@@ -2245,7 +2245,7 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
   // were written in here before: node puts what the handler set first, in the
   // order it set them, and then the four it decides itself, and it writes
   // `date` folded and the other three capitalised. All of that is visible to
-  // anything reading the bytes, which is what `examples/extensions/`
+  // anything reading the bytes, which is what `tests/extensions/`
   // compares, and none of it was.
   if (h) {
     for (int32_t i = 0; i < h->n; i++) {

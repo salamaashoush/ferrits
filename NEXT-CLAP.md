@@ -187,8 +187,8 @@ revisit if a real program needs to cross it.
 
 ## Non-negotiable, in priority order
 
-1. `./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh`,
-   `./runtime/tests/run.sh` and `./rc-test.sh` stay green. `just ready` runs
+1. `just conformance`, `just conformance`, `just verify`,
+   `just runtime` and `just rc` stay green. `just ready` runs
    them with everything else. Do not run the docker `linux` recipe unless asked.
 2. A construct that is not supported stays a compile error naming it. The
    alternative to a divergence is stopping, never an approximation.
@@ -234,7 +234,7 @@ and again at the instance half.
 `util.format("%s", x)` was "takes 0..0 argument(s)".
 
 **A list repeated is a list that drifts.** `RUNTIME_UNITS` had a hand-written
-copy in `runtime/tests/run.sh` under a comment asking that the two be kept
+copy in `just runtime` under a comment asking that the two be kept
 together; `math.c` was added to one and not the other. Both halves read
 `src/main.rs` now. The object cache had the same shape of bug: it hashed every
 source file's contents but not the unit list, so adding a unit reused the

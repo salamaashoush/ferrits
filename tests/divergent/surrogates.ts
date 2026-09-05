@@ -13,7 +13,7 @@
 // hole, and UTF-8 has none spare for half a pair.
 //
 // Everything below the basic plane is exact, which is what text in every
-// script actually is. `examples/conformance/unicode.ts` is that half, and
+// script actually is. `tests/conformance/unicode.ts` is that half, and
 // `isWellFormed` answering true always is this one seen from the other side:
 // a string that cannot hold a lone surrogate cannot hold a malformed one.
 

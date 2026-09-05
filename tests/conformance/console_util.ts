@@ -1,6 +1,6 @@
 // bun-diverges: bun has its own `util.inspect` and its own console formatting,
 // so the object and array lines differ throughout, and its `console.dir` of a
-// string is unquoted. `examples/conformance/inspect.ts` records the same
+// string is unquoted. `tests/conformance/inspect.ts` records the same
 // divergence for the formatter these are built on.
 //
 // The rest of `console`, and the part of `node:util` it is written in terms of.

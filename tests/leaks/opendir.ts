@@ -1,6 +1,6 @@
 // A directory opened, walked and dropped, at two sizes.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/opendir.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/opendir.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes. A `Dir` owns two

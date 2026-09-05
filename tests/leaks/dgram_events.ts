@@ -1,7 +1,7 @@
 // A datagram socket driven by listeners that capture it, and the record each
 // message hands over beside the bytes.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/dgram_events.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/dgram_events.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. Two things are

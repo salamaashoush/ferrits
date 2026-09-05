@@ -1023,7 +1023,7 @@ impl<'a> Infer<'a> {
     /// assigning one would let a `string` be written into it.
     ///
     /// Deliberately three rules and not a second type checker. Each is a
-    /// probe in `examples/types/`: `unknown` asks for nothing, an array's
+    /// probe in `tests/types/`: `unknown` asks for nothing, an array's
     /// bound is its element's, and a structural bound is the members the
     /// receiver has, wherever those come from. A receiver whose members are
     /// the table's answers from the table, which is what makes `len("abc")`

@@ -215,7 +215,7 @@ enum { TS_DONE_RUNNING = 0, TS_DONE_ENDED = 1, TS_DONE_FAILED = 2 };
 // breaks it is that `end`, an error and `destroy` are all points at which
 // nothing more can be emitted, so the closures go then and the stream they
 // were holding goes with them. `net.Socket` does the same thing at the same
-// kind of point, and `examples/leaks/read_stream.ts` is what measures it.
+// kind of point, and `tests/leaks/read_stream.ts` is what measures it.
 static void readable_release(TsReadable *r) {
   tsi_listeners_free(&r->on_data);
   tsi_listeners_free(&r->on_end);

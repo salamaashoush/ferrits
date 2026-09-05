@@ -1,6 +1,6 @@
 // `execSync` and `execFileSync`, at two sizes.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/child_process.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/child_process.ts -o /tmp/t
 //   /tmp/t 40 && /tmp/t 80
 //
 // `live=` on the last line has to be the same at both sizes. Every run

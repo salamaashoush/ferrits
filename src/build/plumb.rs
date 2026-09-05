@@ -596,7 +596,7 @@ impl<'a> Builder<'a> {
     /// Inside a `try` that is the handler. Outside one it is this body's
     /// fallback pad, because the frame may still own counted values that an
     /// exception passing through would otherwise strand: that is the whole of
-    /// the leak in `examples/leaks/throw_across_frames.ts`. Whether the pad is
+    /// the leak in `tests/leaks/throw_across_frames.ts`. Whether the pad is
     /// worth emitting is decided in `rc.rs` once it is known what actually
     /// dies on the edge, so recording it here costs nothing when the answer is
     /// nothing.

@@ -45,8 +45,8 @@ micro  await       9 / spawn 2 / timers 1, against bun 21/5/1 and node 26/10/6
 
 Everything below is what was decided and is now what the code does, kept here
 because the reasoning is what a change to it has to argue against.
-`examples/conformance/json_parse.ts` pins the answers and the messages,
-`examples/leaks/json_parse.ts` the releases, `runtime/tests/dec2flt_test.c` the
+`tests/conformance/json_parse.ts` pins the answers and the messages,
+`tests/leaks/json_parse.ts` the releases, `runtime/tests/dec2flt_test.c` the
 numbers against `strtod`, and `benchmarks/json/run.sh` the speed against bun,
 node and `serde_json`. Three things went differently from the plan below:
 
@@ -160,7 +160,7 @@ disturbed for both.
 `setEncoding` is declared and not built, for the reason below rather than
 against it: making the chunk a string is a second type for one event, and what
 `@types/node` gives a `net.Socket`'s chunk is still `string | Buffer`, so
-`examples/extensions/http_body.ts` and its reference differ by the same one
+`tests/extensions/http_body.ts` and its reference differ by the same one
 annotation `http_server.ts` and its reference do.
 
 `benchmarks/todo/` is the app and the measurement the section below asks for,
@@ -286,7 +286,7 @@ documentation, which does not say them. What had to be measured: the header set
 `text/plain;charset=UTF-8` and bytes carry none; that a `HEAD` gets
 `connection: close`; and that a `content-length` disagreeing with the body is a
 refusal, as a `transfer-encoding` is. Every one is a line in
-`examples/extensions/fetch_wire.ts`, because a server that echoes what it was
+`tests/extensions/fetch_wire.ts`, because a server that echoes what it was
 sent is the only way to see them.
 
 **The promise settles on the head.** Node's does, and it is the whole reason
@@ -413,7 +413,7 @@ step outstanding the request was freed, its reference to the message went with
 it, and freeing the message detached the stream from the source that was about
 to fill it. What that produced was not a crash but a silence, the reads stopped
 and nothing restarted them, which is the hardest shape to find.
-`examples/extensions/fetch_stream.ts` reads a body past the watermark for
+`tests/extensions/fetch_stream.ts` reads a body past the watermark for
 exactly this reason, and no gate before it could have.
 
 **Clearing the pointer and releasing the reference are two things.** The fix
@@ -425,7 +425,7 @@ it may free the thing it is called on.
 
 **An array payload grown with `realloc` is freed with a size the allocator
 never saw.** `ts_array_new` counts what it allocates, so `--stats` reported a
-live count that had underflowed and `examples/leaks/` read it as a leak of
+live count that had underflowed and `tests/leaks/` read it as a leak of
 eighteen quintillion bytes. `tsi_array_reserve` is the accounted grow and
 anything filling an array by hand goes through it.
 
@@ -451,7 +451,7 @@ because `setEncoding` would make it the first, and `server.address()`
 `AddressInfo | string | null`, because of unix sockets and a server that is not
 listening. This runtime implements none of those, so its types are narrower and
 accurate, and a program written against them is rejected by `tsc --strict`.
-That has bitten three times. `examples/extensions/http_server.ts` and its
+That has bitten three times. `tests/extensions/http_server.ts` and its
 `.reference.ts` differ by exactly one annotation for this reason. Building
 `setEncoding` makes the chunk union honest rather than an artefact and lets the
 two converge, which is the argument for doing it early.
@@ -469,7 +469,7 @@ references.** `socket.on("data", c => socket.write(c))` is a reference from the
 socket to itself and is what every echo server in node looks like. The
 listeners are released when the object reaches its terminal state rather than
 when its count falls, so the closures let go then. `src/api/events.rs` used to
-say this waited on weak references; it does not. `examples/leaks/net_events.ts`
+say this waited on weak references; it does not. `tests/leaks/net_events.ts`
 and its three neighbours measure it.
 
 **A numeric host must not go to the thread pool.** `net_start` resolves nothing
@@ -518,7 +518,7 @@ above the code claimed it was already true.
 **`--rc-check` cannot see a leak.** It traps on a count that goes wrong, and a
 reference that is never released is not one: nothing goes wrong, one thing just
 never comes back. `--stats` at two sizes is what finds those, which is what
-`examples/leaks/` is and why every new surface adds one. Three leaks in this
+`tests/leaks/` is and why every new surface adds one. Three leaks in this
 work were found that way and none of them any other: a bare `catch` dropping
 the exception it caught, `net.connect` never releasing the promise its name
 lookup made, and a discarded `listen` promise.
@@ -537,7 +537,7 @@ abi-check        591 helpers, 4 layouts, 6 records, 18 events, 708 members
 clippy           clean, and it is denied rather than warned
 ```
 
-Every new surface adds a case under `examples/conformance/` where all three
-engines can run it, under `examples/extensions/` with a `.reference.ts` where
-they cannot, and one under `examples/leaks/` if it allocates. A benchmark that
+Every new surface adds a case under `tests/conformance/` where all three
+engines can run it, under `tests/extensions/` with a `.reference.ts` where
+they cannot, and one under `tests/leaks/` if it allocates. A benchmark that
 does not certify the engines did equal work is not a benchmark.

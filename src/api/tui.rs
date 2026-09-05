@@ -9,7 +9,7 @@
 //! method would have been the alternative.
 //!
 //! **This is not node's surface**, so nothing here is checked against node and
-//! `conformance.sh` cannot see it. `benchmarks/tui/golden.sh` is what stands
+//! `just conformance` cannot see it. `just tui` is what stands
 //! in: it pins the escape bytes `present` emits, because a renderer that draws
 //! the right thing while writing six times the bytes is a regression a screen
 //! cannot show you.

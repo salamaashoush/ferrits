@@ -1,7 +1,7 @@
 // `SharedArrayBuffer` and `Atomics` on one thread, where every answer is
 // decided by the specification rather than by a schedule.
 //
-// The threaded half is `examples/modules/shared`, which is the same operations
+// The threaded half is `tests/modules/shared`, which is the same operations
 // with a second thread behind them. What is here is the arithmetic: the six
 // read-modify-writes, the two that do not read, the compare-and-swap and what
 // each of them answers, at every width `Atomics` takes.

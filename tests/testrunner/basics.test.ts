@@ -1,4 +1,4 @@
-// The registration surface, run against node by `testrunner.sh`.
+// The registration surface, run against node by `just testrunner`.
 import { test, it, describe, suite, before, after, beforeEach, afterEach, skip, todo } from "node:test";
 import assert from "node:assert";
 
@@ -24,7 +24,7 @@ test("a test that throws", () => {
 });
 
 // A structural difference, which node reports as a line diff between the two
-// values inspected with `compact: false` and `sorted: true`. `testrunner.sh`
+// values inspected with `compact: false` and `sorted: true`. `just testrunner`
 // compares the block byte for byte, so this is where that is pinned.
 test("a structural difference", () => {
   assert.deepStrictEqual(

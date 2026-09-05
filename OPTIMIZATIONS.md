@@ -41,7 +41,7 @@ programmer would have written by hand. That single fact is most of the gap
 between 253 ms and 600 ms on `fibonacci`.
 
 **The tradeoff, stated plainly.** Above 2^53 an `f64` cannot represent
-consecutive integers and an `i64` can, so the two disagree. `examples/divergent/
+consecutive integers and an `i64` can, so the two disagree. `tests/divergent/
 int_edge.ts` is a program that exercises exactly this, and the test suite
 asserts that it *does* diverge by default and that `--strict-f64` reproduces
 Node's answer exactly. Every other program in the suite is bit-identical either
@@ -116,7 +116,7 @@ for the member. That costs a program with a variable called `buffer` the
 optimisation and cannot cost one a wrong answer, and sharpening it means a walk
 that finds every route to a view's buffer including a destructuring.
 
-`examples/conformance/typed_array_bounds.ts` pins the cases where the fact does
+`tests/conformance/typed_array_bounds.ts` pins the cases where the fact does
 not hold: a bound that is a `const` and is not this array's length, a shorter
 view written at the same index, a view over a buffer somebody else owns, a
 bound that moves, and a function body whose facts are its own.
@@ -159,7 +159,7 @@ it, exactly as it was for the literal shape.
 outside the loop and an expression evaluated twice is a second effect. And the
 comparison is made in each bound's own representation rather than a common one:
 a `NaN` bound converted to an integer is poison, and an integer bound converted
-to a double rounds above 2^53. `examples/conformance/slice_bounds.ts` pins
+to a double rounds above 2^53. `tests/conformance/slice_bounds.ts` pins
 every way the range can fall outside, including both of those.
 
 **It does not vectorise `benchmarks/threads/map.ts`**, and that was known before
@@ -466,7 +466,7 @@ holds. And the old occupant is still released after the store, which is what
 makes `c[i] = p` safe where `p` is already what `c[i]` holds.
 
 `alloc` is 55 ms against 63, `poly` 58 against 67 and `field_mono` 42 against
-73. `examples/conformance/store_ownership.ts` is one case per way of breaking
+73. `tests/conformance/store_ownership.ts` is one case per way of breaking
 it.
 
 ## 7c. An assignment written as a statement answers with nothing

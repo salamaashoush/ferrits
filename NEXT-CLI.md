@@ -169,7 +169,7 @@ Each of these is a whole-program fact a JIT cannot have:
 - **The representation fixpoint** that keeps a `number` in an `i64`. It exists;
   what to check is that the new types did not widen anything. `--show-repr`
   prints what it decided.
-- `examples/timing/fold_check.ts` and the `heavy`, `chain` and `nomod` rows are
+- `tests/timing/fold_check.ts` and the `heavy`, `chain` and `nomod` rows are
   what prove a loop still folds. Nothing on the static path may pay for the
   dynamic one.
 
@@ -201,9 +201,9 @@ order.
 - Declaration merging and module augmentation, which is how a plugin adds to a
   published type.
 
-Each needs a program in `examples/conformance/` that is byte-identical to bun
+Each needs a program in `tests/conformance/` that is byte-identical to bun
 *and* node and passes `tsc --strict --noUncheckedIndexedAccess`. That is not
-optional; it is how `conformance.sh` knows.
+optional; it is how `just conformance` knows.
 
 **Refuse only the impossible, and say why.** Three failure modes, in order of
 how much they cost a reader:
@@ -302,12 +302,11 @@ Run these. The bar is beside each.
 ```
 cargo clippy --release --all-targets        # nothing; every lint is denied
 ./target/release/tsllvm abi-check           # "agree with the table"
-./test.sh                                   # "all green"
-./conformance.sh                            # "all identical"
-./rc-test.sh                                # "0 failing"
-./runtime/tests/run.sh                      # "runtime tests pass"
-./benchmarks/verify.sh                      # "identical to the reference engine"
-./reproducible.sh                           # "reproducible over 3 runs each"
+just conformance                            # "all green"
+just rc                                     # "all green"
+just runtime                                # "all green"
+just verify                      # "identical to the reference engine"
+just reproducible                           # "reproducible over 3 runs each"
 just sanitize                               # "sanitizers clean"
 ```
 
@@ -330,7 +329,7 @@ Every one of these cost an hour or a day.
 
 1. **Do not run a gate while editing a source file.** Every recipe rebuilds, so
    a half-finished edit fails a run you were relying on and reads as a
-   regression. `just sanitize` and `runtime/tests/run.sh` each take upwards of
+   regression. `just sanitize` and `just runtime` each take upwards of
    twenty minutes on this machine; plan to batch a commit's worth of work
    before starting one.
 2. **The error sink caps at 20** and you will raise it. Check
@@ -373,7 +372,7 @@ Every one of these cost an hour or a day.
 14. **`sum_slots` has seven tags** and returns `None` past that. Tag 6 is the
     only one free.
 15. **bash redirects an asynchronous command's standard input from
-    `/dev/null`** unless there is an explicit redirection. `stdin.sh` and the
+    `/dev/null`** unless there is an explicit redirection. the `// stdin:` directive and the
     `<&0` in each runner are what handle it.
 16. **Measure before optimising, and decompose before concluding.** A print
     benchmark that looked 12% slower took four wrong explanations before the

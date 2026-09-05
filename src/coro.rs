@@ -33,7 +33,7 @@
 //! empty ready queue behind it, has nothing that could run in the turn it
 //! would yield, so yielding and being resumed is the same program as carrying
 //! on. Between them they keep the fast path for the shape that had it, at a
-//! load and a branch, and `examples/conformance/await_ordering.ts` holds every
+//! load and a branch, and `tests/conformance/await_ordering.ts` holds every
 //! line of that.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};

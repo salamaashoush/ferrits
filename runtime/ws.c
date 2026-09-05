@@ -316,7 +316,7 @@ static TsWs *ws_new(int32_t is_client) {
 // A growable byte run. `realloc` rather than the runtime allocator for the
 // reason `TsBuf` uses it: nothing here is reachable from the program and
 // nothing here is counted, so a block that passed through `tsi_bump_k` would
-// read as a leak in `examples/leaks/`.
+// read as a leak in `tests/leaks/`.
 static void ws_reserve(unsigned char **p, size_t *cap, size_t want) {
   if (*cap >= want) return;
   size_t n = *cap ? *cap : 1024;
@@ -683,7 +683,7 @@ static void ws_emit_error(TsWs *w, const char *msg) {
 // A listener that captured its own socket is a reference from the socket to
 // itself, which is what every echo written against this looks like. Releasing
 // the lists here rather than waiting for a count that will not fall is the
-// same rule `net.Socket` follows and the reason `examples/leaks/` can measure
+// same rule `net.Socket` follows and the reason `tests/leaks/` can measure
 // one at two sizes.
 static void ws_server_forget(struct TsWsServer *s, TsWs *w);
 
@@ -1664,7 +1664,7 @@ static void ws_connected(void *p) {
   }
   // `ts_promise_take_value` hands over a reference already taken, so this is
   // the socket's owner from here and there is nothing more to count. Taking a
-  // second one leaked a watcher a connection, which `examples/leaks/` reads at
+  // second one leaked a watcher a connection, which `tests/leaks/` reads at
   // two sizes and nothing else could see: the socket still worked.
   w->watch = sock;
   if (!w->inbuf) w->inbuf = ts_array_new(1, WS_READ_CHUNK, NULL);

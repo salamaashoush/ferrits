@@ -1793,7 +1793,7 @@ impl<'a> Infer<'a> {
         // The slots hold the element type's zero rather than holes. That is not
         // a new divergence: this payload is dense, so `a[2] = 9` on an empty
         // array already answers 0 for `a[0]`, and
-        // `examples/divergent/array_holes.ts` says why a number has no bit
+        // `tests/divergent/array_holes.ts` says why a number has no bit
         // pattern left to mean "no value".
         if cname == "Array" {
             let elem = match &n.type_arguments {

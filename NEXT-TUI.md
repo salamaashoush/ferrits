@@ -84,7 +84,7 @@ decoded.
 
 **A TUI example cannot live under `examples/`.** Every gate that walks that
 directory hands the program a pipe, and a program that cannot see a terminal
-does not draw. `benchmarks/tui/golden.sh` is where the scenes live, and it runs
+does not draw. `just tui` is where the scenes live, and it runs
 `--rc-check` and `--sanitize` over the same frames so the two gates they would
 have been in are not lost.
 
@@ -290,8 +290,8 @@ and the buffer is the only thing that knows which row that was.
 ## The gaps a program written against this actually hit
 
 Each one is a refusal or a crash reached by writing the editor, and each is a
-line to delete when it is closed. `examples/types/` is where a *type* gap goes,
-countable by `types.sh`; these are the rest.
+line to delete when it is closed. `tests/types/` is where a *type* gap goes,
+countable by `just types`; these are the rest.
 
 - **`a.length = 0`** on an array: "assigning to a field of `number[]` is not
   supported yet in the MIR builder". Truncating in place has no spelling, so

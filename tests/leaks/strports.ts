@@ -1,6 +1,6 @@
 // A string crossing a port, every turn.
 //
-//   ./target/release/tsllvm --stats examples/leaks/strports.ts -o /tmp/t
+//   ./target/release/tsllvm --stats tests/leaks/strports.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes.

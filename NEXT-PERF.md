@@ -10,13 +10,13 @@ Work in `/Users/sashoush/Workspace/tsllvm`.
 
 ## Non-negotiable, in priority order
 
-1. `./test.sh`, `./conformance.sh`, `./benchmarks/verify.sh`,
-   `./runtime/tests/run.sh` and `./rc-test.sh` stay green, and anything new gets
+1. `just conformance`, `just conformance`, `just verify`,
+   `just runtime` and `just rc` stay green, and anything new gets
    an example that matches bun, node and `tsc --strict`.
 2. A construct that is not handled is a compile error naming it, never a silent
    divergence. The last silent one is written down in
-   `examples/divergent/array_holes.ts`; do not add another.
-3. `--rc-check` and `rc-test.sh` both ways. The first piece below is inside the
+   `tests/divergent/array_holes.ts`; do not add another.
+3. `--rc-check` and `just rc` both ways. The first piece below is inside the
    reference counting pass, where a mistake is a use-after-free rather than a
    wrong number, so that gate is the whole safety story.
 4. Measure against bun and node, not only against the previous commit.
@@ -228,7 +228,7 @@ look for one of these.
   runtime fills those arrays from raw eight-byte slots
 - `Object.values` over a layout with a number field
 
-`examples/conformance/int_arrays.ts` is the file that must keep its integer
+`tests/conformance/int_arrays.ts` is the file that must keep its integer
 payload, and `float_arrays.ts` is where each of the above is pinned against a
 real engine. If a change makes `int_arrays.ts` emit an `frem`, something
 started demoting that should not.
@@ -245,7 +245,7 @@ new that writes a payload or snapshots one goes through those.
 drops the count on `const p = ps[i]` because the array's own reference keeps
 the object there. A call or a store through an index in the borrow's live range
 takes that away, and so does storing, passing or returning the borrow itself.
-`examples/conformance/element_borrows.ts` is six ways of taking the element
+`tests/conformance/element_borrows.ts` is six ways of taking the element
 away, compiled with the poison on.
 
 **A split loop is two lowerings of one body.** `for_stmt` emits the body twice
@@ -253,7 +253,7 @@ when `Analysis::loop_guards` names an array, and the two copies must stay the
 same program: the only difference is `Builder::no_grow`, which is what the
 store consults. Anything that makes a lowering depend on state carried between
 statements has to be reset the same way for both copies.
-`examples/conformance/loop_guards.ts` is thirteen shapes, including the ones
+`tests/conformance/loop_guards.ts` is thirteen shapes, including the ones
 that must not be guarded at all, and it is checked in both index modes.
 
 **The closure ABI is doubles and cannot change.** A function value carries no
@@ -266,7 +266,7 @@ integral before `build_lambda_body` narrows it on entry.
 has dropped something the index is the position in the filtered sequence, and
 that is what `findIndex` answers with. `fused_chain` carries a counter per link
 past the first, and the searching sinks carry their own.
-`examples/conformance/chains.ts` has the case, and the impure chain that must
+`tests/conformance/chains.ts` has the case, and the impure chain that must
 not fuse at all.
 
 **`inlinable_shape` and `inlinable_callback` are the same question asked

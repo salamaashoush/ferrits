@@ -8,7 +8,7 @@
 // which is what truncating the index would have done and what it used to do.
 //
 // The *read* needs none of that and diverges from nothing:
-// `examples/conformance/fractional_index.ts` is byte identical to node.
+// `tests/conformance/fractional_index.ts` is byte identical to node.
 const a: number[] = [10, 20, 30];
 const frac = Number("1.5");
 a[frac] = 99;

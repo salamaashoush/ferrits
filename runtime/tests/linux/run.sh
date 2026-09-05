@@ -47,10 +47,10 @@ CASES="hello stdlib exceptions closures control objects"
 # vendored fdlibm, so without them those units are compiled here and never
 # run. `math.ts` is also the one case whose answers are bits rather than
 # behaviour, which is what a different libm on the other platform would move.
-ASYNC="examples/async/basic.ts examples/conformance/fs_promises.ts
-       examples/conformance/encoding.ts examples/conformance/url.ts
-       examples/conformance/math.ts
-       examples/extensions/echo.ts examples/extensions/serve.ts"
+ASYNC="tests/conformance/basic.ts tests/conformance/fs_promises.ts
+       tests/conformance/encoding.ts tests/conformance/url.ts
+       tests/conformance/math.ts
+       tests/extensions/echo.ts tests/extensions/serve.ts"
 
 stage=runtime/tests/linux/stage
 rm -rf "$stage"; mkdir -p "$stage"
@@ -250,7 +250,7 @@ bash runtime/probes/readiness.sh >/tmp/probe 2>&1 \
   && echo "ok    the readiness probe, against real epoll" \
   || { echo "FAIL  the readiness probe"; tail -6 /tmp/probe; fail=1; }
 
-# Every test, linked against every unit, exactly as `runtime/tests/run.sh`
+# Every test, linked against every unit, exactly as `just runtime`
 # does on the host. Naming the two units a test happens to need instead left a
 # new test out of the Linux half without anything saying so.
 for t in poll pool utf8 encoding; do

@@ -18,7 +18,7 @@
 // amalgamation a program links; `runtime/sqlite.c`, which includes a header
 // half of these change; `sqlcheck/build.rs`, which is the same amalgamation
 // compiled into the compiler so a statement can be prepared while compiling;
-// `runtime/tests/run.sh` and `benchmarks/sqlite/run.sh`, which read the list
+// `just runtime` and `benchmarks/sqlite/run.sh`, which read the list
 // out of here with grep because a second copy is what stopped every one of
 // those tests linking.
 [

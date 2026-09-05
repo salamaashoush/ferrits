@@ -35,7 +35,7 @@ for (const text of ["1", "1.5", "-0.5", "2.999", "NaN", "3"]) {
 // the other answer and this compiler stops on it: JavaScript puts a property
 // named "1.5" on the array, and there are no string-keyed properties on one
 // here, so the alternative to a divergence is stopping.
-// `examples/divergent/fractional_store.ts` is that half.
+// `tests/divergent/fractional_store.ts` is that half.
 const frac = Number("1.5");
 t[frac] = 99;
 console.log("after " + t[0] + "," + t[1] + "," + t[2]);

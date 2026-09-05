@@ -16,8 +16,10 @@ runtime/tests/linux/stage/
 # were ignored by a rule written before either existed. Asking whether the name
 # has a dot at all is the question the comment above was always asking.
 examples/**
+tests/**
 benchmarks/**
 !examples/**/
+!tests/**/
 !benchmarks/**/
 !**/*.*
 !benchmarks/NOTICE

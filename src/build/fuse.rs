@@ -38,7 +38,7 @@ impl<'a> Builder<'a> {
         // copy `ts_iter_rest` hands over, and where it stops is where the
         // iterator's own cursor belongs. Without this a `take` drained its
         // source, so `it.take(2)` on four elements left none where node leaves
-        // two, which `examples/conformance/iterators.ts` now pins.
+        // two, which `tests/conformance/iterators.ts` now pins.
         let mut walked = None;
         let sty = if over_iter {
             let elem = crate::api::elem_of(&sty);

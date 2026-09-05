@@ -3,7 +3,7 @@
 //
 // No engine has either of them. Node has no server side of `text/event-stream`
 // at all, and its `EventSource` is behind `--experimental-eventsource` in node
-// 26, which `conformance.sh` has no way to pass for one file; bun 1.4 has no
+// 26, which `just conformance` has no way to pass for one file; bun 1.4 has no
 // `EventSource` at any flag. So the framing is written out here on the server
 // and read back by hand on the client, over `fetch` and the reader its body
 // answers, which node and bun both have.

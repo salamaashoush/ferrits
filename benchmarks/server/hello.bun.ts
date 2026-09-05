@@ -4,7 +4,7 @@
 // state machine. Running bun through `node:http` instead would measure bun's
 // emulation of node rather than bun.
 //
-// `Bun` is not in @types/node, so this file is not one `conformance.sh`
+// `Bun` is not in @types/node, so this file is not one `just conformance`
 // type-checks; it is a benchmark fixture and nothing imports it.
 declare const Bun: {
   serve(o: { port: number; hostname: string; fetch: (r: Request) => Response }): {

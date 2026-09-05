@@ -5,7 +5,7 @@
 // are bound to runtime calls at build time, so what the `WASI` object is for
 // is the state the module runs with: the arguments, the environment and the
 // preopened directories, which are the sandbox. `main.reference.ts` beside
-// this is the same program written node's way, and `test.sh` holds the two
+// this is the same program written node's way, and `just conformance` holds the two
 // together.
 //
 // bun-diverges: bun has no `node:wasi` at all. node's half of this is
@@ -21,7 +21,7 @@ const wasi = new WASI({
   env: { EXAMPLE: "yes" },
   // Nothing outside this directory can be reached, and a path that tries to
   // climb out of it is refused rather than followed.
-  preopens: { "/sandbox": "examples/wasm/wasi" },
+  preopens: { "/sandbox": "tests/wasm/wasi" },
   returnOnExit: false,
 });
 wasi.start(prog);

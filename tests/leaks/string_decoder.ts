@@ -1,6 +1,6 @@
 // A decoder fed chunks and let go of again, which is what a stream does.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/string_decoder.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/string_decoder.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.

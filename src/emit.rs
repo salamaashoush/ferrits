@@ -123,7 +123,7 @@ pub struct Emitter<'a> {
     /// the order their ids are handed out.
     ///
     /// Sorted, so the number a type carries depends on the set and not on the
-    /// order the bodies happened to be walked in. `reproducible.sh` is what
+    /// order the bodies happened to be walked in. `just reproducible` is what
     /// that is for.
     desc_types: Vec<Ty>,
     /// What the program asks a described box about, and under which tag: two

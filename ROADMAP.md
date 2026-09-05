@@ -447,7 +447,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       read from its initialiser, `super.v` for an accessor, `#private` methods,
       static blocks and static `#private` fields. A getter and a setter are
       vtable slots now, `VSlot` being what the table holds; a private member
-      never is, a subclass being unable to reach it. `examples/conformance/class_surface.ts`
+      never is, a subclass being unable to reach it. `tests/conformance/class_surface.ts`
       is one line of output per thing that can be got wrong
 
 - [x] BB. Only a class something constructs can be a receiver. Dispatch asked
@@ -460,7 +460,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       million of them walk in 17 ms against bun's 20 and node's 56. Finer
       classes stopped two wrong sizes rounding together, so under `--rc-check`
       a block now carries the size it was asked for and the line that asked,
-      and `rc-test.sh` checks the pair. That found six more decoders that
+      and `just rc` checks the pair. That found six more decoders that
       allocate a worst case and free by what they used
 
 - [x] BC. Generics, monomorphised. `class Box<T>` was "unknown type `T`" and a
@@ -658,8 +658,8 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       constraint as the answer for a parameter nothing pinned and never as a
       bound on one that was. Accepting a program `tsc` rejects is the direction
       that compiles a layout the annotation does not license, which is what
-      `types.sh` says its `tsc-rejects` line is for, and
-      `examples/types/g_constraint_refused.ts` is now one.
+      `just types` says its `tsc-rejects` line is for, and
+      `tests/types/g_constraint_refused.ts` is now one.
 
       `satisfies_bound` is the predicate and is deliberately not `compatible`.
       A body is monomorphised on the type that arrives, so a bound asks for a
@@ -668,7 +668,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       `("a" | "b")[]` satisfies `string[]` and assigning one would let a plain
       `string` be written into it, and `unknown` asks for nothing at all.
       Three rules and no more, each of them a probe that was already in
-      `examples/types/` and each of them failing the hour the check was written
+      `tests/types/` and each of them failing the hour the check was written
       against the wrong predicate. What a receiver's members are comes from
       `tc_member_of` rather than from a second copy of the rule that makes
       `length` a member of a `string` at all, which is the difference between
@@ -700,7 +700,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       the reason above: a bound has no slot. `text` concatenates a string chunk
       rather than encoding and decoding it, which is node's own order and is
       what keeps a lone surrogate one where `Buffer.from` answers U+FFFD;
-      `examples/types/stream_consumers_strings.ts` is the probe
+      `tests/types/stream_consumers_strings.ts` is the probe
 - [x] BT. A `yield` goes to what the generator declares it hands over, which it
       did not. A `return` converts to `body.ret` and a `yield` converted to
       nothing but a representation, so `yield "a"` in a `Generator<string |
@@ -710,7 +710,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       to it, the `yield` itself and the `hand_over` the three `yield*`
       delegation loops share. Found by the line above rather than by a test,
       which is the argument for a library written in the language:
-      `examples/conformance/generators.ts` yields both members now and
+      `tests/conformance/generators.ts` yields both members now and
       delegates to an array of one
 - [x] BU. What else a frozen binding is worth, which is more than the counting.
       `frozen_globals` proved the array cannot change in order to license the
@@ -740,7 +740,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       it measures something again: the checksum still has to agree with both
       engines, and a regression anywhere in the chain puts the milliseconds
       back, which makes it a better guard than a number.
-      `examples/conformance/frozen_arrays.ts` is where the behaviour is
+      `tests/conformance/frozen_arrays.ts` is where the behaviour is
       pinned. Six of its shapes are ways of *not* being one: an element type
       that admits the absence, a store past the end, `new Array(n)`, a literal
       built from a spread, and an array shortened afterwards. The sixth is
@@ -768,7 +768,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       node and "The operation timed out." under bun, and unlike `abort` there
       is no argument a caller could settle it with: it is the disagreement
       `controller.abort()` already refuses over, one message further out of
-      reach. `examples/types/abort_timeout.ts` counts it
+      reach. `tests/types/abort_timeout.ts` counts it
 - [x] BR. A callback `node:fs` hands a program is not a microtask. It was one,
       the callback half of `readFile` and its neighbours being the promise half
       plus a continuation and a continuation riding the queue this loop treats
@@ -784,7 +784,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       runtime is told which rather than guessing from the shape. Nothing else
       moves: both still ride the ready queue in the same place, and the
       callback still runs before a timer armed beside it, which was the half
-      that was already right. `examples/conformance/fs_callback_order.ts` holds
+      that was already right. `tests/conformance/fs_callback_order.ts` holds
       all four against node and bun
 - [x] BL. A module-level binding written once is borrowed rather than counted.
       `draw.rect(RECTS[i], colour)` reads the singleton out of a global and
@@ -821,7 +821,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
       the next turn, which is what the two halves of the queue are for; and a
       queued one holds the loop up until it is cleared or `unref`'d, which is
       the count every one of the ten places that ask whether there is work left
-      now reads. `examples/conformance/immediates.ts` holds all of it against
+      now reads. `tests/conformance/immediates.ts` holds all of it against
       node and bun, and nothing in it races a timer: node's answer for that one
       depends on how long the module body took and is not the same twice
 - [x] BN. `node:stream/promises`, whose `pipeline` answers the outcome. The
@@ -877,7 +877,7 @@ MIR, with reference counting always on; the direct-from-AST path is gone.
 
       `benchmarks/micro/singleton.ts` went from 20 counting operations to none,
       530 million instructions retired to 235 million, and 13 ms to 12 against
-      node's and bun's 17. `examples/conformance/element_borrows.ts` carries
+      node's and bun's 17. `tests/conformance/element_borrows.ts` carries
       the seven shapes that have to keep their counting, and `just rc`
       compiles it with the poison on
 
@@ -1092,12 +1092,12 @@ listener that captures its own socket, which is what every echo server in node
 looks like, is a reference from the socket to itself; the listeners are
 released when the socket reaches its terminal state rather than when its count
 runs out, so the closures let go of it then.
-`examples/leaks/net_events.ts` measures that at two sizes.
+`tests/leaks/net_events.ts` measures that at two sizes.
 
 `once`, `off` and node's `addListener` and `removeListener` aliases are built,
 several listeners per event run in the order they were registered, and
 `net.connect` and `createConnection` answer a socket that reports through a
-`connect` event. `examples/conformance/net_server.ts` is a program written
+`connect` event. `tests/conformance/net_server.ts` is a program written
 entirely against node's surface, which is why it is a conformance case rather
 than an extension: bun and node run the same bytes and all three agree.
 
@@ -1135,7 +1135,7 @@ The framing is node's, which is the part that is easy to get almost right.
 `end(body)` on its own knows the length and sends a `content-length`; a `write`
 before it does not, so the head is already gone by the time the length is known
 and the body goes out chunked, one chunk per `write`.
-`examples/extensions/http_server.ts` reads the bytes off a socket rather than
+`tests/extensions/http_server.ts` reads the bytes off a socket rather than
 through a client, because reading it through a client would hide exactly that.
 
 The client half is built, in `runtime/httpc.c`: a request writer, a response
@@ -1241,7 +1241,7 @@ one runtime object under three types, which is why the counting pair in
 
 Five hundred random chunkings across all seven encodings agree with node except
 where the answer is half a surrogate pair, which is
-`examples/divergent/surrogates.ts` seen from a decoder rather than from an
+`tests/divergent/surrogates.ts` seen from a decoder rather than from an
 index: a UTF-16 stream may end on a lead surrogate whose trail never arrives,
 node hands that half back, and there is no such string here.
 
@@ -1324,7 +1324,7 @@ one that can be typed here; the Web standard's `MessageEvent.data` is
 one behaves the way node's does.
 
 What the protocol requires and what a naive implementation gets wrong are both
-in `examples/extensions/websocket.ts` and its reference: a client masks and a
+in `tests/extensions/websocket.ts` and its reference: a client masks and a
 server does not and each refuses the other's, a control frame is never
 fragmented and is answered whether or not anything is listening, a text message
 that is not valid UTF-8 fails the connection rather than being substituted, a
@@ -1689,7 +1689,7 @@ The promise settles when the head has parsed and not when the body has, which
 is node's behaviour and the whole reason `res.body` is a stream: a message
 holds a *filler* rather than a connection, as a table of two functions, so the
 server and the client answer the same two questions about a body that is still
-arriving and neither names the other. `examples/extensions/fetch_stream.ts` is
+arriving and neither names the other. `tests/extensions/fetch_stream.ts` is
 what says the chunks arrive as they land.
 
 `Blob` is built, and with it `blob()` on both messages and a `Blob` as a
@@ -2081,7 +2081,7 @@ of sqlite's set decides what `sqlite3.h` *declares* rather than what
 `sqlite3.c` compiles: without `SQLITE_ENABLE_SESSION` there is no
 `sqlite3_session` type, and `runtime/sqlite.c` does not build. `SQLITE_DEFINES`
 is the one place they are written and three things read it, the amalgamation,
-that file, and `abi-check`, with `runtime/tests/run.sh` reading the list out of
+that file, and `abi-check`, with `just runtime` reading the list out of
 it with `sed`. Without `COLUMN_METADATA` there is no
 `sqlite3_column_origin_name`, and what the linker then reports is that the
 bitcode archive it fell through to has an unrecognised format.
@@ -2268,7 +2268,7 @@ Under node 26.8.1 a `pointer` parameter of a registered callback arrives as
 and the process dies with "Callbacks cannot throw an exception". Here it
 arrives as the address, so a comparator handed to `qsort` can read what it is
 comparing. That is a surface exceeding node's rather than a divergence from
-it, and no example may rely on it: `examples/conformance/ffi.ts` uses a
+it, and no example may rely on it: `tests/conformance/ffi.ts` uses a
 comparator that ignores its arguments, because that is what both engines
 deliver.
 
@@ -2400,7 +2400,7 @@ leaving the export off, would have said less.
 **Snapshots are `JSON.stringify(value, null, 2)`, which is node's default
 serialiser and not `util.inspect`.** The file format was read off one node
 wrote: entries sorted by key, separated by a blank line, each
-``exports[`<name> <n>`] = `<value>`;``. `examples/testrunner/snapshot.test.ts`
+``exports[`<name> <n>`] = `<value>`;``. `tests/testrunner/snapshot.test.ts`
 is checked in with the file node generated for it, so the gate compares what
 this serialises against what node did rather than against itself.
 `setDefaultSnapshotSerializers` is refused: the walk `JSON.stringify` uses is
@@ -2610,7 +2610,7 @@ that nobody wrote down is the failure mode, not the approximation.
   process exits 1. Here the listeners are called from `runtime/emitter.c`
   through a function pointer, and C cannot catch what one of them raises, so
   the throw unwinds out of `abort()` and a `try` around the call takes it.
-  `examples/divergent/abort_listener_throws.ts` pins it. Closing it means a
+  `tests/divergent/abort_listener_throws.ts` pins it. Closing it means a
   landing pad in a frame the emitter does not have, in every emitter here, and
   a queue for what it caught; a callback the loop calls rather than the program
   already agrees, which is why `setTimeout(() => { throw ... })` does not
@@ -2625,7 +2625,7 @@ that nobody wrote down is the failure mode, not the approximation.
   visible case and not the boundary, which was measured with `export {};` alone
   and nothing else in the file. Inside an `async function`, in a timer callback
   and at the top of any later turn the two agree, and
-  `examples/conformance/next_tick.ts` pins that half. Closing it means running
+  `tests/conformance/next_tick.ts` pins that half. Closing it means running
   every module body as a queued job, which moves when a program's first
   statement runs.
 - **An assertion message stops at the depth `console.log` stops at.** The
@@ -2636,8 +2636,8 @@ that nobody wrote down is the failure mode, not the approximation.
   assertions inspect at 1000 and this walk is emitted from the type rather than
   discovered from the value, so a type that mentions itself would unroll
   forever; the cap is `console.log`'s 2, and a fourth level of nesting reads
-  `[Object]` where node keeps going. `examples/conformance/assert.ts` holds
-  every message against node word for word and `testrunner.sh` compares the
+  `[Object]` where node keeps going. `tests/conformance/assert.ts` holds
+  every message against node word for word and `just testrunner` compares the
   whole failure block.
 - **A failing test reports no stack and no assertion properties.** Node prints
   the stack under the message and then `actual`, `expected`, `operator` and
@@ -2646,7 +2646,7 @@ that nobody wrote down is the failure mode, not the approximation.
   `expected`, `actual` or `operator`. There are no JavaScript frames to walk
   here, every one having been compiled away, and an `AssertionError` is the
   program's own `Error` with its `name` set: the class is not a value, so
-  there is nothing to hang the other four on. `testrunner.sh` normalises
+  there is nothing to hang the other four on. `just testrunner` normalises
   exactly this and compares everything else exactly.
 - **Under the TAP reporter a test's own output is not commented out.** Node
   forwards it as a `test:stdout` event and the reporter writes `# ` in front
@@ -2696,7 +2696,7 @@ that nobody wrote down is the failure mode, not the approximation.
   lone surrogates and a digit in the wrong place. This writes the digits. It is
   the one divergence here that is node being wrong rather than this compiler
   choosing differently, and matching it would mean emitting invalid UTF-16 on
-  purpose. `examples/divergent/intl_astral_exponent.ts` holds the code points
+  purpose. `tests/divergent/intl_astral_exponent.ts` holds the code points
   of both.
 - **The IANA time zone database is the platform's, where node bundles its own.**
   `lib/temporal/tzif.ts` reads `/usr/share/zoneinfo`, which is RFC 8536 TZif on
@@ -2718,7 +2718,7 @@ that nobody wrote down is the failure mode, not the approximation.
   store at all is an error naming that rather than a connection that trusts
   nothing. A program that wants an exact set passes `ca`, and then neither list
   is consulted and the two engines agree by construction, which is what
-  `examples/extensions/tls.ts` does.
+  `tests/extensions/tls.ts` does.
 - **A value in an `unknown`'s described box is printed only after it has been
   narrowed.** The box stands for every type outside the six an `unknown` names,
   and the printer is emitted from the type rather than discovered from the
@@ -2738,7 +2738,7 @@ that nobody wrote down is the failure mode, not the approximation.
   three places a payload is walked: the narrowing, the printer and
   `JSON.stringify`. One that came from a typed value throws a `TypeError`
   naming itself, where node reads it and answers its elements.
-  `examples/divergent/unknown_array.ts` is the case, and everything the tag
+  `tests/divergent/unknown_array.ts` is the case, and everything the tag
   alone can answer, `Array.isArray`, `typeof`, identity and a comparison with
   `undefined`, agrees with node.
 - **A document nested deeper than ten thousand is refused**, as a `RangeError`,
@@ -2751,7 +2751,7 @@ that nobody wrote down is the failure mode, not the approximation.
   `SyntaxError`**, there being one error class here. `e.name` and what an
   uncaught one prints are node's; `e instanceof SyntaxError` is a compile error
   naming the class. Every message, position, line and column is node's, which
-  `examples/conformance/json_parse.ts` pins.
+  `tests/conformance/json_parse.ts` pins.
 - **A record's names come out in the order they were written**, where node puts
   the ones that look like array indices first and in numeric order. That is
   V8's ordinary property order and it is observable through `console.log`,
@@ -2798,7 +2798,7 @@ that nobody wrote down is the failure mode, not the approximation.
   destination has finished, so emitting the pair from either end of the pipe
   gets two of the four in the wrong place. `ts_stream_pipe_to` reads the web
   stream underneath and the node-shaped `Readable` is never told, which is what
-  a hook for it would change. `examples/conformance/pipeline.ts` covers the
+  a hook for it would change. `tests/conformance/pipeline.ts` covers the
   destination and the callback, which is what `pipeline` exists to report
   through.
 - **An entry added while a collection is being walked is not visited**, where
@@ -2821,8 +2821,8 @@ that nobody wrote down is the failure mode, not the approximation.
   rather than whose binary is running. Absent sent every cross-runtime library
   past its bun, deno and node branches into the browser one, which is the
   surface supported least here. The value is the version `mise.toml` pins, so
-  the claim is exactly what `conformance.sh` holds this compiler identical to,
-  and `examples/conformance/versions.ts` fails if the two drift. Nothing else
+  the claim is exactly what `just conformance` holds this compiler identical to,
+  and `tests/conformance/versions.ts` fails if the two drift. Nothing else
   is invented: there is no `openssl`, `v8`, `uv` or `icu` here to report, and
   each becomes a key the day its library is linked.
 - **A failed `fetch` says what went wrong in its message, where node says
@@ -2837,7 +2837,7 @@ that nobody wrote down is the failure mode, not the approximation.
   whole before any of it means anything, so the response is held until the
   body is complete and then handed over; everything a program can ask is the
   same, and what differs is that `res.body` yields once. An uncompressed body
-  streams as it arrives, which `examples/extensions/fetch_stream.ts` pins.
+  streams as it arrives, which `tests/extensions/fetch_stream.ts` pins.
 - **`Headers.entries()`, `keys()` and `values()` answer arrays where node
   answers iterators.** The order, the folding, the comma-joining and where
   `set-cookie` sits are all node's, which is what a program can see;
@@ -2858,7 +2858,7 @@ that nobody wrote down is the failure mode, not the approximation.
   produces: `-0.0 / 0.0` on x86 is `0xffc00000`, and the same expression
   folded at compile time is `0x7fc00000`. Both are NaN to every program that
   prints one, and matching node would mean stopping the optimiser folding
-  constant float arithmetic at all. `examples/wasm/simd/main.ts` covers the
+  constant float arithmetic at all. `tests/wasm/simd/main.ts` covers the
   228 vector opcodes where the answer is pinned; this is the one that is not.
 
 ## What holds while doing any of it
@@ -2867,8 +2867,8 @@ that nobody wrote down is the failure mode, not the approximation.
   every recipe rebuilds, so a half-finished edit fails a run you were relying on
   and it reads as a regression.
 - An unhandled construct is a compile error naming it.
-- `--rc-check` both ways, and `--stats` flat in the iteration count. `test.sh`
-  runs every file in `examples/leaks/` at two sizes, so a new leak is caught by
+- `--rc-check` both ways, and `--stats` flat in the iteration count. `just conformance`
+  runs every file in `tests/leaks/` at two sizes, so a new leak is caught by
   adding the case rather than by remembering to measure.
 - `benchmarks/micro/run.sh` holds `await` at 9 ms, `spawn` at 2 and `timers`
   at 1, and `benchmarks/run.sh` does not move. `benchmarks/server/run.sh` holds
@@ -2902,7 +2902,7 @@ that nobody wrote down is the failure mode, not the approximation.
   nothing. `ts_bytes_join` and the `RecvWidth` argument beside it are what a
   view's elements are read through.
 - The unit lists in `src/main.rs` are read by `sed` from two shell scripts,
-  `runtime/tests/run.sh` and `runtime/tests/linux/run.sh`, and the second is
+  `just runtime` and `runtime/tests/linux/run.sh`, and the second is
   skipped where the host is already Linux on glibc. Moving or renaming one of
   those arrays fails the first loudly and the second not at all.
 - A vtable is emitted for a class the program can build and for no other, so
@@ -2931,7 +2931,7 @@ that nobody wrote down is the failure mode, not the approximation.
   bytes every time a stream reports a failure. `tsi_error_ops->drop` is the
   one to call, which is how `http.c` and `httpc.c` already spell it. Five
   places had it wrong and none of them was caught by `--rc-check`, the count
-  being balanced; `examples/leaks/file_streams.ts` at two sizes is what found
+  being balanced; `tests/leaks/file_streams.ts` at two sizes is what found
   it, once a case that fails an open was added to it.
 - `ts_promise_settled` answers *whether* a promise settled and never which
   way, so `ts_promise_settled(p) == 2` is never true. Five callers read it as
@@ -3003,7 +3003,7 @@ that nobody wrote down is the failure mode, not the approximation.
   value's own type, so `resolve` has to pack them the way that type unpacks
   them. `new Promise<boolean>` went through `ts_resolve_f64`, whose `1.0` has a
   low bit of zero: every one of them settled `false`, whichever way it was
-  resolved and however it was awaited. `examples/conformance/async_values.ts`
+  resolved and however it was awaited. `tests/conformance/async_values.ts`
   covers each width now.
 - Every declaration in an overload set is a `function` at the top level and
   only one of them has a body. `build_functions` skips the bodyless ones and

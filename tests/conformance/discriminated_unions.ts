@@ -94,7 +94,7 @@ function pick(ok: boolean, i: number): Settled {
 console.log(show(pick(true, 7)), show(pick(false, 8)));
 
 // Built and released in a loop, so the tag-dispatching release runs many times
-// over both layouts. `examples/leaks/rejection_and_all.ts` is the measured
+// over both layouts. `tests/leaks/rejection_and_all.ts` is the measured
 // version of this shape.
 let acc = 0;
 for (let i = 0; i < 300; i++) {

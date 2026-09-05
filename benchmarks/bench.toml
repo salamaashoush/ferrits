@@ -1,0 +1,153 @@
+# Every suite `just bench` knows, and what each needs beyond a file.
+#
+# A case is a program that prints `<name>:<milliseconds>` for each thing it
+# timed, the inner loop and not the process, and whose last line is a
+# checksum every engine has to agree on: a case that got faster by doing
+# less work is reported rather than believed. Node and bun run the `.ts`,
+# or the `.mjs` beside it where one exists, which is how a case reaches a
+# surface only this compiler has.
+#
+# A program that times several things names them in `cases`, and each is a
+# row; otherwise the first timing line is the row.
+#
+# `{work}` in a command is a scratch directory the suite keeps for the run.
+# `flags` are the compiler's, on top of `--release`; `args` are the
+# program's. A `reference` is a floor written in another language, built
+# once and measured in the same rounds.
+#
+# The suites that need a server or a second process stay as their scripts,
+# named under `script`, and `just bench <name>` runs them as they are.
+
+[[suite]]
+name = "suite"
+doc = "the vendored benchmark suite: loops, arrays, objects, strings, closures"
+files = "benchmarks/suite/*.ts"
+skip = ["01_startup"]
+flags = ["--unchecked-index"]
+
+[[suite]]
+name = "micro"
+doc = "one operation each: awaits, bigints, buffers, JSON, paths, regexes"
+files = "benchmarks/micro/*.ts"
+flags = ["--unchecked-index"]
+
+[[suite]]
+name = "objects"
+doc = "millions of objects: layout, walk order and dispatch depth"
+files = "benchmarks/objects/*.ts"
+flags = ["--unchecked-index"]
+
+[[suite]]
+name = "dispatch"
+doc = "method calls: monomorphic, polymorphic, accessors, instanceof"
+files = "benchmarks/dispatch/*.ts"
+flags = ["--unchecked-index"]
+
+[[suite]]
+name = "json"
+doc = "JSON.parse and JSON.stringify over one corpus, against serde_json"
+files = [
+  "benchmarks/json/parse_api.ts",
+  "benchmarks/json/parse_text.ts",
+  "benchmarks/json/parse_num.ts",
+  "benchmarks/json/write_unknown.ts",
+  "benchmarks/json/roundtrip.ts",
+]
+flags = ["--unchecked-index"]
+setup = ["node benchmarks/json/dump.ts {work}/corpus"]
+args = ["{work}/corpus"]
+
+[suite.reference]
+name = "serde"
+build = "cargo build --release --quiet --manifest-path benchmarks/json/serde/Cargo.toml"
+run = "benchmarks/json/serde/target/release/json-reference {case} {work}/corpus"
+
+[[suite]]
+name = "crypto"
+doc = "hashing through BoringSSL, against node's OpenSSL and bun's"
+files = ["benchmarks/crypto/hash.ts"]
+
+[[suite]]
+name = "sqlite"
+doc = "sqlite through the bound library, against node's, bun's and C"
+files = ["benchmarks/sqlite/bench.ts"]
+cases = ["sqlite_insert", "sqlite_get", "sqlite_all", "sqlite_strict"]
+setup = [
+  "clang -O2 -w -Iruntime/vendor/sqlite {sqlite_defines} -c runtime/vendor/sqlite/sqlite3.c -o {work}/sqlite3.o",
+  "clang -O2 -Iruntime/vendor/sqlite benchmarks/sqlite/bench.c {work}/sqlite3.o -o {work}/c -lpthread -lm -ldl",
+]
+
+[suite.reference]
+name = "c"
+run = "{work}/c"
+
+[[suite]]
+name = "ffi"
+doc = "a C call through node:ffi, against node's, bun's own and a C floor"
+files = ["benchmarks/ffi/bench.ts"]
+cases = ["ffi_addi"]
+setup = [
+  "clang -O2 -shared -fPIC benchmarks/ffi/lib.c -o {work}/libbench.so",
+  "clang -O2 benchmarks/ffi/floor.c -o {work}/c -ldl",
+]
+args = ["{work}/libbench.so"]
+
+[suite.reference]
+name = "c"
+run = "{work}/c {work}/libbench.so"
+
+# What needs a server, a second process, a window or minutes: the scripts.
+[[suite]]
+name = "server"
+doc = "HTTP throughput and latency under a load generator, against node and bun"
+script = "benchmarks/server/run.sh"
+
+[[suite]]
+name = "http2"
+doc = "HTTP/2 under load"
+script = "benchmarks/http2/run.sh"
+
+[[suite]]
+name = "net"
+doc = "a TCP echo server"
+script = "benchmarks/net/run.sh"
+
+[[suite]]
+name = "dgram"
+doc = "UDP ping-pong"
+script = "benchmarks/dgram/run.sh"
+
+[[suite]]
+name = "dns"
+doc = "resolver round trips"
+script = "benchmarks/dns/run.sh"
+
+[[suite]]
+name = "postgres"
+doc = "postgres against bun's client and libpq; needs a server"
+script = "benchmarks/postgres/run.sh"
+
+[[suite]]
+name = "napi"
+doc = "Node-API addons: oxc, swc and rspack through the boundary"
+script = "benchmarks/napi/run.sh"
+
+[[suite]]
+name = "modules"
+doc = "a generated module graph, compile time and run time"
+script = "benchmarks/modules/run.sh"
+
+[[suite]]
+name = "startup"
+doc = "hello world: bytes shipped and milliseconds to start, against every runtime"
+script = "benchmarks/startup.sh"
+
+[[suite]]
+name = "memory"
+doc = "peak RSS and bytes live at exit"
+script = "benchmarks/memory.sh"
+
+[[suite]]
+name = "tui"
+doc = "what a frame costs"
+script = "benchmarks/tui/bench.sh"

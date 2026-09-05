@@ -5,7 +5,7 @@
 // here the first answers a promise and the second is an object fed a chunk at
 // a time that hands back what came out. `zlib.reference.ts` beside this is the
 // same program against node's own, with `util.promisify` and a `data` listener
-// standing in, and `test.sh` requires the two to print the same thing.
+// standing in, and `just conformance` requires the two to print the same thing.
 //
 // What is compared is behaviour and not bytes: this is zlib-ng and node is
 // zlib, and two compressors are allowed to disagree about the stream at the

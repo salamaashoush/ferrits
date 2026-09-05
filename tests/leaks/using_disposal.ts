@@ -1,6 +1,6 @@
 // What a `using` scope still holds once it has left.
 //
-//   ./target/release/tsllvm --stats examples/leaks/using_disposal.ts -o /tmp/t
+//   ./target/release/tsllvm --stats tests/leaks/using_disposal.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `live=` has to be the same at both sizes.

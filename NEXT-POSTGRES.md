@@ -158,7 +158,7 @@ gives: what the binder cannot say is `Cell::Any` and the dynamic row, and
 nothing is ever guessed.
 
 **A live server is rejected for the reason sqlx's default is.**
-`reproducible.sh` exists because a build that depends on state the source does
+`just reproducible` exists because a build that depends on state the source does
 not pin is a build nobody else can repeat. A connection string in
 `tsconfig.json` could be an opt-in later; it is not the default and never the
 only source.
@@ -167,7 +167,7 @@ only source.
 
 `runtime/pg.c` is the protocol, `src/api/pg.rs` the surface, `src/rt/pg.rs` the
 helpers and `src/build/lower/pg.rs` the binds and the field reads.
-`examples/sql/hello.ts` runs and `benchmarks/postgres/run.sh` starts its own
+`tests/sql/hello.ts` runs and `benchmarks/postgres/run.sh` starts its own
 postgres in docker, loads a hundred thousand rows and prints this:
 
     engine      select all  point get     insert  pipelined       copy
@@ -546,7 +546,7 @@ place and `max` at its default of one:
 Taken again on the final state, with the pool, the binder, the pin carrying
 types, `values`, `LISTEN` and the `Date` decoding all in. Every column computes
 the same `check:` value. The read column is *at* the floor, so what the borrow added to a row is below what this can measure, which
-is what a bit test and a branch should be. `examples/sql/hello.ts` also
+is what a bit test and a branch should be. `tests/sql/hello.ts` also
 produces byte-identical output under the binary before this change and the one
 after, which is the stronger statement: the default pool of one does exactly
 what one connection did.
@@ -577,7 +577,7 @@ than absent, so a program that writes it is told which member is missing.
 postgres's own parser while the program compiles, and what comes back for one
 postgres will not take is postgres's own message at postgres's own cursor.**
 `pgcheck/` is the crate, `src/infer/pgsql.rs` is the pass, and
-`examples/sql/refused/` is what pins it.
+`tests/sql/refused/` is what pins it.
 
     SELEC id, name FROM people WHERE id = ${id}
     postgres: syntax error at or near "SELEC"
@@ -672,11 +672,11 @@ the same holds for `new DatabaseSync` reached that way.
 ### How it is gated, which is a gate of its own
 
 `tsc` cannot resolve `tsllvm:sql` at all, so a probe importing it fails
-`types.sh`'s first check for a reason that says nothing about this compiler;
-and neither engine has the surface, so `conformance.sh` cannot run one either.
+`just types`'s first check for a reason that says nothing about this compiler;
+and neither engine has the surface, so `just conformance` cannot run one either.
 `benchmarks/postgres/check.sh` is what does, and it needs no server: every
-refusal in `examples/sql/refused/` pinned to its own message, and every example
-under `examples/sql/` still compiling, which is the half that would catch a
+refusal in `tests/sql/refused/` pinned to its own message, and every example
+under `tests/sql/` still compiling, which is the half that would catch a
 checker that refused everything. `just pg` runs it and `just ready` includes
 it, where `benchmarks/postgres/run.sh` cannot be.
 
@@ -685,8 +685,8 @@ it, where `benchmarks/postgres/run.sh` cannot be.
 **A statement resolved against the `CREATE TABLE` the program's own source
 carries: its result column names, `SELECT *` and a join included, and a cell of
 one member rather than five for every column whose type that schema declares.**
-`src/infer/pgbind.rs` is the walk, `examples/sql/refused/bind_*.ts` are its
-refusals, and `examples/sql/hello.ts` is what it answers.
+`src/infer/pgbind.rs` is the walk, `tests/sql/refused/bind_*.ts` are its
+refusals, and `tests/sql/hello.ts` is what it answers.
 
 ### What it is worth, which is the same answer sqlite gave
 
@@ -801,8 +801,8 @@ mapping could have gone wrong.
 
 **`tsllvm.toml`, the first one at or above the entry, names the schema a
 program is checked against.** `src/config.rs` is the reader,
-`examples/sql/schema/` is a whole program using it, and
-`examples/sql/refused/badconfig/` is what pins a misspelled key.
+`tests/sql/schema/` is a whole program using it, and
+`tests/sql/refused/badconfig/` is what pins a misspelled key.
 
     [sql]
     postgres = "./schema.sql"                        # one file
@@ -812,7 +812,7 @@ program is checked against.** `src/config.rs` is the reader,
 That is the line that matters most in this whole area, because a postgres
 program *normally* has no `CREATE TABLE` in it at all: the server is older than
 the source and was made by somebody else. Such a program got nothing from the
-binder and now gets all of it. `examples/sql/schema/main.ts` has not one
+binder and now gets all of it. `tests/sql/schema/main.ts` has not one
 `CREATE` in it and reads a `SELECT *` as a laid-out record with a narrowed cell
 per column.
 
@@ -957,7 +957,7 @@ now, and the descriptor goes back to blocking before anything writes the
 
 **Closing before the loop has run.** `pool.close()` on the line after a
 `NOTIFY` stops the listening before the notification arrives, because the loop
-runs when the body returns. That is not a bug and is what `examples/sql/hello.ts`
+runs when the body returns. That is not a bug and is what `tests/sql/hello.ts`
 shows by closing from inside the callback instead.
 
 ### What the slice does not have, in the order it is worth having
@@ -1014,7 +1014,7 @@ wrong `number` does.
 **A `numeric` stays a `string`, and that is a decision.** The digits postgres
 printed are exact and a double is not, so converting one would lose precision
 on the column whose whole purpose is not to;
-`examples/sql/refused/numeric_is_text.ts` pins it. `uuid`, `json` and the rest
+`tests/sql/refused/numeric_is_text.ts` pins it. `uuid`, `json` and the rest
 stay strings for the plainer reason that `JSON.parse(s)` is one call and a
 parsed value has no static type to be.
 
@@ -1034,7 +1034,7 @@ all.** The size a map answers is a double and the length an array answers is an
 emitted was `sitofp i64` in front of a double and the assembler refused the
 module: `console.log(new Map([["k", 1]]))` did not build. It stayed invisible
 because the `Date` refusal fired first for the row that found it, and because
-nothing under `examples/conformance/` logged one. `inspect.ts` does now.
+nothing under `tests/conformance/` logged one. `inspect.ts` does now.
 
 ## What a first slice is, and what it has to answer
 
@@ -1085,7 +1085,7 @@ out back to back, and how does that read.
 - **A value that may be absent has to be tested before it is bound.**
   `ts_str_flatten` of the singleton a `string | null` holds when it is absent
   reads a header that is not there, and what the program gets is a
-  segmentation fault rather than an error. `examples/sql/hello.ts` found it
+  segmentation fault rather than an error. `tests/sql/hello.ts` found it
   within a minute of `runMany` existing, because a `note` column is nullable
   and every real table has one.
 - **A `\` at the end of a line in a Rust string does not survive a heredoc.**

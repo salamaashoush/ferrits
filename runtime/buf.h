@@ -9,7 +9,7 @@
 // memory holding bytes, never a `TsString` or an object header, so nothing in
 // it is reachable from the program and nothing in it is reference counted. The
 // runtime's own allocator is deliberately not used: `tsi_bump_k` blocks are
-// what `rc::runtime_counts` and the `live=` figure in `examples/leaks/`
+// what `rc::runtime_counts` and the `live=` figure in `tests/leaks/`
 // measure, and scratch that passed through there would read as a leak. A value
 // crosses into the counted world at exactly one point per user, where the
 // finished bytes are copied into a `TsString`.

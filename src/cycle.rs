@@ -189,7 +189,7 @@ pub fn analyse(a: &Analysis, envs: &[Vec<EnvSlot>], frames: &[Vec<FrameSlot>]) -
         }
     }
     // Sorted, so the numbers do not depend on hash iteration and
-    // `reproducible.sh` keeps holding.
+    // `just reproducible` keeps holding.
     rest.sort_by_key(owner_key);
     for o in rest {
         id.insert(o, next);

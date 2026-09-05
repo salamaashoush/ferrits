@@ -1,0 +1,5 @@
+# `cargo gate ...` is the runner under `gate/`, which every `just` recipe that
+# tests, checks or benchmarks goes through. Release, because it hashes the
+# compiler and every program it compiles on every run.
+[alias]
+gate = "run --quiet --release --package gate --"

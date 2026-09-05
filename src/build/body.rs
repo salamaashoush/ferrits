@@ -179,7 +179,7 @@ impl<'a> Builder<'a> {
     /// its value for the program and the process ending is what releases it. A
     /// worker's thread ends while the process runs, so one it left holding a
     /// value is a leak that grows with the number of workers started, which
-    /// `examples/leaks/workers.ts` is what caught.
+    /// `tests/leaks/workers.ts` is what caught.
     ///
     /// A store rather than a release, because the builder never writes one:
     /// overwriting a counted global is already how the counting pass is told

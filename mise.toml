@@ -5,7 +5,7 @@
 # gate that fails.
 
 [tools]
-# `conformance.sh` calls a program identical when it matches node, so which
+# `just conformance` calls a program identical when it matches node, so which
 # node decides what "identical" means, and the answer moved between releases:
 # 26 names the path in a failed `read` and 22 does not. A machine's own default
 # would make the gate pass or fail by which node happened to be installed,
@@ -14,7 +14,7 @@
 #
 # 26 is also the first that cannot run an `enum` at all. It strips types rather
 # than transforming them and `--experimental-transform-types`, which generated
-# the code an enum needs, was removed. `conformance.sh` says so per file rather
+# the code an enum needs, was removed. `just conformance` says so per file rather
 # than dropping node from the comparison quietly, which is what it used to do.
 node = "26.8.1"
 
@@ -22,7 +22,7 @@ node = "26.8.1"
 # JavaScriptCore, which writes its own messages for a shared failure:
 # `atob` reports one message where node reports two, and `URI malformed` is
 # `URI error` there. Files declare that with `bun-diverges`, and
-# `conformance.sh` fails a declaration that has stopped being true, so a bun
+# `just conformance` fails a declaration that has stopped being true, so a bun
 # upgrade that fixed one would break the gate rather than pass it quietly.
 bun = "1.4.0"
 
@@ -35,7 +35,7 @@ just = "latest"
 #   clang and LLVM's `opt`  the runtime is C compiled with `-Werror` and the
 #                           IR goes through the verifier at -O0, -O2 and -O3.
 #                           `TSLLVM_CLANG` names a clang somewhere else, and
-#                           `test.sh` says so rather than passing quietly when
+#                           `just conformance` says so rather than passing quietly when
 #                           there is no `opt` to verify with.
 #   docker                  `just linux` builds the runtime in a container.
 #                           Without one the Linux half of the gate is skipped.

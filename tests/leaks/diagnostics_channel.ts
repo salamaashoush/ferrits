@@ -8,7 +8,7 @@
 //
 // `node:diagnostics_channel`'s subscriptions, at two sizes.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/diagnostics_channel.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/diagnostics_channel.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes. A subscription

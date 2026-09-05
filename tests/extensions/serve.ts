@@ -2,7 +2,7 @@
 //
 // `serve` is not JavaScript and neither is `net/promises`, so no engine can run
 // this file. `serve.reference.ts` beside it is the same service written against
-// node's own `http` and `net`, and `test.sh` runs that one under the engine and
+// node's own `http` and `net`, and `just conformance` runs that one under the engine and
 // requires the output to be identical.
 //
 // What the two files differ in is the whole argument for this shape. Here the

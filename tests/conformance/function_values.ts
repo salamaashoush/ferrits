@@ -134,7 +134,7 @@ console.log(howMany("x"), howMany("x", "y", "z"));
 //
 // What the widest does not say is which calls those are, so the set is checked
 // first, in declaration order and first match wins, which is `tsc`'s rule.
-// `examples/types/overload_no_signature.ts` is the call that fits the widest
+// `tests/types/overload_no_signature.ts` is the call that fits the widest
 // and matches no signature, which `tsc` refuses too.
 interface SetHeader {
   (name: "Content-Type", value?: string, opts?: { append?: boolean }): string;

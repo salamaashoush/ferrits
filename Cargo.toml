@@ -10,7 +10,7 @@ edition = "2021"
 # same amalgamation a program links and the second the parser postgres itself
 # is built from.
 [workspace]
-members = ["sqlcheck", "pgcheck"]
+members = ["sqlcheck", "pgcheck", "gate"]
 
 [dependencies]
 oxc_allocator = "=0.147.0"
@@ -87,14 +87,17 @@ toml = "=1.1.5"
 [build-dependencies]
 miniz_oxide = "=0.8.9"
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unsafe_code = "forbid"
 absolute_paths_not_starting_with_crate = "deny"
 non_ascii_idents = "deny"
 unit_bindings = "deny"
 unused_unsafe = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 # The individually chosen half of oxc's set, at the level the rest of this file
 # holds things to. The groups themselves are not on: `pedantic` and `nursery`

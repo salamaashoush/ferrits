@@ -97,8 +97,8 @@ library module, and a library class is an ordinary program class with no
 `using` used to be worse than missing. It parsed as an ordinary binding and
 compiled as one, so the declaration succeeded and the disposal never ran; it
 was then refused by name, and it is built now.
-`examples/conformance/using_disposal.ts` holds the scope exit against node and
-`examples/leaks/using_disposal.ts` holds what it gives back.
+`tests/conformance/using_disposal.ts` holds the scope exit against node and
+`tests/leaks/using_disposal.ts` holds what it gives back.
 
 ## How the ledger is built, and why not by grep
 
@@ -137,7 +137,7 @@ one. Reducing `undeclared` is the working loop, and `declared` is where a member
 goes on the way to `built`.
 
 What no probe here can see is a member this compiler accepts and gets wrong.
-That is `./test.sh` and `./conformance.sh`, which is why a member built for the
+That is `just conformance`, which is why a member built for the
 first time needs an example beside it.
 
 ## The work, in value order
@@ -201,7 +201,7 @@ signature asks for it, and asking is what that arm does instead.
 The walk stops at the shortest source, which is the specification's default
 mode. `longest` and `strict` change what a step holds rather than how many
 there are, so the options bag is refused by name. Neither node 26.8.1 nor
-tsc 7.0.2 has the member, so `examples/conformance/iterator_zip.ts` compares
+tsc 7.0.2 has the member, so `tests/conformance/iterator_zip.ts` compares
 against bun alone and declares `TS2339`, which is the shape `sum_precise.ts`
 already has.
 
@@ -276,13 +276,13 @@ just ready        # everything, once, on the final state
 The bar. Every member of the edition is either built and byte-identical against
 a runtime that has it, or a declared `Todo` that refuses by name. Nothing in
 that set may be silently absent. Every new member gets an example that runs
-under bun, node and `tsc --strict`, which is what `conformance.sh` already
+under bun, node and `tsc --strict`, which is what `just conformance` already
 requires.
 
 ## The traps
 
 **No engine has all of it, and neither does `tsc`.** Check every member against
-all three before writing its test, because `conformance.sh` runs all three legs.
+all three before writing its test, because `just conformance` runs all three legs.
 
 ```
                         node 26.8.1   bun 1.4.0   tsc 7.0.2 --lib esnext
@@ -295,7 +295,7 @@ Atomics.pause                yes         yes       yes
 Temporal                     yes         yes       yes
 ```
 
-`conformance.sh` and `types.sh` now ask `tsc` for `--lib esnext` rather than
+`just conformance` and `just types` now ask `tsc` for `--lib esnext` rather than
 `--lib es2025`, which the comment beside the flags always said they should: the
 library is meant to be the newest one, and a year stops being newest. Under
 `es2025` every ES2026 member read as missing rather than as used wrongly. What
@@ -398,8 +398,8 @@ both are there, and `just rc` and `just sanitize` are the gates for it rather
 than `cargo build`.
 
 **node no longer takes `--experimental-transform-types`.** 26 removed it and
-strips types by default, which cannot run an `enum`. `test.sh` and
-`conformance.sh` both probe for this already and pick the flag or drop node for
+strips types by default, which cannot run an `enum`. `just conformance` and
+`just conformance` both probe for this already and pick the flag or drop node for
 that one file; a new gate that hardcodes the flag will fail on this node.
 
 **`finished-proposals.md` moves.** The copy these counts were taken from was

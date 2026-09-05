@@ -1,7 +1,7 @@
 // Timers armed and cleared and armed again, which is what a server with a
 // timeout per connection does.
 //
-//   ./target/release/tsllvm build --stats examples/leaks/timers.ts -o /tmp/t
+//   ./target/release/tsllvm build --stats tests/leaks/timers.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.
