@@ -104,7 +104,17 @@ typedef struct TsGroupReg {
 
 /// Which combinator a group is, which decides when it is done and what it
 /// answers with.
-enum { TS_GROUP_ALL = 0, TS_GROUP_RACE = 1, TS_GROUP_ANY = 2 };
+enum {
+  TS_GROUP_ALL = 0,
+  TS_GROUP_RACE = 1,
+  TS_GROUP_ANY = 2,
+  // The two whose *answer* is a layout only the compiler knows, so the group
+  // is the wait alone: it fulfils with nothing and the coroutine the lowering
+  // writes builds the value once it has. `allSettled` waits for all of them
+  // and `any` for the first to fulfil.
+  TS_GROUP_SETTLED = 3,
+  TS_GROUP_FIRST_OK = 4,
+};
 
 /// What a `Promise.all` is still waiting for: how many of its inputs have not
 /// settled, and whether one of them rejected. Both are written by the settle
@@ -699,7 +709,10 @@ static int group_ready(const TsGroupWait *g) {
     // which is what JavaScript answers.
     case TS_GROUP_RACE: return g->first != NULL;
     // The first to fulfil, or every one of them having rejected.
-    case TS_GROUP_ANY: return g->good != NULL || g->pending == 0;
+    case TS_GROUP_ANY:
+    case TS_GROUP_FIRST_OK: return g->good != NULL || g->pending == 0;
+    // Every input, however each settled.
+    case TS_GROUP_SETTLED: return g->pending == 0;
     // Every input, or the first rejection.
     default: return g->failed || g->pending == 0;
   }
@@ -2251,6 +2264,30 @@ static void group_finish(void *ctx) {
     const TsElemOps *ops = bad->error_ops;
     if (e && ops && ops->dup) ops->dup(e);
     settle(out, 2, 0, e, ops);
+    return;
+  }
+  // The two whose answer the compiler builds: these only say the wait is over,
+  // and the coroutine reading the inputs is what turns them into a value.
+  //
+  // `any` carries the winning index across, because which input fulfilled
+  // first is a fact about *time* and the group is the only thing that saw it:
+  // a scan afterwards would answer the lowest index instead. Minus one where
+  // every one of them rejected, which is the `AggregateError` case.
+  if (g->kind == TS_GROUP_FIRST_OK) {
+    int64_t at = -1;
+    for (int64_t i = 0; i < ps->len; i++) {
+      if ((TsPromise *)ts_load_ptr(ps->data + i * 8) == g->good) {
+        at = i;
+        break;
+      }
+    }
+    uint64_t bits;
+    memcpy(&bits, &at, sizeof at);
+    settle(out, 1, bits, NULL, NULL);
+    return;
+  }
+  if (g->kind == TS_GROUP_SETTLED) {
+    settle(out, 1, 0, NULL, NULL);
   }
 }
 
@@ -2322,6 +2359,27 @@ int64_t ts_promise_any_wait(TsArray *ps) {
   }
   group_free(g);
   return at;
+}
+
+// A promise that fulfils once every input has settled, however each did.
+//
+// `Promise.allSettled` answers an array of `{ status, value }` and
+// `{ status, reason }` objects, which are layouts only the compiler knows. So
+// this is the wait on its own: the coroutine the lowering writes awaits it and
+// reads the inputs, which have all settled by then.
+TsPromise *ts_group_settled(TsArray *ps) {
+  TsGroupWait *g = group_new(ps, TS_GROUP_SETTLED, NULL, 1);
+  group_arm(g);
+  return g->out;
+}
+
+// The same for `Promise.any`: fulfils once one input has fulfilled or every
+// one of them has rejected. Which index won, and the `AggregateError` for the
+// case where none did, are both the compiler's to work out afterwards.
+TsPromise *ts_group_first_ok(TsArray *ps) {
+  TsGroupWait *g = group_new(ps, TS_GROUP_FIRST_OK, NULL, 1);
+  group_arm(g);
+  return g->out;
 }
 
 TsPromise *ts_promise_all(TsArray *ps) {

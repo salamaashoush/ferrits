@@ -3,6 +3,27 @@
 use super::super::*;
 use super::Cx;
 
+/// What an `allSettled` outcome object is made of: the two member layouts and
+/// where each field sits in them.
+///
+/// One struct rather than twelve parameters, because the loop that fills them
+/// in is written in a coroutine body and the caller that works them out is
+/// not.
+struct SettledShapes {
+    ok_shape: u32,
+    bad_shape: u32,
+    ok_status_i: u32,
+    ok_value_i: u32,
+    ok_value_ty: Ty,
+    ok_value_r: Repr,
+    bad_status_i: u32,
+    bad_reason_i: u32,
+    bad_reason_ty: Ty,
+    bad_reason_r: Repr,
+    ok_lit: u32,
+    bad_lit: u32,
+}
+
 impl<'a> Builder<'a> {
     /// An array the runtime built rather than the compiler.
     ///
@@ -425,32 +446,134 @@ impl<'a> Builder<'a> {
         };
         let value = *value;
         let (arv, at, ar) = self.expr(arg)?;
+        let ps_ty = at.clone();
         let ps = self.materialise(arv, at, ar);
-        let Some(ps_l) = ps.local() else {
-            return err(self.file, span, "`Promise.any` needs its array in a local");
-        };
 
-        let won = self.into_temp(
-            self.rt_call_args("ts_promise_any_wait", vec![ps.clone()]),
-            Ty::Num,
-            Repr::Int,
+        // The wait, which is a registration on every input rather than a
+        // nested pump, and which carries the winning index across: which input
+        // fulfilled *first* is a fact about time that only the group saw, and
+        // a scan afterwards would answer the lowest index instead.
+        let gp_ty = Ty::Promise(Box::new(Ty::Num));
+        self.used_rt.insert("ts_group_first_ok");
+        let gp_rv = self.rt_call("ts_group_first_ok", vec![ps.clone()], gp_ty.clone(), Repr::F64);
+        let gp = self.materialise(gp_rv, gp_ty.clone(), Repr::F64);
+
+        let frame_idx = self.frames.len() as u32;
+        self.frames.push(vec![
+            FrameSlot { ll: "ptr", ty: gp_ty.clone(), cell: false },
+            FrameSlot { ll: "ptr", ty: ps_ty.clone(), cell: false },
+        ]);
+        let name = format!("ts.any.{frame_idx}");
+        let saved = self.swap_out();
+        let built = self.any_body(&name, frame_idx, &gp_ty, &ps_ty, &value);
+        self.swap_in(saved);
+        self.extra.push(built?);
+
+        let fr = self.into_temp(
+            RValue::Call {
+                func: Callee::Runtime("ts_alloc"),
+                args: vec![Operand::Const(Const::FrameSize(frame_idx))],
+            },
+            Ty::Undef,
+            Repr::F64,
         );
-        self.used_rt.insert("ts_promise_any_wait");
+        self.used_rt.insert("ts_alloc");
+        let Some(fr_l) = fr.local() else {
+            return err(self.file, span, "the reaction frame needs a local");
+        };
+        self.emit(StmtKind::Assign(
+            Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) },
+            RValue::Use(gp.clone()),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Field { base: fr_l, index: 1, owner: FieldOwner::Frame(frame_idx) },
+            RValue::Use(ps),
+        ));
+        self.used_rt.insert("ts_spawn_reaction");
+        let call = self.rt_call(
+            "ts_spawn_reaction",
+            vec![
+                Operand::Const(Const::FnRef(format!("{name}.body"))),
+                fr,
+                Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
+                Operand::Const(Const::ElemOps(value)),
+                gp,
+            ],
+            ty.clone(),
+            repr,
+        );
+        Ok((call, ty.clone(), repr))
+    }
+
+    /// The body of a `Promise.any`: await the wait, then hand over the
+    /// winner's value or throw the `AggregateError` over every reason.
+    ///
+    /// The throw rather than a rejected promise, because the catch-all every
+    /// coroutine body carries is what turns one into the other, and that is
+    /// the same route a rejection out of an `async function` takes.
+    fn any_body(
+        &mut self,
+        name: &str,
+        frame: u32,
+        gp_ty: &Ty,
+        ps_ty: &Ty,
+        value: &Ty,
+    ) -> R<Body> {
+        let param_lls = vec!["ptr", "ptr"];
+        self.body = Body::new(format!("{name}.body"), (value.clone(), Repr::F64));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let gp = self.body.new_local(gp_ty.clone(), Repr::F64, Some("wait".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(gp),
+            RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
+        ));
+        let ps_l = self.body.new_local(ps_ty.clone(), Repr::F64, Some("inputs".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(ps_l),
+            RValue::Load(Place::Field { base: fr, index: 1, owner: FieldOwner::Frame(frame) }),
+        ));
+
+        // The wait never rejects, so the catch-all this body carries is the
+        // unwind target and there is no pad of its own.
+        let won = self.body.new_temp(Ty::Num, Repr::Int);
+        let after = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(gp)),
+            dest: Some(Place::Local(won)),
+            ret: after,
+            unwind,
+        });
+        self.start(after);
+        let ps = Operand::Copy(Place::Local(ps_l));
+        let won = Operand::Copy(Place::Local(won));
+        let value = value.clone();
         let fulfilled = self.into_temp(
             RValue::Binary(BinOp::Ge, won.clone(), Operand::Const(Const::Int(0))),
             Ty::Bool,
             Repr::Int,
         );
 
-        // One local for the answer, so the two paths join without a phi.
-        let out = self.body.new_local(ty.clone(), Repr::F64, Some("any".into()));
         let ok_b = self.fresh();
         let none_b = self.fresh();
-        let done_b = self.fresh();
         self.terminate(Term::If { cond: fulfilled, then: ok_b, else_: none_b });
 
-        // Something fulfilled: hand its value over, with the reference the
-        // runtime already took.
+        // Something fulfilled: answer with its value, holding the reference
+        // the runtime already took.
         self.start(ok_b);
         let winner = self.into_temp(
             RValue::Load(Place::Index { base: ps_l, index: Box::new(won) }),
@@ -463,18 +586,13 @@ impl<'a> Builder<'a> {
             Repr::Int,
         );
         self.used_rt.insert("ts_promise_take_value");
-        // The bits come back with a reference already taken, so they are
-        // handed straight over rather than read out and packed again. Reading
-        // them out would need converting back, and that conversion is where a
-        // value stops carrying its liveness.
-        let rv = self.rt_call(
-            "ts_promise_resolved_owned",
-            vec![bits, Operand::Const(Const::ElemOps(value.clone()))],
-            ty.clone(),
-            Repr::F64,
-        );
-        self.emit(StmtKind::Assign(Place::Local(out), rv));
-        self.terminate(Term::Goto(done_b));
+        if value == Ty::Void {
+            self.terminate(Term::Return(None));
+        } else {
+            let raw =
+                self.into_temp(RValue::FromBits(bits, value.clone()), value.clone(), Repr::F64);
+            self.terminate(Term::Return(Some(raw)));
+        }
 
         // Every one rejected: collect the reasons and reject with an
         // `AggregateError` over them, which is what node does.
@@ -493,7 +611,7 @@ impl<'a> Builder<'a> {
         );
         let errs = self.materialise(errs_rv, errs_ty, Repr::F64);
         let Some(errs_l) = errs.local() else {
-            return err(self.file, span, "the reasons array needs a local");
+            unreachable!("the reasons array of a `Promise.any` is a local by construction")
         };
         let i = self.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
         self.emit(StmtKind::Assign(
@@ -550,7 +668,6 @@ impl<'a> Builder<'a> {
         // synthesised class is what made `class MyError extends Error` a
         // segfault, and there is no reason to have a second one.
         self.start(built);
-        let agg_ty = Ty::Class("AggregateError".into());
         let agg = self.into_temp(
             RValue::New {
                 class: "AggregateError".into(),
@@ -558,11 +675,11 @@ impl<'a> Builder<'a> {
                 on_stack: false,
                 ctor: false,
             },
-            agg_ty.clone(),
+            Ty::Class("AggregateError".into()),
             Repr::F64,
         );
         let Some(agg_l) = agg.local() else {
-            return err(self.file, span, "the aggregate error needs a local");
+            unreachable!("the aggregate error of a `Promise.any` is a local by construction")
         };
         let msg = self.intern("All promises were rejected");
         let info = self.a.classes["AggregateError"].clone();
@@ -576,6 +693,20 @@ impl<'a> Builder<'a> {
             },
             RValue::Use(Operand::Const(Const::Str(msg))),
         ));
+        // The constructor is not run, so `name` is whatever the block arrived
+        // holding, which is nothing: reading `e.name` off one read a null
+        // string and segfaulted where node prints `AggregateError`.
+        if let Some((ni, _)) = info.field("name") {
+            let nm = self.intern("AggregateError");
+            self.emit(StmtKind::Assign(
+                Place::Field {
+                    base: agg_l,
+                    index: ni as u32,
+                    owner: FieldOwner::Class("AggregateError".into()),
+                },
+                RValue::Use(Operand::Const(Const::Str(nm))),
+            ));
+        }
         self.emit(StmtKind::Assign(
             Place::Field {
                 base: agg_l,
@@ -584,17 +715,13 @@ impl<'a> Builder<'a> {
             },
             RValue::Use(errs),
         ));
-        let rv = self.rt_call(
-            "ts_promise_rejected",
-            vec![agg, Operand::Const(Const::ElemOps(agg_ty))],
-            ty.clone(),
-            Repr::F64,
-        );
-        self.emit(StmtKind::Assign(Place::Local(out), rv));
-        self.terminate(Term::Goto(done_b));
+        // Thrown rather than answered as a rejected promise: the catch-all
+        // this body carries is what turns one into the other, and it is the
+        // route a rejection out of any `async function` takes.
+        let unwind = self.unwind_target();
+        self.terminate(Term::Throw { value: agg, unwind });
 
-        self.start(done_b);
-        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty.clone(), repr))
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
     pub(in crate::build) fn all_settled(
@@ -632,10 +759,164 @@ impl<'a> Builder<'a> {
         let bad_lit = self.intern("rejected");
 
         let (arv, at, ar) = self.expr(arg)?;
+        let ps_ty = at.clone();
         let ps = self.materialise(arv, at, ar);
-        let Some(ps_l) = ps.local() else {
-            return err(self.file, span, "`Promise.allSettled` needs its array in a local");
+        let arr_ty = Ty::Array(Box::new(elem.clone()));
+
+        // The wait, which is a registration on every input rather than a
+        // nested pump: the loop keeps running everything else while this is
+        // outstanding, which is what `Promise.all` already does and what node
+        // does. It fulfils with nothing; the array is built below.
+        let gp_ty = Ty::Promise(Box::new(Ty::Void));
+        self.used_rt.insert("ts_group_settled");
+        let gp_rv = self.rt_call("ts_group_settled", vec![ps.clone()], gp_ty.clone(), Repr::F64);
+        let gp = self.materialise(gp_rv, gp_ty.clone(), Repr::F64);
+
+        // And the value, in a coroutine written for this call. Its only
+        // `await` is of the wait above, so parking, resuming and turning a
+        // throw into a rejection are the machinery `await` already has; this
+        // is `then`'s shape with the loop in place of a callback.
+        let frame_idx = self.frames.len() as u32;
+        self.frames.push(vec![
+            FrameSlot { ll: "ptr", ty: gp_ty.clone(), cell: false },
+            FrameSlot { ll: "ptr", ty: ps_ty.clone(), cell: false },
+        ]);
+        let name = format!("ts.settled.{frame_idx}");
+        let saved = self.swap_out();
+        let built = self.settled_body(
+            &name,
+            frame_idx,
+            &gp_ty,
+            &ps_ty,
+            &arr_ty,
+            &elem,
+            SettledShapes {
+                ok_shape,
+                bad_shape,
+                ok_status_i,
+                ok_value_i,
+                ok_value_ty,
+                ok_value_r,
+                bad_status_i,
+                bad_reason_i,
+                bad_reason_ty,
+                bad_reason_r,
+                ok_lit,
+                bad_lit,
+            },
+        );
+        self.swap_in(saved);
+        self.extra.push(built?);
+
+        let fr = self.into_temp(
+            RValue::Call {
+                func: Callee::Runtime("ts_alloc"),
+                args: vec![Operand::Const(Const::FrameSize(frame_idx))],
+            },
+            Ty::Undef,
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_alloc");
+        let Some(fr_l) = fr.local() else {
+            return err(self.file, span, "the reaction frame needs a local");
         };
+        self.emit(StmtKind::Assign(
+            Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) },
+            RValue::Use(gp.clone()),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Field { base: fr_l, index: 1, owner: FieldOwner::Frame(frame_idx) },
+            RValue::Use(ps),
+        ));
+        self.used_rt.insert("ts_spawn_reaction");
+        let call = self.rt_call(
+            "ts_spawn_reaction",
+            vec![
+                Operand::Const(Const::FnRef(format!("{name}.body"))),
+                fr,
+                Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
+                Operand::Const(Const::ElemOps(arr_ty)),
+                gp,
+            ],
+            ty.clone(),
+            repr,
+        );
+        Ok((call, ty.clone(), repr))
+    }
+
+    /// The body of an `allSettled`: await the wait, then read every input and
+    /// build the object its outcome is.
+    ///
+    /// Hand-built rather than compiled from a source function, because there is
+    /// no source for it. Everything after this is the ordinary coroutine
+    /// pipeline, so `coro::split` turns the `await` into a state machine and
+    /// `rc` places the releases, which is the same deal `reaction_body` takes.
+    fn settled_body(
+        &mut self,
+        name: &str,
+        frame: u32,
+        gp_ty: &Ty,
+        ps_ty: &Ty,
+        arr_ty: &Ty,
+        elem: &Ty,
+        sh: SettledShapes,
+    ) -> R<Body> {
+        let SettledShapes {
+            ok_shape,
+            bad_shape,
+            ok_status_i,
+            ok_value_i,
+            ok_value_ty,
+            ok_value_r,
+            bad_status_i,
+            bad_reason_i,
+            bad_reason_ty,
+            bad_reason_r,
+            ok_lit,
+            bad_lit,
+        } = sh;
+        let param_lls = vec!["ptr", "ptr"];
+        self.body = Body::new(format!("{name}.body"), (arr_ty.clone(), Repr::F64));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let gp = self.body.new_local(gp_ty.clone(), Repr::F64, Some("wait".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(gp),
+            RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
+        ));
+        let ps_l = self.body.new_local(ps_ty.clone(), Repr::F64, Some("inputs".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(ps_l),
+            RValue::Load(Place::Field { base: fr, index: 1, owner: FieldOwner::Frame(frame) }),
+        ));
+
+        // The wait never rejects, so there is no handler here and the
+        // catch-all every coroutine carries is the unwind target.
+        let bits0 = self.body.new_temp(Ty::Num, Repr::Int);
+        let after = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(gp)),
+            dest: Some(Place::Local(bits0)),
+            ret: after,
+            unwind,
+        });
+        self.start(after);
+        let ps = Operand::Copy(Place::Local(ps_l));
+        let elem = elem.clone();
 
         // The output is as long as the input and its payload starts zeroed, so
         // the store into each slot releases nothing.
@@ -653,9 +934,9 @@ impl<'a> Builder<'a> {
             arr_ty.clone(),
             Repr::F64,
         );
-        let out = self.materialise(out_rv, arr_ty.clone(), Repr::F64);
+        let out = self.materialise(out_rv, arr_ty, Repr::F64);
         let Some(out_l) = out.local() else {
-            return err(self.file, span, "the result array needs a local");
+            unreachable!("the result array of an allSettled is a local by construction")
         };
 
         let i = self.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
@@ -797,18 +1078,8 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(end);
-        // The array goes over as a pointer rather than as bits. Converting it
-        // first would make the conversion its last read, so the release pass
-        // would put the release there, before the promise had taken its own
-        // reference. Passing it to the call means it dies at the call, which
-        // is a place the pass already knows to release after.
-        let rv = self.rt_call(
-            "ts_promise_resolved_obj",
-            vec![out, Operand::Const(Const::ElemOps(arr_ty))],
-            ty.clone(),
-            repr,
-        );
-        Ok((rv, ty.clone(), repr))
+        self.terminate(Term::Return(Some(out)));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
     /// The `Promise` statics. Each is control flow rather than a call: what a

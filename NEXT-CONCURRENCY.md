@@ -1614,10 +1614,10 @@ What node clones and this still does not is a `CryptoKey`, which is key
 material and wants its own decision, and a `File`, which this compiler has no
 type for.
 
-### `Promise.all` and `race` stop holding the loop, and the divergence that was
+### The four promise combinators stop holding the loop, and the divergence that was
 
 Landed 2026-09-05, and it is item three of the fifth brief and item 7 of the
-fourth. Both drove a nested `pump_once` from the call, which the file below
+fourth. All four drove a nested `pump_once` from the call, which the file below
 records as concurrency rather than parallelism. It is worse than that: it is a
 **divergence**, and a program can see it in one line.
 
@@ -1652,13 +1652,30 @@ links come one per input in a block the group owns, so a group over a hundred
 thousand inputs is one allocation and not a hundred thousand, which is what
 that scan cost seven seconds for.
 
-**What is left is the two whose answer the compiler builds.** `Promise.any`
-rejects with an `AggregateError` holding every reason, and `allSettled` answers
-an array of `{ status, value }` and `{ status, reason }`; both are layouts only
-the compiler knows, so the wait and the value it produces sit on two sides of a
-boundary a registration cannot cross. Handing the runtime those layouts, the
-way `ts_set_error_layout` already hands it `Error`'s, is what closes it. They
-still block, and the section above is what that costs.
+**The two whose answer the compiler builds are split in half instead.**
+`Promise.any` rejects with an `AggregateError` holding every reason, and
+`allSettled` answers an array of `{ status, value }` and `{ status, reason }`;
+both are layouts only the compiler knows, so the wait and the value it produces
+sit on two sides of a boundary a registration cannot cross. Handing the runtime
+those layouts was one answer and it is the wrong one: the boundary is real and
+moving it moves the layouts to the side that does not know them.
+
+So the wait is a group like the other two, and the *value* is a coroutine the
+lowering writes for the call. `ts_group_settled` fulfils once every input has,
+`ts_group_first_ok` once one has or none can, and each is awaited by a body
+whose only `await` is that: parking, resuming and turning a throw into a
+rejection are all the machinery `await` already has, which is the deal
+`reaction_body` takes for `then`. `any` carries the winning index across in the
+promise it settles, because which input fulfilled *first* is a fact about time
+that only the group saw and a scan afterwards answers the lowest index instead.
+
+An `AggregateError` is built without running its constructor, so its `name` was
+never filled in: reading `e.name` off one read a null string and segfaulted
+where node prints `AggregateError`. That is older than any of this and is fixed
+beside it.
+
+All four match node now, on interleaving and on how many microtasks late each
+settles. `examples/conformance/combinator_order.ts` is the whole of it.
 
 ### What is not done
 
@@ -1683,10 +1700,9 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   reaches is per thread. That is exact and it is coarse.
 - The rc encoding's negative half, for the generic path. See above for why
   neither `TsWorker` nor `TsBuffer` used it.
-- **The end of `pump_once` re-entrancy for `any` and `allSettled`.** `all` and
-  `race` are registrations now and the section above says so. The other two
-  answer with a layout only the compiler knows, so what they need first is that
-  layout handed to the runtime. `ts_group_join` is the third.
+- **The end of `pump_once` re-entrancy for `ts_group_join`.** The four promise
+  combinators are registrations now and the section above says so; a task
+  group's join is the one left that drives a nested loop.
 - **A worker's `error` event**, which is declared now and not built. What a
   worker that throws already does is what node does with no `error` listener on
   it, which was read off node rather than assumed: the message goes to standard

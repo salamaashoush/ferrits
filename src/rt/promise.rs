@@ -26,6 +26,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     // microtask, and both ride the same ready queue.
     rt("ts_spawn_callback", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_any_wait", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The two combinators whose *answer* is a layout only the compiler knows,
+    // split into the wait and the value. Each answers a promise that fulfils
+    // when the wait is over; the coroutine the lowering writes awaits it and
+    // reads the inputs, which have settled by then. Registering rather than
+    // pumping is what keeps the loop running everything else, which is what
+    // `Promise.all` and `race` already do.
+    rt("ts_group_settled", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_group_first_ok", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_await_settled", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_take_value", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_take_error", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
