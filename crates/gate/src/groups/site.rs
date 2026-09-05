@@ -22,7 +22,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     if !ctx.root.join("site/package.json").exists() {
         return Vec::new();
     }
-    vec![Check::new(GROUP, "the site builds to static files with no warnings", |ctx| build(ctx))]
+    vec![Check::new(GROUP, "the site builds to static files with no warnings", build)]
 }
 
 fn build(ctx: &Ctx) -> Outcome {
