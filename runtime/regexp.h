@@ -40,6 +40,10 @@ TsRegExp *ts_regexp_new(TsString *source, TsString *flags);
 // The same without the throw, for the runtime's own tests.
 TsRegExp *tsi_regexp_try(TsString *source, TsString *flags);
 
+// A second object over the same pattern, with `lastIndex` back at zero, which
+// is what node's structured clone of a `RegExp` answers.
+TsRegExp *tsi_regexp_clone(TsRegExp *r);
+
 // The same object over a matcher the compiler wrote, for a pattern that was
 // statically known even though it was spelled as a constructor call.
 TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, int32_t groups,

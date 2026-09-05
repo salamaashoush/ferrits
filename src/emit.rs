@@ -3609,12 +3609,41 @@ impl<'a> Emitter<'a> {
                 "@ts_clone_strs".into()
             }
             // A typed array is a `TsArray` whose payload is bytes however wide
-            // an element is, so it is the same `memcpy` an uncounted array is.
-            // A view over a buffer copies out into an array of its own, which
-            // is what node's clone of one answers too.
-            Ty::TypedArray(_) => {
-                self.rt_used("ts_clone_plain");
-                "@ts_clone_plain".into()
+            // an element is, so an array that owns its payload is the same
+            // `memcpy` an uncounted array is. One that *views* a buffer is not:
+            // node copies the buffer and views the copy at the same offset, so
+            // `byteOffset` survives and two views over one buffer arrive as
+            // two views over one copy. `ts_clone_view` tells the two apart,
+            // which the object says and the type cannot.
+            Ty::TypedArray(_) | Ty::DataView => {
+                self.rt_used("ts_clone_view");
+                "@ts_clone_view".into()
+            }
+            // The instant a `Date` holds, which is what the specification
+            // copies: everything a program reads off one is arithmetic over
+            // that number.
+            Ty::Date => {
+                self.rt_used("ts_clone_date");
+                "@ts_clone_date".into()
+            }
+            // Immutable, so it is shared rather than copied for the reason a
+            // string is.
+            Ty::BigInt => {
+                self.rt_used("ts_clone_bigint");
+                "@ts_clone_bigint".into()
+            }
+            Ty::RegExp => {
+                self.rt_used("ts_clone_regexp");
+                "@ts_clone_regexp".into()
+            }
+            // The one class a message may hold. Node's clone drops the
+            // prototype for this exactly as it does for a class of the
+            // program's own; the difference is that there is a shape the copy
+            // can be, and `crossable` refuses a subclass so the type at the
+            // other end is the one that arrives.
+            Ty::Class(c) if c == "Error" => {
+                self.rt_used("ts_clone_error");
+                "@ts_clone_error".into()
             }
             Ty::ArrayBuffer => {
                 self.rt_used("ts_clone_buffer");

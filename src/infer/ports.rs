@@ -258,12 +258,16 @@ pub fn crossable_pointer(t: &Ty) -> bool {
             | Ty::Tuple(_)
             | Ty::Shape(_)
             | Ty::TypedArray(_)
+            | Ty::DataView
             | Ty::ArrayBuffer
             | Ty::SharedArrayBuffer
             | Ty::Map(..)
             | Ty::Dict(_)
             | Ty::Set(_)
-    )
+            | Ty::Date
+            | Ty::RegExp
+            | Ty::BigInt
+    ) || matches!(t, Ty::Class(c) if c == "Error")
 }
 
 /// Whether the emitted walk can copy a value of this type.
@@ -297,6 +301,16 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
         // both threads are meant to read and its count is atomic for exactly
         // that.
         Ty::TypedArray(_) | Ty::ArrayBuffer | Ty::SharedArrayBuffer => Ok(()),
+        // A `DataView` is the same object a typed array is, and its copy is
+        // the same one: the buffer, and a view of the copy at the same offset.
+        Ty::DataView => Ok(()),
+        // Three values with nothing under them to walk. A `Date` is the
+        // instant it holds, which is what the specification copies. A `bigint`
+        // is its digits and immutable, so it is shared exactly as a string is.
+        // A `RegExp` is its source and its flags; where the pattern was
+        // written down its matcher is the emitter's and outlives every object
+        // over it, and where it arrived as a string the copy parses it again.
+        Ty::Date | Ty::BigInt | Ty::RegExp => Ok(()),
         Ty::Map(k, v) => {
             carriable(a, k, seen)?;
             carriable(a, v, seen)
@@ -339,6 +353,23 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> Result<(), String> {
             seen.pop();
             out
         }
+        // The one class a message may hold, and the one node's own clone
+        // answers with a class at all: it keeps `message` and the `name` where
+        // that is a name the language has a class for, and drops the rest.
+        // Here `Error` is a layout of exactly those two strings, so the copy
+        // is the object rather than an approximation of it. A program that
+        // declared its own `Error` has whatever it put in one, and falls
+        // through to the refusal below.
+        Ty::Class(c) if c == "Error" && a.builtin_error => Ok(()),
+        // A subclass is refused rather than narrowed. Node answers a plain
+        // `Error` for one, so the value that arrives is not the type the
+        // sender wrote, and `structuredClone` is declared `<T>(v: T) => T`:
+        // answering something narrower here would be a type this compiler
+        // gave and `tsc` did not.
+        Ty::Class(c) if a.builtin_error && Infer::derives_from(a, c, "Error") => Err(format!(
+            "node's structured clone of a subclass of `Error` answers a plain `Error`, so a \
+             `{c}` does not arrive as one. Send it as an `Error`"
+        )),
         // Node's structured clone drops the prototype, so a class instance
         // arrives there as a plain object: `m instanceof C` is false at the
         // other end. Copying one into the class the type names would be

@@ -41,4 +41,20 @@ pub(super) static MEMBERS: &[Rt] = &[
     // number key and a number value are their own words.
     rt("ts_clone_map", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_clone_set", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    // A `Date` is the instant it holds, and a `RegExp` its source and its
+    // flags with `lastIndex` back at zero. Both are through the memo, so two
+    // fields holding one of them hold one copy.
+    rt("ts_clone_date", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_clone_regexp", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A `bigint` is immutable, so it is shared rather than copied and this
+    // answers what it was given, exactly as the string above does.
+    rt("ts_clone_bigint", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A typed array or a `DataView` that views a buffer, which copies the
+    // buffer and views the copy at the same offset. An array that owns its
+    // payload falls through to `ts_clone_plain`.
+    rt("ts_clone_view", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // An `Error`, which is the one class a message may hold: node's clone
+    // drops the prototype, and `message` and `name` are the shape that
+    // survives it.
+    rt("ts_clone_error", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
 ];

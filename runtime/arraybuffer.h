@@ -94,6 +94,12 @@ TsBuffer *tsi_buffer_hand_over(TsBuffer *b);
 TsArray *ts_buffer_view(TsBuffer *b, int64_t elem_size, double offset, double len,
                         int32_t given);
 
+// The same with nothing left to check, for a caller copying a view that was
+// already validated where it was made. `runtime/clone.c` is the one: a clone
+// walk is `nounwind`, and the three refusals above are throws.
+TsArray *tsi_buffer_view_at(TsBuffer *b, int64_t elem_size, int64_t off, int64_t n,
+                            int32_t tracking);
+
 // The buffer behind an array, made on demand.
 //
 // A typed array that was never given one owns its payload outright, and most

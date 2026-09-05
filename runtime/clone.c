@@ -20,7 +20,11 @@
 // because the sender hands over its only reference and never names the copy
 // again.
 #include "arraybuffer.h"
+#include "bigint.h"
 #include "collections.h"
+#include "date.h"
+#include "except.h"
+#include "regexp.h"
 #include "rt.h"
 #include "text.h"
 
@@ -324,5 +328,139 @@ void *ts_clone_set(void *p, void *memo, TsCloneFn key) {
     ts_map_insert(d, kn, nk);
     if (key) tsi_map_key_drop(d, nk);
   }
+  return d;
+}
+
+// A `Date` is the instant it holds and nothing else: every field a program can
+// read off one is arithmetic over that number. Through the memo like any other
+// object, so two fields holding one date hold one copy.
+void *ts_clone_date(void *p, void *memo) {
+  if (!p) return NULL;
+  void *hit = ts_clone_find(memo, p);
+  if (hit) {
+    ts_date_dup(hit);
+    return hit;
+  }
+  TsDate *d = ts_date_new(ts_date_time(p));
+  ts_clone_add(memo, p, d);
+  return d;
+}
+
+// A `bigint` is immutable, so it is shared rather than copied for the reason a
+// string is: `1n === 1n` is true by its digits, so the second one node's clone
+// would have made is one no program can tell from this. It needs no memo entry
+// either, identity of one being its value.
+void *ts_clone_bigint(void *p, void *memo) {
+  (void)memo;
+  if (!p) return p;
+  ts_share_head(p);
+  ts_bigint_dup(p);
+  return p;
+}
+
+// A `RegExp` copies as its source and its flags, with `lastIndex` back at
+// zero. `runtime/regexp.c` holds the copy itself, being the file that knows
+// which half of one is owned and which the emitter wrote.
+void *ts_clone_regexp(void *p, void *memo) {
+  if (!p) return NULL;
+  void *hit = ts_clone_find(memo, p);
+  if (hit) {
+    ts_regexp_dup(hit);
+    return hit;
+  }
+  TsRegExp *d = tsi_regexp_clone(p);
+  ts_clone_add(memo, p, d);
+  return d;
+}
+
+// A view over a buffer, which is what every typed array with an owner and
+// every `DataView` is.
+//
+// Node clones the *buffer* and views the copy at the source's own offset, so
+// `byteOffset` survives the crossing and two views over one buffer arrive as
+// two views over one copy. Copying the view's own bytes out into a standalone
+// array instead answered a `byteOffset` of zero, a `buffer` the length of the
+// view rather than of the buffer, and two unrelated buffers for the pair.
+//
+// A view over a `SharedArrayBuffer` shares its bytes rather than copying them,
+// for the reason `ts_clone_shared` gives: they are what both threads are meant
+// to read, and a copy is the opposite of what the program asked for. Node
+// makes a second wrapper over the same block; this hands back the same one,
+// which is the identity `ts_clone_shared` already answers with.
+void *ts_clone_view(void *p, void *memo) {
+  TsArray *a = p;
+  if (!a) return NULL;
+  // An array that owns its payload has no offset into anything, and node's
+  // copy of one owns a buffer of exactly its bytes.
+  if (!a->owner) return ts_clone_plain(p, memo);
+  void *hit = ts_clone_find(memo, a);
+  if (hit) {
+    ts_array_dup(hit);
+    return hit;
+  }
+  TsBuffer *src = a->owner->buf;
+  TsBuffer *b = src->shared ? ts_clone_shared(src, memo) : ts_clone_buffer(src, memo);
+  TsArray *d =
+      tsi_buffer_view_at(b, a->elem_size, a->owner->byte_offset, a->len, a->owner->tracking);
+  // Both clones answer with a reference of their own and the view took a
+  // second; what is left after this is the view's.
+  ts_buffer_drop(b);
+  ts_clone_add(memo, a, d);
+  return d;
+}
+
+// The seven the specification keeps a name for. A clone reads the value's
+// `name`, answers with a value of that class where it is one of these, and
+// with a plain `Error` otherwise, which is why a subclass of `Error` arrives
+// as an `Error` however it named itself. There is one `Error` class here, so
+// what carries over is the field.
+static int native_error_name(TsString *n) {
+  static const char *const names[] = {
+      "Error",       "EvalError", "RangeError", "ReferenceError",
+      "SyntaxError", "TypeError", "URIError",
+  };
+  if (!n) return 0;
+  int64_t len = ts_str_bytes(n);
+  const char *d = ts_str_flatten(n);
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+    if ((int64_t)strlen(names[i]) == len && memcmp(d, names[i], (size_t)len) == 0) return 1;
+  }
+  return 0;
+}
+
+// An `Error`, which is the one class a message may hold.
+//
+// Node's clone of one drops the prototype exactly as it does for a class of
+// the program's own, so a subclass arrives as a plain `Error` with its extra
+// fields gone. The difference from a refused class is that there is a shape
+// the copy can be: `message` and `name`, both of which this compiler's `Error`
+// carries as fields. `stack` and `cause` are node's and this has neither.
+//
+// The layout comes from `ts_set_error_layout`, which is what the runtime
+// already builds an `Error` through: extending `Error` puts a vtable in front
+// of the message, so filling one in by hand rather than asking would put every
+// field at the wrong offset.
+void *ts_clone_error(void *p, void *memo) {
+  if (!p || !tsi_error_size) return NULL;
+  void *hit = ts_clone_find(memo, p);
+  if (hit) {
+    if (tsi_error_ops) tsi_error_ops->dup(hit);
+    return hit;
+  }
+  void *d = ts_alloc((int64_t)tsi_error_size);
+  if (tsi_error_vtable) memcpy(d, &tsi_error_vtable, sizeof tsi_error_vtable);
+  TsString *msg;
+  memcpy(&msg, (const char *)p + tsi_error_msg_off, sizeof msg);
+  msg = ts_clone_str(msg, memo);
+  memcpy((char *)d + tsi_error_msg_off, &msg, sizeof msg);
+  if (tsi_error_name_off) {
+    TsString *name;
+    memcpy(&name, (const char *)p + tsi_error_name_off, sizeof name);
+    // A fresh string only the copy holds, so it is counted on this thread and
+    // released on the other, which is what every value this walk allocates is.
+    name = native_error_name(name) ? ts_clone_str(name, memo) : ts_str_new_lit("Error");
+    memcpy((char *)d + tsi_error_name_off, &name, sizeof name);
+  }
+  ts_clone_add(memo, p, d);
   return d;
 }

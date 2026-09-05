@@ -40,24 +40,27 @@ static void trim(TsBigInt *b) {
   if (b->nlimbs == 0) b->sign = 0;
 }
 
+// Counted through the shared pair rather than by a plain increment, which a
+// string already is and for the same reason: a bigint is immutable, so a
+// `postMessage` shares one rather than copying it, and a shared count is
+// negative. A plain `b->rc++` on one of those counts the wrong way, and the
+// `rc < 0` guard below it called the second thread's reference a bug.
 void ts_bigint_dup(TsBigInt *b) {
-  if (!b || b->rc == TS_RC_PERSISTENT) return;
+  if (!b || tsi_rc_read(&b->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (b->rc < 0) rc_fail("dup of a bigint whose count is already negative", b);
   if (b->kind != TS_OBJ_BIGINT)
     rc_fail("dup of a bigint with a corrupt kind, probably already freed", b);
 #endif
-  b->rc++;
+  tsi_rc_dup(&b->rc);
 }
 
 void ts_bigint_drop(TsBigInt *b) {
-  if (!b || b->rc == TS_RC_PERSISTENT) return;
+  if (!b || tsi_rc_read(&b->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (b->rc < 0) rc_fail("drop of a bigint whose count is already negative", b);
   if (b->kind != TS_OBJ_BIGINT)
     rc_fail("drop of a bigint with a corrupt kind, probably already freed", b);
 #endif
-  if (--b->rc > 0) return;
+  if (!tsi_rc_release(&b->rc)) return;
   if (b->alloc > TS_BIG_INLINE) {
     tsi_stat_release((size_t)b->alloc * sizeof(uint32_t));
     free(b->limbs);

@@ -335,6 +335,16 @@ TsArray *ts_buffer_view(TsBuffer *b, int64_t elem_size, double offset, double le
     n = (int64_t)len;
   }
 
+  return tsi_buffer_view_at(b, elem_size, off, n, !given);
+}
+
+// The same view with nothing to check, for a caller holding a view that was
+// already made: `ts_clone_view` copies a buffer and puts the source's own
+// offset and length over the copy, both of which the source validated when it
+// was built. Separate so that the clone walk stays `nounwind`, which every
+// function the emitter writes one into is.
+TsArray *tsi_buffer_view_at(TsBuffer *b, int64_t elem_size, int64_t off, int64_t n,
+                            int32_t tracking) {
   TsArray *a = tsi_xalloc_uninit_k(sizeof(TsArray), TS_K_ARRAY_HDR);
   a->rc = 1;
   a->kind = TS_OBJ_ARRAY;
@@ -350,7 +360,7 @@ TsArray *ts_buffer_view(TsBuffer *b, int64_t elem_size, double offset, double le
   TsView *v = tsi_xalloc_uninit_k(sizeof(TsView), TS_K_MISC);
   v->buf = b;
   v->byte_offset = off;
-  v->tracking = !given;
+  v->tracking = tracking;
   a->owner = v;
   ts_buffer_dup(b);
   views_add(b, a);

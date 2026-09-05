@@ -1199,13 +1199,14 @@ may cross a port is a value it can copy and one that may not is one it cannot;
 two answers to that question is how the two would drift.
 
 **What crosses, and why each is what it is.** A record, a tuple and an array of
-those are copied. A typed array's payload is bytes, so a copy of one is the
-`memcpy` an uncounted array already was, and an `ArrayBuffer` is the same. A
-`Map`, a `Set` and a `Record` are copied key by key, the key and the value each
-naming a walk or naming none, since a number is its own word. A
-`SharedArrayBuffer` is *not* copied: its bytes are what both threads are meant
-to read and its count is atomic for exactly that, so it crosses the way a
-string does.
+those are copied. A typed array that owns its payload is bytes, so a copy of
+one is the `memcpy` an uncounted array already was, and an `ArrayBuffer` is the
+same; one that *views* a buffer is not, which this said it was and which the
+section below corrects. A `Map`, a `Set` and a `Record` are copied key by key,
+the key and the value each naming a walk or naming none, since a number is its
+own word. A `SharedArrayBuffer` is *not* copied: its bytes are what both
+threads are meant to read and its count is atomic for exactly that, so it
+crosses the way a string does.
 
 A class instance stays refused, and that is a decision rather than a gap. Node's
 clone drops the prototype, so one arrives at the other end as a plain object and
@@ -1423,6 +1424,68 @@ port and back is 3.05 microseconds here against node's 5.3, and the two copies
 in it are about forty nanoseconds of that. What a message costs is the thread
 waking up.
 
+### The five shapes the copy still refused, and the view it copied wrong
+
+Landed 2026-09-05, and it is item one of the fifth brief. The algorithm was
+right and the *set* was short: cycles, identity, transfer and the memo were all
+built, and what was missing was types. `bigint`, `Date`, `RegExp`, `DataView`
+and `Error` were each a compile error naming the type, which is a gap rather
+than a divergence and is the first thing a real program hits.
+
+**Each is a copy of its own kind rather than a walk over fields**, which is why
+they are arms in `clone_symbol` and not layouts. A `Date` is the instant it
+holds, `[[DateValue]]` being the whole of what the specification copies. A
+`RegExp` is its source and its flags with `lastIndex` back at zero. A `bigint`
+is *shared* rather than copied, exactly as a string is and for the same reason:
+`1n === 1n` is true by its digits, so the second one node's clone would have
+made is one no program can tell from this.
+
+**Sharing a `bigint` needed the count to be able to go negative**, and
+`ts_bigint_dup` was a plain increment with an `rc < 0` guard beside it calling
+the second thread's reference a bug. It goes through `tsi_rc_dup` and
+`tsi_rc_release` now, which is what `ts_str_dup` already did.
+
+**An `Error` is the one class a message may hold**, and it is a decision rather
+than an exception to the class rule. Node's clone reads the value's `name`,
+answers with that class where it is one of the seven the language has, and with
+a plain `Error` otherwise; a subclass therefore arrives as an `Error` however
+it named itself, and every own property it added is gone. Here `Error` is a
+layout of `message` and `name`, both strings, so there is a shape the copy can
+*be* rather than an approximation of one. `stack` and `cause` are node's and
+this has neither.
+
+A subclass is refused rather than narrowed to `Error`, and that is the
+type system rather than the copy: `structuredClone` is declared
+`<T>(v: T) => T`, so answering `Error` for a `MyErr` would be a type this
+compiler gave and `tsc` did not.
+
+**And the arm that was already there was wrong.** A typed array that views a
+buffer copied out into a standalone array, which the file above claimed was
+node's answer. It is not, and three things a program can read said so:
+`byteOffset` came back zero where node keeps it, `buffer.byteLength` was the
+view's rather than the buffer's, and two views over one buffer arrived over two
+buffers where node's arrive over one. Node clones the *buffer* and views the
+copy at the source's own offset, which `ts_clone_view` now does through the
+memo, so the pair is one copy. A view over a `SharedArrayBuffer` shares the
+bytes instead, for the reason `ts_clone_shared` gives; that one copied them,
+so a worker writing through the view wrote into memory the sender could not
+see. `DataView` is the same object and the same arm.
+
+**Two gaps that are not type gaps, and neither is work.** Node throws a
+`DataCloneError` at run time for an uncloneable value; here every case is a
+compile error instead, which is the contract, and there is no way to write a
+program that reaches the throw. And `structuredClone([1, , 3])` keeps the hole
+in node and fills it with zero here, which is the *array* divergence
+`README.md` documents and `examples/divergent/array_holes.ts` pins: the copy is
+faithful to the array it was given.
+
+`structuredClone` had no test at all before this, which is how the view arm
+stayed wrong. `examples/conformance/structured_clone.ts` is the copy under its
+own name, `examples/conformance/clone_kinds.ts` is the same shapes over a
+channel, `examples/modules/clonekinds/` is them over a real thread and byte
+identical to node over ten runs, and `examples/leaks/clonekinds.ts` is flat at
+`live=760` at five hundred turns and at a thousand.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
@@ -1452,9 +1515,10 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
 - **A worker's `error` event**, which is declared now and not built. What a
   worker that throws already does is what node does with no `error` listener on
   it, which was read off node rather than assumed: the message goes to standard
-  error and the process exits 1, with no `exit` event either side. What the
-  event would need is an `Error` crossing a port, which is the first item
-  above. `messageerror` and `MessagePort`'s `close` are declared beside it.
+  error and the process exits 1, with no `exit` event either side. What it
+  needed was an `Error` crossing a port, which is built now, so what is left is
+  the raise. `messageerror` is declared beside it and wants a decision rather
+  than a mechanism: nothing here is serialised, so no message fails to.
 - **The fast throw path's constant fold, lost to the thread-local.**
   `benchmarks/micro/throws.ts` is 17% more instructions since `tsi_exc` and
   `tsi_exc_ops` went per thread, because LLVM no longer folds

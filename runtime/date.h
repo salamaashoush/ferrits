@@ -14,5 +14,7 @@ typedef struct TsDate TsDate;
 
 TsDate *ts_date_new(double ms);
 double ts_date_time(TsDate *d);
+// `clone.c`'s, for the copy that finds one already made.
+void ts_date_dup(void *p);
 
 #endif

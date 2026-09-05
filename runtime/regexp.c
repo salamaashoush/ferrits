@@ -1186,6 +1186,37 @@ TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
   return r;
 }
 
+// A second object over the same pattern, which is what a structured clone of
+// one is: node copies the source and the flags and starts `lastIndex` over, so
+// the two search independently.
+//
+// Two ways, because the compiled half owns nothing. A pattern the compiler
+// wrote a matcher for has an empty tree, no blocks and a `names` the emitter
+// owns, so copying the struct and taking a reference on the two strings is the
+// whole of it. One that arrived as a string carries a parse tree in a bump
+// arena, and re-parsing is cheaper than a deep copy of it and is what keeps
+// this from having a second owner of every block.
+//
+// The re-parse cannot fail: these are the bytes that parsed when the object
+// was made. It is an invariant rather than a case, so it traps rather than
+// throwing, which is also what keeps the clone walk `nounwind`.
+TsRegExp *tsi_regexp_clone(TsRegExp *r) {
+  if (!r) return NULL;
+  if (!r->fn) {
+    TsRegExp *d = tsi_regexp_try(r->source, r->flags_text);
+    if (!d) trap("a RegExp that parsed once would not parse again");
+    return d;
+  }
+  TsRegExp *d = tsi_bump_k(sizeof(TsRegExp), TS_K_OBJECT);
+  memcpy(d, r, sizeof *d);
+  d->rc = 1;
+  d->last_index = 0;
+  d->last_byte = 0;
+  ts_str_dup(d->source);
+  ts_str_dup(d->flags_text);
+  return d;
+}
+
 void ts_regexp_dup(TsRegExp *r) {
   if (!r || r->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
