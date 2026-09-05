@@ -2252,6 +2252,18 @@ impl<'a> Infer<'a> {
     fn indexed_access(&mut self, span: Span, obj: &Ty, key: &Ty) -> Ty {
         let one = |me: &mut Self, name: &str| -> Ty {
             match obj.inner() {
+                // A class is a layout with named fields, so `C["field"]` is
+                // the field's type exactly as it is for a shape. Effect writes
+                // `Transaction["Service"]` and `CookiesError["reason"]["_tag"]`,
+                // and neither is a question about a shape.
+                Ty::Class(c) => match me.a.classes.get(c).and_then(|ci| ci.field(name)) {
+                    Some((_, f)) => f.ty.clone(),
+                    None if !me.type_params.is_empty() => Ty::Undef,
+                    None => {
+                        me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));
+                        Ty::Never
+                    }
+                },
                 Ty::Shape(i) => match me.a.shapes[*i as usize].field(name) {
                     Some((_, f)) => f.ty.clone(),
                     // Inside an instantiation the access was licensed by the

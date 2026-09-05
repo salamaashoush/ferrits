@@ -371,13 +371,24 @@ it. Site counts over that set, as the work went:
 | two indices for one field list, and the witness flag read off the members | 311 |
 | a name the file imported exported by it | 306 |
 | what a class member answers, read off its body | 293 |
+| a class indexed by a key | 292 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
 type parameters unbound, which is `Function.ts` and `Pipeable.ts` entire, 1,043
-sites. Three roots hold most of the rest. Seventy-one are the second wall
-again. Then 45 for `class X extends Data.TaggedError("X")<{...}>`, whose base
-is a call rather than a name, and 46 for `any`, refused by decision.
+sites. Of what is left, 106 are refused by decision: `any` 46, `PropertyKey`
+39, `symbol` 11 and `Function` 10.
+
+Four roots hold most of the rest, and the largest is a wall rather than a gap.
+Forty-five are `class X extends Data.TaggedError("X")<{...}>`, a base that is
+a call: both factories are a `const` carrying a constructor type over an
+implementation cast to `any`, so there is no declaration for the closed world
+to compile again and the base is a class value the program makes at run time.
+Twenty-one are `[A, ...Array<A>]`, which is an array at run time and a length
+the checker has no way to hold: answering `A[]` would take the `[]` that `tsc`
+refuses. Twenty-one are a `unique symbol` key, refused above. And nineteen are
+an interface that is callable and has properties, which is a function type and
+a layout in one value.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to
