@@ -1131,8 +1131,18 @@ the parent never reads, which is the one thing here only whole-program
 compilation can do.
 
 The two argument types are the other half of the brief's four constraints and
-are not read. A program that only sends is refused and told to annotate, which
-is honest and is what the second checking round would relax.
+are not read, which matters less than it looks. A pair is filled whenever
+*either* end annotates a listener, so a parent that only sends is typed by the
+worker's `parentPort.on("message", ...)` and a worker that only sends is typed
+by the parent's `w.on("message", ...)`. What is left over is a message nobody
+listens for, where the pair stays the `number` each way it started as and the
+send reads as an ordinary type error at the line that wrote it.
+
+Reading the arguments needs a second checking round, which `analyze` has a
+precedent for in `boxed`. What it would buy is a better message for that one
+case, and what it would cost is that an object literal at a `postMessage` is
+typed before the pair is known: the layout it interns would be settled without
+the annotation the other end wrote.
 
 **A string is shared, not moved and not copied.** Node structured-clones every
 message, so a copy is the semantics; a move needs the sender proved not to keep
