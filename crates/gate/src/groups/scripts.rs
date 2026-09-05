@@ -5,6 +5,7 @@
 //! Each is a check like any other, so it runs alongside the rest rather
 //! than after them.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use crate::ctx::Ctx;
@@ -126,27 +127,46 @@ pub fn gfx(ctx: &Ctx) -> Vec<Check> {
 }
 
 /// The runtime compiled and run on Linux in a container, skipped where the
-/// host already is that. The script gets the runtime's unit list from here,
-/// as JSON in a file, because only `runtime/` is mounted into the container
-/// and the compiler is a library on this side of it.
+/// host already is that.
+///
+/// The script gets the runtime's unit list from here, as a tab-separated
+/// file: only `runtime/` is mounted into the container and the compiler is
+/// a library on this side of it. Every unit comes with the flags the
+/// compiler gives it, with the paths into the unpacked tree made relative
+/// to the copy the container has, so the script keeps no flag set of its
+/// own. The flags are a program's; the script adds the test defines itself
+/// for the objects the C tests link, since a program linked against
+/// `TS_STATS` prints its allocation totals on exit and answers differently.
 pub fn linux(ctx: &Ctx) -> Vec<Check> {
     let _ = ctx;
     vec![Check::new(LINUX, "the runtime on linux in a container", |ctx| {
         let plan = super::runtime::plan(&[]);
-        let units: Vec<serde_json::Value> = plan
-            .units
-            .iter()
-            .map(|u| serde_json::json!({ "name": u.name, "kind": u.kind }))
-            .collect();
-        let doc = serde_json::json!({
-            "features": tsllvm::runtime::objects::C_FEATURE_MACROS,
-            "version": env!("CARGO_PKG_VERSION"),
-            "node_version": tsllvm::runtime::objects::NODE_COMPAT,
-            "icu_data": tsllvm::runtime::units::ICU_DATA_UNIT,
-            "units": units,
-        });
-        let path = ctx.scratch.path("linux-plan.json");
-        if let Err(e) = std::fs::write(&path, doc.to_string()) {
+        let root = plan.runtime_dir.to_string_lossy().into_owned();
+        let relative = |s: &str| s.replace(&root, "runtime");
+        let mut doc = String::new();
+        doc.push_str("include");
+        for inc in &plan.include {
+            doc.push('\t');
+            doc.push_str(&relative(inc));
+        }
+        doc.push('\n');
+        let _ = write!(doc, "meta\t{}", tsllvm::runtime::units::ICU_DATA_UNIT);
+        for d in super::runtime::TEST_DEFINES {
+            doc.push('\t');
+            doc.push_str(d);
+        }
+        doc.push('\n');
+        for u in &plan.units {
+            let driver = if u.cxx { "clang++" } else { "clang" };
+            let _ = write!(doc, "unit\t{}\t{driver}\t{}", u.kind, u.name);
+            for f in &u.flags {
+                doc.push('\t');
+                doc.push_str(&relative(f));
+            }
+            doc.push('\n');
+        }
+        let path = ctx.scratch.path("linux-plan.tsv");
+        if let Err(e) = std::fs::write(&path, doc) {
             return Outcome::Fail(format!("writing {}: {e}", path.display()));
         }
         let mut cmd = command(ctx.root.join("runtime/tests/linux/run.sh"));

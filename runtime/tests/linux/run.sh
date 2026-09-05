@@ -69,184 +69,123 @@ for f in $ASYNC; do
   CASES="$CASES $c"
 done
 
-# The translation units, from the compiler's own plan rather than a copy of
-# its lists: a unit added there and forgotten here does not fail to compile,
-# it fails to link, which is a worse error a container away.
-# The runtime's unit list, written by the gate's linux group from the
-# compiler's own tables: the compiler is a library on this side of the
-# container, and only `runtime/` is mounted into it.
+# The translation units and the flags each takes, from the compiler's own
+# plan rather than a copy of its lists. Written by the gate's linux group,
+# which links the compiler as a library, because only `runtime/` is mounted
+# into the container and the compiler is on this side of it. Every unit
+# carries its own flags there, which is what stopped this script keeping a
+# hand-copied set: three units gained a define or an include the copy never
+# did, and each failed here alone.
 [ -n "${TSLLVM_PLAN:-}" ] && [ -f "$TSLLVM_PLAN" ] || {
   echo "linux: run through \`just linux\`, which writes the unit list this reads" >&2; exit 1; }
-PLAN=$(cat "$TSLLVM_PLAN")
-plan() { # <python expression over d, the plan>
-  python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" <<<"$PLAN"
-}
-units_of() { plan "' '.join(u['name'] for u in d['units'] if u['kind'] == '$1')"; }
-UNITS=$(units_of runtime)
-VENDOR=$(units_of vendor)
-# The C++ ones are why the link line here asks for the C++ standard library.
-VENDOR_CXX=$(units_of cxx)
-BORINGSSL=$(units_of boringssl)
-BORINGSSL_ASM=$(units_of boringssl-asm)
-# ICU4C: `intl.c` is ICU bound directly, so nothing here links without it;
-# the container compiles the vendored copy rather than installing Debian's,
-# because a second ICU is exactly what vendoring it was for. The data unit
-# comes with them: it is an `.incbin` of the package and every resource
-# lookup fails without it.
-ICU=$(units_of icu)
-ICU_DATA=$(plan "d['icu_data']")
-for v in UNITS VENDOR VENDOR_CXX BORINGSSL BORINGSSL_ASM ICU ICU_DATA; do
-  [ -n "${!v}" ] || { echo "the plan names no $v" >&2; exit 1; }
-done
+cp "$TSLLVM_PLAN" "$stage/plan.tsv"
+grep -q '^unit' "$stage/plan.tsv" || { echo "the plan names no unit" >&2; exit 1; }
 
 docker build -q -t tsllvm-linux runtime/tests/linux >/dev/null || exit 1
-# `sys.c` names both versions and the container has neither file: only
-# `runtime/` is copied in. The feature macros come from the plan too; there
-# were three copies of that list once, and `pty.c` compiled everywhere except
-# in here until `_XOPEN_SOURCE` reached this one.
-FEATURES=$(plan "' '.join(d['features'])")
-VERSION=$(plan "d['version']")
-NODE_VERSION=$(plan "d['node_version']")
-[ -n "$FEATURES" ] && [ -n "$VERSION" ] && [ -n "$NODE_VERSION" ] || {
-  echo "the plan carries no features or versions" >&2; exit 1; }
 
-docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s \
-  "$CASES" "$UNITS" "$VENDOR" "$VENDOR_CXX" "$VERSION" "$NODE_VERSION" \
-  "$BORINGSSL" "$BORINGSSL_ASM" "$FEATURES" "$ICU" "$ICU_DATA" <<'SH'
+docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s "$CASES" <<'SH'
 set -u
 cases="$1"
-units="$2"
-vendor="$3"
-vendor_cxx="$4"
-boringssl="$7"
-boringssl_asm="$8"
-version="$5"
-node_version="$6"
-features="$9"
-icu="${10}"
-icu_data="${11}"
 cp -r /src/runtime /work/runtime
 cd /work
-W="-Wall -Wextra -Wpedantic -Wcast-align -Wcast-qual -Wdouble-promotion
-   -Wsign-conversion -Wshadow -Wstrict-prototypes -Wvla -Wformat=2
-   -Wcast-function-type-strict -Wmissing-variable-declarations
-   -Wmissing-noreturn -Werror"
-# The set `crates/tsllvm/src/main.rs` builds the runtime with, read out of it on the way in
-# rather than repeated here. `_DEFAULT_SOURCE` is the Linux half: glibc guards
-# `realpath` behind a macro POSIX 2008 does not set, and without it `fs.c`
-# compiles here and not there. `_XOPEN_SOURCE` is the same story for
-# `posix_openpt`, and it is what a written-down copy got wrong.
-STD="-std=c23 $features"
-# `sys.c` names both of these, and neither was here, so this gate has been red
-# since `process.version` arrived: every unit failed on an undeclared
-# identifier before any of the platform code it exists to check was reached.
-# They arrive as arguments because only `/src` is mounted and the container
-# copies `runtime/` alone, so `Cargo.toml` and `crates/tsllvm/src/main.rs` are not here.
-STD="$STD -DTSLLVM_VERSION=\"$version\" -DTSLLVM_NODE_VERSION=\"$node_version\""
-UNITS=""
+mkdir -p /tmp/obj
 fail=0
+JOBS=$(nproc 2>/dev/null || echo 4)
 
-# Somebody else's code first, with the warnings off. `-Werror` over a generated
-# parser reports things nobody here can act on.
-# The same set `vendor_include` passes; see the note in ../run.sh.
-INC="-Iruntime/vendor/picohttpparser -Iruntime/vendor/ada -Iruntime/vendor/boringssl/include -Iruntime/vendor/boringssl -Iruntime/vendor/zlib-ng -Iruntime/vendor/nghttp2 -Iruntime/vendor/nghttp2/includes -Iruntime/vendor/termbox2 -Iruntime/vendor/icu/common -Iruntime/vendor/icu/i18n -Iruntime/vendor/icu/data"
-# nghttp2 reads a `config.h` for the four things it asks the platform, and the
-# one beside its sources is written down rather than generated. `vendor_flags`
-# in `crates/tsllvm/src/main.rs` passes the same define.
-VDEF="-DHAVE_CONFIG_H"
-VOBJ=""
-for f in $vendor; do
-  o="/tmp/$(basename "$f").o"
-  if ! clang $STD -O2 $INC $VDEF -c "runtime/$f" -o "$o" 2>/tmp/ve; then
-    echo "FAIL  runtime/$f"; head -4 /tmp/ve; fail=1
-  fi
-  VOBJ="$VOBJ $o"
-done
-
-# BoringSSL, which `crypto.c` calls into. Four hundred and five translation
-# units, so this is the one place here that compiles in parallel: sequentially
-# it is ten minutes and nobody would run the gate. The bound is the core count
-# for the reason `object_cache` has one, which is that the unbounded version
-# took the machine down.
-mkdir -p /tmp/bssl
-BJOBS=$(nproc 2>/dev/null || echo 4)
-for f in $boringssl $boringssl_asm; do
-  o="/tmp/bssl/$(echo "$f" | tr '/' '_').o"
-  case "$f" in
-    *.S) clang -O2 -DNDEBUG -fno-asynchronous-unwind-tables -ffunction-sections \
-           -fdata-sections -Wa,--noexecstack $INC -c "runtime/$f" -o "$o" 2>>/tmp/be & ;;
-    *)   clang++ -std=gnu++17 -O2 -DNDEBUG -DOPENSSL_SMALL -DBORINGSSL_IMPLEMENTATION \
-           -fno-exceptions -fno-rtti -fvisibility=hidden -fno-common \
-           -fno-strict-aliasing -fno-asynchronous-unwind-tables -ffunction-sections \
-           -fdata-sections -Wa,--noexecstack $INC -c "runtime/$f" -o "$o" 2>>/tmp/be & ;;
+# The plan: `include` is the `-I` list, `meta` names the ICU data unit and
+# the defines the C tests are built with, and a `unit` line is its kind,
+# its driver, its path under `runtime/` and then the flags the compiler
+# gives it, one per field.
+INC=()
+ICU_DATA=""
+TEST_DEFINES=()
+while IFS=$'\t' read -r -a f; do
+  case "${f[0]}" in
+    include) INC=("${f[@]:1}") ;;
+    meta) ICU_DATA="${f[1]}"; TEST_DEFINES=("${f[@]:2}") ;;
   esac
-  while [ "$(jobs -r | wc -l)" -ge "$BJOBS" ]; do wait -n; done
-done
-wait
-if ! ar rcs /tmp/bssl.a /tmp/bssl/*.o 2>/dev/null; then
-  echo "FAIL  BoringSSL did not build"; head -4 /tmp/be; fail=1
-else
-  echo "ok    BoringSSL builds here too ($(ls /tmp/bssl | wc -l) objects)"
-fi
-VOBJ="$VOBJ /tmp/bssl.a"
+done < /src/runtime/tests/linux/stage/plan.tsv
 
-# ICU4C, the same way and for the same reason: four hundred and fifty-six
-# translation units are not something to compile one after another, and the
-# archive is what the link takes a member at a time. The two defines say which
-# of ICU's libraries a unit is compiling into, and `-frtti` is not optional
-# there: `unifiedcache.h` compares `typeid` and `uniset_props.cpp` does a
-# `dynamic_cast`.
-mkdir -p /tmp/icu
-for f in $icu; do
-  o="/tmp/icu/$(echo "$f" | tr '/' '_').o"
-  case "$f" in
-    runtime/vendor/icu/common/*|vendor/icu/common/*) D=-DU_COMMON_IMPLEMENTATION=1 ;;
-    *) D=-DU_I18N_IMPLEMENTATION=1 ;;
-  esac
-  clang++ -std=c++17 -O2 -DNDEBUG -DU_STATIC_IMPLEMENTATION=1 "$D" \
-    -fno-exceptions -fvisibility=hidden -ffunction-sections -fdata-sections \
-    -w $INC -c "runtime/$f" -o "$o" 2>>/tmp/ie &
-  while [ "$(jobs -r | wc -l)" -ge "$BJOBS" ]; do wait -n; done
-done
-wait
-clang -O2 -c "runtime/$icu_data" -o /tmp/icu/icudata.o $INC 2>>/tmp/ie
-if ! ar rcs /tmp/icu.a /tmp/icu/*.o 2>/dev/null; then
-  echo "FAIL  ICU did not build"; head -4 /tmp/ie; fail=1
-else
-  echo "ok    ICU builds here too ($(ls /tmp/icu | wc -l) objects)"
-fi
-VOBJ="$VOBJ /tmp/icu.a"
-# The C++ one, with the standard swapped and the feature macros dropped, which
-# is what `crates/tsllvm/src/main.rs` does with the same list.
-for f in $vendor_cxx; do
-  o="/tmp/$(basename "$f").o"
-  if ! clang -std=c++20 -O2 -c "runtime/$f" -o "$o" 2>/tmp/ve; then
-    echo "FAIL  runtime/$f"; head -4 /tmp/ve; fail=1
+# One unit, with the flags the plan gave it. The object is named after the
+# path so the two `core` files ICU and this project both have stay apart.
+# The runtime's own units are compiled twice, once as a program links them
+# and once with the test defines, because a program linked against
+# `TS_STATS` prints its allocation totals on exit.
+mkdir -p /tmp/objt
+compile() { # <kind> <driver> <name> <flags...>
+  local kind="$1" driver="$2" name="$3"; shift 3
+  local o="/tmp/obj/$(echo "$name" | tr '/' '_').o"
+  "$driver" "$@" "${INC[@]}" -c "runtime/$name" -o "$o" 2>"/tmp/obj/$(basename "$name").err" || return 1
+  if [ "$kind" = runtime ]; then
+    "$driver" "$@" "${TEST_DEFINES[@]}" "${INC[@]}" -c "runtime/$name" -o "/tmp/objt/$(basename "$o")" \
+      2>>"/tmp/obj/$(basename "$name").err" || return 1
   fi
-  VOBJ="$VOBJ $o"
-done
-[ $fail -eq 0 ] && echo "ok    the vendored parsers compile"
+}
 
-for f in $units; do
-  UNITS="$UNITS runtime/$f"
-  if ! clang $STD -O2 $W -Iruntime $INC \
-       -fexceptions -fno-math-errno \
-       -c "runtime/$f" -o "/tmp/$f.o" 2>/tmp/e; then
-    echo "FAIL  runtime/$f"; head -4 /tmp/e; fail=1
+# The vendored libraries in parallel, bounded by the core count for the
+# reason `object_cache` has one: BoringSSL and ICU are eight hundred and
+# sixty units between them, and unbounded they took the machine down.
+# Everything this project wrote, serially, so a failure is reported by name
+# with its first lines.
+while IFS=$'\t' read -r -a f; do
+  [ "${f[0]}" = unit ] || continue
+  kind="${f[1]}"; driver="${f[2]}"; name="${f[3]}"; flags=("${f[@]:4}")
+  case "$kind" in
+    boringssl|boringssl-asm|icu)
+      compile "$kind" "$driver" "$name" "${flags[@]}" &
+      while [ "$(jobs -r | wc -l)" -ge "$JOBS" ]; do wait -n; done ;;
+    *)
+      if ! compile "$kind" "$driver" "$name" "${flags[@]}"; then
+        echo "FAIL  runtime/$name"; head -4 "/tmp/obj/$(basename "$name").err"; fail=1
+      fi ;;
+  esac
+done < /src/runtime/tests/linux/stage/plan.tsv
+wait
+for kind in boringssl icu; do
+  n=$(ls /tmp/obj/vendor_${kind}_*.o 2>/dev/null | wc -l)
+  if [ "$n" -gt 0 ]; then
+    echo "ok    $kind builds here too ($n objects)"
+  else
+    echo "FAIL  $kind did not build"; cat /tmp/obj/*.err 2>/dev/null | head -4; fail=1
   fi
 done
 [ $fail -eq 0 ] && echo "ok    every unit compiles"
+
+# What a test or a program links: the runtime's own units minus the graphics
+# ones, the vendored C minus raylib, and the C++, with BoringSSL and ICU as
+# archives the linker takes a member of at a time. The graphics units want
+# the display server's libraries, which no test here opens a window on.
+ar rcs /tmp/bssl.a /tmp/obj/vendor_boringssl_*.o 2>/dev/null
+clang -O2 "${INC[@]}" -c "runtime/$ICU_DATA" -o /tmp/obj/icudata.o 2>/tmp/obj/icudata.err \
+  || { echo "FAIL  the ICU data unit"; head -4 /tmp/obj/icudata.err; fail=1; }
+ar rcs /tmp/icu.a /tmp/obj/vendor_icu_*.o /tmp/obj/icudata.o 2>/dev/null
+LINK=""
+TLINK=""
+for o in /tmp/obj/*.o; do
+  case "$(basename "$o")" in
+    vendor_boringssl_*|vendor_icu_*|icudata.o|gfx*.o|vendor_raylib_*|vendor_raygui_*) ;;
+    *)
+      LINK="$LINK $o"
+      if [ -f "/tmp/objt/$(basename "$o")" ]; then TLINK="$TLINK /tmp/objt/$(basename "$o")"; else TLINK="$TLINK $o"; fi ;;
+  esac
+done
+LINK="$LINK /tmp/bssl.a /tmp/icu.a"
+TLINK="$TLINK /tmp/bssl.a /tmp/icu.a"
+# The flags the runtime's own units took, for a test file beside them.
+RT=()
+while IFS=$'\t' read -r -a f; do
+  if [ "${f[0]}" = unit ] && [ "${f[1]}" = runtime ]; then RT=("${f[@]:4}"); break; fi
+done < /src/runtime/tests/linux/stage/plan.tsv
 
 bash runtime/probes/readiness.sh >/tmp/probe 2>&1 \
   && echo "ok    the readiness probe, against real epoll" \
   || { echo "FAIL  the readiness probe"; tail -6 /tmp/probe; fail=1; }
 
-# Every test, linked against every unit, exactly as `just runtime`
-# does on the host. Naming the two units a test happens to need instead left a
-# new test out of the Linux half without anything saying so.
+# Every test, linked against every unit, exactly as `just runtime` does on
+# the host. Naming the two units a test happens to need instead left a new
+# test out of the Linux half without anything saying so.
 for t in poll pool utf8 encoding; do
-  if clang $STD -O2 -DTS_STATS -DTS_RC_CHECK $W -Iruntime $INC \
-     "runtime/tests/${t}_test.c" $UNITS $VOBJ -lm -lstdc++ \
+  if clang "${RT[@]}" "${TEST_DEFINES[@]}" -Iruntime "${INC[@]}" "runtime/tests/${t}_test.c" $TLINK -lm -lstdc++ \
      -o "/tmp/$t" 2>/tmp/te; then
     "/tmp/$t" >/tmp/to 2>&1 && echo "ok    the $t tests" \
       || { echo "FAIL  the $t tests"; cat /tmp/to; fail=1; }
@@ -260,10 +199,7 @@ done
 cd /src/runtime/tests/linux/stage 2>/dev/null || { echo "FAIL  nothing staged"; exit 1; }
 cp *.ll /work/; cd /work
 for c in $cases; do
-  if ! clang -O3 $STD -Wno-override-module -fexceptions -fno-math-errno -flto \
-       $INC \
-       "$c.ll" $UNITS $VOBJ -lm -lstdc++ \
-       -o "/tmp/$c" 2>/tmp/le; then
+  if ! clang -O2 -Wno-override-module "$c.ll" $LINK -lm -lstdc++ -o "/tmp/$c" 2>/tmp/le; then
     echo "FAIL  $c did not link"; head -3 /tmp/le; fail=1; continue
   fi
   "/tmp/$c" > "/tmp/$c.out" 2>&1

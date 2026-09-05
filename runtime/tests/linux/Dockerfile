@@ -20,8 +20,13 @@ FROM debian:trixie-slim
 # compiles the same 456 units the compiler does rather than linking whichever
 # version Debian is on. That is the whole point of vendoring it: a program's
 # output stopped being a function of the machine that built it.
+#
+# The X11 and GL headers, because `tsllvm:gfx` is raylib bound whole and its
+# units include them: they compile here as they do on the host and link
+# nowhere in this gate, no test opening a window.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       clang lld ca-certificates g++ \
+      libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /work

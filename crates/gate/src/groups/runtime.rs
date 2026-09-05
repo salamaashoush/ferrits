@@ -27,7 +27,7 @@ pub const GROUP: &str = "runtime";
 
 /// The defines the tests are built with: every count checked and every
 /// allocation counted.
-const TEST_DEFINES: &[&str] = &["-DTS_STATS", "-DTS_RC_CHECK"];
+pub const TEST_DEFINES: &[&str] = &["-DTS_STATS", "-DTS_RC_CHECK"];
 
 pub struct Unit {
     pub src: PathBuf,
