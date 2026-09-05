@@ -1369,6 +1369,15 @@ is what a port promises; node batches per port and this is FIFO across all of
 them, and `tests/conformance/message_channel.ts` is written so the question
 never arises.
 
+Which *end* hears `close` first was wrong and is fixed: node tells the closing
+end and then the other, and this told them by side index, so half the programs
+that close a channel saw the two the wrong way round. What is still not matched
+is the far end's turn. Node gives it one of its own and lets the loop end
+before it where there is nothing else to do, so `port2.close()` with a listener
+on `port1` prints one line there and two here; a completion drain takes
+everything in the queue at once, and a turn boundary in the middle of one is a
+change to how every completion is delivered. Measured and written down.
+
 **A comparator for `parSort`.** It ordered numerically, which is the only order
 the runtime has. One the program writes sorts the array's *indices* rather
 than its elements, which is what lets a single sort serve a width and a

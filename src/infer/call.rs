@@ -1882,7 +1882,16 @@ impl<'a> Infer<'a> {
         if cname == "Promise" {
             let t = match &n.type_arguments {
                 Some(a) => self.resolve(&a.params[0]),
-                None => Ty::Void,
+                // `const p: Promise<number> = new Promise((res) => res(1))`
+                // writes the type once, on the binding, which is where `tsc`
+                // reads it from too. Without it the executor's `resolve` took
+                // a `void` and the call inside it was an error naming a type
+                // the program never wrote, so every one of these had to
+                // repeat itself as `new Promise<number>`.
+                None => match hint.map(Ty::inner) {
+                    Some(Ty::Promise(inner)) => (**inner).clone(),
+                    _ => Ty::Void,
+                },
             };
             // A `Promise<void>` settles with a value a call may leave out
             // rather than with no value at all, which is one parameter of the

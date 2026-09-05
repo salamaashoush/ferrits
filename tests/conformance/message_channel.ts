@@ -59,3 +59,26 @@ const drained = receiveMessageOnPort(jobs.port2);
 console.log("drained " + (drained === undefined ? "none" : String(drained.message.id)));
 
 jobs.port1.postMessage({ id: 0, tags: [] });
+
+// Which end hears `close` first, which is the closing one and was measured
+// rather than assumed. Posting by side index instead answered by which end the
+// program called `port1`, so half the programs that close a channel saw the
+// two the wrong way round.
+//
+// The timer is not decoration: node gives the far end's `close` a turn of its
+// own and lets the loop end before it where there is nothing else to do, and a
+// completion drain here takes both at once. That difference is written down in
+// `NEXT-CONCURRENCY.md` and is what this keeps out of the way of.
+// A channel of its own and started after everything above is done with, so
+// which of two ports the loop drains first is never the question here either.
+setTimeout(() => {
+  const ends = new MessageChannel();
+  ends.port1.on("close", () => console.log("close p1"));
+  ends.port2.on("close", () => console.log("close p2"));
+  ends.port2.on("message", (n: number) => {
+    console.log("closing after", n);
+    ends.port2.close();
+  });
+  ends.port1.postMessage(1);
+  setTimeout(() => console.log("turn over"), 20);
+}, 20);

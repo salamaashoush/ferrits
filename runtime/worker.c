@@ -934,7 +934,14 @@ void ts_port_close(void *p) {
   int32_t side = port->side;
   if (__atomic_exchange_n(&w->closed[side], 1, __ATOMIC_RELAXED)) return;
   int32_t other = 1 - side;
-  for (int32_t to = 0; to < 2; to++) {
+  // The closing end first and the other after it, which is node's order and
+  // was measured rather than assumed: `port2.close()` fires `close` on `port2`
+  // and then on `port1`. Posting by side index instead answered by which end
+  // the program called `port1`, so half the programs that close a channel saw
+  // the two the wrong way round.
+  const int32_t order[2] = {side, other};
+  for (int i = 0; i < 2; i++) {
+    int32_t to = order[i];
     if (to == other && (__atomic_load_n(&w->closed[other], __ATOMIC_RELAXED) || w->exited)) {
       continue;
     }
@@ -942,6 +949,15 @@ void ts_port_close(void *p) {
     m->kind = TS_MSG_CLOSE;
     post_to(w, to, m);
   }
+  // Both arrive in the same turn here, and node gives the far one a turn of
+  // its own: `port2.close()` with nothing else for the loop to do prints
+  // `close` on `port2` alone under node and on both here, because a completion
+  // drain takes everything in the queue at once and the far end's message is
+  // already in it. What that would need is a turn boundary in the middle of
+  // the drain, which is a change to how every completion is delivered for a
+  // difference only a program with a `close` listener on the end it did not
+  // close can see. Measured and written down rather than matched, the way the
+  // order two ports on one loop are drained in already is.
 }
 
 // `start`, which node's `MessagePort` has for the half of the standard's port
