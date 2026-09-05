@@ -16,5 +16,9 @@ TsDate *ts_date_new(double ms);
 double ts_date_time(TsDate *d);
 // `clone.c`'s, for the copy that finds one already made.
 void ts_date_dup(void *p);
+// `json.c`'s: `JSON.stringify` writes a date as the string `toJSON` answers,
+// which is this one. It throws for an instant that is not one, so the caller
+// tests `ts_date_time` for a NaN first.
+TsString *ts_date_iso(TsDate *d);
 
 #endif

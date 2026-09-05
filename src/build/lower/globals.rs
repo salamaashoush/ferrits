@@ -28,7 +28,7 @@ pub fn big_int<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     match &got {
         // Already one, so the call is the argument.
         Ty::BigInt => Ok((rv, Ty::BigInt, r)),
-        Ty::Str => {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
             let v = b.materialise(rv, t, r);
             let out = b.rt_call("ts_bigint_from_str", vec![v], Ty::BigInt, Repr::F64);
             Ok((out, Ty::BigInt, Repr::F64))
@@ -46,7 +46,7 @@ pub fn big_int<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             b.file,
             arg.span(),
             format!(
-                "`BigInt` takes a number, a string, a boolean or a `bigint`, and this                  is a `{other}`"
+                "`BigInt` takes a number, a string, a boolean or a `bigint`, and this is a `{other}`"
             ),
         ),
     }
@@ -87,13 +87,6 @@ pub fn immediate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// A `number` and a `boolean` are their own bytes, so the copy of one is the
 /// value. A `string` is immutable, so the copy of one is the string; node's
 /// makes a second and no program can tell the two apart.
-///
-/// The one thing it does not share with a send is the *sharing*. A copy that
-/// crosses a port is held by two threads from that moment, so every immutable
-/// value in it has to have an atomic count; this copy goes back to the caller
-/// on the caller's own thread, and a value it later sends is shared by the
-/// send. `ts_copy_value` is the same walk with that flag off, which is four
-/// times the speed over a `string[]`.
 pub fn structured_clone<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`structuredClone` needs a value to copy");
@@ -116,7 +109,7 @@ pub fn structured_clone<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
         .option_as(opts, "transfer", &want, Repr::F64, cx.span)?
         .unwrap_or(Operand::Const(Const::Undef));
     let out = b.rt_call(
-        "ts_copy_value",
+        "ts_clone_value_with",
         vec![v, Operand::Const(Const::CloneOf(ty.clone())), transfers],
         ty.clone(),
         r,

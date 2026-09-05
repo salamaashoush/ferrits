@@ -3603,6 +3603,11 @@ impl<'a> Infer<'a> {
                 // only mean the object, which is what `new RegExp` builds
                 // and what Hono's routers pass around.
                 "RegExp" => return Ty::RegExp,
+                // What `match` and `exec` answer, under both the names tsc
+                // gives it. One type here: the two differ in tsc by whether
+                // `index` is optional, and it never is in either answer this
+                // builds.
+                "RegExpMatchArray" | "RegExpExecArray" => return Ty::MatchResult,
                 "URL" => return Ty::Url,
                 // `tsc` spells it as an interface with a `rawJSON` property,
                 // which is the specification's brand written down. Here the

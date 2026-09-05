@@ -166,6 +166,13 @@ impl<'a> Builder<'a> {
                 self.rt_call("ts_json_raw", vec![w.clone(), v], Ty::Void, Repr::Int)
             }
             Ty::Null => self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int),
+            // Node reaches `Date.prototype.toJSON` for this, which answers the
+            // ISO string, and `null` for an instant that is not one. Written
+            // here for the reason the `Buffer` form below is: this is where the
+            // type is known.
+            Ty::Date => {
+                self.rt_call("ts_json_date", vec![w.clone(), v], Ty::Void, Repr::Int)
+            }
             // An array of scalars goes over whole: the runtime writes the
             // open, every element and the close with one reservation, which is
             // what knowing the element type is worth.

@@ -18,6 +18,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_json_num", "void", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_json_bool", "void", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_json_null", "void", &["ptr"], Flag::NOUNWIND),
+    // A `Date`, which node reaches through `Date.prototype.toJSON`: the ISO
+    // string, and `null` for an instant that is not one. Written at the type
+    // the way a `Buffer`'s form is, because that is where a document's shape
+    // is decided.
+    rt("ts_json_date", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_json_key", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_json_key_str", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     // The compact form: the name arrives with its punctuation attached, so

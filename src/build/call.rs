@@ -1070,11 +1070,15 @@ impl<'a> Builder<'a> {
             // The one global whose lowering is a whole file, because what it
             // reads is an options object written at the call rather than a
             // list of arguments.
-            // The two globals whose lowering is a file of its own rather than
-            // a call, for opposite reasons: `fetch` reads an options object
-            // written at the call, and `structuredClone` walks the type it was
-            // handed and names the function the emitter wrote for it.
-            "fetch" | "structuredClone" => {
+            // The three globals whose lowering is a file of its own rather
+            // than a call, for three reasons: `fetch` reads an options object
+            // written at the call, `structuredClone` walks the type it was
+            // handed and names the function the emitter wrote for it, and
+            // `BigInt` is three conversions under one name. Named here rather
+            // than dispatched from `Lower::Custom`, because the rest of the
+            // globals carry `globals::call`, which comes back to the match
+            // below and would be a loop.
+            "fetch" | "structuredClone" | "BigInt" => {
                 let cx = crate::build::lower::Cx {
                     member: entry,
                     call: c,
@@ -1086,10 +1090,11 @@ impl<'a> Builder<'a> {
                     span: c.span,
                     visible: None,
                 };
-                if name == "fetch" {
-                    return Ok(Some(crate::build::lower::httpc::fetch(self, cx)?));
+                match name {
+                    "fetch" => Ok(Some(crate::build::lower::httpc::fetch(self, cx)?)),
+                    "BigInt" => Ok(Some(crate::build::lower::globals::big_int(self, cx)?)),
+                    _ => Ok(Some(crate::build::lower::globals::structured_clone(self, cx)?)),
                 }
-                Ok(Some(crate::build::lower::globals::structured_clone(self, cx)?))
             }
             // Four argument types rather than one, and which of them decides
             // the conversion: a string is read as digits and not through a

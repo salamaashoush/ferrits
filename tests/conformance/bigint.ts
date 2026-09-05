@@ -102,6 +102,48 @@ try {
   console.log("negative exponent", "threw");
 }
 
+// `BigInt(x)`, which is three conversions under one name. A string is the one
+// node parses, and its rules are not a literal's: trimmed first, zero for one
+// with nothing in it, no `_` separator, and a sign only in front of decimal
+// digits.
+const forms: string[] = [
+  "",
+  "  ",
+  " 12 ",
+  "0x1f",
+  "0b101",
+  "0o17",
+  "1_0",
+  "-5",
+  "+5",
+  "12.0",
+  "1e3",
+  "\n7\t",
+  "-0x10",
+];
+for (const f of forms) {
+  try {
+    console.log(JSON.stringify(f), "->", BigInt(f));
+  } catch (e) {
+    console.log(JSON.stringify(f), "->", (e as Error).name);
+  }
+}
+console.log(BigInt(true), BigInt(false), BigInt(42), BigInt(2 ** 64), BigInt(9n));
+console.log(BigInt("123456789012345678901234567890") / 3n);
+
+// The digits in a base the call names, which is one divide per digit rather
+// than the nine-at-a-time the decimal path does: nine is a fact about ten and
+// a `uint32_t`.
+console.log((2n ** 64n).toString(16), (255n).toString(2), (255n).toString());
+console.log((-255n).toString(16), (0n).toString(36), (12345678901234567890n).toString(36));
+for (const bad of [1, 37]) {
+  try {
+    (5n).toString(bad);
+  } catch (e) {
+    console.log(bad, (e as Error).name);
+  }
+}
+
 // `toString` in a radix, which divides by the largest power of it that fits a
 // limb and writes that many digits a turn: the same loop base ten goes
 // through, and the only thing the radix decides is how big a group is.

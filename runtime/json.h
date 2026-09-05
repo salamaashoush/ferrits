@@ -26,6 +26,9 @@ void ts_json_str(void *w, TsString *s);
 void ts_json_num(void *w, double v);
 void ts_json_bool(void *w, int32_t v);
 void ts_json_null(void *w);
+// A `Date`, which node writes as the ISO string `Date.prototype.toJSON`
+// answers and as `null` for an instant that is not one.
+void ts_json_date(void *w, void *d);
 
 // A name, and the value that follows it takes no separator of its own.
 void ts_json_key(void *w, TsString *k);

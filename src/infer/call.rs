@@ -857,6 +857,11 @@ impl<'a> Infer<'a> {
                 }
                 members.iter().find_map(|m| self.json_unwritable(m, seen))
             }
+            // A `Date` has a `toJSON`, so the standard does *not* make it
+            // `{}`: `JSON.stringify(new Date(0))` is the ISO string in every
+            // engine. The catch-all below used to claim otherwise and refuse
+            // it, which is the one builtin that claim is wrong about.
+            Ty::Date => None,
             Ty::Undef => Some(UNDEFINED_JSON.into()),
             // Whatever was refused was refused where it was written, and a
             // second sentence here names a type nobody wrote.

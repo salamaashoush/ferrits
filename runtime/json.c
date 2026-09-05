@@ -8,6 +8,7 @@
 // What this file owns instead is the punctuation. A separator, an indent and a
 // colon are all decided by where the writer is rather than by what is being
 // written, which is why every value call starts by paying whatever it owes.
+#include "date.h"
 #include "json.h"
 
 #include "collections.h"
@@ -363,6 +364,24 @@ void ts_json_raw(void *w, TsString *s) {
   memcpy(o, tsi_bytes(s), n);
   j->b.len = (size_t)(o - j->b.data) + n;
   j->ascii &= s->u16len == s->len;
+}
+
+// `JSON.stringify` of a `Date`, which node reaches through
+// `Date.prototype.toJSON`: the instant as its ISO string, and `null` for one
+// that is not an instant at all. `toJSON` answers null where `toISOString`
+// throws, which is the one place the two differ and the reason the test is
+// here rather than in `ts_date_iso`.
+//
+// Written at the type the way a `Buffer`'s form is, rather than by reaching a
+// member: this is where the document's shape is decided.
+void ts_json_date(void *w, void *p) {
+  if (!p || isnan(ts_date_time(p))) {
+    ts_json_null(w);
+    return;
+  }
+  TsString *iso = ts_date_iso(p);
+  ts_json_str(w, iso);
+  ts_str_drop(iso);
 }
 
 void ts_json_str(void *w, TsString *s) {

@@ -54,3 +54,17 @@ console.log("nested  ", [stateful, /z/]);
 // A pattern used where it is written is a fresh object in node too, so its
 // `lastIndex` is always zero and it stays compiled here.
 console.log("inline  ", /a(\d)/g.test("a1"), /a(\d)/g.test("a1"));
+
+// The two names `tsc` gives what `match` and `exec` answer, both of which a
+// program has to be able to write in an annotation: a `while` loop over `exec`
+// declares its variable, and one that could not name the type could not be
+// written at all.
+const pattern = /(\d+)-(\w+)/g;
+const subject = "12-ab 34-cd";
+let hit: RegExpExecArray | null = pattern.exec(subject);
+while (hit !== null) {
+  console.log(hit[0], hit[1], hit[2], hit.index);
+  hit = pattern.exec(subject);
+}
+const once: RegExpMatchArray | null = subject.match(/(\w+)-(\w+)/);
+console.log(once === null ? "none" : once[1] + "/" + once[2]);
