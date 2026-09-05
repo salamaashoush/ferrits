@@ -1614,6 +1614,52 @@ What node clones and this still does not is a `CryptoKey`, which is key
 material and wants its own decision, and a `File`, which this compiler has no
 type for.
 
+### `Promise.all` and `race` stop holding the loop, and the divergence that was
+
+Landed 2026-09-05, and it is item three of the fifth brief and item 7 of the
+fourth. Both drove a nested `pump_once` from the call, which the file below
+records as concurrency rather than parallelism. It is worse than that: it is a
+**divergence**, and a program can see it in one line.
+
+```
+async function grouped() { await Promise.all([later(30), later(10)]); }
+async function beside()  { await later(20); }
+```
+
+Node interleaves them. This ran `grouped` to completion first, because
+`Promise.all` blocked the C stack before its caller ever reached an `await`:
+`beside` was not even *entered*. Nothing in the suite had that shape, so
+`conformance.sh` was green over it.
+
+**A group is a registration rather than a stack frame.** `Promise.all` returns
+a pending promise now, and the `await` on it parks the way an `await` on
+anything else does. Each input carries a list of the groups it is an input of,
+the settle tells them, and the one that completes the group queues a microtask
+that settles the output.
+
+**The microtask is the ordering rather than caution.** Node's combinators
+attach a reaction to each input, so the output settles one tick after the last
+input and the `await` on it resumes one tick after that. Settling inline puts
+both a tick early, which is visible against a `then` chain running beside it:
+`t1 m1 all t2 m2` is node's and `all t1 m1 t2 m2` is what inline gives.
+`examples/conformance/combinator_order.ts` holds that line.
+
+**A list rather than a pointer, because a promise may be in two groups.**
+`Promise.all([p])` beside `Promise.race([p])` is legal and node takes it. The
+single pointer could not, and what stood in for it was a fall back to the scan
+this whole mechanism replaced: every input looked at after every turn. The
+links come one per input in a block the group owns, so a group over a hundred
+thousand inputs is one allocation and not a hundred thousand, which is what
+that scan cost seven seconds for.
+
+**What is left is the two whose answer the compiler builds.** `Promise.any`
+rejects with an `AggregateError` holding every reason, and `allSettled` answers
+an array of `{ status, value }` and `{ status, reason }`; both are layouts only
+the compiler knows, so the wait and the value it produces sit on two sides of a
+boundary a registration cannot cross. Handing the runtime those layouts, the
+way `ts_set_error_layout` already hands it `Error`'s, is what closes it. They
+still block, and the section above is what that costs.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
@@ -1637,9 +1683,10 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   reaches is per thread. That is exact and it is coarse.
 - The rc encoding's negative half, for the generic path. See above for why
   neither `TsWorker` nor `TsBuffer` used it.
-- A work-stealing scheduler, and the end of `pump_once` re-entrancy.
-  `Promise.all`, `race`, `any` and `ts_group_join` all drive a nested loop
-  today precisely because they can.
+- **The end of `pump_once` re-entrancy for `any` and `allSettled`.** `all` and
+  `race` are registrations now and the section above says so. The other two
+  answer with a layout only the compiler knows, so what they need first is that
+  layout handed to the runtime. `ts_group_join` is the third.
 - **A worker's `error` event**, which is declared now and not built. What a
   worker that throws already does is what node does with no `error` listener on
   it, which was read off node rather than assumed: the message goes to standard

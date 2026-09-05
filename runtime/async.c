@@ -79,22 +79,49 @@ typedef struct TsPromise {
   // is node's unhandled rejection, which prints and exits non-zero rather than
   // being swallowed.
   int32_t handled;
-  // The count a `Promise.all` is waiting on, where this is one of its inputs.
-  // Borrowed and cleared where it settles, or by the group on its way out.
+  // The groups this promise is an input of, where it is one.
+  //
+  // A list rather than a pointer, because a promise may be in more than one:
+  // `Promise.all([p, q])` beside `Promise.race([p, r])` is legal and node
+  // takes it. The links come one per input in a block the group owns, so a
+  // group over a hundred thousand inputs is one allocation and not a hundred
+  // thousand.
   //
   // It exists because that wait used to be a scan: every input looked at after
   // every turn of the loop, and one input settles per turn, so a hundred
   // thousand timers each resolving one of them was quadratic. Seven seconds
   // against node's fifty milliseconds, and the whole of it was the rescan.
-  struct TsGroupWait *group;
+  struct TsGroupReg *groups;
 } TsPromise;
+
+typedef struct TsGroupWait TsGroupWait;
+
+/// One input's membership of one group, in the block that group owns.
+typedef struct TsGroupReg {
+  TsGroupWait *g;
+  struct TsGroupReg *next;
+} TsGroupReg;
+
+/// Which combinator a group is, which decides when it is done and what it
+/// answers with.
+enum { TS_GROUP_ALL = 0, TS_GROUP_RACE = 1, TS_GROUP_ANY = 2 };
 
 /// What a `Promise.all` is still waiting for: how many of its inputs have not
 /// settled, and whether one of them rejected. Both are written by the settle
 /// rather than read by a scan.
-typedef struct TsGroupWait {
+///
+/// **The wait is a registration and not a stack frame.** These used to drive a
+/// nested `pump_once` from the call, which meant an `async` body doing
+/// `await Promise.all(...)` blocked the loop rather than parking: node runs
+/// every other task in the meantime and this ran none of them, which is a
+/// divergence a program can see and `examples/conformance/combinator_order.ts`
+/// pins. So a group holds the promise it settles, settles it from
+/// `group_finish` a microtask after its last input, and the `await` on it
+/// parks the way an `await` on anything else does.
+struct TsGroupWait {
   int64_t pending;
   int32_t failed;
+  int32_t kind;
   // The input that rejected, which is the first *in time* and not the lowest
   // index: node answers the one that rejected first, and a pump can settle
   // more than one, so a scan afterwards would answer whichever came earlier in
@@ -102,7 +129,21 @@ typedef struct TsGroupWait {
   TsPromise *bad;
   // The same the other way round, which `Promise.any` waits for.
   TsPromise *good;
-} TsGroupWait;
+  // The first to settle however it settled, which is what `race` answers.
+  TsPromise *first;
+  // What this group settles once it is done, and the inputs it reads its
+  // answer out of. Both counted: the caller may let go of either the moment
+  // the call returns.
+  TsPromise *out;
+  TsArray *inputs;
+  // The counting operations for what a `Promise.all` fills its output array
+  // with, taken from the inputs where the type is known.
+  const TsElemOps *vops;
+  TsGroupReg *regs;
+  // Set where the completion is already on the queue, so a second input
+  // settling after the group was done does not queue a second one.
+  int32_t queued;
+};
 
 struct TsTask {
   void (*resume)(void *);   // the body, re-entered at its dispatch switch
@@ -640,6 +681,46 @@ static void tick_push(TsTask *t) {
   lp->tick_tail = t;
 }
 
+// What one input settling tells its group. Shared with the arming pass, which
+// asks the same of an input that had already settled before the call.
+static void group_note(TsGroupWait *g, TsPromise *p, int32_t state) {
+  if (!g->first) g->first = p;
+  if (state == 2 && !g->failed) {
+    g->failed = 1;
+    g->bad = p;
+  }
+  if (state == 1 && !g->good) g->good = p;
+}
+
+// Whether this group has its answer.
+static int group_ready(const TsGroupWait *g) {
+  switch (g->kind) {
+    // The first to settle however it settled, so an empty race never does,
+    // which is what JavaScript answers.
+    case TS_GROUP_RACE: return g->first != NULL;
+    // The first to fulfil, or every one of them having rejected.
+    case TS_GROUP_ANY: return g->good != NULL || g->pending == 0;
+    // Every input, or the first rejection.
+    default: return g->failed || g->pending == 0;
+  }
+}
+
+static void group_finish(void *ctx);
+static void group_free(void *ctx);
+
+// A group whose answer is in, queued for the next microtask.
+//
+// A microtask rather than here, and that is the ordering rather than caution:
+// node's combinators attach a reaction to each input, so the output settles
+// one tick after the last input and the `await` on it resumes one tick after
+// that. Settling inline would put both a tick early, which
+// `examples/conformance/combinator_order.ts` can see.
+static void group_wake(TsGroupWait *g) {
+  if (g->queued || !g->out || !group_ready(g)) return;
+  g->queued = 1;
+  tsi_defer(group_finish, g, group_free);
+}
+
 static void settle(TsPromise *p, int32_t state, uint64_t v, void *err,
                    const TsElemOps *err_ops) {
   if (p->state) return;
@@ -647,15 +728,17 @@ static void settle(TsPromise *p, int32_t state, uint64_t v, void *err,
   p->value = v;
   p->error = err;
   p->error_ops = err_ops;
-  if (p->group) {
-    p->group->pending--;
-    if (state == 2 && !p->group->failed) {
-      p->group->failed = 1;
-      p->group->bad = p;
-    }
-    if (state == 1 && !p->group->good) p->group->good = p;
-    p->group = NULL;
+  for (TsGroupReg *r = p->groups; r;) {
+    TsGroupReg *next = r->next;
+    TsGroupWait *g = r->g;
+    r->g = NULL;
+    r->next = NULL;
+    g->pending--;
+    group_note(g, p, state);
+    group_wake(g);
+    r = next;
   }
+  p->groups = NULL;
   for (int32_t i = 0; i < p->nwaiters; i++) {
     p->waiters[i]->waiting_on = NULL;
     ready_push(p->waiters[i]);
@@ -2073,35 +2156,135 @@ TsPromise *ts_promise_reject_current(void) {
   return p;
 }
 
-// `Promise.race`: the first to settle, however it settles. Driving the loop
-// here is the same re-entrant pump `Promise.all` uses: whatever is running is
-// not on the ready queue, so nothing can re-enter it.
-TsPromise *ts_promise_race(TsArray *ps, const TsElemOps *value_ops) {
-  TsLoop *lp = cur_loop();
-  TsPromise *out = ts_promise_new_of(value_ops);
-  // Racing attaches a reaction to every input, so a loser that rejects is
-  // handled even though its rejection is never the answer. Without this the
-  // first loser to reject would be reported as unhandled when the array died.
-  for (int64_t i = 0; i < ps->len; i++)
-    ((TsPromise *)ts_load_ptr(ps->data + i * 8))->handled = 1;
-  if (ps->len == 0) return out;  // never settles, exactly as in JavaScript
-  for (;;) {
-    for (int64_t i = 0; i < ps->len; i++) {
-      TsPromise *p = ts_load_ptr(ps->data + i * 8);
-      if (p->state == 1) {
-        promise_own_value(out, p->value);
-        settle(out, 1, p->value, NULL, NULL);
-        return out;
-      }
-      if (p->state == 2) {
-        if (p->error_ops && p->error) p->error_ops->dup(p->error);
-        settle(out, 2, 0, p->error, p->error_ops);
-        return out;
-      }
-    }
-    if (!lp->ready_head && !lp->timers) return out;
-    pump_once(1);
+// A group over these inputs, with the promise it will settle.
+//
+// Both the inputs and the output are counted here: the call returns before
+// either has an answer, so the caller may let go of the array at the next
+// statement and of the promise once it has awaited it.
+static TsGroupWait *group_new(TsArray *ps, int32_t kind, const TsElemOps *out_ops, int with_out) {
+  TsGroupWait *g = tsi_bump_k(sizeof *g, TS_K_TASK);
+  memset(g, 0, sizeof *g);
+  g->kind = kind;
+  g->inputs = ps;
+  ts_array_dup(ps);
+  if (with_out) {
+    g->out = ts_promise_new_of(out_ops);
+    // Two owners: this group until it finishes, and the caller.
+    ts_promise_dup(g->out);
   }
+  if (ps->len > 0) {
+    size_t n = sizeof(TsGroupReg) * (size_t)ps->len;
+    g->regs = tsi_bump_k(n, TS_K_TASK);
+    memset(g->regs, 0, n);
+  }
+  return g;
+}
+
+// Every input told to report, and every one that has already settled read now.
+//
+// A combinator attaches a reaction to each of its inputs, which is also what
+// makes a loser's rejection *handled*: without it the first loser to reject
+// would be reported as unhandled when the array died.
+//
+// The pre-settled ones are read in index order, so `bad`, `good` and `first`
+// answer the lowest index among them, which is the order node's own
+// registration gives. One that settles later is by time, which is the order
+// node gives that.
+static void group_arm(TsGroupWait *g) {
+  TsArray *ps = g->inputs;
+  for (int64_t i = 0; i < ps->len; i++) {
+    TsPromise *p = ts_load_ptr(ps->data + i * 8);
+    p->handled = 1;
+    if (p->state) {
+      group_note(g, p, p->state);
+      continue;
+    }
+    TsGroupReg *r = &g->regs[i];
+    r->g = g;
+    r->next = p->groups;
+    p->groups = r;
+    g->pending++;
+  }
+  group_wake(g);
+}
+
+// The answer, one microtask after the input that completed the group.
+static void group_finish(void *ctx) {
+  TsGroupWait *g = ctx;
+  TsArray *ps = g->inputs;
+  TsPromise *out = g->out;
+  TsPromise *bad = NULL;
+  if (g->kind == TS_GROUP_RACE) {
+    TsPromise *w = g->first;
+    if (!w) return;
+    if (w->state == 2) {
+      bad = w;
+    } else {
+      promise_own_value(out, w->value);
+      settle(out, 1, w->value, NULL, NULL);
+      return;
+    }
+  } else if (g->kind == TS_GROUP_ALL) {
+    if (g->bad) {
+      bad = g->bad;
+    } else {
+      TsArray *vals = ts_array_new(8, ps->len, g->vops);
+      for (int64_t i = 0; i < ps->len; i++) {
+        TsPromise *p = ts_load_ptr(ps->data + i * 8);
+        // Handed over with a reference already taken, and that reference is
+        // the one the array keeps.
+        uint64_t v = ts_promise_take_value(p);
+        memcpy(vals->data + i * 8, &v, 8);
+      }
+      uint64_t bits;
+      memcpy(&bits, &vals, 8);
+      // The promise takes its own, so the one `ts_array_new` handed over is
+      // this frame's to release.
+      promise_own_value(out, bits);
+      settle(out, 1, bits, NULL, NULL);
+      ts_array_drop(vals);
+      return;
+    }
+  }
+  if (bad) {
+    void *e = bad->error;
+    const TsElemOps *ops = bad->error_ops;
+    if (e && ops && ops->dup) ops->dup(e);
+    settle(out, 2, 0, e, ops);
+  }
+}
+
+// What is left of the group once its answer is out, which the deferred task
+// runs after `group_finish` whether or not that settled anything.
+//
+// Every registration still on an input is taken off first: a group freed while
+// an input still points at it is a write through memory that has gone the next
+// time that input settles.
+static void group_free(void *ctx) {
+  TsGroupWait *g = ctx;
+  TsArray *ps = g->inputs;
+  for (int64_t i = 0; i < ps->len; i++) {
+    TsPromise *p = ts_load_ptr(ps->data + i * 8);
+    for (TsGroupReg **pp = &p->groups; *pp;) {
+      if ((*pp)->g == g) *pp = (*pp)->next;
+      else pp = &(*pp)->next;
+    }
+  }
+  if (g->regs) tsi_bump_free(g->regs, sizeof(TsGroupReg) * (size_t)ps->len);
+  ts_array_drop(ps);
+  if (g->out) ts_promise_drop(g->out);
+  tsi_bump_free(g, sizeof *g);
+}
+
+// `Promise.race`: the first to settle, however it settles.
+//
+// A registration on each input rather than a nested pump, for the reason
+// `TsGroupWait` gives: the call returns a pending promise and the `await` on
+// it parks, so everything else the loop had to do still runs.
+TsPromise *ts_promise_race(TsArray *ps, const TsElemOps *value_ops) {
+  TsGroupWait *g = group_new(ps, TS_GROUP_RACE, value_ops, 1);
+  group_arm(g);
+  return g->out;
 }
 
 // `Promise.any`: the index of the first input to *fulfil*, or -1 once every
@@ -2116,165 +2299,44 @@ TsPromise *ts_promise_race(TsArray *ps, const TsElemOps *value_ops) {
 // caller. This only says which input won, or that none did.
 int64_t ts_promise_any_wait(TsArray *ps) {
   TsLoop *lp = cur_loop();
-  for (int64_t i = 0; i < ps->len; i++)
-    ((TsPromise *)ts_load_ptr(ps->data + i * 8))->handled = 1;
-  // Counted rather than scanned, for the reason `ts_promise_all` is: waiting
-  // for the first to fulfil while the rest reject looked at every input after
-  // every turn, and fifty thousand of them took two and a quarter seconds
-  // against node's ninety-nine milliseconds.
-  TsGroupWait w = {0, 0, NULL, NULL};
-  int mine = 1;
-  for (int64_t i = 0; i < ps->len && mine; i++) {
-    TsPromise *p = ts_load_ptr(ps->data + i * 8);
-    if (!p->state && p->group) mine = 0;
-  }
-  if (mine) {
-    for (int64_t i = 0; i < ps->len; i++) {
-      TsPromise *p = ts_load_ptr(ps->data + i * 8);
-      // One that had already fulfilled, where the lowest index is the answer:
-      // none of them fulfilled first in time.
-      if (p->state == 1 && !w.good) w.good = p;
-      if (p->state) continue;
-      p->group = &w;
-      w.pending++;
-    }
-    while (!w.good && w.pending > 0) {
-      if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
-          && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
-        exit(13);
-      pump_once(1);
-    }
-    int64_t at = -1;
-    for (int64_t i = 0; i < ps->len; i++) {
-      TsPromise *p = ts_load_ptr(ps->data + i * 8);
-      if (p->group == &w) p->group = NULL;
-      if (p == w.good) at = i;
-    }
-    return at;
-  }
-  for (;;) {
-    int64_t pending = 0;
-    for (int64_t i = 0; i < ps->len; i++) {
-      TsPromise *p = ts_load_ptr(ps->data + i * 8);
-      if (p->state == 1) return i;
-      if (!p->state) pending++;
-    }
-    if (!pending) return -1;
-    // Nothing ready, no timer and nothing watched means no input can ever
-    // settle, which is the same deadlock `ts_await` reports.
+  // Still a nested pump, and the last of the four that is. What `any` answers
+  // is an index, because the `AggregateError` it rejects with is a layout only
+  // the compiler knows, so the wait and the value it produces are on two sides
+  // of a boundary a registration cannot cross: the group would have to build
+  // that error itself. Handing the runtime the layout, the way
+  // `ts_set_error_layout` already hands it `Error`'s, is what would close it.
+  TsGroupWait *g = group_new(ps, TS_GROUP_ANY, NULL, 0);
+  group_arm(g);
+  while (!g->good && g->pending > 0) {
     if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
         && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
   }
+  int64_t at = -1;
+  for (int64_t i = 0; i < ps->len; i++) {
+    if ((TsPromise *)ts_load_ptr(ps->data + i * 8) == g->good) {
+      at = i;
+      break;
+    }
+  }
+  group_free(g);
+  return at;
 }
 
 TsPromise *ts_promise_all(TsArray *ps) {
-  TsLoop *lp = cur_loop();
-  // Each promise is borrowed from the array, which owns them and releases
-  // them when it goes. Their values are not: the output array takes a
-  // reference for each, because the promise it came from still holds one.
-  // The output holds what the promises settled with, not the promises, so it
-  // counts its elements the way those values are counted. Taking `ps->eops`
-  // gave it the promise operations, and releasing it then ran
-  // `ts_promise_drop` over a row of doubles. Nothing noticed while the array
-  // itself was never released.
+  // The counting operations for what the output array holds, taken from the
+  // inputs where the type is known. Taking `ps->eops` instead gave it the
+  // *promise* operations, and releasing it then ran `ts_promise_drop` over a
+  // row of doubles.
   const TsElemOps *vops = NULL;
-  for (int64_t i = 0; i < ps->len; i++) {
-    TsPromise *p = ts_load_ptr(ps->data + i * 8);
-    // As with `race`, every input gets a reaction up front. `all` throws at
-    // the first rejection and never awaits the rest, so without this a sibling
-    // that also rejected would be reported as unhandled on the way out.
-    p->handled = 1;
-    if (!vops) vops = p->value_ops;
+  for (int64_t i = 0; i < ps->len && !vops; i++) {
+    vops = ((TsPromise *)ts_load_ptr(ps->data + i * 8))->value_ops;
   }
-  // Every input, or the first rejection, whichever comes first. Waiting on
-  // them in index order instead meant a rejection was not seen until every
-  // input before it had settled, and a sibling that would have finished in the
-  // meantime did finish: the answer was the same and the side effects were
-  // not. Nothing is allocated until the wait is over, so the raising path has
-  // no output array to strand.
-  //
-  // What each input is asked to report rather than looked at. The scan this
-  // replaces ran once per turn of the loop over every input, and one input
-  // settles per turn, so a hundred thousand timers each resolving one was
-  // quadratic: seven seconds against node's fifty milliseconds.
-  //
-  // An input another `Promise.all` is already waiting on keeps that one's
-  // count, and this falls back to the scan for the whole call rather than
-  // carrying two mechanisms at once. Two groups over one promise is legal and
-  // rare, and getting it wrong would be a wait that never ends.
-  TsGroupWait w = {0, 0, NULL, NULL};
-  int mine = 1;
-  for (int64_t i = 0; i < ps->len && mine; i++) {
-    TsPromise *p = ts_load_ptr(ps->data + i * 8);
-    if (!p->state && p->group) mine = 0;
-  }
-  if (mine) {
-    for (int64_t i = 0; i < ps->len; i++) {
-      TsPromise *p = ts_load_ptr(ps->data + i * 8);
-      // One that had already rejected before the call, where the lowest index
-      // is the answer: none of them rejected first in time.
-      if (p->state == 2 && !w.failed) {
-        w.failed = 1;
-        w.bad = p;
-      }
-      if (p->state) continue;
-      p->group = &w;
-      w.pending++;
-    }
-    while (!w.failed && w.pending > 0) {
-      if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
-          && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
-        exit(13);
-      pump_once(1);
-    }
-    // Every claim given back before anything below can raise: `w` is this
-    // frame's, and an input still holding a pointer to it would write through
-    // a frame that has gone.
-    for (int64_t i = 0; i < ps->len; i++) {
-      TsPromise *p = ts_load_ptr(ps->data + i * 8);
-      if (p->group == &w) p->group = NULL;
-    }
-    if (w.bad) ts_await_value(w.bad);  // raises
-  }
-  while (!mine) {
-    int64_t pending = 0, bad = -1;
-    for (int64_t i = 0; i < ps->len; i++) {
-      TsPromise *p = ts_load_ptr(ps->data + i * 8);
-      if (p->state == 2) {
-        bad = i;
-        break;
-      }
-      if (!p->state) pending++;
-    }
-    if (bad >= 0) ts_await_value(ts_load_ptr(ps->data + bad * 8));  // raises
-    if (!pending) break;
-    // Nothing ready, no timer and nothing watched means no input can ever
-    // settle, which is the same deadlock `ts_await` reports.
-    if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
-        && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
-      exit(13);
-    pump_once(1);
-  }
-  TsArray *out = ts_array_new(8, ps->len, vops);
-  for (int64_t i = 0; i < ps->len; i++) {
-    TsPromise *p = ts_load_ptr(ps->data + i * 8);
-    // `ts_await_value` hands the value over with a reference already taken,
-    // and that reference is the one the array keeps. Taking another here
-    // counted every element twice, so a `Promise.all` of anything counted
-    // never released its results.
-    uint64_t v = ts_await_value(p);
-    memcpy(out->data + i * 8, &v, 8);
-  }
-  uint64_t bits;
-  memcpy(&bits, &out, 8);
-  // `ts_promise_resolved` takes a reference of its own, so the one
-  // `ts_array_new` handed over is this function's to release. Without it the
-  // output array of every `Promise.all` stayed at a count of one for ever.
-  TsPromise *done = ts_promise_resolved(bits, &ts_elem_array);
-  ts_array_drop(out);
-  return done;
+  TsGroupWait *g = group_new(ps, TS_GROUP_ALL, &ts_elem_array, 1);
+  g->vops = vops;
+  group_arm(g);
+  return g->out;
 }
 
 // Closures handed to a promise executor: the environment is the promise.
