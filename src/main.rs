@@ -108,7 +108,7 @@ fn version_define() -> String {
 /// supported least here.
 ///
 /// It is deliberately not `mise.toml`'s pin. That pin says which node
-/// `conformance.sh` compares output against, which is a question about the
+/// `just conformance` compares output against, which is a question about the
 /// test bench; this says which node's API a program may expect, which is a
 /// question about the runtime. Tying them would move this every time the
 /// bench moved.
@@ -210,6 +210,12 @@ fn main() {
         // numbers. What it is still for is a container layer, or any other
         // place that would rather pay now than on the first build.
         Some("warm") => return warm_cache(),
+        // Prints every runtime unit with the flags it takes, as JSON, for a
+        // build that is not this compiler's own: the C tests under
+        // `runtime/tests/` link the same units and used to read the lists
+        // out of this file with `sed`. `-O<n>` and `-D<name>` after it are
+        // added to the flags the runtime's own units take.
+        Some("runtime-plan") => runtime_plan(&args[1..]),
         // Prints a `.wasm` module as text and stops. A fixture checked in as
         // bytes is otherwise unreadable, and a refusal names a byte offset,
         // which is only useful next to the instruction at it.
@@ -698,7 +704,7 @@ fn main() {
         // `backtrace_symbols_fd` in `core.c`, and that sits inside
         // `#ifdef TS_RC_CHECK`; a sanitiser report wants them too. So both of
         // those keep their symbols and everything else loses them:
-        // `examples/conformance/url.ts` is 1,069,312 bytes with them and
+        // `tests/conformance/url.ts` is 1,069,312 bytes with them and
         // 871,816 without.
         //
         // ELF only. macOS strips with `strip -x` after the fact rather than a
@@ -842,6 +848,64 @@ fn warm_cache() {
     if let Some(a) = objects.first() {
         println!("{}", a.display());
     }
+}
+
+/// `tsllvm runtime-plan`: the units and flags `runtime_objects` would
+/// compile, printed rather than compiled.
+fn runtime_plan(args: &[String]) -> ! {
+    let mut opt = "-O2".to_string();
+    let mut defines: Vec<String> = Vec::new();
+    for a in args {
+        if a.starts_with("-O") {
+            opt = a.clone();
+        } else if a.starts_with("-D") {
+            defines.push(a.clone());
+        } else {
+            fail(&format!("runtime-plan: unknown argument {a}"));
+        }
+    }
+    let tc = Toolchain::select(None);
+    let mut cflags = base_cflags(&opt);
+    cflags.extend(defines);
+    let units = runtime_units(&cflags, &opt, false, &[], false, &tc);
+    let dir = runtime_dir();
+    let kind_of = |u: &Unit| -> &'static str {
+        let name = u.src.strip_prefix(&dir).unwrap_or(&u.src).to_string_lossy().into_owned();
+        if name.starts_with("vendor/boringssl/") {
+            if name.ends_with(".S") { "boringssl-asm" } else { "boringssl" }
+        } else if name.starts_with("vendor/icu/") {
+            "icu"
+        } else if u.cxx {
+            "cxx"
+        } else if u.vendored {
+            "vendor"
+        } else {
+            "runtime"
+        }
+    };
+    let list: Vec<serde_json::Value> = units
+        .iter()
+        .map(|u| {
+            serde_json::json!({
+                "src": u.src.display().to_string(),
+                "name": u.src.strip_prefix(&dir).unwrap_or(&u.src).display().to_string(),
+                "obj": u.obj,
+                "flags": u.flags,
+                "cxx": u.cxx,
+                "vendored": u.vendored,
+                "kind": kind_of(u),
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "runtime_dir": dir.display().to_string(),
+        "include": vendor_include(),
+        "cc": tc.cc,
+        "cxx": tc.cxx,
+        "units": list,
+    });
+    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    std::process::exit(0)
 }
 
 fn abi_check() {
@@ -1060,14 +1124,19 @@ fn which(name: &Path) -> Option<PathBuf> {
 /// every flag that reaches the C, and the bytes of every runtime source and
 /// header. Miss one of those and a build links a stale runtime against fresh
 /// IR, which is a wrong answer rather than a slow build.
-fn runtime_objects(
+/// Every translation unit the runtime is made of, each with the flags it
+/// takes at this level. What `runtime_objects` compiles, and what
+/// `tsllvm runtime-plan` prints for a build that is not this compiler's own,
+/// which is how the C tests under `runtime/tests/` compile the same units
+/// with the same flags rather than a copy of the list.
+fn runtime_units(
     cflags: &[String],
     opt_level: &str,
     sanitize: bool,
     sanitize_flags: &[&str],
     fips_module: bool,
     tc: &Toolchain,
-) -> Vec<PathBuf> {
+) -> Vec<Unit> {
     let sources = locate_runtime();
     let vendored = locate_vendor();
     let vendored_cxx = locate_vendor_cxx();
@@ -1357,6 +1426,18 @@ fn runtime_objects(
         });
     }
 
+    units
+}
+
+fn runtime_objects(
+    cflags: &[String],
+    opt_level: &str,
+    sanitize: bool,
+    sanitize_flags: &[&str],
+    fips_module: bool,
+    tc: &Toolchain,
+) -> Vec<PathBuf> {
+    let units = runtime_units(cflags, opt_level, sanitize, sanitize_flags, fips_module, tc);
     // Two caches, split by whether anyone here edits the source.
     //
     // `ada.cpp` is 4.7 seconds of a 5.3 second build and it has not changed
@@ -1634,7 +1715,10 @@ fn object_key(units: &[&Unit], tag: &str, tc: &Toolchain) -> PathBuf {
     });
     inputs.sort();
     for p in &inputs {
-        p.hash(&mut h);
+        // Relative to the unpacked runtime, so the key is the sources and not
+        // where this machine keeps them: a cache pointed elsewhere by
+        // `TSLLVM_CACHE_DIR` holds the same objects under the same names.
+        p.strip_prefix(&dir).unwrap_or(p).hash(&mut h);
         match std::fs::read(p) {
             Ok(bytes) => {
                 bytes.len().hash(&mut h);
@@ -1668,7 +1752,7 @@ fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
     // holder says so while it works.
     //
     // The bound below is per process, and the gates run many of these at
-    // once: `test.sh`, `conformance.sh` and the `sanitize` recipe each compile
+    // once: `just conformance`, `just conformance` and the `sanitize` recipe each compile
     // as many programs in parallel as the machine has cores. On a cold cache
     // every one of them misses, so every one of them compiles the whole
     // runtime, and bounding each at the core count still asks for the core
