@@ -1124,7 +1124,7 @@ impl<'a> Infer<'a> {
         for s in m.out {
             // An imported binding and the one it was exported from are one
             // variable, the same way `sym_of` reads them.
-            let g = self.a.alias.get(&s).copied().unwrap_or(s);
+            let g = self.a.aliased(s);
             if sc.cands.contains_key(&g) {
                 sc.escaped.insert(g);
             }

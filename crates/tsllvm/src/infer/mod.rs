@@ -684,6 +684,24 @@ impl Analysis {
         }
     }
 
+    /// The binding a name ultimately stands for, through however many files
+    /// re-exported it.
+    ///
+    /// `alias` is one hop and a barrel is two: a program imports from a file
+    /// that exported what it imported from a third. Reading one hop left the
+    /// middle binding, which is nobody's global and which the MIR builder has
+    /// nothing to load. Bounded, because a cycle of re-exports is a program
+    /// that would otherwise spin here.
+    pub fn aliased(&self, mut s: SymbolId) -> SymbolId {
+        for _ in 0..16 {
+            match self.alias.get(&s) {
+                Some(next) if *next != s => s = *next,
+                _ => break,
+            }
+        }
+        s
+    }
+
     /// The type a union member is, which is the layout it names.
     pub fn member_ty(&self, owner: &FieldOwner) -> Ty {
         match owner {

@@ -562,7 +562,10 @@ impl<'a> Infer<'a> {
             var: None,
             module: None,
         };
-        if let Some(sym) = self.top_binding(name) {
+        if let Some(sym) = self.top_binding(name).or_else(|| self.import_binding(name)) {
+            // Through whatever re-exported it, so a barrel's export names the
+            // binding that has a global rather than the one in the middle.
+            let sym = self.a.aliased(sym);
             e.var = Some(sym);
             // A binding another file reads has to be a module global; nothing
             // else gives that file a way to reach it.
@@ -570,6 +573,33 @@ impl<'a> Infer<'a> {
             self.a.is_global.insert(sym);
         }
         e
+    }
+
+    /// The binding an import gave a name in the file being walked.
+    ///
+    /// `import { X } from "./y.ts"` and then `export { X }` re-exports what
+    /// this file imported, which is what a barrel does and what `References.ts`
+    /// does forty lines at a time. The name is not a declaration here, so
+    /// `top_binding` answers nothing for it and the export read as a name the
+    /// file does not declare. `a.alias` already points the local symbol at the
+    /// one it was imported from, so the export is that symbol like any other.
+    fn import_binding(&self, name: &str) -> Option<SymbolId> {
+        let unit = self.graph.unit(self.file);
+        for stmt in &unit.program.body {
+            let Statement::ImportDeclaration(d) = stmt else { continue };
+            let Some(specs) = &d.specifiers else { continue };
+            for sp in specs {
+                let local = match sp {
+                    ImportDeclarationSpecifier::ImportSpecifier(is) => &is.local,
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(ds) => &ds.local,
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => &ns.local,
+                };
+                if local.name == name {
+                    return self.binding_sym(local);
+                }
+            }
+        }
+        None
     }
 
     /// The top-level binding a name has in the file being walked.

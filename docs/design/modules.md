@@ -275,6 +275,19 @@ dead for one of the three and alive for another is a miscompile rather than an
 error. `tests/modules/runtime` is four implementations, one importing
 `bun:sqlite`, and two files loaded out of five.
 
+## A name may be exported by the file that imported it
+
+`import { X } from "./y.ts"` and then `export { X }` is what a barrel does,
+and the export names a binding this file has rather than one it declares. Read
+as a declaration alone it was a name the file did not declare, which
+`References.ts` says forty lines at a time.
+
+`Analysis::alias` points a local binding at the one it was imported from, and
+one hop is not enough: a program importing from a file that re-exported what
+*it* imported lands on the middle binding, which is nobody's global and which
+the MIR builder has nothing to load. `aliased` follows the chain to its end,
+bounded, and both halves read it.
+
 ## What a declaration file contributes
 
 ### A declaration alone

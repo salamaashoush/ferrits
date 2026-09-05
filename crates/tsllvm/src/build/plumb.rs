@@ -262,7 +262,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn sym_of_ref(&self, id: &IdentifierReference) -> Option<SymbolId> {
         let s = self.sem().scoping().get_reference(id.reference_id()).symbol_id()?;
         let g = self.global_sym(s);
-        Some(self.a.alias.get(&g).copied().unwrap_or(g))
+        Some(self.a.aliased(g))
     }
 
     /// Whether this write is the body half of an extension, which emits

@@ -197,7 +197,7 @@ impl<'a> Infer<'a> {
         let g = self.global_sym(s);
         // An imported binding and the binding it was exported from are one
         // variable, so a read here reaches the same slot the other file wrote.
-        Some(self.a.alias.get(&g).copied().unwrap_or(g))
+        Some(self.a.aliased(g))
     }
 
     pub(super) fn binding_sym(&self, id: &BindingIdentifier<'a>) -> Option<SymbolId> {
