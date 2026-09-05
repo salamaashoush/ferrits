@@ -4657,6 +4657,27 @@ impl<'a> Infer<'a> {
             }
             TSType::TSTypeQuery(q) => {
                 let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name else {
+                    // `typeof JSON.parse`, which names a signature the table
+                    // already has rather than writing it out.
+                    // `Parameters<typeof JSON.parse>[1]` is the reviver, and
+                    // that is how a program says it takes the same one.
+                    if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
+                        && let TSTypeName::IdentifierReference(surface) = &qn.left
+                        && self.sym_of(surface).is_none()
+                        && let Some(m) =
+                            crate::api::find(surface.name.as_str(), qn.right.name.as_str())
+                        && !m.is_property
+                    {
+                        let params = (m.params)(&Ty::Void);
+                        let ret = (m.ret)(&Ty::Void);
+                        let min = m.min;
+                        return Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
+                            params,
+                            ret,
+                            min,
+                            m.is_variadic,
+                        )));
+                    }
                     self.err(q.span, "`typeof` here takes a plain name");
                     return Ty::Num;
                 };

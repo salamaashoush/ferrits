@@ -372,12 +372,22 @@ it. Site counts over that set, as the work went:
 | a name the file imported exported by it | 306 |
 | what a class member answers, read off its body | 293 |
 | a class indexed by a key | 292 |
+| `typeof` a member of a surface the table has | 280 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
 type parameters unbound, which is `Function.ts` and `Pipeable.ts` entire, 1,043
-sites. Of what is left, 106 are refused by decision: `any` 46, `PropertyKey`
-39, `symbol` 11 and `Function` 10.
+sites.
+
+Of what is left, 106 of 280 are refused by decision: `any` 46, `PropertyKey`
+39, `symbol` 11 and `Function` 10. That is the reading this measurement was
+for. A program builds where the reachable set has no errors at all, so the
+three refusals above are between this compiler and Effect as much as anything
+unbuilt is, and two of them are in the implementation of `pipe`:
+`export function pipe(a: unknown, ...args: Array<any>)` and `ab: Function`
+beside it. Whether that is worth reversing is a question about what `any` is
+refused for, which the paragraph above says is a judgement about diagnostics
+rather than about soundness, and the answer is not in this file yet.
 
 Four roots hold most of the rest, and the largest is a wall rather than a gap.
 Forty-five are `class X extends Data.TaggedError("X")<{...}>`, a base that is
