@@ -33,6 +33,14 @@ pub const MTIME_MS: i64 = 11;
 pub const CTIME_MS: i64 = 12;
 pub const BIRTHTIME_MS: i64 = 13;
 
+// The nanosecond half is its own list and its own index, because it is four
+// fields rather than fourteen. `runtime/fs.c` names the same four in the same
+// order.
+const ATIME_NS: i64 = 0;
+const MTIME_NS: i64 = 1;
+const CTIME_NS: i64 = 2;
+const BIRTHTIME_NS: i64 = 3;
+
 // POSIX's `S_IFMT` kinds. They are the same numbers on every platform this
 // builds for, which is why they can be constants in a table rather than
 // something the runtime has to be asked for.
@@ -86,13 +94,20 @@ members! {
             Lower::CustomProp(crate::build::lower::stats::ctime);
         prop birthtime() -> Date =
             Lower::CustomProp(crate::build::lower::stats::birthtime);
-        // Node 26 answers these as a `Temporal.Instant`. That class is built,
-        // in `lib/temporal/`, and a library class is an ordinary program class
-        // with no `t!` arm: a row here has no way to spell one yet, which is
-        // the same gap `Date.prototype.toTemporalInstant` is waiting on.
-        prop atimeInstant() -> Num = Lower::Todo;
-        prop mtimeInstant() -> Num = Lower::Todo;
-        prop ctimeInstant() -> Num = Lower::Todo;
-        prop birthtimeInstant() -> Num = Lower::Todo;
+        // The same four times as whole nanoseconds. node has these under
+        // `bigint: true` and this compiler has one `Stats` rather than two
+        // shapes of it, so they are always here.
+        //
+        // They are what `atimeInstant` and its three siblings are built on,
+        // and those are in `lib/temporal/extend.ts` rather than here: a
+        // `Temporal.Instant` is an ordinary program class from a `lib/`
+        // module, so a row here has no `t!` arm to spell its type with. What
+        // that file needs from this one is the nanoseconds, which is a number
+        // and is a row.
+        prop atimeNs() -> BigInt = Lower::Rt("ts_stats_ns", &[Recv, Const(I(ATIME_NS))]);
+        prop mtimeNs() -> BigInt = Lower::Rt("ts_stats_ns", &[Recv, Const(I(MTIME_NS))]);
+        prop ctimeNs() -> BigInt = Lower::Rt("ts_stats_ns", &[Recv, Const(I(CTIME_NS))]);
+        prop birthtimeNs() -> BigInt =
+            Lower::Rt("ts_stats_ns", &[Recv, Const(I(BIRTHTIME_NS))]);
     }
 }

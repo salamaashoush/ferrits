@@ -12,6 +12,7 @@
 // `--rc-check` cannot see and the sanitiser will not reliably catch either.
 // Nothing below `*_run` touches a counted value.
 #include "async.h"
+#include "bigint.h"
 #include "buffer.h"
 #include "collections.h"
 #include "emitter.h"
@@ -35,6 +36,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#if defined(__linux__)
+// `makedev`, which `statx` needs to put a device number back together.
+#include <sys/sysmacros.h>
+#endif
 #include <sys/uio.h>
 #if defined(__linux__)
 #include <sys/vfs.h>
@@ -289,12 +294,27 @@ enum {
   TS_STAT_N
 };
 
+// The same four times again, as whole nanoseconds. The order `src/api/stats.rs`
+// names the `*Ns` members in.
+enum {
+  TS_STAT_NS_ATIME,
+  TS_STAT_NS_MTIME,
+  TS_STAT_NS_CTIME,
+  TS_STAT_NS_BIRTHTIME,
+  TS_STAT_NS_N
+};
+
 typedef struct TsStats {
   int32_t rc;
   int32_t kind;
   // Numbers, because that is what node exposes: `size` is a `number` there and
   // not a `bigint` unless `bigint: true` was asked for.
   double f[TS_STAT_N];
+  // A double cannot hold a nanosecond count: a current date needs 61 bits of
+  // it and a double rounds to about 400 nanoseconds there, so `atimeMs` is
+  // short of the digits `atimeInstant` prints. node keeps the pair for the
+  // same reason.
+  int64_t ns[TS_STAT_NS_N];
 } TsStats;
 
 // Milliseconds since the epoch with the fractional part the timespec carries,
@@ -303,7 +323,125 @@ static double ts_ms(time_t sec, long nsec) {
   return (double)sec * 1000.0 + (double)nsec / 1e6;
 }
 
-static TsStats *stats_new(const struct stat *st) {
+static int64_t ts_ns(time_t sec, long nsec) {
+  return (int64_t)sec * 1000000000LL + (int64_t)nsec;
+}
+
+// One `stat` and the birth time beside it, which on Linux comes from a
+// different call.
+//
+// `struct stat` has no field for it there and `statx` does, so libuv asks
+// `statx` and node answers a creation time that is not the change time. This
+// used to fall back to `st_ctim`, which made `birthtime` and `ctime` one
+// number and was a divergence in every `Stats` this file built. `statx` is
+// Linux 4.11 and a filesystem may still not carry the field, so the fallback
+// stays for the case that was the only case before.
+typedef struct {
+  struct stat st;
+  struct timespec btime;
+  int has_btime;
+} FsStat;
+
+#if defined(__linux__) && defined(SYS_statx)
+// `statx` called as the syscall it is, with the kernel's own structure written
+// out here.
+//
+// glibc declares the wrapper only under `_GNU_SOURCE` and this runtime asks
+// for POSIX 2008 instead, so it is not visible; musl grew one later than some
+// of the systems this builds on. libuv writes the structure out for exactly
+// that reason, and `copy_file_range` further down is already the same shape.
+// The fields are `struct statx` from `linux/stat.h` as far as anything here
+// reads, and the tail is what makes the size right.
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+#define TSI_STATX_BASIC 0x000007ffU
+#define TSI_STATX_BTIME 0x00000800U
+
+typedef struct {
+  int64_t tv_sec;
+  uint32_t tv_nsec;
+  int32_t reserved;
+} TsiStatxTime;
+
+typedef struct {
+  uint32_t stx_mask;
+  uint32_t stx_blksize;
+  uint64_t stx_attributes;
+  uint32_t stx_nlink;
+  uint32_t stx_uid;
+  uint32_t stx_gid;
+  uint16_t stx_mode;
+  uint16_t spare0;
+  uint64_t stx_ino;
+  uint64_t stx_size;
+  uint64_t stx_blocks;
+  uint64_t stx_attributes_mask;
+  TsiStatxTime stx_atime;
+  TsiStatxTime stx_btime;
+  TsiStatxTime stx_ctime;
+  TsiStatxTime stx_mtime;
+  uint32_t stx_rdev_major;
+  uint32_t stx_rdev_minor;
+  uint32_t stx_dev_major;
+  uint32_t stx_dev_minor;
+  uint64_t spare1[14];
+} TsiStatx;
+
+// `struct statx` back into a `struct stat`, which is `uv__statx_to_stat`'s
+// job in libuv and is here for the same reason: one call answers every
+// field this file reads, where asking `stat` and then `statx` would pay for
+// two.
+static void statx_to_stat(const TsiStatx *sx, struct stat *st) {
+  memset(st, 0, sizeof *st);
+  st->st_dev = makedev(sx->stx_dev_major, sx->stx_dev_minor);
+  st->st_ino = (ino_t)sx->stx_ino;
+  st->st_mode = (mode_t)sx->stx_mode;
+  st->st_nlink = (nlink_t)sx->stx_nlink;
+  st->st_uid = (uid_t)sx->stx_uid;
+  st->st_gid = (gid_t)sx->stx_gid;
+  st->st_rdev = makedev(sx->stx_rdev_major, sx->stx_rdev_minor);
+  st->st_size = (off_t)sx->stx_size;
+  st->st_blksize = (blksize_t)sx->stx_blksize;
+  st->st_blocks = (blkcnt_t)sx->stx_blocks;
+  st->st_atim.tv_sec = (time_t)sx->stx_atime.tv_sec;
+  st->st_atim.tv_nsec = (long)sx->stx_atime.tv_nsec;
+  st->st_mtim.tv_sec = (time_t)sx->stx_mtime.tv_sec;
+  st->st_mtim.tv_nsec = (long)sx->stx_mtime.tv_nsec;
+  st->st_ctim.tv_sec = (time_t)sx->stx_ctime.tv_sec;
+  st->st_ctim.tv_nsec = (long)sx->stx_ctime.tv_nsec;
+}
+#endif
+
+// `path` with a negative `fd` is `stat` or `lstat`; a descriptor is `fstat`.
+static int fs_stat_of(const char *path, int fd, int nofollow, FsStat *out) {
+  out->has_btime = 0;
+#if defined(__linux__) && defined(SYS_statx)
+  TsiStatx sx;
+  memset(&sx, 0, sizeof sx);
+  int flags = fd >= 0 ? AT_EMPTY_PATH : (nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+  if (syscall(SYS_statx, fd >= 0 ? fd : AT_FDCWD, fd >= 0 ? "" : path, flags,
+              TSI_STATX_BASIC | TSI_STATX_BTIME, &sx) == 0) {
+    statx_to_stat(&sx, &out->st);
+    if (sx.stx_mask & TSI_STATX_BTIME) {
+      out->btime.tv_sec = (time_t)sx.stx_btime.tv_sec;
+      out->btime.tv_nsec = (long)sx.stx_btime.tv_nsec;
+      out->has_btime = 1;
+    }
+    return 0;
+  }
+  // A kernel without the call, a seccomp filter that refuses it and a
+  // filesystem that does not implement it all leave the answer `stat` gives.
+  // Anything else is this path's own error and is reported as one.
+  if (errno != ENOSYS && errno != EPERM && errno != EINVAL && errno != EOPNOTSUPP)
+    return -1;
+#endif
+  if (fd >= 0) return fstat(fd, &out->st);
+  return nofollow ? lstat(path, &out->st) : stat(path, &out->st);
+}
+
+static TsStats *stats_new(const FsStat *fs) {
+  const struct stat *st = &fs->st;
   TsStats *s = ts_alloc((int64_t)sizeof(TsStats));
   s->rc = 1;
   s->kind = TS_OBJ_STATS;
@@ -318,25 +456,37 @@ static TsStats *stats_new(const struct stat *st) {
   s->f[TS_STAT_BLKSIZE] = (double)st->st_blksize;
   s->f[TS_STAT_BLOCKS] = (double)st->st_blocks;
 #if defined(__APPLE__)
-  s->f[TS_STAT_ATIME_MS] = ts_ms(st->st_atimespec.tv_sec, st->st_atimespec.tv_nsec);
-  s->f[TS_STAT_MTIME_MS] = ts_ms(st->st_mtimespec.tv_sec, st->st_mtimespec.tv_nsec);
-  s->f[TS_STAT_CTIME_MS] = ts_ms(st->st_ctimespec.tv_sec, st->st_ctimespec.tv_nsec);
-  s->f[TS_STAT_BIRTHTIME_MS] =
-      ts_ms(st->st_birthtimespec.tv_sec, st->st_birthtimespec.tv_nsec);
+  struct timespec at = st->st_atimespec, mt = st->st_mtimespec;
+  struct timespec ct = st->st_ctimespec, bt = st->st_birthtimespec;
 #else
-  s->f[TS_STAT_ATIME_MS] = ts_ms(st->st_atim.tv_sec, st->st_atim.tv_nsec);
-  s->f[TS_STAT_MTIME_MS] = ts_ms(st->st_mtim.tv_sec, st->st_mtim.tv_nsec);
-  s->f[TS_STAT_CTIME_MS] = ts_ms(st->st_ctim.tv_sec, st->st_ctim.tv_nsec);
-  // `struct stat` has no birth time on Linux; `statx` does, and libuv falls
-  // back to the change time where it cannot ask. So does this.
-  s->f[TS_STAT_BIRTHTIME_MS] = ts_ms(st->st_ctim.tv_sec, st->st_ctim.tv_nsec);
+  struct timespec at = st->st_atim, mt = st->st_mtim;
+  struct timespec ct = st->st_ctim, bt = fs->has_btime ? fs->btime : st->st_ctim;
 #endif
+  s->f[TS_STAT_ATIME_MS] = ts_ms(at.tv_sec, at.tv_nsec);
+  s->f[TS_STAT_MTIME_MS] = ts_ms(mt.tv_sec, mt.tv_nsec);
+  s->f[TS_STAT_CTIME_MS] = ts_ms(ct.tv_sec, ct.tv_nsec);
+  s->f[TS_STAT_BIRTHTIME_MS] = ts_ms(bt.tv_sec, bt.tv_nsec);
+  s->ns[TS_STAT_NS_ATIME] = ts_ns(at.tv_sec, at.tv_nsec);
+  s->ns[TS_STAT_NS_MTIME] = ts_ns(mt.tv_sec, mt.tv_nsec);
+  s->ns[TS_STAT_NS_CTIME] = ts_ns(ct.tv_sec, ct.tv_nsec);
+  s->ns[TS_STAT_NS_BIRTHTIME] = ts_ns(bt.tv_sec, bt.tv_nsec);
   return s;
 }
 
 double ts_stats_field(TsStats *s, int64_t index) {
   if (index < 0 || index >= TS_STAT_N) trap("stat field out of range");
   return s->f[index];
+}
+
+// The same four times a `*Ms` field holds, as a `bigint` of whole nanoseconds.
+//
+// node has these under `bigint: true` and this compiler has one `Stats` rather
+// than two shapes of it, so they are always here. `atimeInstant` and its three
+// siblings are built on them: `Temporal.Instant` holds nanoseconds, and a
+// `*Ms` double is short of about 400 of them for any date since 1970.
+TsBigInt *ts_stats_ns(TsStats *s, int64_t index) {
+  if (index < 0 || index >= TS_STAT_NS_N) trap("stat field out of range");
+  return ts_bigint_from_i64(s->ns[index]);
 }
 
 // `(mode & S_IFMT) == kind`, with the kind a constant the table passes.
@@ -612,7 +762,7 @@ typedef struct {
   // and given back in `fs_free` on the loop thread.
   TsFileHandle *handle;
   // What the completion has to build, filled by the work.
-  struct stat st;
+  FsStat st;
   // The eight numbers `statfs` answers, in the record's own layout order.
   double vfs[8];
   int descriptor;
@@ -1279,8 +1429,8 @@ TsPromise *ts_readdir_async(TsString *path, int32_t recursive, int32_t types) {
 
 static void stat_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
-  int ok = f->nofollow ? lstat(f->path, &f->st) : stat(f->path, &f->st);
-  if (ok != 0) fs_fail(f, f->nofollow ? "lstat" : "stat", FS_ONE_PATH);
+  if (fs_stat_of(f->path, -1, f->nofollow, &f->st) != 0)
+    fs_fail(f, f->nofollow ? "lstat" : "stat", FS_ONE_PATH);
 }
 
 static void stats_done(TsWork *w) {
@@ -1984,7 +2134,7 @@ TsPromise *ts_fh_write_file(TsFileHandle *h, TsString *data, int32_t append) {
 static void fh_stat_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
   if (fh_closed(f)) return;
-  if (fstat(f->descriptor, &f->st) != 0) fs_fail(f, "fstat", FS_BARE);
+  if (fs_stat_of(NULL, f->descriptor, 0, &f->st) != 0) fs_fail(f, "fstat", FS_BARE);
 }
 
 TsPromise *ts_fh_stat(TsFileHandle *h) {
@@ -4027,9 +4177,8 @@ void ts_cp(TsString *from, TsString *to, int32_t recursive, int32_t force,
 // cannot be read is not the same answer as a file that is not there.
 TsStats *ts_stat(TsString *path, int32_t nofollow, int32_t throw_missing) {
   const char *p = tsi_cstr(path);
-  struct stat st;
-  int ok = nofollow ? lstat(p, &st) : stat(p, &st);
-  if (ok != 0) {
+  FsStat st;
+  if (fs_stat_of(p, -1, nofollow, &st) != 0) {
     if (!throw_missing && (errno == ENOENT || errno == ENOTDIR)) return NULL;
     FS_FAIL(nofollow ? "lstat" : "stat", p);
   }
@@ -4152,8 +4301,9 @@ void ts_close_sync(double fd) {
 }
 
 TsStats *ts_fstat_sync(double fd) {
-  struct stat st;
-  if (fstat((int)fd, &st) != 0) fs_throw(errno, "fstat", FS_BARE, "", NULL);
+  FsStat st;
+  if (fs_stat_of(NULL, (int)fd, 0, &st) != 0)
+    fs_throw(errno, "fstat", FS_BARE, "", NULL);
   return stats_new(&st);
 }
 
@@ -4298,9 +4448,9 @@ static int sw_same(const TsStats *a, const TsStats *b) {
 // of zeroes rather than an error: the listener's two arguments are always a
 // pair of them.
 static TsStats *sw_stat(const char *path) {
-  struct stat st;
+  FsStat st;
   memset(&st, 0, sizeof st);
-  if (stat(path, &st) != 0) memset(&st, 0, sizeof st);
+  if (fs_stat_of(path, -1, 0, &st) != 0) memset(&st, 0, sizeof st);
   return stats_new(&st);
 }
 

@@ -25,6 +25,13 @@
 // types and they name it back, which is a cycle the loader now allows: no
 // module body here reads another as it runs, so there is an order after all.
 
+// `Date.prototype.toTemporalInstant` and the four `Stats` instants, which are
+// members of this surface living on surfaces the table laid out. Imported for
+// the side effect there is none of: an extension's declaration and its body
+// are collected wherever the file carrying them is in the graph, and the
+// assignments emit nothing.
+import "./extend.ts";
+
 export { Duration } from "./duration.ts";
 export type {
   DurationLike, DurationRoundOptions, DurationTotalOptions, RoundingMode, TimeUnit,

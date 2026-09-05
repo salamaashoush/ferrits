@@ -976,15 +976,23 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         l.units[id as usize].value_deps = scan.values;
         l.units[id as usize].body_deps = scan.body;
         l.units[id as usize].worker_specs = scan.workers;
+        let mut globals = globals_used(&l.units[id as usize].semantic);
+        for g in scan.members {
+            if !globals.contains(&g) {
+                globals.push(g);
+            }
+        }
         // The `lib/` modules this file reaches by naming a global rather than
-        // by importing one. Each is added here rather than as a specifier
-        // because it is not one: no program can write the key these are filed
-        // under, and the only way to the module is the global's name.
+        // by importing one, and the ones it reaches by naming a *member* the
+        // library defines on a surface the table laid out. Each is added here
+        // rather than as a specifier because it is not one: no program can
+        // write the key these are filed under, and the only ways to the
+        // module are the global's name and one of those members'.
         //
         // The body runs, so it is an ordering constraint like any import, and
         // it is added before the written specifiers are walked so that the
         // module is in place by the time anything asks for it.
-        for name in globals_used(&l.units[id as usize].semantic) {
+        for name in globals {
             let key = crate::api::global_library_key(name);
             if l.units[id as usize].dep(&key).is_some() {
                 continue;
@@ -2066,6 +2074,8 @@ struct Scan {
     values: HashSet<String>,
     body: HashSet<String>,
     workers: HashMap<String, String>,
+    /// The global-backed libraries a member name reached for.
+    members: HashSet<&'static str>,
 }
 
 fn specifiers<'a>(
@@ -2080,6 +2090,7 @@ fn specifiers<'a>(
         eager: HashSet::default(),
         bound: Vec::new(),
         read: HashSet::default(),
+        members: HashSet::default(),
         workers: HashMap::default(),
         worker_names: HashSet::default(),
         depth: 0,
@@ -2101,7 +2112,7 @@ fn specifiers<'a>(
     // something that is not true, and a cycle through one is not a cycle.
     let keys: HashSet<String> = v.workers.values().cloned().collect();
     body.retain(|s| !keys.contains(s));
-    Scan { specs: v.out, values: v.values, body, workers: v.workers }
+    Scan { specs: v.out, values: v.values, body, workers: v.workers, members: v.members }
 }
 
 struct Specs<'a, 'e> {
@@ -2121,6 +2132,9 @@ struct Specs<'a, 'e> {
     bound: Vec<(String, Vec<String>)>,
     /// Every name read with no function between it and the module body.
     read: HashSet<String>,
+    /// The globals whose library this file reaches by naming a *member* of
+    /// theirs rather than the global itself. See `GLOBAL_LIBRARY_MEMBERS`.
+    members: HashSet<&'static str>,
     /// The specifiers a `new Worker(...)` named, from what the source wrote to
     /// what it resolves as. See `Unit::worker_specs`.
     workers: HashMap<String, String>,
@@ -2257,6 +2271,32 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         walk::walk_new_expression(self, it);
     }
 
+
+    /// A member whose signature and body live in a `lib/` module a global
+    /// stands for. `new Date(0).toTemporalInstant()` names no global, so
+    /// nothing else here would carry `lib/temporal/` and the member would be
+    /// undeclared in the one program that wanted it.
+    ///
+    /// Inside the folded walk above, so a member in a branch this target
+    /// cannot reach carries nothing, which is the rule every specifier here
+    /// already follows.
+    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        // `X.prototype.m` is the member's definition site and never a reach
+        // for it: there is no prototype object here to read one off, so the
+        // only thing that shape can be is the write half of an extension. The
+        // library defining these writes it, and a file that carried the
+        // library because it defined it would be its own dependency.
+        let defining = matches!(
+            &it.object,
+            Expression::StaticMemberExpression(o) if o.property.name.as_str() == "prototype"
+        );
+        if !defining {
+            if let Some(g) = crate::api::global_library_member(it.property.name.as_str()) {
+                self.members.insert(g);
+            }
+        }
+        walk::walk_static_member_expression(self, it);
+    }
 
     /// A name read with no function between it and the module body is read
     /// while that body runs. Everything else waits for a call, which is after

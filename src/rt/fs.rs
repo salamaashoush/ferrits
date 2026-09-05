@@ -108,6 +108,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // tests behind another. The index and the `S_IFMT` value are constants the
     // table passes, which is why neither needs a helper per field.
     rt("ts_stats_field", "double", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The four times again, as whole nanoseconds. A `double` is short of about
+    // 400 of them for any date since 1970, which is the difference between
+    // `atimeMs` and what `atimeInstant` has to print.
+    rt("ts_stats_ns", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_mode_is", "i32", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
