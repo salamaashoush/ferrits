@@ -1,0 +1,755 @@
+//! Writing the program that reaches one member.
+//!
+//! A probe has to reach a member the way a program would: with a receiver of
+//! the right type, the imports the surface needs, and arguments the checker
+//! will accept. Guessing those blindly leaves most members answering "wrong
+//! argument", which says nothing about whether the member is built. So the
+//! guessing is a loop: the first round tries prefixes of a palette, and after
+//! that the compiler's own error is read and the probe rewritten from it,
+//! because the message names the type it wanted. `expected \`number[]\`, found
+//! \`number\`` is enough to write the next probe, and two rounds settle almost
+//! everything.
+//!
+//! Three shapes of surface, spelled the way a program spells them:
+//!
+//! ```text
+//! Array.prototype            ([1, 2, 3]).map(...)
+//! node:fs                    import * as fs from "node:fs"; fs.readFileSync("a.txt")
+//! node:fs.Stats.prototype    (fs.statSync(".")).isFile()
+//! URL.prototype              (new URL("http://example.com/")).href
+//! ```
+//!
+//! A surface absent from the receiver table has no receiver a probe can
+//! write, and its members are `unclear` with that reason: an honest gap in the
+//! ledger beats a receiver that is itself the thing being measured.
+
+use std::collections::BTreeMap;
+
+/// What a probe calls a prototype member on. A surface absent from here is a
+/// static one and is named directly.
+pub fn receivers() -> BTreeMap<&'static str, &'static str> {
+    let mut m: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    // ---- the language
+    m.insert("Object.prototype", "({ a: 1 })");
+    m.insert("Function.prototype", "((x: number) => x)");
+    m.insert("Boolean.prototype", "true");
+    m.insert("Symbol.prototype", "Symbol(\"s\")");
+    m.insert("Number.prototype", "(1)");
+    m.insert("BigInt.prototype", "(1n)");
+    m.insert("Date.prototype", "new Date(0)");
+    m.insert("String.prototype", "\"abc\"");
+    // Annotated, and that is the point rather than a detail. A regexp literal
+    // with no annotation is `Ty::Regex`, a pattern the builder compiles where
+    // it is written; `Ty::RegExp` is one held in a variable and is the only
+    // one of the two with a surface.
+    m.insert("RegExp.prototype", "(/ab+c/gi as RegExp)");
+    m.insert("Array.prototype", "[1, 2, 3]");
+    m.insert("Map.prototype", "new Map<string, number>()");
+    m.insert("Set.prototype", "new Set<number>()");
+    m.insert("WeakMap.prototype", "new WeakMap<object, number>()");
+    m.insert("WeakSet.prototype", "new WeakSet<object>()");
+    m.insert("WeakRef.prototype", "new WeakRef({ a: 1 })");
+    m.insert("FinalizationRegistry.prototype", "new FinalizationRegistry<number>(() => {})");
+    m.insert("ArrayBuffer.prototype", "new ArrayBuffer(8)");
+    m.insert("SharedArrayBuffer.prototype", "new SharedArrayBuffer(8)");
+    m.insert("DataView.prototype", "new DataView(new ArrayBuffer(8))");
+    m.insert("Promise.prototype", "Promise.resolve(1)");
+    m.insert("Iterator.prototype", "[1, 2, 3].values()");
+    m.insert("DisposableStack.prototype", "new DisposableStack()");
+    m.insert("AsyncDisposableStack.prototype", "new AsyncDisposableStack()");
+    for e in ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"] {
+        m.insert(leak(format!("{e}.prototype")), leak(format!("new {e}(\"e\")")));
+    }
+    m.insert("AggregateError.prototype", "new AggregateError([], \"e\")");
+    m.insert("SuppressedError.prototype", "new SuppressedError(1, 2, \"e\")");
+    for w in WIDTHS {
+        m.insert(leak(format!("{w}Array.prototype")), leak(format!("new {w}Array(4)")));
+    }
+    // Temporal's instances are made by a static rather than by `new`, and
+    // each needs different arguments, so they are named rather than derived.
+    m.insert("Temporal.Instant.prototype", "Temporal.Instant.fromEpochMilliseconds(0)");
+    m.insert("Temporal.Duration.prototype", "Temporal.Duration.from({ hours: 1 })");
+    m.insert("Temporal.PlainDate.prototype", "new Temporal.PlainDate(2026, 1, 1)");
+    m.insert("Temporal.PlainTime.prototype", "new Temporal.PlainTime(1, 0, 0)");
+    m.insert("Temporal.PlainDateTime.prototype", "new Temporal.PlainDateTime(2026, 1, 1)");
+    m.insert("Temporal.PlainYearMonth.prototype", "new Temporal.PlainYearMonth(2026, 1)");
+    m.insert("Temporal.PlainMonthDay.prototype", "new Temporal.PlainMonthDay(1, 1)");
+    m.insert("Temporal.ZonedDateTime.prototype", "(new Temporal.PlainDateTime(2026, 1, 1)).toZonedDateTime(\"UTC\")");
+    // `Intl`'s instances are all `new C(locales, options)`, and every one of
+    // them formats something different.
+    m.insert("Intl.NumberFormat.prototype", "new Intl.NumberFormat(\"en\")");
+    m.insert("Intl.DateTimeFormat.prototype", "new Intl.DateTimeFormat(\"en\")");
+    m.insert("Intl.Collator.prototype", "new Intl.Collator(\"en\")");
+    m.insert("Intl.PluralRules.prototype", "new Intl.PluralRules(\"en\")");
+    m.insert("Intl.ListFormat.prototype", "new Intl.ListFormat(\"en\")");
+    m.insert("Intl.RelativeTimeFormat.prototype", "new Intl.RelativeTimeFormat(\"en\")");
+    m.insert("Intl.DisplayNames.prototype", "new Intl.DisplayNames(\"en\", { type: \"region\" })");
+    m.insert("Intl.Segmenter.prototype", "new Intl.Segmenter(\"en\")");
+    m.insert("Intl.Locale.prototype", "new Intl.Locale(\"en\")");
+    m.insert("Intl.DurationFormat.prototype", "new Intl.DurationFormat(\"en\")");
+    // ---- the web globals
+    m.insert("URL.prototype", "new URL(\"http://example.com/a?b=1\")");
+    m.insert("URLSearchParams.prototype", "new URLSearchParams(\"a=1&b=2\")");
+    m.insert("URLPattern.prototype", "new URLPattern(\"/a/:b\")");
+    m.insert("Headers.prototype", "new Headers({ a: \"1\" })");
+    m.insert("Request.prototype", "new Request(\"http://example.com/\")");
+    m.insert("Response.prototype", "new Response(\"x\")");
+    m.insert("Blob.prototype", "new Blob([\"a\"])");
+    m.insert("File.prototype", "new File([\"a\"], \"a.txt\")");
+    m.insert("FormData.prototype", "new FormData()");
+    m.insert("TextEncoder.prototype", "new TextEncoder()");
+    m.insert("TextDecoder.prototype", "new TextDecoder()");
+    m.insert("TextEncoderStream.prototype", "new TextEncoderStream()");
+    m.insert("TextDecoderStream.prototype", "new TextDecoderStream()");
+    m.insert("CompressionStream.prototype", "new CompressionStream(\"gzip\")");
+    m.insert("DecompressionStream.prototype", "new DecompressionStream(\"gzip\")");
+    m.insert("AbortController.prototype", "new AbortController()");
+    m.insert("AbortSignal.prototype", "new AbortController().signal");
+    m.insert("Event.prototype", "new Event(\"x\")");
+    m.insert("CustomEvent.prototype", "new CustomEvent(\"x\")");
+    m.insert("EventTarget.prototype", "new EventTarget()");
+    m.insert("MessageEvent.prototype", "new MessageEvent(\"x\")");
+    m.insert("ErrorEvent.prototype", "new ErrorEvent(\"x\")");
+    m.insert("CloseEvent.prototype", "new CloseEvent(\"x\")");
+    m.insert("ReadableStream.prototype", "new ReadableStream<Uint8Array>({ pull(c) { c.close(); } })");
+    m.insert("WritableStream.prototype", "new WritableStream<Uint8Array>({ write(chunk) {} })");
+    m.insert("TransformStream.prototype", "new TransformStream<Uint8Array, Uint8Array>({ transform(chunk, c) { c.enqueue(chunk); } })");
+    m.insert("ReadableStreamDefaultReader.prototype", "new ReadableStream<Uint8Array>({ pull(c) { c.close(); } }).getReader()");
+    m.insert("WritableStreamDefaultWriter.prototype", "new WritableStream<Uint8Array>({ write(chunk) {} }).getWriter()");
+    m.insert("ByteLengthQueuingStrategy.prototype", "new ByteLengthQueuingStrategy({ highWaterMark: 1 })");
+    m.insert("CountQueuingStrategy.prototype", "new CountQueuingStrategy({ highWaterMark: 1 })");
+    m.insert("MessageChannel.prototype", "new MessageChannel()");
+    m.insert("MessagePort.prototype", "new MessageChannel().port1");
+    m.insert("BroadcastChannel.prototype", "new BroadcastChannel(\"x\")");
+    m.insert("WebSocket.prototype", "new WebSocket(\"ws://127.0.0.1:1/\")");
+    m.insert("EventSource.prototype", "new EventSource(\"http://127.0.0.1:1/\")");
+    m.insert("DOMException.prototype", "new DOMException(\"m\")");
+    m.insert("Performance.prototype", "performance");
+    m.insert("Crypto.prototype", "crypto");
+    m.insert("SubtleCrypto.prototype", "crypto.subtle");
+    m.insert("Navigator.prototype", "navigator");
+    m.insert("Storage.prototype", "localStorage");
+    // ---- node's classes, reached through the module's own constructors
+    m.insert("node:buffer.Buffer.prototype", "Buffer.alloc(4)");
+    m.insert("Buffer.prototype", "Buffer.alloc(4)");
+    m.insert("node:fs.Stats.prototype", "fs.statSync(\".\")");
+    m.insert("node:fs.Dirent.prototype", "fs.readdirSync(\".\", { withFileTypes: true })[0]!");
+    m.insert("node:fs.Dir.prototype", "fs.opendirSync(\".\")");
+    m.insert("node:fs.ReadStream.prototype", "fs.createReadStream(\"a.txt\")");
+    m.insert("node:fs.WriteStream.prototype", "fs.createWriteStream(\"a.txt\")");
+    m.insert("node:fs.FSWatcher.prototype", "fs.watch(\".\")");
+    m.insert("node:fs.StatWatcher.prototype", "fs.watchFile(\"a.txt\", () => {})");
+    m.insert("node:fs/promises.FileHandle.prototype", "await fsp.open(\"a.txt\")");
+    m.insert("node:events.EventEmitter.prototype", "new EventEmitter()");
+    m.insert("node:net.Socket.prototype", "net.connect(1, \"127.0.0.1\")");
+    m.insert("node:net.Server.prototype", "net.createServer()");
+    m.insert("node:dgram.Socket.prototype", "dgram.createSocket(\"udp4\")");
+    m.insert("node:http.Server.prototype", "http.createServer(() => {})");
+    m.insert("node:http.ClientRequest.prototype", "http.request(\"http://127.0.0.1:1/\")");
+    m.insert("node:http.Agent.prototype", "new http.Agent()");
+    m.insert("node:https.Server.prototype", "https.createServer({}, () => {})");
+    m.insert("node:https.Agent.prototype", "new https.Agent()");
+    m.insert("node:tls.Server.prototype", "tls.createServer({})");
+    m.insert("node:tls.TLSSocket.prototype", "tls.connect(1, \"127.0.0.1\")");
+    m.insert("node:stream.Readable.prototype", "new Readable()");
+    m.insert("node:stream.Writable.prototype", "new Writable()");
+    m.insert("node:stream.Duplex.prototype", "new Duplex()");
+    m.insert("node:stream.Transform.prototype", "new Transform()");
+    m.insert("node:stream.PassThrough.prototype", "new PassThrough()");
+    m.insert("node:stream.Stream.prototype", "new Stream()");
+    m.insert("node:crypto.Hash.prototype", "crypto.createHash(\"sha256\")");
+    m.insert("node:crypto.Hmac.prototype", "crypto.createHmac(\"sha256\", \"k\")");
+    m.insert("node:crypto.Cipheriv.prototype", "crypto.createCipheriv(\"aes-128-cbc\", new Uint8Array(16), new Uint8Array(16))");
+    m.insert("node:crypto.Decipheriv.prototype", "crypto.createDecipheriv(\"aes-128-cbc\", new Uint8Array(16), new Uint8Array(16))");
+    m.insert("node:crypto.KeyObject.prototype", "crypto.createSecretKey(new Uint8Array(16))");
+    m.insert("node:crypto.Sign.prototype", "crypto.createSign(\"SHA256\")");
+    m.insert("node:crypto.Verify.prototype", "crypto.createVerify(\"SHA256\")");
+    m.insert("node:crypto.ECDH.prototype", "crypto.createECDH(\"prime256v1\")");
+    m.insert("node:crypto.DiffieHellman.prototype", "crypto.createDiffieHellman(512)");
+    for (c, f) in [
+        ("Gzip", "createGzip"),
+        ("Gunzip", "createGunzip"),
+        ("Deflate", "createDeflate"),
+        ("Inflate", "createInflate"),
+        ("DeflateRaw", "createDeflateRaw"),
+        ("InflateRaw", "createInflateRaw"),
+        ("Unzip", "createUnzip"),
+        ("BrotliCompress", "createBrotliCompress"),
+        ("BrotliDecompress", "createBrotliDecompress"),
+        ("ZstdCompress", "createZstdCompress"),
+        ("ZstdDecompress", "createZstdDecompress"),
+    ] {
+        m.insert(leak(format!("node:zlib.{c}.prototype")), leak(format!("zlib.{f}()")));
+    }
+    m.insert("node:readline.Interface.prototype", "readline.createInterface({ input: process.stdin })");
+    m.insert("node:readline/promises.Interface.prototype", "readlinep.createInterface({ input: process.stdin })");
+    m.insert("node:worker_threads.Worker.prototype", "new Worker(\"./w.ts\")");
+    m.insert("node:child_process.ChildProcess.prototype", "child_process.spawn(\"true\")");
+    m.insert("node:sqlite.DatabaseSync.prototype", "new DatabaseSync(\":memory:\")");
+    m.insert("node:sqlite.StatementSync.prototype", "new DatabaseSync(\":memory:\").prepare(\"SELECT 1\")");
+    m.insert("node:sqlite.Session.prototype", "new DatabaseSync(\":memory:\").createSession()");
+    m.insert("node:async_hooks.AsyncLocalStorage.prototype", "new AsyncLocalStorage<number>()");
+    m.insert("node:async_hooks.AsyncResource.prototype", "new AsyncResource(\"x\")");
+    m.insert("node:diagnostics_channel.Channel.prototype", "diagnostics_channel.channel(\"x\")");
+    m.insert("node:string_decoder.StringDecoder.prototype", "new StringDecoder(\"utf8\")");
+    m.insert("node:util.MIMEType.prototype", "new util.MIMEType(\"text/plain\")");
+    m.insert("node:assert.AssertionError.prototype", "new assert.AssertionError({ message: \"m\" })");
+    m.insert("node:wasi.WASI.prototype", "new WASI({ version: \"preview1\" })");
+    m.insert("node:ffi.DynamicLibrary.prototype", "dlopen(null, {})");
+    m
+}
+
+/// A member reached only inside a callback: a request and a response exist
+/// where a handler runs and nowhere else. The template wraps the probe
+/// statement, `{stmt}` marking where it goes, and the receiver is the
+/// parameter's name.
+pub fn wrapper(surface: &str) -> Option<(&'static str, &'static str)> {
+    match surface {
+        "node:http.IncomingMessage.prototype" => Some(("http.createServer((req, res) => { {stmt} });", "req")),
+        "node:http.ServerResponse.prototype" => Some(("http.createServer((req, res) => { {stmt} });", "res")),
+        _ => None,
+    }
+}
+
+/// A file the probe directory needs beside the program.
+pub fn files(surface: &str) -> &'static [(&'static str, &'static str)] {
+    if surface.starts_with("node:worker_threads") {
+        &[("w.ts", "export {};\n")]
+    } else if surface == "(syntax)" {
+        &[("data.json", "{ \"a\": 1 }\n"), ("m.ts", "export const m = 1;\n")]
+    } else {
+        &[]
+    }
+}
+
+const WIDTHS: [&str; 12] = [
+    "Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float16", "Float32", "Float64",
+    "BigInt64", "BigUint64",
+];
+
+/// Plausible arguments, by surface. Round one tries prefixes of these.
+pub fn palette(surface: &str) -> Vec<&'static str> {
+    let v: &[&str] = match surface {
+        "" => &["\"1\""],
+        "Object" => &["({ a: 1 })", "\"a\"", "({ b: 2 })"],
+        "Object.prototype" => &["\"a\""],
+        "Array" => &["[1, 2, 3]"],
+        "Array.prototype" => &["1", "2", "3"],
+        "String" => &["\"abc\"", "\"def\""],
+        "String.prototype" => &["\"b\"", "1", "2"],
+        "Number" => &["1", "2"],
+        "Number.prototype" => &["2"],
+        "Math" => &["1", "2", "3"],
+        "JSON" => &["\"1\"", "null", "2"],
+        "Map.prototype" => &["\"k\"", "1"],
+        "Set.prototype" => &["1", "2"],
+        "WeakMap.prototype" => &["({ a: 1 })", "1"],
+        "WeakSet.prototype" => &["({ a: 1 })"],
+        "Promise" => &["[Promise.resolve(1)]"],
+        "Promise.prototype" => &["(v: number) => v"],
+        "Date" => &["\"2026-01-01\""],
+        "Date.prototype" => &["1", "2", "3"],
+        "Reflect" => &["({ a: 1 })", "\"a\"", "1"],
+        "Atomics" => &["new Int32Array(4)", "0", "1"],
+        "Iterator" => &["[1, 2].values()", "[3, 4].values()"],
+        "Iterator.prototype" => &["1", "2"],
+        "DataView.prototype" => &["0", "1"],
+        "ArrayBuffer.prototype" => &["0", "4"],
+        "Error" => &["new Error(\"e\")", "\"e\""],
+        "Symbol" => &["\"s\""],
+        "Function.prototype" => &["({ a: 1 })", "[1, 2]"],
+        "Uint8Array" => &["\"AAAA\""],
+        "Uint8Array.prototype" => &["\"AAAA\"", "0", "1"],
+        "Temporal.Duration" => &["({ hours: 1 })", "({ minutes: 30 })"],
+        "Temporal.Duration.prototype" => &["({ hours: 1 })", "\"hours\""],
+        "Temporal.Instant" => &["0", "1"],
+        "Temporal.Instant.prototype" => &["Temporal.Instant.fromEpochMilliseconds(1)", "({ hours: 1 })"],
+        "Temporal.PlainDate" => &["\"2026-01-01\"", "\"2026-06-01\""],
+        "Temporal.PlainDate.prototype" => &["new Temporal.PlainDate(2026, 6, 1)", "({ day: 2 })"],
+        "Temporal.PlainTime" => &["\"01:00\"", "\"02:00\""],
+        "Temporal.PlainTime.prototype" => &["new Temporal.PlainTime(2, 0, 0)", "({ hour: 3 })"],
+        "Temporal.PlainDateTime" => &["\"2026-01-01T00:00\"", "\"2026-06-01T00:00\""],
+        "Temporal.PlainDateTime.prototype" => &["new Temporal.PlainDateTime(2026, 6, 1)", "({ day: 2 })"],
+        "Temporal.PlainYearMonth" => &["\"2026-01\"", "\"2026-06\""],
+        "Temporal.PlainYearMonth.prototype" => &["new Temporal.PlainYearMonth(2026, 6)", "({ day: 1 })"],
+        "Temporal.PlainMonthDay" => &["\"01-01\"", "\"06-01\""],
+        "Temporal.PlainMonthDay.prototype" => &["new Temporal.PlainMonthDay(6, 1)", "({ year: 2026 })"],
+        "Temporal.ZonedDateTime" => &["\"2026-01-01T00:00:00+00:00[UTC]\"", "(new Temporal.PlainDateTime(2026, 1, 1)).toZonedDateTime(\"UTC\")"],
+        "Temporal.ZonedDateTime.prototype" => &["(new Temporal.PlainDateTime(2026, 6, 1)).toZonedDateTime(\"UTC\")", "({ day: 2 })"],
+        "Intl" | "Intl.NumberFormat" | "Intl.DateTimeFormat" | "Intl.Collator" | "Intl.PluralRules"
+        | "Intl.ListFormat" | "Intl.RelativeTimeFormat" | "Intl.Segmenter" | "Intl.Locale"
+        | "Intl.DurationFormat" => &["\"en\"", "\"de\""],
+        "Intl.NumberFormat.prototype" => &["1234.5", "2000"],
+        "Intl.DateTimeFormat.prototype" => &["0", "1000"],
+        "Intl.Collator.prototype" => &["\"a\"", "\"b\""],
+        "Intl.PluralRules.prototype" => &["1", "2"],
+        "Intl.ListFormat.prototype" => &["[\"a\", \"b\"]"],
+        "Intl.RelativeTimeFormat.prototype" => &["1", "\"day\""],
+        "Intl.DisplayNames" => &["\"en\"", "({ type: \"region\" })"],
+        "Intl.DisplayNames.prototype" => &["\"US\""],
+        "Intl.Segmenter.prototype" => &["\"a b\""],
+        "Intl.DurationFormat.prototype" => &["({ hours: 1 })"],
+        "DisposableStack.prototype" => &["({ [Symbol.dispose]() {} })"],
+        "AsyncDisposableStack.prototype" => &["({ async [Symbol.asyncDispose]() {} })"],
+        // node's modules: paths and names rather than numbers
+        "node:fs" | "node:fs/promises" => &["\"a.txt\"", "\"b.txt\"", "\"utf8\""],
+        "node:path" | "node:path/posix" | "node:path/win32" => &["\"/a/b\"", "\"c\"", "\"d\""],
+        "node:url" => &["\"http://example.com/a\"", "\"http://example.com/\""],
+        "node:querystring" => &["\"a=1&b=2\"", "\"&\"", "\"=\""],
+        "node:util" => &["\"%s\"", "\"a\""],
+        "node:crypto" => &["\"sha256\"", "\"k\""],
+        "node:zlib" => &["new Uint8Array(4)"],
+        "node:dns" | "node:dns/promises" => &["\"localhost\""],
+        "node:net" => &["1", "\"127.0.0.1\""],
+        "node:http" => &["\"http://127.0.0.1:1/\""],
+        "node:https" => &["\"https://127.0.0.1:1/\""],
+        "node:child_process" => &["\"true\"", "[\"a\"]"],
+        "node:process" | "process" => &["0"],
+        "node:events" => &["\"x\"", "() => {}"],
+        "node:assert" | "node:assert/strict" => &["1", "1", "\"m\""],
+        "node:string_decoder" => &["\"utf8\""],
+        "node:buffer" | "Buffer" | "node:buffer.Buffer" => &["\"abc\"", "\"utf8\""],
+        "node:buffer.Buffer.prototype" => &["\"utf8\"", "0", "1"],
+        "node:timers" => &["() => {}", "1"],
+        "node:timers/promises" => &["1", "2"],
+        "node:test" => &["\"a test\"", "() => {}"],
+        "node:worker_threads" => &["\"./w.ts\""],
+        "node:module" => &["\"node:fs\""],
+        "node:tty" => &["1"],
+        "node:readline" | "node:readline/promises" => &["({ input: process.stdin })"],
+        "node:stream" => &["new Readable()"],
+        "node:stream/promises" => &["new Readable()", "new Writable()"],
+        "node:stream/consumers" => &["new ReadableStream<Uint8Array>({ pull(c) { c.close(); } })"],
+        "node:perf_hooks" | "performance" => &["\"a\""],
+        "node:diagnostics_channel" => &["\"x\"", "() => {}"],
+        "node:sqlite" => &["\":memory:\""],
+        "node:ffi" => &["null", "({})"],
+        "console" => &["\"a\"", "\"b\""],
+        "crypto" | "WebAssembly" => &["new Uint8Array(4)"],
+        "globals" => &["() => {}", "1"],
+        "URL" => &["\"http://example.com/\""],
+        "URL.prototype" | "TextEncoder.prototype" => &["\"a\""],
+        "URLSearchParams.prototype" | "Headers.prototype" => &["\"a\"", "\"1\""],
+        "Response" => &["\"x\""],
+        "Blob.prototype" => &["0", "1"],
+        "TextDecoder.prototype" => &["new Uint8Array(4)"],
+        "AbortSignal" => &["\"x\""],
+        "EventTarget.prototype" | "node:events.EventEmitter.prototype" => &["\"x\"", "() => {}"],
+        "node:net.Socket.prototype" | "node:stream.Readable.prototype" => &["\"a\""],
+        _ if surface.starts_with("node:") => &["\"a\"", "\"b\"", "1"],
+        _ if surface.ends_with(".prototype") || surface.contains('.') => &["1", "2", "3"],
+        _ => &["1", "2", "3"],
+    };
+    let mut out: Vec<&'static str> = v.to_vec();
+    if WIDTHS.iter().any(|w| surface == format!("{w}Array")) {
+        out = vec!["[1, 2, 3]", "1"];
+    } else if WIDTHS.iter().any(|w| surface == format!("{w}Array.prototype")) && surface != "Uint8Array.prototype" {
+        out = vec!["0", "1", "2"];
+    }
+    out
+}
+
+/// The members whose argument no palette can guess and no error message
+/// names: `Iterator.zip` reads its sources off the argument as written, and
+/// Temporal's members take a value of the receiver's type or a fields object.
+pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
+    let duration = "({ hours: 1 })";
+    let round = "({ smallestUnit: \"seconds\" })";
+    let fields = |s: &str| -> Option<&'static str> {
+        Some(match s {
+            "Temporal.Instant" => "({ hours: 1 })",
+            "Temporal.PlainDate" => "({ day: 2 })",
+            "Temporal.PlainTime" => "({ hour: 2 })",
+            "Temporal.PlainDateTime" => "({ day: 2 })",
+            "Temporal.PlainYearMonth" => "({ month: 2 })",
+            "Temporal.PlainMonthDay" => "({ day: 2 })",
+            "Temporal.Duration" => "({ hours: 2 })",
+            "Temporal.ZonedDateTime" => "({ day: 2 })",
+            _ => return None,
+        })
+    };
+    match (surface, name) {
+        ("Iterator", "zip") => return Some(vec!["[[1, 2], [\"a\", \"b\"]]"]),
+        ("AbortSignal", "any") => return Some(vec!["[new AbortController().signal]"]),
+        ("AbortSignal", "abort") => return Some(vec!["new Error(\"x\")"]),
+        ("Object", "is") => return Some(vec!["1", "2"]),
+        ("Object", "fromEntries") => return Some(vec!["[[\"a\", 1]]"]),
+        ("Promise", "withResolvers") => return Some(vec![]),
+        ("Iterator", "zipKeyed") => return Some(vec!["({ n: [1, 2], s: [\"a\", \"b\"] })"]),
+        ("Temporal.Duration.prototype", "total") => return Some(vec!["\"hours\""]),
+        ("Temporal.Instant", "from") => return Some(vec!["\"2026-01-01T00:00:00Z\""]),
+        ("Temporal.PlainYearMonth.prototype", "toPlainDate") => return Some(vec!["({ day: 1 })"]),
+        ("Temporal.PlainMonthDay.prototype", "toPlainDate") => return Some(vec!["({ year: 2026 })"]),
+        ("Temporal.PlainDateTime.prototype", "withPlainTime") => return Some(vec!["({ hour: 2 })"]),
+        _ => {}
+    }
+    let base = surface.strip_suffix(".prototype")?;
+    let f = fields(base)?;
+    match name {
+        "add" | "subtract" => Some(vec![duration]),
+        "with" => Some(vec![f]),
+        "round" => Some(vec![round]),
+        "withCalendar" => Some(vec!["\"iso8601\""]),
+        _ => None,
+    }
+}
+
+/// An expression of each type the checker names in an `expected` message.
+pub fn witness(ty: &str) -> Option<String> {
+    let ty = ty.trim();
+    let simple = match ty {
+        "number" => Some("1"),
+        "string" => Some("\"a\""),
+        "boolean" => Some("true"),
+        "bigint" => Some("1n"),
+        "void" => Some("undefined"),
+        "unknown" => Some("1"),
+        "object" => Some("({ a: 1 })"),
+        "number[]" => Some("[1, 2, 3]"),
+        "string[]" => Some("[\"a\", \"b\"]"),
+        "boolean[]" => Some("[true]"),
+        "unknown[]" => Some("[1, 2]"),
+        "Uint8Array" | "Buffer" => Some("new Uint8Array(4)"),
+        "ArrayBuffer" => Some("new ArrayBuffer(8)"),
+        "Date" => Some("new Date(0)"),
+        "RegExp" => Some("/a/"),
+        "URL" => Some("new URL(\"http://example.com/\")"),
+        "Duration" => Some("Temporal.Duration.from({ hours: 1 })"),
+        "Instant" => Some("Temporal.Instant.fromEpochMilliseconds(0)"),
+        "PlainDate" => Some("new Temporal.PlainDate(2026, 1, 1)"),
+        "PlainTime" => Some("new Temporal.PlainTime(1, 0, 0)"),
+        "PlainDateTime" => Some("new Temporal.PlainDateTime(2026, 1, 1)"),
+        "PlainYearMonth" => Some("new Temporal.PlainYearMonth(2026, 1)"),
+        "PlainMonthDay" => Some("new Temporal.PlainMonthDay(1, 1)"),
+        _ => None,
+    };
+    if let Some(s) = simple {
+        return Some(s.to_string());
+    }
+    for (prefix, make) in [("Set<", "new {ty}()"), ("Map<", "new {ty}()"), ("Iterable<", "[]"), ("Record<", "({})")] {
+        if ty.starts_with(prefix) && ty.ends_with('>') {
+            return Some(make.replace("{ty}", ty));
+        }
+    }
+    if let Some(inner) = ty.strip_suffix("[]") {
+        return witness(inner).map(|w| format!("[{w}]"));
+    }
+    if let Some(inner) = ty.strip_prefix("Promise<").and_then(|s| s.strip_suffix('>')) {
+        return witness(inner).map(|w| format!("Promise.resolve({w})"));
+    }
+    if let Some((params, ret)) = ty.split_once("=>")
+        && params.trim().starts_with('(')
+        && params.trim().ends_with(')')
+    {
+        let ret = ret.trim();
+        if ret == "void" {
+            return Some(format!("{} => {{}}", params.trim()));
+        }
+        return witness(ret).map(|r| format!("{} => {r}", params.trim()));
+    }
+    None
+}
+
+/// A receiver that is a namespace object rather than an expression that
+/// builds a value: `performance`, `crypto.subtle`, `navigator`. Reading one
+/// as a value is refused on purpose, so it is asked through a member call.
+pub fn bare(recv: &str) -> bool {
+    !recv.is_empty() && recv.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+}
+
+/// A member name no surface will ever have, which is what asks a static
+/// surface whether it exists without naming anything it might really hold.
+pub const ABSENT_MEMBER: &str = "__tsllvm_ledger_probe__";
+
+/// The module a surface belongs to, for a `node:` surface, or `None`.
+pub fn module_of(surface: &str) -> Option<&str> {
+    if surface.starts_with("node:") {
+        // `node:fs.Stats.prototype` is `node:fs`'s; `node:fs/promises` keeps
+        // its slash and `node:test/reporters` its own name.
+        Some(surface.split('.').next().unwrap_or(surface))
+    } else {
+        None
+    }
+}
+
+/// `node:fs.Stats.prototype` and `node:fs.Stats` both name the class `Stats`.
+pub fn class_of(surface: &str) -> Option<&str> {
+    let mut parts = surface.split('.');
+    let _module = parts.next()?;
+    let second = parts.next()?;
+    if second.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        Some(second)
+    } else {
+        None
+    }
+}
+
+/// The identifier a probe binds a module's namespace to.
+pub fn binding_of(module: &str) -> String {
+    let bare = module.strip_prefix("node:").unwrap_or(module);
+    let mut s: String = bare.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    // A few would shadow a global the probe also wants.
+    if matches!(s.as_str(), "process" | "console" | "test" | "module" | "crypto" | "performance") {
+        s.push('_');
+    }
+    s
+}
+
+/// The import lines a probe of this surface needs.
+pub fn imports_for(surface: &str) -> Vec<String> {
+    let Some(module) = module_of(surface) else { return Vec::new() };
+    let mut lines = vec![format!("import * as {} from \"{module}\";", binding_of(module))];
+    if let Some(class) = class_of(surface) {
+        lines.push(format!("import {{ {class} }} from \"{module}\";"));
+    }
+    lines
+}
+
+/// How a program spells a member, or `None` where no probe can.
+pub fn target_of(surface: &str, name: &str, receivers: &BTreeMap<&str, &str>) -> Option<String> {
+    if !name.is_empty() && !is_ident(name) {
+        return None;
+    }
+    if surface.is_empty() || surface == "globals" {
+        return Some(name.to_string());
+    }
+    if let Some((_, recv)) = wrapper(surface) {
+        return Some(format!("{recv}.{name}"));
+    }
+    if surface.ends_with(".prototype") {
+        return receivers.get(surface).map(|r| if bare(r) { format!("{r}.{name}") } else { format!("({r}).{name}") });
+    }
+    if let Some(module) = module_of(surface) {
+        let rest: Vec<&str> = surface.split('.').skip(1).collect();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(class) = class_of(surface) {
+            let mut path = vec![class];
+            path.extend(rest.iter().skip(1).copied());
+            path.push(name);
+            return Some(path.join("."));
+        }
+        let mut path = vec![binding_of(module)];
+        path.extend(rest.iter().map(|s| (*s).to_string()));
+        path.push(name.to_string());
+        return Some(path.join("."));
+    }
+    // A language static, a namespace or a global object: `Math.max`,
+    // `Temporal.Now.instant`, `process.argv`, `URL.canParse`.
+    Some(format!("{surface}.{name}"))
+}
+
+/// A whole probe: the imports, the receiver's wrapper if any, the statement
+/// and a line of output so an empty program is never mistaken for a probe.
+pub fn program(surface: &str, stmt: &str) -> String {
+    let mut lines = imports_for(surface);
+    match wrapper(surface) {
+        Some((template, _)) => lines.push(template.replace("{stmt}", stmt)),
+        None => lines.push(stmt.to_string()),
+    }
+    lines.push("console.log(\"probed\");".to_string());
+    lines.join("\n") + "\n"
+}
+
+/// A program that asks whether a surface's type exists here at all.
+///
+/// A prototype surface is asked by building its receiver: if the receiver
+/// does not compile, none of that prototype's members can be reached to ask
+/// about, and they share one reason. A static surface cannot be asked by
+/// naming it, reading `Math` alone being a first-class builtin this compiler
+/// refuses on purpose, so it is asked by calling a member it certainly does
+/// not have: one that exists answers about the member and one that does not
+/// answers about itself. A node module is asked the same way through its
+/// namespace import.
+pub fn surface_probe(surface: &str, receivers: &BTreeMap<&str, &str>) -> Option<String> {
+    if let Some(recv) = receivers.get(surface) {
+        if bare(recv) {
+            return Some(program(surface, &format!("{recv}.{ABSENT_MEMBER}();")));
+        }
+        return Some(program(surface, &format!("const v = {recv};\nconsole.log(typeof v);")));
+    }
+    if surface.is_empty() || surface == "globals" || surface.ends_with(".prototype") {
+        return None;
+    }
+    if let Some(module) = module_of(surface) {
+        if surface != module {
+            return None;
+        }
+        return Some(program(surface, &format!("{}.{ABSENT_MEMBER}();", binding_of(module))));
+    }
+    Some(program(surface, &format!("const v = {surface}.{ABSENT_MEMBER}();\nconsole.log(typeof v);")))
+}
+
+/// The argument lists to try before reading any error: prefixes of the
+/// palette, or the exact list where one is written down.
+pub fn first_round(surface: &str, name: &str) -> Vec<Vec<String>> {
+    if let Some(e) = exact(surface, name) {
+        return vec![e.into_iter().map(String::from).collect()];
+    }
+    let p = palette(surface);
+    (0..=p.len().min(3)).map(|n| p[..n].iter().map(|s| (*s).to_string()).collect()).collect()
+}
+
+/// Argument lists worth trying, given what the compiler said about the last.
+///
+/// Three things it says are worth acting on: how many arguments it wanted,
+/// what type it wanted for one of them, and that it wanted a callback. Each
+/// turns into a small number of further candidates rather than a search.
+pub fn next_round(surface: &str, error: &str, tried: &[Vec<String>]) -> Vec<Vec<String>> {
+    let palette: Vec<String> = palette(surface).into_iter().map(String::from).collect();
+    let mut out: Vec<Vec<String>> = Vec::new();
+
+    if let Some(want) = arity_wanted(error) {
+        if palette.is_empty() {
+            out.push(vec!["1".to_string(); want]);
+        } else {
+            // The palette's prefix of that length, its suffix, every window,
+            // and for one argument every item on its own: a callback is
+            // usually the last item and a path the first.
+            let n = palette.len();
+            if want <= n {
+                for start in 0..=(n - want) {
+                    out.push(palette[start..start + want].to_vec());
+                }
+            } else {
+                out.push(palette.iter().cycle().take(want).cloned().collect());
+            }
+            if want == 1 {
+                for item in &palette {
+                    out.push(vec![item.clone()]);
+                }
+            }
+            for cb in ["() => {}", "(e: Error | null) => {}", "(x: number) => x"] {
+                if want >= 1 {
+                    let mut cand: Vec<String> = palette.iter().take(want - 1).cloned().collect();
+                    cand.push(cb.to_string());
+                    out.push(cand);
+                }
+            }
+        }
+    }
+
+    if let Some(ty) = expected_type(error)
+        && let Some(w) = witness(&ty)
+    {
+        for base in tried {
+            for i in 0..base.len() {
+                let mut cand = base.clone();
+                cand[i] = w.clone();
+                out.push(cand);
+            }
+            let mut cand = base.clone();
+            cand.push(w.clone());
+            out.push(cand);
+        }
+        if tried.is_empty() {
+            out.push(vec![w]);
+        }
+    }
+
+    // "takes an array, got ..." and "needs a `Readable`, got ..." name the
+    // type in words rather than between backticks.
+    let mut named: Vec<String> = Vec::new();
+    if error.contains("takes an array") || error.contains("needs an array") || error.contains("wants an array") {
+        named.push("[1, 2]".to_string());
+    }
+    if error.contains("takes a string") || error.contains("needs a string") {
+        named.push("\"a\"".to_string());
+    }
+    for lead in ["needs a `", "takes a `", "wants a `"] {
+        if let Some(i) = error.find(lead) {
+            let rest = &error[i + lead.len()..];
+            if let Some(end) = rest.find('`')
+                && let Some(w) = witness(&rest[..end])
+            {
+                named.push(w);
+            }
+        }
+    }
+    for w in named {
+        for base in tried {
+            for i in 0..base.len() {
+                let mut cand = base.clone();
+                cand[i] = w.clone();
+                out.push(cand);
+            }
+        }
+        out.push(vec![w]);
+    }
+
+    if ["needs a callback", "takes a callback", "takes a function", "needs a function"].iter().any(|s| error.contains(s)) {
+        // A nullary callback as well as a unary one: `Promise.try(f)` calls
+        // `f` with nothing, and a callback declared to take an argument it is
+        // never given is a different error from the one being answered here.
+        for cb in ["() => {}", "() => 1", "(x: number) => x"] {
+            for base in tried {
+                let mut cand = base.clone();
+                cand.push(cb.to_string());
+                out.push(cand);
+            }
+            out.push(vec![cb.to_string()]);
+        }
+    }
+
+    let mut uniq: Vec<Vec<String>> = Vec::new();
+    for c in out {
+        if !uniq.contains(&c) && !tried.contains(&c) {
+            uniq.push(c);
+        }
+    }
+    uniq.truncate(8);
+    uniq
+}
+
+/// `takes 1..2 argument(s)` or `expects at least 1 argument(s)`: how many.
+///
+/// Two spellings, because a member of a `lib/` class is checked as a program
+/// function rather than as a table row.
+fn arity_wanted(error: &str) -> Option<usize> {
+    if let Some(i) = error.find("takes ") {
+        let rest = &error[i + 6..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let mut want: usize = digits.parse().ok()?;
+        let after = &rest[digits.len()..];
+        if let Some(r) = after.strip_prefix("..") {
+            let hi: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+            want = hi.parse().ok()?;
+        }
+        if after.contains("argument") || after.trim_start().starts_with("argument") || after.starts_with("..") {
+            return Some(want);
+        }
+    }
+    for (word, n) in [("takes one argument", 1), ("takes two arguments", 2), ("takes three arguments", 3)] {
+        if error.contains(word) {
+            return Some(n);
+        }
+    }
+    if let Some(i) = error.find("expects at least ") {
+        let rest = &error[i + 17..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse().ok();
+    }
+    None
+}
+
+/// The type between the backticks of `expected \`T\`, found`.
+fn expected_type(error: &str) -> Option<String> {
+    let i = error.find("expected `")?;
+    let rest = &error[i + 10..];
+    let end = rest.find("`, found")?;
+    Some(rest[..end].to_string())
+}
+
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}

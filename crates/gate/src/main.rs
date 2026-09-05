@@ -13,6 +13,7 @@ mod build;
 mod cache;
 mod ctx;
 mod groups;
+mod ledger;
 mod oracle;
 mod proc;
 mod program;
@@ -54,6 +55,7 @@ const GROUPS: &[Group] = &[
     Group { name: "values", doc: "value-style code allocates nothing", in_check: true, build: groups::scripts::values },
     Group { name: "napi", doc: "a Node-API addon linked while compiling, byte-identical to node", in_check: true, build: groups::scripts::napi },
     Group { name: "linux", doc: "the runtime compiled and run on linux in a container", in_check: false, build: groups::scripts::linux },
+    Group { name: "ledger", doc: "the committed ledger is what the compiler answers today", in_check: false, build: ledger::checks },
 ];
 
 /// Stops the run with a message. For the runner's own failures, not a
@@ -71,6 +73,8 @@ USAGE
     gate check [GROUP...]     the inner loop: every group, programs built -O1
     gate ready [GROUP...]     what a commit needs: every group, built --release
     gate run GROUP... [--profile check|ready]
+    gate ledger [--check]     probe every member of the surface; write docs/ledger.md,
+                              site/src/data/ledger.json and the counts in docs/roadmap.md
     gate list                 the groups and what each holds
     gate bench [...]          the benchmarks; `gate bench --help`
     gate tui-update           rewrite the terminal golden files from the scenes
@@ -142,9 +146,11 @@ fn parse(argv: &[String]) -> Args {
                 });
             }
             "-h" | "--help" => usage(),
-            s if s.starts_with('-') && a.command != "bench" => fatal(&format!("unknown option {s}; `gate --help`")),
+            s if s.starts_with('-') && a.command != "bench" && a.command != "ledger" => {
+                fatal(&format!("unknown option {s}; `gate --help`"))
+            }
             s if a.command.is_empty() => a.command = s.to_string(),
-            s if a.command == "bench" || a.command == "cache" => a.rest.push(s.to_string()),
+            s if a.command == "bench" || a.command == "cache" || a.command == "ledger" => a.rest.push(s.to_string()),
             s => a.groups.push(s.to_string()),
         }
     }
@@ -204,7 +210,7 @@ fn main() {
     let profile = match args.command.as_str() {
         "check" => args.profile.unwrap_or(Profile::Check),
         "ready" | "full" => args.profile.unwrap_or(Profile::Full),
-        "run" | "bench" | "tui-update" => args.profile.unwrap_or(Profile::Check),
+        "run" | "bench" | "tui-update" | "ledger" => args.profile.unwrap_or(Profile::Check),
         other => fatal(&format!("no command called {other}; `gate --help`")),
     };
     let jobs = args.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get));
@@ -220,6 +226,10 @@ fn main() {
     }
     if args.command == "tui-update" {
         let ok = groups::tui::update(&ctx);
+        std::process::exit(i32::from(!ok));
+    }
+    if args.command == "ledger" {
+        let ok = ledger::main(&ctx, &args.rest);
         std::process::exit(i32::from(!ok));
     }
 

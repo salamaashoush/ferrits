@@ -193,8 +193,18 @@ soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
 # Generated rather than grepped, because `crates/tsllvm/src/api/` is not the
-# whole surface: every member is probed by compiling a program that reaches it.
+# whole surface: every member node and bun have is probed by compiling a
+# program that reaches it, and the `tsllvm:` namespace is read off the table.
+# Writes `docs/ledger.md`, `site/src/data/ledger.json` and the counts in
+# `docs/roadmap.md`. Every probe is cached under the compiler's hash, so a run
+# against an unchanged compiler is seconds.
 [group("measure")]
-[doc("The ECMAScript surface, probed member by member; writes es/LEDGER.md")]
-ledger: build
-    ./es/ledger.py
+[doc("The whole surface, probed member by member; writes docs/ledger.md and the site's data")]
+ledger:
+    cargo gate ledger
+
+# The committed ledger against what the compiler answers now; `ready` runs it.
+[group("checks")]
+[doc("site/src/data/ledger.json is what the compiler answers today")]
+ledger-check:
+    cargo gate run ledger

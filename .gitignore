@@ -42,8 +42,8 @@ benchmarks/**
 # directory.
 **/target/
 
-# `es/ledger.py` imports the four modules beside it, so python writes bytecode
-# next to them. `runtime/vendor/raylib/genshim.py` does the same.
+# `runtime/vendor/raylib/genshim.py` and the benchmark scripts are python, so
+# python writes bytecode next to them.
 **/__pycache__/
 
 # Scratch programs a session writes to ask the compiler a question. `git add -A`
@@ -52,6 +52,12 @@ benchmarks/**
 
 # The same for a spike: `scratchpad/spike-icu` is a Rust crate built to weigh
 # an archive and `scratchpad/cmp-icu` one built to diff ICU4X against node.
-# What they measured belongs in `NEXT-ICU.md`; the crates themselves are a
+# What they measured is in `docs/design/intl.md`; the crates themselves are a
 # question that has been answered.
 /scratchpad/
+
+# The site's dependencies and its build output.
+/site/node_modules/
+/site/dist/
+/site/.astro/
+/.ferridriver/
