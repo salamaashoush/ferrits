@@ -235,6 +235,18 @@ Right(i)` types. A spread claims its source's fields in the order they
 enumerate rather than in layout order, so `{ ...p }` for an `{ x, y, tag }`
 writes `x, y, tag` and agrees with every literal of the same shape.
 
+## A `readonly` field written with a literal is that literal
+
+`readonly _tag = "Declaration"` holds the one value it was given and nothing
+may write it another, so the field's type is `"Declaration"` and not `string`.
+That is `tsc`'s rule, and it is what makes a class a member of a discriminated
+union: the tag has to be a literal in every arm and a different one in each.
+A field a program may write widens, the way a `let` does.
+
+Only a literal written out. A name bound to one widens here, a `const` keeping
+its literal type in `tsc` and not here, so answering the literal would make the
+field narrower than the value it is given.
+
 ## An optional property is a property only once something writes one
 
 A layout has a slot for `x?: number` either way, and `Object.keys` used to

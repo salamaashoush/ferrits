@@ -5718,35 +5718,49 @@ impl<'a> Infer<'a> {
                             // a layout is settled here and typing an arbitrary
                             // expression would ask about classes and functions
                             // this pass has not reached yet.
-                            (None, None) => match p
-                                .value
-                                .as_ref()
-                                .and_then(|v| literal_ty(v).or_else(|| {
-                                    // A field initialised from a `const` the
-                                    // program bound to a string, which is what
-                                    // `readonly [TypeId] = TypeId` is: the
-                                    // name and the value are one brand, and
-                                    // the value is a string however the type
-                                    // of a `const` widens.
-                                    self.written_key(v).map(|_| Ty::Str)
-                                })) {
-                                Some(t) => t,
-                                None => match p
-                                    .value
-                                    .as_ref()
-                                    .and_then(|v| self.self_describing_fn(v))
-                                {
+                            // What an initialiser says the field holds,
+                            // where it says it by being looked at.
+                            //
+                            // `readonly _tag = "Declaration"` is the literal
+                            // and not `string`, which is `tsc`'s rule for a
+                            // `readonly` field: nothing may write it, so the
+                            // one value it was given is the whole of what it
+                            // holds. That is what makes a class a member of a
+                            // discriminated union, `_tag` being a literal in
+                            // every arm and a different one in each. A field
+                            // a program may write widens, the way a `let`
+                            // does.
+                            //
+                            // A name bound to a string is the same answer one
+                            // step further, which `readonly [TypeId] = TypeId`
+                            // is: the name and the value are one brand.
+                            (None, None) => {
+                                let v = p.value.as_ref();
+                                let lit = v.filter(|_| p.readonly).and_then(|e| written_literal(e));
+                                // A `string` however the field is written:
+                                // the name's own type is what the store is
+                                // checked against, and a `const` bound to a
+                                // string widens here where `tsc` keeps the
+                                // literal. Answering the literal would make
+                                // the field narrower than the value it is
+                                // given.
+                                let named = v.and_then(|e| self.written_key(e)).map(|_| Ty::Str);
+                                let read = lit
+                                    .or_else(|| v.and_then(|e| literal_ty(e)))
+                                    .or(named)
+                                    .or_else(|| v.and_then(|e| self.self_describing_fn(e)));
+                                match read {
                                     Some(t) => t,
                                     None => {
                                         self.err(
                                             p.span,
-                                            "a field needs a type annotation, or an initialiser \
-                                             simple enough to read one from",
+                                            "a field needs a type annotation, or an \
+                                             initialiser simple enough to read one from",
                                         );
                                         Ty::Error
                                     }
-                                },
-                            },
+                                }
+                            }
                         };
                         // `label?: string` on a class is `string | undefined`,
                         // the same as it is on the interface beside it, and
@@ -7033,6 +7047,23 @@ fn written_string(e: &Expression<'_>) -> Option<String> {
         }
         Expression::TSAsExpression(a) => written_string(&a.expression),
         other => string_literal(other),
+    }
+}
+
+/// The literal type an initialiser was written with, where a `readonly` field
+/// keeps it.
+///
+/// `literal_ty` widens, which is what a field a program may write has to do.
+/// A `readonly` one holds the value it was given and nothing else, so `tsc`
+/// answers the literal and so does this.
+fn written_literal(e: &Expression<'_>) -> Option<Ty> {
+    match e {
+        Expression::StringLiteral(s) => Some(Ty::StrLit(s.value.as_str().to_string())),
+        Expression::NumericLiteral(n) if is_integral(n.value) => {
+            Some(Ty::NumSet(vec![n.value as i64]))
+        }
+        Expression::ParenthesizedExpression(p) => written_literal(&p.expression),
+        _ => None,
     }
 }
 

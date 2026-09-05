@@ -325,15 +325,14 @@ it. Site counts over that set, as the work went:
 | a qualified name as deep as the declaration wrote it | 599 |
 | `this` in an interface | 540 |
 | a qualified base | 530 |
+| a class as a union member, and `readonly x = "lit"` | 414 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
 type parameters unbound, which is `Function.ts` and `Pipeable.ts` entire, 1,043
-sites. Four roots hold the rest. `type AST = Declaration | Null | ...` is
-109, a union of twenty-one layouts that are classes rather than shapes, which
-the discriminated union does not take. Seventy-one are the second wall again. Then 45
-for `class X extends Data.TaggedError("X")<{...}>`, whose base is a call rather
-than a name, and 46 for `any`, refused by decision.
+sites. Three roots hold most of the rest. Seventy-one are the second wall
+again. Then 45 for `class X extends Data.TaggedError("X")<{...}>`, whose base
+is a call rather than a name, and 46 for `any`, refused by decision.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to
