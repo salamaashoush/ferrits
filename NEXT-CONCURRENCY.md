@@ -1327,25 +1327,64 @@ would be a tag on every read and a narrowing at every use.
 `examples/conformance/message_channel.ts` and `examples/modules/envdata/` are
 byte identical to node over ten runs.
 
+### What the rest of the fourth brief settled
+
+Landed 2026-09-05, four things that were each one item's tail.
+
+**A transfer list is a move under another name**, and the memo is what
+expresses it rather than a second mechanism. A buffer named in
+`postMessage(value, [buf])` or in `structuredClone(value, { transfer })` is
+filed under itself before the walk starts, so wherever the value reaches it
+the walk finds the moved buffer rather than making a copy. The sender is left
+with the detached buffer a transfer always leaves.
+`tsi_buffer_hand_over` is the move `ts_buffer_transfer` could not be: that one
+copies, because `ArrayBuffer.prototype.transfer` takes a new length and a new
+resizability and the old block is the wrong shape for the answer.
+
+**A `boolean` is a whole message**, which it was not and which is an odd place
+to draw a line when `{ ok: boolean }` crossed. What it needed is an emit shape
+of its own: it is neither a double nor a pointer, and calling a listener
+through the wrong one reads the value out of the wrong register.
+
+**`close` waits for a turn**, which adding the boolean is what caught. It
+fired inside the call, and node defers it: a `close` fired from inside
+`close()` comes out in front of messages another channel had already queued,
+and a program can see that. Both ends are told through the same queue every
+message goes through.
+
+Which of two ports on one loop is drained first is node's own scheduling and
+is not matched. Each port's messages arrive in the order they were sent, which
+is what a port promises; node batches per port and this is FIFO across all of
+them, and `examples/conformance/message_channel.ts` is written so the question
+never arises.
+
+**A comparator for `parSort`.** It ordered numerically, which is the only order
+the runtime has. One the program writes sorts the array's *indices* rather
+than its elements, which is what lets a single sort serve a width and a
+pointer both: the merge is over doubles and an index is one. So `parSort`
+takes a `Row[]` and a `string[]` now, and it is stable.
+
+The numeric sort beside it is untouched, and that took two attempts. Asking
+the comparison per element cost it 6%, measured at eight threads on eight
+million doubles: 88 ms against 83. Choosing the order once per *run* instead
+leaves the same instruction count and 1% of cycles, which is where the code
+landed rather than what it does.
+
+`%TypedArray%.prototype.sort` takes a comparator too, which it did not and
+which `parSort` taking one made an odd gap. Both go through one stable merge
+with the order passed in, and the sequential sort came out 621 ms against 633.
+
 ### What is not done
 
 The rest of stage 7. What it needs, in the order the pieces block each other:
 
-- **A `boolean` as a whole message.** It travels as neither a double nor a
-  pointer, so it is refused by name and works as a field of a record, which is
-  one `memcpy` away. What it needs is an emit shape of its own, which
-  `runtime/emitter.c` has for `ws`'s `message(Bytes, Bool)` and for nothing
-  else.
-- **A `transferList`, which is a move under another name.** The memo is what
-  makes it cheap: seeding it with the pointers that move rather than copy is
-  the whole mechanism, and what is missing is the surface and the detach at the
-  sending end.
 - **The rest of `node:worker_threads`, which is sixteen lines rather than
-  twenty-one.** What is left needs something this does not have: `stdio` is
-  three streams over a thread boundary, `resourceLimits` and `performance` are
-  a worker's own accounting, `moveMessagePortToContext` is a `vm` context, and
-  `markAsUntransferable` and its two neighbours are a bit on a value that only
-  a `postMessage` reads.
+  twenty-one.** Each needs something this does not have. `stdio` is three
+  streams over a thread boundary. `resourceLimits` and `performance` are a
+  worker's own accounting, and `cpuUsage` is that plus a message, `getrusage`
+  answering only for the thread that asks. `moveMessagePortToContext` is a
+  `vm` context, which is a second compiler. And `markAsUntransferable` with its
+  two neighbours is a bit on a value that only a `postMessage` reads.
 - **The message types read off the senders as well as the listeners.**
   `w.postMessage(x)` and `parentPort.postMessage(y)` are the other two of the
   four constraints, and both need the checker, so taking them wants a second
@@ -1372,11 +1411,11 @@ The rest of stage 7. What it needs, in the order the pieces block each other:
   `tsi_exc_ops` went per thread, because LLVM no longer folds
   `ts_current_exc_unknown`'s switch through them. A pad duplicated for the fast
   edge is what would fold again. See the section above for the numbers.
-- **A sort with a comparator**, and `parSort` over an array that is not a
-  width. `parSort` orders numerically, which is what a typed array's own `sort`
-  does with no comparator and is the only order the runtime has. One the
-  program writes would be a parallel body per comparison, which is the callback
-  machinery `parMap` has and the sort does not.
+- **A `MessagePort` crossing a port.** Node transfers one through a
+  `transferList`, which is how a program hands a third thread a channel. What
+  it needs is that the pair a port carries survive the crossing, and that pair
+  is in the *type*: two files that never read each other would have to agree
+  about a third.
 - **`Atomics.waitAsync`**, whose answer is
   `{ async: false, value: string } | { async: true, value: Promise<string> }`.
   A discriminated union of two records is a shape the table cannot spell as a
