@@ -323,6 +323,19 @@ web types. What is left is concentrated: `context.ts` 27, `utils/url.ts` 25,
 is the third wall written out. The generic call signatures above are twenty
 sites and Hono's whole public API.
 
+A layout a value may sit in is decided by what the fields are, not by which
+index they were interned under. `instantiate` reserves a layout rather than
+interning one, so two sets of arguments that produce the same fields produce
+two indices, and `same_slot` refused them for each other: a release walks
+fields, and equal field lists walk the same ones. The walk is coinductive
+because each layout may hold itself, which
+`interface X extends decodeTo<A, B> { readonly "Rebuild": X }` does and
+Effect's `Schema.ts` writes seventy-one times. Whether a value satisfies a
+layout or has it is read off the members there too, the way a plain interface
+reads it. The reservation says witness so that a cycle through one is not a
+layout no class is. Leaving that guess in place made an instantiation and a
+plain interface with the same fields two types no value was both of.
+
 **zod**, thirty files of `packages/zod/src/v4/core`, read 815 sites at the
 start, and two roots held a third of them, both closed since. A qualified type
 name into a user module (`import type * as errors` then `errors.$ZodIssue`)
@@ -330,9 +343,9 @@ reached three of the eight tables a bare name is looked up in. And `extends`
 with a generic base had no fields until the arguments were bound. What is
 under those is the second wall again: 833 of what is left is `X is Y here and
 Z in W, and one layout has one slot for a name`, almost every one being two
-instantiations of one generic interface, structurally identical and interned
-separately. Nothing short of structural identity for interned shapes moves
-that number.
+instantiations of one generic interface with one field list between them.
+`same_slot` relates two indices over one field list now, so that number is
+worth taking again.
 
 **itty-router**, 39 files and 611 lines, read 13 sites: `ResponseInit` as a
 type name, an index signature beside named properties, and a type-only
@@ -353,6 +366,9 @@ it. Site counts over that set, as the work went:
 | a qualified base | 530 |
 | a class as a union member, and `readonly x = "lit"` | 414 |
 | `globalThis.X`, a witness base, a provisional layout undone | 394 |
+| `typeof` a `const` string, `PromiseLike` | 382 |
+| a narrowed member decided once the layout is whole | 368 |
+| two indices for one field list, and the witness flag read off the members | 311 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -390,5 +406,7 @@ change together and an argument per element. A global function read as a value
 (`decodeURI`, `Boolean`), which a generated thunk closing over nothing would
 answer. Indexing a union of arrays whose element types differ. A record with a
 type per known key. And a rest parameter on a class field's arrow, which the
-parameter walk declines. Structural identity for interned shapes, which
-is what zod's remaining sites ask for, is a design decision rather than a fix.
+parameter walk declines. Interning a layout by its fields, which would make
+two instantiations that produce one field list one index rather than two that
+`same_slot` has to relate, is a design decision rather than a fix; what
+zod's remaining sites asked for is the relation, and that is built.

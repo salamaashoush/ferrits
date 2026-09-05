@@ -1012,16 +1012,69 @@ impl<'a> Infer<'a> {
             (Ty::Class(a), Ty::Class(b)) => {
                 Self::derives_from(&self.a, a, b) || Self::derives_from(&self.a, b, a)
             }
-            // A layout the compiler wrote is released field by field, so only
-            // the same layout releases the same fields.
-            (Ty::Shape(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Tuple(_) | Ty::Unknown, _)
-            | (_, Ty::Shape(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Tuple(_) | Ty::Unknown) => {
+            // A layout the compiler wrote is released field by field, so what
+            // one slot may hold is what walks the same fields. Two indices are
+            // not two layouts: `instantiate` reserves a layout rather than
+            // interning one, so two sets of arguments that produce the same
+            // fields produce two of them, and `interface X extends decodeTo<A,
+            // B> { readonly "Rebuild": X }` is that shape seventy-one times in
+            // Effect's `Schema.ts`.
+            (Ty::Shape(a) | Ty::Iface(a), Ty::Shape(b) | Ty::Iface(b)) => {
+                self.same_layout(*a, *b, &mut Vec::new())
+            }
+            (Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Tuple(_) | Ty::Unknown, _)
+            | (_, Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Tuple(_) | Ty::Unknown) => {
                 false
             }
             // The rest the runtime counts, and which release a value needs is
             // decided by its own type rather than by what it holds.
             _ => crate::rc::counting_ops(g) == crate::rc::counting_ops(w),
         }
+    }
+
+    /// Whether two layouts hold the same things in the same places, so a value
+    /// of one is released correctly through a slot typed as the other.
+    ///
+    /// Coinductive, because each of them may hold itself: the pair is assumed
+    /// equal while the walk is deciding it, which is the assumption
+    /// assignability already makes for a layout that holds itself. Without it
+    /// `X` whose `Rebuild` is `X` against a base whose `Rebuild` is the base
+    /// does not terminate.
+    ///
+    /// The names and the order are part of it, the fields being sorted into
+    /// one canonical order before a layout is interned, so equal lists mean
+    /// equal offsets and the same release either way round.
+    fn same_layout(&self, a: u32, b: u32, seen: &mut Vec<(u32, u32)>) -> bool {
+        if a == b {
+            return true;
+        }
+        let pair = if a < b { (a, b) } else { (b, a) };
+        if seen.contains(&pair) {
+            return true;
+        }
+        let (Some(sa), Some(sb)) =
+            (self.a.shapes.get(a as usize), self.a.shapes.get(b as usize))
+        else {
+            return false;
+        };
+        if sa.fields.len() != sb.fields.len() || sa.iface != sb.iface {
+            return false;
+        }
+        let pairs: Vec<(Field, Field)> =
+            sa.fields.iter().cloned().zip(sb.fields.iter().cloned()).collect();
+        seen.push(pair);
+        let same = pairs.iter().all(|(x, y)| {
+            x.name == y.name
+                && x.repr == y.repr
+                && match (x.ty.inner(), y.ty.inner()) {
+                    (Ty::Shape(i) | Ty::Iface(i), Ty::Shape(j) | Ty::Iface(j)) => {
+                        x.ty.is_opt() == y.ty.is_opt() && self.same_layout(*i, *j, seen)
+                    }
+                    _ => self.same_slot(&x.ty, &y.ty),
+                }
+        });
+        seen.pop();
+        same
     }
 
     /// The path to the first thing two types disagree about, rendered.

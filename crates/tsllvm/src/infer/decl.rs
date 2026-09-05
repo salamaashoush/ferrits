@@ -1422,6 +1422,7 @@ impl<'a> Infer<'a> {
         let mut fields = self.a.shapes[idx as usize].fields.clone();
         let own_keys = self.a.shapes[idx as usize].keys.clone();
         let mut keys: Vec<String> = Vec::new();
+        let mut conflicts: Vec<Conflict> = Vec::new();
         for h in clauses {
             // A base written with a namespace on it, `Equal.Equal`, is the
             // same name resolved the way a type reference resolves one. It is
@@ -1438,7 +1439,7 @@ impl<'a> Infer<'a> {
                 };
                 let name = dotted(&h.type_name).unwrap_or_default();
                 let inherited = self.a.shapes[base as usize].clone();
-                Self::merge_base(self, &mut fields, &mut keys, &inherited, &name, span);
+                Self::merge_base(&mut fields, &mut keys, &inherited, &name, span, &mut conflicts);
                 continue;
             };
             let name = id.name.as_str().to_string();
@@ -1456,7 +1457,7 @@ impl<'a> Infer<'a> {
                     continue;
                 };
                 let inherited = self.a.shapes[base as usize].clone();
-                Self::merge_base(self, &mut fields, &mut keys, &inherited, name, span);
+                Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
                 continue;
             }
             let Some(&base) = self.shape_by_name[file].get(name.as_str()) else {
@@ -1467,7 +1468,7 @@ impl<'a> Infer<'a> {
                 // alone.
                 if let Some(base) = self.base_shape(name, h.span, file as FileId) {
                     let inherited = self.a.shapes[base as usize].clone();
-                    Self::merge_base(self, &mut fields, &mut keys, &inherited, name, span);
+                    Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
                     continue;
                 }
                 self.err(span, format!("`{name}` is not an interface in this file"));
@@ -1486,7 +1487,7 @@ impl<'a> Infer<'a> {
                 seen.pop();
             }
             let inherited = self.a.shapes[base as usize].clone();
-            Self::merge_base(self, &mut fields, &mut keys, &inherited, name, span);
+            Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
         }
         for k in own_keys {
             if !keys.contains(&k) {
@@ -1497,6 +1498,23 @@ impl<'a> Infer<'a> {
         let sh = &mut self.a.shapes[idx as usize];
         sh.fields = fields;
         sh.keys = keys;
+        // Now that the layout is whole. A member narrowed to the interface
+        // being built is the base's member with the same fields at the same
+        // offsets, and the walk that decides so has to be able to see them.
+        for c in conflicts {
+            if c.own_repr == c.base_repr && self.compatible(&c.own, &c.base) {
+                continue;
+            }
+            let (o, b, name) = (c.own, c.base, c.base_name);
+            self.err(
+                c.span,
+                format!(
+                    "`{}` is `{o}` here and `{b}` in `{name}`, and one layout has one \
+                     slot for a name",
+                    c.field
+                ),
+            );
+        }
     }
 
     /// The layout a base names, where this file's interface table does not
@@ -1533,12 +1551,12 @@ impl<'a> Infer<'a> {
     /// A name in both has to be the same type, because one layout has one slot
     /// for a name; TypeScript asks only that the two be compatible.
     fn merge_base(
-        me: &mut Self,
         fields: &mut Vec<Field>,
         keys: &mut Vec<String>,
         inherited: &Shape,
         name: &str,
         span: Span,
+        conflicts: &mut Vec<Conflict>,
     ) {
         for f in &inherited.fields {
             match fields.iter().find(|own| own.name == f.name) {
@@ -1549,19 +1567,21 @@ impl<'a> Infer<'a> {
                 // holds it, so the layout question is whether the two are held
                 // the same way, and the answer is the derived type because it
                 // is the one every value of this interface has.
-                Some(own)
-                    if own.ty != f.ty
-                        && !(own.repr == f.repr && own.ty.assignable_to(&f.ty)) =>
-                {
-                    me.err(
-                        span,
-                        format!(
-                            "`{}` is `{}` here and `{}` in `{name}`, and one layout has one \
-                             slot for a name",
-                            f.name, own.ty, f.ty
-                        ),
-                    )
-                }
+                //
+                // Recorded rather than decided here. The derived layout is
+                // half built at this point, holding what the bases merged so
+                // far, and a member that names it back is then a layout with
+                // fewer fields than the one it is being compared against.
+                // `inherit` asks once the fields are written.
+                Some(own) if own.ty != f.ty => conflicts.push(Conflict {
+                    field: f.name.clone(),
+                    own: own.ty.clone(),
+                    own_repr: own.repr,
+                    base: f.ty.clone(),
+                    base_repr: f.repr,
+                    base_name: name.to_string(),
+                    span,
+                }),
                 Some(_) => {}
                 None => fields.push(f.clone()),
             }
@@ -2775,7 +2795,16 @@ impl<'a> Infer<'a> {
                 }
                 let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
                 fields.sort_by(layout_cmp);
+                // Whether a value satisfies it or has it, read off the members
+                // the way a plain interface reads it. The reservation says
+                // witness so that a cycle through one is not a layout no class
+                // is; once the members are known the answer is theirs, and
+                // leaving the reservation's guess in place made an
+                // instantiation and a plain interface with the same fields two
+                // types that no value was both of.
+                let methods = Self::all_methods(&d.body.body);
                 let sh = &mut self.a.shapes[idx as usize];
+                sh.iface = methods;
                 sh.fields = fields;
                 sh.keys = keys;
                 None
@@ -3898,6 +3927,12 @@ impl<'a> Infer<'a> {
                 // reaching for it is an error rather than a wrong answer.
                 "TemplateStringsArray" => return Ty::Array(Box::new(Ty::Str)),
                 "Promise" => return Ty::Promise(Box::new(arg(self, 0))),
+                // Nothing here is a thenable that is not a promise: a promise
+                // is the one value `await` takes and the one thing a `then`
+                // is on, so the set `PromiseLike` names has one member. It
+                // refuses a program `tsc` accepts only where that program had
+                // a thenable of its own, which nothing here can make.
+                "PromiseLike" => return Ty::Promise(Box::new(arg(self, 0))),
                 // `Generator<T, TReturn, TNext>`: only the yielded type is
                 // carried. A `return` with a value and a `next(v)` that
                 // sends one are both compile errors, so the other two
@@ -4205,6 +4240,12 @@ impl<'a> Infer<'a> {
                 ),
                 "ArrayBufferView" => Some(
                     "`ArrayBufferView` is every typed array and `DataView`, which is thirteen shapes and more tags than a cell has; name the width the value has, as `Uint8Array`",
+                ),
+                "ArrayBufferLike" => Some(
+                    "`ArrayBufferLike` is `ArrayBuffer | SharedArrayBuffer`, and the two are two layouts here; name the one the value has",
+                ),
+                "IteratorResult" => Some(
+                    "`IteratorResult<T, TReturn>` is `{ done: false, value: T } | { done: true, value: TReturn }`, and no one layout is both; `next()` answers what a loop reads without naming it",
                 ),
                 _ => None,
             };
@@ -4594,6 +4635,15 @@ impl<'a> Infer<'a> {
                     }
                     if let Some(t) = self.a.var_ty.get(&sym) {
                         return t.clone();
+                    }
+                    // A `const` bound to a string, read before the walk has
+                    // typed it. `const_str` holds what it was written with and
+                    // is filled where the declarations are collected, so a
+                    // `typeof` in an interface member resolves where the
+                    // value's own type does not exist yet. `string` and not
+                    // the literal, which is what the binding widens to here.
+                    if self.a.const_str.contains_key(&sym) {
+                        return Ty::Str;
                     }
                 }
                 if let Some(sig) = self.fn_sig(&name) {
@@ -7502,6 +7552,18 @@ fn is_named_layout(t: &TSType<'_>) -> bool {
                 TSSignature::TSPropertySignature(_) | TSSignature::TSMethodSignature(_)
             )
         })
+}
+
+/// A name a derived interface and its base disagree about, kept until the
+/// derived layout is whole enough to decide it.
+struct Conflict {
+    field: String,
+    own: Ty,
+    own_repr: Repr,
+    base: Ty,
+    base_repr: Repr,
+    base_name: String,
+    span: Span,
 }
 
 pub(super) fn type_params_of<'a>(
