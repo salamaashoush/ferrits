@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2794** built
+- **2801** built
 - **243** declared and refused by name
 - **1454** refused, and not in the API table at all
 - **528** on a type that does not exist here
 - **164** on a module this compiler does not implement
-- **638** known to the checker, no probe could call them
+- **631** known to the checker, no probe could call them
 - 5821 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -1640,19 +1640,16 @@ which is the `conformance` group's question.
 - `node:ffi.types.UINT_8` undeclared: `ffi.types` is not supported
 - `node:ffi.types.VOID` undeclared: `ffi.types` is not supported
 
-### `node:fs`: 116 of 186 built
+### `node:fs`: 123 of 186 built
 
 - `FileReadStream` undeclared: `fs.FileReadStream` is not supported
 - `FileWriteStream` undeclared: `fs.FileWriteStream` is not supported
 - `ReadStream` undeclared: `fs.ReadStream` is not supported
 - `Utf8Stream` undeclared: `fs.Utf8Stream` is not supported
 - `WriteStream` undeclared: `fs.WriteStream` is not supported
-- `appendFile` unclear: Expected `,` or `)` but found `=>`
 - `chmod` unclear: expected `string`, found `number`
 - `chown` unclear: expected `string`, found `number`
 - `close` undeclared: `fs.close` is not supported
-- `copyFile` unclear: Expected `,` or `)` but found `=>`
-- `cp` unclear: Expected `,` or `)` but found `=>`
 - `exists` undeclared: `fs.exists` is not supported
 - `fchmod` undeclared: `fs.fchmod` is not supported
 - `fchmodSync` unclear: `fchmodSync` takes 2..2 argument(s)
@@ -1668,7 +1665,6 @@ which is the `conformance` group's question.
 - `lchmod` undeclared: `fs.lchmod` is not supported
 - `lchmodSync` undeclared: `fs.lchmodSync` is not supported
 - `lchown` unclear: expected `string`, found `number`
-- `link` unclear: Expected `,` or `)` but found `=>`
 - `lutimes` unclear: expected `string`, found `number`
 - `mkdtempDisposableSync` undeclared: `fs.mkdtempDisposableSync` is not supported
 - `open` undeclared: `fs.open` is not supported
@@ -1679,14 +1675,11 @@ which is the `conformance` group's question.
 - `readSync` unclear: expected `number`, found `string`
 - `readv` undeclared: `fs.readv` is not supported
 - `readvSync` unclear: expected `Uint8Array[]`, found `number`
-- `rename` unclear: Expected `,` or `)` but found `=>`
 - `statfs` undeclared: `fs.statfs` is not supported
-- `symlink` unclear: Expected `,` or `)` but found `=>`
 - `truncate` unclear: expected `string`, found `number`
 - `utimes` unclear: expected `string`, found `number`
 - `watch` declared: `fs.watch` is declared and not built yet
 - `write` undeclared: `fs.write` is not supported
-- `writeFile` unclear: Expected `,` or `)` but found `=>`
 - `writeSync` unclear: expected `number`, found `string`
 - `writev` undeclared: `fs.writev` is not supported
 - `writevSync` unclear: expected `Uint8Array[]`, found `number`

@@ -441,13 +441,42 @@ pub fn witness(ty: &str) -> Option<String> {
         && params.trim().starts_with('(')
         && params.trim().ends_with(')')
     {
+        // Named rather than spelled: the parameter list here is a list of
+        // *types*, and writing it out as a lambda's parameters is a program
+        // only as long as every one of them happens to be an identifier.
+        // `(number, number, number[]) => boolean` is what an array callback
+        // shows as once it takes the array, and `number[]` is not a name.
+        let inner = params.trim();
+        let inner = &inner[1..inner.len() - 1];
+        let n = top_level_parts(inner);
+        let names: Vec<String> = (0..n).map(|i| format!("a{i}")).collect();
+        let head = format!("({})", names.join(", "));
         let ret = ret.trim();
         if ret == "void" {
-            return Some(format!("{} => {{}}", params.trim()));
+            return Some(format!("{head} => {{}}"));
         }
-        return witness(ret).map(|r| format!("{} => {r}", params.trim()));
+        return witness(ret).map(|r| format!("{head} => {r}"));
     }
     None
+}
+
+/// How many types a rendered parameter list holds, counting only the commas
+/// that are not inside a nested one.
+fn top_level_parts(inner: &str) -> usize {
+    if inner.trim().is_empty() {
+        return 0;
+    }
+    let mut depth = 0i32;
+    let mut parts = 1;
+    for c in inner.chars() {
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth -= 1,
+            ',' if depth == 0 => parts += 1,
+            _ => {}
+        }
+    }
+    parts
 }
 
 /// A receiver that is a namespace object rather than an expression that

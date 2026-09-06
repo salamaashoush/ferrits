@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 2794,
+      "built": 2801,
       "declared": 243,
       "undeclared": 1454,
       "no-type": 528,
       "no-module": 164,
-      "unclear": 638,
+      "unclear": 631,
       "total": 5821
     },
     "realms": {
@@ -63,12 +63,12 @@
         "total": 578
       },
       "node": {
-        "built": 791,
+        "built": 798,
         "declared": 88,
         "undeclared": 1394,
         "no-type": 200,
         "no-module": 164,
-        "unclear": 480,
+        "unclear": 473,
         "total": 3117
       },
       "tsllvm": {
@@ -24113,8 +24113,7 @@
       "surface": "node:fs",
       "name": "appendFile",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "Expected `,` or `)` but found `=>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -24213,8 +24212,7 @@
       "surface": "node:fs",
       "name": "copyFile",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "Expected `,` or `)` but found `=>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -24238,8 +24236,7 @@
       "surface": "node:fs",
       "name": "cp",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "Expected `,` or `)` but found `=>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -24566,8 +24563,7 @@
       "surface": "node:fs",
       "name": "link",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "Expected `,` or `)` but found `=>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -24925,8 +24921,7 @@
       "surface": "node:fs",
       "name": "rename",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "Expected `,` or `)` but found `=>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -25047,8 +25042,7 @@
       "surface": "node:fs",
       "name": "symlink",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "Expected `,` or `)` but found `=>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -25196,8 +25190,7 @@
       "surface": "node:fs",
       "name": "writeFile",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "Expected `,` or `)` but found `=>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
