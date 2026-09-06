@@ -545,7 +545,10 @@ Callable and constructor types now retain a separate shape for their named membe
 checking requires those members, including inherited properties, and indexed
 types and `keyof` read the same member shape. Member views compare names and
 types, allow extra source members, and allow absent optional members; their
-shape order is not an offset into a closure. The callable-property rejection tests cover missing and
+shape order is not an offset into a closure. Intersections merge the same named
+member shapes while combining call headers into an overload set. Function and
+constructor intersections therefore retain required properties; constructor
+headers retain their construction flag after overload merging. The callable-property rejection tests cover missing and
 incompatible members, and `t_callable_indexed_types.ts` checks generic inherited
 members against TypeScript and native execution. Provisional generic callable
 instantiations are invalidated alongside ordinary interface instantiations when

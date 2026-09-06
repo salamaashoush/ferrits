@@ -5660,41 +5660,6 @@ impl<'a> Infer<'a> {
                         None => Ty::Str,
                     };
                 }
-                // `A & B` over function types is an overload set: a value of
-                // it may be called either way, which is what an interface of
-                // two call signatures already is here, so it is built the
-                // same way and recorded in the same place. Where every part
-                // is one type there is no set to record and that type is the
-                // answer, which is what two type parameters under one
-                // constraint erase to: `dual`'s `DataLast & DataFirst` are
-                // both `(...args: Array<any>) => any`.
-                if parts.iter().all(|p| matches!(p.inner(), Ty::Fn(_))) {
-                    let mut sigs: Vec<crate::ty::FnTy> = parts
-                        .iter()
-                        .filter_map(|p| match p.inner() {
-                            Ty::Fn(f) => Some((**f).clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    if sigs.windows(2).all(|w| w[0] == w[1]) {
-                        return Ty::Fn(Box::new(sigs.remove(0)));
-                    }
-                    return match self.widest_signature(sigs) {
-                        Some(w) => Ty::Fn(Box::new(w)),
-                        // A rest among them has no single arity to widen to,
-                        // which is the same reason a members list of them
-                        // stays refused.
-                        None => {
-                            self.err(
-                                i.span,
-                                "`&` over these function types has no one entry a closure \
-                                 can hold; a rest parameter among them has no arity to \
-                                 widen to",
-                            );
-                            Ty::Error
-                        }
-                    };
-                }
                 // One part that is not a layout, beside layouts that hold no
                 // fields, is that part. `ContextVariableMap & Record<string,
                 // unknown>` is the shape, where the interface is empty and
@@ -5814,13 +5779,28 @@ impl<'a> Infer<'a> {
     /// members is, which is the whole of what `(A | B) & C` means.
     fn join_shapes(&mut self, parts: &[Ty], written: &[&'a TSType<'a>], span: Span) -> Ty {
         let mut fields: Vec<Field> = Vec::new();
+        let mut signatures = Vec::new();
+        let callable = parts.iter().any(|part| matches!(part.inner(), Ty::Fn(_)));
         for (p, t) in parts.iter().zip(written) {
-            let Ty::Shape(idx) = p.inner() else {
-                self.err(t.span(), format!("`&` joins object types, and `{p}` is not one"));
-                return Ty::Error;
+            let idx = match p.inner() {
+                Ty::Shape(idx) => *idx,
+                Ty::Iface(idx) if callable => *idx,
+                Ty::Fn(signature) => {
+                    // Members describe the same closure value, not another
+                    // call entry. Merge them with ordinary object members,
+                    // and combine only the headers into the overload set.
+                    let mut header = (**signature).clone();
+                    header.properties = None;
+                    signatures.push(header);
+                    let Some(idx) = signature.properties else { continue };
+                    idx
+                }
+                _ => {
+                    self.err(t.span(), format!("`&` joins object types, and `{p}` is not one"));
+                    return Ty::Error;
+                }
             };
-
-                    let from = self.a.shapes[*idx as usize].clone();
+            let from = self.a.shapes[idx as usize].clone();
             // In the order the shape enumerates rather than the order it lays
             // out, because that is what the result enumerates in and
             // `intern_shape` reads the order it is given.
@@ -5858,6 +5838,27 @@ impl<'a> Infer<'a> {
                     None => fields.push(f),
                 }
             }
+        }
+        if !signatures.is_empty() {
+            let construct = signatures[0].construct;
+            if signatures.iter().any(|signature| signature.construct != construct) {
+                self.err(span, "an intersection of call and construct signatures needs two runtime entries");
+                return Ty::Error;
+            }
+            let abstract_construct = signatures.iter().all(|signature| signature.abstract_construct);
+            let signature = if signatures.windows(2).all(|pair| pair[0] == pair[1]) {
+                signatures.pop()
+            } else {
+                self.widest_signature(signatures)
+            };
+            let Some(mut signature) = signature else {
+                self.err(span, "`&` over these function types has no one entry a closure can hold; a rest parameter among them has no arity to widen to");
+                return Ty::Error;
+            };
+            signature.construct = construct;
+            signature.abstract_construct = abstract_construct;
+            if !fields.is_empty() { signature.properties = Some(self.intern_shape(fields)); }
+            return Ty::Fn(Box::new(signature));
         }
         if fields.is_empty() {
             self.err(span, "`&` with nothing on either side has no layout");
