@@ -247,8 +247,8 @@ impl<'a> Infer<'a> {
         for (i, p) in params.items.iter().enumerate() {
             let t = match &p.type_annotation {
                 Some(a) => self.resolve(&a.type_annotation),
-                None => match hint_fn.as_ref().and_then(|f| f.params.get(i)) {
-                    Some(t) => t.clone(),
+                None => match hint_fn.as_ref().and_then(|f| hint_param(f, i)) {
+                    Some(t) => t,
                     None => {
                         self.err(p.span, "cannot infer this parameter's type; annotate it");
                         Ty::Error
@@ -330,7 +330,16 @@ impl<'a> Infer<'a> {
         // JavaScript callbacks routinely ignore trailing parameters. The
         // lifted function keeps the full arity so the indirect call site and
         // the callee always agree; the extra parameters are simply unnamed.
-        if let Some(f) = &hint_fn {
+        //
+        // Not where the position packs a rest and this lambda wrote plain
+        // parameters. There the two arities are meant to differ: `(a) => a`
+        // in a `(...args: unknown[]) => unknown` slot binds the first element
+        // and not the array, which is what node calls it with, and padding to
+        // the hint's one parameter made `a` the array. `fn_adapter` is what
+        // bridges the two entries.
+        if let Some(f) = &hint_fn
+            && !(f.rest && params.rest.is_none())
+        {
             for extra in f.params.iter().skip(ptys.len()) {
                 ptys.push(extra.clone());
             }
@@ -479,5 +488,29 @@ impl<'a> Infer<'a> {
         let min = crate::infer::decl::type_min_args(params, ptys.len());
         let rest = params.rest.is_some();
         Ty::Fn(Box::new(crate::ty::FnTy::with_rest(ptys, outer_ret, min, rest)))
+    }
+}
+
+/// The type a hint gives the parameter at this position.
+///
+/// Past the fixed ones of a rest signature it is the rest's *element*: a
+/// callback written `(a, b) => ...` against a `(...args: T[]) => R` takes two
+/// arguments of `T`, which is what node calls it with. Reading the rest's own
+/// array type there bound `a` to the whole array and `f("abc")` on a
+/// `(a) => a.length` answered 1 where node answers 3.
+pub(crate) fn hint_param(f: &crate::ty::FnTy, i: usize) -> Option<Ty> {
+    let fixed = f.params.len() - usize::from(f.rest);
+    if i < fixed {
+        return f.params.get(i).cloned();
+    }
+    if !f.rest {
+        return None;
+    }
+    match f.params.last()? {
+        Ty::Array(e) => Some((**e).clone()),
+        // A tuple rest is a fixed arity wearing a rest's syntax, so the
+        // position it names is the tuple's own.
+        Ty::Tuple(parts) => parts.get(i - fixed).cloned(),
+        _ => None,
     }
 }

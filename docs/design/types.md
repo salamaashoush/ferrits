@@ -233,16 +233,38 @@ matches exactly, which is `tsc`'s own rule: it refuses
 same function written into a `Function`.
 
 What makes it sound is that the value is **adapted rather than
-reinterpreted**. A slot of this type holds one closure with one entry, taking
-the arguments packed into an array and answering a tagged word. A body
-compiled for `(a: number, b: number) => number` takes two doubles and answers
-one, so handing its closure through unchanged would read the array pointer as
-a double and the first multiply would be arithmetic on an address.
-`Builder::convert` wraps it instead: `any_fn_adapter` writes one thunk per
-signature, reading each argument back out of the packed array into the shape
-the body was compiled for and boxing what it answers. A value whose parameters
-are already that shape is handed through, which is every callback written
-against the type.
+reinterpreted**, and that turned out to be the general rule rather than this
+type's own. A slot of this type holds one closure with one entry, taking the
+arguments packed into an array and answering a tagged word. A body compiled
+for `(a: number, b: number) => number` takes two doubles and answers one, so
+handing its closure through unchanged would read the array pointer as a double
+and the first multiply would be arithmetic on an address.
+
+### An adapter is what a function value crosses a signature on
+
+`Builder::convert` wraps it instead. `fn_adapter` writes one thunk per pair of
+signatures, with the destination's ABI, converting each argument into the shape
+the body was compiled for and converting what comes back. The same rule closes
+three assignments the checker had always taken and the builder had always got
+wrong. `const f: () => unknown = n` on an `n(): number` answered `null` for
+the 42 the body returned. An overload set widened `(number) => string` and
+`(string) => string` into one entry over a cell, while each body was compiled
+for a raw word. And a callback written against `unknown` in a `(x: number)`
+position read the double as a pointer.
+
+The trigger is the ABI and not the type, which is what keeps a function the
+same function. `ty::fn_abi_same` asks whether the two are one entry: the arity
+and the rest have to agree, and every parameter and the return have to be the
+same word, where two cells numbering their members differently are not one
+word and a `number` and an `unknown` are not one width. Three things are
+deliberately *not* a difference. A body may declare fewer parameters than the
+slot passes, the extra ones staying in registers nobody reads, which is what a
+JavaScript callback does and what `t.addEventListener("z", () => ...)` is. A
+slot that reads nothing takes a body that answers something, which is every
+callback written as an expression. And a parameter list differing in name
+alone is the same word in the same place. Each of those wrapped a value in the
+first draft, and each cost it the identity `removeEventListener` and
+`unwatchFile` compare: a second closure over the first is not the first.
 
 Two things the adapter cannot do node's way, both loud rather than silent. An
 argument whose tag disagrees with the parameter's type stops the program, on

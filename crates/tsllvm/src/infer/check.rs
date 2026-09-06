@@ -969,14 +969,27 @@ impl<'a> Infer<'a> {
                 // `new Promise<void>((done) => setTimeout(done, 5))` is the
                 // call that showed it: `done` takes an optional value and the
                 // position wants a `() => void`.
-                a.min_args <= b.params.len()
+                // A rest has no upper arity, so a callback of any width fits
+                // one: `(a, b) => ...` in a `(...args: T[]) => R` slot is a
+                // call node makes and `fn_adapter` is what reads the two
+                // arguments back out of the packed array.
+                (b.rest || a.min_args <= b.params.len())
                     // Either way round, which is what TypeScript does for a
                     // member declared as a method: `cleanup?(ctx: C<T>)` and
                     // `cleanup?(ctx: C<U>)` are one type there, and the
                     // contravariant reading would refuse every generic
                     // interface passed at another instantiation.
-                    && a.params.iter().zip(&b.params).all(|(x, y)| {
-                        self.compatible(x, y) || self.compatible(y, x)
+                    && a.params.iter().enumerate().all(|(i, x)| {
+                        // Past what the position declares is a parameter the
+                        // call never fills, which JavaScript leaves
+                        // `undefined` and TypeScript does not check.
+                        // `new Promise<void>((res) => setTimeout(res, 10))`
+                        // is the shape: `res` takes an optional value and
+                        // `setTimeout`'s callback declares none.
+                        match crate::infer::closure::hint_param(b, i) {
+                            Some(y) => self.compatible(x, &y) || self.compatible(&y, x),
+                            None => true,
+                        }
                     })
                     // A position asking for a `boolean` is asking whether what
                     // it gets is true, which every value answers.

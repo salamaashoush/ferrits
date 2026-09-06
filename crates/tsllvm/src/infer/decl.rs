@@ -5297,6 +5297,41 @@ impl<'a> Infer<'a> {
                         None => Ty::Str,
                     };
                 }
+                // `A & B` over function types is an overload set: a value of
+                // it may be called either way, which is what an interface of
+                // two call signatures already is here, so it is built the
+                // same way and recorded in the same place. Where every part
+                // is one type there is no set to record and that type is the
+                // answer, which is what two type parameters under one
+                // constraint erase to: `dual`'s `DataLast & DataFirst` are
+                // both `(...args: Array<any>) => any`.
+                if parts.iter().all(|p| matches!(p.inner(), Ty::Fn(_))) {
+                    let mut sigs: Vec<crate::ty::FnTy> = parts
+                        .iter()
+                        .filter_map(|p| match p.inner() {
+                            Ty::Fn(f) => Some((**f).clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if sigs.windows(2).all(|w| w[0] == w[1]) {
+                        return Ty::Fn(Box::new(sigs.remove(0)));
+                    }
+                    return match self.widest_signature(sigs) {
+                        Some(w) => Ty::Fn(Box::new(w)),
+                        // A rest among them has no single arity to widen to,
+                        // which is the same reason a members list of them
+                        // stays refused.
+                        None => {
+                            self.err(
+                                i.span,
+                                "`&` over these function types has no one entry a closure \
+                                 can hold; a rest parameter among them has no arity to \
+                                 widen to",
+                            );
+                            Ty::Error
+                        }
+                    };
+                }
                 // One part that is not a layout, beside layouts that hold no
                 // fields, is that part. `ContextVariableMap & Record<string,
                 // unknown>` is the shape, where the interface is empty and

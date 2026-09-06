@@ -1869,6 +1869,61 @@ impl std::fmt::Display for Ty {
     }
 }
 
+/// Whether two types are the same word to a closure's ABI.
+///
+/// Every closure holds one entry, so a value written into a slot of another
+/// signature is called through the shape that slot declares. Where the two
+/// types are the same word that costs nothing and the value goes in as it is,
+/// which is what keeps a listener the same function it was: `removeEventListener`
+/// compares identity, and wrapping the value would hand back a second closure
+/// over the first.
+///
+/// Two things make them differ. The LLVM type, a `number` being a double where
+/// an `unknown` is a pointer. And whether the pointer is tagged, a cell
+/// carrying its member in the low bits reading as an object of that member's
+/// type otherwise, which is the same width and not the same value.
+pub fn abi_same(a: &Ty, b: &Ty) -> bool {
+    let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
+    if tagged(a) || tagged(b) {
+        // Two cells number their members differently, so the same pointer
+        // reads as a different member in each: that is what `SumRetag`
+        // exists for and it is not something a body can be handed instead of.
+        return a == b;
+    }
+    a.ll_ret() == b.ll_ret()
+}
+
+/// Whether two function types are the same entry, so a value of one may be
+/// held as the other without an adapter.
+///
+/// The arity and the rest have to agree, a call site passing what the slot
+/// declares, and every parameter and the return have to be the same word.
+pub fn fn_abi_same(a: &FnTy, b: &FnTy) -> bool {
+    // A body may declare fewer parameters than the slot passes and the extra
+    // ones are simply ignored, which is what a JavaScript callback does and
+    // what the calling convention already gives: `t.addEventListener("z", f)`
+    // on an `f` written `() => void` is the ordinary way to write one. More
+    // than the slot passes is a body reading a register nobody wrote.
+    //
+    // Not where either packs a rest. There the array sits at a position both
+    // sides have to agree about, and a value one short of it takes an element
+    // where the whole array was meant.
+    let widths = if a.rest || b.rest {
+        a.params.len() == b.params.len()
+    } else {
+        a.params.len() <= b.params.len()
+    };
+    a.rest == b.rest
+        && widths
+        && a.params.iter().zip(&b.params).all(|(x, y)| abi_same(x, y))
+        // A slot that reads nothing takes a body that answers something: the
+        // value is left in the register and the caller never looks. That is
+        // most callbacks written as an expression, `(c) => heard.push(c.size)`
+        // in a `(curr, prev) => void` position being one, and wrapping it
+        // would cost `unwatchFile` the identity it compares.
+        && (matches!(b.ret, Ty::Void | Ty::Never) || abi_same(&a.ret, &b.ret))
+}
+
 /// A builtin object type: a counted runtime pointer carrying no type of its
 /// own, so one value is the whole of the variant.
 ///

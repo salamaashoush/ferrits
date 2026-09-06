@@ -472,19 +472,20 @@ impl<'a> Builder<'a> {
         // between two function types whose parameters need not agree. What
         // goes in the slot is an adapter over the value rather than the value,
         // because the two ABIs differ: see `any_fn_adapter`.
+        // A function value into a slot whose entry is a different shape. The
+        // two are one type to the checker and two ABIs here, so what goes in
+        // the slot is an adapter over the value: see `fn_adapter`.
+        //
+        // Only where the ABI actually differs. A parameter list that differs
+        // in name alone is the same word in the same place, and wrapping it
+        // would cost the value its identity: `removeEventListener` compares
+        // the function it is given with the one `add` was, and a second
+        // adapter over one listener is not the first.
         if let (Ty::Fn(src), Ty::Fn(dst)) = (&ty, want)
-            && dst.any
-            && !src.any
-            // A value whose parameters are already the shape a `Function`
-            // slot holds needs no adapter: the entry takes the packed array
-            // and answers a tagged word, which is what it was compiled for.
-            // Only the return may differ, and a function answering something
-            // narrower than the position asked for is the ordinary covariance
-            // the rule above it takes.
-            && !(src.params == dst.params && src.rest == dst.rest)
+            && !crate::ty::fn_abi_same(src, dst)
         {
-            let src = (**src).clone();
-            return self.any_fn_adapter(rv, src, want, wr);
+            let (src, dst) = ((**src).clone(), (**dst).clone());
+            return self.fn_adapter(rv, src, dst, want, wr);
         }
         // A tagged type inside an option is still tagged. The `Opt` arms below
         // hand a pointer straight through when the payload is one, and a cell

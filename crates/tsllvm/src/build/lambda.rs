@@ -895,31 +895,41 @@ impl<'a> Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    /// A typed function stored where a `Function` is wanted.
+    /// A function value written into a slot whose signature is a different
+    /// shape.
     ///
-    /// `Function` is every function, so what a slot of that type holds has one
-    /// shape: the arguments packed into an array and a tagged word out. A body
-    /// compiled for `(a: number, b: number) => number` takes two doubles and
-    /// answers one, so handing its closure through unchanged would read the
-    /// array pointer as a double and the first `n * 2` would be arithmetic on
-    /// an address. What goes in the slot instead is an adapter over it, which
-    /// reads the packed arguments back into the shape the body was compiled
-    /// for and boxes what it answers.
+    /// The two are one type to the checker: a parameter list matches either
+    /// way round, `Function` is every function, and a return may be narrower
+    /// than the position asked for. None of that is true of the ABI. A body
+    /// compiled for `(a: number) => number` takes a double and answers one,
+    /// and a slot declared `(a: unknown) => unknown` passes and reads a
+    /// tagged word, so handing the closure through unchanged reads a pointer
+    /// as a double and answers a pointer for a number. `const f: () => unknown
+    /// = n` on an `n(): number` answered `null` for the 42 the body returned.
     ///
-    /// An argument the call did not pass is `undefined`, which is what
-    /// JavaScript gives a parameter nothing filled. One whose tag disagrees
-    /// with the parameter's type stops the program, on the same terms an
-    /// `x as T` on an `unknown` does: `tsc` checks neither, and reading a
-    /// string as a double here is a wrong load rather than a wrong answer.
-    pub(in crate::build) fn any_fn_adapter(
+    /// So what goes in the slot is an adapter over the value: a thunk with the
+    /// destination's ABI that converts each argument into the shape the body
+    /// was compiled for, calls it, and converts what comes back. One per
+    /// (source, destination) pair, because that pair is the whole of what it
+    /// does.
+    ///
+    /// A destination with a rest parameter is the packed-array entry
+    /// `Function` holds, and an argument past the fixed ones is read out of
+    /// that array. An argument the call did not pass is `undefined`, which is
+    /// what JavaScript gives a parameter nothing filled; one whose type has no
+    /// `undefined` in it stops the program, on the same terms an `x as T` on
+    /// an `unknown` does.
+    pub(in crate::build) fn fn_adapter(
         &mut self,
         rv: RValue,
         src: crate::ty::FnTy,
+        dst: crate::ty::FnTy,
         want: &Ty,
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
         let inner = self.materialise(rv, Ty::Fn(Box::new(src.clone())), Repr::F64);
-        let (func, env_shape) = match self.any_fn_thunks.get(&src) {
+        let key = (src.clone(), dst.clone());
+        let (func, env_shape) = match self.fn_adapters.get(&key) {
             Some(p) => p.clone(),
             None => {
                 let env_shape = self.envs.len() as u32;
@@ -928,28 +938,52 @@ impl<'a> Builder<'a> {
                     ty: Ty::Fn(Box::new(src.clone())),
                     cell: false,
                 }]);
-                let func = format!("ts.anyfn.{}", self.any_fn_thunks.len());
-                self.any_fn_thunks.insert(src.clone(), (func.clone(), env_shape));
+                let func = format!("ts.fnadapt.{}", self.fn_adapters.len());
+                // Recorded before the body is built, so a signature that
+                // names itself asks for the adapter that is being written
+                // rather than for a second one without end.
+                self.fn_adapters.insert(key, (func.clone(), env_shape));
                 let saved = self.swap_out();
-                let built = self.any_fn_body(&func, &src, env_shape);
+                let built = self.fn_adapter_body(&func, &src, &dst, env_shape);
                 self.swap_in(saved);
                 self.extra.push(built);
                 (func, env_shape)
             }
         };
-        (
-            RValue::Closure { func, env: vec![inner], env_shape },
-            want.clone(),
-            wr,
-        )
+        (RValue::Closure { func, env: vec![inner], env_shape }, want.clone(), wr)
+    }
+
+    /// One value read across the boundary the adapter is.
+    ///
+    /// A narrowing out of a tagged word is checked, nothing having proved
+    /// which member is in the cell: the destination said `unknown` and the
+    /// body was compiled for a `number`, and reading the cell as one without
+    /// the test is the wrong load `ts_unknown_cast` exists to stop. Anything
+    /// else is `convert`'s, including the widening the other direction.
+    fn adapt_one(&mut self, rv: RValue, from: Ty, to: &Ty, wr: Repr) -> (RValue, Ty, Repr) {
+        let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
+        if tagged(&from)
+            && !tagged(to)
+            && crate::ty::boxable(to.inner())
+            && let Ok((rv, ty, r)) =
+                self.checked_narrow(rv.clone(), from.clone(), Repr::F64, to)
+        {
+            return self.convert(rv, ty, r, to, wr);
+        }
+        self.convert(rv, from, Repr::F64, to, wr)
     }
 
     /// The adapter's own body: the closure out of the environment, one
-    /// argument read out of the packed array per parameter the callee
-    /// declared, the call, and the result boxed.
-    fn any_fn_body(&mut self, func: &str, src: &crate::ty::FnTy, env_shape: u32) -> Body {
-        let packed = Ty::Array(Box::new(Ty::Unknown));
-        self.body = Body::new(func.to_string(), (Ty::Unknown, Repr::F64));
+    /// argument per parameter the callee declared, the call, and the result
+    /// converted to what the slot answers.
+    fn fn_adapter_body(
+        &mut self,
+        func: &str,
+        src: &crate::ty::FnTy,
+        dst: &crate::ty::FnTy,
+        env_shape: u32,
+    ) -> Body {
+        self.body = Body::new(func.to_string(), (dst.ret.clone(), Repr::F64));
         self.body.env_shape = Some(env_shape);
         self.vars.clear();
         self.loops.clear();
@@ -958,8 +992,12 @@ impl<'a> Builder<'a> {
         self.unwind_entry.clear();
         let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
         self.body.params.push(env);
-        let args = self.body.new_local(packed.clone(), Repr::F64, Some("args".into()));
-        self.body.params.push(args);
+        let mut taken = Vec::new();
+        for (i, t) in dst.params.iter().enumerate() {
+            let l = self.body.new_local(t.clone(), Repr::F64, Some(format!("p{i}")));
+            self.body.params.push(l);
+            taken.push(l);
+        }
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
@@ -969,27 +1007,48 @@ impl<'a> Builder<'a> {
             Ty::Fn(Box::new(src.clone())),
             Repr::F64,
         );
-        let len = self.into_temp(
-            RValue::Len(Operand::Copy(Place::Local(args))),
-            Ty::Num,
-            Repr::Int,
-        );
+        // What the destination passes positionally, and where its packed
+        // array starts if it has one.
+        let dst_fixed = dst.params.len() - usize::from(dst.rest);
+        let packed = dst.rest.then(|| taken[dst_fixed]);
+        let len = packed.map(|p| {
+            self.into_temp(RValue::Len(Operand::Copy(Place::Local(p))), Ty::Num, Repr::Int)
+        });
+        let src_fixed = src.params.len() - usize::from(src.rest);
         let mut given = Vec::new();
-        let fixed = if src.rest { src.params.len() - 1 } else { src.params.len() };
-        for (i, want) in src.params.iter().enumerate().take(fixed) {
-            // The closure ABI holds every parameter as a double, which is
-            // what `fn_thunk` converts a body's own representation from.
-            let wr = Repr::F64;
-            // A local rather than the read itself, because the two sides of
-            // the bounds test are two blocks and the value has to outlive
-            // both.
-            let slot = self.body.new_local(want.clone(), wr, Some(format!("a{i}")));
+        for (i, want) in src.params.iter().enumerate().take(src_fixed) {
+            if i < dst_fixed {
+                let from = dst.params[i].clone();
+                let (rv, _, _) = self.adapt_one(
+                    RValue::Use(Operand::Copy(Place::Local(taken[i]))),
+                    from,
+                    want,
+                    Repr::F64,
+                );
+                given.push(self.into_temp(rv, want.clone(), Repr::F64));
+                continue;
+            }
+            let (Some(p), Some(len)) = (packed, len.clone()) else {
+                // The slot passes fewer arguments than the body takes and has
+                // no rest to make up the difference, which the checker's
+                // `min_args <= params.len()` rule lets through only where the
+                // parameter is optional.
+                let zero = zero_of(want, Repr::F64);
+                if !want.nullish().is_some_and(|n| n.undef) {
+                    let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                }
+                given.push(zero);
+                continue;
+            };
+            let at = (i - dst_fixed) as i64;
+            let elem = match dst.params[dst_fixed].clone() {
+                Ty::Array(e) => *e,
+                other => other,
+            };
+            let slot = self.body.new_local(want.clone(), Repr::F64, Some(format!("a{i}")));
             let have = self.into_temp(
-                RValue::Binary(
-                    BinOp::Lt,
-                    len.clone(),
-                    Operand::Const(Const::Int(i as i64 + 1)),
-                ),
+                RValue::Binary(BinOp::Lt, len, Operand::Const(Const::Int(at + 1))),
                 Ty::Bool,
                 Repr::Int,
             );
@@ -1002,55 +1061,52 @@ impl<'a> Builder<'a> {
             // for what JavaScript would hand it, so the call stops naming
             // that rather than reading a null pointer as a string.
             self.start(short);
-            let absent = want.nullish().is_some_and(|n| n.undef);
-            if !absent {
+            if !want.nullish().is_some_and(|n| n.undef) {
                 let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(refuse));
             }
-            self.emit(StmtKind::Assign(
-                Place::Local(slot),
-                RValue::Use(zero_of(want, wr)),
-            ));
+            self.emit(StmtKind::Assign(Place::Local(slot), RValue::Use(zero_of(want, Repr::F64))));
             self.terminate(Term::Goto(join));
             self.start(present);
-            let raw = self.into_temp(
-                RValue::Load(Place::Index {
-                    base: args,
-                    index: Box::new(Operand::Const(Const::Int(i as i64))),
-                }),
-                Ty::Unknown,
-                Repr::F64,
-            );
-            let (rv, ty, r) = match self.checked_narrow(
-                RValue::Use(raw.clone()),
-                Ty::Unknown,
-                Repr::F64,
-                want,
-            ) {
-                Ok(t) => t,
-                Err(_) => (RValue::Use(raw), Ty::Unknown, Repr::F64),
-            };
-            let (rv, _, _) = self.convert(rv, ty, r, want, wr);
+            let raw = RValue::Load(Place::Index {
+                base: p,
+                index: Box::new(Operand::Const(Const::Int(at))),
+            });
+            let (rv, _, _) = self.adapt_one(raw, elem, want, Repr::F64);
             self.emit(StmtKind::Assign(Place::Local(slot), rv));
             self.terminate(Term::Goto(join));
             self.start(join);
             given.push(Operand::Copy(Place::Local(slot)));
         }
         // A rest parameter is the packed array itself rather than something
-        // read out of it. Where its element type is not `unknown` the
-        // conversion is `convert`'s to make or to refuse; there is no second
-        // rule here.
+        // read out of it, and the destination's own rest is what fills it.
+        // Where the two element types differ the conversion is `convert`'s to
+        // make or to refuse; there is no second rule here.
         if src.rest
             && let Some(want) = src.params.last()
         {
-            let (rv, t, r) = self.convert(
-                RValue::Use(Operand::Copy(Place::Local(args))),
-                packed,
-                Repr::F64,
-                want,
-                Repr::F64,
-            );
-            given.push(self.into_temp(rv, t, r));
+            match packed {
+                Some(p) => {
+                    let from = dst.params[dst_fixed].clone();
+                    let (rv, t, r) = self.convert(
+                        RValue::Use(Operand::Copy(Place::Local(p))),
+                        from,
+                        Repr::F64,
+                        want,
+                        Repr::F64,
+                    );
+                    given.push(self.into_temp(rv, t, r));
+                }
+                None => {
+                    let (g, w) = (self.a.show(&Ty::Fn(Box::new(src.clone()))), self.a.show(&Ty::Fn(Box::new(dst.clone()))));
+                    self.refuse(format!(
+                        "a `{g}` cannot be held as a `{w}`: the first packs its arguments \
+                         into a rest and the second passes them positionally, so there is \
+                         no array for the body to read"
+                    ));
+                    given.push(zero_of(want, Repr::F64));
+                }
+            }
         }
         // No count goes on the end, for the reason `FnSig::as_value` gives:
         // a closure's ABI has none, so a body reached through one applies its
@@ -1062,21 +1118,25 @@ impl<'a> Builder<'a> {
             ret.clone(),
             Repr::F64,
         );
+        if dst.ret == Ty::Void || dst.ret == Ty::Never {
+            self.into_temp(rv, Ty::Void, Repr::Int);
+            self.terminate(Term::Return(None));
+            return std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        }
         if ret == Ty::Void || ret == Ty::Never {
             self.into_temp(rv, Ty::Void, Repr::Int);
             let out = self.into_temp(
-                RValue::Use(zero_of(&Ty::Unknown, Repr::F64)),
-                Ty::Unknown,
+                RValue::Use(zero_of(&dst.ret, Repr::F64)),
+                dst.ret.clone(),
                 Repr::F64,
             );
             self.terminate(Term::Return(Some(out)));
-        } else {
-            let v = self.into_temp(rv, ret.clone(), Repr::F64);
-            let (conv, _, _) =
-                self.convert(RValue::Use(v), ret, Repr::F64, &Ty::Unknown, Repr::F64);
-            let out = self.into_temp(conv, Ty::Unknown, Repr::F64);
-            self.terminate(Term::Return(Some(out)));
+            return std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         }
+        let v = self.into_temp(rv, ret.clone(), Repr::F64);
+        let (conv, _, _) = self.adapt_one(RValue::Use(v), ret, &dst.ret, Repr::F64);
+        let out = self.into_temp(conv, dst.ret.clone(), Repr::F64);
+        self.terminate(Term::Return(Some(out)));
         std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)))
     }
 }

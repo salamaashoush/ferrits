@@ -124,17 +124,17 @@ the answer.
 - The check behind `x!` is where the assertion is written; node returns
   `undefined` from the read and throws off the next use.
   `tests/divergent/null_assertion_unused.ts`.
-- A call through a `Function` is checked against the function behind it.
-  `Function` is every function, so the value is adapted into the packed-array
-  entry a slot of that type holds, and two things node does on its way into
-  the body have no representation here. An argument whose tag disagrees with
+- A call through a function value whose entry is a different shape is checked
+  against the function behind it. The value is adapted into the entry the slot
+  declares, and two things node does on its way into the body have no
+  representation here. An argument whose tag disagrees with
   the parameter's type stops through `ts_unknown_cast`, node passing it and
   letting the body coerce. And an argument left off a parameter whose type has
   no `undefined` in it stops through `ts_fn_missing_arg`, node passing
   `undefined`. A parameter whose type admits `undefined` takes its absent form
   and diverges from nothing. Both are the `x as T` rule one level out: reading
   a string as a double is a wrong load rather than a wrong answer.
-  `tests/conformance/function_type.ts` is the half that agrees.
+  `tests/conformance/fn_adapter.ts` is the half that agrees.
 - A `unique symbol` is a reserved string spelling rather than a symbol, so
   reading its name as a value answers that spelling and `typeof` it answers
   `"string"`. It has no reachable witness: such a name is either `declare`d,
