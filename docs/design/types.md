@@ -599,7 +599,7 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 8,058 now.
+26,833 sites when this branch began and reads 8,107 now.
 
 **A conditional's pattern is matched and never resolved**, and `has_infer` is
 what decides which of the two happens. It has to be complete over the shapes an
