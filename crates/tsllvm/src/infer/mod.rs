@@ -1039,6 +1039,14 @@ pub struct Analysis {
     /// type arguments picked, and inference is where that is worked out, so
     /// this is where the answer is written down rather than worked out twice.
     pub call_target: HashMap<(u32, NodeId), String>,
+    /// The body a generic name read as a *value* stands for.
+    ///
+    /// A slot holds one closure with one entry, so what goes in it is the
+    /// instantiation at the widest each parameter admits, which is the same
+    /// erasure a generic signature written as a type already gets. Recorded
+    /// here for the reason `call_target` is: the builder reaches the body the
+    /// checker picked rather than working the answer out a second time.
+    pub fn_value: HashMap<(u32, NodeId), String>,
     /// Every `.wasm` module the program imports, in the order the loader
     /// reached them, which is the order their instantiation runs in.
     pub wasm: Vec<crate::wasm::Instance>,

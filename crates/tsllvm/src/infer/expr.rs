@@ -548,7 +548,17 @@ impl<'a> Infer<'a> {
                                 f.params.clone(),
                                 f.ret.clone(),
                             ))),
-                            None => Ty::Num,
+                            // A generic one, whose value is the body compiled
+                            // at the widest each of its parameters admits.
+                            None => {
+                                let file = self.file as usize;
+                                match self.generic_fns[file].get(id.name.as_str()).cloned() {
+                                    Some(g) => self
+                                        .generic_as_value(&g, id.node_id())
+                                        .unwrap_or(Ty::Num),
+                                    None => Ty::Num,
+                                }
+                            }
                         },
                     }
                 }
@@ -2609,7 +2619,7 @@ impl<'a> Infer<'a> {
             return t;
         }
         if let Some(dep) = self.module_of(&m.object) {
-            return self.module_member_ty(dep, &prop, m.span);
+            return self.module_member_ty(dep, &prop, m.span, m.node_id());
         }
         // A namespace inside a module: `os.constants.signals.SIGINT` is a
         // property of the surface the first three names reach, and the table
@@ -2619,7 +2629,7 @@ impl<'a> Infer<'a> {
                 self.err(m.span, format!("`{ns}.{prop}` is a namespace rather than a value"));
                 return Ty::Num;
             }
-            return self.module_member_ty(Dep::Builtin(ns), &prop, m.span);
+            return self.module_member_ty(Dep::Builtin(ns), &prop, m.span, m.node_id());
         }
         if let Some(e) = self.enum_value(&m.object) {
             let info = self.a.enums[&e].clone();

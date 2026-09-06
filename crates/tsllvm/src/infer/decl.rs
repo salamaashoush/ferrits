@@ -692,7 +692,13 @@ impl<'a> Infer<'a> {
     /// The type of `ns.prop` where `ns` names a whole module. A node builtin
     /// answers from its table; a source file answers from its export list, so
     /// reaching through a namespace costs no more than importing by name.
-    pub(super) fn module_member_ty(&mut self, dep: Dep, prop: &str, span: Span) -> Ty {
+    pub(super) fn module_member_ty(
+        &mut self,
+        dep: Dep,
+        prop: &str,
+        span: Span,
+        node: NodeId,
+    ) -> Ty {
         match dep {
             Dep::Builtin(m) => match crate::infer::port_property(&self.a, self.file, m, prop)
                 .or_else(|| crate::api::property(m, prop))
@@ -704,9 +710,7 @@ impl<'a> Infer<'a> {
                 }
             },
             Dep::Wasm(w) => self.wasm_member_ty(w, prop, span),
-            Dep::Napi(_, dts) => {
-                self.module_member_ty(Dep::File(dts), prop, span)
-            }
+            Dep::Napi(_, dts) => self.module_member_ty(Dep::File(dts), prop, span, node),
             Dep::File(f) => {
                 self.reached(f, prop, span);
                 let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
@@ -716,6 +720,16 @@ impl<'a> Infer<'a> {
                 if let Some(k) = &e.func {
                     let sig = self.a.fns[k].clone();
                     return Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params, sig.ret)));
+                }
+                // A generic one, which has no key in the export list: its
+                // value is the body compiled at the widest each of its
+                // parameters admits, the same erasure the annotation beside it
+                // already gets. `export const fromOption: <A>(self:
+                // Option<A>) => Array<A> = Option.toArray` is the shape.
+                if let Some(g) = e.generic_fn.clone()
+                    && let Some(t) = self.generic_as_value(&g, node)
+                {
+                    return t;
                 }
                 self.err(span, format!("`{prop}` has to be imported by name to be used here"));
                 Ty::Error
@@ -1833,7 +1847,7 @@ impl<'a> Infer<'a> {
     /// The first round is quiet: a forward name is the `unknown` it was seeded
     /// with there, and a constraint written over one would report about a type
     /// the second round resolves. The second round says what it cannot.
-    fn bind_own_params(
+    pub(super) fn bind_own_params(
         &mut self,
         params: &[crate::infer::TypeParam<'a>],
         seed: HashMap<String, Ty>,

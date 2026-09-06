@@ -1492,6 +1492,14 @@ impl<'a> Builder<'a> {
                 let name = self.fn_key(id.name.as_str()).cloned().unwrap_or_default();
                 return Ok(self.fn_as_value(&name, &sig));
             }
+            // A generic one, whose value is the instantiation at the widest
+            // each of its parameters admits. Which body that is, is what
+            // checking settled; read here rather than worked out again.
+            if let Some(key) = self.a.fn_value.get(&(self.scope, id.node_id())).cloned()
+                && let Some(sig) = self.a.fns.get(&key).cloned()
+            {
+                return Ok(self.fn_as_value(&key, &sig));
+            }
             // A property imported by name: `import { builtinModules } from
             // "node:module"` binds no value, so the read is the same one
             // `module.builtinModules` would be. The checker already answers it
@@ -1501,7 +1509,7 @@ impl<'a> Builder<'a> {
                 && crate::api::property(&module, &member).is_some()
             {
                 let m = crate::api::resolved(&module).unwrap_or("");
-                return self.module_property(Dep::Builtin(m), &member, id.span);
+                return self.module_property(Dep::Builtin(m), &member, id.span, id.node_id());
             }
             // A named function expression referring to itself. The checker
             // binds the name so the call type-checks; lowering it is a closure

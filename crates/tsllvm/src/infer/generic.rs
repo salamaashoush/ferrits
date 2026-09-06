@@ -969,7 +969,7 @@ impl<'a> Infer<'a> {
 
     /// The body compiled for one set of type arguments, by the name a call to
     /// it emits.
-    fn instantiate_fn(
+    pub(super) fn instantiate_fn(
         &mut self,
         g: &GenericFn<'a>,
         args: HashMap<String, Ty>,
@@ -1082,6 +1082,46 @@ impl<'a> Infer<'a> {
         });
         self.pending_instances.push((g.clone(), args, scope, name.clone()));
         Some(name)
+    }
+
+    /// A generic name read as a value, which is the body compiled at the
+    /// widest each of its parameters admits.
+    ///
+    /// A slot holds one closure with one entry, so there is no instantiation
+    /// to make per use and nothing to read an argument off: the position holds
+    /// the widest the declaration admits, which is the constraint where a
+    /// parameter has one and `unknown` where it has none. That is the sentence
+    /// `declared_signature` already says for a signature written as a type,
+    /// and the two have to agree: `export const fromOption: <A>(self:
+    /// Option<A>) => Array<A> = Option.toArray` is the annotation on one side
+    /// and the value on the other, and Effect writes 201 of them.
+    ///
+    /// The precision it costs is the same precision the erasure costs, and it
+    /// is why a generic name in a value position is not the call it would be
+    /// one character later.
+    pub(super) fn generic_as_value(
+        &mut self,
+        g: &GenericFn<'a>,
+        node: NodeId,
+    ) -> Option<Ty> {
+        let save = self.file;
+        self.file = g.file;
+        let seed: HashMap<String, Ty> =
+            g.params.iter().map(|p| (p.name.clone(), Ty::Unknown)).collect();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let once = self.bind_own_params(&g.params, seed, true);
+        let args = self.bind_own_params(&g.params, once, false);
+        self.quiet = quiet;
+        self.file = save;
+        let key = self.instantiate_fn(g, args, &[], None)?;
+        let sig = self.a.fns.get(&key)?.clone();
+        self.a.fn_value.insert((self.scope, node), key);
+        Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
+            sig.params.clone(),
+            if sig.is_async { Ty::Promise(Box::new(sig.ret.clone())) } else { sig.ret.clone() },
+            sig.min_args,
+            sig.rest,
+        ))))
     }
 
     /// A scope number nothing else is using, for a body whose types cannot

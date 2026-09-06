@@ -302,10 +302,10 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64));
         }
         if let Some(module) = self.module_of(&m.object) {
-            return self.module_property(module, prop, m.span);
+            return self.module_property(module, prop, m.span, m.node_id());
         }
         if let Some(ns) = self.namespace_of(&m.object) {
-            return self.module_property(Dep::Builtin(ns), prop, m.span);
+            return self.module_property(Dep::Builtin(ns), prop, m.span, m.node_id());
         }
         // `d.name` on a record is `d["name"]`: the key is written rather than
         // computed, and nothing else about the lookup differs.
@@ -335,7 +335,7 @@ impl<'a> Builder<'a> {
                 && crate::api::property(&g, prop).is_some()
                 && let Some(surface) = crate::api::surface_name(&g)
             {
-                return self.module_property(Dep::Builtin(surface), prop, m.span);
+                return self.module_property(Dep::Builtin(surface), prop, m.span, m.node_id());
             }
         }
         // Math.PI and friends are constants read as properties, not calls.

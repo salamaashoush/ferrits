@@ -2532,11 +2532,12 @@ impl<'a> Builder<'a> {
         dep: Dep,
         name: &str,
         span: Span,
+        node: NodeId,
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
             Dep::Builtin(m) => m,
             Dep::Napi(_, dts) => {
-                return self.module_property(Dep::File(dts), name, span);
+                return self.module_property(Dep::File(dts), name, span, node);
             }
             // A memory or a global answers through a function of its own,
             // because both change: `memory.grow` replaces the buffer and the
@@ -2577,6 +2578,12 @@ impl<'a> Builder<'a> {
                 if let Some(k) = e.func {
                     let sig = self.a.fns[&k].clone();
                     return Ok(self.fn_as_value(&k, &sig));
+                }
+                // A generic one, under the name its erased instantiation took.
+                if let Some(key) = self.a.fn_value.get(&(self.scope, node)).cloned()
+                    && let Some(sig) = self.a.fns.get(&key).cloned()
+                {
+                    return Ok(self.fn_as_value(&key, &sig));
                 }
                 return err(
                     self.file,
