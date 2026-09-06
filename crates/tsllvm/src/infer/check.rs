@@ -935,7 +935,7 @@ impl<'a> Infer<'a> {
             // A layout of data members is not this: it stays what it is, and
             // an options bag pays nothing.
             (g, Ty::Iface(i)) if !matches!(g, Ty::Undef | Ty::Null | Ty::Never) => {
-                self.satisfies(g, *i)
+                self.same_iface(g, *i) || self.satisfies(g, *i)
             }
             // A layout that begins with another layout is one of them, the
             // way a subclass is its base: the fields it shares are at the
@@ -1015,6 +1015,36 @@ impl<'a> Infer<'a> {
     /// runtime call has a thunk, and one whose lowering is control flow does
     /// not. Asking it here is what makes the refusal one error at the
     /// assignment rather than a later one naming a symbol.
+    /// Two instantiations of one interface, which are two layouts holding the
+    /// same fields in the same order.
+    ///
+    /// `instantiate` reserves a layout per set of arguments rather than
+    /// interning one, so `EffectIterator<A>` and `EffectIterator<B>` are two
+    /// indices carrying one name. The `Shape` arm already reads that pair
+    /// structurally; an interface reached the witness above it instead, and
+    /// `satisfies` wants every member to be a method and answers no at the
+    /// first data field. Every `Effect` carrying an `@@iterator` therefore
+    /// disagreed with every other about it, which is 1,221 of Effect's field
+    /// disagreements and the largest single one.
+    ///
+    /// The same test the layout rule makes, so what it licenses is what a
+    /// slot already licenses: the fields line up by name and each pair shares
+    /// a slot, and the pointer is reused rather than converted.
+    fn same_iface(&self, got: &Ty, i: u32) -> bool {
+        let (Ty::Shape(a) | Ty::Iface(a)) = got.inner() else { return false };
+        let (Some(sa), Some(sb)) =
+            (self.a.shapes.get(*a as usize), self.a.shapes.get(i as usize))
+        else {
+            return false;
+        };
+        sa.fields.len() >= sb.fields.len()
+            && sa
+                .fields
+                .iter()
+                .zip(&sb.fields)
+                .all(|(x, y)| x.name == y.name && self.same_slot(&x.ty, &y.ty))
+    }
+
     fn satisfies(&self, got: &Ty, i: u32) -> bool {
         let Some(sh) = self.a.shapes.get(i as usize) else { return false };
         sh.fields.clone().iter().all(|f| {
@@ -1090,20 +1120,6 @@ impl<'a> Infer<'a> {
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
         if !self.compatible(got, want) {
-            // The two regular expressions both print `RegExp` and only one of
-            // them is a value. A pattern written down compiles to the matcher
-            // emitted for it, which is the whole point of seeing it, and there
-            // is nothing to put in a slot; the object `new RegExp` builds is
-            // what a slot can hold. Without this the message read "expected
-            // `RegExp`, found another `RegExp`".
-            if *got.inner() == Ty::Regex && *want.inner() == Ty::RegExp {
-                self.err(
-                    span,
-                    "a pattern written down is compiled where it is written and has no \
-                     value to store; `new RegExp(...)` builds one that has",
-                );
-                return;
-            }
             let (w, g) = (self.a.show(want).to_string(), self.a.show(got).to_string());
             // Two layouts can render the same and be different: an interface
             // with a type parameter is a layout per instantiation, and both
@@ -1137,6 +1153,16 @@ impl<'a> Infer<'a> {
         let (g, w) = (got.inner(), want.inner());
         if g == w {
             return got.is_opt() == want.is_opt() || (g.is_ptr() && w.is_ptr());
+        }
+        // `never` shares every slot, because nothing is ever in one. The
+        // release a slot performs is on the value it holds, and a field typed
+        // as the bottom holds none that a program produced: `Eff<never>` into
+        // `Eff<A>` is what `Promise<never>` into `Promise<number>` already is
+        // one arm down, where the pair falls through to `counting_ops` and
+        // agrees. Only this direction; a value in a slot declared `never` is
+        // refused by assignability before it reaches here.
+        if *g == Ty::Never {
+            return true;
         }
         match (g, w) {
             // A derived class in a base's slot is released through the vtable,

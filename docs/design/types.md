@@ -632,6 +632,34 @@ and nothing else, and the true arm naming the other three read as "unknown type
 `A`". `EffectUnify` is written exactly that way and it was 7 declaration
 sites.
 
+**Two instantiations of one interface are two layouts**, `instantiate`
+reserving one per set of arguments rather than interning it, and the pair has
+to be read field by field the way two object types already are. An interface
+reached the witness coercion instead, which asks whether a value has the
+*methods* the type names and answers no at the first data field it meets. So
+`EffectIterator<A>` and `EffectIterator<B>` never compared, and every `Effect`
+carrying one disagreed with every other about its `@@iterator`: 235 sites, the
+largest single field disagreement in the library and 1,221 of the field pairs
+behind them.
+
+The test is the layout rule's own, so what it licenses is what a slot already
+licenses: the fields line up by name and each pair shares a slot, and the
+pointer is reused rather than converted. Two instantiations at types that do
+not share a slot stay refused, which is `Holder<string>` into `Holder<number>`.
+
+**`never` shares every slot**, because nothing is ever in one to release. The
+release a slot performs is on the value it holds and a field typed as the
+bottom holds none a program produced, so `Holder<never>` goes wherever the
+position admits. `Promise<never>` into `Promise<number>` was already that, one
+arm down, where the pair falls through to `counting_ops` and agrees; what was
+missing was the shape and the `unknown`, where the blanket arm said no. Only
+that direction: a value in a slot declared `never` is refused by assignability
+before it reaches here.
+
+Neither moved the total. The 235 became 197 about the brand field one level
+further in, which is the shape of this whole count: a root that stops
+reporting is a root whose next question is asked.
+
 **What a call answers is read from the position it sits in**, where the
 arguments left a type parameter unsettled. `Option.none()` takes nothing at
 all, so nothing but the result's own type can say what its parameter is, and
