@@ -599,7 +599,31 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 8,532 now.
+26,833 sites when this branch began and reads 8,256 now.
+
+**A conditional's pattern is matched and never resolved**, and `has_infer` is
+what decides which of the two happens. It has to be complete over the shapes an
+`infer` can stand in rather than over the ones the match knows, because
+answering `false` sends the pattern to `resolve`, and resolving an `infer`
+reports that the `infer` is outside the subset: a message about a position the
+program wrote correctly. Effect read 152 of those and 125 were one declaration,
+`Effectify`, whose pattern is an object type of ten call signatures.
+
+Two shapes are matched now. A union is read member by member in the order it
+was written, the first that matches winning and a member that fails leaving no
+bindings behind, which is what makes `Effect<infer A, infer E, infer R> | infer _`
+answer the first member rather than the wildcard. And `readonly` is looked
+through, a promise about writing having nothing to do with the tuple's
+elements.
+
+A shape with no arm at all is refused by name, which is not what a *position*
+inside a pattern gets. The walk is shallow by design and a position it cannot
+read answers no, so the conditional takes its false arm: that is a no, and a no
+is an answer. A pattern whose own shape it cannot read is not knowing, and the
+false arm for one would be a wrong type where `tsc` has a right one. `tsc`
+matches `Effectify` against an overload set and answers a tuple; this says
+which shape it is instead, once per pattern rather than once per `infer` in it,
+which is 24 sites where 138 were.
 
 **What a call answers is read from the position it sits in**, where the
 arguments left a type parameter unsettled. `Option.none()` takes nothing at
@@ -634,7 +658,7 @@ already taken, a shape being one layout either way, and the union is the one
 that is not. Inference is what keeps that case rare, there being one
 instantiation where there were two.
 
-The first count reads 135, having read 138 when this branch began and 142
+The first count reads 129, having read 138 when this branch began and 142
 after the recovery paths were converted. The four are not new failures. A getter and a field whose type is
 read out of a body are held until the rounds that type one have run, and what
 is still the recovery type after them is refused; a body answering the false

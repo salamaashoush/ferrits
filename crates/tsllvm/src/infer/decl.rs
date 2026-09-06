@@ -2513,6 +2513,23 @@ impl<'a> Infer<'a> {
                 self.resolve(&c.false_type)
             };
         }
+        // A pattern whose own shape the walk has no arm for is refused here
+        // rather than answered. `infer_match` takes the false arm for a
+        // *position* it cannot read, which is the shallowness it documents and
+        // is a no rather than a guess; a shape it cannot read at all is not a
+        // no, it is not knowing, and answering the false arm for one is a
+        // wrong type where `tsc` has a right one. `Effectify` is the case:
+        // `tsc` matches its ten call signatures against an overload set and
+        // this cannot, so saying so is the whole of what may be said.
+        if let Some(shape) = unmatched_pattern(&c.extends_type) {
+            self.err(
+                c.extends_type.span(),
+                format!(
+                    "{shape} is not a pattern this matches yet, and it names an `infer`: what it would bind cannot be read out of the type"
+                ),
+            );
+            return Ty::Error;
+        }
         let check = self.resolve(&c.check_type);
         let mut binds: HashMap<String, Ty> = HashMap::default();
         if !self.infer_match(&c.extends_type, &check, &mut binds) {
@@ -2718,7 +2735,45 @@ impl<'a> Infer<'a> {
                     self.infer_match(w, &g, out)
                 })
             }
+            // `A<infer X> | B`, which is how a pattern says "one of these
+            // shapes". Members are tried in the order they were written and
+            // the first that matches wins, its bindings being the ones the
+            // true arm sees; a member that fails leaves none behind, which is
+            // why each is tried into a map of its own.
+            //
+            // Effect writes `Effect<infer A, infer E, infer R> | infer _`,
+            // where the second member matches anything at all: reading them in
+            // order is what makes the first one the answer.
+            TSType::TSUnionType(u) => {
+                for w in &u.types {
+                    let mut trial = out.clone();
+                    if self.infer_match(w, got, &mut trial) {
+                        *out = trial;
+                        return true;
+                    }
+                }
+                false
+            }
+            // `readonly [infer A, infer B]`, and every other operator that
+            // does not change the shape a pattern is matching against.
+            // `readonly` is a promise about writing and the tuple underneath
+            // is what has the elements.
+            TSType::TSTypeOperatorType(o)
+                if o.operator == TSTypeOperatorOperator::Readonly =>
+            {
+                self.infer_match(&o.type_annotation, got, out)
+            }
             other => {
+                // A pattern this has no arm for is answered no rather than
+                // resolved: resolving one that still holds an `infer` reports
+                // that the `infer` is outside the subset, which is a message
+                // about a position the program wrote correctly. The doc above
+                // says this walk is shallow and that a position it does not
+                // know answers no; resolving instead was the one place it did
+                // not.
+                if has_infer(other) {
+                    return false;
+                }
                 let extends = self.resolve(other);
                 self.extends(got, &extends)
             }
@@ -8097,6 +8152,15 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
 
 /// Whether a conditional's pattern names anything to read out of the type it
 /// is matched against.
+///
+/// It has to be complete over the shapes an `infer` can appear in, and not
+/// merely over the ones `infer_match` can match. Answering `false` sends the
+/// conditional down the plain comparison, which *resolves* the pattern, and
+/// resolving an `infer` reports that it is outside the subset: a message about
+/// a position the program wrote correctly. Answering `true` for a shape
+/// `infer_match` has no arm for costs the false arm instead, which is what the
+/// walk's own rule says it should cost. Effect's `Effectify` is 125 sites of
+/// exactly that, its pattern being a type literal of ten call signatures.
 fn has_infer(t: &TSType<'_>) -> bool {
     match t {
         TSType::TSInferType(_) => true,
@@ -8125,7 +8189,100 @@ fn has_infer(t: &TSType<'_>) -> bool {
         },
         TSType::TSUnionType(u) => u.types.iter().any(has_infer),
         TSType::TSIntersectionType(i) => i.types.iter().any(has_infer),
+        // `readonly [infer A, infer B]`. Without this the whole conditional
+        // read as an ordinary comparison and the pattern was resolved, which
+        // is where the `infer` was reported.
+        TSType::TSTypeOperatorType(o) => has_infer(&o.type_annotation),
+        // A pattern that is an object type: a member's own type, and a call
+        // or construct signature's parameters and result. `Effectify` writes
+        // one call signature per arity and puts an `infer` in every one.
+        TSType::TSTypeLiteral(l) => l.members.iter().any(signature_has_infer),
+        TSType::TSConditionalType(c) => {
+            has_infer(&c.check_type)
+                || has_infer(&c.extends_type)
+                || has_infer(&c.true_type)
+                || has_infer(&c.false_type)
+        }
+        TSType::TSIndexedAccessType(i) => {
+            has_infer(&i.object_type) || has_infer(&i.index_type)
+        }
+        TSType::TSConstructorType(c) => {
+            has_infer(&c.return_type.type_annotation)
+                || c.params
+                    .items
+                    .iter()
+                    .filter_map(|p| p.type_annotation.as_ref())
+                    .any(|a| has_infer(&a.type_annotation))
+        }
+        TSType::TSMappedType(m) => {
+            m.type_annotation.as_ref().is_some_and(has_infer)
+                || has_infer(&m.constraint)
+        }
         _ => false,
+    }
+}
+
+/// The pattern shape `infer_match` has no arm for, where the pattern names an
+/// `infer` that a match would have had to bind.
+///
+/// Only the pattern's own shape. A position *inside* one it does read is the
+/// shallowness `infer_match` documents, and answers no; this is the case where
+/// there is nothing to be shallow about, and the honest answer is that the
+/// pattern is not one this compiler reads.
+fn unmatched_pattern(t: &TSType<'_>) -> Option<&'static str> {
+    match t {
+        TSType::TSParenthesizedType(p) => unmatched_pattern(&p.type_annotation),
+        _ if !has_infer(t) => None,
+        TSType::TSInferType(_)
+        | TSType::TSArrayType(_)
+        | TSType::TSTemplateLiteralType(_)
+        | TSType::TSTupleType(_)
+        | TSType::TSFunctionType(_)
+        | TSType::TSTypeReference(_)
+        | TSType::TSUnionType(_) => None,
+        TSType::TSTypeOperatorType(o) if o.operator == TSTypeOperatorOperator::Readonly => {
+            unmatched_pattern(&o.type_annotation)
+        }
+        TSType::TSTypeLiteral(_) => Some("an object type"),
+        TSType::TSConditionalType(_) => Some("a conditional type"),
+        TSType::TSIndexedAccessType(_) => Some("an indexed access"),
+        TSType::TSConstructorType(_) => Some("a constructor type"),
+        TSType::TSMappedType(_) => Some("a mapped type"),
+        TSType::TSIntersectionType(_) => Some("an intersection"),
+        TSType::TSTypeOperatorType(_) => Some("this type operator"),
+        _ => Some("this type"),
+    }
+}
+
+/// The same question of one member of an object type.
+fn signature_has_infer(m: &TSSignature<'_>) -> bool {
+    let params_and_ret = |ps: &FormalParameters<'_>, ret: Option<&TSTypeAnnotation<'_>>| {
+        ret.is_some_and(|a| has_infer(&a.type_annotation))
+            || ps
+                .items
+                .iter()
+                .filter_map(|p| p.type_annotation.as_ref())
+                .any(|a| has_infer(&a.type_annotation))
+            || ps
+                .rest
+                .as_ref()
+                .and_then(|r| r.type_annotation.as_ref())
+                .is_some_and(|a| has_infer(&a.type_annotation))
+    };
+    match m {
+        TSSignature::TSPropertySignature(p) => {
+            p.type_annotation.as_ref().is_some_and(|a| has_infer(&a.type_annotation))
+        }
+        TSSignature::TSMethodSignature(x) => {
+            params_and_ret(&x.params, x.return_type.as_deref())
+        }
+        TSSignature::TSCallSignatureDeclaration(x) => {
+            params_and_ret(&x.params, x.return_type.as_deref())
+        }
+        TSSignature::TSConstructSignatureDeclaration(x) => {
+            params_and_ret(&x.params, x.return_type.as_deref())
+        }
+        TSSignature::TSIndexSignature(x) => has_infer(&x.type_annotation.type_annotation),
     }
 }
 
