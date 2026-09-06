@@ -599,7 +599,7 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 8,256 now.
+26,833 sites when this branch began and reads 8,280 now.
 
 **A conditional's pattern is matched and never resolved**, and `has_infer` is
 what decides which of the two happens. It has to be complete over the shapes an
@@ -624,6 +624,13 @@ false arm for one would be a wrong type where `tsc` has a right one. `tsc`
 matches `Effectify` against an overload set and answers a tuple; this says
 which shape it is instead, once per pattern rather than once per `infer` in it,
 which is 24 sites where 138 were.
+
+**A name the matching member never reached is `unknown`**, which is what `tsc`
+gives an `infer` that nothing inferred. A union pattern is where that arises:
+`Effect<infer A, infer E, infer R> | infer _` matched by its wildcard binds `_`
+and nothing else, and the true arm naming the other three read as "unknown type
+`A`". `EffectUnify` is written exactly that way and it was 7 declaration
+sites.
 
 **What a call answers is read from the position it sits in**, where the
 arguments left a type parameter unsettled. `Option.none()` takes nothing at
@@ -658,7 +665,7 @@ already taken, a shape being one layout either way, and the union is the one
 that is not. Inference is what keeps that case rare, there being one
 instantiation where there were two.
 
-The first count reads 129, having read 138 when this branch began and 142
+The first count reads 122, having read 138 when this branch began and 142
 after the recovery paths were converted. The four are not new failures. A getter and a field whose type is
 read out of a body are held until the rounds that type one have run, and what
 is still the recovery type after them is refused; a body answering the false

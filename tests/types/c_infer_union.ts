@@ -50,3 +50,16 @@ function ran(f: () => string): Ret<() => string> {
   return f();
 }
 console.log(first([3, 4]), ran(() => "ran"));
+
+// A name the matching member never reached is `unknown`, which is what `tsc`
+// gives an `infer` nothing inferred. The wildcard member below is what matches
+// a `number`, so `A` is bound by nothing and the true arm still has to answer.
+// Reading it as undeclared was 7 of Effect's declaration sites, `EffectUnify`
+// being written exactly this way.
+type HeldOrUnknown<T> = T extends Box<infer A> | infer _ ? A : never;
+
+function widened(x: HeldOrUnknown<number>): string {
+  return typeof x;
+}
+console.log(widened(1 as unknown));
+console.log(heldOr({ v: "y" }));

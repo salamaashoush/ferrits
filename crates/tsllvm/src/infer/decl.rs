@@ -2535,6 +2535,17 @@ impl<'a> Infer<'a> {
         if !self.infer_match(&c.extends_type, &check, &mut binds) {
             return self.resolve(&c.false_type);
         }
+        // A name the matching member never reached is `unknown`, which is what
+        // `tsc` gives an `infer` nothing inferred. A union pattern is where
+        // that happens: `Effect<infer A, infer E, infer R> | infer _` matched
+        // by its wildcard binds `_` and nothing else, and the true arm naming
+        // the other three read as "unknown type `A`" rather than as the
+        // `Effect<unknown, unknown, unknown>` `tsc` answers.
+        let mut names = Vec::new();
+        infer_names(&c.extends_type, &mut names);
+        for n in names {
+            binds.entry(n).or_insert(Ty::Unknown);
+        }
         self.type_params.push(binds);
         let t = self.resolve(&c.true_type);
         self.type_params.pop();
@@ -8219,6 +8230,125 @@ fn has_infer(t: &TSType<'_>) -> bool {
                 || has_infer(&m.constraint)
         }
         _ => false,
+    }
+}
+
+/// Every name a pattern's `infer`s introduce, in the order they are written.
+///
+/// The walk mirrors `has_infer`, which is the same question asked for a
+/// boolean: a shape that can hold an `infer` has to be here or a name under it
+/// is missed and reads as undeclared in the true arm.
+fn infer_names(t: &TSType<'_>, out: &mut Vec<String>) {
+    let sig = |m: &TSSignature<'_>, out: &mut Vec<String>| {
+        let (ps, ret) = match m {
+            TSSignature::TSPropertySignature(p) => {
+                if let Some(a) = p.type_annotation.as_ref() {
+                    infer_names(&a.type_annotation, out);
+                }
+                return;
+            }
+            TSSignature::TSIndexSignature(x) => {
+                infer_names(&x.type_annotation.type_annotation, out);
+                return;
+            }
+            TSSignature::TSMethodSignature(x) => (&x.params, x.return_type.as_deref()),
+            TSSignature::TSCallSignatureDeclaration(x) => {
+                (&x.params, x.return_type.as_deref())
+            }
+            TSSignature::TSConstructSignatureDeclaration(x) => {
+                (&x.params, x.return_type.as_deref())
+            }
+        };
+        for a in ps.items.iter().filter_map(|p| p.type_annotation.as_ref()) {
+            infer_names(&a.type_annotation, out);
+        }
+        if let Some(a) = ps.rest.as_ref().and_then(|r| r.type_annotation.as_ref()) {
+            infer_names(&a.type_annotation, out);
+        }
+        if let Some(a) = ret {
+            infer_names(&a.type_annotation, out);
+        }
+    };
+    match t {
+        TSType::TSInferType(i) => out.push(i.type_parameter.name.name.to_string()),
+        TSType::TSParenthesizedType(p) => infer_names(&p.type_annotation, out),
+        TSType::TSArrayType(a) => infer_names(&a.element_type, out),
+        TSType::TSTypeOperatorType(o) => infer_names(&o.type_annotation, out),
+        TSType::TSTemplateLiteralType(x) => {
+            for m in &x.types {
+                infer_names(m, out);
+            }
+        }
+        TSType::TSTupleType(x) => {
+            for e in &x.element_types {
+                match e {
+                    TSTupleElement::TSRestType(r) => infer_names(&r.type_annotation, out),
+                    TSTupleElement::TSOptionalType(o) => {
+                        infer_names(&o.type_annotation, out);
+                    }
+                    other => {
+                        if let Some(t) = other.as_ts_type() {
+                            infer_names(t, out);
+                        }
+                    }
+                }
+            }
+        }
+        TSType::TSFunctionType(f) => {
+            for a in f.params.items.iter().filter_map(|p| p.type_annotation.as_ref()) {
+                infer_names(&a.type_annotation, out);
+            }
+            if let Some(a) = f.params.rest.as_ref().and_then(|r| r.type_annotation.as_ref())
+            {
+                infer_names(&a.type_annotation, out);
+            }
+            infer_names(&f.return_type.type_annotation, out);
+        }
+        TSType::TSConstructorType(c) => {
+            for a in c.params.items.iter().filter_map(|p| p.type_annotation.as_ref()) {
+                infer_names(&a.type_annotation, out);
+            }
+            infer_names(&c.return_type.type_annotation, out);
+        }
+        TSType::TSTypeReference(r) => {
+            if let Some(a) = &r.type_arguments {
+                for p in &a.params {
+                    infer_names(p, out);
+                }
+            }
+        }
+        TSType::TSUnionType(u) => {
+            for m in &u.types {
+                infer_names(m, out);
+            }
+        }
+        TSType::TSIntersectionType(i) => {
+            for m in &i.types {
+                infer_names(m, out);
+            }
+        }
+        TSType::TSTypeLiteral(l) => {
+            for m in &l.members {
+                sig(m, out);
+            }
+        }
+        TSType::TSConditionalType(c) => {
+            infer_names(&c.check_type, out);
+            infer_names(&c.extends_type, out);
+            infer_names(&c.true_type, out);
+            infer_names(&c.false_type, out);
+        }
+        TSType::TSIndexedAccessType(i) => {
+            infer_names(&i.object_type, out);
+            infer_names(&i.index_type, out);
+        }
+        TSType::TSMappedType(m) => {
+            infer_names(&m.constraint, out);
+            if let Some(a) = m.type_annotation.as_ref() {
+                infer_names(a, out);
+            }
+        }
+        _ => {}
     }
 }
 
