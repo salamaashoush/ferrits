@@ -569,8 +569,15 @@ A field of a class type reaches every subclass of it, an array reaches its
 elements, and a tuple and a union reach their members. There is one node for
 every closure, whose edges are every captured environment there is, because a
 slot of function type says nothing about which lambda is in it. A layout that
-can reach itself, by transitive closure over bit sets, is a **candidate**: its
-release offers it to the buffer. A layout merely reachable from a candidate is
+belongs to a strongly connected component with several nodes, or has a
+self-edge, is a **candidate**: its release offers it to the buffer. Iterative
+Kosaraju traversal computes these components in linear time and storage in the
+nodes and edges. It replaces the quadratic-storage transitive closure, and
+explicit traversal stacks handle long chains without compiler stack recursion.
+The graph tests compare every four-node directed graph against independent
+reachability checks and exercise a 100,000-node chain and cycle.
+
+A layout merely reachable from a candidate is
 **traced** but never buffered: the walk passes through it, and it can never be
 the root of anything. Everything else is untouched, which is nearly every
 layout in nearly every program. A `Particle { x: number; y: number }` can never
@@ -578,6 +585,12 @@ be part of a cycle whatever the program does with it, so its release is exactly
 what it was. Of the two hundred and twenty-one programs in `examples/` and
 `benchmarks/` when the collector landed, four had a layout that can
 (`runtime/cycle.c`).
+
+A release-build probe with 6,000 classes in a ring (`C0.next: C1 | null`,
+and so on back to `C0`) reduced LLVM emission from a median 3.46 seconds to
+1.13 seconds across three alternating before/after runs on this machine.
+All six outputs were byte-identical. This measures that synthetic compiler
+workload, not Effect's end-to-end compile time.
 
 **The traversal is emitted, not discovered.** Each traced layout carries a
 number in its `kind` word, and the emitter writes a `ts.trace.*` beside the

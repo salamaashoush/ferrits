@@ -100,7 +100,9 @@ impl Cyclic {
                     let child = match slot {
                         crate::ty::SumSlot::Desc => Some(CHILD_OBJECT),
                         crate::ty::SumSlot::Ptr => match member.inner() {
-                            Ty::Array(_) | Ty::Dict(_) | Ty::Map(..) | Ty::Set(_) => Some(CHILD_HEAD),
+                            Ty::Array(_) | Ty::Dict(_) | Ty::Map(..) | Ty::Set(_) => {
+                                Some(CHILD_HEAD)
+                            }
                             _ => self.traced_child(member),
                         },
                         _ => None,
@@ -111,12 +113,14 @@ impl Cyclic {
                 }
                 (encoding != CHILD_TAGGED).then_some(encoding)
             }
-            Ty::Class(c) => {
-                self.id.contains_key(&FieldOwner::Class(c.clone())).then_some(CHILD_OBJECT)
-            }
-            Ty::Shape(i) | Ty::Iface(i) => {
-                self.id.contains_key(&FieldOwner::Shape(*i)).then_some(CHILD_OBJECT)
-            }
+            Ty::Class(c) => self
+                .id
+                .contains_key(&FieldOwner::Class(c.clone()))
+                .then_some(CHILD_OBJECT),
+            Ty::Shape(i) | Ty::Iface(i) => self
+                .id
+                .contains_key(&FieldOwner::Shape(*i))
+                .then_some(CHILD_OBJECT),
             Ty::Tuple(_) | Ty::Union(_) => {
                 // Both are a layout behind a pointer, and which one is decided
                 // at run time. Traced when every layout they may be is.
@@ -131,17 +135,19 @@ impl Cyclic {
             // than assume: a closure the runtime made owns no environment and
             // carries no number, and the release is what still has to let go
             // of one of those.
-            Ty::Fn(_) => {
-                self.id.contains_key(&FieldOwner::Closure).then_some(CHILD_OBJECT)
-            }
+            Ty::Fn(_) => self
+                .id
+                .contains_key(&FieldOwner::Closure)
+                .then_some(CHILD_OBJECT),
             // An `EventTarget` holds its registrations and each of those holds
             // a closure, so the walk goes through one exactly as it goes
             // through an array: the value is the runtime's own layout and its
             // count is its first field. There is no node for it, the walk
             // passing through rather than stopping.
-            Ty::EventTarget => {
-                self.id.contains_key(&FieldOwner::Closure).then_some(CHILD_HEAD)
-            }
+            Ty::EventTarget => self
+                .id
+                .contains_key(&FieldOwner::Closure)
+                .then_some(CHILD_HEAD),
             _ => None,
         }
     }
@@ -175,8 +181,13 @@ pub fn analyse(
     described: &[Ty],
     function_properties: bool,
 ) -> Cyclic {
-    let mut g =
-        Graph { a, described, edges: HashMap::default(), nodes: Vec::new(), has_closures: false };
+    let mut g = Graph {
+        a,
+        described,
+        edges: HashMap::default(),
+        nodes: Vec::new(),
+        has_closures: false,
+    };
     g.build(envs, function_properties);
     let candidate = g.self_reaching();
     let tagged = std::iter::once(Ty::Unknown)
@@ -184,7 +195,10 @@ pub fn analyse(
         .filter_map(|ty| a.tagged_slots(&ty).map(|slots| (ty, slots)))
         .collect();
     if candidate.is_empty() {
-        return Cyclic { tagged, ..Cyclic::default() };
+        return Cyclic {
+            tagged,
+            ..Cyclic::default()
+        };
     }
 
     // Everything reachable from a candidate needs an identifier too. The walk
@@ -240,7 +254,14 @@ pub fn analyse(
         .enumerate()
         .map(|(i, u)| (i as u32, u.members.iter().map(|(_, m)| m.clone()).collect()))
         .collect();
-    Cyclic { id, candidate, table, tagged, tuple_of: a.tuple_shape.clone(), union_members }
+    Cyclic {
+        id,
+        candidate,
+        table,
+        tagged,
+        tuple_of: a.tuple_shape.clone(),
+        union_members,
+    }
 }
 
 /// A total order over layouts, so the identifiers are the same on every run.
@@ -283,8 +304,11 @@ impl Graph<'_> {
         // cell is not an edge: the cell is an allocation of its own that the
         // walk cannot name, the same way a map's contents are out of reach.
         for (i, slots) in envs.iter().enumerate() {
-            let tys: Vec<Ty> =
-                slots.iter().filter(|s| !s.cell).map(|s| s.ty.clone()).collect();
+            let tys: Vec<Ty> = slots
+                .iter()
+                .filter(|s| !s.cell)
+                .map(|s| s.ty.clone())
+                .collect();
             let out = self.reach_all(&tys);
             self.node(FieldOwner::Env(i as u32), out);
         }
@@ -300,19 +324,26 @@ impl Graph<'_> {
         // nothing at all.
         if self.has_closures {
             let mut all: Vec<_> = (0..envs.len() as u32).map(FieldOwner::Env).collect();
-            if function_properties { all.extend(self.reach_all(&[Ty::Unknown])); }
+            if function_properties {
+                all.extend(self.reach_all(&[Ty::Unknown]));
+            }
             self.node(FieldOwner::Closure, all);
         }
         let classes: Vec<String> = self.a.class_order.clone();
         for c in &classes {
-            let Some(info) = self.a.classes.get(c) else { continue };
+            let Some(info) = self.a.classes.get(c) else {
+                continue;
+            };
             let tys: Vec<Ty> = info.fields.iter().map(|f| f.ty.clone()).collect();
             let out = self.reach_all(&tys);
             self.node(FieldOwner::Class(c.clone()), out);
         }
         for i in 0..self.a.shapes.len() as u32 {
-            let tys: Vec<Ty> =
-                self.a.shapes[i as usize].fields.iter().map(|f| f.ty.clone()).collect();
+            let tys: Vec<Ty> = self.a.shapes[i as usize]
+                .fields
+                .iter()
+                .map(|f| f.ty.clone())
+                .collect();
             let out = self.reach_all(&tys);
             // A tuple is interned in the same table and released under its own
             // name, so it is its own node over the same fields.
@@ -332,13 +363,7 @@ impl Graph<'_> {
 
     /// The layouts a value of this type may hold, directly or inside a
     /// container it owns.
-    fn reach(
-        &self,
-        t: &Ty,
-        out: &mut Vec<FieldOwner>,
-        seen: &mut HashSet<Ty>,
-        depth: u32,
-    ) {
+    fn reach(&self, t: &Ty, out: &mut Vec<FieldOwner>, seen: &mut HashSet<Ty>, depth: u32) {
         // A type that holds itself, which a linked list is, would walk forever.
         // The layouts it names have already been added by the time it comes
         // back round.
@@ -392,9 +417,7 @@ impl Graph<'_> {
             // the whole program rather than about the type, so the edge goes
             // to the one closure node and its edges are every environment
             // worth walking.
-            Ty::Fn(_) | Ty::EventTarget if self.has_closures => {
-                push(FieldOwner::Closure, out)
-            }
+            Ty::Fn(_) | Ty::EventTarget if self.has_closures => push(FieldOwner::Closure, out),
             Ty::Union(u) => {
                 if let Some(info) = self.a.unions.get(*u as usize) {
                     for (_, owner) in &info.members {
@@ -410,55 +433,144 @@ impl Graph<'_> {
         }
     }
 
-    /// The nodes that can reach themselves.
-    ///
-    /// Tarjan would answer the same thing; this is a reachability closure
-    /// because the graph is small, the answer is wanted per node rather than
-    /// per component, and a self-loop has to count as much as a cycle of two.
+    /// A node reaches itself exactly when its strongly connected component
+    /// contains several nodes or has a self-edge.
     fn self_reaching(&self) -> HashSet<FieldOwner> {
-        let idx: HashMap<&FieldOwner, usize> =
-            self.nodes.iter().enumerate().map(|(i, n)| (n, i)).collect();
-        let n = self.nodes.len();
-        // Row `i` is the set of nodes `i` reaches. Bit sets, because a program
-        // with a few thousand layouts would otherwise be a few million hash
-        // lookups per round.
-        let words = n.div_ceil(64);
-        let mut reach = vec![0u64; n * words];
-        for (i, node) in self.nodes.iter().enumerate() {
-            for e in self.edges.get(node).into_iter().flatten() {
-                if let Some(j) = idx.get(e) {
-                    reach[i * words + j / 64] |= 1u64 << (j % 64);
-                }
-            }
-        }
-        // Transitive closure. Monotone and bounded by the node count, so the
-        // rounds terminate.
-        loop {
-            let mut changed = false;
-            for i in 0..n {
-                for j in 0..n {
-                    if reach[i * words + j / 64] & (1u64 << (j % 64)) == 0 {
-                        continue;
-                    }
-                    for w in 0..words {
-                        let add = reach[j * words + w];
-                        let before = reach[i * words + w];
-                        if before | add != before {
-                            reach[i * words + w] = before | add;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        let index: HashMap<&FieldOwner, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| (node, i))
+            .collect();
+        let edges: Vec<Vec<usize>> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                self.edges
+                    .get(node)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|child| index.get(child).copied())
+                    .collect()
+            })
+            .collect();
+        let cyclic = cyclic_nodes(&edges);
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(i, _)| reach[i * words + i / 64] & (1u64 << (i % 64)) != 0)
+            .filter(|(i, _)| cyclic[*i])
             .map(|(_, node)| node.clone())
             .collect()
+    }
+}
+
+/// Iterative Kosaraju traversal: linear time and storage in nodes and edges.
+/// Explicit stacks also keep long type chains off the compiler's call stack.
+fn cyclic_nodes(edges: &[Vec<usize>]) -> Vec<bool> {
+    let n = edges.len();
+    let mut reverse = vec![Vec::new(); n];
+    for (node, children) in edges.iter().enumerate() {
+        for &child in children {
+            reverse[child].push(node);
+        }
+    }
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut frames = Vec::new();
+    for root in 0..n {
+        if seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        frames.push((root, 0));
+        while let Some(&(node, next)) = frames.last() {
+            if let Some(&child) = edges[node].get(next) {
+                frames.last_mut().expect("a pending traversal frame").1 += 1;
+                if !seen[child] {
+                    seen[child] = true;
+                    frames.push((child, 0));
+                }
+            } else {
+                frames.pop();
+                order.push(node);
+            }
+        }
+    }
+
+    seen.fill(false);
+    let mut cyclic = vec![false; n];
+    let mut pending = Vec::new();
+    let mut component = Vec::new();
+    for root in order.into_iter().rev() {
+        if seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        pending.push(root);
+        component.clear();
+        while let Some(node) = pending.pop() {
+            component.push(node);
+            for &parent in &reverse[node] {
+                if !seen[parent] {
+                    seen[parent] = true;
+                    pending.push(parent);
+                }
+            }
+        }
+        if component.len() > 1 || edges[root].contains(&root) {
+            for &node in &component {
+                cyclic[node] = true;
+            }
+        }
+    }
+    cyclic
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cyclic_nodes;
+
+    // Independent reachability checks cover every directed graph on four
+    // vertices, including self-edges, disconnected components and shared tails.
+    #[test]
+    fn components_match_reachability() {
+        for bits in 0u32..1 << 16 {
+            let edges: Vec<Vec<usize>> = (0..4)
+                .map(|from| {
+                    (0..4)
+                        .filter(|to| bits & (1 << (4 * from + to)) != 0)
+                        .collect()
+                })
+                .collect();
+            let expected: Vec<bool> = (0..4)
+                .map(|start| {
+                    let mut seen = [false; 4];
+                    let mut pending = edges[start].clone();
+                    while let Some(node) = pending.pop() {
+                        if node == start {
+                            return true;
+                        }
+                        if !seen[node] {
+                            seen[node] = true;
+                            pending.extend(&edges[node]);
+                        }
+                    }
+                    false
+                })
+                .collect();
+            assert_eq!(cyclic_nodes(&edges), expected, "graph {bits:016b}");
+        }
+        assert!(cyclic_nodes(&[]).is_empty());
+    }
+
+    #[test]
+    fn long_chains_and_cycles_use_heap_stacks() {
+        let n = 100_000;
+        let mut edges: Vec<Vec<usize>> = (0..n)
+            .map(|i| if i + 1 < n { vec![i + 1] } else { Vec::new() })
+            .collect();
+        assert!(cyclic_nodes(&edges).iter().all(|cyclic| !cyclic));
+        edges[n - 1].push(0);
+        assert!(cyclic_nodes(&edges).iter().all(|cyclic| *cyclic));
     }
 }
