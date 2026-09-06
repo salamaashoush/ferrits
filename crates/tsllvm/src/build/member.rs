@@ -501,7 +501,12 @@ impl<'a> Builder<'a> {
         if prop == "length"
             && matches!(
                 base,
-                Ty::Str | Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::Tuple(_)
+                Ty::Str
+                    | Ty::Array(_)
+                    | Ty::TypedArray(_)
+                    | Ty::MatchResult
+                    | Ty::Arguments
+                    | Ty::Tuple(_)
             )
         {
             // A length is a plain integer whatever the surrounding expression
@@ -512,7 +517,9 @@ impl<'a> Builder<'a> {
                 // A string's length is in UTF-16 code units, which is only the
                 // byte count when it is all ASCII, so the runtime decides.
                 Ty::Str => self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int),
-                Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult => RValue::Len(o),
+                Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::Arguments => {
+                    RValue::Len(o)
+                }
                 // A tuple's arity is fixed by its type.
                 Ty::Tuple(items) => {
                     RValue::Use(Operand::Const(Const::Int(items.len() as i64)))
@@ -943,7 +950,7 @@ impl<'a> Builder<'a> {
         };
         let m_span = span;
         match ot.inner() {
-            Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult => {
+            Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::Arguments => {
                 let (elem_ty, er) = match ot.inner() {
                     // A match result is an array of the groups: the `TsArray`
                     // is its first field, so the load is an array's own. A
@@ -952,6 +959,9 @@ impl<'a> Builder<'a> {
                     // string, so the element type carries that rather than
                     // reading the null back as an empty string.
                     Ty::MatchResult => (Ty::Str.opt(), Repr::F64),
+                    // The `TsArray` behind `arguments`, whose elements are
+                    // the tagged words the call passed.
+                    Ty::Arguments => (Ty::Unknown, Repr::F64),
                     Ty::Array(elem) => {
                         let e = (**elem).clone();
                         let e = if e.is_num() { Ty::Num } else { e };

@@ -2423,6 +2423,16 @@ impl<'a> Infer<'a> {
                     }
                 },
                 Ty::Dict(v) => (**v).clone().opt(),
+                // `T["length"]`, which is how a signature's arity is written
+                // as a type: `dual` takes a
+                // `Parameters<DataFirst>["length"]` and switches on it. A
+                // tuple has one, and it is the literal `tsc` answers.
+                Ty::Tuple(parts) if name == "length" => {
+                    Ty::NumSet(vec![parts.len() as i64])
+                }
+                Ty::Array(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) if name == "length" => {
+                    Ty::Num
+                }
                 other => {
                     me.err(span, format!("`{}` cannot be indexed by a type", me.a.show(other)));
                     Ty::Never
@@ -4375,7 +4385,15 @@ impl<'a> Infer<'a> {
                         return Ty::Num;
                     };
                     return if n == "Parameters" {
-                        Ty::Tuple(f.params.clone())
+                        // A signature that is nothing but a rest has no
+                        // positions to name, so its parameters are the array
+                        // the rest packs and not a tuple holding it.
+                        // `Parameters<(...args: any[]) => any>` is `any[]` to
+                        // `tsc`, and `dual` indexes that by `"length"`.
+                        match (f.rest, f.params.len()) {
+                            (true, 1) => f.params[0].clone(),
+                            _ => Ty::Tuple(f.params.clone()),
+                        }
                     } else {
                         f.ret.clone()
                     };
@@ -4452,6 +4470,12 @@ impl<'a> Infer<'a> {
             // `Function`s in `pipe`'s own implementation need.
             if n == "Function" {
                 return Ty::Fn(Box::new(crate::ty::FnTy::any_fn()));
+            }
+            // `arguments`'s own type, which is a `TsArray` of `unknown` here
+            // and not an `unknown[]`: `tsc` takes neither for the other, so
+            // answering the array would take both programs it refuses.
+            if n == "IArguments" {
+                return Ty::Arguments;
             }
             // `PropertyKey` is `string | number | symbol`, and a symbol has no
             // representation here. What is left is the two, and a number key

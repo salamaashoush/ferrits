@@ -216,6 +216,16 @@ pub enum Ty {
     /// get is an array's methods, because a member this does not name is an
     /// error rather than a guess.
     MatchResult,
+    /// `arguments`, which is the arguments a call actually passed.
+    ///
+    /// A `TsArray` of `unknown` at run time, built from the parameter locals
+    /// and cut to the count the call appended, so `length`, an index and a
+    /// spread are the array's own. A type of its own rather than that array,
+    /// because the two are not interchangeable to `tsc`: an `unknown[]` is
+    /// not an `IArguments` and an `IArguments` is not an `unknown[]`, and
+    /// answering the array would take both programs where `tsc` takes
+    /// neither.
+    Arguments,
     /// A pattern built at run time, which is an object the runtime holds
     /// rather than a matcher the compiler emitted. See `runtime/regexp.c`.
     RegExp,
@@ -1492,6 +1502,7 @@ impl Ty {
             | Ty::Described
             | Ty::Regex
             | Ty::MatchResult
+            | Ty::Arguments
             | Ty::RegExp
             | Ty::Wasi
             | Ty::Readline
@@ -1818,6 +1829,7 @@ impl std::fmt::Display for Ty {
             Ty::TlsServer => f.write_str("tls.Server"),
             Ty::SecureContext => f.write_str("SecureContext"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
+            Ty::Arguments => f.write_str("IArguments"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::BoolLit(v) => write!(f, "{v}"),
             Ty::NumSet(vs) => {
@@ -2205,6 +2217,10 @@ pub static BUILTINS: &[Builtin] = &[
     // The dup is an array's, because the count is at an array's offset; only
     // the release differs, having the subject and the two fields to give back.
     b(Ty::MatchResult, Some("RegExpMatchArray.prototype"), ("ts_array_dup", "ts_match_drop"), "@ts_elem_match"),
+    // The array `arguments` is, under its own name: the same `TsArray` a
+    // `DataView` is held as, so an array of them releases through the array
+    // pair.
+    b(Ty::Arguments, Some("IArguments.prototype"), ("ts_array_dup", "ts_array_drop"), "@ts_elem_array"),
     b(Ty::WasmMemory, Some("WebAssembly.Memory.prototype"), ("ts_wasm_mem_dup", "ts_wasm_mem_drop"), "@ts_elem_wasm_mem"),
     b(Ty::Wasi, Some("WASI.prototype"), ("ts_wasi_dup", "ts_wasi_drop"), "@ts_elem_wasi"),
     b(Ty::Readline, Some("Interface.prototype"), ("ts_readline_dup", "ts_readline_drop"), "@ts_elem_readline"),

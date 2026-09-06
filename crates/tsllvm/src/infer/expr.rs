@@ -2873,6 +2873,11 @@ impl<'a> Infer<'a> {
             // not take part is missing, so an element is optional whatever the
             // index analysis proved.
             Ty::MatchResult => Ty::Str.opt(),
+            // Every argument a call passed is an `unknown`, and one past the
+            // count is `undefined`, which `unknown` already holds. So the
+            // read is not optional over it: there is no second absence to
+            // record and `tsc` answers `any` here for the same reason.
+            Ty::Arguments => Ty::Unknown,
             // Proven in range by the loop-shape analysis, so the read cannot
             // be missing.
             Ty::Array(e) => {
@@ -3060,6 +3065,7 @@ impl<'a> Infer<'a> {
             }
             (Ty::Map(..), "size") | (Ty::Set(_), "size") => Ty::Num,
             (Ty::MatchResult, "length")
+            | (Ty::Arguments, "length")
             | (Ty::Array(_), "length")
             | (Ty::TypedArray(_), "length")
             | (Ty::Str, "length") => {

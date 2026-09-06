@@ -631,6 +631,7 @@ macro_rules! t {
     ($r:expr, TlsServer) => { Ty::TlsServer };
     ($r:expr, SecureContext) => { Ty::SecureContext };
     ($r:expr, MatchResult) => { Ty::MatchResult };
+    ($r:expr, Arguments) => { Ty::Arguments };
     // The Web platform's event objects, which is what `addEventListener` and
     // the `on*` setters hand a listener.
     ($r:expr, Event) => { Ty::Event };

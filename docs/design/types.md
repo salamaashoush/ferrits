@@ -277,6 +277,18 @@ handing the body `undefined` and letting it coerce where a body compiled for
 `undefined` takes its absent form, which is every `b?: T` and every
 `T | undefined`.
 
+### `IArguments` is a type of its own
+
+`arguments` is a `TsArray` of `unknown` here, built from the parameter locals
+and cut to the count the call passed, so `length`, an index and a spread are
+the array's own. `IArguments` is still not that array. `tsc` takes neither for
+the other, an `unknown[]` having no `callee` and an `IArguments` no `map`, so
+answering `Array<unknown>` would take both `const a: IArguments = [1, 2]` and
+`const xs: unknown[] = arguments`, and the second is a *wider* diagnostic
+rather than the narrower one `PropertyKey` costs. So it is a row in
+`ty::BUILTINS` over the array layout, with `length` and the index arm beside
+the array's and nothing else: the two operations a program has for one.
+
 ## What a sound answer is
 
 The three answers a checker can give for a construct it cannot lay out are a

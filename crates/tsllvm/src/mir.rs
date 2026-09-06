@@ -1491,6 +1491,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::TlsServer
         | Ty::SecureContext
         | Ty::MatchResult
+        | Ty::Arguments
         | Ty::TextDecoder
         | Ty::TextEncoder
         | Ty::StringDecoder
