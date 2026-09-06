@@ -4142,9 +4142,29 @@ impl<'a> Infer<'a> {
                 self.a.var_predicate.get(&s).cloned()
             }
             Expression::StaticMemberExpression(m) => {
+                // `Option.isSome(o)`, where the guard is a name another module
+                // exported. It is the same declaration a named import reaches,
+                // so it carries the same predicate; this path knew only a
+                // method's, and a library exporting one module per data
+                // structure writes every guard the other way.
+                let name = m.property.name.as_str();
+                if let Some(dep) = self.module_of(&m.object)
+                    && let crate::loader::Dep::File(f) = dep
+                    && let Some(e) = self.a.exports.get(f as usize).and_then(|x| x.get(name))
+                {
+                    if let Some(k) = &e.func
+                        && let Some(p) = self.a.fns.get(k).and_then(|s| s.predicate.clone())
+                    {
+                        return Some(p);
+                    }
+                    if let Some(v) = e.var
+                        && let Some(p) = self.a.var_predicate.get(&v).cloned()
+                    {
+                        return Some(p);
+                    }
+                }
                 let recv = self.path_ty(&m.object);
                 let Ty::Class(c) = recv.inner() else { return None };
-                let name = m.property.name.as_str();
                 self.a
                     .classes
                     .get(c)
