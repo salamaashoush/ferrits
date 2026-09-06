@@ -2473,6 +2473,46 @@ fn analyze_once<'a>(
         inf.declare_classes(body);
         inf.declare_exports(body);
     }
+    // Every const in the program typed before any layout is built, reporting
+    // nothing.
+    //
+    // A computed key is a name read off the key's own type, so `[TypeId]` is
+    // the property `~effect/Effect` only where `TypeId` has been typed. The
+    // passes below run a file at a time, so that holds for the file declaring
+    // both and for nothing else: `Effect`'s layout was built while `Layer.ts`
+    // was being read, with `Effect.ts` not yet reached, and the brand was
+    // silently not a member. Every other instantiation then had eight fields
+    // against that one's seven and disagreed with it, which was 1,111 of the
+    // field pairs behind the largest bucket in Effect.
+    //
+    // A file at a time is what the passes below have to be: `collect_imports`
+    // reads what `collect_exports` wrote, so the file being imported has to
+    // have finished its whole list first. Splitting them by phase over the
+    // graph unbinds every import in the program. What is left is to walk the
+    // graph once more, ahead of them, for the one answer a layout needs.
+    //
+    // It reports nothing because it cannot: binding an import here finds
+    // nothing exported, no pass having reached `collect_exports` yet, and that
+    // is this walk's own position rather than anything the program did. The
+    // imports are bound all the same, because an annotation naming an
+    // imported type cannot resolve without them; leaving the call out settles
+    // 396 fewer of Effect's bodies. `quiet` and not truncating what it wrote,
+    // because `err` tests it before the deferred path and truncating the error
+    // list leaves a declaration file's held errors behind.
+    {
+        let quiet = std::mem::replace(&mut inf.quiet, true);
+        let taken = inf.taken.clone();
+        for f in graph.order.clone() {
+            inf.file = f;
+            inf.collect_imports(&graph.unit(f).program.body);
+        }
+        for f in graph.order.clone() {
+            inf.file = f;
+            inf.declare_consts(&graph.unit(f).program.body);
+        }
+        inf.quiet = quiet;
+        inf.taken = taken;
+    }
     // Bound for the whole graph before anything is resolved, and quietly.
     //
     // An alias keeps its body unresolved and is read under the scope of the
@@ -2524,7 +2564,11 @@ fn analyze_once<'a>(
         inf.a.overloads.clear();
     }
     // Dependency-first, so that by the time a file's imports are bound the
-    // file they name has had its declarations collected.
+    // file they name has had its declarations collected. File at a time and
+    // not phase at a time: `collect_imports` reads what `collect_exports`
+    // wrote, so a file's whole list has to have run before the file that
+    // imports it starts. Splitting the phases over the graph unbinds every
+    // import in the program, which is 121 of the gate's checks.
     for f in graph.order.clone() {
         inf.file = f;
         let body = &graph.unit(f).program.body;

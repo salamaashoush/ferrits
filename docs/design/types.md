@@ -599,7 +599,7 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 8,280 now.
+26,833 sites when this branch began and reads 8,058 now.
 
 **A conditional's pattern is matched and never resolved**, and `has_infer` is
 what decides which of the two happens. It has to be complete over the shapes an
@@ -660,6 +660,25 @@ Neither moved the total. The 235 became 197 about the brand field one level
 further in, which is the shape of this whole count: a root that stops
 reporting is a root whose next question is asked.
 
+**A computed key is a name read off the key's own type, so every const in the
+program is typed before any layout is built.** The passes that collect a file's
+declarations run a file at a time, and have to. `collect_imports` reads what
+`collect_exports` wrote, so the file being imported has to have finished its
+whole list first; splitting them by phase over the graph unbinds every import
+in the program. That order settles `TypeId` for the file declaring both it and
+the layout that uses it, and for nothing else. `Effect`'s layout was
+built while `Layer.ts` was being read, so `[TypeId]` named nothing and the
+brand was silently not a member; every other instantiation then had eight
+fields against that one's seven, which was the 197 above and 1,111 of the field
+pairs behind them.
+
+One more walk of the graph ahead of the rest is what answers it. It reports
+nothing, because binding an import there finds nothing exported: no pass has
+reached `collect_exports`, and that is the walk's own position rather than
+anything the program did. It binds them anyway, an annotation naming an
+imported type being unable to resolve without them, and leaving the call out
+settles 396 fewer bodies.
+
 **What a call answers is read from the position it sits in**, where the
 arguments left a type parameter unsettled. `Option.none()` takes nothing at
 all, so nothing but the result's own type can say what its parameter is, and
@@ -693,7 +712,7 @@ already taken, a shape being one layout either way, and the union is the one
 that is not. Inference is what keeps that case rare, there being one
 instantiation where there were two.
 
-The first count reads 122, having read 138 when this branch began and 142
+The first count reads 119, having read 138 when this branch began and 142
 after the recovery paths were converted. The four are not new failures. A getter and a field whose type is
 read out of a body are held until the rounds that type one have run, and what
 is still the recovery type after them is refused; a body answering the false
