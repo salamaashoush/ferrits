@@ -647,10 +647,7 @@ impl<'a> Infer<'a> {
             let names: Vec<String> = g_params.iter().map(|p| p.name.clone()).collect();
             let want = want.inner().clone();
             let quiet = std::mem::replace(&mut self.quiet, true);
-            let save = self.file;
-            self.file = g_file;
-            self.unify_ty(ret, &want, &names, &mut out);
-            self.file = save;
+            self.unify_decl_ty(g_file, ret, &want, &names, &mut out);
             self.quiet = quiet;
         }
         for p in g_params {
@@ -736,6 +733,26 @@ impl<'a> Infer<'a> {
             }
         }
         Some(out)
+    }
+
+    /// `unify_ty` over syntax the declaration wrote, in the file that wrote it.
+    ///
+    /// A type name is resolved against the file it stands in, so a declared
+    /// parameter walked while the caller's file is current looks up the
+    /// caller's `Option` and not the declaration's. The argument itself is
+    /// typed in the caller's file and so is not inside this.
+    fn unify_decl_ty(
+        &mut self,
+        file: FileId,
+        want: &'a TSType<'a>,
+        got: &Ty,
+        names: &[String],
+        out: &mut HashMap<String, Ty>,
+    ) {
+        let save = self.file;
+        self.file = file;
+        self.unify_ty(want, got, names, out);
+        self.file = save;
     }
 
     /// A generic alias's arguments, read by unifying what it rewrites to.
@@ -851,7 +868,7 @@ impl<'a> Infer<'a> {
                 && params.items.iter().all(|p| p.type_annotation.is_some());
             if annotated {
                 let got = self.tc_expr(arg, None);
-                self.unify_ty(want, &got, names, out);
+                self.unify_decl_ty(decl_file, want, &got, names, out);
                 return;
             }
             // A lambda with no annotation of its own still has a type once its
@@ -897,7 +914,7 @@ impl<'a> Infer<'a> {
                     // and here the return is the whole question.
                     let want_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(ps, Ty::Never)));
                     let got = self.tc_expr(arg, Some(&want_ty));
-                    self.unify_ty(want, &got, names, out);
+                    self.unify_decl_ty(decl_file, want, &got, names, out);
                     return;
                 }
             }
@@ -909,11 +926,17 @@ impl<'a> Infer<'a> {
                         continue;
                     };
                     let got = self.resolve(&aa.type_annotation);
-                    self.unify_ty(&wa.type_annotation, &got, names, out);
+                    self.unify_decl_ty(decl_file, &wa.type_annotation, &got, names, out);
                 }
                 if let Some(ar) = ret.as_ref() {
                     let got = self.resolve(&ar.type_annotation);
-                    self.unify_ty(&want_fn.return_type.type_annotation, &got, names, out);
+                    self.unify_decl_ty(
+                        decl_file,
+                        &want_fn.return_type.type_annotation,
+                        &got,
+                        names,
+                        out,
+                    );
                 }
             }
             return;
@@ -921,7 +944,7 @@ impl<'a> Infer<'a> {
         // Anything else: what the value turned out to be is matched against
         // the declared type.
         let got = self.tc_expr(arg, None);
-        self.unify_ty(want, &got, names, out);
+        self.unify_decl_ty(decl_file, want, &got, names, out);
     }
 
     /// The constraint of one type parameter, where it names a set of literal
