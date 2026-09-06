@@ -1147,6 +1147,8 @@ pub struct Analysis {
     /// The concrete class returned by a function whose public return type
     /// may describe only a constructor interface.
     pub constructor_returns: HashMap<String, String>,
+    /// Concrete factory results discovered through immutable closure values.
+    pub constructor_calls: HashMap<(u32, NodeId), String>,
     pub constructor_values: HashMap<SymbolId, String>,
     pub static_alias_calls: HashSet<(u32, NodeId)>,
     pub class_base_signatures: HashMap<String, crate::ty::FnTy>,
@@ -2862,6 +2864,7 @@ fn analyze_once<'a>(
             // function pointer, so they must agree on how a `number` is
             // passed and returned.
             inf.unify_virtual_reprs();
+            inf.unify_class_field_reprs();
             // Every instantiation past the first is a body the walk above
             // never reaches, the declaration having no name in scope. Each is
             // walked under the scope it was typed in, so two of them may hold

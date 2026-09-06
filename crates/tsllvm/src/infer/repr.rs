@@ -688,6 +688,43 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// A base and its subclasses address the same inherited field slots.
+    /// Join writes toward the roots, then propagate the joined representation
+    /// to every descendant. Two ordered sweeps cover arbitrarily deep trees.
+    pub(super) fn unify_class_field_reprs(&mut self) {
+        let mut seen = HashSet::default();
+        let mut edges = Vec::new();
+        for name in &self.a.class_order {
+            let mut path = Vec::new();
+            let mut current = Some(name.as_str());
+            while let Some(name) = current {
+                if !seen.insert(name.to_string()) { break; }
+                path.push(name.to_string());
+                current = self.a.classes.get(name).and_then(|class| class.base.as_deref());
+            }
+            for child in path.into_iter().rev() {
+                if let Some(base) = self.a.classes[&child].base.clone() {
+                    edges.push((child, base));
+                }
+            }
+        }
+        for (source, target) in edges.iter().rev().map(|(child, base)| (child, base))
+            .chain(edges.iter().map(|(child, base)| (base, child)))
+        {
+            let demote: Vec<usize> = self.a.classes[source].fields.iter()
+                .zip(&self.a.classes[target].fields).enumerate()
+                .filter_map(|(index, (source, target))| {
+                    debug_assert_eq!(source.name, target.name);
+                    (source.repr == Repr::F64 && target.repr != Repr::F64
+                        && target.ty.inner().is_num()).then_some(index)
+                }).collect();
+            for index in demote {
+                self.a.classes.get_mut(target).unwrap().fields[index].repr = Repr::F64;
+                self.changed = true;
+            }
+        }
+    }
+
     fn demote_field(&mut self, class: &str, field: &str, r: Repr) {
         if r != Repr::F64 {
             return;

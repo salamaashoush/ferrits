@@ -86,6 +86,12 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn resolve_constructor_class(&mut self, expression: &'a Expression<'a>) -> Option<String> {
+        if let Expression::CallExpression(call) = expression.without_parentheses()
+            && let Some(class) = self.resolve_factory_class(&call.callee)
+        {
+            self.a.constructor_calls.insert((self.scope, call.node_id()), class.clone());
+            return Some(class);
+        }
         let Some(symbol) = self.value_symbol(expression) else {
             return self.constructor_class(expression);
         };
@@ -104,6 +110,37 @@ impl<'a> Infer<'a> {
         let class = previous.or_else(|| self.constructor_class(initializer));
         if self.var_ty_of(symbol).is_none() { self.set_var_ty(symbol, ty); }
         if let Some(class) = &class { self.a.constructor_values.insert(symbol, class.clone()); }
+        self.file = saved_file;
+        self.scope = saved_scope;
+        self.type_params = saved_types;
+        self.resolving_constructors.remove(&symbol);
+        class
+    }
+
+    /// Follow an immutable factory to its checked body. A constructor return
+    /// annotation alone cannot identify a physical layout: it may expose a
+    /// base class while the body returns a larger subclass.
+    fn resolve_factory_class(&mut self, expression: &'a Expression<'a>) -> Option<String> {
+        let expression = expression.without_parentheses();
+        match expression {
+            Expression::TSAsExpression(cast) => return self.resolve_factory_class(&cast.expression),
+            Expression::TSSatisfiesExpression(cast) => return self.resolve_factory_class(&cast.expression),
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                let lambda = self.lam(expression.node_id())?;
+                return self.a.constructor_returns.get(&lambda.ll_name).cloned();
+            }
+            _ => {}
+        }
+        let symbol = self.value_symbol(expression)?;
+        let (file, initializer) = self.const_initializers.get(&symbol).copied()?;
+        if !self.resolving_constructors.insert(symbol) { return None; }
+        let saved_file = std::mem::replace(&mut self.file, file);
+        let saved_scope = std::mem::replace(&mut self.scope, 0);
+        let saved_types = std::mem::take(&mut self.type_params);
+        let hint = self.var_ty_of(symbol).cloned();
+        let ty = self.tc_expr(initializer, hint.as_ref());
+        if hint.is_none() { self.set_var_ty(symbol, ty); }
+        let class = self.resolve_factory_class(initializer);
         self.file = saved_file;
         self.scope = saved_scope;
         self.type_params = saved_types;
@@ -139,6 +176,9 @@ impl<'a> Infer<'a> {
                 }
             }
             Expression::CallExpression(call) => {
+                if let Some(class) = self.a.constructor_calls.get(&(self.scope, call.node_id())) {
+                    return Some(class.clone());
+                }
                 match call.callee.without_parentheses() {
                     Expression::ArrowFunctionExpression(arrow) => {
                         return self.constructor_return_class(GenericSyntax::Arrow(arrow));
@@ -166,6 +206,10 @@ impl<'a> Infer<'a> {
     /// A physical base is known only when every return we can see names the
     /// same class. Nested functions and class methods have their own returns.
     pub(super) fn constructor_return_class(&self, body: GenericSyntax<'a>) -> Option<String> {
+        self.constructor_return_body(&body.body()?)
+    }
+
+    fn constructor_return_body(&self, body: &LamBody<'a>) -> Option<String> {
         struct Returns<'i, 'a> { infer: &'i Infer<'a>, classes: Vec<Option<String>> }
         impl<'a> Visit<'a> for Returns<'_, 'a> {
             fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
@@ -176,7 +220,7 @@ impl<'a> Infer<'a> {
             fn visit_class(&mut self, _: &Class<'a>) {}
         }
         let mut returns = Returns { infer: self, classes: Vec::new() };
-        match body.body()? {
+        match body {
             LamBody::Block(block) => returns.visit_function_body(block),
             LamBody::Expr(expression) => returns.classes.push(self.constructor_class(expression)),
         }
@@ -609,6 +653,12 @@ impl<'a> Infer<'a> {
                     self.check(e.span(), &got, &inner_ret);
                 }
             }
+        }
+        let name = self.lam(node).unwrap().ll_name.clone();
+        if let Some(class) = self.constructor_return_body(&body) {
+            self.a.constructor_returns.insert(name, class);
+        } else {
+            self.a.constructor_returns.remove(&name);
         }
         self.cur_fn = prev;
         self.binds_arguments.pop();

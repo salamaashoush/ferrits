@@ -336,6 +336,18 @@ immediately invoked functions. Their initializers are typed in the declaring
 module's type scope, even when a generic factory first needs them. A known
 constructor keeps its entry through an `as any` assertion; a public constructor
 annotation still determines the interface exposed by a derived class.
+Immutable closure factories, including aliases and re-exports, retain the
+concrete class found in their checked body. Named functions and lambdas share
+that return-origin walk. A factory annotated to return a base constructor can
+therefore return a larger subclass without losing its fields or overrides;
+`closure_constructor_factory` checks this along with captured parameters and
+once-per-definition evaluation.
+
+Inherited numeric fields share one representation across the hierarchy. The
+representation fixpoint joins writes toward the roots and propagates the result
+to descendants in two ordered sweeps, linear in the classes and inherited slots.
+This includes writes through a base reference and fields initialized from a
+factory's captures; subclasses cannot read a double slot as integer bits.
 
 An immutable alias of a generic function retains the declaration used to
 instantiate each call. Public alias annotations still check arguments and
