@@ -542,13 +542,20 @@ impl<'a> Builder<'a> {
         // A record's store is a call rather than a place: the key decides
         // where the value goes and the table may have to grow, neither of
         // which an address computed up front can express.
-        if let Some(m) = computed_target(&a.left) {
-            let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
+        let object = computed_target(&a.left).map(|m| &m.object)
+            .or_else(|| static_target(&a.left).map(|m| &m.object));
+        if let Some(object) = object {
+            let obj_ty = self.a.ty.get(&object.node_id()).map(|t| t.inner().clone());
             if let Some(Ty::Dict(v)) = obj_ty {
-                let (orv, ot, or_) = self.expr(&m.object)?;
+                let (orv, ot, or_) = self.expr(object)?;
                 let d = self.materialise(orv, ot, or_);
-                let (krv, kt, kr) = self.expr_as(&m.expression, &Ty::Str, Repr::F64)?;
-                let k = self.materialise(krv, kt, kr);
+                let k = if let Some(m) = computed_target(&a.left) {
+                    let (krv, kt, kr) = self.expr_as(&m.expression, &Ty::Str, Repr::F64)?;
+                    self.materialise(krv, kt, kr)
+                } else {
+                    let m = static_target(&a.left).expect("a dictionary member target");
+                    Operand::Const(Const::Str(self.intern(m.property.name.as_str())))
+                };
                 if a.operator == AssignmentOperator::Assign {
                     let (vrv, vt, vr) = self.expr_as(&a.right, &v, Repr::F64)?;
                     let val = self.materialise(vrv, vt, vr);
