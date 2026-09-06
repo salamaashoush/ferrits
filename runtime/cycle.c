@@ -23,14 +23,13 @@
 // beside the `drop` it already writes. There is no header to grow: the number
 // goes in bits the word already had spare.
 //
-// **What cannot be walked is not walked through.** A cycle running through a
-// `Map` or a promise is not collected. That is a leak and not a mistake: the
+// **What cannot be walked is not walked through.** A cycle running through a promise is not collected. That is a leak and not a mistake: the
 // reference such a value holds is never trial-decremented, so everything
 // behind it looks externally referenced and survives, which is the direction a
 // conservative collector has to err in.
 //
 // A closure *is* walked through, and it is the one value here whose traversal
-// the compiler does not write: its three words are the runtime's layout, so
+// the compiler does not write: its five words are the runtime's layout, so
 // `ts.trace.Closure` reads the environment out of `%TsClosure` by name. A
 // closure the runtime built rather than the compiler carries no layout number
 // and is not followed, which is why the release of a slot of function type
@@ -107,6 +106,10 @@ static inline int is_array(const TsCounted *h) {
 // emitter makes. The four builtin emitters answer that cycle by releasing
 // their lists when the socket closes; the standard gives an `EventTarget` no
 // such moment, so this is the answer for one.
+static inline int is_map(const TsCounted *h) {
+  return (h->kind & TS_KIND_MASK) == TS_OBJ_MAP;
+}
+
 static inline int is_target(const TsCounted *h) {
   return (h->kind & TS_KIND_MASK) == TS_OBJ_TARGET;
 }
@@ -130,6 +133,7 @@ static int traceable(const TsCounted *h) {
     return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner;
   }
   if (is_target(h)) return 1;
+  if (is_map(h)) return ((uint32_t)h->kind & TS_TRACED) != 0;
   return entry_of(h) != NULL;
 }
 
@@ -169,6 +173,10 @@ static void children(TsCounted *h, TsVisit visit) {
           tsi_child_of(ts_load_ptr(a->data + i * a->elem_size), a->eops->child);
       if (c) visit(c);
     }
+    return;
+  }
+  if (is_map(h)) {
+    tsi_map_trace((TsMap *)h, visit);
     return;
   }
   if (is_target(h)) {
@@ -218,6 +226,10 @@ void tsi_cycle_candidate(TsCounted *h) {
 
 // The block of a value whose children have already been released.
 static void free_block(TsCounted *h) {
+  if (is_map(h)) {
+    tsi_map_free_blocks((TsMap *)h);
+    return;
+  }
   const TsTraceEntry *e = entry_of(h);
   if (e) ts_free((char *)h + TS_HDR, e->size);
 }
@@ -323,6 +335,10 @@ static void release_white(TsCounted *h) {
       // ones whose count it never took.
       if (!c || !traceable(c)) a->eops->drop(e);
     }
+    return;
+  }
+  if (is_map(h)) {
+    tsi_map_release((TsMap *)h);
     return;
   }
   if (is_target(h)) {

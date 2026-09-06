@@ -557,8 +557,9 @@ checks for absence before reading a payload, including the distinct numeric
 encodings of null and undefined.
 
 This is not complete support for function objects. Enumeration, deletion and
-accessors still need work. Maps are not yet walked by the cycle collector: a
-callback property capturing its owning function keeps that cycle alive. The
+accessors still need work. Described callback boxes are not yet walked by the
+cycle collector: a callback property capturing its owning function keeps that
+cycle alive. The
 acyclic `function_properties.ts` leak test stays at the existing 408-byte live
 baseline at 1,000 and 20,000 iterations, but that does not prove cycle collection.
 

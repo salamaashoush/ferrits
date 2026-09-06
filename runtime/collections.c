@@ -879,7 +879,17 @@ static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
   return e->kn == kn || (isnan(e->kn) && isnan(kn));
 }
 
-void tsi_map_persist(TsMap *m) { m->rc = TS_RC_PERSISTENT; }
+void tsi_map_persist(TsMap *m) {
+  m->rc = TS_RC_PERSISTENT;
+  m->kind = (int32_t)((uint32_t)m->kind & ~TS_TRACED);
+}
+
+static int32_t map_kind(int32_t key_kind, const TsElemOps *kops,
+                        const TsElemOps *vops) {
+  int children = (key_kind == TS_MAP_KEY_OBJ && kops && kops->child)
+                 || (vops && vops->child);
+  return (int32_t)(TS_OBJ_MAP | (children ? TS_TRACED : 0));
+}
 
 void tsi_map_null_proto(TsMap *m) { m->null_proto = 1; }
 int32_t tsi_map_is_null_proto(const TsMap *m) { return m->null_proto; }
@@ -893,7 +903,7 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   m->len = 0;
   m->used = 0;
   m->rc = 1;
-  m->kind = TS_OBJ_MAP;
+  m->kind = map_kind(key_kind, kops, vops);
   m->key_kind = key_kind;
   m->null_proto = 0;
   m->kops = kops;
@@ -1025,7 +1035,7 @@ void ts_map_dup(TsMap *m) {
   if (!m || m->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (m->rc < 0) rc_fail("dup of a map whose count is already negative", m);
-  if (m->kind != TS_OBJ_MAP)
+  if ((m->kind & TS_KIND_MASK) != TS_OBJ_MAP)
     rc_fail("dup of a map with a corrupt kind, probably already freed", m);
 #endif
   m->rc++;
@@ -1035,12 +1045,22 @@ void ts_map_drop(TsMap *m) {
   if (!m || m->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (m->rc < 0) rc_fail("drop of a map whose count is already negative", m);
-  if (m->kind != TS_OBJ_MAP)
+  if ((m->kind & TS_KIND_MASK) != TS_OBJ_MAP)
     rc_fail("drop of a map with a corrupt kind, probably already freed", m);
 #endif
-  if (--m->rc > 0) return;
+  if (--m->rc > 0) {
+    if ((uint32_t)m->kind & TS_TRACED) tsi_cycle_candidate((TsCounted *)m);
+    return;
+  }
   for (int64_t i = 0; i < m->used; i++)
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
+  if ((uint32_t)m->kind & TS_TRACED) tsi_cycle_free((TsCounted *)m);
+  else tsi_map_free_blocks(m);
+}
+
+// The collector separates releasing children from freeing storage so every
+// child remains readable throughout the release pass.
+void tsi_map_free_blocks(TsMap *m) {
   if (m->entries != m->inline_entries) {
     tsi_stat_release(sizeof(MapEntry) * (size_t)m->cap);
     free(m->entries);
@@ -1058,7 +1078,40 @@ void ts_map_drop(TsMap *m) {
   free(m);
 }
 
-TS_ELEM_OPS(ts_elem_map, TsMap, ts_map_dup, ts_map_drop);
+void tsi_map_trace(TsMap *m, TsVisit visit) {
+  for (int64_t i = 0; i < m->used; i++) {
+    MapEntry *e = &m->entries[i];
+    if (!e->live) continue;
+    if (m->key_kind == TS_MAP_KEY_OBJ && m->kops) {
+      TsCounted *c = tsi_child_of(e->ks, m->kops->child);
+      if (c) visit(c);
+    }
+    if (m->vops) {
+      TsCounted *c = tsi_child_of(ts_load_ptr((const char *)&e->val), m->vops->child);
+      if (c) visit(c);
+    }
+  }
+}
+
+static void map_release_untraced(void *p, const TsElemOps *ops) {
+  if (!ops || !ops->drop) return;
+  TsCounted *c = tsi_child_of(p, ops->child);
+  if (!c || !tsi_traceable(c)) ops->drop(p);
+}
+
+void tsi_map_release(TsMap *m) {
+  for (int64_t i = 0; i < m->used; i++) {
+    MapEntry *e = &m->entries[i];
+    if (!e->live) continue;
+    if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(e->ks);
+    else if (m->key_kind == TS_MAP_KEY_OBJ)
+      map_release_untraced(e->ks, m->kops);
+    map_release_untraced(ts_load_ptr((const char *)&e->val), m->vops);
+  }
+}
+
+TS_ELEM_OPS_CHILD(ts_elem_map, TsMap, ts_map_dup, ts_map_drop,
+                  TSI_ANY_NONE, TS_CHILD_HEAD);
 
 // A table's value operations, for the one caller outside this file that has to
 // ask: `ts_unknown_record` checks that a record narrowed out of an `unknown`
@@ -1068,7 +1121,7 @@ const TsElemOps *tsi_map_vops(const TsMap *m) { return m->vops; }
 // `Map<K, V>` are one runtime object under two types and only the first is
 // what an `unknown` calls a record. Reading a map out of one is the described
 // box, not this.
-TS_ELEM_OPS_ANY(ts_elem_rec, TsMap, ts_map_dup, ts_map_drop, TSI_ANY_REC);
+TS_ELEM_OPS_CHILD(ts_elem_rec, TsMap, ts_map_dup, ts_map_drop, TSI_ANY_REC, TS_CHILD_HEAD);
 
 // Element types that own nothing, which had no table at all until a container
 // of them had to be able to say what its slots mean. `dup` and `drop` are
@@ -1139,7 +1192,7 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   if (m->key_kind == TS_MAP_KEY_OBJ) return NULL;
   TsMap *d = tsi_xalloc_uninit_k(sizeof(TsMap), TS_K_MAP);
   d->rc = 1;
-  d->kind = TS_OBJ_MAP;
+  d->kind = map_kind(m->key_kind, m->kops, m->vops);
   d->key_kind = m->key_kind;
   // Node's clone answers an ordinary object for one made without a prototype,
   // the copy getting `%Object.prototype%` whatever the source had.

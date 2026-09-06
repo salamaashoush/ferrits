@@ -4325,11 +4325,11 @@ impl<'a> Emitter<'a> {
                 // none and it did not. That is the same question an array
                 // already asks of each element, asked here for the same
                 // reason.
-                if matches!(ty.inner(), Ty::Fn(_)) {
+                if matches!(ty.inner(), Ty::Fn(_) | Ty::Map(..) | Ty::Dict(_) | Ty::Set(_)) {
                     let fp = self.field_ptr(&obj, i, owner);
                     let v = self.t();
                     self.line(format!("{v} = load ptr, ptr {fp}"));
-                    self.release_if_untraced(&v);
+                    self.release_if_untraced(&v, &ty);
                 }
                 continue;
             }
@@ -4350,23 +4350,28 @@ impl<'a> Emitter<'a> {
         format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n{body}}}\n")
     }
 
-    /// A closure the walk did not follow, released; one it did, left alone.
-    fn release_if_untraced(&mut self, v: &str) {
-        self.rt_used("ts_closure_drop");
+    /// Release a child only when the trial traversal left its count alone.
+    fn release_if_untraced(&mut self, v: &str, ty: &Ty) {
+        self.rt_used("tsi_traceable");
         let null = self.t();
         self.line(format!("{null} = icmp eq ptr {v}, null"));
         let n = self.tmp;
         self.line(format!("br i1 {null}, label %cs{n}, label %ca{n}"));
         let _ = writeln!(self.body, "ca{n}:");
-        let hdr = self.t();
-        self.line(format!("{hdr} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+        let hdr = if self.cyclic.traced_child(ty) == Some(crate::cycle::CHILD_OBJECT) {
+            let hdr = self.t();
+            self.line(format!("{hdr} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+            hdr
+        } else {
+            v.to_string()
+        };
         let ans = self.t();
         self.line(format!("{ans} = call i32 @tsi_traceable(ptr {hdr})"));
         let no = self.t();
         self.line(format!("{no} = icmp eq i32 {ans}, 0"));
         self.line(format!("br i1 {no}, label %cr{n}, label %cs{n}"));
         let _ = writeln!(self.body, "cr{n}:");
-        self.line(format!("call void @ts_closure_drop(ptr {v})"));
+        self.emit_release(v, ty);
         self.line(format!("br label %cs{n}"));
         let _ = writeln!(self.body, "cs{n}:");
     }

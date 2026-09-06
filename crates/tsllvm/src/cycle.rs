@@ -20,8 +20,7 @@
 //! a self-loop.
 //!
 //! **Only what the collector can walk is in the graph.** A field of a type the
-//! traversal cannot follow is not an edge: a cycle running through a `Map` or a
-//! promise is not collected, and leaving it out of the graph is what stops the
+//! traversal cannot follow is not an edge: a cycle running through a promise is not collected, and leaving it out of the graph is what stops the
 //! objects on either side of it being buffered for a collection that could
 //! never free them. Nothing is unsafe about the omission. The reference the
 //! untraceable value holds is never trial-decremented, so everything behind it
@@ -104,6 +103,7 @@ impl Cyclic {
                 self.tagged_all_traced(ty).then_some(CHILD_OBJECT)
             }
             Ty::Array(e) => self.traced_child(e).map(|_| CHILD_HEAD),
+            Ty::Map(_, _) | Ty::Dict(_) | Ty::Set(_) => Some(CHILD_HEAD),
             // A closure is a block the compiler laid out too, and the walk
             // goes through it to the environment behind it. Which closure a
             // slot of function type holds is not a type question, so this is
@@ -340,7 +340,11 @@ impl Graph<'_> {
             }
             // An array owns its elements, and its payload is a run of pointers
             // the collector can walk.
-            Ty::Array(e) => self.reach(e, out, seen, depth + 1),
+            Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) => self.reach(e, out, seen, depth + 1),
+            Ty::Map(key, value) => {
+                self.reach(key, out, seen, depth + 1);
+                self.reach(value, out, seen, depth + 1);
+            }
             // Which lambda a slot of function type holds is a question about
             // the whole program rather than about the type, so the edge goes
             // to the one closure node and its edges are every environment

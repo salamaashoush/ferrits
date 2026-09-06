@@ -592,14 +592,14 @@ reproducible` keeps holding.
 
 **What cannot be walked is not walked through.** Only what the collector can
 walk is in the graph. A field of a type the traversal cannot follow is not an
-edge, so a cycle running through a `Map`, a `Set` or a promise is not
+edge, so a cycle running through a promise or a described box is not
 collected, and leaving it out of the graph is what stops the objects on either
 side of it being buffered for a collection that could never free them. Nothing
 is unsafe about the omission: the reference the untraceable value holds is
 never trial-decremented, so everything behind it looks externally referenced
 and survives, which is the direction a conservative collector has to err in. A
 closure *is* walked through, and it is the one value whose traversal the
-compiler does not write, its three words being the runtime's layout. A closure
+compiler does not write, its five words being the runtime's layout. A closure
 the runtime built rather than the compiler carries no layout number and is not
 followed. That is why the release of a doomed object over a slot of function
 type asks `tsi_traceable` at run time rather than assuming either answer. What
@@ -631,9 +631,14 @@ turn before the traversal went through a closure.
 on this machine. Live at exit is 344 bytes at 500 turns and at 1,000, against
 328 for a program that prints one line. Peak live is 917,912 bytes at 20,000,
 40,000 and 80,000 turns, which is the buffer filling and a collection running.
-The same probe with the cycle closed through a `Map`, or through a captured
-variable the closure assigns, grows without bound, which is the documented
-limit rather than a bug.
+Maps, sets and dictionary records traverse both owned keys and values using
+their element operations. Maps with no traceable children keep ordinary
+reference counting. The collector separates child release from block freeing,
+including a buffered map whose reference count reaches zero before collection.
+`tests/leaks/map_cycles.ts` exercises key and value cycles, captured callbacks,
+ordinary string payloads, cleared containers and a surviving external root.
+Captured mutable cells and described boxes still need tracing; cycles through
+those allocations remain leaks.
 
 ## Checking it
 
@@ -725,11 +730,10 @@ so a last read passed to one still pays its pair.
 `Report::cancelled` is printed and never incremented, so `TSLLVM_RC_STATS`
 counts what was emitted and not what was elided.
 
-A cycle through a `Map`, a `Set`, a promise or a captured variable something
-assigns to is not collected and leaks, by the decision above: an edge the walk
-cannot follow is left out of the graph rather than approximated. Collecting one
-would mean a traversal for the runtime's own containers and a layout number for
-a cell.
+A cycle through a promise, a described box or a captured variable something
+assigns to is not collected and leaks. These are remaining implementation gaps:
+the collector needs a traversal for each owned allocation before it can
+trial-decrement the references held inside it.
 
 A generator that walks the grammar and differentially tests against node would
 be worth more than any individual fix, and does not exist.
