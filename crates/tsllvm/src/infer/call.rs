@@ -4052,7 +4052,7 @@ impl<'a> Infer<'a> {
         span: Span,
     ) -> Ty {
         let recv = self.tc_expr(object, None);
-        let shown = crate::infer::symbol_spelling(name);
+        let shown = shown_key(name);
         let Ty::Class(cls) = recv.inner().clone() else {
             self.err(
                 span,
@@ -4111,6 +4111,32 @@ impl<'a> Infer<'a> {
             && let Some(name) = crate::infer::well_known_symbol(k)
         {
             return self.tc_symbol_call(c, &m.object, name, m.span);
+        }
+        // `o[k](...)` where `k` is a name the program wrote, which is the same
+        // member `[k]() { ... }` declares. The index is read rather than
+        // typed, exactly as the well-known one above is, and what is left is
+        // the method call it already was. Only where the receiver has such a
+        // member, so an ordinary index into a record keeps the path it had.
+        if let Expression::ComputedMemberExpression(m) = &c.callee
+            && let Some(name) = self.key_name_of(&m.expression)
+        {
+            // A static under the same spelling, `C[k](...)`, which is the
+            // class's own name rather than a receiver's.
+            if let Some(cls) = self.class_value(&m.object)
+                && let Some(sg) = self.a.static_method(&cls, &name)
+            {
+                let what = format!("`{cls}[{}]`", shown_key(&name));
+                let out = sig_result(&sg);
+                return self.tc_call_args_min(c, &sg.params, sg.min_args, out, &what);
+            }
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let recv = self.tc_expr(&m.object, None);
+            self.quiet = quiet;
+            if let Ty::Class(cls) = recv.inner()
+                && self.a.classes.get(cls).is_some_and(|ci| ci.methods.contains_key(&name))
+            {
+                return self.tc_symbol_call(c, &m.object, &name, m.span);
+            }
         }
         if matches!(&c.callee, Expression::Super(_)) {
             // `super(...)` runs the base constructor on the same object.
@@ -6110,6 +6136,18 @@ pub fn compression_format(e: &Expression<'_>) -> Option<i64> {
         "deflate-raw" => Some(2),
         _ => None,
     }
+}
+
+/// How a computed member's name is written in a message.
+///
+/// A well-known symbol keeps the spelling the specification gives it, and
+/// anything else is the name the program wrote, which is already what a reader
+/// sees in the source.
+pub fn shown_key(name: &str) -> String {
+    if name.starts_with("@@") && !name.starts_with("@@unique:") {
+        return crate::infer::symbol_spelling(name);
+    }
+    name.to_string()
 }
 
 fn sig_result(sig: &FnSig) -> Ty {

@@ -571,7 +571,7 @@ impl<'a> Infer<'a> {
         {
             let f = &m.value;
             if m.r#static {
-                let Some(mname) = prop_name(&m.key) else { return };
+                let Some(mname) = crate::infer::member_name(&self.a, &m.key) else { return };
                 let Some(key) = self.a.static_key(&cname, &mname) else { return };
                 // A generic static has no signature under that key: it is one
                 // body per set of type arguments, typed from the instance
@@ -612,7 +612,7 @@ impl<'a> Infer<'a> {
                     self.cur_fn = prev;
                 }
                 MethodDefinitionKind::Method => {
-                    let Some(mname) = field_name(&m.key) else { return };
+                    let Some(mname) = crate::infer::member_name(&self.a, &m.key) else { return };
                     // A method with type parameters of its own has no entry
                     // under the name it was written as, and no body to check
                     // until a call says what the parameters are. Each

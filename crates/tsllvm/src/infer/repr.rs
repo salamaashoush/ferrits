@@ -526,7 +526,7 @@ impl<'a> Infer<'a> {
             let ClassElement::MethodDefinition(m) = el else { continue };
             let f = &m.value;
             if m.r#static {
-                let Some(mname) = prop_name(&m.key) else { continue };
+                let Some(mname) = crate::infer::member_name(&self.a, &m.key) else { continue };
                 let Some(key) = self.a.static_key(&cname, &mname) else { continue };
                 // A generic static is one body per set of type arguments, and
                 // `rp_fn_instances` is what walks those.
@@ -575,7 +575,7 @@ impl<'a> Infer<'a> {
                     self.cur_fn = prev;
                 }
                 MethodDefinitionKind::Method => {
-                    let Some(mname) = field_name(&m.key) else { continue };
+                    let Some(mname) = crate::infer::member_name(&self.a, &m.key) else { continue };
                     // A method with type parameters of its own has no entry
                     // under the name it was written as: each instantiation is
                     // its own member and `rp_method_instances` walks them.
@@ -1947,6 +1947,48 @@ impl<'a> Infer<'a> {
             return sig.ret_repr;
         }
 
+        // `o[k](...)` where `k` is a name the checker settled, which is the
+        // same member `[k]() { ... }` declares. Without this the call answered
+        // `F64` for a body the fixpoint had settled on an `i64`, and the
+        // caller read the bits as a double: `a[hash]()` printed 1.63e-322,
+        // which is the bits of 33.
+        if let Expression::ComputedMemberExpression(m) = &c.callee
+            && let Some(name) = crate::infer::well_known_symbol_of(&m.expression)
+                .map(str::to_string)
+                .or_else(|| self.a.key_names.get(&m.expression.node_id()).cloned())
+        {
+            if let Some(cls) = self.class_value(&m.object)
+                && let Some(key) =
+                    self.a.static_key(&cls, &name).filter(|k| self.a.fns.contains_key(k))
+            {
+                return self.rp_named_call(&key, c);
+            }
+            let recv = self.ty_at_opt(m.object.node_id());
+            if let Some(Ty::Class(cls)) = recv.map(|t| t.inner().clone()) {
+                let sig =
+                    self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned();
+                if let Some(sig) = sig {
+                    self.rp_expr(&m.object);
+                    for (i, arg) in c.arguments.iter().enumerate() {
+                        let Some(e) = arg.as_expression() else { continue };
+                        let r = self.rp_expr(e);
+                        if r == Repr::F64
+                            && i < sig.param_repr.len()
+                            && sig.param_repr[i] != Repr::F64
+                            && let Some(s) = self
+                                .a
+                                .classes
+                                .get_mut(&cls)
+                                .and_then(|ci| ci.methods.get_mut(&name))
+                        {
+                            s.param_repr[i] = Repr::F64;
+                            self.changed = true;
+                        }
+                    }
+                    return sig.ret_repr;
+                }
+            }
+        }
         // A generic call names no function: which body a set of type arguments
         // picked is what inference worked out, and it is read here for the
         // same reason the builder reads it. Falling through to `rp_args`

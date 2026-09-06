@@ -451,22 +451,34 @@ impl<'a> Builder<'a> {
         // `x[Symbol.iterator]()`. The checker resolved it to the member the
         // name stands for; this reaches that member the way any other method
         // call does, so there is no second dispatch for it.
+        // A member the checker read a name off, which is a well-known symbol
+        // or any other index it could settle. `key_names` is that answer, so
+        // the two halves cannot spell the slot differently.
         if let Expression::ComputedMemberExpression(m) = &c.callee
-            && let Expression::StaticMemberExpression(k) = &m.expression
-            && let Some(name) = crate::infer::well_known_symbol(k)
+            && let Some(name) = crate::infer::well_known_symbol_of(&m.expression)
+                .map(str::to_string)
+                .or_else(|| self.a.key_names.get(&m.expression.node_id()).cloned())
         {
+            let name = name.as_str();
+            // A static under the same spelling, which is a free function under
+            // a key only the class can reach and takes no receiver.
+            if let Some(cls) = self.class_value(&m.object)
+                && let Some(sig) = self.a.static_method(&cls, name)
+            {
+                return self.call_free(&sig, c, ty, repr);
+            }
             let (rv, rt, rr) = self.expr(&m.object)?;
             let recv = self.materialise(rv, rt.clone(), rr);
             let Ty::Class(cls) = rt.inner().clone() else {
                 return err(self.file, m.span, format!("`{rt}` has no `[{}]`",
-                    crate::infer::symbol_spelling(name)));
+                    crate::infer::shown_key(name)));
             };
             let member = crate::infer::VSlot::Method(name.to_string());
             let Some(sig) =
                 self.a.classes.get(&cls).and_then(|ci| ci.methods.get(name)).cloned()
             else {
                 return err(self.file, m.span, format!("`{cls}` has no `[{}]`",
-                    crate::infer::symbol_spelling(name)));
+                    crate::infer::shown_key(name)));
             };
             let mut args = vec![recv.clone()];
             args.extend(self.args_for(c, &sig)?);

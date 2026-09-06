@@ -290,6 +290,21 @@ hole this can read a name off makes the whole of it one, which is the empty
 template `written_string` already answered with one step of substitution in
 front.
 
+A **method** takes the same name, and until this only four did: the well-known
+symbols a loop and a `using` read. `[Equal.symbol](that) { ... }` is what a
+class writes to join a library's protocol, and Effect writes five. Six passes
+read such a name and all six read it from `key_names`, which is the one place
+the answer is recorded: the checker files the member, `signature_fields` gives
+it a slot, the builder emits the body, the fixpoint decides how a number comes
+back from it, and the spawner finds it for an `async` one. Missing the builder
+is a member declared and never defined, which the linker reports about the
+call; missing the fixpoint is worse, the callee settling on an integer return
+while the call site reads a double. `symbolic` escapes what an unquoted LLVM
+name may not hold, by code point rather than by substitution, because `a/b` and
+`a.b` are two members and would otherwise be one symbol.
+
+`super[k](...)` is the one spelling left, and it is refused.
+
 ## Interfaces of call signatures
 
 An interface of several call signatures is one closure with one entry, so it
@@ -417,6 +432,7 @@ it. Site counts over that set, as the work went:
 | a rest after an optional, an interface that is its own base | 261 |
 | `any` as `unknown`, `Function` and `PropertyKey` answered | 155 |
 | a `unique symbol` and a template literal as the names they are | 144 |
+| a method taking the name a computed key gave it | 140 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -425,10 +441,10 @@ sites.
 
 **Every number in that table is the declaration passes alone**, and knowing
 that is what makes the rest of it readable. The walk stops before a body is
-typed where anything earlier reported, so a reachable set with 261 sites in it
+typed where anything earlier reported, so a reachable set with 140 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 13,723 now.
+26,833 sites when this branch began and reads 13,256 now.
 
 The two counts move independently, and the second is where the work of this
 branch landed. A generic arrow bound to a `const` cost one site in the first

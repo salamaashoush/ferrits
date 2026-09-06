@@ -54,7 +54,8 @@ pub use ports::{crossable, crossable_pointer, port_property};
 pub use closure::LamBody;
 pub use call::{written_name, written_prop};
 pub use sql::{Cell, SqlColumn};
-pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, field_name, symbol_spelling, well_known_symbol, is_integral, is_param_property, prop_name, symbolic};
+pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, is_integral, is_param_property, prop_name, symbolic};
+pub use call::shown_key;
 pub use expr::MATH_INTEGRAL;
 
 pub struct Error {
@@ -620,6 +621,22 @@ impl Analysis {
 /// it so. The two are the same kind of fact and join the same way, which is
 /// what `join_branches` does at every `if`.
 pub(crate) type Narrowed = HashMap<String, Ty>;
+
+/// The name a class member is filed under, including one a computed key gave
+/// it.
+///
+/// `field_name` reads what the syntax says outright, and `Analysis::key_names`
+/// is where the checker recorded what a computed key settled on. Every pass
+/// that walks a class body reads both, so none of them spells a slot the
+/// others do not: a member the checker filed under a brand and the builder
+/// looked up by syntax alone was declared and never defined, and what the
+/// linker said was that the call had no target.
+pub fn member_name(a: &Analysis, key: &PropertyKey<'_>) -> Option<String> {
+    if let Some(n) = field_name(key) {
+        return Some(n);
+    }
+    a.key_names.get(&key.as_expression()?.node_id()).cloned()
+}
 
 pub fn sanitise_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '_' }).collect()

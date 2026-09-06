@@ -1713,7 +1713,14 @@ impl<'a> Infer<'a> {
         if let Some(n) = field_name(key) {
             return Some(n);
         }
-        let e = key.as_expression()?;
+        self.key_name_of(key.as_expression()?)
+    }
+
+    /// The same, for an index written as an expression: `o[k]` where `k` is a
+    /// name the program wrote. The answer is recorded under the expression's
+    /// own node, which is what lets the builder spell the slot the layout
+    /// reserved rather than work the name out a second time.
+    pub(super) fn key_name_of(&mut self, e: &'a Expression<'a>) -> Option<String> {
         let name = match self.written_key(e) {
             Some(s) => s,
             None => match self.key_literal(e)? {
@@ -6151,7 +6158,7 @@ impl<'a> Infer<'a> {
                             self.err(m.span, "only static methods are supported, not static accessors");
                             continue;
                         }
-                        let Some(mname) = prop_name(&m.key) else {
+                        let Some(mname) = self.key_name(&m.key) else {
                             self.err(m.span, COMPUTED_NAME);
                             continue;
                         };
@@ -6197,6 +6204,11 @@ impl<'a> Infer<'a> {
                         static_methods.insert(mname.clone(), key.clone());
                         let yields = self.yields_of(&ret, f.generator, f.r#async, m.span);
                         let ret = if f.generator { Ty::Void } else { unwrap_async(ret, f.r#async) };
+                        // The key is the name the tables are searched by and
+                        // the symbol is what the assembler reads, so a member
+                        // a computed key named goes through `symbolic` for the
+                        // second and keeps its own spelling for the first.
+                        let ll = format!("@ts.{name}.static.{}", symbolic(&mname));
                         self.a.fns.insert(
                             key.clone(),
                             FnSig {
@@ -6205,7 +6217,7 @@ impl<'a> Infer<'a> {
                                 is_async: f.r#async,
                                 is_generator: f.generator,
                                 yields,
-                                ll_name: format!("@ts.{key}"),
+                                ll_name: ll,
                                 params,
                                 ret,
                                 param_repr: vec![Repr::Int; n],
@@ -6224,7 +6236,7 @@ impl<'a> Infer<'a> {
                         // one signature for it, and a name in the table is a
                         // member a call may reach.
                         if f.type_parameters.is_some() {
-                            if let Some(mname) = field_name(&m.key) {
+                            if let Some(mname) = self.key_name(&m.key) {
                                 self.generic_methods.insert(
                                     (name.to_string(), mname),
                                     (self.file, &**m),
@@ -6286,7 +6298,7 @@ impl<'a> Infer<'a> {
                                 // that is mangled; the name in the table keeps
                                 // it, which is what makes `this.#m()` find it
                                 // and an ordinary `m` a different member.
-                                let Some(mname) = field_name(&m.key) else {
+                                let Some(mname) = self.key_name(&m.key) else {
                                     self.err(m.span, COMPUTED_NAME);
                                     continue;
                                 };
@@ -7407,13 +7419,28 @@ fn own_slots(c: &ClassInfo) -> Vec<VSlot> {
 /// `#` is not a character an unquoted LLVM identifier may hold, and a private
 /// member is the only name that has one.
 pub fn symbolic(name: &str) -> String {
-    if let Some(rest) = name.strip_prefix("@@") {
-        return format!("sym${rest}");
+    let (prefix, rest) = if let Some(r) = name.strip_prefix("@@") {
+        ("sym$", r)
+    } else if let Some(r) = name.strip_prefix('#') {
+        ("priv$", r)
+    } else {
+        ("", name)
+    };
+    let plain =
+        |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    if rest.chars().all(plain) {
+        return format!("{prefix}{rest}");
     }
-    match name.strip_prefix('#') {
-        Some(rest) => format!("priv${rest}"),
-        None => name.to_string(),
-    }
+    // A member whose name a computed key gave it is a property name and not an
+    // identifier: `~effect/Equal` holds two characters an unquoted LLVM name
+    // may not. Escaped by code point rather than replaced, because `a/b` and
+    // `a.b` are two members and a plain substitution would make them one
+    // symbol.
+    let escaped: String = rest
+        .chars()
+        .map(|c| if plain(c) { c.to_string() } else { format!("${:x}$", c as u32) })
+        .collect();
+    format!("{prefix}{escaped}")
 }
 
 /// Whether a constructor parameter also declares a field.
@@ -7778,6 +7805,12 @@ pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
 /// `*[Symbol.iterator]()` as a declaration and `x[Symbol.iterator]()` as a
 /// call are one member spelled twice, and neither evaluates anything: a symbol
 /// is not a value here, so the expression is read rather than typed.
+/// The same, for an index written as an expression rather than a member.
+pub fn well_known_symbol_of(e: &Expression<'_>) -> Option<&'static str> {
+    let Expression::StaticMemberExpression(m) = e else { return None };
+    well_known_symbol(m)
+}
+
 pub fn well_known_symbol(m: &oxc_ast::ast::StaticMemberExpression<'_>) -> Option<&'static str> {
     if !m.object.is_specific_id("Symbol") {
         return None;

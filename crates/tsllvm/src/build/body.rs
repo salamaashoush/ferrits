@@ -620,7 +620,7 @@ impl<'a> Builder<'a> {
                 match m.kind {
                     MethodDefinitionKind::Constructor => declared_ctor = Some((&**m, &**fbody)),
                     MethodDefinitionKind::Method => {
-                        let Some(mname) = crate::infer::field_name(&m.key) else { continue };
+                        let Some(mname) = crate::infer::member_name(self.a, &m.key) else { continue };
                         let Some(sig) = info.methods.get(&mname).cloned() else { continue };
                         // An inherited method belongs to the class that declared
                         // it; only that class emits a body.
@@ -679,7 +679,7 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let Some(fbody) = &m.value.body else { continue };
-                let Some(mname) = crate::infer::prop_name(&m.key) else { continue };
+                let Some(mname) = crate::infer::member_name(self.a, &m.key) else { continue };
                 let Some(sig) = self.a.static_method(&cname, &mname) else { continue };
                 // A static method has no receiver, so it is an ordinary
                 // function under a name only the class can reach.

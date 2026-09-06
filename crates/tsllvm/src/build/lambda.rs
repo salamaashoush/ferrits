@@ -634,7 +634,7 @@ impl<'a> Builder<'a> {
                 if m.kind != MethodDefinitionKind::Method || m.value.body.is_none() {
                     continue;
                 }
-                let Some(mname) = crate::infer::field_name(&m.key) else { continue };
+                let Some(mname) = crate::infer::member_name(self.a, &m.key) else { continue };
                 let sig = if m.r#static {
                     let key = format!("{cname}.static.{mname}");
                     self.a.fns.get(&key).cloned()
