@@ -713,7 +713,7 @@ impl<'a> Infer<'a> {
             Dep::Napi(_, dts) => self.module_member_ty(Dep::File(dts), prop, span, node),
             Dep::File(f) => {
                 self.reached(f, prop, span);
-                let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
+                let Some(e) = self.exported(f, prop, span) else { return Ty::Error };
                 if let Some(v) = e.var {
                     return self.a.var_ty.get(&v).cloned().unwrap_or(Ty::Num);
                 }
@@ -800,7 +800,7 @@ impl<'a> Infer<'a> {
             }
             Dep::File(f) => {
                 self.reached(f, prop, span);
-                let Some(e) = self.exported(f, prop, span) else { return Ty::Num };
+                let Some(e) = self.exported(f, prop, span) else { return Ty::Error };
                 // A generic one has no signature until this call says what its
                 // type parameters are, exactly as it has none when the name is
                 // imported directly. Reaching it through a namespace is the

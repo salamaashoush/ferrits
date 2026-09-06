@@ -338,9 +338,13 @@ A construct with no such `A` is refused, and after a refusal the checker
 answers `Ty::Error`, a recovery type assignable in both directions on which
 every operation answers itself, which is what `tsc`'s own `errorType` is. It
 used to be `Ty::Num`, and thirty-eight paths reporting one error then
-manufacturing a second about a `number` nobody wrote were the bill. Fifty-six
-more were left behind by that conversion and are gone now, which is worth 527
-sites in Effect's bodies and 38 of the 220 receivers reading `number` there.
+manufacturing a second about a `number` nobody wrote were the bill. Sixty-three
+more were left behind by that conversion and are gone now, which is worth 1,408
+sites in Effect's bodies and takes the receivers reading `number` there from 220
+to 29. Seven of the sixty-three were worth 881 of that between them, being the
+`else { return Ty::Num }` and `=> return Ty::Num,` a sweep for the statement
+form does not match: a generic call whose type arguments no argument settles
+answered `number` and every read of the result asked about that.
 `Ty::Error` is recursive: a lambda whose parameters nothing could type is a
 function type of refusals and an `async` body answering one answers a promise
 of one.
@@ -562,7 +566,7 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 9,455 now.
+26,833 sites when this branch began and reads 8,574 now.
 
 The first count reads 142 and read 138 before the recovery paths were
 converted. The four are not new failures. A getter and a field whose type is

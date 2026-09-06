@@ -17,12 +17,12 @@ impl<'a> Infer<'a> {
         c: &'a CallExpression<'a>,
         g: &GenericFn<'a>,
     ) -> Ty {
-        let Some(args) = self.type_args_for(c, g) else { return Ty::Num };
+        let Some(args) = self.type_args_for(c, g) else { return Ty::Error };
         let over = self.layout_overrides(c, g, &args);
-        let Some(key) = self.instantiate_fn(g, args, &over, None) else { return Ty::Num };
+        let Some(key) = self.instantiate_fn(g, args, &over, None) else { return Ty::Error };
         let scope = self.scope;
         self.a.call_target.insert((scope, c.node_id()), key.clone());
-        let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Num };
+        let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
         let what = format!("`{}`", g.name);
         self.tc_sig_call(c, &sig, &what)
     }
@@ -247,7 +247,7 @@ impl<'a> Infer<'a> {
                      slot for it to be overridden through"
                 ),
             );
-            return Some(Ty::Num);
+            return Some(Ty::Error);
         }
         let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
             Some(a) => a.params.iter().collect(),

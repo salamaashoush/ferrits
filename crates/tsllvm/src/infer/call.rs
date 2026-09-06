@@ -1645,10 +1645,10 @@ impl<'a> Infer<'a> {
         // here if this is the first time anything asked for it.
         let cname = match self.new_class(n) {
             Some(Some(k)) => k,
-            Some(None) => return Ty::Num,
+            Some(None) => return Ty::Error,
             None => match self.new_target(&n.callee, n.span) {
                 Some(k) => k,
-                None => return Ty::Num,
+                None => return Ty::Error,
             },
         };
         // An addon's class, which is constructed across the boundary: the
