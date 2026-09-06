@@ -1114,8 +1114,10 @@ and every `.d.ts` in `node_modules` are unchecked assertions. A compiler that
 lays out memory according to a `.d.ts` will segfault the first time the
 declaration lies, which is why importing a value from one is an error here
 rather than a call into whatever the declaration claimed. That is also why this
-compiler rejects `any` outright rather than boxing it: boxing `any` means every value carries a tag, every field access
-becomes a dynamic lookup, and you have rebuilt an interpreter.
+compiler reads `any` as `unknown` rather than boxing it: boxing `any` means every value carries a tag, every field access
+becomes a dynamic lookup, and you have rebuilt an interpreter. `unknown` is the
+same set of values and affords less, so every operation on one has to be tested
+for first.
 
 **2. Structural typing has no canonical layout.** `{ x: number, y: number }` and
 `{ y: number, x: number }` are the same type to `tsc`, so a monomorphic field

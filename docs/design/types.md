@@ -191,13 +191,30 @@ JSONValue }` compiles. The answer is its own sum rather than `Ty::Unknown`,
 because `unknown` is those six plus the box and answering it would compile
 `const j: JSONValue = new Date()`, which `tsc` rejects.
 
-`any` is refused as a value's type, and the reason is a judgement about
-diagnostics rather than soundness. `any` would pass as `unknown`, but a
-program that wrote it means to write `x.foo` with no narrowing, and would
-otherwise collect one error per use instead of one at the annotation. The
-refusal names the construct where it has a name, its declaration. A generic
-default of `= any` is a different case and is read as the constraint
-([generics.md](generics.md)).
+`any` is `unknown`, which is the same set of values and affords less: every
+operation on one has to be tested for first, so this only ever refuses a
+program `tsc` accepts. It was refused at the annotation for a long time, on a
+judgement about diagnostics rather than about soundness: a program that writes
+`any` means to write `x.foo` with no narrowing and collects one error per use
+instead of one where it said so.
+
+The measurement decided the other way. A library's public surface writes `any`
+where its own types cannot describe a value, a program builds only where the
+whole reachable set is clean, and Effect's `pipe` is
+`(a: unknown, ...args: Array<any>)`: one `any` in somebody else's function
+refused every program that imported it. Forty-six sites, and the errors behind
+them were not about `any` at all. A generic default of `= any` is a different
+case again and is read as the constraint ([generics.md](generics.md)).
+
+`Function` and `PropertyKey` go with it, each answered rather than refused.
+`Function` is the narrowest signature that admits a call through one,
+`(...args: Array<unknown>) => unknown`, so a program handing it a typed
+function is refused at the call rather than at the annotation, which is where
+that error belongs. `PropertyKey` is `string`: a number key is its own decimal
+string wherever one is a key at all, `o[1]` and `o["1"]` being one property in
+JavaScript, so the number half is not lost but spelled. What it costs is that a
+`PropertyKey` reads as a `string`, a narrower diagnostic rather than a wider
+layout.
 
 ## What a sound answer is
 
@@ -247,18 +264,31 @@ answer is recorded in `Analysis::key_names`, `index_key` being the same
 arrangement for the reading side, so the builder cannot spell a slot the
 layout reserved under another name.
 
-A unique symbol is the third thing `tsc` reads a name off and is not built,
-which is a decision rather than a gap. `declare const TypeId: unique symbol`
-with `readonly [TypeId]: X` beside it is a brand, and a brand needs identity
-in the checker and no representation, so the name is the easy half: a
-reserved spelling no identifier can collide with, which is what `#private`
-and `@@iterator` already are. What has no answer is the parameter's own type.
-Every `Ty` here is a type a value can have, and `typeof TypeId` is a type with
-one value and no bytes. It would need a variant no value occupies, with the
-arm in `Display`, `mir::rc_managed` and the rest that implies. Or it would
-need a refusal at every use of the name as a value, which is where the error
-belongs and not at the declaration. Effect writes 27 of them,
-all in `Unify.ts`, and every one is phantom.
+A unique symbol is the third thing `tsc` reads a name off, and it *is* that
+reserved spelling: `@@unique:<file>:<offset>`, one per declaration, which no
+identifier and no string a program writes can collide with and which is what
+`#private` and `@@iterator` already are. `declare const TypeId: unique symbol`
+with `readonly [TypeId]: X` beside it is a brand, and a brand needs identity in
+the checker and no representation of its own, so the spelling is the whole of
+it: `key_literal` reads it off the binding's type and the layout has a slot at
+that name.
+
+Answering the type as well as the name is what the earlier reading of this
+declined, on the ground that `typeof TypeId` is a type with one value and no
+bytes. **The divergence is named and unreachable.** Reading the name as a value
+answers the spelling rather than a symbol, and `typeof` it answers `"string"`,
+so a branded key would enumerate and serialise where node's does not. Nothing
+reachable has both halves: a `unique symbol` is either `declare`d, which
+defines no value at run time for either compiler to read, or it comes from
+`Symbol()`, which is refused where it is written. Effect writes 27 of them, all
+in `Unify.ts`, and every one is an optional property nothing assigns, so no key
+exists at run time to enumerate.
+
+A template literal is the fourth. `const identifier = ${TypeId}/identifier as
+const` is how a library builds a brand out of the one it already has, and every
+hole this can read a name off makes the whole of it one, which is the empty
+template `written_string` already answered with one step of substitution in
+front.
 
 ## Interfaces of call signatures
 
@@ -385,6 +415,8 @@ it. Site counts over that set, as the work went:
 | a generic arrow monomorphised, and three reads a call site missed | 274 |
 | a namespace of types a file exports, and a bare name inside one | 265 |
 | a rest after an optional, an interface that is its own base | 261 |
+| `any` as `unknown`, `Function` and `PropertyKey` answered | 155 |
+| a `unique symbol` and a template literal as the names they are | 144 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -405,9 +437,10 @@ other reasons: `Channel.ts`, `Stream.ts` and `internal/effect.ts` are two
 thirds of that. Read the first count as what stands between Effect and a build
 and the second as how much of it is typed once that is gone.
 
-Of what is left, 106 of 261 are refused by decision: `any` 46, `PropertyKey`
-39, `symbol` 11 and `Function` 10. The four have not moved through any of the
-work above, and nothing unbuilt can move them. That is the reading this measurement was
+What was refused by decision was 106 of 261, and 95 of those are now answered:
+`any` is `unknown`, `Function` is the narrowest callable and `PropertyKey` is
+`string`. The eleven left are `symbol` itself, which `Symbol()` and
+`typeof Symbol.for(...)` reach and which has no representation at all. That is the reading this measurement was
 for. A program builds where the reachable set has no errors at all, so the
 three refusals above are between this compiler and Effect as much as anything
 unbuilt is, and two of them are in the implementation of `pipe`:
@@ -416,23 +449,24 @@ beside it. Whether that is worth reversing is a question about what `any` is
 refused for, which the paragraph above says is a judgement about diagnostics
 rather than about soundness, and the answer is not in this file yet.
 
-Four roots hold most of the other 155, and the largest is a wall rather than a
-gap.
+Four roots held most of what was left, and two of them are closed. Twenty-one
+were a `unique symbol` as a key, which is the reserved spelling above, and
+twenty-one more were a computed key built from a template literal. What
+remains is the two that are walls rather than gaps.
 Forty-five are `class X extends Data.TaggedError("X")<{...}>`, a base that is
 a call: both factories are a `const` carrying a constructor type over an
 implementation cast to `any`, so there is no declaration for the closed world
 to compile again and the base is a class value the program makes at run time.
 Twenty-one are `[A, ...Array<A>]`, which is an array at run time and a length
 the checker has no way to hold: answering `A[]` would take the `[]` that `tsc`
-refuses. Twenty-one are a `unique symbol` key, refused above. And nineteen are
-an interface that is callable and has properties, which is a function type and
-a layout in one value.
+refuses. And nineteen are an interface that is callable and has properties,
+which is a function type and a layout in one value.
 
-About thirty sites sit outside the eight, and every one now reads as something
-behind a wall rather than a gap of its own: `Transaction` has no `Service`
-because its base is a call, `CookiesError` has no `reason` for the same
-reason, and `typeof Yield` names nothing because `Symbol()` is refused. What
-this branch worked through was the rest of that tail.
+Thirty-odd sites sit outside those, and every one now reads as something behind
+a wall rather than a gap of its own: `Transaction` has no `Service` because its
+base is a call, `CookiesError` has no `reason` for the same reason, and
+`typeof Yield` names nothing because `Symbol()` is refused. What this branch
+worked through was the rest of that tail.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to
@@ -446,13 +480,13 @@ this project counts with a shell loop.
 
 ## What is refused, and what is left
 
-Refused by name, each a decision. `any` on a value. `symbol`. An index
+Refused by name, each a decision. `symbol`, and `Symbol()` with it. An index
 signature beside named properties. A structural type with a data member
 satisfied by another layout. A stored property added to a builtin. A write
 through an index into a union of records, where a `string[]` into the map of
 strings is a wrong store rather than a wrong type. A method as a value (`c.m`,
-write `c.m.bind(c)`). `Function` as a callable of anything, `PropertyKey` and
-`ArrayBufferView` being answered as the unions they are. A default beside a rest
+write `c.m.bind(c)`). `ArrayBufferView` and `ArrayBufferLike` answered as the
+unions they are, and `IteratorResult` for the same reason. A default beside a rest
 parameter, the body deciding whether to run a default from the count the call
 appends and a call packing a rest appending none; write the parameter `?` and
 read the absence, which is `console.timeLog`'s own signature and which

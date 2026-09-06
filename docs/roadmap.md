@@ -305,7 +305,7 @@ Each is a compile error naming itself today.
 
 Refused by decision, and not on the list. An open object model, meaning
 prototype writes to builtins, `Object.setPrototypeOf` and `Proxy`, costed at
-7.6x on every method call. `any` on a value, and `symbol`. `mock` in
+7.6x on every method call. `symbol`, and `Symbol()` with it. `mock` in
 `node:test`. Brotli and zstd. Relaxed SIMD, and a wasm module whose bytes
 arrive at run time. `AbortSignal.timeout`. The `iso8601` calendar under `Intl`.
 And a bundled trust store or time zone database. Each is a sentence in the compiler naming what to

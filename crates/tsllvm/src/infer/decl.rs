@@ -1753,6 +1753,22 @@ impl<'a> Infer<'a> {
                 let sym = self.sym_of(id)?;
                 self.a.const_str.get(&sym).cloned()
             }
+            // A template whose every hole is itself a name this reads, which
+            // is one step past the empty template `written_string` answers:
+            // `const identifier = `${EffectTypeId}/identifier` as const` is
+            // how a library builds a brand out of the one it already has, and
+            // `[identifier]` beside it is a property with that spelling.
+            Expression::TemplateLiteral(t) => {
+                let mut out = String::new();
+                for (i, q) in t.quasis.iter().enumerate() {
+                    out.push_str(q.value.raw.as_str());
+                    if let Some(e) = t.expressions.get(i) {
+                        out.push_str(&self.written_key(e)?);
+                    }
+                }
+                Some(out)
+            }
+            Expression::TSAsExpression(a) => self.written_key(&a.expression),
             // `Internal.TypeId`, which is a name in the file the namespace
             // stands for. Answered from the table that file filled when it was
             // declared, which is before this one, its import being what put it
@@ -4379,13 +4395,33 @@ impl<'a> Infer<'a> {
             // and what it is, is the reason. A refusal naming the
             // construct is the contract, and naming what to write instead
             // is the half that makes it actionable.
+            // `Function` is callable with any arguments and answers `any`,
+            // and this is the narrowest signature that admits every call
+            // through one: everything in and `unknown` out, which a program
+            // has to test before it uses. It only ever refuses a call `tsc`
+            // takes, never the other way round, and it is what the two
+            // `Function`s in `pipe`'s own implementation need.
+            if n == "Function" {
+                return Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
+                    vec![Ty::Array(Box::new(Ty::Unknown))],
+                    Ty::Unknown,
+                    0,
+                    true,
+                )));
+            }
+            // `PropertyKey` is `string | number | symbol`, and a symbol has no
+            // representation here. What is left is the two, and a number key
+            // is its own decimal string wherever one is a key at all, which is
+            // JavaScript's own rule: `o[1]` and `o["1"]` are one property. So
+            // the answer is `string` and the number half is not lost, only
+            // spelled. A program writing `const k: PropertyKey = 1` is refused
+            // where `tsc` takes it, which is this compiler's safe direction;
+            // what it costs is that a `PropertyKey` reads as a `string`, which
+            // is a narrower diagnostic and not a wider layout.
+            if n == "PropertyKey" {
+                return Ty::Str;
+            }
             let refused = match n.as_str() {
-                "Function" => Some(
-                    "`Function` is callable with any arguments and answers `any`, which has no static layout here; write the signature the value actually has, as `(a: string) => number`",
-                ),
-                "PropertyKey" => Some(
-                    "`PropertyKey` is `string | number | symbol`, and a symbol has no representation here; a record's key is a string, so `string` is what this position holds",
-                ),
                 "ArrayBufferView" => Some(
                     "`ArrayBufferView` is every typed array and `DataView`, which is thirteen shapes and more tags than a cell has; name the width the value has, as `Uint8Array`",
                 ),
@@ -4855,6 +4891,26 @@ impl<'a> Infer<'a> {
             {
                 self.resolve(&o.type_annotation)
             }
+            // `unique symbol` is a brand: a name that is a property key and
+            // nothing else, which is what a library writes `declare const
+            // TypeId: unique symbol` for. Every property key here is a string,
+            // so the answer is a spelling no identifier and no string a
+            // program writes can collide with, the way `@@iterator` and
+            // `#private` already are, and one per declaration because that is
+            // what `unique` means. `key_literal` then reads it off the
+            // binding's own type and the layout has a slot at that name.
+            //
+            // The divergence is that reading the name as a value answers the
+            // spelling rather than a symbol, and `typeof` it answers
+            // `"string"`. Nothing reachable has both: a `unique symbol` is
+            // either `declare`d, which defines no value at run time at all, or
+            // it comes from `Symbol()`, which is refused where it is written.
+            TSType::TSTypeOperatorType(o)
+                if o.operator == TSTypeOperatorOperator::Unique
+                    && matches!(o.type_annotation, TSType::TSSymbolKeyword(_)) =>
+            {
+                Ty::StrLit(format!("@@unique:{}:{}", self.file, o.span.start))
+            }
             // `keyof T` is the set of names, which is a set of string literals
             // for a layout and `string` for a record, whose keys are not known
             // until it runs.
@@ -5102,17 +5158,20 @@ impl<'a> Infer<'a> {
                 Ty::Sum(self.intern_sum(ms))
             }
             TSType::TSUnknownKeyword(_) => Ty::Unknown,
-            // `any` is not `unknown`. It says every operation is allowed
-            // without a test, which is the one thing this compiler cannot
-            // answer: the operation would have to be chosen at run time.
-            TSType::TSAnyKeyword(_) => {
-                self.err(
-                    t.span(),
-                    "`any` has no static layout; `unknown` is the same set of values \
-                     and says what a program has to test before using one",
-                );
-                Ty::Unknown
-            }
+            // `any` is `unknown` here, which is the same set of values and
+            // affords less: every operation on one has to be tested for
+            // first. That only ever refuses a program `tsc` accepts, and the
+            // refusal lands at the use rather than at the annotation.
+            //
+            // It was the annotation for a long time, on a judgement about
+            // diagnostics rather than about soundness: a program that writes
+            // `any` means to write `x.foo` with no narrowing and collects one
+            // error per use instead of one where it said so. What decided the
+            // other way is that a library's public surface writes `any` where
+            // its own types cannot describe a value, and a program builds only
+            // where the whole reachable set is clean, so one `any` in
+            // somebody else's `pipe` refused every program that imported it.
+            TSType::TSAnyKeyword(_) => Ty::Unknown,
             // `A & B`, which is one layout holding both sets of fields: the
             // same merge `interface B extends A` does, and the same rule about
             // a name in both. What it is not is a value that is two types at
@@ -6886,6 +6945,20 @@ impl<'a> Infer<'a> {
                     // for `tc_var_decl`, which overwrites whatever is put here.
                     None => d.init.as_ref().and_then(|e| self.const_init_ty(e)),
                 };
+                // A name whose *type* is one string, which is a name the same
+                // way a `const` bound to a string literal is: `declare const
+                // TypeId: unique symbol` has no initialiser to read and the
+                // annotation is the whole of what it says. Recorded under the
+                // file and the name as well, so `Unify.typeSymbol` through a
+                // namespace import reaches it the way `Internal.TypeId` does.
+                if let Some(Ty::StrLit(text)) = &t
+                    && !self.a.const_str.contains_key(&sym)
+                {
+                    self.a.const_str.insert(sym, text.clone());
+                    self.a
+                        .const_str_at
+                        .insert((self.file, id.name.as_str().to_string()), text.clone());
+                }
                 if let Some(t) = t {
                     self.a.var_ty.insert(sym, t);
                 }

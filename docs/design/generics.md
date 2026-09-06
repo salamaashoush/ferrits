@@ -233,13 +233,13 @@ an `i64` and `Ns.count(xs)` printed 1.5e-323, which is the bits of 3.
 
 ## `= any` on a constrained parameter is the constraint
 
-`any` is refused as a value's type, and `README.md`'s first wall says why. A
-generic default is a different case: Hono declares 58 of them in the 31 files
+`any` on a value is `unknown`, and [types.md](types.md) says why. A generic default is
+a different case: Hono declares 58 of them in the 31 files
 `new Hono()` reaches, 57 carrying a constraint, in the shape
 `E extends Env = any`. That is a declaration declining to repeat itself. The
 most general type the parameter accepts is `Env`, and `any` satisfies the
 constraint in `tsc` only because it satisfies every constraint, so the default
-is read as the constraint. An unconstrained default of `any` is `unknown`,
+is read as the constraint rather than as the `unknown` a bare `any` is. An unconstrained default of `any` is `unknown`,
 which is the type a parameter already has where no argument is written.
 
 This cannot diverge in the direction that matters: reading the default as the

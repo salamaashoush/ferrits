@@ -124,6 +124,13 @@ the answer.
 - The check behind `x!` is where the assertion is written; node returns
   `undefined` from the read and throws off the next use.
   `tests/divergent/null_assertion_unused.ts`.
+- A `unique symbol` is a reserved string spelling rather than a symbol, so
+  reading its name as a value answers that spelling and `typeof` it answers
+  `"string"`. It has no reachable witness: such a name is either `declare`d,
+  which defines no value at run time for either compiler to read, or it comes
+  from `Symbol()`, which is refused where it is written.
+  `tests/types/t_unique_symbol_key.ts` is the key half, which is what a program
+  writes one for.
 - A record's names come out in the order they were written, where node puts
   integer-like keys first and ascending. A layout enumerates in its declared
   order, so `{ x?: number; y: number }` built as `{ y: 2 }` and then written to
