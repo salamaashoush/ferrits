@@ -32,6 +32,8 @@ impl<'a> Builder<'a> {
             unwind_entry: Vec::new(),
             ins_max_array: 100,
             fn_thunks: std::collections::BTreeSet::new(),
+            constructor_thunks: std::collections::BTreeSet::new(),
+            class_envs: HashMap::default(),
             discard: false,
             bound_envs: HashMap::default(),
             bound_thunks: std::collections::BTreeSet::new(),
@@ -363,6 +365,7 @@ impl<'a> Builder<'a> {
     /// The class an expression names, when it is the class itself rather than
     /// an instance of one.
     pub(in crate::build) fn class_value(&self, e: &Expression<'_>) -> Option<String> {
+        let e = e.without_parentheses();
         // `T.Image.of(...)` after `import * as T`, resolved the way the checker
         // resolved it: the class a namespace reaches is the class importing it
         // by name would have bound, and every static lookup is keyed on that.

@@ -91,6 +91,16 @@ impl<'a> Builder<'a> {
         }
         for name in &self.a.class_order {
             let Some(ci) = self.a.classes.get(name) else { continue };
+            if let Some(local) = self.a.class_closures.get(name)
+                && local.global
+            {
+                let global = Self::constructor_global(name);
+                if self.graph.worker_only.contains(&local.file) {
+                    let ty = Ty::Fn(Box::new(ci.constructor_type()));
+                    self.worker_globals.insert(global.clone(), (ty, Repr::F64));
+                }
+                self.static_globals.insert(global, "ptr");
+            }
             for f in &ci.statics {
                 let g = Analysis::static_global(name, &f.name);
                 if worker_classes.contains(name) {
@@ -222,6 +232,12 @@ impl<'a> Builder<'a> {
                 // A class body is evaluated where it is written, and what that
                 // runs is its static initialisers.
                 if let Some((class, name)) = top.as_class() {
+                    if let Some(key) = self.class_key(name).cloned()
+                        && self.a.class_closures.get(&key).is_some_and(|local| local.global)
+                    {
+                        let (value, _, _) = self.constructor_definition(&key, class.span)?;
+                        self.emit(StmtKind::Assign(Place::Global(Self::constructor_global(&key)), value));
+                    }
                     self.static_inits(class, name)?;
                     continue;
                 }
@@ -599,12 +615,7 @@ impl<'a> Builder<'a> {
 
     /// The class declaration a recorded instantiation names.
     fn generic_class_decl(&self, node: NodeId) -> Option<&'a Class<'a>> {
-        let body = &self.graph.unit(self.file).program.body;
-        crate::loader::top_level(body)
-            .iter()
-            .filter_map(|t| t.as_class())
-            .map(|(c, _)| c)
-            .find(|c| c.node_id() == node)
+        self.graph.unit(self.file).class_at(node)
     }
 
     fn one_class(&mut self, class: &'a Class<'a>, cname: &str) -> R<Vec<Body>> {
@@ -768,6 +779,7 @@ impl<'a> Builder<'a> {
         self.reachable.clear();
         self.start_entry(entry);
         self.reserve_argc(info.ctor_min, info.ctor.as_ref().map_or(0, Vec::len), false);
+        self.bind_class_environment(cname, this)?;
         // A constructor's parameters can be captured too, and the cells they
         // need are owed here rather than left for whichever body is built
         // next.
@@ -957,6 +969,7 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        self.bind_class_environment(cname, this)?;
         self.create_param_cells();
         self.flush_param_cells();
         self.unpack_params()?;

@@ -109,6 +109,8 @@ pub struct Unit<'a> {
     pub source: &'a str,
     pub program: &'a Program<'a>,
     pub semantic: Semantic<'a>,
+    /// Added to semantic node ids when the AST is numbered across files.
+    pub node_base: usize,
     /// Added to every symbol id this file's tables hand back, so one
     /// `SymbolId` means one binding in the whole program.
     pub sym_base: usize,
@@ -182,7 +184,17 @@ pub struct Unit<'a> {
     pub worker_specs: HashMap<String, String>,
 }
 
-impl Unit<'_> {
+impl<'a> Unit<'a> {
+    /// Class syntax by program-wide node id, including classes inside functions.
+    pub fn class_at(&self, node: oxc_syntax::node::NodeId) -> Option<&'a Class<'a>> {
+        let local = node.index().checked_sub(self.node_base)?;
+        if local >= self.semantic.nodes().len() { return None; }
+        match self.semantic.nodes().kind(NodeId::from_usize(local)) {
+            oxc_ast::AstKind::Class(class) => Some(class),
+            _ => None,
+        }
+    }
+
     /// The name to print for this file, relative to where the compiler was
     /// invoked when that is shorter.
     pub fn dep(&self, spec: &str) -> Option<Dep> {
@@ -1707,6 +1719,7 @@ impl<'a> Loader<'a> {
             source,
             program,
             semantic,
+            node_base: base,
             sym_base,
             deps: Vec::new(),
             value_deps: HashSet::default(),
@@ -1812,6 +1825,7 @@ impl<'a> Loader<'a> {
             source,
             program,
             semantic,
+            node_base: base,
             sym_base,
             deps: Vec::new(),
             value_deps: HashSet::default(),
@@ -3004,4 +3018,3 @@ fn absolute(p: &Path) -> PathBuf {
         }
     })
 }
-

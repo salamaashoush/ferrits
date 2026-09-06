@@ -857,6 +857,7 @@ static int64_t map_sum(const TsMap *m) {
 static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
   if (m->key_kind == TS_MAP_KEY_STR) return str_hash(ks);
   if (m->key_kind == TS_MAP_KEY_OBJ) {
+    if (m->kops == &ts_elem_closure) return addr_hash(ts_closure_identity(ks));
     int64_t slots = map_sum(m);
     return slots ? tsi_sum_hash(ks, slots) : addr_hash(ks);
   }
@@ -866,6 +867,8 @@ static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
 static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
   if (m->key_kind == TS_MAP_KEY_STR) return ts_str_eq(e->ks, ks);
   if (m->key_kind == TS_MAP_KEY_OBJ) {
+    if (m->kops == &ts_elem_closure)
+      return ts_closure_identity(e->ks) == ts_closure_identity(ks);
     int64_t slots = map_sum(m);
     if (!slots) return e->ks == ks;
     // A key is looked up by `SameValueZero`, which differs from `===` in one

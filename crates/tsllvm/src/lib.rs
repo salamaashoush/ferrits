@@ -22,6 +22,7 @@ pub mod loader;
 pub mod mir;
 pub mod rc;
 pub mod regex;
+mod relation;
 pub mod rt;
 pub mod runtime;
 pub mod shard;

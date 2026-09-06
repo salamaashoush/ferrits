@@ -8,6 +8,20 @@ impl<'a> Builder<'a> {
         self.span = stmt.span();
         match stmt {
             Statement::VariableDeclaration(d) => self.var_decl(d),
+            Statement::ClassDeclaration(class) => {
+                let Some(key) = self.a.local_class_nodes.get(&(self.scope, class.node_id())).cloned() else {
+                    return err(self.file, class.span, "this class declaration has no layout");
+                };
+                let (rv, ty, repr) = self.constructor_value(&key, class.span)?;
+                let Some(sym) = class.id.as_ref().and_then(|id| self.sym_of(id)) else {
+                    return err(self.file, class.span, "a class declaration needs a binding");
+                };
+                let local = self.body.new_local(ty, repr, class.id.as_ref().map(|id| id.name.to_string()));
+                self.vars.insert(sym, local);
+                self.emit(StmtKind::StorageLive(local));
+                self.emit(StmtKind::Assign(Place::Local(local), rv));
+                Ok(())
+            }
             Statement::ExpressionStatement(e) => {
                 // `X.prototype.m = function () { ... }` is the definition site
                 // of an extension and emits nothing: the body is a function of

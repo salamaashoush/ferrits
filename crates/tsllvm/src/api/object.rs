@@ -254,10 +254,11 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     {
         return Ok(target.clone());
     }
-    let Ty::Shape(ti) = target.inner() else {
-        return Err(format!("`Object.assign` needs an object with a declared layout, got `{target}`"));
+    let ti = match target.inner() {
+        Ty::Shape(ti) => Some(*ti),
+        Ty::Fn(signature) => signature.properties,
+        _ => return Err(format!("`Object.assign` needs an object with a declared layout, got `{target}`")),
     };
-    let ti = *ti;
     let mut sources = Vec::new();
     for (n, s) in args.iter().enumerate().skip(1) {
         let Ty::Shape(si) = s.inner() else {
@@ -266,8 +267,15 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             ));
         };
         sources.push(*si);
+        if matches!(target.inner(), Ty::Fn(_)) {
+            for field in r.fields_of(*si) {
+                if !r.compatible(&field.ty, &Ty::Unknown) {
+                    return Err(format!("function property `{}` cannot yet store `{}`", field.name, field.ty));
+                }
+            }
+        }
     }
-    let tfields = r.fields_of(ti);
+    let tfields = ti.map(|ti| r.fields_of(ti)).unwrap_or_default();
     let fits = |r: &dyn Ret, si: u32| {
         r.fields_of(si)
             .iter()
@@ -277,7 +285,7 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Ok(target.clone());
     }
     let mut fields: Vec<crate::infer::Field> = Vec::new();
-    for sh in std::iter::once(ti).chain(sources) {
+    for sh in ti.into_iter().chain(sources) {
         for f in ordered(r, sh) {
             match fields.iter_mut().find(|g| g.name == f.name) {
                 Some(g) => *g = f,
@@ -285,7 +293,14 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             }
         }
     }
-    Ok(Ty::Shape(r.intern_shape(fields)))
+    let properties = r.intern_shape(fields);
+    if let Ty::Fn(signature) = target.inner() {
+        let mut signature = signature.clone();
+        signature.properties = Some(properties);
+        Ok(Ty::Fn(signature))
+    } else {
+        Ok(Ty::Shape(properties))
+    }
 }
 
 /// A layout's fields in the order it enumerates them, which is the order the

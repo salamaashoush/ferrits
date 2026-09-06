@@ -3,6 +3,12 @@
 
 use super::*;
 
+struct ArgumentTypes<'s> {
+    params: &'s [Ty],
+    min_args: usize,
+    rest: bool,
+}
+
 /// What `api::Ret` is given: the call's argument types, whatever was written
 /// in angle brackets, and the checker itself for the two rules that intern.
 ///
@@ -99,6 +105,7 @@ pub fn written_name(e: &Expression<'_>) -> Option<String> {
 }
 
 impl crate::api::Ret for RetCtx<'_, '_> {
+    fn compatible(&self, got: &Ty, want: &Ty) -> bool { self.inf.compatible(got, want) }
     fn args(&self) -> &[Ty] {
         &self.args
     }
@@ -1641,6 +1648,44 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>, hint: Option<&Ty>) -> Ty {
+        // Named classes keep their direct allocation path. A constructor
+        // held in a variable, property, or returned by a call is a value.
+        let held = self.class_value(&n.callee)
+            .is_some_and(|class| self.a.class_closures.contains_key(&class))
+            || match n.callee.without_parentheses() {
+            Expression::Identifier(id) => self.sym_of(id)
+                .and_then(|s| self.var_ty_of(s)).is_some(),
+            Expression::StaticMemberExpression(m) => match self.module_of(&m.object) {
+                Some(Dep::File(file)) => self.exports[file as usize]
+                    .get(m.property.name.as_str()).is_some_and(|e| e.var.is_some()),
+                None => !matches!(&m.object, Expression::Identifier(id) if self.sym_of(id).is_none()),
+                _ => false,
+            },
+            _ => true,
+        };
+        if held {
+            let callee = self.tc_expr(&n.callee, None);
+            if let Ty::Fn(sig) = callee.inner() {
+                let sig = (**sig).clone();
+                if !sig.construct {
+                    self.err(n.span, "this function has no construct signature");
+                    return Ty::Error;
+                }
+                if sig.abstract_construct {
+                    self.err(n.span, "an abstract constructor cannot be invoked");
+                    return Ty::Error;
+                }
+                if callee.is_opt() {
+                    self.err(n.span, "this constructor may be null or undefined");
+                }
+                self.tc_arguments(&n.arguments, n.span,
+                    ArgumentTypes { params: &sig.params, min_args: sig.min_args, rest: sig.rest },
+                    "this constructor");
+                return sig.ret;
+            }
+            self.err(n.span, "this value has no construct signature");
+            return Ty::Error;
+        }
         // `new Box<string>(...)`, where the class the arguments name is built
         // here if this is the first time anything asked for it.
         let cname = match self.new_class(n) {
@@ -4081,6 +4126,20 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
+        if let Some((generic, public)) = self.generic_alias(&c.callee) {
+            if let Some(symbol) = self.value_symbol(&c.callee) { self.a.captured.insert(symbol); }
+            if self.cur_fn.is_none()
+                && let Some(symbol) = self.value_symbol(&c.callee)
+                && let Some((file, initializer)) = self.const_initializers.get(&symbol)
+                && *file == self.file && c.span.start < initializer.span().start
+            {
+                self.err(c.span, "this binding is used before its declaration");
+            }
+            let exposed = public.map(|_| self.tc_value_call(c));
+            let result = self.tc_generic_call(c, &generic, hint);
+            self.a.static_alias_calls.insert((self.scope, c.node_id()));
+            return exposed.unwrap_or(result);
+        }
         // `Object.defineProperty(X.prototype, "m", { get() { ... } })`, which
         // is the definition site of a computed property the program declared.
         // It emits nothing and its descriptor is read where the extensions are
@@ -4160,13 +4219,9 @@ impl<'a> Infer<'a> {
                 self.err(c.span, format!("`{cls}` has no base class"));
                 return Ty::Void;
             };
-            let params = self.a.classes[&base].ctor.clone().unwrap_or_default();
-            for (arg, want) in c.arguments.iter().zip(&params) {
-                if let Some(e) = arg.as_expression() {
-                    let got = self.tc_expr(e, Some(want));
-                    self.check_assign(e.span(), &got, want);
-                }
-            }
+            let sig = self.a.class_base_signatures.get(&cls).cloned()
+                .unwrap_or_else(|| self.a.classes[&base].constructor_type());
+            self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super`");
             return Ty::Void;
         }
         if let Some(t) = self.tc_call_apply(c) {
@@ -5359,6 +5414,12 @@ impl<'a> Infer<'a> {
             if let Some(sig) = self.foreign_field(&recv, &prop) {
                 return self.tc_foreign_call(c, &sig, c.span);
             }
+            if let Ty::Class(class) = &recv
+                && !self.a.class_member_visible(class, &prop)
+            {
+                self.err(m.span, format!("`{class}` has no property `{prop}`"));
+                return Ty::Error;
+            }
             // A field holding a function is callable through the property that
             // names it. It is not a method: there is no receiver, and the call
             // goes through the closure the field holds.
@@ -5375,6 +5436,10 @@ impl<'a> Infer<'a> {
                     _ => None,
                 });
             if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
+                if ft.construct {
+                    self.err(c.span, "a constructor must be invoked with `new`");
+                    return Ty::Error;
+                }
                 // A test that ruled the field's `undefined` out is what makes
                 // the call legal, so what decides is the narrowed type of the
                 // path rather than what the layout declares. Reading only the
@@ -5391,31 +5456,8 @@ impl<'a> Infer<'a> {
                 // `(...args: string[]) => number` as one `string` too many
                 // and the first as a `string[]`, which is what
                 // `Pipeable.pipe` is.
-                if ft.rest {
-                    let what = format!("`{prop}`");
-                    self.tc_call_args_rest(c, &ft.params, ft.min_args, true, &what);
-                } else {
-                    for (arg, want) in c.arguments.iter().zip(&ft.params) {
-                        if let Some(e) = arg.as_expression() {
-                            let got = self.tc_expr(e, Some(want));
-                            self.check_assign(e.span(), &got, want);
-                        }
-                    }
-                    if c.arguments.len() < ft.min_args || c.arguments.len() > ft.params.len() {
-                        let bound = if ft.min_args == ft.params.len() {
-                            format!("{}", ft.params.len())
-                        } else {
-                            format!("{}..{}", ft.min_args, ft.params.len())
-                        };
-                        self.err(
-                            c.span,
-                            format!(
-                                "`{prop}` takes {bound} argument(s), given {}",
-                                c.arguments.len()
-                            ),
-                        );
-                    }
-                }
+                let what = format!("`{prop}`");
+                self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, &what);
                 // A field that may not hold a function has to be called with
                 // `?.()`, and then the answer may be `undefined` too.
                 if optional && !c.optional {
@@ -5704,6 +5746,10 @@ impl<'a> Infer<'a> {
         if callee.is_opt() && !c.optional {
             self.err(c.span, "this value may be null; narrow it before calling");
         }
+        if ft.construct {
+            self.err(c.span, "a constructor must be invoked with `new`");
+            return Ty::Error;
+        }
         // An overload set: the type is the widest of its signatures, which is
         // the one entry a closure has, and every call any signature accepts
         // fits it. What the widest does *not* say is which calls those are,
@@ -5741,12 +5787,8 @@ impl<'a> Infer<'a> {
         // named function does. Checking argument against parameter by position
         // instead read `f("x", "y")` on a `(...paths: string[]) => string` as
         // a `string` where a `string[]` was wanted.
-        let ret = if ft.rest {
-            self.tc_call_args_rest(c, &ft.params, ft.min_args, true, "this function");
-            ft.ret.clone()
-        } else {
-            self.tc_call_args_min(c, &ft.params, ft.min_args, ft.ret.clone(), "this function")
-        };
+        self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, "this function");
+        let ret = ft.ret.clone();
         if let Some(narrow) = matched {
             self.a.narrow_call.insert((self.scope, c.node_id()), narrow.clone());
             return if c.optional && callee.is_opt() { narrow.opt() } else { narrow };
@@ -5950,14 +5992,19 @@ impl<'a> Infer<'a> {
         sig_rest: bool,
         what: &str,
     ) {
-        struct S<'x> {
-            params: &'x [Ty],
-            min_args: usize,
-            rest: bool,
-        }
-        let sig = S { params: sig_params, min_args: sig_min_args, rest: sig_rest };
+        self.tc_arguments(&c.arguments, c.span,
+            ArgumentTypes { params: sig_params, min_args: sig_min_args, rest: sig_rest }, what);
+    }
+
+    fn tc_arguments(
+        &mut self,
+        arguments: &'a oxc_allocator::Vec<'a, Argument<'a>>,
+        span: Span,
+        sig: ArgumentTypes<'_>,
+        what: &str,
+    ) {
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
-        let Some(flat) = self.flat_args(c) else { return };
+        let Some(flat) = self.flat_arguments(arguments, span) else { return };
         let n = flat.len();
         // A spread of an array stands for however many arguments it holds, so
         // the count is not known and only the rule about where it may land is
@@ -5975,7 +6022,7 @@ impl<'a> Infer<'a> {
             let want = fixed + len;
             if n != want {
                 self.err(
-                    c.span,
+                    span,
                     format!("{what} expects {want} argument(s), got {n}"),
                 );
             }
@@ -5983,12 +6030,12 @@ impl<'a> Infer<'a> {
             // fall through to the per-argument checks below
         } else if n < sig.min_args {
             self.err(
-                c.span,
+                span,
                 format!("{what} expects at least {} argument(s), got {n}", sig.min_args),
             );
         } else if !sig.rest && n > sig.params.len() {
             self.err(
-                c.span,
+                span,
                 format!(
                     "{what} expects {}..{} argument(s), got {n}",
                     sig.min_args,

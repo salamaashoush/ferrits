@@ -7,6 +7,94 @@
 use super::*;
 use crate::infer::VSlot;
 
+/// A call's argument slots, filled in source order. Tuple spreads contribute
+/// fixed slots; array spreads append to the rest array at the point they are
+/// evaluated. Calls and constructors use this same packing state.
+struct ArgumentPack<'s> {
+    params: &'s [Ty],
+    reprs: &'s [Repr],
+    rest: Option<&'s Ty>,
+    fixed: usize,
+    index: usize,
+    out: Vec<Operand>,
+    items: Vec<Operand>,
+    array: Option<Operand>,
+}
+
+impl<'s> ArgumentPack<'s> {
+    fn new(params: &'s [Ty], reprs: &'s [Repr], rest: bool) -> Self {
+        Self {
+            params, reprs, rest: rest.then(|| params.last()).flatten(),
+            fixed: params.len() - usize::from(rest), index: 0,
+            out: Vec::new(), items: Vec::new(), array: None,
+        }
+    }
+
+    fn expected(&self, b: &Builder<'_>) -> Option<(Ty, Repr)> {
+        if self.index < self.fixed {
+            return Some((self.params[self.index].clone(),
+                self.reprs.get(self.index).copied().unwrap_or(Repr::F64)));
+        }
+        match self.rest {
+            Some(Ty::Tuple(parts)) => parts.get(self.index - self.fixed)
+                .map(|t| (t.clone(), Repr::F64)),
+            Some(Ty::Array(elem)) => Some(((**elem).clone(), b.elem_r(elem))),
+            _ => None,
+        }
+    }
+
+    fn push(&mut self, b: &mut Builder<'_>, value: Operand) {
+        if self.index < self.fixed {
+            self.out.push(value);
+        } else if let (Some(array), Some(Ty::Array(elem))) = (&self.array, self.rest) {
+            let repr = b.elem_r(elem);
+            let slot = b.slot_temp((**elem).clone(), repr, array);
+            let push = b.rt_call("ts_array_push_slot", vec![array.clone()], (**elem).clone(), repr);
+            b.emit(StmtKind::Assign(Place::Local(slot), push));
+            b.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
+        } else {
+            self.items.push(value);
+        }
+        self.index += 1;
+    }
+
+    fn array(&mut self, b: &mut Builder<'_>, elem: &Ty) -> Operand {
+        if let Some(array) = &self.array { return array.clone(); }
+        let array = b.into_temp(
+            RValue::Array {
+                elem: elem.clone(), elem_repr: b.elem_r(elem),
+                items: std::mem::take(&mut self.items),
+            },
+            Ty::Array(Box::new(elem.clone())), Repr::F64,
+        );
+        self.array = Some(array.clone());
+        array
+    }
+
+    fn finish(mut self, b: &mut Builder<'_>, span: Span) -> R<Vec<Operand>> {
+        let Some(rest) = self.rest else { return Ok(self.out) };
+        while self.out.len() < self.fixed {
+            let i = self.out.len();
+            self.out.push(zero_of(&self.params[i], self.reprs.get(i).copied().unwrap_or(Repr::F64)));
+        }
+        let packed = match rest {
+            Ty::Tuple(parts) => {
+                let Some(&shape) = b.a.tuple_shape.get(parts) else {
+                    return err(b.file, span, "unknown tuple layout for a rest parameter");
+                };
+                for ty in parts.iter().skip(self.items.len()) {
+                    self.items.push(zero_of(ty, Repr::F64));
+                }
+                b.into_temp(RValue::Tuple { shape, items: self.items }, rest.clone(), Repr::F64)
+            }
+            Ty::Array(elem) => self.array(b, elem),
+            _ => return err(b.file, span, "a rest parameter should be an array or tuple"),
+        };
+        self.out.push(packed);
+        Ok(self.out)
+    }
+}
+
 impl<'a> Builder<'a> {
     /// A call to a runtime helper. The table says whether it can throw, which
     /// decides whether it stays inside the block or ends it with an unwind
@@ -195,139 +283,68 @@ impl<'a> Builder<'a> {
     /// packed into the rest array, which is the same array JavaScript builds
     /// for a rest parameter.
     fn args_for(&mut self, c: &'a CallExpression<'a>, sig: &FnSig) -> R<Vec<Operand>> {
-        let flat = self.flat_args(c)?;
-        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
-        // An argument list is evaluated left to right, so a bare local read
-        // early has to be taken before anything later can write to it.
-        let impure_from = arg_impure_from(&flat, |e| self.pure_expr(e));
-        let mut out = Vec::new();
-        for (i, src) in flat.iter().enumerate().take(fixed) {
-            let want = sig.params[i].clone();
-            let wr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            out.push(self.arg_value(src, &want, wr, i + 1 < impure_from)?);
-        }
-        if !sig.rest {
-            return Ok(out);
-        }
-        // A fixed parameter the call left off, which only a rest signature
-        // reaches: `pad_and_count` is what fills one in everywhere else and it
-        // declines a rest, there being no count to append. An optional needs
-        // none, its absence being a value the slot holds, so the padding alone
-        // is the whole of it. Without this `timeLog()` passed the rest array
-        // where `label` goes and the body read an array as a string.
-        while out.len() < fixed {
-            let i = out.len();
-            let want = sig.params[i].clone();
-            let wr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            out.push(zero_of(&want, wr));
-        }
-        // A rest whose type is a tuple has a fixed length, so the arguments
-        // are packed into one rather than appended to an array. It is the
-        // same value a literal `[1, "s"]` builds, so the callee binds an
-        // ordinary tuple and nothing downstream knows a rest was written.
-        if let Some(Ty::Tuple(parts)) = sig.params.last().cloned() {
-            let Some(&shape) = self.a.tuple_shape.get(&parts) else {
-                return err(self.file, c.span, "unknown tuple layout for a rest parameter");
-            };
-            let mut items = Vec::new();
-            for (i, src) in flat.iter().enumerate().skip(fixed) {
-                let want = parts.get(i - fixed).cloned().unwrap_or(Ty::Void);
-                items.push(self.arg_value(src, &want, Repr::F64, i + 1 < impure_from)?);
-            }
-            let tup = self.into_temp(
-                RValue::Tuple { shape, items },
-                Ty::Tuple(parts),
-                Repr::F64,
-            );
-            out.push(tup);
-            return Ok(out);
-        }
-        let Some(Ty::Array(elem)) = sig.params.last().cloned() else {
-            return err(self.file, c.span, "a rest parameter should be an array");
-        };
-        let elem = (*elem).clone();
-        let elem_repr = self.elem_r(&elem);
-        // The written-out arguments make the array and each spread appends
-        // what it holds, in the order they appear. A rest parameter's array is
-        // the callee's own, so the elements are copied rather than the
-        // caller's array handed over: `function f(...xs) { xs.push(1) }` must
-        // not grow what the caller spread.
-        let mut items = Vec::new();
-        let mut rests = Vec::new();
-        for (i, src) in flat.iter().enumerate().skip(fixed) {
-            match src {
-                ArgSrc::Rest(e) => rests.push((items.len(), *e)),
-                _ => items.push(self.arg_value(src, &elem, elem_repr, i + 1 < impure_from)?),
-            }
-        }
-        let arr_ty = Ty::Array(Box::new(elem.clone()));
-        let arr = self.into_temp(
-            RValue::Array { elem: elem.clone(), elem_repr, items },
-            arr_ty,
-            Repr::F64,
-        );
-        for (_, e) in rests {
-            self.append_spread(e, &arr, &elem, elem_repr, c.span)?;
-        }
-        out.push(arr);
-        Ok(out)
+        self.lower_arguments(&c.arguments, c.span, &sig.params, &sig.param_repr, sig.rest)
     }
 
-    /// The arguments a call passes, with a tuple spread written out. The tuple
-    /// is evaluated once and each element read from it, which is what keeps a
-    /// spread the same fixed-arity call as writing the arguments out.
-    fn flat_args(&mut self, c: &'a CallExpression<'a>) -> R<Vec<ArgSrc<'a>>> {
-        self.flat_arguments(&c.arguments, c.span)
-    }
-
-    /// The same flattening for a `new`, whose arguments are the same list.
-    pub(in crate::build) fn flat_arguments(
+    pub(in crate::build) fn lower_arguments(
         &mut self,
         arguments: &'a oxc_allocator::Vec<'a, Argument<'a>>,
-        c_span: Span,
-    ) -> R<Vec<ArgSrc<'a>>> {
-        let mut out = Vec::new();
-        for arg in arguments {
-            match arg {
-                Argument::SpreadElement(sp) => {
-                    // An array's length is not known here, so it is not
-                    // written out: the rest array collects it with a loop.
-                    // The checker has already refused one that lands anywhere
-                    // else.
-                    let at = self.node_ty_opt(sp.argument.node_id());
-                    // `arguments` is a `TsArray` under its own name, so it
-                    // collects into a rest the way an array does.
-                    if at
-                        .as_ref()
-                        .is_some_and(|t| matches!(t.inner(), Ty::Array(_) | Ty::Arguments))
-                    {
-                        out.push(ArgSrc::Rest(&sp.argument));
-                        continue;
+        span: Span,
+        params: &[Ty],
+        reprs: &[Repr],
+        rest: bool,
+    ) -> R<Vec<Operand>> {
+        let mut pack = ArgumentPack::new(params, reprs, rest);
+        for (i, arg) in arguments.iter().enumerate() {
+            let later = self.rest_impure(arguments[i + 1..].iter().map(|a| a.as_expression()));
+            if let Argument::SpreadElement(sp) = arg {
+                let ty = self.node_ty(sp.argument.node_id());
+                if matches!(ty.inner(), Ty::Array(_) | Ty::Arguments) {
+                    let Some(Ty::Array(elem)) = pack.rest else {
+                        return err(self.file, sp.span, "an array spread needs an array rest parameter");
+                    };
+                    if pack.index < pack.fixed {
+                        return err(self.file, sp.span, "an array spread cannot fill fixed parameters");
                     }
-                    let (rv, t, r) = self.expr(&sp.argument)?;
-                    let o = self.materialise(rv, t.clone(), r);
-                    let Ty::Tuple(parts) = t.inner().clone() else {
-                        return err(self.file, sp.span, format!("a spread of `{t}` is not supported yet in the MIR builder"));
-                    };
-                    let Some(&shape) = self.a.tuple_shape.get(&parts) else {
-                        return err(self.file, sp.span, "this tuple type has no layout");
-                    };
-                    let Some(base) = o.local() else {
-                        return err(self.file, sp.span, "this spread is not supported yet in the MIR builder");
-                    };
-                    for (i, p) in parts.iter().enumerate() {
-                        out.push(ArgSrc::Field(base, i as u32, shape, p.clone()));
-                    }
+                    let array = pack.array(self, elem);
+                    self.append_spread(&sp.argument, &array, elem, self.elem_r(elem), span)?;
+                    continue;
                 }
-                other => match other.as_expression() {
-                    Some(e) => out.push(ArgSrc::Expr(e)),
-                    None => {
-                        return err(self.file, c_span, "this argument form is not supported yet in the MIR builder")
-                    }
-                },
+                let (rv, ty, repr) = self.expr(&sp.argument)?;
+                let tuple = self.materialise(rv, ty.clone(), repr);
+                let Ty::Tuple(parts) = ty.inner() else {
+                    return err(self.file, sp.span, "this spread needs a tuple or array");
+                };
+                let Some(&shape) = self.a.tuple_shape.get(parts) else {
+                    return err(self.file, sp.span, "this tuple type has no layout");
+                };
+                let base = self.into_temp(RValue::Use(tuple), ty.clone(), repr).local().unwrap();
+                for (index, from) in parts.iter().enumerate() {
+                    let Some((want, wr)) = pack.expected(self) else { continue };
+                    let load = RValue::Load(Place::Field {
+                        base, index: index as u32, owner: FieldOwner::Tuple(shape),
+                    });
+                    let (rv, ty, repr) = self.convert(load, from.clone(), Repr::F64, &want, wr);
+                    let value = self.materialise(rv, ty, repr);
+                    pack.push(self, value);
+                }
+            } else {
+                let Some(e) = arg.as_expression() else {
+                    return err(self.file, span, "this argument form is not supported");
+                };
+                if let Some((want, wr)) = pack.expected(self) {
+                    let (rv, ty, repr) = self.expr_as(e, &want, wr)?;
+                    let value = self.materialise(rv, ty.clone(), repr);
+                    let value = self.snapshot(value, &ty, repr, later);
+                    pack.push(self, value);
+                } else {
+                    // An ignored argument still runs its side effects.
+                    let (rv, _, _) = self.expr(e)?;
+                    self.emit(StmtKind::Eval(rv));
+                }
             }
         }
-        Ok(out)
+        pack.finish(self, span)
     }
 
     /// The function a tagged value holds, read out after the tag says it is
@@ -362,42 +379,6 @@ impl<'a> Builder<'a> {
         self.start(good);
         let read = self.tagged_member_read(&of, member, held, Repr::F64);
         Some((read, member.clone()))
-    }
-
-    pub(in crate::build) fn arg_value(
-        &mut self,
-        src: &ArgSrc<'a>,
-        want: &Ty,
-        wr: Repr,
-        later: bool,
-    ) -> R<Operand> {
-        if let ArgSrc::Rest(e) = src {
-            return err(
-                self.file,
-                e.span(),
-                "a spread argument must either have a tuple type or be passed to a rest parameter",
-            );
-        }
-        match src {
-            ArgSrc::Expr(e) => {
-                let (rv, t, r) = self.expr_as(e, want, wr)?;
-                let o = self.materialise(rv, t.clone(), r);
-                Ok(self.snapshot(o, &t, r, later))
-            }
-            // A spread reads out of a tuple already built, so nothing later
-            // in the list can move it.
-            ArgSrc::Field(base, index, shape, ty) => {
-                let load = RValue::Load(Place::Field {
-                    base: *base,
-                    index: *index,
-                    owner: FieldOwner::Tuple(*shape),
-                });
-                let (rv, t, r) = self.convert(load, ty.clone(), Repr::F64, want, wr);
-                Ok(self.materialise(rv, t, r))
-            }
-            // Refused above, before the match, because it has no single value.
-            ArgSrc::Rest(e) => err(self.file, e.span(), "this spread has no single value"),
-        }
     }
 
     pub(in crate::build) fn args_as(
@@ -494,6 +475,25 @@ impl<'a> Builder<'a> {
         let node = c.node_id();
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+
+        if self.a.static_alias_calls.contains(&(self.scope, node))
+            && let Some(key) = self.a.call_target.get(&(self.scope, node))
+            && let Some(sig) = self.a.fns.get(key).cloned()
+        {
+            let (value, value_ty, value_repr) = self.expr(&c.callee)?;
+            let value = self.materialise(value, value_ty, value_repr);
+            let name = match c.callee.without_parentheses() {
+                Expression::Identifier(id) => id.name.as_str(),
+                Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+                _ => "binding",
+            };
+            let message = self.intern(&format!("Cannot access '{name}' before initialization"));
+            let check = self.rt_call("ts_check_initialized", vec![value, Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(check));
+            let actual = if sig.is_async { Ty::Promise(Box::new(sig.ret.clone())) } else { sig.ret.clone() };
+            let (value, got, rr) = self.call_free(&sig, c, actual, sig.ret_repr)?;
+            return Ok(self.convert(value, got, rr, &ty, repr));
+        }
 
         // The definition site of a computed property, which emits nothing: the
         // getter is a body of its own and there is no descriptor to install.
@@ -1067,16 +1067,16 @@ impl<'a> Builder<'a> {
                 {
                     let (rv, t, r) = self.expr(&c.callee)?;
                     let Ty::Fn(f) = t.inner().clone() else { unreachable!("just matched") };
-                    let held = self.materialise(rv, t, r);
-                    let args = self.closure_args(c, &f)?;
-                    let n = c.arguments.len();
+                    let held = self.materialise(rv, t.clone(), r);
+                    let impure = self.rest_impure(c.arguments.iter().map(|a| a.as_expression()));
+                    let held = self.snapshot(held, &t, r, impure);
+                    let (args, count) = self.closure_args(c, &f)?;
                     let rv = self
-                        .closure_call(Callee::Closure(held), args, n, f.ret.clone(), Repr::F64);
+                        .closure_call_n(Callee::Closure(held), args, count, f.ret.clone(), Repr::F64);
                     return self.narrowed_call(c, rv, f.ret.clone());
                 }
                 if matches!(self.body.ty_of(l).inner(), Ty::Fn(_)) {
                     let Ty::Fn(f) = self.body.ty_of(l).inner().clone() else { unreachable!() };
-                    let args = self.closure_args(c, &f)?;
                     // A captured local lives in a cell, and the closure is
                     // what the cell holds rather than the cell itself.
                     // Calling the cell read its one word as the code pointer
@@ -1086,9 +1086,12 @@ impl<'a> Builder<'a> {
                     } else {
                         Place::Local(l)
                     };
-                    let callee = Callee::Closure(Operand::Copy(place));
-                    let n = c.arguments.len();
-                    let rv = self.closure_call(callee, args, n, f.ret.clone(), Repr::F64);
+                    let ty = Ty::Fn(f.clone());
+                    let impure = self.rest_impure(c.arguments.iter().map(|a| a.as_expression()));
+                    let held = self.snapshot(Operand::Copy(place), &ty, Repr::F64, impure);
+                    let callee = Callee::Closure(held);
+                    let (args, count) = self.closure_args(c, &f)?;
+                    let rv = self.closure_call_n(callee, args, count, f.ret.clone(), Repr::F64);
                     return self.narrowed_call(c, rv, f.ret.clone());
                 }
             }
@@ -1142,11 +1145,12 @@ impl<'a> Builder<'a> {
     fn value_call(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
         if let Ty::Fn(f) = self.node_ty(c.callee.node_id()).inner().clone() {
             let (rv, t, r) = self.expr(&c.callee)?;
-            let held = self.materialise(rv, t, r);
-            let args = self.closure_args(c, &f)?;
-            let n = c.arguments.len();
+            let held = self.materialise(rv, t.clone(), r);
+            let impure = self.rest_impure(c.arguments.iter().map(|a| a.as_expression()));
+            let held = self.snapshot(held, &t, r, impure);
+            let (args, count) = self.closure_args(c, &f)?;
             let rv =
-                self.closure_call(Callee::Closure(held), args, n, f.ret.clone(), Repr::F64);
+                self.closure_call_n(Callee::Closure(held), args, count, f.ret.clone(), Repr::F64);
             return self.narrowed_call(c, rv, f.ret.clone());
         }
         // A C function, reached the same way and lowered to one `call` with the
@@ -1606,71 +1610,42 @@ impl<'a> Builder<'a> {
         &mut self,
         c: &'a CallExpression<'a>,
         f: &crate::ty::FnTy,
-    ) -> R<Vec<Operand>> {
+    ) -> R<(Vec<Operand>, Operand)> {
         let reprs = vec![Repr::F64; f.params.len()];
-        if !f.rest {
-            let mut args = self.args_as(c, &f.params, &reprs)?;
-            self.pad_closure_args(&mut args, &f.params);
-            return Ok(args);
-        }
-        let fixed = f.params.len() - 1;
-        let one = |me: &mut Self, i: usize, want: &Ty, wr: Repr| -> R<Operand> {
-            let Some(e) = c.arguments[i].as_expression() else {
-                return err(
-                    me.file,
-                    c.span,
-                    "spread arguments are not supported yet in the MIR builder",
-                );
-            };
-            let (rv, t, r) = me.expr_as(e, want, wr)?;
-            let o = me.materialise(rv, t.clone(), r);
-            let later =
-                me.rest_impure(c.arguments[i + 1..].iter().map(|a| a.as_expression()));
-            Ok(me.snapshot(o, &t, r, later))
-        };
-        let mut out = Vec::new();
-        for i in 0..fixed.min(c.arguments.len()) {
-            let want = f.params[i].clone();
-            out.push(one(self, i, &want, Repr::F64)?);
-        }
-        // A fixed parameter the call left off, which the minimum allows where
-        // it has a default or a `?`.
-        for t in f.params.iter().take(fixed).skip(out.len()) {
-            out.push(zero_of(t, Repr::F64));
-        }
-        // A tuple rest is a fixed arity wearing a rest's syntax, so what goes
-        // in is the tuple a literal would build.
-        if let Some(Ty::Tuple(parts)) = f.params.last().cloned() {
-            let Some(&shape) = self.a.tuple_shape.get(&parts) else {
-                return err(self.file, c.span, "unknown tuple layout for a rest parameter");
-            };
-            let mut items = Vec::new();
-            for i in fixed..c.arguments.len() {
-                let want = parts.get(i - fixed).cloned().unwrap_or(Ty::Void);
-                items.push(one(self, i, &want, Repr::F64)?);
+        let mut args = self.lower_arguments(&c.arguments, c.span, &f.params, &reprs, f.rest)?;
+        self.pad_closure_args(&mut args, &f.params);
+        let count = self.argument_count(&c.arguments, f, &args);
+        Ok((args, count))
+    }
+
+    /// The number of source arguments, before a rest parameter packs them.
+    /// A spread contributes its elements, not one argument for the spread.
+    pub(in crate::build) fn argument_count(
+        &mut self,
+        arguments: &'a oxc_allocator::Vec<'a, Argument<'a>>,
+        sig: &crate::ty::FnTy,
+        args: &[Operand],
+    ) -> Operand {
+        let mut given = 0;
+        let mut dynamic = false;
+        for arg in arguments {
+            match arg {
+                Argument::SpreadElement(sp) => match self.node_ty(sp.argument.node_id()).inner() {
+                    Ty::Tuple(items) => given += items.len(),
+                    Ty::Array(_) | Ty::Arguments => dynamic = true,
+                    _ => {},
+                },
+                _ => given += 1,
             }
-            let tup =
-                self.into_temp(RValue::Tuple { shape, items }, Ty::Tuple(parts), Repr::F64);
-            out.push(tup);
-            return Ok(out);
         }
-        let Some(Ty::Array(elem)) = f.params.last().cloned() else {
-            return err(self.file, c.span, "a rest parameter should be an array");
-        };
-        let elem = (*elem).clone();
-        let elem_repr = self.elem_r(&elem);
-        let mut items = Vec::new();
-        for i in fixed..c.arguments.len() {
-            items.push(one(self, i, &elem, elem_repr)?);
+        if dynamic && sig.rest {
+            let packed = args.last().cloned().expect("a rest signature has a packed argument");
+            let len = self.into_temp(RValue::Len(packed), Ty::Num, Repr::Int);
+            self.into_temp(RValue::Binary(BinOp::Add, len,
+                Operand::Const(Const::Int((sig.params.len() - 1) as i64))), Ty::Num, Repr::Int)
+        } else {
+            Operand::Const(Const::Int(given as i64))
         }
-        let arr_ty = Ty::Array(Box::new(elem.clone()));
-        let arr = self.into_temp(
-            RValue::Array { elem, elem_repr, items },
-            arr_ty,
-            Repr::F64,
-        );
-        out.push(arr);
-        Ok(out)
     }
 
     pub(in crate::build) fn pad_closure_args(&mut self, args: &mut Vec<Operand>, params: &[Ty]) {
@@ -1837,7 +1812,7 @@ impl<'a> Builder<'a> {
         }
         let out = Ty::Fn(Box::new(sig.as_value()));
         Ok(Some((
-            RValue::Closure { func, env: vec![looked_up, value], env_shape },
+            RValue::Closure { func, env: vec![looked_up, value], env_shape, kind: ClosureKind::Fresh },
             out,
             Repr::F64,
         )))
@@ -1945,7 +1920,7 @@ impl<'a> Builder<'a> {
             }
         };
         (
-            RValue::Closure { func: format!("ts.{key}.thunk"), env: Vec::new(), env_shape },
+            RValue::Closure { func: format!("ts.{key}.thunk"), env: Vec::new(), env_shape, kind: ClosureKind::Static },
             ty,
             Repr::F64,
         )
@@ -3302,43 +3277,17 @@ impl<'a> Builder<'a> {
             let value =
                 self.union_field(recv, *u, prop, &fty, Repr::F64, c.span)?;
             let held = self.into_temp(value, fty, Repr::F64);
-            let args = self.closure_args(c, &sig)?;
-            let n = c.arguments.len();
+            let (args, count) = self.closure_args(c, &sig)?;
             let rv =
-                self.closure_call(Callee::Closure(held), args, n, sig.ret.clone(), Repr::F64);
+                self.closure_call_n(Callee::Closure(held), args, count, sig.ret.clone(), Repr::F64);
             let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone())?;
             let (rv, _, _) = self.convert(rv, t, r, ty, repr);
             return Ok(Some(rv));
         }
-        let (index, owner, fty) = match &base {
-            Ty::Shape(i) => {
-                let sh = &self.a.shapes[*i as usize];
-                match sh.field(prop) {
-                    Some((n, f)) if callable(&f.ty) => {
-                        (n, FieldOwner::Shape(*i), f.ty.inner().clone())
-                    }
-                    _ => return Ok(None),
-                }
-            }
-            Ty::Class(name) => {
-                let Some(info) = self.a.classes.get(name) else { return Ok(None) };
-                match info.field(prop) {
-                    Some((n, f)) if callable(&f.ty) => {
-                        (n, FieldOwner::Class(name.clone()), f.ty.inner().clone())
-                    }
-                    _ => return Ok(None),
-                }
-            }
-            _ => return Ok(None),
-        };
-        let Some(l) = recv.local() else {
-            return err(self.file, c.span, "this call needs its receiver in a local");
-        };
-        let held = self.into_temp(
-            RValue::Load(Place::Field { base: l, index: index as u32, owner }),
-            fty.clone(),
-            Repr::F64,
-        );
+        let Some((value, field_ty, field_repr)) = self.named_field_value(recv, &base, prop, c.span)? else { return Ok(None) };
+        if !callable(&field_ty) { return Ok(None); }
+        let held = self.materialise(value, field_ty.clone(), field_repr);
+        let fty = field_ty.inner().clone();
         let (held, fty) = match self.fn_out_of_tagged(held.clone(), &fty) {
             Some(pair) => pair,
             None => (held, fty),
@@ -3348,9 +3297,8 @@ impl<'a> Builder<'a> {
         // all. Zipping them against the parameters instead passed the first
         // of a rest where the packed array was wanted, so `p.f("x", "y")` on
         // a `(...args: string[]) => number` answered 1.
-        let args = self.closure_args(c, &sig)?;
-        let n = c.arguments.len();
-        let rv = self.closure_call(Callee::Closure(held), args, n, sig.ret.clone(), Repr::F64);
+        let (args, count) = self.closure_args(c, &sig)?;
+        let rv = self.closure_call_n(Callee::Closure(held), args, count, sig.ret.clone(), Repr::F64);
         let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone())?;
         // The caller asked for a type of its own, which for a field call is
         // what the checker recorded on the node; where the narrowing already

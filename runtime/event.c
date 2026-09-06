@@ -395,7 +395,8 @@ void ts_target_add(TsEventTarget *t, TsString *type, void *cb, int32_t once) {
     // The standard deduplicates on the pair, which `on` does not: registering
     // one function twice for one name registers it once, and the options the
     // second registration carried are dropped with it.
-    if (live(e) && e->cb == cb && ts_str_eq(e->type, type)) return;
+    if (live(e) && ts_closure_identity(e->cb) == ts_closure_identity(cb)
+        && ts_str_eq(e->type, type)) return;
   }
   TsTargetEntry *e = calloc(1, sizeof *e);
   if (!e) trap("out of memory registering a listener");
@@ -410,7 +411,8 @@ void ts_target_add(TsEventTarget *t, TsString *type, void *cb, int32_t once) {
 void ts_target_remove(TsEventTarget *t, TsString *type, void *cb) {
   if (!t || !cb) return;
   for (TsTargetEntry *e = t->head; e; e = e->next) {
-    if (!live(e) || e->cb != cb || !ts_str_eq(e->type, type)) continue;
+    if (!live(e) || ts_closure_identity(e->cb) != ts_closure_identity(cb)
+        || !ts_str_eq(e->type, type)) continue;
     e->off = 1;
     purge(t);
     return;

@@ -1,0 +1,28 @@
+const f = (n: number): number => n + 1;
+const packed: (...args: number[]) => number = f;
+const tuple: (...args: [number]) => number = f;
+console.log(packed(2), tuple(3), packed === f, tuple === f);
+const again: (n: number) => number = packed;
+console.log(again(4), again === f);
+function named(n: number): number { return n + 2; }
+const namedRest: (...args: number[]) => number = named;
+console.log(named === named, namedRest === named, namedRest(5));
+const keys = new Map<(n: number) => number, string>();
+keys.set(f, "first");
+keys.set(packed, "second");
+console.log(keys.size, keys.get(f), keys.get(tuple));
+const set = new Set<(n: number) => number>();
+set.add(packed);
+set.add(f);
+console.log(set.size, set.has(tuple), set.delete(f), set.size);
+let seen = 0;
+const handler = (event: Event): void => { seen += event.type.length; };
+const adapted: (...events: Event[]) => void = handler;
+const target = new EventTarget();
+target.addEventListener("x", adapted);
+target.addEventListener("x", handler);
+target.dispatchEvent(new Event("x"));
+console.log(seen);
+target.removeEventListener("x", handler);
+target.dispatchEvent(new Event("x"));
+console.log(seen);

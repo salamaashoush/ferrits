@@ -231,6 +231,9 @@ pub trait Ret {
     fn written_opt(&self, n: usize, key: &str) -> Option<String>;
     /// The fields of a structural layout. `Object.entries` is why this exists.
     fn fields_of(&self, shape: u32) -> Vec<crate::infer::Field>;
+    /// Check a conversion required by the runtime representation, recording
+    /// described values when the target is `unknown`.
+    fn compatible(&self, got: &Ty, want: &Ty) -> bool { got.assignable_to(want) }
     /// The order that layout enumerates its properties in, which is not the
     /// order `fields_of` answers: that one is the layout's, which is
     /// alphabetical so two literals written with their keys in different

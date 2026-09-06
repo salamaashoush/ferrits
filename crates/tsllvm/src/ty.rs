@@ -1077,8 +1077,15 @@ impl Nullish {
 
 #[derive(Clone, Debug)]
 pub struct FnTy {
+    /// Named members of the callable value. They do not change its call ABI.
+    pub properties: Option<u32>,
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// A construct signature is invoked with `new`, not an ordinary call.
+    /// Its runtime entry returns the newly constructed instance.
+    pub construct: bool,
+    /// An abstract constructor may be used as a base but cannot be invoked.
+    pub abstract_construct: bool,
     /// How few arguments a call may pass. `.opt()` is `opt_with(Nullish::UNDEF)`,
     /// so `b?: string` and `b: string | undefined` are one `Ty` and nothing in
     /// `params` tells them apart; only a count kept beside them can.
@@ -1126,17 +1133,71 @@ pub struct FnTy {
 }
 
 impl FnTy {
+    /// The type a hint gives the parameter at this position.
+    ///
+    /// Past the fixed ones of a rest signature it is the rest's *element*: a
+    /// callback written `(a, b) => ...` against a `(...args: T[]) => R` takes two
+    /// arguments of `T`, which is what node calls it with. Reading the rest's own
+    /// array type there bound `a` to the whole array and `f("abc")` on a
+    /// `(a) => a.length` answered 1 where node answers 3.
+    pub fn argument_type(&self, i: usize) -> Option<Ty> {
+        let fixed = self.params.len() - usize::from(self.rest);
+        if i < fixed {
+            return self.params.get(i).cloned();
+        }
+        if !self.rest {
+            return None;
+        }
+        match self.params.last()? {
+            Ty::Array(e) => Some((**e).clone()),
+            // A tuple rest is a fixed arity wearing a rest's syntax, so the
+            // position it names is the tuple's own.
+            Ty::Tuple(parts) => parts.get(i - fixed).cloned(),
+            _ => None,
+        }
+    }
+
+    /// A constructor, or a chain of factory calls ending in one.
+    pub fn produces_constructor(&self) -> bool {
+        self.construct || match self.ret.inner() {
+            Ty::Fn(next) => next.produces_constructor(),
+            _ => false,
+        }
+    }
+
+    /// Positions named by the signature, expanding a tuple rest. An array
+    /// rest contributes one position whose type also applies beyond it.
+    pub fn positional_count(&self) -> usize {
+        match self.params.last() {
+            Some(Ty::Tuple(parts)) if self.rest => self.params.len() - 1 + parts.len(),
+            _ => self.params.len(),
+        }
+    }
+
+    pub fn unbounded_rest(&self) -> bool {
+        self.rest && matches!(self.params.last(), Some(Ty::Array(_)))
+    }
+
+    pub fn required_count(&self) -> usize {
+        match self.params.last() {
+            Some(Ty::Tuple(parts)) if self.rest => self.min_args.max(
+                self.params.len() - 1 + parts.iter().rposition(|t| !t.is_opt()).map_or(0, |i| i + 1)
+            ),
+            _ => self.min_args,
+        }
+    }
+
     /// Every parameter required, which is what a type says where nothing has
     /// told it which ones were written with a `?`.
     pub fn new(params: Vec<Ty>, ret: Ty) -> FnTy {
-        FnTy { min_args: params.len(), params, ret, rest: false, overloads: None, any: false }
+        FnTy { properties: None, min_args: params.len(), params, ret, construct: false, abstract_construct: false, rest: false, overloads: None, any: false }
     }
 
     /// For a parameter list read off the source, which is the only place that
     /// knows either of these: how few arguments a call may pass, and whether
     /// the last parameter collects the rest of them.
     pub fn with_rest(params: Vec<Ty>, ret: Ty, min_args: usize, rest: bool) -> FnTy {
-        FnTy { params, ret, min_args, rest, overloads: None, any: false }
+        FnTy { properties: None, params, ret, construct: false, abstract_construct: false, min_args, rest, overloads: None, any: false }
     }
 
     /// `Function`: everything in, packed into one array, and a tagged word
@@ -1146,6 +1207,8 @@ impl FnTy {
         FnTy {
             params: vec![Ty::Array(Box::new(Ty::Unknown))],
             ret: Ty::Unknown,
+            properties: None,
+            construct: false, abstract_construct: false,
             min_args: 0,
             rest: true,
             overloads: None,
@@ -1156,7 +1219,7 @@ impl FnTy {
 
 impl PartialEq for FnTy {
     fn eq(&self, o: &FnTy) -> bool {
-        self.params == o.params && self.ret == o.ret && self.rest == o.rest
+        self.properties == o.properties && self.params == o.params && self.ret == o.ret && self.rest == o.rest && self.construct == o.construct && self.abstract_construct == o.abstract_construct
     }
 }
 
@@ -1164,9 +1227,12 @@ impl Eq for FnTy {}
 
 impl std::hash::Hash for FnTy {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.properties.hash(h);
         self.params.hash(h);
         self.ret.hash(h);
         self.rest.hash(h);
+        self.construct.hash(h);
+        self.abstract_construct.hash(h);
     }
 }
 
@@ -1182,6 +1248,9 @@ impl Ord for FnTy {
             .cmp(&o.params)
             .then_with(|| self.ret.cmp(&o.ret))
             .then_with(|| self.rest.cmp(&o.rest))
+            .then_with(|| self.construct.cmp(&o.construct))
+            .then_with(|| self.abstract_construct.cmp(&o.abstract_construct))
+            .then_with(|| self.properties.cmp(&o.properties))
     }
 }
 
@@ -1220,6 +1289,16 @@ impl Repr {
 }
 
 impl Ty {
+    /// The declared named members, independently of the value's runtime ABI.
+    /// A callable still uses a closure, even when its members have a shape.
+    pub fn named_shape(&self) -> Option<u32> {
+        match self.inner() {
+            Ty::Shape(i) | Ty::Iface(i) => Some(*i),
+            Ty::Fn(sig) => sig.properties,
+            _ => None,
+        }
+    }
+
     /// True when values of this type are a single pointer, so `T | null` costs
     /// nothing beyond allowing the null pointer.
     ///
@@ -1654,6 +1733,8 @@ impl Ty {
             // asks for. That is ordinary return covariance and it is the only
             // direction that is sound: the parameters have to match exactly,
             // because a caller passes what the target's type promised.
+            (Ty::Fn(a), Ty::Fn(b)) if a.construct != b.construct || (a.abstract_construct && !b.abstract_construct) => false,
+            (Ty::Fn(a), Ty::Fn(b)) if b.properties.is_some() && a.properties != b.properties => false,
             (Ty::Fn(a), Ty::Fn(b)) if a.params == b.params => a.ret.assignable_to(&b.ret),
             // `Function` is every function, which is the one place a
             // parameter list need not match. What makes it sound is that a
@@ -1879,6 +1960,9 @@ impl std::fmt::Display for Ty {
             }
             Ty::Fn(ft) if ft.any => f.write_str("Function"),
             Ty::Fn(ft) => {
+                if ft.properties.is_some() { f.write_str("(")?; }
+                if ft.abstract_construct { f.write_str("abstract ")?; }
+                if ft.construct { f.write_str("new ")?; }
                 f.write_str("(")?;
                 let last = ft.params.len().saturating_sub(1);
                 for (i, p) in ft.params.iter().enumerate() {
@@ -1890,7 +1974,11 @@ impl std::fmt::Display for Ty {
                     }
                     write!(f, "{p}")?;
                 }
-                write!(f, ") => {}", ft.ret)
+                write!(f, ") => {}", ft.ret)?;
+                if let Some(properties) = ft.properties {
+                    write!(f, ") & {}", Ty::Shape(properties))?;
+                }
+                Ok(())
             }
         }
     }
@@ -1910,6 +1998,14 @@ impl std::fmt::Display for Ty {
 /// carrying its member in the low bits reading as an object of that member's
 /// type otherwise, which is the same width and not the same value.
 pub fn abi_same(a: &Ty, b: &Ty) -> bool {
+    // An interface pointer names a witness carrying data and a dispatch
+    // table, whereas a class pointer names the instance itself.
+    if matches!(a.inner(), Ty::Iface(_)) || matches!(b.inner(), Ty::Iface(_)) {
+        return a == b;
+    }
+    if let (Ty::Fn(a), Ty::Fn(b)) = (a.inner(), b.inner()) {
+        return fn_abi_same(a, b);
+    }
     let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
     if tagged(a) || tagged(b) {
         // Two cells number their members differently, so the same pointer
@@ -1940,7 +2036,11 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy) -> bool {
     } else {
         a.params.len() <= b.params.len()
     };
+    // Rest containers must agree in layout and element representation, not
+    // merely in being pointers. A tuple and an array have different headers.
+    let rest_layout = !a.rest || !b.rest || a.params.last() == b.params.last();
     a.rest == b.rest
+        && rest_layout
         && widths
         && a.params.iter().zip(&b.params).all(|(x, y)| abi_same(x, y))
         // A slot that reads nothing takes a body that answers something: the

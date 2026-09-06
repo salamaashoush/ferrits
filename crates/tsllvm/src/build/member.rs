@@ -107,33 +107,11 @@ impl<'a> Builder<'a> {
         if let Ty::Iface(i) = bty.inner() {
             return self.optional_witness_call(recv.clone(), *i, prop, call, bail);
         }
-        let field = match bty.inner() {
-            Ty::Shape(i) => self
-                .a
-                .shapes
-                .get(*i as usize)
-                .and_then(|sh| sh.field(prop))
-                .map(|(n, f)| (n as u32, FieldOwner::Shape(*i), f.ty.clone())),
-            Ty::Class(name) => self
-                .a
-                .classes
-                .get(name)
-                .and_then(|ci| ci.field(prop))
-                .map(|(n, f)| (n as u32, FieldOwner::Class(name.clone()), f.ty.clone())),
-            _ => None,
-        };
-        let Some((index, owner, fty)) = field else { return Ok(None) };
+        let Some((value, fty, repr)) = self.named_field_value(recv, bty, prop, m.span)? else { return Ok(None) };
         if !fty.is_opt() || !matches!(fty.inner(), Ty::Fn(_)) {
             return Ok(None);
         }
-        let Some(l) = recv.local() else {
-            return err(self.file, m.span, "this optional call is not supported yet in the MIR builder");
-        };
-        let held = self.into_temp(
-            RValue::Load(Place::Field { base: l, index, owner }),
-            fty.clone(),
-            Repr::F64,
-        );
+        let held = self.materialise(value, fty.clone(), repr);
         let nullish = self.is_nullish(held.clone(), &fty);
         let present = self.fresh();
         self.terminate(Term::If { cond: nullish, then: bail, else_: present });
@@ -141,9 +119,8 @@ impl<'a> Builder<'a> {
         let Ty::Fn(f) = fty.inner().clone() else {
             return err(self.file, m.span, "an optional call needs a function");
         };
-        let args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
-        let n = call.arguments.len();
-        let rv = self.closure_call(Callee::Closure(held), args, n, f.ret.clone(), Repr::F64);
+        let (args, count) = self.closure_args(call, &f)?;
+        let rv = self.closure_call_n(Callee::Closure(held), args, count, f.ret.clone(), Repr::F64);
         Ok(Some((rv, f.ret.clone(), Repr::F64)))
     }
 
@@ -442,6 +419,39 @@ impl<'a> Builder<'a> {
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
+    pub(in crate::build) fn function_property_get(&mut self, function: Operand, name: &str, ty: &Ty, repr: Repr) -> (RValue, Ty, Repr) {
+        let name = Operand::Const(Const::Str(self.intern(name)));
+        let value = self.rt_call("ts_function_property_get", vec![function, name], Ty::Unknown, Repr::F64);
+        self.convert(value, Ty::Unknown, Repr::F64, ty, repr)
+    }
+
+    pub(in crate::build) fn function_property_set(&mut self, function: Operand, name: &str, value: RValue, ty: Ty, repr: Repr) {
+        let (value, ty, repr) = self.convert(value, ty, repr, &Ty::Unknown, Repr::F64);
+        let value = self.materialise(value, ty, repr);
+        let name = Operand::Const(Const::Str(self.intern(name)));
+        let call = self.rt_call("ts_function_property_set", vec![function, name, value, Operand::Const(Const::ElemOps(Ty::Unknown))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+    }
+
+    /// Read a declared field through the value's storage representation.
+    /// Calls and optional calls use this same lookup as ordinary field reads.
+    pub(in crate::build) fn named_field_value(&mut self, recv: &Operand, base: &Ty, name: &str, span: Span) -> R<Option<(RValue, Ty, Repr)>> {
+        if let Ty::Fn(signature) = base.inner() {
+            let Some(shape) = signature.properties else { return Ok(None) };
+            let Some((_, field)) = self.a.shapes[shape as usize].field(name) else { return Ok(None) };
+            let field = field.clone();
+            return Ok(Some(self.function_property_get(recv.clone(), name, &field.ty, field.repr)));
+        }
+        let field = match base.inner() {
+            Ty::Shape(shape) => self.a.shapes[*shape as usize].field(name).map(|(index, field)| (index, FieldOwner::Shape(*shape), field.clone())),
+            Ty::Class(class) => self.a.classes.get(class).and_then(|info| info.field(name)).map(|(index, field)| (index, FieldOwner::Class(class.clone()), field.clone())),
+            _ => None,
+        };
+        let Some((index, owner, field)) = field else { return Ok(None) };
+        let Some(base) = recv.local() else { return err(self.file, span, "a field read needs its receiver in a local") };
+        Ok(Some((RValue::Load(Place::Field { base, index: index as u32, owner }), field.ty, field.repr)))
+    }
+
     pub(in crate::build) fn member_on(
         &mut self,
         recv: (Operand, Ty, Repr),
@@ -458,6 +468,9 @@ impl<'a> Builder<'a> {
         // arm for it: `p.length` was "not supported yet in the MIR builder" on
         // a value that is a string.
         let base = ot.inner().widen_lits();
+        if matches!(&base, Ty::Fn(signature) if signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
+            return Ok(self.function_property_get(o, prop, &ty, repr));
+        }
 
         // An object the addon made, whose member is a call across the
         // boundary: napi-rs declares an accessor for every field of a class,

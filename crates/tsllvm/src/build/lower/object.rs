@@ -403,6 +403,45 @@ impl<'a> Builder<'a> {
         let Some(first) = args.first().copied() else {
             return err(self.file, span, "`Object.assign` needs a target");
         };
+        if matches!(self.node_ty(first.node_id()).inner(), Ty::Fn(_)) {
+            let (rv, at, ar) = self.expr(first)?;
+            let target = self.materialise(rv, at, ar);
+            let mut sources = Vec::new();
+            for source in &args[1..] {
+                let (rv, at, ar) = self.expr(source)?;
+                let Some(owner) = self.layout_owner(&at) else {
+                    return err(self.file, span, "a function's assigned properties need a declared source layout");
+                };
+                let value = self.materialise(rv, at, ar);
+                sources.push((value, owner));
+            }
+            for (source, owner) in sources {
+                let fields = self.layout_fields(&owner).unwrap_or_default();
+                let Some(base) = source.local() else { return err(self.file, span, "an assignment source needs a local"); };
+                let order: Vec<usize> = match &owner {
+                    FieldOwner::Shape(shape) if !self.a.shapes[*shape as usize].keys.is_empty() => self.a.shapes[*shape as usize].keys.iter().filter_map(|name| fields.iter().position(|field| &field.name == name)).collect(),
+                    _ => (0..fields.len()).collect(),
+                };
+                for index in order {
+                    let field = &fields[index];
+                    let present = self.is_present(base, &owner, index as u32);
+                    let join = if let Some(cond) = present {
+                        let copy = self.fresh();
+                        let join = self.fresh();
+                        self.terminate(Term::If { cond, then: copy, else_: join });
+                        self.start(copy);
+                        Some(join)
+                    } else { None };
+                    let value = RValue::Load(Place::Field { base, index: index as u32, owner: owner.clone() });
+                    self.function_property_set(target.clone(), &field.name, value, field.ty.clone(), field.repr);
+                    if let Some(join) = join {
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                    }
+                }
+            }
+            return Ok((RValue::Use(target), ty, Repr::F64));
+        }
         let mut lowered: Vec<(Operand, Ty, FieldOwner)> = Vec::new();
         for e in &args {
             let (rv, at, ar) = self.expr(e)?;

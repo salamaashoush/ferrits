@@ -78,6 +78,7 @@ pub fn data<'a>(
 pub fn add_listener<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let target = cx.receiver(b)?;
     let args = &cx.call.arguments;
+    let sig = cx.member.sig(&cx.recv_ty);
     let mut lowered = Vec::new();
     for i in 0..2 {
         let Some(e) = args.get(i).and_then(|a| a.as_expression()) else {
@@ -88,6 +89,7 @@ pub fn add_listener<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
             );
         };
         let (rv, ty, repr) = b.expr(e)?;
+        let (rv, ty, repr) = b.convert(rv, ty, repr, &sig.params[i], Repr::F64);
         lowered.push(b.materialise(rv, ty, repr));
     }
     let opts = args.get(2).and_then(|a| a.as_expression());

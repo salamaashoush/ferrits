@@ -35,22 +35,22 @@
   ],
   "counts": {
     "all": {
-      "built": 2814,
+      "built": 2815,
       "declared": 239,
-      "undeclared": 1455,
-      "no-type": 518,
+      "undeclared": 1459,
+      "no-type": 514,
       "no-module": 164,
-      "unclear": 631,
+      "unclear": 630,
       "total": 5821
     },
     "realms": {
       "ecmascript": {
-        "built": 691,
+        "built": 692,
         "declared": 102,
         "undeclared": 13,
         "no-type": 104,
         "no-module": 0,
-        "unclear": 41,
+        "unclear": 40,
         "total": 951
       },
       "web": {
@@ -65,8 +65,8 @@
       "node": {
         "built": 798,
         "declared": 88,
-        "undeclared": 1394,
-        "no-type": 200,
+        "undeclared": 1398,
+        "no-type": 196,
         "no-module": 164,
         "unclear": 473,
         "total": 3117
@@ -131,7 +131,7 @@
         "total": 16
       },
       "ES2027": {
-        "built": 233,
+        "built": 234,
         "total": 261
       },
       "standard library through ES2025": {
@@ -9014,8 +9014,7 @@
       "surface": "Temporal",
       "name": "Now",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "`Now` has to be imported by name to be used here",
+      "verdict": "built",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -40323,8 +40322,8 @@
       "surface": "node:readline.promises",
       "name": "Interface",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "unknown class `Interface`",
+      "verdict": "undeclared",
+      "reason": "`readline.promises` is not supported",
       "engines": [
         "node"
       ],
@@ -40336,8 +40335,8 @@
       "surface": "node:readline.promises",
       "name": "Readline",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "unknown class `Readline`",
+      "verdict": "undeclared",
+      "reason": "`readline.promises` is not supported",
       "engines": [
         "node"
       ],
@@ -42276,8 +42275,8 @@
       "surface": "node:stream.Readable",
       "name": "ReadableState",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "unknown class `Readable.ReadableState`",
+      "verdict": "undeclared",
+      "reason": "`number` has no property `ReadableState`",
       "engines": [
         "node"
       ],
@@ -43290,8 +43289,8 @@
       "surface": "node:stream.Writable",
       "name": "WritableState",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "unknown class `Writable.WritableState`",
+      "verdict": "undeclared",
+      "reason": "`number` has no property `WritableState`",
       "engines": [
         "node"
       ],

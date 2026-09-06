@@ -96,6 +96,7 @@ pub struct Emitter<'a> {
     unknown_tags_written: bool,
     /// Types the module needs, emitted once at the top.
     globals: String,
+    static_closures: BTreeSet<String>,
     /// Intrinsic declarations, deduplicated.
     intrinsics: BTreeSet<String>,
     /// Captured-environment layouts, in the order the builder assigned them.
@@ -298,6 +299,7 @@ impl<'a> Emitter<'a> {
             drains_loop: true,
             sets_exit_code: false,
             globals: String::new(),
+            static_closures: BTreeSet::new(),
             intrinsics: BTreeSet::new(),
             envs: Vec::new(),
             frames: Vec::new(),
@@ -1822,14 +1824,14 @@ impl<'a> Emitter<'a> {
             FieldOwner::Shape(i) | FieldOwner::Tuple(i) => format!("ts.prop.{i}.{index}"),
             FieldOwner::Env(i) => format!("ts.env.{i}.{index}"),
             FieldOwner::Frame(i) => format!("ts.frame.{i}.{index}"),
+            FieldOwner::Closure => format!("ts.closure.{index}"),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout. A
             // closure's three are the runtime's, and its traversal reads them
             // through `%TsClosure` rather than through a field index.
             FieldOwner::Union(_)
             | FieldOwner::Sum(_)
-            | FieldOwner::Unknown
-            | FieldOwner::Closure => {
+            | FieldOwner::Unknown => {
                 unreachable!("a union has no field layout")
             }
         };
@@ -4277,15 +4279,17 @@ impl<'a> Emitter<'a> {
         format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n{body}}}\n")
     }
 
-    /// What a doomed closure still has to let go of, which is nothing.
+    /// Release the property table of a doomed closure.
     ///
     /// Its environment is the reference the trial decrement already took, and
     /// that holds however the environment was laid out: `src/cycle.rs` puts
     /// every one of them behind the single closure node, so a closure the walk
-    /// can follow never has an environment it cannot.
+    /// can follow never has an environment it cannot. Maps are not yet traced,
+    /// so the property table still needs its ordinary release here.
     fn closure_crelease_body(&mut self) -> String {
         let sym = crelease_symbol(&FieldOwner::Closure);
-        format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n  ret void\n}}\n")
+        self.rt_used("ts_map_drop");
+        format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n  %object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}\n  %slot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 4\n  %properties = load ptr, ptr %slot\n  call void @ts_map_drop(ptr %properties)\n  ret void\n}}\n")
     }
 
     /// What a value the collector proved unreachable still has to let go of.
@@ -4736,10 +4740,9 @@ impl<'a> Emitter<'a> {
                     .unwrap_or_default();
                 (fields, (fs.map_or(1, |f| f.len().max(1)) * 8) as u64)
             }
-            // Three pointers the runtime lays out, and only one of them is a
-            // reference: the traversal reads it by name rather than from a
-            // field list, so what this answers is the block's size alone.
-            FieldOwner::Closure => (Vec::new(), 24),
+            // The runtime's closure layout has explicit tracing and release
+            // code rather than a structural field list.
+            FieldOwner::Closure => (Vec::new(), 40),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
@@ -5493,7 +5496,16 @@ impl<'a> Emitter<'a> {
             RValue::New { class, args, on_stack, ctor } => {
                 self.new_object(b, class, args, *on_stack, *ctor)
             }
-            RValue::Closure { func, env, env_shape } => {
+            RValue::Closure { func, env, env_shape, kind } => {
+                if *kind == ClosureKind::Static {
+                    assert!(env.is_empty(), "a static closure has no captured environment");
+                    let sym = func.trim_start_matches('@');
+                    if self.static_closures.insert(sym.to_string()) {
+                        let _ = writeln!(self.globals,
+                            "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 0, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null }} }}, align 8");
+                    }
+                    return (format!("getelementptr ({{ i32, i32, %TsClosure }}, ptr @{sym}.value, i32 0, i32 2)"), "ptr".into());
+                }
                 self.rt_used("ts_alloc");
                 let envp = self.t();
                 let n = env.len().max(1) * 8;
@@ -5514,7 +5526,7 @@ impl<'a> Emitter<'a> {
                     self.line(format!("store {want} {v}, ptr {p}"));
                 }
                 let clo = self.t();
-                self.line(format!("{clo} = call ptr @ts_alloc(i64 24)"));
+                self.line(format!("{clo} = call ptr @ts_alloc(i64 40)"));
                 // What tells the collector this block is one it may walk, and
                 // what tells `ts_closure_drop` to offer it rather than free
                 // it. A closure the runtime builds carries neither, which is
@@ -5540,6 +5552,26 @@ impl<'a> Emitter<'a> {
                     "{pd} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 2"
                 ));
                 self.line(format!("store ptr @{ed}, ptr {pd}"));
+                let identity = if *kind == ClosureKind::Adapter {
+                    let original = env.first().expect("an adapter captures its original closure");
+                    let (original, _) = self.operand(b, original);
+                    self.rt_used("ts_closure_identity");
+                    let canonical = self.t();
+                    self.line(format!("{canonical} = call ptr @ts_closure_identity(ptr {original})"));
+                    canonical
+                } else {
+                    "null".to_string()
+                };
+                let pi = self.t();
+                self.line(format!("{pi} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 3"));
+                self.line(format!("store ptr {identity}, ptr {pi}"));
+                let properties = self.t();
+                self.line(format!("{properties} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 4"));
+                self.line(format!("store ptr null, ptr {properties}"));
+                if *kind == ClosureKind::Class {
+                    assert!(!env.is_empty(), "a class environment reserves its self slot");
+                    self.line(format!("store ptr {clo}, ptr {envp}"));
+                }
                 (clo, "ptr".into())
             }
             // The witness: the value and the table of its methods bound to
@@ -7432,7 +7464,7 @@ fn escape(bytes: &[u8]) -> String {
 /// against the C the runtime compiles to, because both describe the same bytes.
 pub const PRELUDE: &str = r#"
 %TsString = type { i32, i32, i64, ptr, ptr, ptr, i64, i32, i32 }
-%TsClosure = type { ptr, ptr, ptr }
+%TsClosure = type { ptr, ptr, ptr, ptr, ptr }
 %TsArray = type { i32, i32, i64, i64, i64, ptr, ptr, ptr }
 
 ; An array's payload is uniform and not laid out here, so releasing one walks
@@ -7555,4 +7587,3 @@ mod hash_tests {
         }
     }
 }
-

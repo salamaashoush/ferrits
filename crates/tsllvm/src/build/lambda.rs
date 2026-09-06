@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// The arguments an adapter received, before repacking them for its source.
+pub(super) struct AdapterInput<'s> {
+    pub(super) sig: &'s crate::ty::FnTy,
+    pub(super) taken: &'s [LocalId],
+    pub(super) count: LocalId,
+}
+
+impl AdapterInput<'_> {
+    fn fixed(&self) -> usize { self.sig.params.len() - usize::from(self.sig.rest) }
+}
+
 impl<'a> Builder<'a> {
     /// An object literal takes the layout `infer.rs` assigned it. Two literals
     /// with the same field list share a layout, which is what makes a
@@ -22,105 +33,9 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "this function value is not supported yet in the MIR builder");
         };
 
-        // The environment layout is one slot per capture, each held in the
-        // widest form so the lambda's view does not depend on the frame's.
-        let env_shape = self.envs.len() as u32;
-        let mut slots: Vec<crate::mir::EnvSlot> =
-            lam.captures
-                .iter()
-                .map(|sym| {
-                    let ty = self.var_ty(*sym);
-                    if self.a.boxed.contains(sym) {
-                        // The slot holds the cell, not the value: the lambda
-                        // and the frame both write through it.
-                        crate::mir::EnvSlot { ll: "ptr", ty, cell: true }
-                    } else if ty.is_num() {
-                        crate::mir::EnvSlot { ll: "double", ty: Ty::Num, cell: false }
-                    } else {
-                        crate::mir::EnvSlot { ll: ty.ll_repr(Repr::F64), ty, cell: false }
-                    }
-                })
-                .collect();
-        // The receiver rides in a slot after the captures, so an arrow written
-        // in a method reads `this` from where it was written rather than from
-        // however it is eventually called.
-        if let Some(t) = &lam.captures_this {
-            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: t.clone(), cell: false });
-        }
-        // `arguments` after it, and for the same reason: an arrow has none of
-        // its own, so the array the enclosing function built travels with the
-        // closure.
-        if lam.captures_arguments {
-            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: Ty::Arguments, cell: false });
-        }
-        self.envs.push(slots);
-
-        // Read each capture out of the enclosing frame before the state swap.
-        let mut env_values = Vec::new();
-        for sym in &lam.captures {
-            if let Some((name, ty, repr)) = self.globals.get(sym).cloned() {
-                let v = self.into_temp(RValue::Load(Place::Global(name)), ty.clone(), repr);
-                let widened = self.coerce(v, ty, repr, Repr::F64);
-                env_values.push(widened);
-                continue;
-            }
-            let Some(&l) = self.vars.get(sym) else {
-                // A named function expression referring to itself is a capture
-                // of a binding nothing wrote: the name lives in the function's
-                // own scope and stands for the closure being built, so the
-                // environment would have to hold a pointer to itself. Nothing
-                // here builds that yet, and saying which construct it is beats
-                // the general message, which points at a capture the reader
-                // cannot see.
-                if matches!(self.a.var_ty.get(sym), Some(crate::ty::Ty::Fn(_)))
-                    && !self.a.is_global.contains(sym)
-                {
-                    return err(
-                        self.file,
-                        span,
-                        "a named function expression cannot refer to itself yet: \
-                         declare it with `function name(...)`, or assign it to a \
-                         `const` and call that",
-                    );
-                }
-                return err(self.file, span, "a capture from an enclosing scope is not supported yet in the MIR builder");
-            };
-            let ty = self.body.ty_of(l).clone();
-            let repr = self.body.repr_of(l);
-            // A captured, assigned variable lives in a heap cell shared with
-            // the frame, so what travels is the cell and not a copy.
-            let o = if self.body.locals[l as usize].boxed {
-                Operand::Copy(Place::Local(l))
-            } else {
-                let v = Operand::Copy(Place::Local(l));
-                self.coerce(v, ty, repr, Repr::F64)
-            };
-            env_values.push(o);
-        }
-        // The receiver, taken from the frame this lambda is written in. A
-        // lifted body cannot reach it any other way, and a method building a
-        // closure is the only place it is there to take.
-        if lam.captures_this.is_some() {
-            match self.this_local {
-                Some(l) => env_values.push(Operand::Copy(Place::Local(l))),
-                None => {
-                    return err(self.file, span, "`this` outside a method");
-                }
-            }
-        }
-        if lam.captures_arguments {
-            match self.arguments_local {
-                Some(l) => env_values.push(Operand::Copy(Place::Local(l))),
-                None => {
-                    return err(
-                        self.file,
-                        span,
-                        "`arguments` is the arguments a `function` was called with, and \
-                         nothing around this one has any",
-                    );
-                }
-            }
-        }
+        let (env_shape, env_values) = self.capture_environment(
+            &lam.captures, lam.captures_this.as_ref(), lam.captures_arguments, false, span,
+        )?;
 
         // An `async` lambda is a coroutine like an `async function`: the body
         // is a state machine over a heap frame and the name a caller reaches is
@@ -165,10 +80,186 @@ impl<'a> Builder<'a> {
                 func: lam.ll_name.trim_start_matches('@').to_string(),
                 env: env_values,
                 env_shape,
+                kind: ClosureKind::Fresh,
             },
             ty,
             Repr::F64,
         ))
+    }
+
+    /// Allocate one layout and collect its captured values. A class factory
+    /// uses the same cells and ownership as a lambda; its leading slot is a
+    /// non-owning reference to its constructor closure.
+    pub(in crate::build) fn capture_environment(
+        &mut self,
+        captures: &[SymbolId],
+        captures_this: Option<&Ty>,
+        captures_arguments: bool,
+        self_slot: bool,
+        span: Span,
+    ) -> R<(u32, Vec<Operand>)> {
+        let layout = self.capture_layout(captures, captures_this, captures_arguments, self_slot);
+        let values = self.capture_values(captures, captures_this, captures_arguments, self_slot, span)?;
+        Ok((layout, values))
+    }
+
+    pub(in crate::build) fn capture_layout(
+        &mut self, captures: &[SymbolId], captures_this: Option<&Ty>,
+        captures_arguments: bool, self_slot: bool,
+    ) -> u32 {
+        // The environment layout is one slot per capture, each held in the
+        // widest form so the lambda's view does not depend on the frame's.
+        let env_shape = self.envs.len() as u32;
+        let mut slots: Vec<crate::mir::EnvSlot> =
+            captures
+                .iter()
+                .map(|sym| {
+                    let ty = self.var_ty(*sym);
+                    if self.a.boxed.contains(sym) {
+                        // The slot holds the cell, not the value: the lambda
+                        // and the frame both write through it.
+                        crate::mir::EnvSlot { ll: "ptr", ty, cell: true }
+                    } else if ty.is_num() {
+                        crate::mir::EnvSlot { ll: "double", ty: Ty::Num, cell: false }
+                    } else {
+                        crate::mir::EnvSlot { ll: ty.ll_repr(Repr::F64), ty, cell: false }
+                    }
+                })
+                .collect();
+        // The receiver rides in a slot after the captures, so an arrow written
+        // in a method reads `this` from where it was written rather than from
+        // however it is eventually called.
+        if let Some(t) = captures_this {
+            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: t.clone(), cell: false });
+        }
+        // `arguments` after it, and for the same reason: an arrow has none of
+        // its own, so the array the enclosing function built travels with the
+        // closure.
+        if captures_arguments {
+            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: Ty::Arguments, cell: false });
+        }
+        if self_slot {
+            slots.insert(0, crate::mir::EnvSlot { ll: "ptr", ty: Ty::Undef, cell: false });
+        }
+        self.envs.push(slots);
+
+        env_shape
+    }
+
+    pub(in crate::build) fn capture_values(
+        &mut self, captures: &[SymbolId], captures_this: Option<&Ty>,
+        captures_arguments: bool, self_slot: bool, span: Span,
+    ) -> R<Vec<Operand>> {
+        // Read each capture out of the enclosing frame before the state swap.
+        let mut env_values = Vec::new();
+        for sym in captures {
+            if let Some((name, ty, repr)) = self.globals.get(sym).cloned() {
+                let v = self.into_temp(RValue::Load(Place::Global(name)), ty.clone(), repr);
+                let widened = self.coerce(v, ty, repr, Repr::F64);
+                env_values.push(widened);
+                continue;
+            }
+            let Some(&l) = self.vars.get(sym) else {
+                // A named function expression referring to itself is a capture
+                // of a binding nothing wrote: the name lives in the function's
+                // own scope and stands for the closure being built, so the
+                // environment would have to hold a pointer to itself. Nothing
+                // here builds that yet, and saying which construct it is beats
+                // the general message, which points at a capture the reader
+                // cannot see.
+                if matches!(self.a.var_ty.get(sym), Some(crate::ty::Ty::Fn(_)))
+                    && !self.a.is_global.contains(sym)
+                {
+                    return err(
+                        self.file,
+                        span,
+                        "a named function expression cannot refer to itself yet: \
+                         declare it with `function name(...)`, or assign it to a \
+                         `const` and call that",
+                    );
+                }
+                return err(self.file, span, "a capture from an enclosing scope is not supported yet in the MIR builder");
+            };
+            let ty = self.body.ty_of(l).clone();
+            let repr = self.body.repr_of(l);
+            // A captured, assigned variable lives in a heap cell shared with
+            // the frame, so what travels is the cell and not a copy.
+            let o = if self.body.locals[l as usize].boxed {
+                Operand::Copy(Place::Local(l))
+            } else {
+                let v = Operand::Copy(Place::Local(l));
+                self.coerce(v, ty, repr, Repr::F64)
+            };
+            env_values.push(o);
+        }
+        // The receiver, taken from the frame this lambda is written in. A
+        // lifted body cannot reach it any other way, and a method building a
+        // closure is the only place it is there to take.
+        if captures_this.is_some() {
+            match self.this_local {
+                Some(l) => env_values.push(Operand::Copy(Place::Local(l))),
+                None => {
+                    return err(self.file, span, "`this` outside a method");
+                }
+            }
+        }
+        if captures_arguments {
+            match self.arguments_local {
+                Some(l) => env_values.push(Operand::Copy(Place::Local(l))),
+                None => {
+                    return err(
+                        self.file,
+                        span,
+                        "`arguments` is the arguments a `function` was called with, and \
+                         nothing around this one has any",
+                    );
+                }
+            }
+        }
+
+        if self_slot {
+            env_values.insert(0, Operand::Const(Const::Undef));
+        }
+        Ok(env_values)
+    }
+
+    pub(in crate::build) fn bind_environment(
+        &mut self, captures: &[SymbolId], env: LocalId, env_shape: u32, offset: usize,
+    ) {
+        // Captures are read out of the environment into ordinary locals, so
+        // the rest of the body does not have to know where they came from.
+        for (i, sym) in captures.iter().enumerate() {
+            let ty = self.var_ty(*sym);
+            let repr = self.var_repr(*sym);
+            let boxed = self.a.boxed.contains(sym);
+            // Under the name the program wrote, which the IR is easier to read
+            // for and which a message about a capture needs: without it
+            // `tsllvm:parallel` could say a slice was writing a shared cell and
+            // not which one.
+            let named = Some(self.graph.symbol_name(*sym).to_string());
+            let l = self.body.new_local(ty.clone(), repr, named);
+            self.body.locals[l as usize].boxed = boxed;
+            self.body.locals[l as usize].cell = boxed;
+            let read = RValue::Load(Place::Field {
+                base: env,
+                index: (i + offset) as u32,
+                owner: FieldOwner::Env(env_shape),
+            });
+            // Every captured slot is held in the widest form, so a number
+            // arrives as a double and narrows here. Anything else is already
+            // what the body wants: reading it into a number first put a
+            // pointer in a slot holding a double.
+            let rv = if boxed || !ty.is_num() {
+                read
+            } else {
+                let v = self.into_temp(read, Ty::Num, Repr::F64);
+                let (c, _, _) = self.convert(RValue::Use(v), Ty::Num, Repr::F64, &ty, repr);
+                c
+            };
+            self.emit(StmtKind::Assign(Place::Local(l), rv));
+            self.vars.insert(*sym, l);
+        }
+
     }
 
     /// The spawner half of an `async` lambda: the name a caller reaches.
@@ -463,39 +554,7 @@ impl<'a> Builder<'a> {
             self.arguments_local = Some(l);
         }
 
-        // Captures are read out of the environment into ordinary locals, so
-        // the rest of the body does not have to know where they came from.
-        for (i, sym) in lam.captures.iter().enumerate() {
-            let ty = self.var_ty(*sym);
-            let repr = self.var_repr(*sym);
-            let boxed = self.a.boxed.contains(sym);
-            // Under the name the program wrote, which the IR is easier to read
-            // for and which a message about a capture needs: without it
-            // `tsllvm:parallel` could say a slice was writing a shared cell and
-            // not which one.
-            let named = Some(self.graph.symbol_name(*sym).to_string());
-            let l = self.body.new_local(ty.clone(), repr, named);
-            self.body.locals[l as usize].boxed = boxed;
-            self.body.locals[l as usize].cell = boxed;
-            let read = RValue::Load(Place::Field {
-                base: env,
-                index: i as u32,
-                owner: FieldOwner::Env(env_shape),
-            });
-            // Every captured slot is held in the widest form, so a number
-            // arrives as a double and narrows here. Anything else is already
-            // what the body wants: reading it into a number first put a
-            // pointer in a slot holding a double.
-            let rv = if boxed || !ty.is_num() {
-                read
-            } else {
-                let v = self.into_temp(read, Ty::Num, Repr::F64);
-                let (c, _, _) = self.convert(RValue::Use(v), Ty::Num, Repr::F64, &ty, repr);
-                c
-            };
-            self.emit(StmtKind::Assign(Place::Local(l), rv));
-            self.vars.insert(*sym, l);
-        }
+        self.bind_environment(&lam.captures, env, env_shape, 0);
 
         match body {
             LamBody::Block(fb) => {
@@ -1030,7 +1089,9 @@ impl<'a> Builder<'a> {
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
         let inner = self.materialise(rv, Ty::Fn(Box::new(src.clone())), Repr::F64);
-        let key = (src.clone(), dst.clone());
+        // Minimum arity changes the missing-argument path even when the
+        // parameter types (which FnTy equality compares) are identical.
+        let key = (src.clone(), dst.clone(), src.min_args, dst.min_args);
         let (func, env_shape) = match self.fn_adapters.get(&key) {
             Some(p) => p.clone(),
             None => {
@@ -1052,7 +1113,7 @@ impl<'a> Builder<'a> {
                 (func, env_shape)
             }
         };
-        (RValue::Closure { func, env: vec![inner], env_shape }, want.clone(), wr)
+        (RValue::Closure { func, env: vec![inner], env_shape, kind: ClosureKind::Adapter }, want.clone(), wr)
     }
 
     /// One value read across the boundary the adapter is.
@@ -1079,6 +1140,150 @@ impl<'a> Builder<'a> {
             return self.convert(rv, ty, r, to, wr);
         }
         self.convert(rv, from, Repr::F64, to, wr)
+    }
+
+    /// Read a positional argument from either fixed ABI slots or a packed
+    /// rest. The count guards optional slots and array bounds before a load
+    /// or a conversion can inspect an argument that was not supplied.
+    pub(in crate::build) fn adapter_argument(
+        &mut self,
+        input: &AdapterInput<'_>,
+        index: usize,
+        want: &Ty,
+        required: bool,
+        repr: Repr,
+    ) -> Operand {
+        let fixed = input.fixed();
+        let raw = if index < fixed {
+            Some((RValue::Use(Operand::Copy(Place::Local(input.taken[index]))),
+                input.sig.params[index].clone(), Repr::F64))
+        } else if input.sig.rest {
+            let base = input.taken[fixed];
+            match &input.sig.params[fixed] {
+                Ty::Tuple(parts) => parts.get(index - fixed).map(|ty| {
+                    let shape = self.a.tuple_shape[parts];
+                    (RValue::Load(Place::Field { base, index: (index - fixed) as u32,
+                        owner: FieldOwner::Tuple(shape) }), ty.clone(), Repr::F64)
+                }),
+                Ty::Array(elem) => Some((RValue::Load(Place::Index {
+                    base, index: Box::new(Operand::Const(Const::Int((index - fixed) as i64))),
+                }), (**elem).clone(), self.elem_r(elem))),
+                _ => None,
+            }
+        } else { None };
+        if index < input.sig.required_count()
+            && let Some((raw, from, rr)) = raw.clone()
+        {
+            let (raw, _, _) = self.convert(raw, from.clone(), rr, &from, Repr::F64);
+            let (rv, ty, repr) = self.adapt_one(raw, from, want, repr);
+            return self.materialise(rv, ty, repr);
+        }
+        let out = self.temp(want.clone(), repr);
+        let missing = self.fresh();
+        let present = self.fresh();
+        let join = self.fresh();
+        let has = self.into_temp(RValue::Binary(BinOp::Gt,
+            Operand::Copy(Place::Local(input.count)), Operand::Const(Const::Int(index as i64))),
+            Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: has, then: present, else_: missing });
+        self.start(missing);
+        if required {
+            let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+        }
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(want, repr))));
+        self.terminate(Term::Goto(join));
+        self.start(present);
+        if let Some((raw, from, rr)) = raw {
+            let (raw, _, _) = self.convert(raw, from.clone(), rr, &from, Repr::F64);
+            let (rv, _, _) = self.adapt_one(raw, from, want, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+        } else {
+            // The destination's ABI has no slot for an extra argument. Its
+            // type allows only optional source parameters in this position.
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(want, repr))));
+        }
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Operand::Copy(Place::Local(out))
+    }
+
+    fn adapter_rest(
+        &mut self,
+        input: &AdapterInput<'_>,
+        start: usize,
+        want: &Ty,
+    ) -> Operand {
+        if input.sig.rest && start == input.fixed()
+            && input.sig.params.last() == Some(want)
+        {
+            return Operand::Copy(Place::Local(input.taken[start]));
+        }
+        if let Ty::Tuple(parts) = want {
+            let shape = self.a.tuple_shape[parts];
+            let items = parts.iter().enumerate().map(|(i, ty)|
+                self.adapter_argument(input, start + i, ty, !ty.is_opt(), Repr::F64)
+            ).collect();
+            return self.into_temp(RValue::Tuple { shape, items }, want.clone(), Repr::F64);
+        }
+        let Ty::Array(elem) = want else { unreachable!("a checked rest is a tuple or array") };
+        let elem_repr = self.elem_r(elem);
+        let array = self.into_temp(RValue::Array {
+            elem: (**elem).clone(), elem_repr, items: Vec::new(),
+        }, want.clone(), Repr::F64);
+        // Fixed slots and a tuple rest have statically known positions. A
+        // count test avoids adding omitted optional arguments to the array.
+        let fixed_end = if input.sig.unbounded_rest() { input.fixed() }
+            else { input.sig.positional_count() };
+        for index in start..fixed_end {
+            let yes = self.fresh();
+            let next = self.fresh();
+            let has = self.into_temp(RValue::Binary(BinOp::Gt,
+                Operand::Copy(Place::Local(input.count)), Operand::Const(Const::Int(index as i64))),
+                Ty::Bool, Repr::Int);
+            self.terminate(Term::If { cond: has, then: yes, else_: next });
+            self.start(yes);
+            let value = self.adapter_argument(input, index, elem, false, elem_repr);
+            self.adapter_push(&array, value, elem, elem_repr);
+            self.terminate(Term::Goto(next));
+            self.start(next);
+        }
+        if input.sig.unbounded_rest() {
+            let fixed = input.fixed();
+            let Ty::Array(from) = &input.sig.params[fixed] else { unreachable!() };
+            let base = input.taken[fixed];
+            let index = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(index),
+                RValue::Use(Operand::Const(Const::Int(start.saturating_sub(fixed) as i64)))));
+            let head = self.fresh();
+            let body = self.fresh();
+            let exit = self.fresh();
+            self.terminate(Term::Goto(head));
+            self.start(head);
+            let len = self.into_temp(RValue::Len(Operand::Copy(Place::Local(base))), Ty::Num, Repr::Int);
+            let more = self.into_temp(RValue::Binary(BinOp::Lt,
+                Operand::Copy(Place::Local(index)), len), Ty::Bool, Repr::Int);
+            self.terminate(Term::If { cond: more, then: body, else_: exit });
+            self.start(body);
+            let raw = RValue::Load(Place::Index { base,
+                index: Box::new(Operand::Copy(Place::Local(index))) });
+            let (raw, _, _) = self.convert(raw, (**from).clone(), self.elem_r(from), from, Repr::F64);
+            let (rv, ty, repr) = self.adapt_one(raw, (**from).clone(), elem, elem_repr);
+            let value = self.materialise(rv, ty, repr);
+            self.adapter_push(&array, value, elem, elem_repr);
+            self.emit(StmtKind::Assign(Place::Local(index), RValue::Binary(BinOp::Add,
+                Operand::Copy(Place::Local(index)), Operand::Const(Const::Int(1)))));
+            self.terminate(Term::Goto(head));
+            self.start(exit);
+        }
+        array
+    }
+
+    fn adapter_push(&mut self, array: &Operand, value: Operand, elem: &Ty, repr: Repr) {
+        let slot = self.slot_temp(elem.clone(), repr, array);
+        let push = self.rt_call("ts_array_push_slot", vec![array.clone()], elem.clone(), repr);
+        self.emit(StmtKind::Assign(Place::Local(slot), push));
+        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
     }
 
     /// The adapter's own body: the closure out of the environment, one
@@ -1121,127 +1326,15 @@ impl<'a> Builder<'a> {
             Ty::Fn(Box::new(src.clone())),
             Repr::F64,
         );
-        // What the destination passes positionally, and where its packed
-        // array starts if it has one.
-        let dst_fixed = dst.params.len() - usize::from(dst.rest);
-        let packed = dst.rest.then(|| taken[dst_fixed]);
-        let len = packed.map(|p| {
-            self.into_temp(RValue::Len(Operand::Copy(Place::Local(p))), Ty::Num, Repr::Int)
-        });
+        let input = AdapterInput { sig: dst, taken: &taken, count };
         let src_fixed = src.params.len() - usize::from(src.rest);
         let mut given = Vec::new();
         for (i, want) in src.params.iter().enumerate().take(src_fixed) {
-            if i < dst_fixed {
-                let from = dst.params[i].clone();
-                let (rv, _, _) = self.adapt_one(
-                    RValue::Use(Operand::Copy(Place::Local(taken[i]))),
-                    from,
-                    want,
-                    Repr::F64,
-                );
-                given.push(self.into_temp(rv, want.clone(), Repr::F64));
-                continue;
-            }
-            let (Some(p), Some(len)) = (packed, len.clone()) else {
-                // The slot passes fewer arguments than the body takes and has
-                // no rest to make up the difference, which the checker's
-                // `min_args <= params.len()` rule lets through only where the
-                // parameter is optional or has a default of its own.
-                let zero = zero_of(want, Repr::F64);
-                if !(want.nullish().is_some_and(|n| n.undef) || i >= src.min_args) {
-                    let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
-                    self.emit(StmtKind::Eval(refuse));
-                }
-                given.push(zero);
-                continue;
-            };
-            let at = (i - dst_fixed) as i64;
-            let elem = match dst.params[dst_fixed].clone() {
-                Ty::Array(e) => *e,
-                other => other,
-            };
-            let slot = self.body.new_local(want.clone(), Repr::F64, Some(format!("a{i}")));
-            let have = self.into_temp(
-                RValue::Binary(BinOp::Lt, len, Operand::Const(Const::Int(at + 1))),
-                Ty::Bool,
-                Repr::Int,
-            );
-            let short = self.fresh();
-            let present = self.fresh();
-            let join = self.fresh();
-            self.terminate(Term::If { cond: have, then: short, else_: present });
-            // Nothing was passed. A parameter whose type admits `undefined`
-            // takes its absent form, and one with a default is left at the
-            // zero the body writes over, the count above telling it to. One
-            // that is neither has no representation for what JavaScript would
-            // hand it, so the call stops naming that rather than reading a
-            // null pointer as a string.
-            self.start(short);
-            if !(want.nullish().is_some_and(|n| n.undef) || i >= src.min_args) {
-                let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(refuse));
-            }
-            self.emit(StmtKind::Assign(Place::Local(slot), RValue::Use(zero_of(want, Repr::F64))));
-            self.terminate(Term::Goto(join));
-            self.start(present);
-            let raw = RValue::Load(Place::Index {
-                base: p,
-                index: Box::new(Operand::Const(Const::Int(at))),
-            });
-            let (rv, _, _) = self.adapt_one(raw, elem, want, Repr::F64);
-            self.emit(StmtKind::Assign(Place::Local(slot), rv));
-            self.terminate(Term::Goto(join));
-            self.start(join);
-            given.push(Operand::Copy(Place::Local(slot)));
+            given.push(self.adapter_argument(&input, i, want,
+                i < src.min_args && !want.is_opt(), Repr::F64));
         }
-        // A rest parameter is the packed array itself rather than something
-        // read out of it, and the destination's own rest is what fills it.
-        // Where the two element types differ the conversion is `convert`'s to
-        // make or to refuse; there is no second rule here.
-        if src.rest
-            && let Some(want) = src.params.last()
-        {
-            match packed {
-                Some(p) => {
-                    let from = dst.params[dst_fixed].clone();
-                    let (rv, t, r) = self.convert(
-                        RValue::Use(Operand::Copy(Place::Local(p))),
-                        from,
-                        Repr::F64,
-                        want,
-                        Repr::F64,
-                    );
-                    given.push(self.into_temp(rv, t, r));
-                }
-                // The destination passes its arguments positionally and the
-                // source wants them in one array, so the adapter packs them:
-                // that is what a call through the source's own signature does
-                // at every call site, done once here instead. `dual` answers
-                // a `(...args: any[]) => any` and Effect writes it into an
-                // overload set that names its parameters, which is this.
-                None => {
-                    let elem = match want {
-                        Ty::Array(e) => (**e).clone(),
-                        other => other.clone(),
-                    };
-                    let mut items = Vec::new();
-                    for (i, from) in dst.params.iter().enumerate() {
-                        let (rv, _, _) = self.adapt_one(
-                            RValue::Use(Operand::Copy(Place::Local(taken[i]))),
-                            from.clone(),
-                            &elem,
-                            Repr::F64,
-                        );
-                        items.push(self.into_temp(rv, elem.clone(), Repr::F64));
-                    }
-                    let made = self.into_temp(
-                        RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items },
-                        Ty::Array(Box::new(elem)),
-                        Repr::F64,
-                    );
-                    given.push(made);
-                }
-            }
+        if src.rest {
+            given.push(self.adapter_rest(&input, src_fixed, &src.params[src_fixed]));
         }
         // The count the destination was called with, passed on unchanged:
         // what the source's `arguments` reports is what the caller of the

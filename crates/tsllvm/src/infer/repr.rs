@@ -440,12 +440,7 @@ impl<'a> Infer<'a> {
             let save_scope = self.scope;
             self.file = inst.file;
             self.scope = inst.scope;
-            let body = &self.graph.unit(inst.file).program.body;
-            let found = crate::loader::top_level(body)
-                .iter()
-                .filter_map(|t| t.as_class())
-                .map(|(c, _)| c)
-                .find(|c| c.node_id() == inst.node);
+            let found = self.graph.unit(inst.file).class_at(inst.node);
             if let Some(c) = found {
                 self.rp_class_body(c, &inst.key);
             }

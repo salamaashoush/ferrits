@@ -221,9 +221,16 @@ fn declare(it: &Item) -> String {
     } else {
         "global"
     };
-    let after = rest.split_once(kind).map_or("", |(_, b)| b).trim_start();
+    let (attrs, after) = rest.split_once(kind).unwrap_or(("", ""));
+    let after = after.trim_start();
     let ty = type_of(after);
-    format!("{head} = external {kind} {ty}")
+    // TLS is part of the symbol's ABI, including its access model. Dropping
+    // it makes another shard emit a non-TLS reference to a TLS definition.
+    let tls = attrs.split_whitespace().find(|attr| attr.starts_with("thread_local"));
+    match tls {
+        Some(tls) => format!("{head} = external {tls} {kind} {ty}"),
+        None => format!("{head} = external {kind} {ty}"),
+    }
 }
 
 /// The type at the head of an initialiser, which is everything up to the value.

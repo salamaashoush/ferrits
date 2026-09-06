@@ -5,6 +5,10 @@
 use super::*;
 
 impl<'a> Infer<'a> {
+    fn type_relation(&self) -> crate::relation::TypeRelation<'_> {
+        crate::relation::TypeRelation { a: &self.a, boxed: &self.boxed, assuming: &self.assuming }
+    }
+
     pub(super) fn typecheck(&mut self, program: &'a Program<'a>) {
         let tops = crate::loader::top_level(&program.body);
         for stmt in tops.iter().filter_map(|t| t.as_stmt()) {
@@ -51,7 +55,7 @@ impl<'a> Infer<'a> {
         for f in fns {
             // A generator says what it yields in its annotation and answers
             // nothing, so there is nothing here to find.
-            if f.return_type.is_some() || f.generator {
+            if f.generator {
                 continue;
             }
             let Some(id) = &f.id else { continue };
@@ -63,18 +67,15 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
-            if sig.ret != Ty::Void {
+            let constructor = matches!(&sig.ret, Ty::Fn(sig) if sig.construct);
+            if f.return_type.is_some() && !constructor {
                 continue;
             }
-            let Some(fb) = &f.body else { continue };
-            let quiet = std::mem::replace(&mut self.quiet, true);
-            self.bind_params(&f.params, &sig.params);
-            let prev = self.cur_fn.replace(FnKey::Free(name.clone()));
-            let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
-            let found = self.first_return_ty(&fb.statements);
-            self.in_async = prev_async;
-            self.cur_fn = prev;
-            self.quiet = quiet;
+            if sig.ret != Ty::Void && !constructor {
+                continue;
+            }
+            let found = self.infer_body_return(GenericSyntax::Fn(f), &name, &sig);
+            if f.return_type.is_some() { continue; }
             match found {
                 Some(t) if t != Ty::Void && t != Ty::Never => {
                     if let Some(e) = self.a.fns.get_mut(&name) {
@@ -84,6 +85,27 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
+    }
+
+    pub(super) fn infer_body_return(&mut self, body: GenericSyntax<'a>, name: &str, sig: &FnSig) -> Option<Ty> {
+        let body_syntax = body.body()?;
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        self.bind_params(body.params(), &sig.params);
+        let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
+        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+        let found = match body_syntax {
+            LamBody::Block(block) => self.first_return_ty(&block.statements),
+            LamBody::Expr(expr) => Some(self.tc_expr(expr, None)),
+        };
+        if let Some(class) = self.constructor_return_class(body) {
+            self.a.constructor_returns.insert(name.to_string(), class);
+        } else {
+            self.a.constructor_returns.remove(name);
+        }
+        self.in_async = prev_async;
+        self.cur_fn = prev;
+        self.quiet = quiet;
+        found
     }
 
     /// The same for a class's own members, which say what they answer as
@@ -735,333 +757,7 @@ impl<'a> Infer<'a> {
     /// Structural compatibility. Shapes match when their field lists match,
     /// which is decidable because field order is canonical.
     pub fn compatible(&self, got: &Ty, want: &Ty) -> bool {
-        if sub_member(&self.a, got, want) {
-            return true;
-        }
-        if got.assignable_to(want) {
-            return true;
-        }
-        // Only a layout can be the one that comes back round, so the rest
-        // pays nothing for this.
-        let cyclic = matches!(
-            (got.inner(), want.inner()),
-            (Ty::Shape(_) | Ty::Iface(_), Ty::Shape(_) | Ty::Iface(_))
-        );
-        if !cyclic {
-            return self.compatible_inner(got, want);
-        }
-        let key = (got.clone(), want.clone());
-        if !self.assuming.borrow_mut().insert(key.clone()) {
-            return true;
-        }
-        let answer = self.compatible_inner(got, want);
-        self.assuming.borrow_mut().remove(&key);
-        answer
-    }
-
-    /// A member the target does not name, held under one that it does.
-    ///
-    /// `string | Buffer` into `string | Uint8Array` is the case: `tsc` takes
-    /// it, node's `Buffer` being a `Uint8Array`, and this used to refuse it
-    /// while accepting the same widening outside a union. What makes it sound
-    /// is the slot: two members that share one are the same word in the cell,
-    /// so the conversion is `SumRetag` renumbering a tag and never a move.
-    /// A member whose slot differs is refused here rather than retagged into
-    /// a cell that means something else.
-    fn member_widens(&self, got: &Ty, want: &Ty, m: &Ty, ys: &[Ty]) -> bool {
-        let (Some(f), Some(t)) = (self.a.tagged_slots(got), self.a.tagged_slots(want)) else {
-            return false;
-        };
-        let Some((_, ms, _)) = f.iter().find(|(n, _, _)| n == m) else {
-            return false;
-        };
-        ys.iter().any(|y| {
-            m.assignable_to(y) && t.iter().any(|(n, s, _)| n == y && s == ms)
-        })
-    }
-
-    fn compatible_inner(&self, got: &Ty, want: &Ty) -> bool {
-        match (got, want) {
-            // `undefined` is assignable to `void` and not the other way round,
-            // which is TypeScript's own rule. A `Promise<void>` settles with
-            // exactly that value, so `resolve(undefined)` is what tsc accepts
-            // beside `resolve()`, and only the second used to compile here.
-            (Ty::Undef, Ty::Void) => true,
-            // A `File` is a `Blob` in the standard, and it is one here too:
-            // the same object with two more fields, so everything that takes a
-            // blob takes a file and needs no conversion to do it. Not the
-            // other way round, which is what keeps `blob.name` unwritable.
-            (Ty::File, Ty::Blob) => true,
-            // A member of a union is a value of it. Nothing goes the other
-            // way: which member a union holds is not known until it narrows.
-            // Every property of the literal has to be a value the record
-            // holds. The layout is thrown away by the conversion, so what is
-            // checked here is the field types and nothing about offsets.
-            // Every property has to be a value the record holds. A read of a
-            // record answers `V | undefined` here, `noUncheckedIndexedAccess`
-            // being the default, so a property that may be absent is one it
-            // holds too: `{ all: boolean | undefined }` is a
-            // `Record<string, boolean>` read the way this compiler reads one.
-            // A record of a narrower value type is one of the wider, which is
-            // what `tsc` says and what a table of literals read as
-            // `Record<string, string>` needs. Only where the two share a slot,
-            // so the map the pointer names is read the same way through either
-            // view; the hole this leaves is `tsc`'s own, a write through the
-            // wider view storing something the narrower one would not have
-            // taken, and it is a wrong string rather than a wrong layout.
-            (Ty::Dict(a), Ty::Dict(b)) => {
-                // Literal types widened before the slot question, because a
-                // literal string is held exactly as a string and a set of them
-                // exactly as one value of it: `same_slot` asks `counting_ops`,
-                // which names no pair for either and would answer that a
-                // `Record<string, "x" | "y">` is read differently from a
-                // `Record<string, string>`.
-                self.compatible(a, b)
-                    && self.same_slot(&a.widen_lits(), &b.widen_lits())
-            }
-            (Ty::Shape(i), Ty::Dict(v)) => {
-                let want = (**v).clone().opt();
-                self.a
-                    .shapes[*i as usize]
-                    .fields
-                    .clone()
-                    .iter()
-                    .all(|f| self.compatible(&f.ty, &want))
-            }
-            (Ty::Shape(i), Ty::Union(u)) => self.a.unions[*u as usize]
-                .members
-                .iter()
-                .any(|(_, o)| *o == FieldOwner::Shape(*i)),
-            // A class is a member the same way a shape is, which is what
-            // `type AST = Declaration | Null | ...` needs of every arm.
-            (Ty::Class(c), Ty::Union(u)) => self.a.unions[*u as usize]
-                .members
-                .iter()
-                .any(|(_, o)| *o == FieldOwner::Class(c.clone())),
-            // Every member of one sum has to be a member of the other, and
-            // then the value needs no work at all: the tag in its cell is the
-            // member's own and means the same thing in both.
-            (Ty::Sum(_) | Ty::Unknown, Ty::Sum(_) | Ty::Unknown) => {
-                match (self.a.tagged_members(got), self.a.tagged_members(want)) {
-                    (Some(xs), Some(ys)) => xs.iter().all(|m| {
-                        ys.contains(m)
-                            || (*want == Ty::Unknown
-                                && crate::ty::unknown_member_for(m)
-                                    .is_some_and(|u| ys.contains(&u)))
-                            || self.member_widens(got, want, m, &ys)
-                    }),
-                    _ => false,
-                }
-            }
-            // An optional goes into an optional whose absence covers it and
-            // whose inner type accepts what it holds. `boolean | undefined`
-            // into `string | boolean | undefined` is the member widening with
-            // the same absence either side, and the absence travels as the
-            // null pointer in both.
-            (Ty::Opt(gi, gn), Ty::Opt(wi, wn))
-                if (!gn.null || wn.null) && (!gn.undef || wn.undef) =>
-            {
-                self.compatible(gi, wi)
-            }
-            // An `unknown` holds an array under one tag and a record under
-            // another whatever their elements are: the tag says which of the
-            // two shapes it is and nothing about what is inside, and the
-            // container carries the word that says what its slots mean. So
-            // widening one moves nothing, which is what makes a
-            // `string | number | boolean | string[]` into an `unknown` a
-            // change of tag rather than a walk.
-            //
-            // A container whose elements have no such word is refused here.
-            // Reading one back would have to guess, and the alternative to a
-            // divergence is stopping.
-            (Ty::Array(e) | Ty::Dict(e), Ty::Unknown) => crate::ty::describable(e),
-            // Everything else the allocator hands out crosses as a described
-            // box: sixteen bytes holding the type's compile-time id and the
-            // value. The value itself goes in, so `caught === thrown` is the
-            // comparison it looks like, and the id is what `typeof` and
-            // `instanceof` read back out.
-            (g, Ty::Unknown) if crate::ty::boxable(g) => {
-                self.boxed.borrow_mut().insert(g.clone());
-                true
-            }
-            // The same box named as a member, which is what `object` is: a sum
-            // of `unknown`'s non-primitive tags, so the arm above is reached
-            // through `tagged_members` rather than by the type being `unknown`
-            // itself. Without this a class, a `Date` and an object literal are
-            // each refused as an `object`, which is most of what it admits.
-            (g, Ty::Described) if crate::ty::boxable(g) => {
-                self.boxed.borrow_mut().insert(g.clone());
-                true
-            }
-            // A member of a tagged type is a value of it, and so is `undefined`
-            // for an `unknown`, whose absent case is the null pointer. Nothing
-            // goes the other way: which member is in the cell is not known
-            // until it narrows.
-            (Ty::Undef | Ty::Null, Ty::Unknown) => true,
-            // A value that may be absent is one an `unknown` admits: absent is
-            // the null pointer there too, and what is present has to fit.
-            (Ty::Opt(inner, _), Ty::Unknown) => self.compatible(inner, want),
-            // An option into a union that names both halves of it. `number |
-            // null` is not a `Sum` here, being a double with a spare NaN, so
-            // it reached the arm below and was asked to be one member: it is
-            // two, and neither test passed. What has to hold is that each of
-            // them is a member, which is the same rule a `Sum` into a wider
-            // `Sum` follows one arm up. `unknown` is not here because the arm
-            // above already takes it, that one being the closed set of shapes
-            // rather than a union a program wrote.
-            (Ty::Opt(gi, gn), Ty::Sum(_)) => {
-                match self.a.tagged_members(want) {
-                    Some(ms) => {
-                        let has = |t: &Ty| ms.iter().any(|m| m == t);
-                        (!gn.null || has(&Ty::Null))
-                            && (!gn.undef || has(&Ty::Undef))
-                            && ms.iter().any(|m| self.compatible(gi, m))
-                    }
-                    None => false,
-                }
-            }
-            (g, Ty::Sum(_) | Ty::Unknown) => match self.a.tagged_members(want) {
-                Some(ms) => ms.iter().any(|m| self.compatible(g, m)),
-                None => false,
-            },
-            // A value with the methods a structural type names is one of it.
-            // The layout is not the value's, so what crosses is a witness: an
-            // object of the wanted layout whose fields are those methods bound
-            // to the value. `process.stdout` reaching an
-            // `interface OutputSink { write(chunk: string): void }` is the
-            // shape of it, and the cost is one object and one closure per
-            // method at the coercion rather than two words on every value.
-            //
-            // A layout of data members is not this: it stays what it is, and
-            // an options bag pays nothing.
-            (g, Ty::Iface(i)) if !matches!(g, Ty::Undef | Ty::Null | Ty::Never) => {
-                self.same_iface(g, *i) || self.satisfies(g, *i)
-            }
-            // A layout that begins with another layout is one of them, the
-            // way a subclass is its base: the fields it shares are at the
-            // offsets the narrower type reads, so the pointer needs no work
-            // and the value keeps its identity.
-            //
-            // Everything else structural is refused. A shape here is a fixed
-            // set of offsets rather than a set of names, so a type whose
-            // fields are the same in a different order is a different layout,
-            // and answering it would mean copying the object and losing the
-            // identity a caller can observe.
-            (Ty::Shape(a), Ty::Shape(b)) => {
-                let (sa, sb) = (&self.a.shapes[*a as usize], &self.a.shapes[*b as usize]);
-                sa.fields.len() >= sb.fields.len()
-                    && sa.fields.iter().zip(&sb.fields).all(|(x, y)| {
-                        x.name == y.name && self.same_slot(&x.ty, &y.ty)
-                    })
-            }
-            (g, Ty::Opt(w, _)) => self.compatible(g, w),
-            // `never` is the bottom type: nothing ever produces a value of it,
-            // so it stands in wherever a value is wanted. `Promise.reject`
-            // hands back a `Promise<never>`, and that has to sit in an array
-            // of `Promise<number>` the way TypeScript lets it.
-            (Ty::Promise(a), Ty::Promise(b)) if **a == Ty::Never || **b == Ty::Never => true,
-            (Ty::Promise(a), Ty::Promise(b)) => self.compatible(a, b),
-            (Ty::Fn(a), Ty::Fn(b)) => {
-                // The source's *required* parameters, not all of them: one
-                // with more than the target has is assignable where the extra
-                // ones are optional, which is TypeScript's own rule.
-                // `Promise<void>`'s `resolve` is exactly that shape, and
-                // `new Promise<void>((done) => setTimeout(done, 5))` is the
-                // call that showed it: `done` takes an optional value and the
-                // position wants a `() => void`.
-                // A rest has no upper arity, so a callback of any width fits
-                // one: `(a, b) => ...` in a `(...args: T[]) => R` slot is a
-                // call node makes and `fn_adapter` is what reads the two
-                // arguments back out of the packed array.
-                (b.rest || a.min_args <= b.params.len())
-                    // Either way round, which is what TypeScript does for a
-                    // member declared as a method: `cleanup?(ctx: C<T>)` and
-                    // `cleanup?(ctx: C<U>)` are one type there, and the
-                    // contravariant reading would refuse every generic
-                    // interface passed at another instantiation.
-                    && a.params.iter().enumerate().all(|(i, x)| {
-                        // Past what the position declares is a parameter the
-                        // call never fills, which JavaScript leaves
-                        // `undefined` and TypeScript does not check.
-                        // `new Promise<void>((res) => setTimeout(res, 10))`
-                        // is the shape: `res` takes an optional value and
-                        // `setTimeout`'s callback declares none.
-                        match crate::infer::closure::hint_param(b, i) {
-                            Some(y) => self.compatible(x, &y) || self.compatible(&y, x),
-                            None => true,
-                        }
-                    })
-                    // A position asking for a `boolean` is asking whether what
-                    // it gets is true, which every value answers.
-                    // TypeScript's own `some`, `every`, `filter` and the
-                    // `find` family declare that return as `unknown` for this
-                    // reason, and `some(v => v.help)` over a
-                    // `string | undefined` is what it buys. The truthiness
-                    // test is the conversion at the callback's return, so what
-                    // reaches the caller is still a boolean.
-                    && (b.ret == Ty::Void
-                        || b.ret == Ty::Bool
-                        || self.compatible(&a.ret, &b.ret))
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether a value of this type has every method the layout names, in a
-    /// form the position can call, and whether each is one a witness can be
-    /// built for.
-    ///
-    /// The second question is the table's: a member the compiler lowers to a
-    /// runtime call has a thunk, and one whose lowering is control flow does
-    /// not. Asking it here is what makes the refusal one error at the
-    /// assignment rather than a later one naming a symbol.
-    /// Two instantiations of one interface, which are two layouts holding the
-    /// same fields in the same order.
-    ///
-    /// `instantiate` reserves a layout per set of arguments rather than
-    /// interning one, so `EffectIterator<A>` and `EffectIterator<B>` are two
-    /// indices carrying one name. The `Shape` arm already reads that pair
-    /// structurally; an interface reached the witness above it instead, and
-    /// `satisfies` wants every member to be a method and answers no at the
-    /// first data field. Every `Effect` carrying an `@@iterator` therefore
-    /// disagreed with every other about it, which is 1,221 of Effect's field
-    /// disagreements and the largest single one.
-    ///
-    /// The same test the layout rule makes, so what it licenses is what a
-    /// slot already licenses: the fields line up by name and each pair shares
-    /// a slot, and the pointer is reused rather than converted.
-    fn same_iface(&self, got: &Ty, i: u32) -> bool {
-        let (Ty::Shape(a) | Ty::Iface(a)) = got.inner() else { return false };
-        let (Some(sa), Some(sb)) =
-            (self.a.shapes.get(*a as usize), self.a.shapes.get(i as usize))
-        else {
-            return false;
-        };
-        sa.fields.len() >= sb.fields.len()
-            && sa
-                .fields
-                .iter()
-                .zip(&sb.fields)
-                .all(|(x, y)| x.name == y.name && self.same_slot(&x.ty, &y.ty))
-    }
-
-    fn satisfies(&self, got: &Ty, i: u32) -> bool {
-        let Some(sh) = self.a.shapes.get(i as usize) else { return false };
-        sh.fields.clone().iter().all(|f| {
-            let Ty::Fn(_) = f.ty.inner() else { return false };
-            match self.bound_method(got, &f.name) {
-                Some(sig) => self.compatible(&Ty::Fn(Box::new(sig)), f.ty.inner()),
-                // A member the interface declared optional need not be there,
-                // which is the whole of what `flush?(): void` says. What it
-                // does not say is that something else may stand under the
-                // name: a field of function type is a member a witness slot
-                // cannot hold, and calling it absent put a null in the slot
-                // and skipped a `?.()` the value should have taken. The same
-                // member declared required is already refused here, so this
-                // only makes the two agree.
-                None => f.ty.is_opt() && !self.declares(got, &f.name),
-            }
-        })
+        self.type_relation().compatible(got, want)
     }
 
     /// The iteration member a class declares, where it is a generator this
@@ -1075,47 +771,6 @@ impl<'a> Infer<'a> {
         let name = if r#async { crate::infer::ASYNC_ITERATOR } else { crate::infer::ITERATOR };
         let sig = self.a.classes.get(class)?.methods.get(name)?;
         (sig.is_generator && sig.is_async == r#async && sig.params.is_empty()).then_some(sig)
-    }
-
-    /// Whether a value declares anything at all under this name, in whatever
-    /// shape. A method is what a witness slot holds; anything else there is a
-    /// member the witness cannot reach and must not report as absent.
-    fn declares(&self, got: &Ty, name: &str) -> bool {
-        match got.inner() {
-            Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| {
-                ci.field(name).is_some()
-                    || ci.getters.contains_key(name)
-                    || ci.methods.contains_key(name)
-            }),
-            Ty::Shape(s) => {
-                self.a.shapes.get(*s as usize).is_some_and(|sh| sh.field(name).is_some())
-            }
-            other => crate::api::method(other, name).is_some(),
-        }
-    }
-
-    /// The signature of a method on a value, where a witness can call it.
-    pub(super) fn bound_method(&self, got: &Ty, name: &str) -> Option<crate::ty::FnTy> {
-        // A layout already holds the method as a field, so what a witness over
-        // one carries is a load and a call rather than a thunk.
-        if let Ty::Shape(s) = got.inner() {
-            let (_, f) = self.a.shapes.get(*s as usize)?.field(name)?;
-            let Ty::Fn(sig) = &f.ty else { return None };
-            return Some((**sig).clone());
-        }
-        // A class keeps its methods in a table of its own rather than as
-        // fields, so a witness over one carries a call to the member the class
-        // declared. Without this a `class Sq implements Shape` was not a
-        // `Shape`, which is the ordinary way a program writes one.
-        if let Ty::Class(c) = got.inner() {
-            let sig = self.a.classes.get(c)?.methods.get(name)?;
-            return Some(sig.as_value());
-        }
-        let m = crate::api::method(got.inner(), name)?;
-        if !crate::api::thunkable(m) {
-            return None;
-        }
-        Some(crate::ty::FnTy::new((m.params)(got.inner()), (m.ret)(got.inner())))
     }
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
@@ -1133,106 +788,6 @@ impl<'a> Infer<'a> {
             }
             self.err(span, format!("expected `{w}`, found `{g}`"));
         }
-    }
-
-    /// Whether a value of `got` can sit in a slot declared `want` with the
-    /// pointer reused rather than converted.
-    ///
-    /// Assignable is not enough. The rule above hands the same pointer to a
-    /// reader that will release the slot the way its own declaration says, so
-    /// the two have to be released the same way. `Record<string, ArgDef>` and
-    /// a layout of the same names are assignable in both directions and are a
-    /// hash table and a run of fields at run time: a slot declared as the one
-    /// and holding the other called `ts_map_drop` on an object that was never
-    /// a map, and the count of a record it freed went negative three
-    /// statements later.
-    fn same_slot(&self, got: &Ty, want: &Ty) -> bool {
-        if got == want {
-            return true;
-        }
-        let (g, w) = (got.inner(), want.inner());
-        if g == w {
-            return got.is_opt() == want.is_opt() || (g.is_ptr() && w.is_ptr());
-        }
-        // `never` shares every slot, because nothing is ever in one. The
-        // release a slot performs is on the value it holds, and a field typed
-        // as the bottom holds none that a program produced: `Eff<never>` into
-        // `Eff<A>` is what `Promise<never>` into `Promise<number>` already is
-        // one arm down, where the pair falls through to `counting_ops` and
-        // agrees. Only this direction; a value in a slot declared `never` is
-        // refused by assignability before it reaches here.
-        if *g == Ty::Never {
-            return true;
-        }
-        match (g, w) {
-            // A derived class in a base's slot is released through the vtable,
-            // which is what that indirection is for.
-            (Ty::Class(a), Ty::Class(b)) => {
-                Self::derives_from(&self.a, a, b) || Self::derives_from(&self.a, b, a)
-            }
-            // A layout the compiler wrote is released field by field, so what
-            // one slot may hold is what walks the same fields. Two indices are
-            // not two layouts: `instantiate` reserves a layout rather than
-            // interning one, so two sets of arguments that produce the same
-            // fields produce two of them, and `interface X extends decodeTo<A,
-            // B> { readonly "Rebuild": X }` is that shape seventy-one times in
-            // Effect's `Schema.ts`.
-            (Ty::Shape(a) | Ty::Iface(a), Ty::Shape(b) | Ty::Iface(b)) => {
-                self.same_layout(*a, *b, &mut Vec::new())
-            }
-            (Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Tuple(_) | Ty::Unknown, _)
-            | (_, Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Tuple(_) | Ty::Unknown) => {
-                false
-            }
-            // The rest the runtime counts, and which release a value needs is
-            // decided by its own type rather than by what it holds.
-            _ => crate::rc::counting_ops(g) == crate::rc::counting_ops(w),
-        }
-    }
-
-    /// Whether two layouts hold the same things in the same places, so a value
-    /// of one is released correctly through a slot typed as the other.
-    ///
-    /// Coinductive, because each of them may hold itself: the pair is assumed
-    /// equal while the walk is deciding it, which is the assumption
-    /// assignability already makes for a layout that holds itself. Without it
-    /// `X` whose `Rebuild` is `X` against a base whose `Rebuild` is the base
-    /// does not terminate.
-    ///
-    /// The names and the order are part of it, the fields being sorted into
-    /// one canonical order before a layout is interned, so equal lists mean
-    /// equal offsets and the same release either way round.
-    fn same_layout(&self, a: u32, b: u32, seen: &mut Vec<(u32, u32)>) -> bool {
-        if a == b {
-            return true;
-        }
-        let pair = if a < b { (a, b) } else { (b, a) };
-        if seen.contains(&pair) {
-            return true;
-        }
-        let (Some(sa), Some(sb)) =
-            (self.a.shapes.get(a as usize), self.a.shapes.get(b as usize))
-        else {
-            return false;
-        };
-        if sa.fields.len() != sb.fields.len() || sa.iface != sb.iface {
-            return false;
-        }
-        let pairs: Vec<(Field, Field)> =
-            sa.fields.iter().cloned().zip(sb.fields.iter().cloned()).collect();
-        seen.push(pair);
-        let same = pairs.iter().all(|(x, y)| {
-            x.name == y.name
-                && x.repr == y.repr
-                && match (x.ty.inner(), y.ty.inner()) {
-                    (Ty::Shape(i) | Ty::Iface(i), Ty::Shape(j) | Ty::Iface(j)) => {
-                        x.ty.is_opt() == y.ty.is_opt() && self.same_layout(*i, *j, seen)
-                    }
-                    _ => self.same_slot(&x.ty, &y.ty),
-                }
-        });
-        seen.pop();
-        same
     }
 
     /// The path to the first thing two types disagree about, rendered.
@@ -1910,6 +1465,7 @@ impl<'a> Infer<'a> {
                 }
             }
             Statement::LabeledStatement(l) => self.tc_stmt(&l.body),
+            Statement::ClassDeclaration(class) => { self.local_class(class); }
             // A namespace holding only types is the declaration syntax that
             // predates ES modules, and it contributes what an `interface`
             // beside it does: `declare_types` has already registered its

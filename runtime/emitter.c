@@ -25,7 +25,8 @@ static void add(TsListener **head, void *cb, int once, int shape, int handler) {
   // where it was read off node.
   if (shape == TS_SHAPE_EVENT && !handler) {
     for (TsListener *l = *head; l; l = l->next) {
-      if (l->cb == cb && l->shape == shape && !l->handler) return;
+      if (ts_closure_identity(l->cb) == ts_closure_identity(cb)
+          && l->shape == shape && !l->handler) return;
     }
   }
   TsListener *l = calloc(1, sizeof *l);
@@ -54,7 +55,8 @@ static void add(TsListener **head, void *cb, int once, int shape, int handler) {
 // `false` rather than a silent no-op.
 static int remove_one(TsListener **head, void *cb, int shape) {
   for (; *head; head = &(*head)->next) {
-    if ((*head)->cb != cb || (*head)->shape != shape) continue;
+    if (ts_closure_identity((*head)->cb) != ts_closure_identity(cb)
+        || (*head)->shape != shape) continue;
     TsListener *dead = *head;
     *head = dead->next;
     ts_closure_drop(dead->cb);

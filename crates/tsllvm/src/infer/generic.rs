@@ -11,6 +11,50 @@ use super::*;
 use crate::infer::decl::{type_params_of, Flat};
 
 impl<'a> Infer<'a> {
+    pub(super) fn generic_alias(&mut self, callee: &'a Expression<'a>) -> Option<(GenericFn<'a>, Option<Ty>)> {
+        let symbol = self.value_symbol(callee)?;
+        let (file, initializer) = self.const_initializers.get(&symbol).copied()?;
+        let public = self.annotated_consts.contains(&symbol).then(|| self.var_ty_of(symbol).cloned()).flatten();
+        if public.as_ref().is_some_and(|ty| !matches!(ty, Ty::Fn(_))) { return None; }
+        let saved_file = self.file;
+        self.file = file;
+        let mut seen = HashSet::default();
+        seen.insert(symbol);
+        let source = self.generic_alias_source(initializer, &mut seen);
+        self.file = saved_file;
+        source.map(|(source, inherited)| {
+            let public = public.or(inherited);
+            if let Some(ty) = &public { self.set_var_ty(symbol, ty.clone()); }
+            (source, public)
+        })
+    }
+
+    fn generic_alias_source(&mut self, expression: &'a Expression<'a>, seen: &mut HashSet<SymbolId>) -> Option<(GenericFn<'a>, Option<Ty>)> {
+        let expression = expression.without_parentheses();
+        let direct = match expression {
+            Expression::TSAsExpression(cast) => return self.generic_alias_source(&cast.expression, seen),
+            Expression::TSSatisfiesExpression(cast) => return self.generic_alias_source(&cast.expression, seen),
+            Expression::Identifier(id) => self.generic_fns[self.file as usize].get(id.name.as_str()).cloned(),
+            Expression::StaticMemberExpression(member) => match self.module_of(&member.object) {
+                Some(Dep::File(file)) => self.exports[file as usize]
+                    .get(member.property.name.as_str()).and_then(|export| export.generic_fn.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(direct) = direct { return Some((direct, None)); }
+        let symbol = self.value_symbol(expression)?;
+        if !seen.insert(symbol) { return None; }
+        let (file, initializer) = self.const_initializers.get(&symbol).copied()?;
+        let public = self.annotated_consts.contains(&symbol).then(|| self.var_ty_of(symbol).cloned()).flatten();
+        if public.as_ref().is_some_and(|ty| !matches!(ty, Ty::Fn(_))) { return None; }
+        let saved_file = self.file;
+        self.file = file;
+        let source = self.generic_alias_source(initializer, seen);
+        self.file = saved_file;
+        source.map(|(source, inherited)| (source, public.or(inherited)))
+    }
+
     /// A call to a generic function: infer the arguments, instantiate, check.
     pub(super) fn tc_generic_call(
         &mut self,
@@ -1291,6 +1335,31 @@ impl<'a> Infer<'a> {
             scope,
             key: name.clone(),
         });
+        let infer_return = g.decl.return_type().is_none() && ret_over.is_none();
+        let constructor = matches!(&self.a.fns[&name].ret, Ty::Fn(sig) if sig.construct);
+        if (infer_return || constructor) && !g.decl.is_generator() {
+            if self.return_inference_depth >= 128 {
+                self.err(g.decl.span(), "generic return inference expands beyond 128 nested instantiations");
+            } else {
+                let saved_file = self.file;
+                let saved_scope = self.scope;
+                self.file = body_file;
+                self.scope = scope;
+                self.type_params.push(args.clone());
+                self.return_inference_depth += 1;
+                let sig = self.a.fns[&name].clone();
+                let found = self.infer_body_return(body, &name, &sig);
+                self.return_inference_depth -= 1;
+                self.type_params.pop();
+                self.file = saved_file;
+                self.scope = saved_scope;
+                if infer_return && let Some(ty) = found
+                    && !matches!(ty, Ty::Void | Ty::Never | Ty::Error)
+                {
+                    self.a.fns.get_mut(&name).unwrap().ret = ty;
+                }
+            }
+        }
         self.pending_instances.push((g.clone(), args, scope, name.clone()));
         Some(name)
     }
@@ -1449,13 +1518,13 @@ impl<'a> Infer<'a> {
         self.generic_classes[home as usize].get(name).cloned()
     }
 
-    /// The generic class a `new` names, if it names one.
+    /// The generic class an expression names, for construction or inheritance.
     ///
     /// A class the program declared without parameters is not one of these
     /// and goes through `new_target`, which answers a key rather than a
     /// declaration.
-    fn new_generic(&mut self, callee: &'a Expression<'a>) -> Option<GenericClass<'a>> {
-        match callee {
+    pub(super) fn generic_class_value(&self, callee: &Expression<'a>) -> Option<GenericClass<'a>> {
+        match callee.without_parentheses() {
             Expression::Identifier(id) => {
                 let local = id.name.as_str();
                 if self.class_key(local).is_some() {
@@ -1475,7 +1544,7 @@ impl<'a> Infer<'a> {
     /// The class `new C<...>(...)` builds, from what was written and what the
     /// constructor was handed.
     pub(super) fn new_class(&mut self, n: &'a NewExpression<'a>) -> Option<Option<String>> {
-        let g = self.new_generic(&n.callee)?;
+        let g = self.generic_class_value(&n.callee)?;
         let written: Vec<&'a TSType<'a>> = match &n.type_arguments {
             Some(a) => a.params.iter().collect(),
             None => Vec::new(),

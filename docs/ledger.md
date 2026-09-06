@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2814** built
+- **2815** built
 - **239** declared and refused by name
-- **1455** refused, and not in the API table at all
-- **518** on a type that does not exist here
+- **1459** refused, and not in the API table at all
+- **514** on a type that does not exist here
 - **164** on a module this compiler does not implement
-- **631** known to the checker, no probe could call them
+- **630** known to the checker, no probe could call them
 - 5821 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -230,7 +230,7 @@ which is the `conformance` group's question.
 - `WeakMap.prototype.getOrInsertComputed` built
 
 
-### ES2027: 233 of 261 built
+### ES2027: 234 of 261 built
 
 **Atomics.pause**, 1 of 1.
 - `pause` built
@@ -256,9 +256,8 @@ which is the `conformance` group's question.
 - `zip` built
 - `zipKeyed` built
 
-**Temporal**, 229 of 243.
-229 built, 6 unclear, 8 no-type.
-- `Now` unclear: `Now` has to be imported by name to be used here
+**Temporal**, 230 of 243.
+230 built, 5 unclear, 8 no-type.
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `Temporal.Duration.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
@@ -2508,8 +2507,8 @@ which is the `conformance` group's question.
 - `cursorTo` unclear: expected `WriteStream`, found `{ input: WriteStream }`
 - `emitKeypressEvents` declared: `readline.emitKeypressEvents` is declared and not built yet
 - `moveCursor` unclear: `moveCursor` takes 3..3 argument(s)
-- `node:readline.promises.Interface` no-type: unknown class `Interface`
-- `node:readline.promises.Readline` no-type: unknown class `Readline`
+- `node:readline.promises.Interface` undeclared: `readline.promises` is not supported
+- `node:readline.promises.Readline` undeclared: `readline.promises` is not supported
 - `node:readline.promises.createInterface` undeclared: `readline.promises` is not supported
 - `node:readline.promises.Interface.prototype.question` unclear: no receiver could be written for this surface
 - `node:readline.promises.Readline.prototype.clearLine` unclear: no receiver could be written for this surface
@@ -2580,7 +2579,7 @@ which is the `conformance` group's question.
 - `node:stream.Duplex.prototype.writableNeedDrain` no-type: `Duplex` is not exported by `node:stream`
 - `node:stream.Duplex.prototype.writableObjectMode` no-type: `Duplex` is not exported by `node:stream`
 - `node:stream.Duplex.prototype.write` no-type: `Duplex` is not exported by `node:stream`
-- `node:stream.Readable.ReadableState` no-type: unknown class `Readable.ReadableState`
+- `node:stream.Readable.ReadableState` undeclared: `number` has no property `ReadableState`
 - `node:stream.Readable.from` unclear: `stream.Readable.from` takes 1 argument(s)
 - `node:stream.Readable.fromWeb` undeclared: `stream.Readable.fromWeb` is not supported
 - `node:stream.Readable.toWeb` unclear: `Readable.toWeb` needs a `Readable`, got `(number) => number`
@@ -2658,7 +2657,7 @@ which is the `conformance` group's question.
 - `node:stream.Stream.prototype.eventNames` no-type: `Stream` is not exported by `node:stream`
 - `node:stream.Stream.prototype.pipe` no-type: `Stream` is not exported by `node:stream`
 - `node:stream.Writable.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState` no-type: unknown class `Writable.WritableState`
+- `node:stream.Writable.WritableState` undeclared: `number` has no property `WritableState`
 - `node:stream.Writable.fromWeb` undeclared: `stream.Writable.fromWeb` is not supported
 - `node:stream.Writable.toWeb` unclear: `Writable.toWeb` needs a `Writable`, got `(number) => number`
 - `node:stream.Writable.WritableState.prototype.afterWriteTickInfo` unclear: no receiver could be written for this surface

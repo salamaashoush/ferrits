@@ -937,10 +937,9 @@ pub enum FieldOwner {
     Tuple(u32),
     /// A closure's captured environment, by layout index.
     Env(u32),
-    /// The pair a lambda becomes: its code, the environment it captured, and
-    /// that environment's release. One layout however many environments a
-    /// program has, the traversal from it being the same in every case: the
-    /// environment, which carries its own layout number.
+    /// A function's code, captured environment, environment release, canonical
+    /// identity and own-property table. One runtime layout serves every
+    /// environment; its traced environment carries its own layout number.
     Closure,
     /// An async function's argument frame, by layout index.
     Frame(u32),
@@ -1072,6 +1071,18 @@ pub enum DescAsk {
     Word(&'static str),
 }
 
+/// Whether constructing a closure creates a new JavaScript function identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosureKind {
+    Fresh,
+    Static,
+    /// A calling-convention adapter preserves the identity captured in slot zero.
+    Adapter,
+    /// A fresh class constructor. Environment slot zero points back to this
+    /// closure without owning it; instances retain the constructor instead.
+    Class,
+}
+
 #[derive(Debug, Clone)]
 pub enum RValue {
     Use(Operand),
@@ -1110,7 +1121,7 @@ pub enum RValue {
     Load(Place),
     Len(Operand),
     /// Allocating a closure: the environment plus the code pointer.
-    Closure { func: String, env: Vec<Operand>, env_shape: u32 },
+    Closure { func: String, env: Vec<Operand>, env_shape: u32, kind: ClosureKind },
     /// A cell for a captured, assigned variable.
     NewCell(Operand),
     /// Widening a number or a boolean into `T | null`. There is no spare bit

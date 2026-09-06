@@ -21,9 +21,9 @@ compiler answers today as follows.
 compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    691       102          13      104          0       41    951
+ECMAScript                    692       102          13      104          0       40    951
 Web APIs                      178        21          48      214          0      117    578
-node modules and globals      798        88        1394      200        164      473   3117
+node modules and globals      798        88        1398      196        164      473   3117
 tsllvm: modules              1147        28           0        0          0        0   1175
 
 ES2015                    23 of 25 built
@@ -38,7 +38,7 @@ ES2023                     2 of 2 built
 ES2024                     0 of 1 built
 ES2025                     1 of 3 built
 ES2026                    16 of 16 built
-ES2027                   233 of 261 built
+ES2027                   234 of 261 built
 standard library through ES2025   398 of 616 built
 
 globals                        2 of 3 built

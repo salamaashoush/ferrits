@@ -788,7 +788,17 @@ typedef struct {
   void *code;
   void *env;
   void (*edrop)(void *);
+  // Non-owning canonical identity for calling-convention adapters. The
+  // environment retains the original closure. NULL means this closure itself.
+  void *identity;
+  // Lazily allocated own properties, shared through canonical identity.
+  void *properties;
 } TsClosureRef;
+
+void *ts_closure_identity(void *p);
+void tsi_function_properties_finish(void);
+void ts_check_initialized(void *value, TsString *message);
+extern const TsElemOps ts_elem_closure;
 
 [[noreturn]] void ts_oob(int64_t index, int64_t len);
 // Bytes from the operating system's generator, through whichever name the

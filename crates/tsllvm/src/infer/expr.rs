@@ -321,8 +321,14 @@ impl<'a> Infer<'a> {
     }
 
     fn tc_expr_inner(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
+        if let Some(class) = self.class_value(e)
+            && let Some(info) = self.a.classes.get(&class)
+        {
+            return Ty::Fn(Box::new(info.constructor_type()));
+        }
         match e {
             Expression::NullLiteral(_) => Ty::Null,
+            Expression::ClassExpression(class) => self.local_class(class),
             // The same rule a string literal follows below: a numeric literal
             // takes its literal type only where one is wanted, so `let n = 1`
             // stays a `number` the way `let` does in TypeScript. Where the
@@ -469,6 +475,14 @@ impl<'a> Infer<'a> {
                     return self.tc_expr(&a.expression, hint);
                 }
                 let got = self.tc_expr(&a.expression, Some(&want));
+                // A constructor remains the same runtime value through an
+                // `any` assertion. Preserve its known entry and layout so a
+                // factory can return it through a construct signature.
+                if matches!(&a.type_annotation, TSType::TSAnyKeyword(_))
+                    && matches!(&got, Ty::Fn(sig) if sig.produces_constructor())
+                {
+                    return got;
+                }
                 // A widening is an assignment written the other way round: a
                 // member as its sum, a subclass as its base, anything as an
                 // `unknown`. The conversion is the one an assignment would
@@ -1019,6 +1033,11 @@ impl<'a> Infer<'a> {
                     AssignmentOperator::Assign => {
                         let got = self.tc_expr(&a.right, Some(&target));
                         self.check(a.right.span(), &got, &target);
+                        if let AssignmentTarget::StaticMemberExpression(member) = &a.left
+                            && matches!(self.a.ty.get(&member.object.node_id()).map(Ty::inner), Some(Ty::Fn(_)))
+                        {
+                            self.check(a.right.span(), &target, &Ty::Unknown);
+                        }
                         // A store is what a path holds from here on, which is
                         // the same kind of fact a test proves and is recorded
                         // the same way. It is what makes a variable given a
@@ -2048,6 +2067,10 @@ impl<'a> Infer<'a> {
                 let obj = self.tc_expr(&m.object, None);
                 let prop = m.property.name.as_str();
                 if let Ty::Class(c) = obj.inner() {
+                    if !self.a.class_member_visible(c, prop) {
+                        self.err(m.span, format!("`{c}` has no property `{prop}`"));
+                        return Ty::Error;
+                    }
                     let ci = self.a.classes.get(c);
                     if let Some(st) = ci.and_then(|ci| ci.setters.get(prop)) {
                         return st.params.first().cloned().unwrap_or(Ty::Num);
@@ -2116,6 +2139,15 @@ impl<'a> Infer<'a> {
                 self.tc_expr(&m.expression, Some(&Ty::Num));
                 match obj {
                     Ty::Array(e) => *e,
+                    Ty::Tuple(parts) => match m.expression.without_parentheses() {
+                        Expression::NumericLiteral(n)
+                            if n.value >= 0.0 && n.value.fract() == 0.0
+                                && n.value < parts.len() as f64 => parts[n.value as usize].clone(),
+                        _ => {
+                            self.err(m.span, "a tuple index must be a literal in range");
+                            Ty::Error
+                        }
+                    },
                     // The store truncates to the element width, which is what
                     // `ToUint8` does, so any `number` is assignable.
                     Ty::TypedArray(p) => p.elem_ty(),
@@ -2467,6 +2499,7 @@ impl<'a> Infer<'a> {
     /// The class an expression names, when it is the class itself rather than
     /// an instance of one.
     pub(super) fn class_value(&self, e: &Expression<'a>) -> Option<String> {
+        let e = e.without_parentheses();
         // `import * as T from "./types"` and then `T.Image.of(...)`. A class
         // reached through a namespace is the same class importing it by name
         // would have bound, and every static lookup is keyed on the class it
@@ -3021,6 +3054,11 @@ impl<'a> Infer<'a> {
             return (m.ret)(obj.inner());
         }
         match (obj.inner(), prop) {
+            (Ty::Fn(sig), _) if sig.properties.is_some() => {
+                let member = self.tc_member_of(Ty::Shape(sig.properties.unwrap()), prop, span);
+                self.check(span, &member, &Ty::Unknown);
+                member
+            }
             // A tuple's length is a compile-time constant.
             (Ty::Tuple(_), "length") => Ty::Num,
             // The controller and its signal are one object; `.signal` is a
@@ -3156,6 +3194,10 @@ impl<'a> Infer<'a> {
                 }
             }
             (Ty::Class(c), _) => {
+                if !self.a.class_member_visible(c, prop) {
+                    self.err(m_span, format!("`{c}` has no property `{prop}`"));
+                    return Ty::Error;
+                }
                 if let Some(g) = self.a.classes.get(c).and_then(|ci| ci.getters.get(prop)) {
                     return g.ret.clone();
                 }
@@ -3183,25 +3225,21 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
-            // `length` on a sum of things that all have one. Every member
-            // answers it as a `number`, so the read is a switch over the tag
-            // the cell already carries and one read per arm. Restricted to the
-            // members whose answer is decidable here rather than asked of each
-            // in turn, because asking would report the ones that cannot.
-            (Ty::Sum(u), "length")
-                if self.a.sums[*u as usize].members.iter().all(|m| {
-                    matches!(
-                        m,
-                        Ty::Array(_)
-                            | Ty::TypedArray(_)
-                            | Ty::Tuple(_)
-                            | Ty::Str
-                            | Ty::StrLit(_)
-                            | Ty::StrSet(_)
-                    )
-                }) =>
-            {
-                Ty::Num
+            // The builder dispatches a property read through the sum's tag.
+            // Resolve each member through the ordinary property lookup so
+            // native accessors and declared fields follow the same rules.
+            // The result is the union of the types each arm returns.
+            (Ty::Sum(u), _) => {
+                let members = self.a.sums[*u as usize].members.clone();
+                let mut values = UnionParts::default();
+                for member in members {
+                    let ty = self.tc_member_of(member, prop, span);
+                    if ty == Ty::Error {
+                        return Ty::Error;
+                    }
+                    self.collect_member(ty, &mut values);
+                }
+                self.assemble_union(span, values)
             }
             // A pattern's own accessors, which are constants the builder
             // folds. `src/regex/mod.rs` decides which they are and what each
@@ -4477,6 +4515,9 @@ impl<'a> Infer<'a> {
             };
         }
         let ty = match recv {
+            Ty::Fn(sig) => {
+                self.a.shapes.get(sig.properties? as usize)?.field(prop).map(|(_, f)| &f.ty)
+            }
             // An interface's members are the layout's fields, and a call
             // through one goes to the witness's table rather than to a slot of
             // the value. Which of the two it is belongs to the builder; what

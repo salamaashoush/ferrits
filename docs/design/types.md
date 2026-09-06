@@ -278,6 +278,71 @@ parameter that is neither, which `ts_fn_missing_arg` stops, node handing the
 body `undefined` and letting it coerce where a body compiled for `string` has
 no representation for one.
 
+Adapters now carry a non-owning pointer to the original function's identity,
+kept alive by the captured closure. Equality and listener registration compare
+that identity, including through multiple adapters. This adds one pointer to
+the closure payload; it adds no allocation. Named function values and named
+constructors use persistent closures, so reading them allocates nothing.
+Tuple rests are read through tuple fields, and numeric array rests use the
+array's inferred representation. An adapter repacks only the arguments after
+the source's fixed parameters and excludes omitted optional arguments from an
+array rest. Identical rest containers pass through without copying.
+
+Named calls, closure calls, and constructors share `ArgumentPack`. It consumes
+arguments in source order, reads tuple elements at the spread, and appends an
+array spread before evaluating the next argument. Calls without array spreads
+still build their rest container in one allocation. The closure argument count
+counts spread elements, preserving the distinction between an omitted argument
+and an explicitly supplied `undefined`.
+
+### Constructor values
+
+A construct signature uses the closure calling convention and records that it
+requires `new`. Named classes provide persistent constructor objects with one
+entry per class. The entry allocates an instance, converts arguments to the
+constructor's representation, and calls its body with the original argument
+count. Exceptions use the usual unwind cleanup. Reading a named constructor
+allocates nothing and preserves identity.
+
+`typeof C`, `InstanceType`, `ConstructorParameters`, and conditional constructor
+patterns read this signature. Stored constructors, constructor parameters,
+returned constructors, and constructor-valued properties can be invoked.
+Constructor-only interfaces and object types resolve to the same signature.
+Abstract constructors are distinguished from concrete ones.
+
+Local class declarations and expressions create a constructor closure each
+time they execute. Instances retain that closure in a private field, and
+methods and initializers read its environment through the same capture binding
+used by lambdas. Mutable captures share their existing cells. The environment's
+back-reference to its constructor does not own it, avoiding a reference cycle.
+Heritage expressions are evaluated once per class definition. Each
+instance retains the resulting base constructors so inherited bodies read the
+captures belonging to those evaluations, including through multiple levels.
+Module-level classes keep their evaluated constructor in a module slot; a
+directly named subclass inherits that value through the same environment path.
+Factory returns are inferred before deferred heritage expressions are resolved
+and inherited layouts are fixed. Generic function instantiations share that
+return inference. A constructor return annotation keeps its public interface;
+the separately tracked returned class supplies the physical base layout. Base
+evaluation retains the original constructor through any signature adapter, and
+member checking enforces the annotated interface. The public constructor arity
+stays separate from the implementation's parameters; constructor entries use
+the same argument adapter as function values to supply omitted slots and keep
+the original argument count for defaults. Generic local classes and
+factories whose concrete constructor cannot yet be traced remain unfinished.
+
+Immutable module bindings keep constructor origins through aliases and
+immediately invoked functions. Their initializers are typed in the declaring
+module's type scope, even when a generic factory first needs them. A known
+constructor keeps its entry through an `as any` assertion; a public constructor
+annotation still determines the interface exposed by a derived class.
+
+An immutable alias of a generic function retains the declaration used to
+instantiate each call. Public alias annotations still check arguments and
+results; the result is converted from the implementation's representation.
+The call reads the alias and checks initialization before evaluating arguments,
+so a static call target does not bypass a binding's temporal dead zone.
+
 ### `IArguments` is a type of its own
 
 `arguments` is a `TsArray` of `unknown` here, built from the parameter locals
@@ -460,6 +525,42 @@ name may not hold, by code point rather than by substitution, because `a/b` and
 `super[k](...)` is the one spelling left, and it is refused.
 
 ## Interfaces of call signatures
+
+Callable and constructor types now retain a separate shape for their named members. Assignment
+checking requires those members, including inherited properties, and indexed
+types and `keyof` read the same member shape. Member views compare names and
+types, allow extra source members, and allow absent optional members; their
+shape order is not an offset into a closure. The callable-property rejection tests cover missing and
+incompatible members, and `t_callable_indexed_types.ts` checks generic inherited
+members against TypeScript and native execution. Provisional generic callable
+instantiations are invalidated alongside ordinary interface instantiations when
+an early declaration pass encounters an unfilled base.
+Interfaces adding members also retain inherited call or construct signatures,
+including generic bases and function type aliases. Generic interfaces reserve
+their member shape before examining heritage, so recursive base arguments can
+refer back to the in-progress instantiation.
+
+Function objects carry a fifth pointer for lazily allocated own properties.
+`Object.assign` from a structural source writes into this table on the
+canonical function identity; calling-convention adapters therefore see the
+same properties. Ordinary reads, writes, arithmetic updates and calls through
+function-valued properties use this storage. Static function values are local
+to a thread, and their tables are released when the thread finishes.
+`t_function_properties.ts` checks calls, mutation, optional properties and
+identity against Node. `t_function_property_adapter.ts` also checks a callback
+read through a different call signature and held after its property is replaced.
+
+Compatibility lives in `relation.rs`, shared by inference and boxed-function
+adapters. Reading a boxed function tests its recorded type where adaptation is
+needed; matching call ABIs retain the direct unboxing path. Optional unboxing
+checks for absence before reading a payload, including the distinct numeric
+encodings of null and undefined.
+
+This is not complete support for function objects. Enumeration, deletion and
+accessors still need work. Maps are not yet walked by the cycle collector: a
+callback property capturing its owning function keeps that cycle alive. The
+acyclic `function_properties.ts` leak test stays at the existing 408-byte live
+baseline at 1,000 and 20,000 iterations, but that does not prove cycle collection.
 
 An interface of several call signatures is one closure with one entry, so it
 settles on the widest signature: per position the union of the parameter
@@ -820,8 +921,10 @@ signature beside named properties. A structural type with a data member
 satisfied by another layout. A stored property added to a builtin. A write
 through an index into a union of records, where a `string[]` into the map of
 strings is a wrong store rather than a wrong type. A method as a value (`c.m`,
-write `c.m.bind(c)`). `ArrayBufferView` and `ArrayBufferLike` answered as the
-unions they are, and `IteratorResult` for the same reason. A default beside a rest
+write `c.m.bind(c)`). `ArrayBufferView` and `IteratorResult` still have explicit
+refusals. `ArrayBufferLike` now resolves to `ArrayBuffer | SharedArrayBuffer`;
+the existing tagged representation handles both members, including narrowing
+and reads of their shared `byteLength` property. A default beside a rest
 parameter, the body deciding whether to run a default from the count the call
 appends and a call packing a rest appending none; write the parameter `?` and
 read the absence, which is `console.timeLog`'s own signature and which

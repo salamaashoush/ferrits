@@ -286,7 +286,7 @@ pub struct Builder<'a> {
     /// The adapters written for a function value stored in a slot of another
     /// shape, keyed by the pair they bridge, so two values crossing the same
     /// boundary share one.
-    fn_adapters: HashMap<(crate::ty::FnTy, crate::ty::FnTy), (String, u32)>,
+    fn_adapters: HashMap<(crate::ty::FnTy, crate::ty::FnTy, usize, usize), (String, u32)>,
     /// The local holding `arguments` in the body being built, where its own
     /// source names it. There is no symbol to look one up by, `arguments`
     /// being a binding the language makes rather than the program.
@@ -343,6 +343,8 @@ pub struct Builder<'a> {
     /// Top-level functions used as values, each of which needs a closure
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,
+    constructor_thunks: std::collections::BTreeSet<String>,
+    class_envs: HashMap<String, u32>,
     /// The witness tables the program needs, by the symbol each is emitted
     /// under: the type of the value that crossed in and the layout naming the
     /// methods. The emitter writes one table and one thunk per method.
@@ -480,17 +482,6 @@ fn is_opt_num(t: &Ty) -> bool {
 
 // oxc exposes node ids through the AST nodes rather than the enum, so these
 // pull the id out of whichever variant is in hand.
-/// One argument of a call after a tuple spread has been written out.
-pub(in crate::build) enum ArgSrc<'a> {
-    Expr(&'a Expression<'a>),
-    /// An element of a tuple that was evaluated into `base`.
-    Field(LocalId, u32, u32, Ty),
-    /// A spread of an array, standing for however many arguments it turns out
-    /// to hold. Only a rest parameter can receive one, which is the rule tsc
-    /// states and the checker enforces.
-    Rest(&'a Expression<'a>),
-}
-
 fn node_id_of(e: &Expression<'_>) -> NodeId {
     e.node_id()
 }
@@ -603,31 +594,6 @@ fn single_return<'a>(stmts: &'a [Statement<'a>]) -> Option<&'a Expression<'a>> {
 /// the same fields differently share one set of offsets. `keys` is what the
 /// checker recorded per spelling, and a layout written more than one way is
 /// refused rather than answered in whichever order the offsets came out.
-/// A property name as it appears in the document: quoted, and escaped by the
-/// same rules the runtime uses for a value.
-/// One past the last argument that can write to something an earlier one read,
-/// so an argument at a lower index has to be taken where it is written.
-fn arg_impure_from<'x>(
-    flat: &[ArgSrc<'x>],
-    pure: impl Fn(&Expression<'x>) -> bool,
-) -> usize {
-    let mut last = 0;
-    for (i, src) in flat.iter().enumerate() {
-        let clean = match src {
-            ArgSrc::Expr(e) => pure(e),
-            // Already read out of a tuple the spread built.
-            ArgSrc::Field(..) => true,
-            // The array is evaluated where the rest array is filled, which is
-            // after every written-out argument has been taken.
-            ArgSrc::Rest(e) => pure(e),
-        };
-        if !clean {
-            last = i + 1;
-        }
-    }
-    last
-}
-
 /// The operators that work on 32-bit integers rather than on doubles.
 fn is_bitwise(op: BinOp) -> bool {
     matches!(

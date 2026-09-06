@@ -287,6 +287,7 @@ pub struct ClassInfo {
     /// representation fixpoint sees a static call like any other call.
     pub static_methods: HashMap<String, String>,
     pub ctor: Option<Vec<Ty>>,
+    pub constructor_surface: Option<crate::ty::FnTy>,
     pub ctor_repr: Vec<Repr>,
     pub ctor_min: usize,
     /// Whether `new` has a constructor function to call at all.
@@ -301,6 +302,24 @@ pub struct ClassInfo {
 }
 
 impl ClassInfo {
+    pub fn constructor_type(&self) -> crate::ty::FnTy {
+        if let Some(surface) = &self.constructor_surface {
+            let mut sig = surface.clone();
+            sig.ret = Ty::Class(self.name.clone());
+            sig.abstract_construct = self.is_abstract;
+            return sig;
+        }
+        let mut sig = crate::ty::FnTy::with_rest(
+            self.ctor.clone().unwrap_or_default(),
+            Ty::Class(self.name.clone()),
+            self.ctor_min,
+            false,
+        );
+        sig.construct = true;
+        sig.abstract_construct = self.is_abstract;
+        sig
+    }
+
     pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
         self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
     }
@@ -311,6 +330,35 @@ impl ClassInfo {
 }
 
 impl Analysis {
+    pub fn class_member_visible(&self, class: &str, member: &str) -> bool {
+        if self.class_own_members.get(class).is_some_and(|own| own.contains(member)) {
+            return true;
+        }
+        let Some(info) = self.classes.get(class) else { return false };
+        if let Some(surface) = self.class_base_signatures.get(class) {
+            return match surface.ret.inner() {
+                Ty::Class(base) => self.class_declares_member(base, member)
+                    && self.class_member_visible(base, member),
+                Ty::Shape(shape) | Ty::Iface(shape) => self.shapes[*shape as usize].field(member).is_some(),
+                _ => true,
+            };
+        }
+        if let Some(base) = &info.base
+            && self.class_declares_member(base, member)
+        {
+            return self.class_member_visible(base, member);
+        }
+        true
+    }
+
+    fn class_declares_member(&self, class: &str, member: &str) -> bool {
+        self.class_own_members.get(class).is_some_and(|own| own.contains(member))
+            || self.classes.get(class).is_some_and(|info| {
+                info.field(member).is_some() || info.methods.contains_key(member)
+                    || info.getters.contains_key(member) || info.setters.contains_key(member)
+            })
+    }
+
     /// The class that declared a static, walking up the chain, because a
     /// subclass reads and writes the one variable its base owns.
     pub fn static_field(&self, class: &str, name: &str) -> Option<(String, Field)> {
@@ -618,6 +666,9 @@ impl Analysis {
                 f.write_str("]")
             }
             Ty::Fn(sig) => {
+                if sig.properties.is_some() { f.write_str("(")?; }
+                if sig.abstract_construct { f.write_str("abstract ")?; }
+                if sig.construct { f.write_str("new ")?; }
                 f.write_str("(")?;
                 for (n, x) in sig.params.iter().enumerate() {
                     if n > 0 {
@@ -626,7 +677,12 @@ impl Analysis {
                     self.write_ty(f, x, d + 1)?;
                 }
                 f.write_str(") => ")?;
-                inner(f, &sig.ret)
+                inner(f, &sig.ret)?;
+                if let Some(properties) = sig.properties {
+                    f.write_str(") & ")?;
+                    inner(f, &Ty::Shape(properties))?;
+                }
+                Ok(())
             }
             other => write!(f, "{other}"),
         }
@@ -1084,6 +1140,18 @@ pub struct Analysis {
     /// builder emits its constructor and its methods, exactly as it does for a
     /// class the program declared without parameters.
     pub class_instances: Vec<ClassInstance>,
+    /// Classes evaluated inside a function, keyed by syntax and type scope.
+    /// Their layout is static, but their constructor and captures are values.
+    pub local_class_nodes: HashMap<(u32, NodeId), String>,
+    pub class_closures: HashMap<String, ClassClosure>,
+    /// The concrete class returned by a function whose public return type
+    /// may describe only a constructor interface.
+    pub constructor_returns: HashMap<String, String>,
+    pub constructor_values: HashMap<SymbolId, String>,
+    pub static_alias_calls: HashSet<(u32, NodeId)>,
+    pub class_base_signatures: HashMap<String, crate::ty::FnTy>,
+    pub class_own_members: HashMap<String, HashSet<String>>,
+    pub local_class_symbols: HashMap<(u32, SymbolId), String>,
     pub method_instances: Vec<MethodInstance>,
     /// The instantiation each call to a generic function resolved to, by the
     /// call's node and the scope it was typed in.
@@ -1448,6 +1516,18 @@ pub struct ClassInstance {
     pub node: NodeId,
     pub scope: u32,
     pub key: String,
+}
+
+#[derive(Clone)]
+pub struct ClassClosure {
+    pub file: FileId,
+    pub scope: u32,
+    pub node: NodeId,
+    pub global: bool,
+    pub captures: Vec<SymbolId>,
+    pub binding: Option<SymbolId>,
+    /// A private slot retaining this evaluation's constructor closure.
+    pub constructor_field: String,
 }
 
 /// A generic method body queued for typing: the class and member it was
@@ -1994,6 +2074,11 @@ pub struct Infer<'a> {
     /// flattened where it is made, so `resolve_hierarchy` has to know not to
     /// do it a second time.
     flattened: HashSet<String>,
+    class_sources: HashMap<String, (FileId, u32, &'a Class<'a>)>,
+    pending_bases: Vec<String>,
+    const_initializers: HashMap<SymbolId, (FileId, &'a Expression<'a>)>,
+    annotated_consts: HashSet<SymbolId>,
+    resolving_constructors: HashSet<SymbolId>,
     /// The last instantiation scope handed out. Zero is the program's own, so
     /// the first body that needs one of its own gets one.
     scope_n: u32,
@@ -2011,6 +2096,7 @@ pub struct Infer<'a> {
     /// Bodies still to be typed, queued because typing one may ask for
     /// another.
     pending_instances: Vec<(GenericFn<'a>, HashMap<String, Ty>, u32, String)>,
+    return_inference_depth: usize,
     /// The layout each `(file, name, arguments)` instantiation interned to.
     ///
     /// Reserved before the body is resolved, so a type that mentions itself
@@ -2378,10 +2464,16 @@ fn analyze_once<'a>(
         pending_methods: Vec::new(),
         pending_classes: Vec::new(),
         flattened: HashSet::default(),
+        class_sources: HashMap::default(),
+        pending_bases: Vec::new(),
+        const_initializers: HashMap::default(),
+        annotated_consts: HashSet::default(),
+        resolving_constructors: HashSet::default(),
         scope_n: 0,
         class_depth: 0,
         fn_instances: HashMap::default(),
         pending_instances: Vec::new(),
+        return_inference_depth: 0,
         instantiations: HashMap::default(),
         call_instantiations: HashMap::default(),
         fresh_instances: None,
@@ -2605,6 +2697,31 @@ fn analyze_once<'a>(
     // own are defined: the shape being merged into has to exist and hold its
     // own fields before anything is added to it.
     inf.apply_augmentations();
+    inf.a.exports = inf
+        .exports
+        .iter()
+        .map(|m| {
+            m.iter()
+                .map(|(k, e)| {
+                    (
+                        k.clone(),
+                        ExportVal { func: e.func.clone(), class: e.class.clone(), var: e.var },
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    // A heritage expression can call a factory whose return is inferred.
+    // Resolve those returns before fixing the layouts that inherit them.
+    if !inf.pending_bases.is_empty() {
+        for _ in 0..2 {
+            for f in inf.code.clone() {
+                inf.file = f;
+                inf.infer_returns(&graph.unit(f).program.body);
+            }
+        }
+        inf.resolve_base_expressions();
+    }
     inf.resolve_hierarchy();
     // A parameter with no annotation is settled from the calls that reach it,
     // before anything reads a parameter type: the layouts, the representation
@@ -2665,20 +2782,6 @@ fn analyze_once<'a>(
             inf.infer_returns(body);
         }
     }
-    inf.a.exports = inf
-        .exports
-        .iter()
-        .map(|m| {
-            m.iter()
-                .map(|(k, e)| {
-                    (
-                        k.clone(),
-                        ExportVal { func: e.func.clone(), class: e.class.clone(), var: e.var },
-                    )
-                })
-                .collect()
-        })
-        .collect();
     if !inf.errors.is_empty() {
         *boxed_out = inf.boxed.borrow().iter().cloned().collect();
         return Err(inf.errors);

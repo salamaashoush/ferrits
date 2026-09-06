@@ -626,7 +626,7 @@ impl<'a> Infer<'a> {
     /// The class a `new` names, whether written directly or reached through a
     /// namespace import, which resolves at compile time to the same class.
     pub(super) fn new_target(&mut self, callee: &'a Expression<'a>, span: Span) -> Option<String> {
-        match callee {
+        match callee.without_parentheses() {
             Expression::Identifier(id) => {
                 let local = id.name.as_str();
                 if let Some(k) = self.class_key(local) {
@@ -1417,10 +1417,27 @@ impl<'a> Infer<'a> {
             if d.type_parameters.is_some() {
                 continue;
             }
-            // A call signature is the whole of some interfaces, and that is a
-            // function type rather than a layout: the reserved shape stays
-            // empty and the name answers the signature.
-            if let Some(f) = self.call_signature(&d.body.body) {
+            // The call signature and named members belong to the same value.
+            // Keep the reserved member layout so heritage can fill it below.
+            let outer_shape = self.cur_shape;
+            self.cur_shape = self.shape_by_name[file].get(name).copied();
+            let callable = self.call_signature(&d.body.body);
+            self.cur_shape = outer_shape;
+            if let Some(mut f) = callable {
+                if let Some(&idx) = self.shape_by_name[file].get(name)
+                    && (f.properties.is_some() || !d.extends.is_empty())
+                {
+                    if let Some(properties) = f.properties {
+                        let members = self.a.shapes[properties as usize].clone();
+                        self.a.shapes[idx as usize].fields = members.fields;
+                        self.a.shapes[idx as usize].keys = members.keys;
+                    }
+                    f.properties = Some(idx);
+                    if !d.extends.is_empty() {
+                        bases.push((idx, d.extends.iter().collect::<Vec<_>>(), d.span));
+                        named.push(name.to_string());
+                    }
+                }
                 self.call_ifaces[file].insert(name.to_string(), f);
                 continue;
             }
@@ -1525,7 +1542,8 @@ impl<'a> Infer<'a> {
             // this one was read.
             let TSTypeName::IdentifierReference(id) = &h.type_name else {
                 let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
-                let (Ty::Shape(base) | Ty::Iface(base)) = *built.inner() else {
+                let Some(base) = built.named_shape() else {
+                    if matches!(built.inner(), Ty::Fn(signature) if signature.properties.is_none()) { continue; }
                     if !matches!(built.inner(), Ty::Error) {
                         self.err(h.span, "a base has to name an interface");
                     }
@@ -1546,7 +1564,8 @@ impl<'a> Infer<'a> {
             if let Some(a) = &h.type_arguments {
                 let written: Vec<&'a TSType<'a>> = a.params.iter().collect();
                 let built = self.instantiate(name, h.span, &written, file as FileId);
-                let (Ty::Shape(base) | Ty::Iface(base)) = *built.inner() else {
+                let Some(base) = built.named_shape() else {
+                    if matches!(built.inner(), Ty::Fn(signature) if signature.properties.is_none()) { continue; }
                     self.err(h.span, format!("`{name}` is not an interface, so it is not a base"));
                     continue;
                 };
@@ -1573,9 +1592,12 @@ impl<'a> Infer<'a> {
                 let quiet = std::mem::replace(&mut self.quiet, true);
                 let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
                 self.quiet = quiet;
-                if let Ty::Shape(base) | Ty::Iface(base) = *built.inner() {
+                if let Some(base) = built.named_shape() {
                     let inherited = self.a.shapes[base as usize].clone();
                     Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
+                    continue;
+                }
+                if matches!(built.inner(), Ty::Fn(signature) if signature.properties.is_none()) {
                     continue;
                 }
                 self.err(span, format!("`{name}` is not an interface in this file"));
@@ -1622,6 +1644,40 @@ impl<'a> Infer<'a> {
                 ),
             );
         }
+        if let Some(name) = self.a.shapes[idx as usize].name.clone()
+            && !self.call_ifaces[file].contains_key(&name)
+            && let Some(mut signature) = self.inherited_signature(clauses, span)
+        {
+            signature.properties = Some(idx);
+            self.call_ifaces[file].insert(name, signature);
+        }
+    }
+
+    /// An interface remains callable or constructible when it adds members
+    /// to a callable base. The added members use the derived member shape.
+    fn inherited_signature(
+        &mut self,
+        clauses: &[&'a TSInterfaceHeritage<'a>],
+        span: Span,
+    ) -> Option<crate::ty::FnTy> {
+        let mut signatures = Vec::new();
+        for clause in clauses {
+            if let Ty::Fn(signature) = self.named_ty(clause.span, &clause.type_name, clause.type_arguments.as_deref()) {
+                signatures.push(*signature);
+            }
+        }
+        let construct = signatures.first()?.construct;
+        if signatures.iter().any(|signature| signature.construct != construct) {
+            self.err(span, "an interface inheriting both call and construct signatures needs two runtime entries");
+            return None;
+        }
+        let mut signature = if signatures.len() == 1 {
+            signatures.pop()?
+        } else {
+            self.widest_signature(signatures)?
+        };
+        signature.construct = construct;
+        Some(signature)
     }
 
     /// The layout a base names, where this file's interface table does not
@@ -1637,10 +1693,7 @@ impl<'a> Infer<'a> {
         if self.generic_aliases[file].contains_key(name)
             || self.generic_shapes[file].contains_key(name)
         {
-            if let Ty::Shape(i) = *self.instantiate(name, span, &none, home).inner() {
-                return Some(i);
-            }
-            return None;
+            return self.instantiate(name, span, &none, home).named_shape();
         }
         let (from, body) = *self.aliases[file].get(name)?;
         let save = self.file;
@@ -1649,10 +1702,7 @@ impl<'a> Infer<'a> {
         let t = self.resolve(body);
         self.ns_scope = outer;
         self.file = save;
-        match *t.inner() {
-            Ty::Shape(i) => Some(i),
-            _ => None,
-        }
+        t.named_shape()
     }
 
     /// One base's fields and keys folded into what the interface has so far.
@@ -1931,20 +1981,34 @@ impl<'a> Infer<'a> {
     /// however the signature was written, so a generic one contributes the
     /// widest it admits the same way a plain one contributes itself.
     fn call_signature(&mut self, members: &'a [TSSignature<'a>]) -> Option<crate::ty::FnTy> {
+        // Calls and construction share signature resolution and member storage.
+        // A value declaring both still needs two entries; the unresolved
+        // signature remains a diagnostic in `signature_fields_inner`.
+        let construct = !members.iter().any(|m| matches!(m, TSSignature::TSCallSignatureDeclaration(_)));
         let mut sigs: Vec<crate::ty::FnTy> = Vec::new();
         for m in members {
-            let TSSignature::TSCallSignatureDeclaration(c) = m else { return None };
-            sigs.push(self.declared_signature(
-                c.type_parameters.as_deref(),
-                &c.params,
-                c.return_type.as_ref().map(|a| &a.type_annotation),
-            ));
+            let sig = match m {
+                TSSignature::TSCallSignatureDeclaration(c) if !construct => self.declared_signature(
+                    c.type_parameters.as_deref(), &c.params,
+                    c.return_type.as_ref().map(|a| &a.type_annotation),
+                ),
+                TSSignature::TSConstructSignatureDeclaration(c) if construct => self.declared_signature(
+                    c.type_parameters.as_deref(), &c.params,
+                    c.return_type.as_ref().map(|a| &a.type_annotation),
+                ),
+                _ => continue,
+            };
+            sigs.push(sig);
         }
-        match sigs.len() {
+        let mut sig = match sigs.len() {
             0 => None,
             1 => sigs.pop(),
             _ => self.widest_signature(sigs),
-        }
+        }?;
+        sig.construct = construct;
+        let fields = self.signature_fields_inner(members, Some(&sig));
+        if !fields.is_empty() { sig.properties = Some(self.intern_shape(fields)); }
+        Some(sig)
     }
 
     /// The one entry an overload set has, and the set recorded beside it.
@@ -2026,6 +2090,10 @@ impl<'a> Infer<'a> {
     }
 
     fn signature_fields(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Field> {
+        self.signature_fields_inner(members, None)
+    }
+
+    fn signature_fields_inner(&mut self, members: &'a [TSSignature<'a>], resolved: Option<&crate::ty::FnTy>) -> Vec<Field> {
         // Method signatures repeating one name are that member's overload set,
         // the same way repeated call signatures are the type's. A layout has
         // one slot for a name, so they are gathered before any is resolved and
@@ -2045,6 +2113,8 @@ impl<'a> Infer<'a> {
         let mut fields: Vec<Field> = Vec::new();
         for m in members {
             match m {
+                TSSignature::TSCallSignatureDeclaration(_) if resolved.is_some_and(|s| !s.construct) => {}
+                TSSignature::TSConstructSignatureDeclaration(_) if resolved.is_some_and(|s| s.construct) => {}
                 TSSignature::TSPropertySignature(p) => {
                     let Some(name) = self.key_name(&p.key) else {
                         // Nothing names it *yet*: a `declare const` in another
@@ -2413,7 +2483,7 @@ impl<'a> Infer<'a> {
                         Ty::Never
                     }
                 },
-                Ty::Shape(i) => match me.a.shapes[*i as usize].field(name) {
+                t if t.named_shape().is_some() => match me.a.shapes[t.named_shape().unwrap() as usize].field(name) {
                     Some((_, f)) => f.ty.clone(),
                     // Inside an instantiation the access was licensed by the
                     // parameter's constraint rather than by this layout:
@@ -2558,6 +2628,35 @@ impl<'a> Infer<'a> {
     /// Structural and deliberately shallow, the same way `unify_ty` is: a
     /// position this does not know about answers no rather than guessing, so
     /// the conditional takes its false arm instead of binding a wrong type.
+    fn infer_signature(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        ret: &'a TSType<'a>,
+        sig: &crate::ty::FnTy,
+        out: &mut HashMap<String, Ty>,
+    ) -> bool {
+        for (i, p) in params.items.iter().enumerate() {
+            let Some(ann) = &p.type_annotation else { continue };
+            let Some(g) = sig.params.get(i) else { return false };
+            if !self.infer_match(&ann.type_annotation, g, out) { return false; }
+        }
+        if let Some(rest) = params.rest.as_ref()
+            .and_then(|r| r.type_annotation.as_ref()).map(|a| &a.type_annotation)
+            && matches!(rest, TSType::TSInferType(_))
+        {
+            let fixed = params.items.len();
+            let tail = if sig.rest && fixed + 1 == sig.params.len() {
+                sig.params[fixed].clone()
+            } else {
+                Ty::Tuple(sig.params.iter().enumerate().skip(fixed).map(|(i, t)| {
+                    if i >= sig.min_args { t.clone().opt() } else { t.clone() }
+                }).collect())
+            };
+            if !self.infer_match(rest, &tail, out) { return false; }
+        }
+        self.infer_match(ret, &sig.ret, out)
+    }
+
     fn infer_match(
         &mut self,
         want: &'a TSType<'a>,
@@ -2696,17 +2795,13 @@ impl<'a> Infer<'a> {
             // for "whatever it takes".
             TSType::TSFunctionType(f) => {
                 let Ty::Fn(sig) = got.inner() else { return false };
-                let sig = sig.clone();
-                for (i, p) in f.params.items.iter().enumerate() {
-                    let Some(ann) = &p.type_annotation else { continue };
-                    let Some(g) = sig.params.get(i) else { return false };
-                    let g = g.clone();
-                    if !self.infer_match(&ann.type_annotation, &g, out) {
-                        return false;
-                    }
-                }
-                let ret = sig.ret.clone();
-                self.infer_match(&f.return_type.type_annotation, &ret, out)
+                if sig.construct { return false; }
+                self.infer_signature(&f.params, &f.return_type.type_annotation, sig, out)
+            }
+            TSType::TSConstructorType(c) => {
+                let Ty::Fn(sig) = got.inner() else { return false };
+                if !sig.construct || (sig.abstract_construct && !c.r#abstract) { return false; }
+                self.infer_signature(&c.params, &c.return_type.type_annotation, sig, out)
             }
             TSType::TSTypeReference(r) => {
                 let TSTypeName::IdentifierReference(id) = &r.type_name else { return false };
@@ -3008,30 +3103,11 @@ impl<'a> Infer<'a> {
         // files importing one interface and giving it the same arguments name
         // one layout, and a layout compared by index has to be that one.
         let id = (from, name.to_string(), key);
-        if let Some(i) = self.instantiations.get(&id) {
-            return self.a.shape_ty(*i);
-        }
         if let Some(f) = self.call_instantiations.get(&id) {
             return Ty::Fn(Box::new(f.clone()));
         }
-        // A call signature is the whole of some interfaces, and that is a
-        // function type rather than a layout at every instantiation:
-        // `interface Predicate<in A> { (a: A): boolean }` is Effect's, and
-        // reserving a shape for it made `Predicate<number>` an `object#12` that
-        // nothing could call. The plain declaration pass asks the same question
-        // and skips a generic one, having no arguments to resolve the signature
-        // in; here there are, so it is asked before anything is reserved.
-        {
-            let save = self.file;
-            self.file = from;
-            self.type_params.push(args.clone());
-            let callable = self.call_signature(&d.body.body);
-            self.type_params.pop();
-            self.file = save;
-            if let Some(f) = callable {
-                self.call_instantiations.insert(id, f.clone());
-                return Ty::Fn(Box::new(f));
-            }
+        if let Some(i) = self.instantiations.get(&id) {
+            return self.a.shape_ty(*i);
         }
         if self.type_params.len() > 32 {
             self.err(span, format!("`{name}` instantiates itself without end"));
@@ -3049,6 +3125,62 @@ impl<'a> Infer<'a> {
         });
         self.instantiations.insert(id.clone(), idx);
         self.a.shape_origin.insert(idx, (name.to_string(), id.2.clone()));
+        // Reserve before reading signatures or heritage: a base's arguments
+        // may name this instantiation recursively. A callable answers its
+        // signature once filled, with this reservation holding its members.
+        {
+            let save = self.file;
+            self.file = from;
+            self.type_params.push(args.clone());
+            let outer_unfilled = std::mem::take(&mut self.base_unfilled);
+            let outer_unnamed = std::mem::take(&mut self.key_unnamed);
+            let outer_shape = self.cur_shape.replace(idx);
+            let mut callable = self.call_signature(&d.body.body);
+            if callable.is_none() && !d.extends.is_empty() {
+                let clauses: Vec<_> = d.extends.iter().collect();
+                callable = self.inherited_signature(&clauses, d.span);
+                if let Some(signature) = &mut callable {
+                    let fields = self.signature_fields(&d.body.body);
+                    signature.properties = if fields.is_empty() { None } else { Some(self.intern_shape(fields)) };
+                }
+            }
+            if let Some(f) = &mut callable
+                && !d.extends.is_empty()
+            {
+                let mut fields = self.inherited_fields(&d.extends, from);
+                if let Some(properties) = f.properties {
+                    for own in self.a.shapes[properties as usize].fields.clone() {
+                        match fields.iter_mut().find(|field| field.name == own.name) {
+                            Some(field) => *field = own,
+                            None => fields.push(own),
+                        }
+                    }
+                }
+                if !fields.is_empty() {
+                    f.properties = Some(self.intern_shape(fields));
+                }
+            }
+            self.cur_shape = outer_shape;
+            self.type_params.pop();
+            self.file = save;
+            let provisional = self.base_unfilled || self.key_unnamed;
+            self.base_unfilled = outer_unfilled;
+            self.key_unnamed = outer_unnamed;
+            if let Some(mut f) = callable {
+                if let Some(properties) = f.properties {
+                    let members = self.a.shapes[properties as usize].clone();
+                    self.a.shapes[idx as usize].fields = members.fields;
+                    self.a.shapes[idx as usize].keys = members.keys;
+                    self.a.shapes[idx as usize].iface = false;
+                    f.properties = Some(idx);
+                }
+                if provisional && let Some(log) = &mut self.fresh_instances {
+                    log.push(id.clone());
+                }
+                self.call_instantiations.insert(id, f.clone());
+                return Ty::Fn(Box::new(f));
+            }
+        }
         // The body names types in its own file's scope, which is not the
         // scope of whoever wrote the arguments.
         let save = self.file;
@@ -3130,7 +3262,8 @@ impl<'a> Infer<'a> {
             // declares, and `named_ty` is where a name is resolved.
             let TSTypeName::IdentifierReference(id) = &h.type_name else {
                 let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
-                let (Ty::Shape(bi) | Ty::Iface(bi)) = *built.inner() else {
+                let Some(bi) = built.named_shape() else {
+                    if matches!(built.inner(), Ty::Fn(signature) if signature.properties.is_none()) { continue; }
                     if !matches!(built.inner(), Ty::Error) {
                         self.err(h.span, "a base has to name an interface");
                     }
@@ -3164,7 +3297,8 @@ impl<'a> Infer<'a> {
             // is still a set of members a derived one inherits. Reading only
             // the layout made `interface Some<A> extends Pipeable` a base that
             // was not an interface.
-            let (Ty::Shape(bi) | Ty::Iface(bi)) = *base.inner() else {
+            let Some(bi) = base.named_shape() else {
+                    if matches!(base.inner(), Ty::Fn(signature) if signature.properties.is_none()) { continue; }
                 self.err(
                     h.span,
                     format!("`{}` is not an interface, so it is not a base", id.name),
@@ -4374,6 +4508,9 @@ impl<'a> Infer<'a> {
                 // hands one to a worker names it in a parameter or a field,
                 // which is the shape every parallel program has.
                 "SharedArrayBuffer" => return Ty::SharedArrayBuffer,
+                "ArrayBufferLike" => {
+                    return Ty::Sum(self.intern_sum(vec![Ty::ArrayBuffer, Ty::SharedArrayBuffer]));
+                }
                 "DataView" => return Ty::DataView,
                 // A worker and the port back to whoever started it. A program
                 // holding several workers keeps them in an array, and that
@@ -4476,6 +4613,10 @@ impl<'a> Infer<'a> {
                         self.err(span, format!("`{n}` needs a function, got `{}`", self.a.show(&t)));
                         return Ty::Error;
                     };
+                    if f.construct {
+                        self.err(span, format!("`{n}` needs a call signature, not a construct signature"));
+                        return Ty::Error;
+                    }
                     return if n == "Parameters" {
                         // A signature that is nothing but a rest has no
                         // positions to name, so its parameters are the array
@@ -4502,37 +4643,27 @@ impl<'a> Infer<'a> {
                     }
                     return t;
                 }
-                // `InstanceType<typeof C>` and `ConstructorParameters<typeof C>`.
-                //
-                // A class is not a value here, so `typeof C` has no type
-                // of its own for these to read the answer off. The class
-                // the query names is taken from the syntax instead, which
-                // is the only form either is written in.
+                // Both utilities read the constructor type itself, whether
+                // it came from `typeof C`, an alias, or a generic argument.
                 "InstanceType" | "ConstructorParameters" => {
-                    let named = targs
-                        .and_then(|a| a.params.first())
-                        .and_then(|t| match t {
-                            TSType::TSTypeQuery(q) => match &q.expr_name {
-                                TSTypeQueryExprName::IdentifierReference(id) => {
-                                    self.class_key(id.name.as_str()).cloned()
-                                }
-                                _ => None,
-                            },
-                            _ => None,
-                        });
-                    let Some(k) = named else {
-                        self.err(
-                            span,
-                            format!("`{n}` needs `typeof` a class this file declares"),
-                        );
+                    let t = arg(self, 0);
+                    let Ty::Fn(sig) = t.inner() else {
+                        self.err(span, format!("`{n}` needs a construct signature"));
                         return Ty::Error;
                     };
-                    if n == "InstanceType" {
-                        return Ty::Class(k);
+                    if !sig.construct {
+                        self.err(span, format!("`{n}` needs a construct signature"));
+                        return Ty::Error;
                     }
-                    let params =
-                        self.a.classes.get(&k).and_then(|c| c.ctor.clone());
-                    return Ty::Tuple(params.unwrap_or_default());
+                    return if n == "InstanceType" {
+                        sig.ret.clone()
+                    } else if sig.rest && sig.params.len() == 1 {
+                        sig.params[0].clone()
+                    } else {
+                        Ty::Tuple(sig.params.iter().enumerate().map(|(i, t)| {
+                            if i >= sig.min_args { t.clone().opt() } else { t.clone() }
+                        }).collect())
+                    };
                 }
                 // The four string intrinsics. `tsc` computes these in the
                 // checker rather than reading them off a declaration, and
@@ -4584,9 +4715,6 @@ impl<'a> Infer<'a> {
             let refused = match n.as_str() {
                 "ArrayBufferView" => Some(
                     "`ArrayBufferView` is every typed array and `DataView`, which is thirteen shapes and more tags than a cell has; name the width the value has, as `Uint8Array`",
-                ),
-                "ArrayBufferLike" => Some(
-                    "`ArrayBufferLike` is `ArrayBuffer | SharedArrayBuffer`, and the two are two layouts here; name the one the value has",
                 ),
                 "IteratorResult" => Some(
                     "`IteratorResult<T, TReturn>` is `{ done: false, value: T } | { done: true, value: TReturn }`, and no one layout is both; `next()` answers what a loop reads without naming it",
@@ -4937,6 +5065,16 @@ impl<'a> Infer<'a> {
                 };
                 self.a.shape_ty(i)
             }
+            TSType::TSConstructorType(c) => {
+                let mut sig = self.declared_signature(
+                    c.type_parameters.as_deref(),
+                    &c.params,
+                    Some(&c.return_type.type_annotation),
+                );
+                sig.construct = true;
+                sig.abstract_construct = c.r#abstract;
+                Ty::Fn(Box::new(sig))
+            }
             TSType::TSFunctionType(f) => {
                 let mut sig = self.declared_signature(
                     f.type_parameters.as_deref(),
@@ -4962,6 +5100,12 @@ impl<'a> Infer<'a> {
             // costs an allocation.
             TSType::TSUnionType(u) => self.union_ty(u.span, &u.types),
             TSType::TSTypeReference(r) => {
+                if let TSTypeName::IdentifierReference(id) = &r.type_name
+                    && let Some(sym) = self.sym_of(id)
+                    && let Some(key) = self.a.local_class_symbols.get(&(self.scope, sym))
+                {
+                    return Ty::Class(key.clone());
+                }
                 self.named_ty(r.span, &r.type_name, r.type_arguments.as_deref())
             }
             // `typeof f` in a type position: the type of the value that name
@@ -5057,6 +5201,9 @@ impl<'a> Infer<'a> {
                         return Ty::Str;
                     }
                 }
+                if let Some(info) = self.class_key(&name).and_then(|key| self.a.classes.get(key)) {
+                    return Ty::Fn(Box::new(info.constructor_type()));
+                }
                 if let Some(sig) = self.fn_sig(&name) {
                     return Ty::Fn(Box::new(crate::ty::FnTy::new(
                         sig.params.clone(),
@@ -5100,8 +5247,8 @@ impl<'a> Infer<'a> {
             {
                 let t = self.resolve(&o.type_annotation);
                 match t.inner() {
-                    Ty::Shape(i) => {
-                        let mut names: Vec<String> = self.a.shapes[*i as usize]
+                    t if t.named_shape().is_some() => {
+                        let mut names: Vec<String> = self.a.shapes[t.named_shape().unwrap() as usize]
                             .fields
                             .iter()
                             .map(|f| f.name.clone())
@@ -5142,7 +5289,7 @@ impl<'a> Infer<'a> {
                     // what an erased type parameter reaches, `[K in keyof T]`
                     // over one being how a library writes a mapped type it
                     // means to hold nothing, and it was a refusal here.
-                    Ty::Unknown | Ty::Never => Ty::Never,
+                    Ty::Unknown | Ty::Never | Ty::Fn(_) => Ty::Never,
                     Ty::Sum(i) if crate::ty::object_members() == self.a.sums[*i as usize].members => {
                         Ty::Never
                     }
@@ -5885,6 +6032,7 @@ impl<'a> Infer<'a> {
         self.a.classes.insert(
             "Error".into(),
             ClassInfo {
+                constructor_surface: None,
                 name: "Error".into(),
                 base: None,
                 vslots: vec![],
@@ -5955,6 +6103,7 @@ impl<'a> Infer<'a> {
         self.a.classes.insert(
             "AggregateError".into(),
             ClassInfo {
+                constructor_surface: None,
                 name: "AggregateError".into(),
                 base: Some("Error".into()),
                 vslots: vec![],
@@ -6017,6 +6166,7 @@ impl<'a> Infer<'a> {
         self.a.classes.insert(
             "CancellationError".into(),
             ClassInfo {
+                constructor_surface: None,
                 name: "CancellationError".into(),
                 base: Some("Error".into()),
                 vslots: vec![],
@@ -6071,6 +6221,7 @@ impl<'a> Infer<'a> {
             self.a.classes.insert(
                 name.into(),
                 ClassInfo {
+                    constructor_surface: None,
                     name: name.into(),
                     base: Some("Error".into()),
                     vslots: vec![],
@@ -6235,6 +6386,58 @@ impl<'a> Infer<'a> {
         self.defer_done();
     }
 
+    pub(super) fn local_class(&mut self, class: &'a Class<'a>) -> Ty {
+        if class.type_parameters.is_some() {
+            self.err(class.span, "local generic classes need constructor instantiation");
+            return Ty::Error;
+        }
+        let node = (self.scope, class.node_id());
+        let key = self.a.local_class_nodes.get(&node).cloned().unwrap_or_else(|| {
+            format!("local.{}.{}.{}", self.file, self.scope, class.node_id().index())
+        });
+        if self.a.local_class_nodes.insert(node, key.clone()).is_none() {
+            self.a.class_order.push(key.clone());
+            self.a.class_instances.push(ClassInstance {
+                file: self.file, node: class.node_id(), scope: self.scope, key: key.clone(),
+            });
+        }
+        let mut info = blank_class(key.clone());
+        // Return inference revisits factories after their subclasses have
+        // registered. Their instances still need the base's vtable prefix.
+        info.polymorphic = self.a.classes.get(&key).is_some_and(|class| class.polymorphic);
+        self.a.classes.insert(key.clone(), info);
+        let binding = class.id.as_ref().and_then(|id| self.binding_sym(id));
+        if let Some(sym) = binding {
+            self.a.local_class_symbols.insert((self.scope, sym), key.clone());
+            let sig = self.a.classes[&key].constructor_type();
+            self.set_var_ty(sym, Ty::Fn(Box::new(sig)));
+        }
+        self.record_base(class, &key);
+        let local = class.id.as_ref().map_or("", |id| id.name.as_str());
+        self.define_class(class, local, &key);
+        let captures = self.class_free_vars(class);
+        for sym in &captures {
+            if self.a.var_mut.get(sym) == Some(&true) || self.initializing.contains(sym) {
+                self.a.boxed.insert(*sym);
+            }
+        }
+        self.register_class_closure(&key, captures, binding, false);
+        self.flattened.remove(&key);
+        self.flatten_class(&key, &mut Vec::new());
+        let ty = Ty::Fn(Box::new(self.a.classes[&key].constructor_type()));
+        let field_name = self.a.class_closures[&key].constructor_field.clone();
+        if let Some(field) = self.a.classes.get_mut(&key).unwrap().fields.iter_mut()
+            .find(|field| field.name == field_name)
+        {
+            field.ty = ty.clone();
+        }
+        if let Some(sym) = binding { self.set_var_ty(sym, ty.clone()); }
+        let previous = self.cur_class.clone();
+        self.tc_class_body(class, &key);
+        self.cur_class = previous;
+        ty
+    }
+
     /// What a class extends, and the two marks that say a vtable is needed.
     ///
     /// A base written `Base<string>` is an instantiation like any other, so
@@ -6242,18 +6445,38 @@ impl<'a> Infer<'a> {
     /// resolved in whatever scope the `extends` was written in, which for a
     /// `class Sub<T> extends Base<T>` is the instantiation being made.
     pub(super) fn record_base(&mut self, class: &'a Class<'a>, name: &str) {
+        self.class_sources.insert(name.to_string(), (self.file, self.scope, class));
         let Some(h) = &class.heritage else { return };
-        let Expression::Identifier(sup) = &h.expression else {
-            self.err(class.span, "a base class must be named directly");
-            return;
-        };
-        let local = sup.name.as_str();
-        let base = match self.class_key(local).cloned() {
+        let runtime_base = if self.a.local_class_nodes.contains_key(&(self.scope, class.node_id()))
+            && self.class_value(&h.expression).is_none()
+            && self.generic_class_value(&h.expression).is_none()
+        {
+            let actual = self.resolve_constructor_class(&h.expression);
+            match self.tc_expr(&h.expression, None) {
+                Ty::Fn(sig) if sig.construct => {
+                    self.a.class_base_signatures.insert(name.to_string(), (*sig).clone());
+                    actual.or_else(|| self.constructor_class(&h.expression))
+                },
+                _ => None,
+            }
+        } else { None };
+        let base = match runtime_base.or_else(|| self.class_value(&h.expression)) {
             Some(k) => k,
             None => {
-                let file = self.file as usize;
-                let Some(g) = self.generic_classes[file].get(local).cloned() else {
-                    self.err(class.span, format!("unknown base class `{local}`"));
+                let Some(g) = self.generic_class_value(&h.expression) else {
+                    if self.scope == 0
+                        && !self.a.local_class_nodes.contains_key(&(self.scope, class.node_id()))
+                    {
+                        if !self.pending_bases.iter().any(|key| key == name) {
+                            self.pending_bases.push(name.to_string());
+                        }
+                        return;
+                    }
+                    if let Expression::Identifier(sup) = h.expression.without_parentheses() {
+                        self.err(class.span, format!("unknown base class `{}`", sup.name));
+                    } else {
+                        self.err(class.span, "a base class must be named directly");
+                    }
                     return;
                 };
                 let written: Vec<&'a TSType<'a>> = match &h.type_arguments {
@@ -6261,7 +6484,7 @@ impl<'a> Infer<'a> {
                     None => Vec::new(),
                 };
                 let Some(args) =
-                    self.bind_type_args(class.span, local, g.file, &g.params, &written)
+                    self.bind_type_args(class.span, &g.name, g.file, &g.params, &written)
                 else {
                     return;
                 };
@@ -6269,16 +6492,73 @@ impl<'a> Infer<'a> {
                 k
             }
         };
+        self.set_base(name, &base);
+    }
+
+    fn set_base(&mut self, name: &str, base: &str) {
         if let Some(c) = self.a.classes.get_mut(name) {
-            c.base = Some(base.clone());
+            c.base = Some(base.to_string());
             c.polymorphic = true;
         }
         // A synthesised class has to mark its base itself: the pass that does
         // it walks the classes the program declares, and an instantiation is
         // not one of those.
-        if let Some(b) = self.a.classes.get_mut(&base) {
+        if let Some(b) = self.a.classes.get_mut(base) {
             b.polymorphic = true;
         }
+    }
+
+    pub(super) fn resolve_base_expressions(&mut self) {
+        let saved_file = self.file;
+        let saved_scope = self.scope;
+        for key in std::mem::take(&mut self.pending_bases) {
+            let (file, scope, class) = self.class_sources[&key];
+            self.file = file;
+            self.scope = scope;
+            let heritage = class.heritage.as_ref().unwrap();
+            let actual = self.resolve_constructor_class(&heritage.expression);
+            let ty = self.tc_expr(&heritage.expression, None);
+            let base = match ty {
+                Ty::Fn(sig) if sig.construct => {
+                    self.a.class_base_signatures.insert(key.clone(), (*sig).clone());
+                    actual.or_else(|| self.constructor_class(&heritage.expression))
+                },
+                Ty::Error => continue,
+                _ => None,
+            };
+            let Some(base) = base else {
+                self.err(heritage.expression.span(), "this base constructor needs a concrete instance layout");
+                continue;
+            };
+            self.set_base(&key, &base);
+            self.register_class_closure(&key, Vec::new(), None, true);
+        }
+        // A directly named subclass still inherits the evaluated constructor
+        // of its base. Give the entire derived chain a definition-time value.
+        loop {
+            let derived: Vec<String> = self.class_sources.keys().filter(|key| {
+                !self.a.class_closures.contains_key(*key)
+                    && self.a.classes.get(*key).and_then(|c| c.base.as_ref())
+                        .is_some_and(|base| self.a.class_closures.contains_key(base))
+            }).cloned().collect();
+            if derived.is_empty() { break; }
+            for key in derived { self.register_class_closure(&key, Vec::new(), None, true); }
+        }
+        self.file = saved_file;
+        self.scope = saved_scope;
+    }
+
+    fn register_class_closure(&mut self, key: &str, captures: Vec<SymbolId>, binding: Option<SymbolId>, global: bool) {
+        let (file, scope, class) = self.class_sources[key];
+        let constructor_field = format!("#constructor${key}");
+        let ty = Ty::Fn(Box::new(self.a.classes[key].constructor_type()));
+        self.a.classes.get_mut(key).unwrap().fields.push(Field {
+            name: constructor_field.clone(), ty, repr: Repr::F64,
+        });
+        self.a.class_closures.insert(key.to_string(), ClassClosure {
+            file, scope, node: class.node_id(), global,
+            captures, binding, constructor_field,
+        });
     }
 
     /// One class's members, against the name its `ClassInfo` is filed under.
@@ -6762,6 +7042,18 @@ impl<'a> Infer<'a> {
                 }
                 fields.extend(extra);
             }
+            let mut own: HashSet<String> = fields.iter().map(|field| field.name.clone())
+                .chain(methods.keys().cloned()).chain(getters.keys().cloned())
+                .chain(setters.keys().cloned()).collect();
+            for element in &class.body.body {
+                if let ClassElement::MethodDefinition(method) = element
+                    && !method.r#static && method.kind != MethodDefinitionKind::Constructor
+                    && let Some(member) = member_name(&self.a, &method.key)
+                {
+                    own.insert(member);
+                }
+            }
+            self.a.class_own_members.insert(name.clone(), own);
             let c = self.a.classes.get_mut(&name).unwrap();
             c.statics = statics;
             c.static_methods = static_methods;
@@ -6786,6 +7078,14 @@ impl<'a> Infer<'a> {
         let order = self.a.class_order.clone();
         for name in &order {
             self.flatten_class(name, &mut Vec::new());
+        }
+        for (name, local) in &self.a.class_closures {
+            let ty = Ty::Fn(Box::new(self.a.classes[name].constructor_type()));
+            if let Some(field) = self.a.classes.get_mut(name).unwrap().fields.iter_mut()
+                .find(|field| field.name == local.constructor_field)
+            {
+                field.ty = ty;
+            }
         }
     }
 
@@ -6847,6 +7147,8 @@ impl<'a> Infer<'a> {
         // call even though there are no parameters to inherit.
         c.has_ctor = c.has_ctor || b.has_ctor;
         if c.ctor.is_none() {
+            c.constructor_surface = self.a.class_base_signatures.get(name).cloned()
+                .or_else(|| b.constructor_surface.clone());
             c.ctor = b.ctor.clone();
             c.ctor_repr = b.ctor_repr.clone();
             c.ctor_min = b.ctor_min;
@@ -7183,6 +7485,10 @@ impl<'a> Infer<'a> {
                 // to be able to tell a global from a local to know it is
                 // capturing one.
                 self.a.is_global.insert(sym);
+                if v.kind == VariableDeclarationKind::Const && let Some(init) = &d.init {
+                    self.const_initializers.insert(sym, (self.file, init));
+                    if d.type_annotation.is_some() { self.annotated_consts.insert(sym); }
+                }
                 // The string it was written with, kept whatever the value's
                 // type widens to. A computed key is read rather than typed,
                 // and this is what it reads.
@@ -7215,6 +7521,7 @@ impl<'a> Infer<'a> {
                         let fresh = made.unwrap_or_default();
                         for key in &fresh {
                             self.instantiations.remove(key);
+                            self.call_instantiations.remove(key);
                         }
                         if self.errors.len() == before && fresh.is_empty() {
                             Some(t)
@@ -8141,6 +8448,7 @@ fn opt_if(ty: Ty, n: Nullish) -> Ty {
 /// have not been read yet.
 pub(super) fn blank_class(name: String) -> ClassInfo {
     ClassInfo {
+        constructor_surface: None,
         name,
         base: None,
         vslots: vec![],
@@ -8188,6 +8496,8 @@ fn has_infer(t: &TSType<'_>) -> bool {
         }),
         TSType::TSFunctionType(f) => {
             has_infer(&f.return_type.type_annotation)
+                || f.params.rest.as_ref().and_then(|r| r.type_annotation.as_ref())
+                    .is_some_and(|a| has_infer(&a.type_annotation))
                 || f.params
                     .items
                     .iter()
@@ -8219,6 +8529,8 @@ fn has_infer(t: &TSType<'_>) -> bool {
         }
         TSType::TSConstructorType(c) => {
             has_infer(&c.return_type.type_annotation)
+                || c.params.rest.as_ref().and_then(|r| r.type_annotation.as_ref())
+                    .is_some_and(|a| has_infer(&a.type_annotation))
                 || c.params
                     .items
                     .iter()
@@ -8308,6 +8620,9 @@ fn infer_names(t: &TSType<'_>, out: &mut Vec<String>) {
             for a in c.params.items.iter().filter_map(|p| p.type_annotation.as_ref()) {
                 infer_names(&a.type_annotation, out);
             }
+            if let Some(a) = c.params.rest.as_ref().and_then(|r| r.type_annotation.as_ref()) {
+                infer_names(&a.type_annotation, out);
+            }
             infer_names(&c.return_type.type_annotation, out);
         }
         TSType::TSTypeReference(r) => {
@@ -8376,7 +8691,7 @@ fn unmatched_pattern(t: &TSType<'_>) -> Option<&'static str> {
         TSType::TSTypeLiteral(_) => Some("an object type"),
         TSType::TSConditionalType(_) => Some("a conditional type"),
         TSType::TSIndexedAccessType(_) => Some("an indexed access"),
-        TSType::TSConstructorType(_) => Some("a constructor type"),
+        TSType::TSConstructorType(_) => None,
         TSType::TSMappedType(_) => Some("a mapped type"),
         TSType::TSIntersectionType(_) => Some("an intersection"),
         TSType::TSTypeOperatorType(_) => Some("this type operator"),

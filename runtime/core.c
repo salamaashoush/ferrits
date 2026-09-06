@@ -912,6 +912,7 @@ void ts_closure_drop(void *p) {
   }
   TsClosureRef *c = p;
   if (c->edrop) c->edrop(c->env);
+  ts_map_drop(c->properties);
   if (traced) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
   else ts_free(p, (int64_t)sizeof(TsClosureRef));
 }
@@ -952,7 +953,75 @@ void *ts_closure_new(void *code, void *env) {
   c->code = code;
   c->env = env;
   c->edrop = NULL;
+  c->identity = NULL;
+  c->properties = NULL;
   return c;
+}
+
+void *ts_closure_identity(void *p) {
+  if (!p) return NULL;
+  TsClosureRef *c = p;
+  return c->identity ? c->identity : p;
+}
+
+typedef struct FunctionPropertiesRoot {
+  TsClosureRef *closure;
+  struct FunctionPropertiesRoot *next;
+} FunctionPropertiesRoot;
+
+static _Thread_local FunctionPropertiesRoot *function_properties_roots;
+
+void tsi_function_properties_finish(void) {
+  while (function_properties_roots) {
+    FunctionPropertiesRoot *root = function_properties_roots;
+    function_properties_roots = root->next;
+    TsMap *properties = root->closure->properties;
+    root->closure->properties = NULL;
+    ts_map_drop(properties);
+    ts_free(root, sizeof(*root));
+  }
+}
+
+void ts_function_property_set(void *value, TsString *name, void *property,
+                              const TsElemOps *ops) {
+  TsClosureRef *closure = ts_closure_identity(value);
+  if (!closure->properties) {
+    closure->properties = ts_map_new(1, &ts_elem_str, ops);
+    // Static function values live for the thread. Their properties still own
+    // references and must be released when that thread finishes.
+    if (ts_header(closure)->rc == 0) {
+      if (!function_properties_roots) atexit(tsi_function_properties_finish);
+      FunctionPropertiesRoot *root = ts_alloc(sizeof(*root));
+      root->closure = closure;
+      root->next = function_properties_roots;
+      function_properties_roots = root;
+    }
+  }
+  if (ops && ops->dup) ops->dup(property);
+  uint64_t *slot = ts_map_insert(closure->properties, 0, name);
+  memcpy(slot, &property, sizeof(property));
+}
+
+void *ts_function_property_get(void *value, TsString *name) {
+  TsClosureRef *closure = ts_closure_identity(value);
+  TsMap *properties = closure->properties;
+  if (!properties) return NULL;
+  uint64_t *slot = ts_map_slot(properties, 0, name);
+  if (!slot) return NULL;
+  void *property;
+  memcpy(&property, slot, sizeof(property));
+  const TsElemOps *ops = tsi_map_vops(properties);
+  if (ops && ops->dup) ops->dup(property);
+  return property;
+}
+
+int32_t ts_function_property_has(void *value, TsString *name) {
+  TsClosureRef *closure = ts_closure_identity(value);
+  return closure->properties && ts_map_slot(closure->properties, 0, name) != NULL;
+}
+
+void ts_check_initialized(void *value, TsString *message) {
+  if (!value) tsi_throw_named("ReferenceError", tsi_cstr(message));
 }
 
 // What an assertion that turned out to be false does.

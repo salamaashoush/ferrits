@@ -674,6 +674,7 @@ static void *worker_thread(void *arg) {
     // listeners and returns, and the loop is what runs them.
     w->end();
   }
+  tsi_function_properties_finish();
 
   // Node's code is 1 for a worker its parent terminated and 0 for one whose
   // own loop ran out of work.

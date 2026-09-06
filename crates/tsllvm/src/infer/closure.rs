@@ -72,6 +72,123 @@ fn reads_this(body: &LamBody<'_>) -> bool {
 }
 
 impl<'a> Infer<'a> {
+    pub(super) fn value_symbol(&self, expression: &Expression<'a>) -> Option<SymbolId> {
+        let symbol = match expression.without_parentheses() {
+            Expression::Identifier(id) => self.sym_of(id),
+            Expression::StaticMemberExpression(member) => match self.module_of(&member.object) {
+                Some(Dep::File(file)) => self.exports[file as usize]
+                    .get(member.property.name.as_str()).and_then(|export| export.var),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        Some(self.a.aliased(symbol))
+    }
+
+    pub(super) fn resolve_constructor_class(&mut self, expression: &'a Expression<'a>) -> Option<String> {
+        let Some(symbol) = self.value_symbol(expression) else {
+            return self.constructor_class(expression);
+        };
+        if let Some(class) = self.a.constructor_values.get(&symbol) { return Some(class.clone()); }
+        let Some((file, initializer)) = self.const_initializers.get(&symbol).copied() else {
+            return self.constructor_class(expression);
+        };
+        if !self.resolving_constructors.insert(symbol) { return None; }
+        let saved_file = self.file;
+        let saved_scope = self.scope;
+        let saved_types = std::mem::take(&mut self.type_params);
+        self.file = file;
+        self.scope = 0;
+        let previous = self.resolve_constructor_class(initializer);
+        let ty = self.tc_expr(initializer, None);
+        let class = previous.or_else(|| self.constructor_class(initializer));
+        if self.var_ty_of(symbol).is_none() { self.set_var_ty(symbol, ty); }
+        if let Some(class) = &class { self.a.constructor_values.insert(symbol, class.clone()); }
+        self.file = saved_file;
+        self.scope = saved_scope;
+        self.type_params = saved_types;
+        self.resolving_constructors.remove(&symbol);
+        class
+    }
+
+    pub(super) fn constructor_class(&self, expression: &Expression<'a>) -> Option<String> {
+        let expression = expression.without_parentheses();
+        if let Some(class) = self.class_value(expression) { return Some(class); }
+        if let Some(symbol) = self.value_symbol(expression)
+            && let Some(class) = self.a.constructor_values.get(&symbol)
+        {
+            return Some(class.clone());
+        }
+        match expression {
+            Expression::TSAsExpression(cast) => self.constructor_class(&cast.expression),
+            Expression::TSSatisfiesExpression(cast) => self.constructor_class(&cast.expression),
+            Expression::TSNonNullExpression(cast) => self.constructor_class(&cast.expression),
+            Expression::ClassExpression(class) => self.a.local_class_nodes
+                .get(&(self.scope, class.node_id())).cloned(),
+            Expression::Identifier(id) => {
+                let sym = self.sym_of(id)?;
+                if let Some(class) = self.a.local_class_symbols.get(&(self.scope, sym)) {
+                    return Some(class.clone());
+                }
+                match self.var_ty_of(sym)? {
+                    Ty::Fn(sig) if sig.construct => match &sig.ret {
+                        Ty::Class(class) => Some(class.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            Expression::CallExpression(call) => {
+                match call.callee.without_parentheses() {
+                    Expression::ArrowFunctionExpression(arrow) => {
+                        return self.constructor_return_class(GenericSyntax::Arrow(arrow));
+                    }
+                    Expression::FunctionExpression(function) => {
+                        return self.constructor_return_class(GenericSyntax::Fn(function));
+                    }
+                    _ => {}
+                }
+                let key = self.a.call_target.get(&(self.scope, call.node_id())).cloned()
+                    .or_else(|| match call.callee.without_parentheses() {
+                        Expression::Identifier(id) => self.fn_key(id.name.as_str()).cloned(),
+                        Expression::StaticMemberExpression(member) => {
+                            let Dep::File(file) = self.module_of(&member.object)? else { return None };
+                            self.exports[file as usize].get(member.property.name.as_str())?.func.clone()
+                        }
+                        _ => None,
+                    })?;
+                self.a.constructor_returns.get(&key).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    /// A physical base is known only when every return we can see names the
+    /// same class. Nested functions and class methods have their own returns.
+    pub(super) fn constructor_return_class(&self, body: GenericSyntax<'a>) -> Option<String> {
+        struct Returns<'i, 'a> { infer: &'i Infer<'a>, classes: Vec<Option<String>> }
+        impl<'a> Visit<'a> for Returns<'_, 'a> {
+            fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
+                self.classes.push(statement.argument.as_ref().and_then(|expr| self.infer.constructor_class(expr)));
+            }
+            fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+            fn visit_class(&mut self, _: &Class<'a>) {}
+        }
+        let mut returns = Returns { infer: self, classes: Vec::new() };
+        match body.body()? {
+            LamBody::Block(block) => returns.visit_function_body(block),
+            LamBody::Expr(expression) => returns.classes.push(self.constructor_class(expression)),
+        }
+        let mut result = None;
+        for class in returns.classes {
+            let class = class?;
+            if result.as_ref().is_some_and(|previous| previous != &class) { return None; }
+            result = Some(class);
+        }
+        result
+    }
+
     /// Free variables of a lambda, in first-reference order so the env layout
     /// is deterministic. Top-level bindings are excluded: they are reachable as
     /// module globals and need no capture.
@@ -87,6 +204,20 @@ impl<'a> Infer<'a> {
             LamBody::Block(b) => fv.visit_function_body(b),
             LamBody::Expr(e) => fv.visit_expression(e),
         }
+        self.finish_free_vars(fv)
+    }
+
+    pub(super) fn class_free_vars(&self, class: &'a Class<'a>) -> Vec<SymbolId> {
+        let mut fv = FreeVars {
+            sem: self.sem(), base: self.graph.unit(self.file).sym_base,
+            declared: HashSet::default(), referenced: Vec::new(),
+        };
+        if let Some(id) = &class.id { fv.visit_binding_identifier(id); }
+        fv.visit_class_body(&class.body);
+        self.finish_free_vars(fv)
+    }
+
+    fn finish_free_vars(&self, fv: FreeVars<'_, 'a>) -> Vec<SymbolId> {
         let mut seen = HashSet::default();
         let mut out = Vec::new();
         for s in fv.referenced {
@@ -136,7 +267,7 @@ impl<'a> Infer<'a> {
                 }
                 // A binding the `return` below may name. Typing it is what
                 // puts it in scope for the expression that reads it.
-                Statement::VariableDeclaration(_) => self.tc_stmt(s),
+                Statement::VariableDeclaration(_) | Statement::ClassDeclaration(_) => self.tc_stmt(s),
                 Statement::BlockStatement(b) => {
                     if let Some(t) = self.return_ty_scan(&b.body) {
                         return Some(t);
@@ -250,7 +381,7 @@ impl<'a> Infer<'a> {
         for (i, p) in params.items.iter().enumerate() {
             let t = match &p.type_annotation {
                 Some(a) => self.resolve(&a.type_annotation),
-                None => match hint_fn.as_ref().and_then(|f| hint_param(f, i)) {
+                None => match hint_fn.as_ref().and_then(|f| f.argument_type(i)) {
                     Some(t) => t,
                     None => {
                         self.err(p.span, "cannot infer this parameter's type; annotate it");
@@ -518,29 +649,6 @@ impl<'a> Infer<'a> {
     }
 }
 
-/// The type a hint gives the parameter at this position.
-///
-/// Past the fixed ones of a rest signature it is the rest's *element*: a
-/// callback written `(a, b) => ...` against a `(...args: T[]) => R` takes two
-/// arguments of `T`, which is what node calls it with. Reading the rest's own
-/// array type there bound `a` to the whole array and `f("abc")` on a
-/// `(a) => a.length` answered 1 where node answers 3.
-pub(crate) fn hint_param(f: &crate::ty::FnTy, i: usize) -> Option<Ty> {
-    let fixed = f.params.len() - usize::from(f.rest);
-    if i < fixed {
-        return f.params.get(i).cloned();
-    }
-    if !f.rest {
-        return None;
-    }
-    match f.params.last()? {
-        Ty::Array(e) => Some((**e).clone()),
-        // A tuple rest is a fixed arity wearing a rest's syntax, so the
-        // position it names is the tuple's own.
-        Ty::Tuple(parts) => parts.get(i - fixed).cloned(),
-        _ => None,
-    }
-}
 
 impl<'a> Infer<'a> {
     /// Whether the body's own source names `arguments`.

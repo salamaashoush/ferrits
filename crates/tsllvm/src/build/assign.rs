@@ -271,6 +271,18 @@ impl<'a> Builder<'a> {
             return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
         };
         match ot.inner() {
+            Ty::Tuple(parts) => {
+                let Expression::NumericLiteral(n) = m.expression.without_parentheses() else {
+                    return err(self.file, m.span, "a tuple index must be a literal in range");
+                };
+                let index = n.value as usize;
+                let Some(ty) = parts.get(index) else {
+                    return err(self.file, m.span, "a tuple index must be a literal in range");
+                };
+                let shape = self.a.tuple_shape[parts];
+                Ok((Place::Field { base: base_local, index: index as u32,
+                    owner: FieldOwner::Tuple(shape) }, ty.clone(), Repr::F64))
+            }
             Ty::Array(elem) => {
                 let e = (**elem).clone();
                 let repr = self.elem_r(&e);
@@ -384,6 +396,25 @@ impl<'a> Builder<'a> {
         // is resolved before anything asks for a place it does not have.
         if let Some(m) = static_target(&a.left) {
             let obj_ty = self.node_ty_opt(m.object.node_id());
+            if let Some(Ty::Fn(signature)) = obj_ty.as_ref().map(Ty::inner)
+                && let Some(properties) = signature.properties
+                && let Some((_, field)) = self.a.shapes[properties as usize].field(m.property.name.as_str())
+            {
+                let field = field.clone();
+                let (rv, ty, repr) = self.expr(&m.object)?;
+                let function = self.materialise(rv, ty, repr);
+                let (rv, ty, repr) = if a.operator == AssignmentOperator::Assign {
+                    self.expr_as(&a.right, &field.ty, field.repr)?
+                } else {
+                    let (rv, ty, repr) = self.function_property_get(function.clone(), m.property.name.as_str(), &field.ty, Repr::F64);
+                    let old = self.materialise(rv, ty, repr);
+                    let value = self.compound_value(a, old, &field.ty, &field.ty)?;
+                    (RValue::Use(value), field.ty.clone(), Repr::F64)
+                };
+                let value = self.materialise(rv, ty.clone(), repr);
+                self.function_property_set(function, m.property.name.as_str(), RValue::Use(value.clone()), ty.clone(), repr);
+                return Ok((RValue::Use(value), ty, repr));
+            }
             if let Some(Ty::Class(cname)) = obj_ty.map(|t| t.inner().clone()) {
                 let prop = m.property.name.as_str();
                 if let Some(st) =
@@ -784,6 +815,22 @@ impl<'a> Builder<'a> {
         let opt = vty.clone().opt();
         let read = self.dict_get(d.clone(), k.clone(), &vty, opt.clone(), Repr::F64);
         let old = self.into_temp(read, opt.clone(), Repr::F64);
+        let val = self.compound_value(a, old, &opt, &vty)?;
+        self.dict_set(d, k, val.clone(), v);
+        Ok(val)
+    }
+
+    /// Arithmetic over a property value, shared by dictionaries and functions.
+    /// The caller reads before this evaluates the right side, then stores once.
+    fn compound_value(
+        &mut self,
+        a: &'a AssignmentExpression<'a>,
+        old: Operand,
+        old_ty: &Ty,
+        value_ty: &Ty,
+    ) -> R<Operand> {
+        let opt = old_ty.clone();
+        let vty = value_ty.clone();
         let (rrv, rt, rr) = self.expr_as(&a.right, &vty, Repr::F64)?;
         let r = self.materialise(rrv, rt.clone(), rr);
         let rv = if vty.inner() == &Ty::BigInt {
@@ -824,7 +871,6 @@ impl<'a> Builder<'a> {
             }
         };
         let val = self.materialise(rv, vty.clone(), Repr::F64);
-        self.dict_set(d, k, val.clone(), v);
         Ok(val)
     }
 }
