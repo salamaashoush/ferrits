@@ -749,6 +749,21 @@ _Noreturn void ts_unknown_cast(void) {
                   "it as one would read memory that is not there");
 }
 
+// A `Function` called with fewer arguments than the function behind it takes.
+//
+// `Function` is every function, so what a call passes and what the body was
+// compiled for are only checked here. node hands the body `undefined` and
+// lets it coerce; a body compiled for `(a: string, b: string)` has no
+// representation for one, so passing the type's zero would read a null
+// pointer as a string. A parameter whose type admits `undefined` takes it,
+// and this is what is left.
+_Noreturn void ts_fn_missing_arg(void) {
+  tsi_throw_named("TypeError",
+                  "this `Function` was called with fewer arguments than the "
+                  "function behind it takes, and the parameter left off has a "
+                  "type that `undefined` is not one of");
+}
+
 TsMap *ts_unknown_record(void *u) {
   TsMap *m = (TsMap *)((uintptr_t)u & ~(uintptr_t)7);
   tsi_unknown_record_check(m);

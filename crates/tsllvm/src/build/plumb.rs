@@ -35,6 +35,7 @@ impl<'a> Builder<'a> {
             discard: false,
             bound_envs: HashMap::default(),
             bound_thunks: std::collections::BTreeSet::new(),
+            any_fn_thunks: HashMap::default(),
             witnesses: std::collections::BTreeMap::new(),
             str_index_used: false,
             cleanups: Vec::new(),

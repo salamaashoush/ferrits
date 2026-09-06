@@ -719,7 +719,7 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(k) = &e.func {
                     let sig = self.a.fns[k].clone();
-                    return Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params, sig.ret)));
+                    return Ty::Fn(Box::new(sig.as_value()));
                 }
                 // A generic one, which has no key in the export list: its
                 // value is the body compiled at the widest each of its
@@ -4451,12 +4451,7 @@ impl<'a> Infer<'a> {
             // takes, never the other way round, and it is what the two
             // `Function`s in `pipe`'s own implementation need.
             if n == "Function" {
-                return Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
-                    vec![Ty::Array(Box::new(Ty::Unknown))],
-                    Ty::Unknown,
-                    0,
-                    true,
-                )));
+                return Ty::Fn(Box::new(crate::ty::FnTy::any_fn()));
             }
             // `PropertyKey` is `string | number | symbol`, and a symbol has no
             // representation here. What is left is the two, and a number key
@@ -4901,7 +4896,14 @@ impl<'a> Infer<'a> {
                 if let Some(sym) = self.sym_of(id) {
                     if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
                         if let Some(sg) = crate::api::callable(&module, &member) {
-                            return Ty::Fn(Box::new(crate::ty::FnTy::new(sg.params, sg.ret)));
+                            // `variadic` is not a rest parameter: it says the
+                            // member takes any number of arguments and
+                            // `params` is a lower bound, where a rest packs
+                            // what is left into one array. Only the minimum
+                            // carries over.
+                            return Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
+                                sg.params, sg.ret, sg.min, false,
+                            )));
                         }
                         if let Some(t) =
                             crate::infer::port_property(&self.a, self.file, &module, &member)
@@ -5867,6 +5869,64 @@ impl<'a> Infer<'a> {
                 size: 8,
             },
         );
+    }
+
+    /// The six error classes ECMAScript names beside `Error`. Each is an
+    /// ordinary subclass of it carrying no field of its own, and each is
+    /// synthesised on the same terms `AggregateError` is: only where the
+    /// program can reach it, because a subclass makes `Error` polymorphic and
+    /// puts a vtable pointer in front of every `Error` in the program.
+    ///
+    /// Each gets a constructor rather than inheriting `Error`'s, because
+    /// `new RangeError("x").name` is `"RangeError"` and the inherited one
+    /// stores `"Error"`. The emitter writes those out from `synth_errors`.
+    pub(super) fn builtin_error_subclasses(&mut self) {
+        if !self.a.builtin_error {
+            return;
+        }
+        for name in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"]
+        {
+            if self.a.classes.contains_key(name) {
+                continue;
+            }
+            if !self.graph.units.iter().any(|u| u.source.contains(name)) {
+                continue;
+            }
+            self.taken.insert(name.into());
+            for s in &mut self.a.class_scope {
+                s.insert(name.into(), name.into());
+            }
+            self.a.class_order.push(name.into());
+            if let Some(b) = self.a.classes.get_mut("Error") {
+                b.polymorphic = true;
+            }
+            self.a.classes.insert(
+                name.into(),
+                ClassInfo {
+                    name: name.into(),
+                    base: Some("Error".into()),
+                    vslots: vec![],
+                    abstract_members: vec![],
+                    is_abstract: false,
+                    polymorphic: true,
+                    getters: HashMap::default(),
+                    setters: HashMap::default(),
+                    statics: vec![],
+                    static_methods: HashMap::default(),
+                    // `message` and `name` are inherited from `Error` and
+                    // prepended by the hierarchy pass.
+                    fields: vec![],
+                    methods: HashMap::default(),
+                    ctor: Some(vec![Ty::Str]),
+                    has_ctor: true,
+                    ctor_repr: vec![Repr::F64],
+                    ctor_min: 1,
+                    size: 8,
+                },
+            );
+            self.a.instantiated.insert(name.to_string());
+            self.a.synth_errors.push(name.to_string());
+        }
     }
 
     /// Every `enum`, with each member's value worked out. Nothing about an

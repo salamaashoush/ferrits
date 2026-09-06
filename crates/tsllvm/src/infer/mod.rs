@@ -112,6 +112,36 @@ pub struct FnSig {
     pub predicate: Option<Predicate>,
 }
 
+impl FnSig {
+    /// The type a value of this function has.
+    ///
+    /// `rest` travels with it, or a function read as a value loses that its
+    /// last parameter packs what is left: `const f = g` on a
+    /// `g(...parts: string[])` answered a type taking one `string[]`, and
+    /// `f("a", "b")` was two arguments too many. It is inside `FnTy`'s
+    /// comparisons, so the two spellings stay one type and one ABI.
+    ///
+    /// `min_args` travels only where the last parameter is a rest, and there
+    /// it is the count of the fixed ones: a rest may take nothing, so
+    /// `tally()` on a `tally(...parts: string[])` is a legal call and its
+    /// value's type has to say so. A rest body reads no argument count, which
+    /// is what `reserve_argc` returns early for, so nothing about the ABI
+    /// rides on it.
+    ///
+    /// Without a rest it does not. A closure's ABI has no argument count in
+    /// it, and a value of this type may be a lambda as easily as this
+    /// function, so what a body with a default reads cannot be decided by the
+    /// type: the two would need the same ABI and only one of them takes a
+    /// count. So a call through a closure passes every parameter, and one
+    /// that leaves a defaulted parameter off is refused rather than handed
+    /// the zero its declaration has no value for. `lambda_defaults` is the
+    /// other half of the same rule.
+    pub fn as_value(&self) -> crate::ty::FnTy {
+        let min = if self.rest { self.min_args } else { self.params.len() };
+        crate::ty::FnTy::with_rest(self.params.clone(), self.ret.clone(), min, self.rest)
+    }
+}
+
 /// One signature of an overload set: what a call site may write.
 /// One instantiation of an extension, in the order it was made.
 #[derive(Clone)]
@@ -940,6 +970,10 @@ pub struct Analysis {
     pub boxed: HashSet<SymbolId>,
     /// True when `Error` was synthesised rather than declared.
     pub builtin_error: bool,
+    /// The standard error subclasses synthesised beside it, in declaration
+    /// order. Each needs a constructor of its own, because each stores its own
+    /// `name`, and the emitter writes those out from this list.
+    pub synth_errors: Vec<String>,
     /// `import { readFileSync } from "node:fs"` binds a symbol to a builtin.
     pub imports: HashMap<SymbolId, (String, String)>,
     /// `import { Buffer } from "node:buffer"` binds a name the table knows as
@@ -1573,6 +1607,16 @@ pub struct Lambda {
     /// spawner, and `ret` above is what the *body* answers with rather than
     /// what a caller gets, which is a promise of it.
     pub is_async: bool,
+    /// Whether the last parameter is a rest, and how few arguments a call may
+    /// pass, as the type the checker answered for this lambda says.
+    ///
+    /// The builder used to build that type again from `params` alone, so a
+    /// lambda with a rest had `rest: false` where the checker had `true`. The
+    /// two are compared, `Function` against what is written into it being one
+    /// place, and a disagreement there wrapped a value in an adapter that
+    /// unpacked the array it had just been handed.
+    pub rest: bool,
+    pub min_args: usize,
 }
 
 impl Analysis {
@@ -2356,6 +2400,7 @@ fn analyze_once<'a>(
     inf.builtin_error();
     inf.builtin_aggregate_error();
     inf.builtin_cancellation_error();
+    inf.builtin_error_subclasses();
     // A wasm module's exports are signatures the binary already carries, so
     // they go in before any file is read: an import of one then resolves the
     // way an import of a source file's function does, and the call is direct.

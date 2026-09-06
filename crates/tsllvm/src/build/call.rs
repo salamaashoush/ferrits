@@ -1743,7 +1743,7 @@ impl<'a> Builder<'a> {
             self.swap_in(saved);
             self.extra.push(built?);
         }
-        let out = Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params.clone(), sig.ret.clone())));
+        let out = Ty::Fn(Box::new(sig.as_value()));
         Ok(Some((
             RValue::Closure { func, env: vec![looked_up, value], env_shape },
             out,
@@ -1844,7 +1844,7 @@ impl<'a> Builder<'a> {
     /// eight-byte allocation and freed it by a size the allocator never saw.
     pub(in crate::build) fn fn_as_value(&mut self, key: &str, sig: &FnSig) -> (RValue, Ty, Repr) {
         self.fn_thunks.insert(key.to_string());
-        let ty = Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params.clone(), sig.ret.clone())));
+        let ty = Ty::Fn(Box::new(sig.as_value()));
         let env_shape = match self.envs.iter().position(|s| s.is_empty()) {
             Some(i) => i as u32,
             None => {
@@ -3218,17 +3218,11 @@ impl<'a> Builder<'a> {
             None => (held, fty),
         };
         let Ty::Fn(sig) = fty else { return Ok(None) };
-        let mut args = Vec::new();
-        for (arg, want) in c.arguments.iter().zip(&sig.params) {
-            let Some(e) = arg.as_expression() else {
-                return err(self.file, c.span, "spread into a field call is not supported");
-            };
-            // A closure's ABI passes every number as a double, so the
-            // argument is produced as one whatever the callee holds it as.
-            let (rv, t, r) = self.expr_as(e, want, Repr::F64)?;
-            args.push(self.materialise(rv, t, r));
-        }
-        self.pad_closure_args(&mut args, &sig.params);
+        // The same arguments a closure in a local is called with, rest and
+        // all. Zipping them against the parameters instead passed the first
+        // of a rest where the packed array was wanted, so `p.f("x", "y")` on
+        // a `(...args: string[]) => number` answered 1.
+        let args = self.closure_args(c, &sig)?;
         Ok(Some(self.indirect_call(Callee::Closure(held), args, ty.clone(), repr)))
     }
 

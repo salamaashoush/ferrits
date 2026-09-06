@@ -207,14 +207,53 @@ them were not about `any` at all. A generic default of `= any` is a different
 case again and is read as the constraint ([generics.md](generics.md)).
 
 `Function` and `PropertyKey` go with it, each answered rather than refused.
-`Function` is the narrowest signature that admits a call through one,
-`(...args: Array<unknown>) => unknown`, so a program handing it a typed
-function is refused at the call rather than at the annotation, which is where
-that error belongs. `PropertyKey` is `string`: a number key is its own decimal
-string wherever one is a key at all, `o[1]` and `o["1"]` being one property in
-JavaScript, so the number half is not lost but spelled. What it costs is that a
-`PropertyKey` reads as a `string`, a narrower diagnostic rather than a wider
-layout.
+`PropertyKey` is `string`: a number key is its own decimal string wherever one
+is a key at all, `o[1]` and `o["1"]` being one property in JavaScript, so the
+number half is not lost but spelled. What it costs is that a `PropertyKey`
+reads as a `string`, a narrower diagnostic rather than a wider layout.
+
+### `Function` is every function
+
+`Function` was the narrowest signature that admits a call through one,
+`(...args: Array<unknown>) => unknown`, and a program handing it a typed
+function was refused at the call. That is not what the name means. What is
+dynamic about JavaScript here is `new Function("...")`, which compiles a string
+at run time and is refused; the *type* is TypeScript's way of saying "some
+function", and every function has to go into one or the surface is lost.
+
+So it is a type of its own. `FnTy::any` marks it, any `Ty::Fn` is assignable to
+it, and a call through one is checked against nothing. The flag sits outside
+`FnTy`'s comparisons, where `rest` sits inside them, for the reason `overloads`
+does: it decides what may be written *into* the type and never what a value of
+it is, and a `Function` and the `(...unknown[]) => unknown` it is spelled as
+have to intern as one or every layout they key splits in two. A hand-spelled
+`(...args: unknown[]) => unknown` is therefore still not `Function` and still
+matches exactly, which is `tsc`'s own rule: it refuses
+`const f: (...args: unknown[]) => unknown = (a: number) => a` and takes the
+same function written into a `Function`.
+
+What makes it sound is that the value is **adapted rather than
+reinterpreted**. A slot of this type holds one closure with one entry, taking
+the arguments packed into an array and answering a tagged word. A body
+compiled for `(a: number, b: number) => number` takes two doubles and answers
+one, so handing its closure through unchanged would read the array pointer as
+a double and the first multiply would be arithmetic on an address.
+`Builder::convert` wraps it instead: `any_fn_adapter` writes one thunk per
+signature, reading each argument back out of the packed array into the shape
+the body was compiled for and boxing what it answers. A value whose parameters
+are already that shape is handed through, which is every callback written
+against the type.
+
+Two things the adapter cannot do node's way, both loud rather than silent. An
+argument whose tag disagrees with the parameter's type stops the program, on
+the same terms `x as T` on an `unknown` does and through the same
+`ts_unknown_cast`: `tsc` checks neither, and reading a string as a double is a
+wrong load rather than a wrong answer. And a call that leaves off a parameter
+whose type has no `undefined` in it stops through `ts_fn_missing_arg`, node
+handing the body `undefined` and letting it coerce where a body compiled for
+`string` has no representation for one. A parameter whose type does admit
+`undefined` takes its absent form, which is every `b?: T` and every
+`T | undefined`.
 
 ## What a sound answer is
 
@@ -464,7 +503,7 @@ types the read as `T` and leaves the check in place, so an out-of-range read
 traps rather than answering `undefined`.
 
 What was refused by decision was 106 of 261, and 95 of those are now answered:
-`any` is `unknown`, `Function` is the narrowest callable and `PropertyKey` is
+`any` is `unknown`, `Function` is every function and `PropertyKey` is
 `string`. The eleven left are `symbol` itself, which `Symbol()` and
 `typeof Symbol.for(...)` reach and which has no representation at all. That is the reading this measurement was
 for. A program builds where the reachable set has no errors at all, so the

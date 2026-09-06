@@ -1066,7 +1066,7 @@ impl<'a> Infer<'a> {
         // `Shape`, which is the ordinary way a program writes one.
         if let Ty::Class(c) = got.inner() {
             let sig = self.a.classes.get(c)?.methods.get(name)?;
-            return Some(crate::ty::FnTy::new(sig.params.clone(), sig.ret.clone()));
+            return Some(sig.as_value());
         }
         let m = crate::api::method(got.inner(), name)?;
         if !crate::api::thunkable(m) {

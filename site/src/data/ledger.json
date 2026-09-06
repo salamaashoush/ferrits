@@ -35,20 +35,20 @@
   ],
   "counts": {
     "all": {
-      "built": 2801,
+      "built": 2807,
       "declared": 243,
       "undeclared": 1454,
-      "no-type": 528,
+      "no-type": 522,
       "no-module": 164,
       "unclear": 631,
       "total": 5821
     },
     "realms": {
       "ecmascript": {
-        "built": 678,
+        "built": 684,
         "declared": 106,
         "undeclared": 12,
-        "no-type": 114,
+        "no-type": 108,
         "no-module": 0,
         "unclear": 41,
         "total": 951
@@ -135,7 +135,7 @@
         "total": 261
       },
       "standard library through ES2025": {
-        "built": 387,
+        "built": 393,
         "total": 616
       }
     }
@@ -3328,8 +3328,7 @@
       "surface": "EvalError.prototype",
       "name": "message",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "unknown class `EvalError`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -6798,8 +6797,7 @@
       "surface": "RangeError.prototype",
       "name": "message",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "unknown class `RangeError`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -6812,8 +6810,7 @@
       "surface": "ReferenceError.prototype",
       "name": "message",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "unknown class `ReferenceError`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8981,8 +8978,7 @@
       "surface": "SyntaxError.prototype",
       "name": "message",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "unknown class `SyntaxError`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -12654,8 +12650,7 @@
       "surface": "TypeError.prototype",
       "name": "message",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "unknown class `TypeError`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -12668,8 +12663,7 @@
       "surface": "URIError.prototype",
       "name": "message",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "unknown class `URIError`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"

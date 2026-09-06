@@ -102,4 +102,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_unknown_opaque", "void", &[], Flag::NONE),
     // An `x as T` on a tagged value whose tag says it is not a `T`.
     rt("ts_unknown_cast", "void", &[], Flag::NONE),
+    // A `Function` call that left off a parameter whose type has no
+    // `undefined` in it.
+    rt("ts_fn_missing_arg", "void", &[], Flag::NONE),
 ];

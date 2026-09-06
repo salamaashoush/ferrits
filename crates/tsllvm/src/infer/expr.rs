@@ -544,10 +544,7 @@ impl<'a> Infer<'a> {
                     match self.var_ty_of(s) {
                         Some(t) => t.clone(),
                         None => match self.fn_sig(id.name.as_str()) {
-                            Some(f) => Ty::Fn(Box::new(crate::ty::FnTy::new(
-                                f.params.clone(),
-                                f.ret.clone(),
-                            ))),
+                            Some(f) => Ty::Fn(Box::new(f.as_value())),
                             // A generic one, whose value is the body compiled
                             // at the widest each of its parameters admits.
                             None => {
@@ -2460,7 +2457,7 @@ impl<'a> Infer<'a> {
             return f.ty;
         }
         if let Some(sg) = self.a.static_method(class, prop) {
-            return Ty::Fn(Box::new(crate::ty::FnTy::new(sg.params, sg.ret)));
+            return Ty::Fn(Box::new(sg.as_value()));
         }
         if let Some(entry) = crate::api::find(class, prop) {
             // Only where the table says so. This used to fire for every member

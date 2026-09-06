@@ -1095,20 +1095,48 @@ pub struct FnTy {
     /// as one or every layout they key splits in two. `min_args` is outside
     /// them for the same reason.
     pub overloads: Option<u32>,
+    /// True for `Function` itself, which is every function and not one shape
+    /// of one.
+    ///
+    /// Outside the comparisons below, where `rest` is inside them, for the
+    /// reason `overloads` is: this changes what may be assigned *into* the
+    /// type, never what a value of it is. A `Function` and the
+    /// `(...unknown[]) => unknown` it is spelled as hold one closure with one
+    /// entry, taking the arguments packed into an array and answering a
+    /// tagged word, so the two have to intern as one or every layout they key
+    /// splits in two. What the flag buys is the direction: any function is a
+    /// `Function`, and `tsc` refuses the same function written into a
+    /// hand-spelled `(...args: unknown[]) => unknown`, which this compiler
+    /// must too.
+    pub any: bool,
 }
 
 impl FnTy {
     /// Every parameter required, which is what a type says where nothing has
     /// told it which ones were written with a `?`.
     pub fn new(params: Vec<Ty>, ret: Ty) -> FnTy {
-        FnTy { min_args: params.len(), params, ret, rest: false, overloads: None }
+        FnTy { min_args: params.len(), params, ret, rest: false, overloads: None, any: false }
     }
 
     /// For a parameter list read off the source, which is the only place that
     /// knows either of these: how few arguments a call may pass, and whether
     /// the last parameter collects the rest of them.
     pub fn with_rest(params: Vec<Ty>, ret: Ty, min_args: usize, rest: bool) -> FnTy {
-        FnTy { params, ret, min_args, rest, overloads: None }
+        FnTy { params, ret, min_args, rest, overloads: None, any: false }
+    }
+
+    /// `Function`: everything in, packed into one array, and a tagged word
+    /// out. Every function is assignable to it and a call through one is
+    /// checked against nothing, which is what the name means in TypeScript.
+    pub fn any_fn() -> FnTy {
+        FnTy {
+            params: vec![Ty::Array(Box::new(Ty::Unknown))],
+            ret: Ty::Unknown,
+            min_args: 0,
+            rest: true,
+            overloads: None,
+            any: true,
+        }
     }
 }
 
@@ -1607,6 +1635,14 @@ impl Ty {
             // direction that is sound: the parameters have to match exactly,
             // because a caller passes what the target's type promised.
             (Ty::Fn(a), Ty::Fn(b)) if a.params == b.params => a.ret.assignable_to(&b.ret),
+            // `Function` is every function, which is the one place a
+            // parameter list need not match. What makes it sound is that a
+            // value written into one is adapted rather than reinterpreted:
+            // `Builder::convert` wraps it in a thunk that reads the packed
+            // arguments back into the shape the body was compiled for. A
+            // hand-spelled `(...args: unknown[]) => unknown` is not this and
+            // still matches exactly, which is what `tsc` does.
+            (Ty::Fn(_), Ty::Fn(b)) if b.any => true,
             _ => false,
         }
     }
@@ -1814,6 +1850,7 @@ impl std::fmt::Display for Ty {
                 }
                 f.write_str("]")
             }
+            Ty::Fn(ft) if ft.any => f.write_str("Function"),
             Ty::Fn(ft) => {
                 f.write_str("(")?;
                 let last = ft.params.len().saturating_sub(1);

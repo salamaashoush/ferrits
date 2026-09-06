@@ -9,10 +9,10 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2801** built
+- **2807** built
 - **243** declared and refused by name
 - **1454** refused, and not in the API table at all
-- **528** on a type that does not exist here
+- **522** on a type that does not exist here
 - **164** on a module this compiler does not implement
 - **631** known to the checker, no probe could call them
 - 5821 members in all
@@ -274,10 +274,10 @@ which is the `conformance` group's question.
 - `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1..1 argument(s), got 2
 
 
-### standard library through ES2025: 387 of 616 built
+### standard library through ES2025: 393 of 616 built
 
-****, 387 of 616.
-104 declared, 3 undeclared, 30 unclear, 387 built, 92 no-type.
+****, 393 of 616.
+104 declared, 3 undeclared, 30 unclear, 393 built, 86 no-type.
 - `AggregateError.prototype.message` no-type: `AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
@@ -331,7 +331,6 @@ which is the `conformance` group's question.
 - `prepareStackTrace` declared: `Error.prepareStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `stackTraceLimit` declared: `Error.stackTraceLimit` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `Error.prototype.toString` undeclared: `Error` has no method `toString`
-- `EvalError.prototype.message` no-type: unknown class `EvalError`
 - `FinalizationRegistry.prototype.Symbol(Symbol.toStringTag)` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.register` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.unregister` no-type: `FinalizationRegistry` is declared but not implemented yet
@@ -413,8 +412,6 @@ which is the `conformance` group's question.
 - `Promise.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Promise.prototype.finally` unclear: `finally`'s callback takes no arguments
 - `revocable` declared: `Proxy.revocable` is declared and not built yet
-- `RangeError.prototype.message` no-type: unknown class `RangeError`
-- `ReferenceError.prototype.message` no-type: unknown class `ReferenceError`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `apply` declared: `Reflect.apply` is declared and not built yet
 - `construct` declared: `Reflect.construct` is declared and not built yet
@@ -499,9 +496,6 @@ which is the `conformance` group's question.
 - `Symbol.prototype.description` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol.prototype.toString` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol.prototype.valueOf` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `SyntaxError.prototype.message` no-type: unknown class `SyntaxError`
-- `TypeError.prototype.message` no-type: unknown class `TypeError`
-- `URIError.prototype.message` no-type: unknown class `URIError`
 - `WeakMap.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `WeakRef.prototype.Symbol(Symbol.toStringTag)` no-type: `WeakRef` is declared but not implemented yet
 - `WeakRef.prototype.deref` no-type: `WeakRef` is declared but not implemented yet

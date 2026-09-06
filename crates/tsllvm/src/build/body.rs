@@ -15,6 +15,9 @@ impl<'a> Builder<'a> {
         // finds it by value.
         if self.a.builtin_error {
             self.intern("Error");
+            for sub in self.a.synth_errors.clone() {
+                self.intern(&sub);
+            }
         }
         for f in self.code_files() {
             self.file = f;

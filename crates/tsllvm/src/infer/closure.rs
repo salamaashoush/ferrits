@@ -420,6 +420,10 @@ impl<'a> Infer<'a> {
                 captures: Vec::new(),
                 captures_this: None,
                 is_async,
+                // The same two the type below carries, so the builder reads
+                // them rather than working them out from `params` again.
+                rest: params.rest.is_some(),
+                min_args: crate::infer::decl::type_min_args(params, np),
             },
         );
 

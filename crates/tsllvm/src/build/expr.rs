@@ -468,6 +468,24 @@ impl<'a> Builder<'a> {
             Ty::Null | Ty::Undef => return (rv, want.clone(), wr),
             _ => {}
         }
+        // A typed function into a `Function`, which is the one assignment
+        // between two function types whose parameters need not agree. What
+        // goes in the slot is an adapter over the value rather than the value,
+        // because the two ABIs differ: see `any_fn_adapter`.
+        if let (Ty::Fn(src), Ty::Fn(dst)) = (&ty, want)
+            && dst.any
+            && !src.any
+            // A value whose parameters are already the shape a `Function`
+            // slot holds needs no adapter: the entry takes the packed array
+            // and answers a tagged word, which is what it was compiled for.
+            // Only the return may differ, and a function answering something
+            // narrower than the position asked for is the ordinary covariance
+            // the rule above it takes.
+            && !(src.params == dst.params && src.rest == dst.rest)
+        {
+            let src = (**src).clone();
+            return self.any_fn_adapter(rv, src, want, wr);
+        }
         // A tagged type inside an option is still tagged. The `Opt` arms below
         // hand a pointer straight through when the payload is one, and a cell
         // is a pointer, so a narrowed `V | undefined` came out still a cell and
@@ -954,7 +972,7 @@ impl<'a> Builder<'a> {
     /// the test, because nothing proved this one. `ts_unknown_opaque` is the
     /// refusal, so the program stops naming what happened rather than reading
     /// a box as whatever the assertion said.
-    fn checked_narrow(
+    pub(in crate::build) fn checked_narrow(
         &mut self,
         rv: RValue,
         got: Ty,

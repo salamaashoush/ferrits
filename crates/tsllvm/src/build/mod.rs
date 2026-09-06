@@ -282,6 +282,9 @@ pub struct Builder<'a> {
     /// The bound-method thunks already written, so a second `bind` of one
     /// method names the first rather than defining it again.
     bound_thunks: std::collections::BTreeSet<String>,
+    /// The adapters written for a typed function stored in a `Function`, keyed
+    /// by the signature they adapt, so two functions of one shape share one.
+    any_fn_thunks: HashMap<crate::ty::FnTy, (String, u32)>,
     /// Coroutine frame layouts, one per async function.
     pub frames: Vec<Vec<FrameSlot>>,
     /// Which frame belongs to which async function.

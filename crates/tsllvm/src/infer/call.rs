@@ -3928,7 +3928,7 @@ impl<'a> Infer<'a> {
                 ),
             );
         }
-        Some(Ty::Fn(Box::new(crate::ty::FnTy::new(sig.params, sig.ret))))
+        Some(Ty::Fn(Box::new(sig.as_value())))
     }
 
     /// `c.m.call(recv, ...)` and `c.m.apply(recv, [...])`, which are the two
@@ -5363,25 +5363,37 @@ impl<'a> Infer<'a> {
                     Some(t) => t.nullish().is_some_and(|n| n.undef),
                     None => declared_opt,
                 };
-                for (arg, want) in c.arguments.iter().zip(&ft.params) {
-                    if let Some(e) = arg.as_expression() {
-                        let got = self.tc_expr(e, Some(want));
-                        self.check_assign(e.span(), &got, want);
+                // A rest parameter takes everything past the fixed ones, so
+                // the check is the same one a call through a named function
+                // makes. Checking argument against parameter by position
+                // instead read `p.f("x", "y")` on a
+                // `(...args: string[]) => number` as one `string` too many
+                // and the first as a `string[]`, which is what
+                // `Pipeable.pipe` is.
+                if ft.rest {
+                    let what = format!("`{prop}`");
+                    self.tc_call_args_rest(c, &ft.params, ft.min_args, true, &what);
+                } else {
+                    for (arg, want) in c.arguments.iter().zip(&ft.params) {
+                        if let Some(e) = arg.as_expression() {
+                            let got = self.tc_expr(e, Some(want));
+                            self.check_assign(e.span(), &got, want);
+                        }
                     }
-                }
-                if c.arguments.len() < ft.min_args || c.arguments.len() > ft.params.len() {
-                    let bound = if ft.min_args == ft.params.len() {
-                        format!("{}", ft.params.len())
-                    } else {
-                        format!("{}..{}", ft.min_args, ft.params.len())
-                    };
-                    self.err(
-                        c.span,
-                        format!(
-                            "`{prop}` takes {bound} argument(s), given {}",
-                            c.arguments.len()
-                        ),
-                    );
+                    if c.arguments.len() < ft.min_args || c.arguments.len() > ft.params.len() {
+                        let bound = if ft.min_args == ft.params.len() {
+                            format!("{}", ft.params.len())
+                        } else {
+                            format!("{}..{}", ft.min_args, ft.params.len())
+                        };
+                        self.err(
+                            c.span,
+                            format!(
+                                "`{prop}` takes {bound} argument(s), given {}",
+                                c.arguments.len()
+                            ),
+                        );
+                    }
                 }
                 // A field that may not hold a function has to be called with
                 // `?.()`, and then the answer may be `undefined` too.

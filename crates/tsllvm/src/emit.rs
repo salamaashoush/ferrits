@@ -623,6 +623,28 @@ impl<'a> Emitter<'a> {
                  store ptr {name}, ptr %np\n  ret void\n}}\n",
                 slot + 1,
             );
+            // The subclasses beside it, each storing its own name so that
+            // `new RangeError("x").name` is `"RangeError"` rather than the
+            // `"Error"` an inherited constructor would have written.
+            for sub in self.a.synth_errors.clone() {
+                self.rt_used("ts_str_dup");
+                let slot = self.field_bias(&FieldOwner::Class(sub.clone()));
+                let name = self
+                    .strings
+                    .iter()
+                    .position(|s| *s == sub)
+                    .map_or("null".to_string(), |i| format!("@.str.{i}"));
+                let _ = write!(
+                    m,
+                    "\ndefine void @ts.{sub}.ctor(ptr %arg.this, ptr %m) #0 {{\nentry:\n  \
+                     call void @ts_str_dup(ptr %m)\n  \
+                     %msg = getelementptr inbounds %C.{sub}, ptr %arg.this, i32 0, i32 {slot}\n  \
+                     store ptr %m, ptr %msg\n  \
+                     %np = getelementptr inbounds %C.{sub}, ptr %arg.this, i32 0, i32 {}\n  \
+                     store ptr {name}, ptr %np\n  ret void\n}}\n",
+                    slot + 1,
+                );
+            }
         }
 
         // A wasm function traps by throwing, and `unwinding_bodies` walks the
