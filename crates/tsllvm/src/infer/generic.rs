@@ -1025,6 +1025,17 @@ impl<'a> Infer<'a> {
                         Some((from, args)) if from == n => args.clone(),
                         _ => return,
                     },
+                    // A generic interface whose members are all call
+                    // signatures is a function type and keeps no layout to
+                    // remember what it was made with, so the arguments are
+                    // read back out of the signature instead:
+                    // `negate(p: Predicate<A>)` handed a `(number) => boolean`
+                    // has the declaration's own `(a: X): boolean` to match it
+                    // against, and `X` is what the written `A` stands in for.
+                    (_, Ty::Fn(_)) => match self.callable_iface_args(n, got) {
+                        Some(args) => args,
+                        None => return,
+                    },
                     _ => return,
                 };
                 for (w, g) in passed.iter().zip(&inner) {
@@ -1500,4 +1511,52 @@ fn param_named(t: &TSType<'_>, names: &[String]) -> Option<String> {
     names.iter().any(|p| p == n).then(|| n.to_string())
 }
 
-
+impl<'a> Infer<'a> {
+    /// What a generic interface of call signatures was instantiated with,
+    /// read back off the function type it resolved to.
+    ///
+    /// The declaration's own signature is matched against the value's, in the
+    /// interface's own parameter names, and the answers come back in the order
+    /// the declaration lists them. That is the same walk a call site makes to
+    /// read a type argument off an argument, one level down.
+    fn callable_iface_args(&mut self, name: &str, got: &Ty) -> Option<Vec<Ty>> {
+        let file = self.file as usize;
+        let (from, d) = self.generic_shapes[file].get(name).copied()?;
+        let params: Vec<crate::infer::TypeParam<'a>> =
+            d.type_parameters.as_ref().map(|ps| type_params_of(ps)).unwrap_or_default();
+        if params.is_empty() {
+            return None;
+        }
+        // All of them, or the interface is a layout with a callable in it and
+        // this is not the question.
+        let mut sigs = d.body.body.iter().filter_map(|m| match m {
+            TSSignature::TSCallSignatureDeclaration(c) => Some(c),
+            _ => None,
+        });
+        let (Some(sig), None) = (sigs.next(), sigs.next()) else { return None };
+        if d.body.body.len() != 1 {
+            return None;
+        }
+        let names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        let mut out: HashMap<String, Ty> = HashMap::default();
+        let Ty::Fn(f) = got.inner().clone() else { return None };
+        let save = self.file;
+        self.file = from;
+        for (i, p) in sig.params.items.iter().enumerate() {
+            let (Some(ann), Some(g)) = (p.type_annotation.as_ref(), f.params.get(i)) else {
+                continue;
+            };
+            let g = g.clone();
+            self.unify_ty(&ann.type_annotation, &g, &names, &mut out);
+        }
+        if let Some(r) = &sig.return_type {
+            let ret = f.ret.clone();
+            self.unify_ty(&r.type_annotation, &ret, &names, &mut out);
+        }
+        self.file = save;
+        // A position the signature never names contributes nothing, and a
+        // caller reading them positionally needs every one, so this answers
+        // only where all of them were found.
+        names.iter().map(|n| out.get(n).cloned()).collect()
+    }
+}

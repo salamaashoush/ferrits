@@ -42,14 +42,23 @@ console.log([1, 2, 3].reduce<number>((a, b) => add(a, b), 0));
 function negate<A>(p: Pred<A>): Pred<A> {
   return (a) => !p(a);
 }
-// The type argument is written out: reading `A` back off a `Pred<A>` argument
-// is a separate question and is not this one.
-const notPositive = negate<number>(num);
+// The type argument is read off the argument. A callable interface keeps no
+// layout to remember what it was made with, the way a generic one that is a
+// layout does, so the arguments come back out of the signature instead:
+// `Pred<A>` against a `(number) => boolean` matches the declaration's own
+// `(a: X): boolean` and `X` is what `A` stands in for.
+const notPositive = negate(num);
 console.log(notPositive(5), notPositive(-1));
 
 // The same instantiation twice is one type.
 const again: Pred<number> = num;
 console.log(again(7));
+
+// Two parameters, read back in the order the declaration lists them.
+function flip<A, B>(f: Fold<A, B>): Fold<A, B> {
+  return (acc, a) => f(acc, a);
+}
+console.log([1, 2, 3].reduce<number>((a, b) => flip(add)(a, b), 0));
 
 // An interface with a call signature *and* a property is not this: it is a
 // layout with a callable in it, and stays refused.
