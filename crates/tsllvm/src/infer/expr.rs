@@ -579,6 +579,15 @@ impl<'a> Infer<'a> {
             Expression::ThisExpression(t) => {
                 match self.this_sym.last() {
                     Some(t) => t.clone(),
+                    // The receiver `call` and `apply` drop, which is the one
+                    // position a `function` expression's own `this` may be
+                    // written in. A function value here is a code pointer and
+                    // an environment with no slot for a receiver, so the value
+                    // is `undefined` and nothing observes that: reading a
+                    // property off it is refused for being `undefined`'s, and
+                    // returning it out of the function is refused for being
+                    // written somewhere this does not reach.
+                    None if self.this_dropped => Ty::Undef,
                     None => {
                         self.err(t.span, "`this` outside a method");
                         Ty::Error

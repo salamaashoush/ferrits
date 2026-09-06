@@ -47,6 +47,12 @@ impl<'a> Builder<'a> {
         if let Some(t) = &lam.captures_this {
             slots.push(crate::mir::EnvSlot { ll: "ptr", ty: t.clone(), cell: false });
         }
+        // `arguments` after it, and for the same reason: an arrow has none of
+        // its own, so the array the enclosing function built travels with the
+        // closure.
+        if lam.captures_arguments {
+            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: Ty::Arguments, cell: false });
+        }
         self.envs.push(slots);
 
         // Read each capture out of the enclosing frame before the state swap.
@@ -99,6 +105,19 @@ impl<'a> Builder<'a> {
                 Some(l) => env_values.push(Operand::Copy(Place::Local(l))),
                 None => {
                     return err(self.file, span, "`this` outside a method");
+                }
+            }
+        }
+        if lam.captures_arguments {
+            match self.arguments_local {
+                Some(l) => env_values.push(Operand::Copy(Place::Local(l))),
+                None => {
+                    return err(
+                        self.file,
+                        span,
+                        "`arguments` is the arguments a `function` was called with, and \
+                         nothing around this one has any",
+                    );
                 }
             }
         }
@@ -428,6 +447,20 @@ impl<'a> Builder<'a> {
                 }),
             ));
             self.this_local = Some(l);
+        }
+        // And `arguments` out of the slot after that, for the arrow that reads
+        // the enclosing function's.
+        if lam.captures_arguments {
+            let l = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
+            self.emit(StmtKind::Assign(
+                Place::Local(l),
+                RValue::Load(Place::Field {
+                    base: env,
+                    index: (lam.captures.len() + usize::from(lam.captures_this.is_some())) as u32,
+                    owner: FieldOwner::Env(env_shape),
+                }),
+            ));
+            self.arguments_local = Some(l);
         }
 
         // Captures are read out of the environment into ordinary locals, so
@@ -937,6 +970,7 @@ impl<'a> Builder<'a> {
             unwind: std::mem::take(&mut self.unwind),
             cleanups: std::mem::take(&mut self.cleanups),
             this_local: self.this_local.take(),
+            arguments_local: self.arguments_local.take(),
             ret_slot: self.ret_slot.take(),
             ret_slot_optional: std::mem::take(&mut self.ret_slot_optional),
             into_ret_slot: self.into_ret_slot.take(),
@@ -953,6 +987,7 @@ impl<'a> Builder<'a> {
         self.unwind = s.unwind;
         self.cleanups = s.cleanups;
         self.this_local = s.this_local;
+        self.arguments_local = s.arguments_local;
         self.ret_slot = s.ret_slot;
         self.ret_slot_optional = s.ret_slot_optional;
         self.into_ret_slot = s.into_ret_slot;

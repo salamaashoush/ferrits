@@ -49,6 +49,7 @@ struct SavedState<'a> {
     unwind: Vec<BlockId>,
     cleanups: Vec<Cleanup<'a>>,
     this_local: Option<LocalId>,
+    arguments_local: Option<LocalId>,
     ret_slot: Option<LocalId>,
     ret_slot_optional: bool,
     into_ret_slot: Option<(NodeId, LocalId)>,

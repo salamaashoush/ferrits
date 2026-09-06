@@ -3781,6 +3781,14 @@ impl<'a> Infer<'a> {
         // receiver says so, and is handed what has been typed so far: the
         // array comes first, so by the time the callback is reached its
         // element type is known. `parMap` is the shape that wanted it.
+        // `f.call(this, ...)` and `f.apply(this, args)` drop the receiver: a
+        // function value here is a code pointer and an environment, with no
+        // slot for one. So the `this` written there is the one place a
+        // `function` expression's own `this` may be named, nothing being able
+        // to observe which value it was. Every other reading of it stays
+        // refused.
+        let drops_this =
+            matches!(m.name, "call" | "apply") && matches!(recv.inner(), Ty::Fn(_));
         let mut args: Vec<Ty> = Vec::new();
         for e in c.arguments.iter().filter_map(|a| a.as_expression()) {
             let shape = match m.params_from {
@@ -3791,7 +3799,10 @@ impl<'a> Infer<'a> {
                 .get(args.len())
                 .filter(|t| hinted(t) || empty_list(e, t))
                 .cloned();
+            let prev =
+                std::mem::replace(&mut self.this_dropped, drops_this && args.is_empty());
             let t = self.tc_expr(e, hint.as_ref());
+            self.this_dropped = prev;
             args.push(t);
         }
         let type_args = match &c.type_arguments {
@@ -5284,8 +5295,17 @@ impl<'a> Infer<'a> {
                         format!("`{prop}` takes {}..{} argument(s), got {n}", sg.min, sg.params.len()),
                     );
                 }
+                // `f.call(this, ...)` and `f.apply(this, args)` drop the
+                // receiver: a function value here is a code pointer and an
+                // environment, with no slot for one. So the `this` written
+                // there is the one place a `function` expression's own `this`
+                // may be named, nothing being able to observe which value it
+                // was. Every other reading of it there stays refused.
+                let drops_this = matches!(prop.as_str(), "call" | "apply")
+                    && matches!(recv.inner(), Ty::Fn(_));
                 for (i, arg) in c.arguments.iter().enumerate() {
                     let Some(e) = arg.as_expression() else { continue };
+                    let prev = std::mem::replace(&mut self.this_dropped, drops_this && i == 0);
                     match sg.params.get(i) {
                         // A `_` parameter is the table saying it has nothing
                         // true to write in that position, which is what a
@@ -5315,6 +5335,7 @@ impl<'a> Infer<'a> {
                             }
                         }
                     }
+                    self.this_dropped = prev;
                 }
                 return if make_opt { sg.ret.opt() } else { sg.ret };
             }

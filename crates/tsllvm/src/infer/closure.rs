@@ -436,8 +436,9 @@ impl<'a> Infer<'a> {
                 // them rather than working them out from `params` again.
                 rest: params.rest.is_some(),
                 min_args: crate::infer::decl::type_min_args(params, np),
-                // Set below, once the body is known to name it.
+                // Both set below, once the body is known to name it.
                 reads_arguments: false,
+                captures_arguments: false,
             },
         );
 
@@ -445,14 +446,19 @@ impl<'a> Infer<'a> {
         // body that never names it pays nothing. The test is over the source
         // the body spans, which over-approximates only into a body that has
         // the word in a comment or a string.
-        let reads_arguments = !is_arrow && self.body_names_arguments(&body);
-        // An arrow reads the enclosing function's `arguments`, and that is a
-        // capture the builder has no slot for: `this` rides in one after the
-        // captures because it is a value the lambda records, and `arguments`
-        // is built on entry and belongs to the body that built it. So an arrow
-        // that names it is refused rather than typed, which keeps the checker
-        // and the builder saying the same thing about it.
-        self.binds_arguments.push(reads_arguments);
+        let names = self.body_names_arguments(&body);
+        let reads_arguments = !is_arrow && names;
+        // An arrow has no `arguments` of its own and reads the enclosing
+        // function's, so the value rides in a slot after the receiver exactly
+        // as `this` does. The chain works one level at a time: an arrow inside
+        // an arrow captures from the one around it, which captured from the
+        // `function` that built the array.
+        let captures_arguments =
+            is_arrow && names && self.binds_arguments.last().copied().unwrap_or(false);
+        if let Some(l) = self.lam_mut(node) {
+            l.captures_arguments = captures_arguments;
+        }
+        self.binds_arguments.push(reads_arguments || captures_arguments);
         if let Some(l) = self.lam_mut(node) {
             l.reads_arguments = reads_arguments;
         }

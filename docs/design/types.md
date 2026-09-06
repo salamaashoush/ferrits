@@ -544,21 +544,22 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 11,751 now.
+26,833 sites when this branch began and reads 11,744 now.
 
 **`dual` is what the second count is behind**, and most of that is now built.
-`Function.ts` checked on its own read 55 sites and reads 35. `Function` is
+`Function.ts` checked on its own read 55 sites and reads 23. `Function` is
 every function and `arguments` is the parameters and a count, with
 `IArguments` a type of its own beside it. `call` and `apply` are written out
 at the call. `A & B` over function types is the overload set an interface of
 two call signatures already was, and `Parameters<F>["length"]` is the arity
-`dual` switches on. What is
-left of it is three things and each is its own piece: `this` inside a
-`function` expression, an arrow reading the enclosing `arguments`, and
-`pipeArguments` calling `args[0]`, which is an `unknown` here because
-`IArguments`'s element is `any` to `tsc` and `any` is `unknown` in this
-compiler. The six leaf modules each fell by the same twenty, that being the
-`Function.ts` and `Pipeable.ts` prefix they all import.
+`dual` switches on.
+
+`dual` itself types now, its body reporting nothing. What is left in the file
+is the higher-kinded encoding above it and `pipeArguments` calling `args[0]`,
+which is an `unknown` here because `IArguments`'s element is `any` to `tsc` and
+`any` is `unknown` in this compiler. The six leaf modules each fell by the same
+thirty-two, that being the `Function.ts` and `Pipeable.ts` prefix they all
+import.
 
 The two counts move independently, and the second is where the work of this
 branch landed. A generic arrow bound to a `const` cost one site in the first

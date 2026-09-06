@@ -1616,6 +1616,11 @@ pub struct Lambda {
     /// builds one on entry from its own parameters and the count the closure
     /// ABI carries.
     pub reads_arguments: bool,
+    /// Whether the body names `arguments` and takes the enclosing function's,
+    /// which is what an arrow does: it has none of its own, so the value rides
+    /// in a slot after the receiver exactly as `this` does. `dual`'s
+    /// `(self) => body(self, ...arguments)` is the one that wanted it.
+    pub captures_arguments: bool,
 }
 
 impl Analysis {
@@ -1801,6 +1806,11 @@ struct Slot {
 
 pub struct Infer<'a> {
     graph: &'a Graph<'a>,
+    /// Whether the expression being typed is the receiver `call` or `apply`
+    /// drops, which is the one position a `function` expression's own `this`
+    /// may be written in: a function value here carries no receiver, so
+    /// nothing can observe which value it was.
+    this_dropped: bool,
     /// Whether the body being typed binds `arguments`, one entry per function
     /// body entered. A `function` whose body names it does; an arrow never
     /// does, taking the enclosing one instead, so the entry it pushes is the
@@ -2313,6 +2323,7 @@ fn analyze_once<'a>(
     let n = graph.units.len();
     let mut inf = Infer {
         graph,
+        this_dropped: false,
         binds_arguments: Vec::new(),
         quiet: false,
         runs_elsewhere: false,
