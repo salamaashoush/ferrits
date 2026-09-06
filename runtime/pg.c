@@ -1106,7 +1106,7 @@ static void pg_deliver_notes(TsPgConn *c) {
     }
     if (cb) {
       ts_obj_dup(cb);
-      ((void (*)(void *, TsString *))cb->code)(cb->env, n->payload);
+      ((void (*)(void *, TsString *, int64_t))cb->code)(cb->env, n->payload, 1);
       ts_closure_drop(cb);
     }
     ts_str_drop(n->payload);

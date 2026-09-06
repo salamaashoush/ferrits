@@ -41,6 +41,49 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
     let pads = crate::mir::pad_blocks(body);
     let plain_preds = crate::mir::plain_branch_targets(body);
 
+    // Every closure entry takes the count the caller wrote as its last
+    // parameter, so every call through one has to pass it. `Builder::call_with`
+    // refuses a closure callee outright and `closure_call` is what appends it,
+    // but a `RValue::Call` written out by hand goes through neither: one in
+    // `tsllvm:parallel`'s reducer did, and the argument that landed in the
+    // count's register was the accumulator. The count is a constant at every
+    // call site, so a last argument that is not one is that mistake.
+    for (i, b) in body.blocks.iter().enumerate() {
+        let calls = b
+            .stmts
+            .iter()
+            .filter_map(|s| match &s.kind {
+                crate::mir::StmtKind::Assign(_, rv) | crate::mir::StmtKind::Eval(rv) => Some(rv),
+                _ => None,
+            })
+            .filter_map(|rv| match rv {
+                RValue::Call { func, args } => Some((func, args)),
+                _ => None,
+            })
+            .chain(match &b.term {
+                crate::mir::Term::Call { func, args, .. } => Some((func, args)),
+                _ => None,
+            });
+        for (func, args) in calls {
+            if !matches!(
+                func,
+                Callee::Closure(_) | Callee::Lambda { .. } | Callee::Bound { .. }
+            ) {
+                continue;
+            }
+            match args.last() {
+                Some(crate::mir::Operand::Const(crate::mir::Const::Int(_))) => {}
+                Some(crate::mir::Operand::Copy(crate::mir::Place::Local(l)))
+                    if body.argc == Some(*l) => {}
+                _ => p.push(problem(
+                    body,
+                    &format!("bb{i}"),
+                    "calls a closure without the count the caller wrote; use `closure_call`",
+                )),
+            }
+        }
+    }
+
     for (i, b) in body.blocks.iter().enumerate() {
         let bid = i as BlockId;
         let at = format!("bb{i}");

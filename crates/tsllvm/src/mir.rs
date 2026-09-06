@@ -41,6 +41,16 @@ pub struct Body {
     /// `locals[params[i]]` is the i-th parameter. Parameters are the first
     /// locals declared, so a parameter's index is its position.
     pub params: Vec<LocalId>,
+    /// The local holding the number of arguments the caller actually wrote,
+    /// where the body reads it.
+    ///
+    /// Every closure entry takes that count as its last parameter, a closure
+    /// being reached through a pointer and the call site being the only side
+    /// that knows what it passed. Where the body does not read it the emitter
+    /// still declares it, so that one signature answers for every closure and
+    /// a value may be held at any type it fits; where the body does, this
+    /// names the local it arrives in and it is the last of `params`.
+    pub argc: Option<LocalId>,
     pub blocks: Vec<Block>,
     pub ret: (Ty, Repr),
     /// The body runs as a coroutine, so a return resolves a promise instead of
@@ -127,6 +137,7 @@ impl Body {
             yields: None,
             self_class: None,
             env_shape: None,
+            argc: None,
             coroutine: None,
             is_entry: false,
             is_worker: false,

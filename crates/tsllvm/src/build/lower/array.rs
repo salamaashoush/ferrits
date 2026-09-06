@@ -1061,7 +1061,8 @@ impl<'a> Builder<'a> {
             RValue::Use(t)
         } else {
             let callee = Callee::Closure(cb);
-            self.indirect_call(callee, call_args, cb_ret.clone(), Repr::F64)
+            let n = call_args.len();
+            self.closure_call(callee, call_args, n, cb_ret.clone(), Repr::F64)
         };
 
         match prop {
@@ -1535,9 +1536,10 @@ impl<'a> Builder<'a> {
                 };
                 let ret = f.ret.clone();
                 let rr = self.elem_r(&ret);
-                let call = self.indirect_call(
+                let call = self.closure_call(
                     Callee::Closure(Operand::Copy(Place::Local(m))),
                     vec![value, Operand::Copy(Place::Local(idx))],
+                    2,
                     ret.clone(),
                     rr,
                 );

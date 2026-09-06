@@ -75,9 +75,10 @@ impl<'a> Builder<'a> {
                     let Some(place) = callee.place().cloned() else {
                         return err(self.file, call.span, "this call form is not supported yet in the MIR builder");
                     };
-                    let rv = self.indirect_call(
+                    let rv = self.closure_call(
                         Callee::Closure(Operand::Copy(place)),
                         args,
+                        call.arguments.len(),
                         f.ret.clone(),
                         Repr::F64,
                     );
@@ -141,7 +142,8 @@ impl<'a> Builder<'a> {
             return err(self.file, m.span, "an optional call needs a function");
         };
         let args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
-        let rv = self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
+        let n = call.arguments.len();
+        let rv = self.closure_call(Callee::Closure(held), args, n, f.ret.clone(), Repr::F64);
         Ok(Some((rv, f.ret.clone(), Repr::F64)))
     }
 
@@ -189,7 +191,13 @@ impl<'a> Builder<'a> {
         let mut args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
         self.pad_closure_args(&mut args, &f.params);
         let rv =
-            self.call_with(Callee::Bound { witness: recv, slot }, args, f.ret.clone(), Repr::F64);
+            self.closure_call(
+                Callee::Bound { witness: recv, slot },
+                args,
+                call.arguments.len(),
+                f.ret.clone(),
+                Repr::F64,
+            );
         Ok(Some((rv, f.ret.clone(), Repr::F64)))
     }
 

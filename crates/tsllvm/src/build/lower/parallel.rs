@@ -996,12 +996,13 @@ fn counted_kernel<'a>(
         elem.clone(),
         er,
     );
-    let rv = b.call_with(
+    let rv = b.closure_call(
         Callee::Lambda {
             func: fname.to_string(),
             closure: Operand::Copy(Place::Local(clo)),
         },
         vec![x],
+        1,
         out.clone(),
         or,
     );
@@ -1123,14 +1124,14 @@ fn build_reduce<'a>(
         e.ty(),
         e.repr(),
     );
-    let step = b.into_temp(
-        RValue::Call {
-            func: Callee::Closure(closure),
-            args: vec![Operand::Copy(Place::Local(acc)), part],
-        },
+    let step = b.closure_call(
+        Callee::Closure(closure),
+        vec![Operand::Copy(Place::Local(acc)), part],
+        2,
         e.ty(),
         e.repr(),
     );
+    let step = b.into_temp(step, e.ty(), e.repr());
     b.emit(StmtKind::Assign(Place::Local(acc), RValue::Use(step)));
     let next = b.into_temp(
         RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
@@ -1608,12 +1609,14 @@ fn kernel<'a>(
     // Through `call_with` rather than as an rvalue, which is what gives the
     // call its unwind edge to the pad above.
     let call_lam = |b: &mut Builder<'a>, args: Vec<Operand>, ty: Ty, repr: Repr| -> RValue {
-        b.call_with(
+        let n = args.len();
+        b.closure_call(
             Callee::Lambda {
                 func: fname.to_string(),
                 closure: Operand::Copy(Place::Local(clo)),
             },
             args,
+            n,
             ty,
             repr,
         )
@@ -1716,13 +1719,13 @@ fn thunk<'a>(b: &mut Builder<'a>, name: &str, fname: &str, ret: &Ty) -> R<Body> 
         closure: Operand::Copy(Place::Local(clo)),
     };
     if matches!(ret, Ty::Void | Ty::Never) {
-        b.call_with(callee, Vec::new(), Ty::Void, Repr::Int);
+        b.closure_call(callee, Vec::new(), 0, Ty::Void, Repr::Int);
     } else {
         // Through a one-element `Float64Array`, which is a pointer and a
         // payload and needs no layout the runtime has to be told: what crosses
         // is a `double`, and every answer a body may give is one until a
         // counted value can be held by two threads.
-        let rv = b.call_with(callee, Vec::new(), Ty::Num, Repr::F64);
+        let rv = b.closure_call(callee, Vec::new(), 0, Ty::Num, Repr::F64);
         let v = b.into_temp(rv, Ty::Num, Repr::F64);
         b.emit(StmtKind::Assign(
             Place::Index { base: out, index: Box::new(Operand::Const(Const::Int(0))) },
@@ -1912,9 +1915,10 @@ fn compare_thunk<'a>(
 
     let a = e.read(b, arr, i);
     let c = e.read(b, arr, j);
-    let rv = b.call_with(
+    let rv = b.closure_call(
         Callee::Lambda { func: fname.to_string(), closure: Operand::Copy(Place::Local(clo)) },
         vec![a, c],
+        2,
         Ty::Num,
         Repr::F64,
     );
@@ -1991,7 +1995,7 @@ pub fn scope<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::ParScope], Ty::Void)));
     let (crv, ct, cr) = b.expr_as(body_e, &want, Repr::F64)?;
     let cb = b.materialise(crv, ct, cr);
-    let call = b.indirect_call(Callee::Closure(cb), vec![sc.clone()], Ty::Void, Repr::Int);
+    let call = b.closure_call(Callee::Closure(cb), vec![sc.clone()], 1, Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));
     let close = b.rt_call("ts_par_scope_close", vec![sc], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(close));
@@ -2161,12 +2165,13 @@ fn fold_kernel<'a>(
         // question with an answer.
         (Fold::Sum | Fold::Min | Fold::Max, _) => x,
         (_, Some(fname)) => {
-            let rv = b.call_with(
+            let rv = b.closure_call(
                 Callee::Lambda {
                     func: fname.to_string(),
                     closure: Operand::Copy(Place::Local(clo)),
                 },
                 vec![x],
+                1,
                 Ty::Bool,
                 Repr::Int,
             );
@@ -2448,12 +2453,13 @@ fn scatter_kernel<'a>(
 
     b.start(body);
     let x = e.read(b, src, i);
-    let rv = b.call_with(
+    let rv = b.closure_call(
         Callee::Lambda {
             func: fname.to_string(),
             closure: Operand::Copy(Place::Local(clo)),
         },
         vec![x.clone()],
+        1,
         Ty::Bool,
         Repr::Int,
     );

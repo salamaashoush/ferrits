@@ -526,7 +526,7 @@ TsArray *ts_headers_entries(TsHeaders *h) {
 void ts_headers_for_each(TsHeaders *h, void *closure) {
   TsArray *rows = ts_headers_entries(h);
   TsClosureRef *c = closure;
-  void (*f)(void *, void *, void *) = (void (*)(void *, void *, void *))c->code;
+  void (*f)(void *, void *, void *, int64_t) = (void (*)(void *, void *, void *, int64_t))c->code;
   for (int64_t i = 0; i < rows->len; i++) {
     TsArray *pair;
     memcpy(&pair, rows->data + i * 8, 8);
@@ -536,7 +536,7 @@ void ts_headers_for_each(TsHeaders *h, void *closure) {
     memcpy(&value, pair->data + 8, 8);
     // Node hands the value first and the name second, which reads backwards
     // and is what the standard says.
-    f(c->env, value, name);
+    f(c->env, value, name, 2);
   }
   ts_array_drop(rows);
 }
@@ -2527,8 +2527,8 @@ static void *call_handler(TsHttp *c, TsMessage *req) {
   }
   const TsClosureRef *h = s->handler;
   if (!h) return NULL;
-  void *(*f)(void *, void *) = (void *(*)(void *, void *))h->code;
-  return f(h->env, req);
+  void *(*f)(void *, void *, int64_t) = (void *(*)(void *, void *, int64_t))h->code;
+  return f(h->env, req, 1);
 }
 
 // What a connection holds while it waits for a handler's promise. It keeps the

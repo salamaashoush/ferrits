@@ -774,7 +774,8 @@ pub fn begin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // transaction pinned: every statement in the body reaches the session the
     // `BEGIN` opened, which is what a transaction means.
     let args = if f.params.is_empty() { Vec::new() } else { vec![conn.clone()] };
-    let call = b.indirect_call(Callee::Closure(cb), args, f.ret.clone(), Repr::F64);
+    let n = args.len();
+    let call = b.closure_call(Callee::Closure(cb), args, n, f.ret.clone(), Repr::F64);
     b.emit(StmtKind::Eval(call));
     b.unwind.pop();
     simple(b, &conn, "COMMIT");

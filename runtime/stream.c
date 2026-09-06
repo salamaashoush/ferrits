@@ -131,21 +131,21 @@ struct TsStream {
 // nobody wrote.
 static void call0(void *closure) {
   const TsClosureRef *f = closure;
-  void (*call)(void *) = (void (*)(void *))f->code;
-  call(f->env);
+  void (*call)(void *, int64_t) = (void (*)(void *, int64_t))f->code;
+  call(f->env, 0);
 }
 
 static void call1(void *closure, void *a) {
   const TsClosureRef *f = closure;
-  void (*call)(void *, void *) = (void (*)(void *, void *))f->code;
-  call(f->env, a);
+  void (*call)(void *, void *, int64_t) = (void (*)(void *, void *, int64_t))f->code;
+  call(f->env, a, 1);
 }
 
 static void call2(void *closure, void *a, void *b) {
   const TsClosureRef *f = closure;
-  void (*call)(void *, void *, void *) =
-      (void (*)(void *, void *, void *))f->code;
-  call(f->env, a, b);
+  void (*call)(void *, void *, void *, int64_t) =
+      (void (*)(void *, void *, void *, int64_t))f->code;
+  call(f->env, a, b, 2);
 }
 
 void ts_stream_dup(void *p) {

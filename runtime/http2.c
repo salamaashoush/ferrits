@@ -941,8 +941,8 @@ static void dispatch(TsHttp2 *h, H2Stream *s) {
     s->in_len = 0;
     s->in_cap = 0;
   }
-  void *(*f)(void *, void *) = (void *(*)(void *, void *))fn->code;
-  void *answer = f(fn->env, req);
+  void *(*f)(void *, void *, int64_t) = (void *(*)(void *, void *, int64_t))fn->code;
+  void *answer = f(fn->env, req, 1);
   ts_msg_drop(req);
   if (!answer) {
     submit_status(h, s, 500);

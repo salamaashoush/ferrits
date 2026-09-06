@@ -414,9 +414,11 @@ impl<'a> Builder<'a> {
                 } else {
                     result.clone()
                 };
-                let out = self.indirect_call(
+                let n = args.len();
+                let out = self.closure_call(
                     Callee::Closure(Operand::Copy(Place::Local(cb))),
                     args,
+                    n,
                     ret.clone(),
                     Repr::F64,
                 );
@@ -435,9 +437,10 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Return(if answers { Some(raw) } else { None }));
             }
             Reaction::Finally => {
-                let call = self.indirect_call(
+                let call = self.closure_call(
                     Callee::Closure(Operand::Copy(Place::Local(cb))),
                     Vec::new(),
+                    0,
                     Ty::Void,
                     Repr::Int,
                 );
@@ -451,9 +454,11 @@ impl<'a> Builder<'a> {
                 if !empty {
                     args.push(raw);
                 }
-                let call = self.indirect_call(
+                let n = args.len();
+                let call = self.closure_call(
                     Callee::Closure(Operand::Copy(Place::Local(cb))),
                     args,
+                    n,
                     Ty::Void,
                     Repr::Int,
                 );
@@ -477,9 +482,10 @@ impl<'a> Builder<'a> {
                     } else {
                         result.clone()
                     };
-                    let out = self.indirect_call(
+                    let out = self.closure_call(
                         Callee::Closure(Operand::Copy(Place::Local(cb))),
                         vec![e],
+                        1,
                         ret.clone(),
                         Repr::F64,
                     );
@@ -504,9 +510,11 @@ impl<'a> Builder<'a> {
                     if !empty {
                         args.push(Operand::Const(Const::Undef));
                     }
-                    let call = self.indirect_call(
+                    let n = args.len();
+                    let call = self.closure_call(
                         Callee::Closure(Operand::Copy(Place::Local(cb))),
                         args,
+                        n,
                         Ty::Void,
                         Repr::Int,
                     );
@@ -514,9 +522,10 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Return(None));
                 }
                 _ => {
-                    let call = self.indirect_call(
+                    let call = self.closure_call(
                         Callee::Closure(Operand::Copy(Place::Local(cb))),
                         Vec::new(),
+                        0,
                         Ty::Void,
                         Repr::Int,
                     );
@@ -1344,9 +1353,11 @@ impl<'a> Builder<'a> {
 
                     self.start(body_b);
                     self.unwind.push(catch_b);
-                    let rv = self.indirect_call(
+                    let n = args.len();
+                    let rv = self.closure_call(
                         Callee::Closure(cb),
                         args,
+                        n,
                         ret.clone(),
                         Repr::F64,
                     );

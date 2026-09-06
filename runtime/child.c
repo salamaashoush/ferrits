@@ -463,9 +463,9 @@ static void child_async_run(TsWork *w) {
 // check looks at.
 static void call3(void *closure, void *a, void *b, void *c) {
   const TsClosureRef *f = closure;
-  void (*call)(void *, void *, void *, void *) =
-      (void (*)(void *, void *, void *, void *))f->code;
-  call(f->env, a, b, c);
+  void (*call)(void *, void *, void *, void *, int64_t) =
+      (void (*)(void *, void *, void *, void *, int64_t))f->code;
+  call(f->env, a, b, c, 3);
 }
 
 static void child_async_done(TsWork *w) {

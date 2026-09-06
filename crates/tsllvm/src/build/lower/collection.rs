@@ -85,7 +85,7 @@ impl<'a> Builder<'a> {
             ),
             None => k.clone(),
         };
-        let call = self.indirect_call(Callee::Closure(cb), vec![v, k], Ty::Void, Repr::Int);
+        let call = self.closure_call(Callee::Closure(cb), vec![v, k], 2, Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(call));
         self.emit(StmtKind::Assign(
             Place::Local(idx),
@@ -616,7 +616,8 @@ impl<'a> Builder<'a> {
         self.start(miss);
         let value = if computed {
             let args = key.map(|k| vec![k]).unwrap_or_default();
-            let rv = self.indirect_call(Callee::Closure(made), args, vty.clone(), Repr::F64);
+            let n = args.len();
+            let rv = self.closure_call(Callee::Closure(made), args, n, vty.clone(), Repr::F64);
             self.into_temp(rv, vty.clone(), Repr::F64)
         } else {
             made

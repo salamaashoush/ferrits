@@ -411,7 +411,7 @@ void tsi_sort_f64_by(double *a, double *tmp, int64_t n, TsOrder ord, void *ctx) 
 // specification says: a `NaN` is treated as zero.
 static int closure_order(void *ctx, double a, double b) {
   TsClosureRef *c = ctx;
-  double r = ((double (*)(void *, double, double))c->code)(c->env, a, b);
+  double r = ((double (*)(void *, double, double, int64_t))c->code)(c->env, a, b, 2);
   return r < 0 ? -1 : (r > 0 ? 1 : 0);
 }
 

@@ -129,11 +129,11 @@ the answer.
   declares, and two things node does on its way into the body have no
   representation here. An argument whose tag disagrees with
   the parameter's type stops through `ts_unknown_cast`, node passing it and
-  letting the body coerce. And an argument left off a parameter whose type has
-  no `undefined` in it stops through `ts_fn_missing_arg`, node passing
-  `undefined`. A parameter whose type admits `undefined` takes its absent form
-  and diverges from nothing. Both are the `x as T` rule one level out: reading
-  a string as a double is a wrong load rather than a wrong answer.
+  letting the body coerce. And an argument left off a parameter that has
+  neither a default nor an `undefined` in its type stops through
+  `ts_fn_missing_arg`, node passing `undefined`. Where the parameter has either
+  it diverges from nothing. Both are the `x as T` rule one level out: reading a
+  string as a double is a wrong load rather than a wrong answer.
   `tests/conformance/fn_adapter.ts` is the half that agrees.
 - A `unique symbol` is a reserved string spelling rather than a symbol, so
   reading its name as a value answers that spelling and `typeof` it answers

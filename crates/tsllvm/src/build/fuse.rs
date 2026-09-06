@@ -298,9 +298,10 @@ impl<'a> Builder<'a> {
                         Some(cb) => {
                             let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
                             let at = self.coerce(at, Ty::Num, Repr::Int, Repr::F64);
-                            let rv = self.indirect_call(
+                            let rv = self.closure_call(
                                 Callee::Closure(cb),
                                 vec![arg, at],
+                                2,
                                 o.clone(),
                                 Repr::F64,
                             );
@@ -321,9 +322,10 @@ impl<'a> Builder<'a> {
                         Some(cb) => {
                             let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
                             let at = self.coerce(at, Ty::Num, Repr::Int, Repr::F64);
-                            self.indirect_call(
+                            self.closure_call(
                                 Callee::Closure(cb),
                                 vec![arg, at],
+                                2,
                                 Ty::Bool,
                                 Repr::Int,
                             )
@@ -363,9 +365,10 @@ impl<'a> Builder<'a> {
                     }
                     Some(f) => {
                         let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
-                        self.indirect_call(
+                        self.closure_call(
                             Callee::Closure(f),
                             vec![acc.0, arg],
+                            2,
                             ty.clone(),
                             repr,
                         )
@@ -395,9 +398,10 @@ impl<'a> Builder<'a> {
                     Some(f) => {
                         let idx = self.coerce(at.clone(), Ty::Num, Repr::Int, Repr::F64);
                         let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
-                        self.indirect_call(
+                        self.closure_call(
                             Callee::Closure(f),
                             vec![arg, idx],
+                            2,
                             Ty::Bool,
                             Repr::Int,
                         )
@@ -447,9 +451,10 @@ impl<'a> Builder<'a> {
                     Some(f) => {
                         let cur = self.coerce(cur, Ty::Num, Repr::Int, Repr::F64);
                         let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
-                        self.indirect_call(
+                        self.closure_call(
                             Callee::Closure(f),
                             vec![arg, cur],
+                            2,
                             Ty::Void,
                             Repr::Int,
                         )

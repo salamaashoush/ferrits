@@ -610,11 +610,11 @@ static int cmp_default(const void *x, const void *y) {
 static int cmp_closure(const void *x, const void *y) {
   double r;
   if (sort_kind == K_F64) {
-    double (*f)(void *, double, double) = (double (*)(void *, double, double))sort_cmp.code;
-    r = f(sort_cmp.env, *(const double *)x, *(const double *)y);
+    double (*f)(void *, double, double, int64_t) = (double (*)(void *, double, double, int64_t))sort_cmp.code;
+    r = f(sort_cmp.env, *(const double *)x, *(const double *)y, 2);
   } else {
-    double (*f)(void *, void *, void *) = (double (*)(void *, void *, void *))sort_cmp.code;
-    r = f(sort_cmp.env, *(void *const *)x, *(void *const *)y);
+    double (*f)(void *, void *, void *, int64_t) = (double (*)(void *, void *, void *, int64_t))sort_cmp.code;
+    r = f(sort_cmp.env, *(void *const *)x, *(void *const *)y, 2);
   }
   return r < 0 ? -1 : (r > 0 ? 1 : 0);
 }

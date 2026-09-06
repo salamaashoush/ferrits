@@ -121,24 +121,19 @@ impl FnSig {
     /// `f("a", "b")` was two arguments too many. It is inside `FnTy`'s
     /// comparisons, so the two spellings stay one type and one ABI.
     ///
-    /// `min_args` travels only where the last parameter is a rest, and there
-    /// it is the count of the fixed ones: a rest may take nothing, so
-    /// `tally()` on a `tally(...parts: string[])` is a legal call and its
-    /// value's type has to say so. A rest body reads no argument count, which
-    /// is what `reserve_argc` returns early for, so nothing about the ABI
-    /// rides on it.
-    ///
-    /// Without a rest it does not. A closure's ABI has no argument count in
-    /// it, and a value of this type may be a lambda as easily as this
-    /// function, so what a body with a default reads cannot be decided by the
-    /// type: the two would need the same ABI and only one of them takes a
-    /// count. So a call through a closure passes every parameter, and one
-    /// that leaves a defaulted parameter off is refused rather than handed
-    /// the zero its declaration has no value for. `lambda_defaults` is the
-    /// other half of the same rule.
+    /// `min_args` travels with it too. Every closure entry takes the count the
+    /// caller wrote as its last parameter, so a call through one may leave a
+    /// defaulted parameter off and the body still applies the default:
+    /// `const d = f; d("x")` on an `f(a, b = "D")` was refused for taking too
+    /// few, because there was no count and the zero the call site padded with
+    /// would have been read as a string.
     pub fn as_value(&self) -> crate::ty::FnTy {
-        let min = if self.rest { self.min_args } else { self.params.len() };
-        crate::ty::FnTy::with_rest(self.params.clone(), self.ret.clone(), min, self.rest)
+        crate::ty::FnTy::with_rest(
+            self.params.clone(),
+            self.ret.clone(),
+            self.min_args,
+            self.rest,
+        )
     }
 }
 

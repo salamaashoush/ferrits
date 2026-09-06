@@ -509,24 +509,24 @@ static TsString *call_replacer(TsClosureRef c, int32_t n, TsString **g, double a
   void *e = c.env;
   switch (n) {
     case 0: {
-      TsString *(*f)(void *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, double, TsString *)) c.code;
-      return f(e, g[0], at, s);
+      TsString *(*f)(void *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, double, TsString *, int64_t)) c.code;
+      return f(e, g[0], at, s, 3);
     }
     case 1: {
-      TsString *(*f)(void *, TsString *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, TsString *, double, TsString *)) c.code;
-      return f(e, g[0], g[1], at, s);
+      TsString *(*f)(void *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, double, TsString *, int64_t)) c.code;
+      return f(e, g[0], g[1], at, s, 4);
     }
     case 2: {
-      TsString *(*f)(void *, TsString *, TsString *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, TsString *, TsString *, double, TsString *)) c.code;
-      return f(e, g[0], g[1], g[2], at, s);
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, double, TsString *, int64_t)) c.code;
+      return f(e, g[0], g[1], g[2], at, s, 5);
     }
     case 3: {
-      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *)) c.code;
-      return f(e, g[0], g[1], g[2], g[3], at, s);
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t)) c.code;
+      return f(e, g[0], g[1], g[2], g[3], at, s, 6);
     }
     default: {
-      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *)) c.code;
-      return f(e, g[0], g[1], g[2], g[3], g[4], at, s);
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t)) c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], at, s, 7);
     }
   }
 }

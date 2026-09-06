@@ -1265,8 +1265,8 @@ static void pipe_watch_drop(void *ctx) {
 
 static void call_cb(void *closure, void *a) {
   const TsClosureRef *f = closure;
-  void (*call)(void *, void *) = (void (*)(void *, void *))f->code;
-  call(f->env, a);
+  void (*call)(void *, void *, int64_t) = (void (*)(void *, void *, int64_t))f->code;
+  call(f->env, a, 1);
 }
 
 static void pipe_settled(void *ctx) {

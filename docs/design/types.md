@@ -266,16 +266,17 @@ alone is the same word in the same place. Each of those wrapped a value in the
 first draft, and each cost it the identity `removeEventListener` and
 `unwatchFile` compare: a second closure over the first is not the first.
 
-Two things the adapter cannot do node's way, both loud rather than silent. An
-argument whose tag disagrees with the parameter's type stops the program, on
+One thing the adapter cannot do node's way, and it is loud rather than silent.
+An argument whose tag disagrees with the parameter's type stops the program, on
 the same terms `x as T` on an `unknown` does and through the same
 `ts_unknown_cast`: `tsc` checks neither, and reading a string as a double is a
-wrong load rather than a wrong answer. And a call that leaves off a parameter
-whose type has no `undefined` in it stops through `ts_fn_missing_arg`, node
-handing the body `undefined` and letting it coerce where a body compiled for
-`string` has no representation for one. A parameter whose type does admit
-`undefined` takes its absent form, which is every `b?: T` and every
-`T | undefined`.
+wrong load rather than a wrong answer. A call that leaves a parameter off is
+not that: one whose type admits `undefined` takes its absent form, one with a
+default is filled in by the body, and the count the closure ABI now carries is
+what tells it to ([optimisations.md](optimisations.md)). What is left is a
+parameter that is neither, which `ts_fn_missing_arg` stops, node handing the
+body `undefined` and letting it coerce where a body compiled for `string` has
+no representation for one.
 
 ### `IArguments` is a type of its own
 

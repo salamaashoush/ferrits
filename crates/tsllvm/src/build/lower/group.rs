@@ -124,9 +124,10 @@ impl<'a> Builder<'a> {
         self.unwind.push(pad);
 
         let pty = Ty::Promise(Box::new(results.clone()));
-        let ran = self.indirect_call(
+        let ran = self.closure_call(
             Callee::Closure(Operand::Copy(Place::Local(cb))),
             vec![Operand::Copy(Place::Local(g))],
+            1,
             pty.clone(),
             Repr::F64,
         );

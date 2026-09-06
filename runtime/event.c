@@ -454,7 +454,7 @@ int32_t ts_target_dispatch(TsEventTarget *t, TsEvent *ev) {
     for (int i = 0; i < taken; i++) {
       if (es[i]->off) continue;
       TsClosureRef *c = cbs[i];
-      ((void (*)(void *, void *))c->code)(c->env, ev);
+      ((void (*)(void *, void *, int64_t))c->code)(c->env, ev, 1);
       // `stopImmediatePropagation` stops the walk before the next listener on
       // the same object, which is the whole of what it can stop here.
       if (tsi_event_phase(ev, TSI_EV_STOPPED)) break;

@@ -668,9 +668,9 @@ static void accum_start(const TsSqlAgg *g, TsSqlAccum *acc) {
   if (g->start_fn) {
     const TsClosureRef *c = g->start_fn;
     if (g->acc_num) {
-      acc->bits = num_bits(((double (*)(void *))c->code)(c->env));
+      acc->bits = num_bits(((double (*)(void *, int64_t))c->code)(c->env, 0));
     } else {
-      acc->bits = ptr_bits(((void *(*)(void *))c->code)(c->env));
+      acc->bits = ptr_bits(((void *(*)(void *, int64_t))c->code)(c->env, 0));
     }
     return;
   }
@@ -761,9 +761,9 @@ static void sqlagg_final(sqlite3_context *ctx) {
   if (g->result) {
     const TsClosureRef *c = g->result;
     if (g->acc_num) {
-      answer = ((void *(*)(void *, double))c->code)(c->env, bits_num(acc->bits));
+      answer = ((void *(*)(void *, double, int64_t))c->code)(c->env, bits_num(acc->bits), 1);
     } else {
-      answer = ((void *(*)(void *, void *))c->code)(c->env, bits_ptr(acc->bits));
+      answer = ((void *(*)(void *, void *, int64_t))c->code)(c->env, bits_ptr(acc->bits), 1);
     }
   } else if (g->acc_num) {
     // No `result`, so the accumulator is the answer. A number has to be put
@@ -1049,8 +1049,8 @@ static int authorizer_call(void *ud, int action, const char *a, const char *b,
                            const char *c, const char *d) {
   const TsClosureRef *fn = ud;
   void *pa = auth_str(a), *pb = auth_str(b), *pc = auth_str(c), *pd = auth_str(d);
-  double r = ((double (*)(void *, double, void *, void *, void *, void *))fn->code)(
-      fn->env, (double)action, pa, pb, pc, pd);
+  double r = ((double (*)(void *, double, void *, void *, void *, void *, int64_t))fn->code)(
+      fn->env, (double)action, pa, pb, pc, pd, 5);
   ts_str_drop(pa == tsi_null ? NULL : pa);
   ts_str_drop(pb == tsi_null ? NULL : pb);
   ts_str_drop(pc == tsi_null ? NULL : pc);

@@ -1429,7 +1429,7 @@ impl<'a> Builder<'a> {
                 args.push(self.reject_closure(&p));
             }
             let call =
-                self.indirect_call(Callee::Closure(exec), args, Ty::Void, Repr::Int);
+                self.closure_call(Callee::Closure(exec), args, 2, Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(call));
             return Ok((RValue::Use(p), ty, Repr::F64));
         }

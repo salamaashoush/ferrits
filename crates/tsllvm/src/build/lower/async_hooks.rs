@@ -107,7 +107,8 @@ fn scoped<'a>(
     // A closure's ABI carries every number as a double, so the result comes
     // back in that representation whatever the caller then does with it.
     let repr = Repr::F64;
-    let call = b.indirect_call(Callee::Closure(callee), args, ret.clone(), repr);
+    let n = args.len();
+    let call = b.closure_call(Callee::Closure(callee), args, n, ret.clone(), repr);
     // A body that answers nothing has no value to hold: a local of type `void`
     // is not a thing the emitter can load from.
     let out = if matches!(ret, Ty::Void | Ty::Never) {

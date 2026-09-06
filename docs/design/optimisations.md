@@ -127,6 +127,22 @@ double arriving is integral before the lambda's prologue narrows it on entry.
 A callback the fixpoint cannot see, one named rather than written at the call,
 gets no such proof and demotes the payload.
 
+**It ends with the count the caller wrote**, one `i64` after the parameters and
+the one thing on it that is not a double. A closure is reached through a
+pointer, so the call site is the only side that knows what the program actually
+passed, and two things need to know: a body with a default, which used to read
+the zero the call site padded with and so was refused outright, and
+`arguments`, which is what `dual` in Effect switches on. `Builder::closure_call`
+is the only way to write one and `call_with` refuses a closure callee outright,
+because a call that misses it puts an argument in the count's register:
+`tsllvm:parallel`'s reducer was a hand-written `RValue::Call` that did exactly
+that, so `verify` checks the last argument of every closure call as well. It
+costs one register argument on the indirect path, which is the path that was
+already paying for a pointer it could not see through; a direct call is
+untouched. The runtime's own closure entries take it too, `ts_resolve_ptr` and
+its four siblings being closures whose code is a C function, and the
+sanitizer's function-type check is what says so when one is missed.
+
 ## Bounds-check elimination
 
 Array element access used to be an opaque call into the runtime, which is about

@@ -1255,7 +1255,7 @@ pub fn throws<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (catch_b, join) = (b.fresh(), b.fresh());
     b.body.blocks[catch_b as usize].catches = true;
     b.unwind.push(catch_b);
-    let call = b.indirect_call(Callee::Closure(f), vec![], Ty::Void, Repr::Int);
+    let call = b.closure_call(Callee::Closure(f), vec![], 0, Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));
     b.unwind.pop();
     b.terminate(Term::Goto(join));
@@ -1352,7 +1352,7 @@ pub fn rejects<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (p, pt) = match t.inner() {
         Ty::Fn(f) => {
             let out = f.ret.clone();
-            let rv = b.indirect_call(Callee::Closure(subject), vec![], out.clone(), Repr::F64);
+            let rv = b.closure_call(Callee::Closure(subject), vec![], 0, out.clone(), Repr::F64);
             let o = b.materialise(rv, out.clone(), Repr::F64);
             (o, out)
         }

@@ -49,6 +49,11 @@ impl<'a> Builder<'a> {
 
     /// A call through a closure value, which like a direct call can throw.
     pub(in crate::build) fn indirect_call(&mut self, f: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
+        assert!(
+            !matches!(f, Callee::Closure(_) | Callee::Lambda { .. } | Callee::Bound { .. }),
+            "a call through a closure carries the count the caller passed, so it goes \
+             through `closure_call`; see `Body::argc`"
+        );
         match self.unwind_target() {
             None => RValue::Call { func: f, args },
             Some(unwind) => {
@@ -114,6 +119,59 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn call_with(&mut self, func: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
+        assert!(
+            !matches!(
+                func,
+                Callee::Closure(_) | Callee::Lambda { .. } | Callee::Bound { .. }
+            ),
+            "a call through a closure carries the count the caller passed, so it goes \
+             through `closure_call`; see `Body::argc`"
+        );
+        self.call_raw(func, args, ty, repr)
+    }
+
+    /// A call through a closure, with the number of arguments the *source*
+    /// wrote appended.
+    ///
+    /// Every closure entry takes that count as its last parameter, because a
+    /// closure is reached through a pointer and the call site is the only side
+    /// that knows what it passed: `dual` in Effect returns a
+    /// `function(a, b) { if (arguments.length >= 2) ... }` and its callers
+    /// write one argument or two. The parameters themselves are still all
+    /// passed, padded with the absent form, so the entry's shape does not
+    /// depend on the call.
+    ///
+    /// `argc` is what the program wrote and not `args.len()`: those agree only
+    /// where the call filled every parameter.
+    pub(in crate::build) fn closure_call(
+        &mut self,
+        func: Callee,
+        mut args: Vec<Operand>,
+        argc: usize,
+        ty: Ty,
+        repr: Repr,
+    ) -> RValue {
+        args.push(Operand::Const(Const::Int(argc as i64)));
+        self.call_raw(func, args, ty, repr)
+    }
+
+    /// The same, where the count is a value rather than something the source
+    /// wrote: an adapter hands on the count it was itself called with, so that
+    /// `arguments.length` inside the body is what the caller of the slot
+    /// wrote and not the arity the adapter happens to fill in.
+    pub(in crate::build) fn closure_call_n(
+        &mut self,
+        func: Callee,
+        mut args: Vec<Operand>,
+        argc: Operand,
+        ty: Ty,
+        repr: Repr,
+    ) -> RValue {
+        args.push(argc);
+        self.call_raw(func, args, ty, repr)
+    }
+
+    fn call_raw(&mut self, func: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
         match self.unwind_target() {
             None => RValue::Call { func, args },
             Some(unwind) => {
@@ -1006,8 +1064,9 @@ impl<'a> Builder<'a> {
                     let Ty::Fn(f) = t.inner().clone() else { unreachable!("just matched") };
                     let held = self.materialise(rv, t, r);
                     let args = self.closure_args(c, &f)?;
-                    let rv =
-                        self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
+                    let n = c.arguments.len();
+                    let rv = self
+                        .closure_call(Callee::Closure(held), args, n, f.ret.clone(), Repr::F64);
                     return Ok((rv, f.ret.clone(), Repr::F64));
                 }
                 if matches!(self.body.ty_of(l).inner(), Ty::Fn(_)) {
@@ -1023,7 +1082,8 @@ impl<'a> Builder<'a> {
                         Place::Local(l)
                     };
                     let callee = Callee::Closure(Operand::Copy(place));
-                    let rv = self.indirect_call(callee, args, f.ret.clone(), Repr::F64);
+                    let n = c.arguments.len();
+                    let rv = self.closure_call(callee, args, n, f.ret.clone(), Repr::F64);
                     return Ok((rv, f.ret.clone(), Repr::F64));
                 }
             }
@@ -1055,7 +1115,9 @@ impl<'a> Builder<'a> {
             let (rv, t, r) = self.expr(&c.callee)?;
             let held = self.materialise(rv, t, r);
             let args = self.closure_args(c, &f)?;
-            let rv = self.indirect_call(Callee::Closure(held), args, f.ret.clone(), Repr::F64);
+            let n = c.arguments.len();
+            let rv =
+                self.closure_call(Callee::Closure(held), args, n, f.ret.clone(), Repr::F64);
             return Ok((rv, f.ret.clone(), Repr::F64));
         }
         // A C function, reached the same way and lowered to one `call` with the
@@ -1196,9 +1258,10 @@ impl<'a> Builder<'a> {
             None => Operand::Const(Const::Undef),
         };
         let index = self.coerce(Operand::Copy(Place::Local(i)), Ty::Num, Repr::Int, Repr::F64);
-        let rv = self.indirect_call(
+        let rv = self.closure_call(
             Callee::Closure(callback),
             vec![value, index],
+            2,
             cb_ret.clone(),
             Repr::F64,
         );
@@ -2988,7 +3051,8 @@ impl<'a> Builder<'a> {
                         );
                         self.emit(StmtKind::Eval(arm));
                         let pty = Ty::Promise(Box::new(e));
-                        let call = self.indirect_call(Callee::Closure(f), Vec::new(), pty.clone(), Repr::F64);
+                        let call =
+                            self.closure_call(Callee::Closure(f), Vec::new(), 0, pty.clone(), Repr::F64);
                         let p = self.materialise(call, pty, Repr::F64);
                         let rv = self.rt_call("ts_group_add", vec![recv, p], Ty::Void, Repr::Int);
                         return Ok((rv, Ty::Void, Repr::Int));
@@ -3132,7 +3196,7 @@ impl<'a> Builder<'a> {
                 let mut args = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
                 self.pad_closure_args(&mut args, &sig.params);
                 let func = Callee::Bound { witness: recv, slot };
-                let rv = self.call_with(func, args, ty.clone(), repr);
+                let rv = self.closure_call(func, args, c.arguments.len(), ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
             _ => {}
@@ -3223,7 +3287,8 @@ impl<'a> Builder<'a> {
         // of a rest where the packed array was wanted, so `p.f("x", "y")` on
         // a `(...args: string[]) => number` answered 1.
         let args = self.closure_args(c, &sig)?;
-        Ok(Some(self.indirect_call(Callee::Closure(held), args, ty.clone(), repr)))
+        let n = c.arguments.len();
+        Ok(Some(self.closure_call(Callee::Closure(held), args, n, ty.clone(), repr)))
     }
 
     /// A call whose result the escape analysis put in this frame.

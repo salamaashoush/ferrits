@@ -956,14 +956,17 @@ impl<'a> Emitter<'a> {
         let params: Vec<String> = if b.is_entry {
             vec!["i32 %argc".into(), "ptr %argvp".into()]
         } else if b.env_shape.is_some() {
-            b.params
+            let mut ps: Vec<String> = b
+                .params
                 .iter()
                 .map(|&p| {
                     let d = &b.locals[p as usize];
                     // The closure ABI is uniform: environment first, then every
-                    // number as a double.
+                    // number as a double, then the count the caller wrote.
                     let ll = if p == 0 {
                         "ptr"
+                    } else if b.argc == Some(p) {
+                        "i64"
                     } else if d.ty.is_num() {
                         "double"
                     } else {
@@ -971,7 +974,15 @@ impl<'a> Emitter<'a> {
                     };
                     format!("{ll} %arg{p}")
                 })
-                .collect()
+                .collect();
+            // Declared whether or not the body reads it, so that one signature
+            // answers for every closure: a call site hands over the count it
+            // wrote, and a body that has no `arguments` and no default simply
+            // does not look.
+            if b.argc.is_none() {
+                ps.push("i64 %arg.count".into());
+            }
+            ps
         } else {
             b.params
                 .iter()
@@ -1008,6 +1019,11 @@ impl<'a> Emitter<'a> {
             let given = if b.env_shape.is_some() {
                 if p == 0 {
                     "ptr"
+                } else if b.argc == Some(p) {
+                    // The count is an `i64` on both sides. Treating it as the
+                    // number it is typed as would narrow a double that was
+                    // never one.
+                    held
                 } else if d.ty.is_num() {
                     "double"
                 } else {
@@ -1520,6 +1536,9 @@ impl<'a> Emitter<'a> {
                 let outer = if p.is_num() { "double" } else { p.ll() };
                 parts.push(format!("{outer} %p{i}"));
             }
+            // The count the caller wrote, passed straight on: the field holds
+            // a closure and a closure entry takes one.
+            parts.push("i64 %argcount".to_string());
             if ret_outer == "void" {
                 self.line(format!("call void {code}({})", parts.join(", ")));
                 self.line("ret void");
@@ -1565,23 +1584,15 @@ impl<'a> Emitter<'a> {
                 let v = self.coerce(&format!("%p{i}"), outer, want);
                 parts.push(format!("{want} {v}"));
             }
-            // A member with a default or an optional parameter takes the
-            // count that arrived as an argument of its own, and a witness slot
-            // is a function pointer with no count in it. The entry is handed
-            // every parameter the interface declares, so one the caller left
-            // off is the `undefined` the call site padded with and the count
-            // is the index of the first of those. A constant would say every
-            // parameter arrived, and the member's defaults would never run.
-            if let Some(ms) = msig.as_ref().filter(|ms| !ms.rest && ms.params.len() > ms.min_args) {
-                let total = sig.params.len();
-                let mut count = format!("{total}");
-                for i in (ms.min_args..total).rev() {
-                    let Some(absent) = self.absent_arg(&sig.params[i], i) else { continue };
-                    let t = self.t();
-                    self.line(format!("{t} = select i1 {absent}, i64 {i}, i64 {count}"));
-                    count = t;
-                }
-                parts.push(format!("i64 {count}"));
+            // A member with a default or an optional parameter takes the count
+            // that arrived as an argument of its own, and the witness slot now
+            // takes one too, so it is handed straight on. It used to be worked
+            // out from which trailing arguments looked absent, because there
+            // was no count to pass; a `0` a caller wrote and a `0` the call
+            // site padded with are the same word, so that reading could not
+            // tell them apart.
+            if msig.as_ref().is_some_and(|ms| !ms.rest && ms.params.len() > ms.min_args) {
+                parts.push("i64 %argcount".to_string());
             }
             let call_ret = match &msig {
                 Some(ms) => ms.ret.ll_repr(ms.ret_repr),
@@ -1686,16 +1697,16 @@ impl<'a> Emitter<'a> {
                 args.push(format!("{outer} %p{i}"));
             }
         }
-        // A body with a default or an optional parameter takes the count that
-        // arrived as an argument of its own, and a closure's ABI has no count
-        // in it. The thunk is handed every parameter, so it says so; without
-        // the line the callee read whatever followed the arguments on the
-        // stack and answered as though the trailing ones had been left off.
-        // `const f = h; f(1, "q")` on an `h` whose second parameter is
-        // optional answered `1-`, which is a wrong answer rather than a
-        // refusal. `pad_and_count` is the same line at a direct call.
+        // The count the caller wrote, which arrives here as the closure ABI's
+        // last parameter and is handed straight on to a body that takes one.
+        // It used to be the declared arity written out as a constant, so a
+        // call through a closure filled every default in and none of them
+        // applied: `const d = f; d("x")` on an `f(a, b = "D")` read the null
+        // the call site padded with as a string. `pad_and_count` is the same
+        // line at a direct call.
+        decls.push("i64 %argcount".to_string());
         if !sig.rest && sig.params.len() > sig.min_args {
-            args.push(format!("i64 {}", sig.params.len()));
+            args.push("i64 %argcount".to_string());
         }
         let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll_ret() };
         let mut b = String::new();
@@ -6495,11 +6506,19 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{f} = load ptr, ptr {ep}"));
                 let ret_ll = want.as_ref().map(|(t, r)| t.ll_repr(*r)).unwrap_or("void");
                 let mut parts = vec![format!("ptr {data}")];
-                for a in args {
+                let last = args.len().saturating_sub(1);
+                for (i, a) in args.iter().enumerate() {
                     let (v, ll) = self.operand(b, a);
                     // A bound method's table entry takes every number as a
-                    // double, which is the convention a closure already has.
-                    let want_ll = if ll == "i64" { "double" } else { &ll };
+                    // double, which is the convention a closure already has,
+                    // and the count the caller wrote last as an `i64`.
+                    let want_ll = if i == last {
+                        "i64"
+                    } else if ll == "i64" {
+                        "double"
+                    } else {
+                        &ll
+                    };
                     let v = self.coerce(&v, &ll, want_ll);
                     parts.push(format!("{want_ll} {v}"));
                 }
@@ -6575,11 +6594,22 @@ impl<'a> Emitter<'a> {
                 let env = self.t();
                 self.line(format!("{env} = load ptr, ptr {pe}"));
                 let mut parts = vec![format!("ptr {env}")];
-                for a in args {
+                let last = args.len().saturating_sub(1);
+                for (i, a) in args.iter().enumerate() {
                     let (v, ll) = self.operand(b, a);
                     // A closure's ABI passes every number as a double, so a
                     // caller holding one as an integer widens at the boundary.
-                    let want = if ll == "i64" { "double" } else { &ll };
+                    // Except the last, which is the count the caller wrote and
+                    // is an `i64` on both sides: widening it handed the entry
+                    // a double where it declared an integer, and every default
+                    // behind a closure read a count it never saw.
+                    let want = if i == last {
+                        "i64"
+                    } else if ll == "i64" {
+                        "double"
+                    } else {
+                        &ll
+                    };
                     let v = self.coerce(&v, &ll, want);
                     parts.push(format!("{want} {v}"));
                 }
@@ -7079,6 +7109,9 @@ fn thunk_params(params: &[Ty]) -> String {
         let outer = if p.is_num() { "double" } else { p.ll() };
         decls.push(format!("{outer} %p{i}"));
     }
+    // The count the caller wrote, which every closure entry takes last. A
+    // witness slot is one, so it declares one whether or not it reads it.
+    decls.push("i64 %argcount".to_string());
     decls.join(", ")
 }
 

@@ -2407,7 +2407,7 @@ static int ws_server_takes(TsWsServer *s, const char *target, size_t len,
   if (!s->verify) return 1;
   TsClosureRef *c = s->verify;
   ts_msg_dup(req);
-  bool ok = ((bool (*)(void *, void *))c->code)(c->env, req);
+  bool ok = ((bool (*)(void *, void *, int64_t))c->code)(c->env, req, 1);
   ts_msg_drop(req);
   return ok;
 }
@@ -2459,8 +2459,8 @@ static void ws_server_protocol(void *owner, TsArray *offered, TsMessage *req,
   TsClosureRef *c = s->protocols;
   ts_array_dup(offered);
   ts_msg_dup(req);
-  TsString *chosen = ((TsString * (*)(void *, void *, void *)) c->code)(
-      c->env, offered, req);
+  TsString *chosen = ((TsString * (*)(void *, void *, void *, int64_t)) c->code)(
+      c->env, offered, req, 2);
   ts_msg_drop(req);
   ts_array_drop(offered);
   if (!chosen) return;

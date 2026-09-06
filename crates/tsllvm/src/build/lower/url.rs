@@ -52,9 +52,10 @@ pub fn for_each<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 Ty::Str,
                 Repr::F64,
             );
-            let call = b.indirect_call(
+            let call = b.closure_call(
                 Callee::Closure(cb),
                 vec![vv, kv],
+                2,
                 Ty::Void,
                 Repr::F64,
             );

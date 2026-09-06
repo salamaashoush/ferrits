@@ -1680,8 +1680,8 @@ static int fire_one_timer(void) {
     t->native(t->nctx);
   } else if (t->cb) {
     TsClosureRef *c = t->cb;
-    void (*f)(void *) = (void (*)(void *))c->code;
-    f(c->env);
+    void (*f)(void *, int64_t) = (void (*)(void *, int64_t))c->code;
+    f(c->env, 0);
   }
   lp->als_cur = was_ctx;
   // A repeating timer is armed again from here rather than on a fixed grid,
@@ -2398,12 +2398,19 @@ TsPromise *ts_promise_all(TsArray *ps) {
 }
 
 // Closures handed to a promise executor: the environment is the promise.
-void ts_resolve_f64(void *env, double v) {
+//
+// Each is a closure *entry* rather than an ordinary helper, so each takes the
+// count the caller wrote as its last parameter the way a compiled body does.
+// None of them looks at it: what a `resolve` does with one argument and with
+// none is the same thing, and the promise already knows which.
+void ts_resolve_f64(void *env, double v, int64_t argc) {
+  (void)argc;
   uint64_t bits;
   memcpy(&bits, &v, 8);
   ts_promise_resolve((TsPromise *)env, bits);
 }
-void ts_resolve_ptr(void *env, void *v) {
+void ts_resolve_ptr(void *env, void *v, int64_t argc) {
+  (void)argc;
   uint64_t bits;
   memcpy(&bits, &v, 8);
   TsPromise *p = env;
@@ -2415,10 +2422,14 @@ void ts_resolve_ptr(void *env, void *v) {
 // a `true` stored as the bits of `1.0` came back as whatever the low bit of
 // `0x3FF0000000000000` is, which is zero: every `new Promise<boolean>` settled
 // `false` whichever way it was resolved.
-void ts_resolve_bool(void *env, int32_t v) {
+void ts_resolve_bool(void *env, int32_t v, int64_t argc) {
+  (void)argc;
   ts_promise_resolve((TsPromise *)env, v ? 1u : 0u);
 }
-void ts_resolve_void(void *env) { ts_promise_resolve((TsPromise *)env, 0); }
+void ts_resolve_void(void *env, int64_t argc) {
+  (void)argc;
+  ts_promise_resolve((TsPromise *)env, 0);
+}
 
 // `new Promise((resolve, reject) => ...)`'s second argument, and the `reject`
 // half of `Promise.withResolvers`. Its environment is the promise, exactly as
@@ -2427,7 +2438,8 @@ void ts_resolve_void(void *env) { ts_promise_resolve((TsPromise *)env, 0); }
 // The value is always an `Error`, because that is how the executor's parameter
 // is typed, so the counting operations for it are the ones the compiler hands
 // over at startup rather than something this has to be told per call.
-void ts_reject_error(void *env, void *err) {
+void ts_reject_error(void *env, void *err, int64_t argc) {
+  (void)argc;
   TsPromise *p = env;
   if (p->state) return;
   if (tsi_error_ops && err) tsi_error_ops->dup(err);
@@ -2591,8 +2603,8 @@ static int run_one_immediate(TsLoop *lp) {
       TsAlsFrame *was = lp->als_cur;
       lp->als_cur = i->ctx;
       TsClosureRef *c = cb;
-      void (*f)(void *) = (void (*)(void *))c->code;
-      f(c->env);
+      void (*f)(void *, int64_t) = (void (*)(void *, int64_t))c->code;
+      f(c->env, 0);
       lp->als_cur = was;
       ts_closure_drop(cb);
       // The queue's own reference, which the program may or may not still
@@ -2711,7 +2723,7 @@ void ts_timeout_refresh(void *p) {
 // `finish_task` releasing the frame is what releases the captures.
 static void closure_task(void *frame) {
   TsClosureRef *c = frame;
-  ((void (*)(void *))c->code)(c->env);
+  ((void (*)(void *, int64_t))c->code)(c->env, 0);
 }
 
 static TsTask *callback_task(void *closure) {

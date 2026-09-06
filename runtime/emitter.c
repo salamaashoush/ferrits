@@ -128,27 +128,27 @@ static void call_one(void *cb, void *const *args, int32_t n) {
   TsClosureRef *c = cb;
   switch (n) {
     case 0: {
-      void (*f)(void *) = (void (*)(void *))c->code;
-      f(c->env);
+      void (*f)(void *, int64_t) = (void (*)(void *, int64_t))c->code;
+      f(c->env, 0);
       break;
     }
     case 1: {
-      void (*f)(void *, void *) = (void (*)(void *, void *))c->code;
-      f(c->env, args[0]);
+      void (*f)(void *, void *, int64_t) = (void (*)(void *, void *, int64_t))c->code;
+      f(c->env, args[0], 1);
       break;
     }
     case 2: {
-      void (*f)(void *, void *, void *) =
-          (void (*)(void *, void *, void *))c->code;
-      f(c->env, args[0], args[1]);
+      void (*f)(void *, void *, void *, int64_t) =
+          (void (*)(void *, void *, void *, int64_t))c->code;
+      f(c->env, args[0], args[1], 2);
       break;
     }
     // `EventSource`'s `message`, which is the widest event there is: the
     // data, the name the server chose for it, and the id it carried.
     case 3: {
-      void (*f)(void *, void *, void *, void *) =
-          (void (*)(void *, void *, void *, void *))c->code;
-      f(c->env, args[0], args[1], args[2]);
+      void (*f)(void *, void *, void *, void *, int64_t) =
+          (void (*)(void *, void *, void *, void *, int64_t))c->code;
+      f(c->env, args[0], args[1], args[2], 3);
       break;
     }
     // An event with more than three is not one anything declares. Guessing an
@@ -216,7 +216,7 @@ static void call_one(void *cb, void *const *args, int32_t n) {
           event = event_of(ctx);                                               \
           if (event_phase) event_phase(event, 1);                              \
         }                                                                      \
-        ((void (*)(void *, void *))c->code)(c->env, event);                     \
+        ((void (*)(void *, void *, int64_t))c->code)(c->env, event, 1);                     \
         /* `stopImmediatePropagation`, which stops the plain listeners too:  */ \
         /* they are the same object's, and the standard stops all of them.   */ \
         if (event_phase && event_phase(event, -1)) break;                      \
@@ -242,18 +242,18 @@ TSI_EMIT_SHAPE(tsi_emit_at,
 // `postMessage(true)` is what wanted it, and `ws`'s `message(Bytes, Bool)` is
 // the only other shape here that passes one.
 TSI_EMIT_SHAPE(tsi_emit_bool_at, (TsListener **head, bool v, TS_EMIT_HOOKS),
-               ((void (*)(void *, bool))c->code)(c->env, v))
+               ((void (*)(void *, bool, int64_t))c->code)(c->env, v, 1))
 
 TSI_EMIT_SHAPE(tsi_emit_data_at,
                (TsListener **head, void *bytes, bool binary, TS_EMIT_HOOKS),
-               ((void (*)(void *, void *, bool))c->code)(c->env, bytes, binary))
+               ((void (*)(void *, void *, bool, int64_t))c->code)(c->env, bytes, binary, 2))
 
 TSI_EMIT_SHAPE(tsi_emit_close_at,
                (TsListener **head, double code, void *reason, TS_EMIT_HOOKS),
-               ((void (*)(void *, double, void *))c->code)(c->env, code, reason))
+               ((void (*)(void *, double, void *, int64_t))c->code)(c->env, code, reason, 2))
 
 TSI_EMIT_SHAPE(tsi_emit_num_at, (TsListener **head, double v, TS_EMIT_HOOKS),
-               ((void (*)(void *, double))c->code)(c->env, v))
+               ((void (*)(void *, double, int64_t))c->code)(c->env, v, 1))
 
 // The plain spellings, for a surface with no standard listeners to build an
 // event for. One walk under all of them, so a rule cannot hold in one and not

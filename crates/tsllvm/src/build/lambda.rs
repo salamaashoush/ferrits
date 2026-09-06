@@ -998,6 +998,12 @@ impl<'a> Builder<'a> {
             self.body.params.push(l);
             taken.push(l);
         }
+        // The count the caller wrote, which this hands on unchanged: what the
+        // body behind the slot sees is what the program wrote at the call and
+        // not the arity this adapter fills in.
+        let count = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+        self.body.params.push(count);
+        self.body.argc = Some(count);
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
@@ -1032,9 +1038,9 @@ impl<'a> Builder<'a> {
                 // The slot passes fewer arguments than the body takes and has
                 // no rest to make up the difference, which the checker's
                 // `min_args <= params.len()` rule lets through only where the
-                // parameter is optional.
+                // parameter is optional or has a default of its own.
                 let zero = zero_of(want, Repr::F64);
-                if !want.nullish().is_some_and(|n| n.undef) {
+                if !(want.nullish().is_some_and(|n| n.undef) || i >= src.min_args) {
                     let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(refuse));
                 }
@@ -1057,11 +1063,13 @@ impl<'a> Builder<'a> {
             let join = self.fresh();
             self.terminate(Term::If { cond: have, then: short, else_: present });
             // Nothing was passed. A parameter whose type admits `undefined`
-            // takes its absent form; one that does not has no representation
-            // for what JavaScript would hand it, so the call stops naming
-            // that rather than reading a null pointer as a string.
+            // takes its absent form, and one with a default is left at the
+            // zero the body writes over, the count above telling it to. One
+            // that is neither has no representation for what JavaScript would
+            // hand it, so the call stops naming that rather than reading a
+            // null pointer as a string.
             self.start(short);
-            if !want.nullish().is_some_and(|n| n.undef) {
+            if !(want.nullish().is_some_and(|n| n.undef) || i >= src.min_args) {
                 let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(refuse));
             }
@@ -1108,13 +1116,14 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        // No count goes on the end, for the reason `FnSig::as_value` gives:
-        // a closure's ABI has none, so a body reached through one applies its
-        // defaults by testing the value rather than by reading an argument.
+        // The count the destination was called with, passed on unchanged:
+        // what the source's `arguments` reports is what the caller of the
+        // slot wrote, not the arity this adapter happens to fill in.
         let ret = src.ret.clone();
-        let rv = self.call_with(
+        let rv = self.closure_call_n(
             Callee::Closure(callee),
             given,
+            Operand::Copy(Place::Local(count)),
             ret.clone(),
             Repr::F64,
         );

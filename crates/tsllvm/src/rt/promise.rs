@@ -139,13 +139,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // of them.
     rt("ts_queue_microtask", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_next_tick", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_resolve_f64", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_resolve_f64", "void", &["ptr", "double", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A `boolean` travels as itself. Through `ts_resolve_f64` its bits were
     // read as a double's and came back zero every time.
-    rt("ts_resolve_bool", "void", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_resolve_ptr", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_reject_error", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_resolve_void", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_resolve_bool", "void", &["ptr", "i32", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_resolve_ptr", "void", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_reject_error", "void", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_resolve_void", "void", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `AsyncLocalStorage` and `AsyncResource`, which are the async context.
     // `enter` and `leave` are a pair the compiler emits twice, once on each
     // edge out of the body, so a store is put back whether the body returned
