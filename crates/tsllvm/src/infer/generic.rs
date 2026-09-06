@@ -13,8 +13,8 @@ use crate::infer::decl::{type_params_of, Flat};
 impl<'a> Infer<'a> {
     pub(super) fn generic_alias(&mut self, callee: &'a Expression<'a>) -> Option<(GenericFn<'a>, Option<Ty>)> {
         let symbol = self.value_symbol(callee)?;
-        let (file, initializer) = self.const_initializers.get(&symbol).copied()?;
-        let public = self.annotated_consts.contains(&symbol).then(|| self.var_ty_of(symbol).cloned()).flatten();
+        let ConstInitializer { file, expression: initializer, annotation } = self.const_initializers.get(&symbol).copied()?;
+        let public = annotation.and_then(|_| self.var_ty_of(symbol).cloned());
         if public.as_ref().is_some_and(|ty| !matches!(ty, Ty::Fn(_))) { return None; }
         let saved_file = self.file;
         self.file = file;
@@ -45,8 +45,8 @@ impl<'a> Infer<'a> {
         if let Some(direct) = direct { return Some((direct, None)); }
         let symbol = self.value_symbol(expression)?;
         if !seen.insert(symbol) { return None; }
-        let (file, initializer) = self.const_initializers.get(&symbol).copied()?;
-        let public = self.annotated_consts.contains(&symbol).then(|| self.var_ty_of(symbol).cloned()).flatten();
+        let ConstInitializer { file, expression: initializer, annotation } = self.const_initializers.get(&symbol).copied()?;
+        let public = annotation.and_then(|_| self.var_ty_of(symbol).cloned());
         if public.as_ref().is_some_and(|ty| !matches!(ty, Ty::Fn(_))) { return None; }
         let saved_file = self.file;
         self.file = file;

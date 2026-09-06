@@ -7572,8 +7572,9 @@ impl<'a> Infer<'a> {
                 // capturing one.
                 self.a.is_global.insert(sym);
                 if v.kind == VariableDeclarationKind::Const && let Some(init) = &d.init {
-                    self.const_initializers.insert(sym, (self.file, init));
-                    if d.type_annotation.is_some() { self.annotated_consts.insert(sym); }
+                    self.const_initializers.insert(sym, ConstInitializer {
+                        file: self.file, expression: init, annotation: d.type_annotation.as_deref(),
+                    });
                 }
                 // The string it was written with, kept whatever the value's
                 // type widens to. A computed key is read rather than typed,

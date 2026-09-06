@@ -1780,6 +1780,13 @@ impl Analysis {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ConstInitializer<'a> {
+    file: FileId,
+    expression: &'a Expression<'a>,
+    annotation: Option<&'a TSTypeAnnotation<'a>>,
+}
+
 type InstantiationKey = (FileId, String, Vec<Ty>);
 
 #[derive(Clone, Copy)]
@@ -2090,8 +2097,7 @@ pub struct Infer<'a> {
     flattened: HashSet<String>,
     class_sources: HashMap<String, (FileId, u32, &'a Class<'a>)>,
     pending_bases: Vec<String>,
-    const_initializers: HashMap<SymbolId, (FileId, &'a Expression<'a>)>,
-    annotated_consts: HashSet<SymbolId>,
+    const_initializers: HashMap<SymbolId, ConstInitializer<'a>>,
     resolving_constructors: HashSet<SymbolId>,
     /// The last instantiation scope handed out. Zero is the program's own, so
     /// the first body that needs one of its own gets one.
@@ -2483,7 +2489,6 @@ fn analyze_once<'a>(
         class_sources: HashMap::default(),
         pending_bases: Vec::new(),
         const_initializers: HashMap::default(),
-        annotated_consts: HashSet::default(),
         resolving_constructors: HashSet::default(),
         scope_n: 0,
         class_depth: 0,

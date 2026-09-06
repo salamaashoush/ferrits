@@ -96,25 +96,45 @@ impl<'a> Infer<'a> {
             return self.constructor_class(expression);
         };
         if let Some(class) = self.a.constructor_values.get(&symbol) { return Some(class.clone()); }
-        let Some((file, initializer)) = self.const_initializers.get(&symbol).copied() else {
+        if !self.const_initializers.contains_key(&symbol) {
             return self.constructor_class(expression);
-        };
+        }
+        self.with_const_initializer(symbol, |me, initializer| {
+            let previous = me.resolve_constructor_class(initializer.expression);
+            me.type_const_initializer(symbol, initializer);
+            let class = previous.or_else(|| me.constructor_class(initializer.expression));
+            if let Some(class) = &class { me.a.constructor_values.insert(symbol, class.clone()); }
+            class
+        })
+    }
+
+    /// Resolve a module initializer in its own lexical and type scope. Both
+    /// constructor values and factory closures use the same recursion guard.
+    fn with_const_initializer<T>(
+        &mut self, symbol: SymbolId,
+        resolve: impl FnOnce(&mut Self, ConstInitializer<'a>) -> Option<T>,
+    ) -> Option<T> {
+        let initializer = self.const_initializers.get(&symbol).copied()?;
         if !self.resolving_constructors.insert(symbol) { return None; }
-        let saved_file = self.file;
-        let saved_scope = self.scope;
+        let saved_file = std::mem::replace(&mut self.file, initializer.file);
+        let saved_scope = std::mem::replace(&mut self.scope, 0);
         let saved_types = std::mem::take(&mut self.type_params);
-        self.file = file;
-        self.scope = 0;
-        let previous = self.resolve_constructor_class(initializer);
-        let ty = self.tc_expr(initializer, None);
-        let class = previous.or_else(|| self.constructor_class(initializer));
-        if self.var_ty_of(symbol).is_none() { self.set_var_ty(symbol, ty); }
-        if let Some(class) = &class { self.a.constructor_values.insert(symbol, class.clone()); }
+        let result = resolve(self, initializer);
         self.file = saved_file;
         self.scope = saved_scope;
         self.type_params = saved_types;
         self.resolving_constructors.remove(&symbol);
-        class
+        result
+    }
+
+    fn type_const_initializer(&mut self, symbol: SymbolId, initializer: ConstInitializer<'a>) {
+        // An annotation deferred while interfaces were incomplete must be
+        // resolved before the factory is used, rather than replaced by an
+        // erased initializer type such as `any`.
+        let hint = initializer.annotation.map(|annotation| self.resolve(&annotation.type_annotation))
+            .or_else(|| self.var_ty_of(symbol).cloned());
+        let actual = self.tc_expr(initializer.expression, hint.as_ref());
+        self.set_var_ty(symbol, hint.unwrap_or(actual));
     }
 
     /// Follow an immutable factory to its checked body. A constructor return
@@ -132,20 +152,10 @@ impl<'a> Infer<'a> {
             _ => {}
         }
         let symbol = self.value_symbol(expression)?;
-        let (file, initializer) = self.const_initializers.get(&symbol).copied()?;
-        if !self.resolving_constructors.insert(symbol) { return None; }
-        let saved_file = std::mem::replace(&mut self.file, file);
-        let saved_scope = std::mem::replace(&mut self.scope, 0);
-        let saved_types = std::mem::take(&mut self.type_params);
-        let hint = self.var_ty_of(symbol).cloned();
-        let ty = self.tc_expr(initializer, hint.as_ref());
-        if hint.is_none() { self.set_var_ty(symbol, ty); }
-        let class = self.resolve_factory_class(initializer);
-        self.file = saved_file;
-        self.scope = saved_scope;
-        self.type_params = saved_types;
-        self.resolving_constructors.remove(&symbol);
-        class
+        self.with_const_initializer(symbol, |me, initializer| {
+            me.type_const_initializer(symbol, initializer);
+            me.resolve_factory_class(initializer.expression)
+        })
     }
 
     pub(super) fn constructor_class(&self, expression: &Expression<'a>) -> Option<String> {

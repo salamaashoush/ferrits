@@ -4130,8 +4130,8 @@ impl<'a> Infer<'a> {
             if let Some(symbol) = self.value_symbol(&c.callee) { self.a.captured.insert(symbol); }
             if self.cur_fn.is_none()
                 && let Some(symbol) = self.value_symbol(&c.callee)
-                && let Some((file, initializer)) = self.const_initializers.get(&symbol)
-                && *file == self.file && c.span.start < initializer.span().start
+                && let Some(initializer) = self.const_initializers.get(&symbol)
+                && initializer.file == self.file && c.span.start < initializer.expression.span().start
             {
                 self.err(c.span, "this binding is used before its declaration");
             }
