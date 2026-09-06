@@ -544,7 +544,21 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 12,159 now.
+26,833 sites when this branch began and reads 11,751 now.
+
+**`dual` is what the second count is behind**, and most of that is now built.
+`Function.ts` checked on its own read 55 sites and reads 35. `Function` is
+every function and `arguments` is the parameters and a count, with
+`IArguments` a type of its own beside it. `call` and `apply` are written out
+at the call. `A & B` over function types is the overload set an interface of
+two call signatures already was, and `Parameters<F>["length"]` is the arity
+`dual` switches on. What is
+left of it is three things and each is its own piece: `this` inside a
+`function` expression, an arrow reading the enclosing `arguments`, and
+`pipeArguments` calling `args[0]`, which is an `unknown` here because
+`IArguments`'s element is `any` to `tsc` and `any` is `unknown` in this
+compiler. The six leaf modules each fell by the same twenty, that being the
+`Function.ts` and `Pipeable.ts` prefix they all import.
 
 The two counts move independently, and the second is where the work of this
 branch landed. A generic arrow bound to a `const` cost one site in the first
@@ -568,11 +582,11 @@ What was refused by decision was 106 of 261, and 95 of those are now answered:
 `typeof Symbol.for(...)` reach and which has no representation at all. That is the reading this measurement was
 for. A program builds where the reachable set has no errors at all, so the
 three refusals above are between this compiler and Effect as much as anything
-unbuilt is, and two of them are in the implementation of `pipe`:
+unbuilt is. `pipe`'s own implementation was two of them,
 `export function pipe(a: unknown, ...args: Array<any>)` and `ab: Function`
-beside it. Whether that is worth reversing is a question about what `any` is
-refused for, which the paragraph above says is a judgement about diagnostics
-rather than about soundness, and the answer is not in this file yet.
+beside it, and both are answered now; what `any` still costs there is that
+`pipeArguments` calls an `args[0]` `tsc` types as `any`, which is a refusal
+this compiler makes rather than a wrong answer it gives.
 
 Four roots held most of what was left, and two of them are closed. Twenty-one
 were a `unique symbol` as a key, which is the reserved spelling above, and
