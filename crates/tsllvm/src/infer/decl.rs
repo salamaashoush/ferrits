@@ -4997,6 +4997,15 @@ impl<'a> Infer<'a> {
                     // A construct already refused answers itself, so `keyof`
                     // of one is not a second thing to say about it.
                     Ty::Error => Ty::Error,
+                    // `keyof unknown` and `keyof object` are `never`, which is
+                    // `tsc`'s own answer: neither names a property. That is
+                    // what an erased type parameter reaches, `[K in keyof T]`
+                    // over one being how a library writes a mapped type it
+                    // means to hold nothing, and it was a refusal here.
+                    Ty::Unknown | Ty::Never => Ty::Never,
+                    Ty::Sum(i) if crate::ty::object_members() == self.a.sums[*i as usize].members => {
+                        Ty::Never
+                    }
                     other => {
                         self.err(o.span, format!("`keyof` needs an object, got `{}`", self.a.show(other)));
                         Ty::Error
