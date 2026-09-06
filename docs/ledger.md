@@ -9,10 +9,10 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2809** built
-- **241** declared and refused by name
-- **1454** refused, and not in the API table at all
-- **522** on a type that does not exist here
+- **2814** built
+- **239** declared and refused by name
+- **1455** refused, and not in the API table at all
+- **518** on a type that does not exist here
 - **164** on a module this compiler does not implement
 - **631** known to the checker, no probe could call them
 - 5821 members in all
@@ -24,7 +24,7 @@ which is the `conformance` group's question.
 
 ## ECMAScript
 
-### ES2015: 22 of 25 built
+### ES2015: 23 of 25 built
 
 **arrow functions**, 1 of 1.
 - `arrow function capturing a variable` built
@@ -74,8 +74,8 @@ which is the `conformance` group's question.
 - `spread of a tuple into a call` built
 - `spread of an array literal` built
 
-**symbols**, 0 of 1.
-- `Symbol as a value` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+**symbols**, 1 of 1.
+- `Symbol as a value` built
 
 **template literals**, 1 of 2.
 - `tagged template` undeclared: `string[]` has no property `raw`
@@ -172,13 +172,13 @@ which is the `conformance` group's question.
 - `await at the top level of a module` built
 
 
-### ES2023: 1 of 2 built
+### ES2023: 2 of 2 built
 
 **hashbang**, 1 of 1.
 - `#! at the top of a file` built
 
-**symbols as WeakMap keys**, 0 of 1.
-- `a symbol key in a WeakMap` unclear: this type is outside the supported subset
+**symbols as WeakMap keys**, 1 of 1.
+- `a symbol key in a WeakMap` built
 
 
 ### ES2024: 0 of 1 built
@@ -274,10 +274,10 @@ which is the `conformance` group's question.
 - `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1..1 argument(s), got 2
 
 
-### standard library through ES2025: 395 of 616 built
+### standard library through ES2025: 398 of 616 built
 
-****, 395 of 616.
-102 declared, 3 undeclared, 30 unclear, 395 built, 86 no-type.
+****, 398 of 616.
+100 declared, 31 unclear, 398 built, 4 undeclared, 83 no-type.
 - `AggregateError.prototype.message` no-type: `AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
@@ -475,11 +475,10 @@ which is the `conformance` group's question.
 - `String.prototype.sup` declared: `String.prototype.sup` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `SuppressedError.prototype.message` no-type: `SuppressedError` is declared but not implemented yet
 - `asyncIterator` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `for` declared: `Symbol.for` is declared and not built yet
 - `hasInstance` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `isConcatSpreadable` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `iterator` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `keyFor` declared: `Symbol.keyFor` is declared and not built yet
+- `keyFor` unclear: expected `symbol`, found `string`
 - `match` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `matchAll` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `replace` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
@@ -491,9 +490,7 @@ which is the `conformance` group's question.
 - `unscopables` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol.prototype.Symbol(Symbol.toPrimitive)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Symbol.prototype.description` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Symbol.prototype.toString` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Symbol.prototype.valueOf` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Symbol.prototype.valueOf` undeclared: `symbol` has no method `valueOf`
 - `WeakMap.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `WeakRef.prototype.Symbol(Symbol.toStringTag)` no-type: `WeakRef` is declared but not implemented yet
 - `WeakRef.prototype.deref` no-type: `WeakRef` is declared but not implemented yet

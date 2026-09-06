@@ -810,6 +810,14 @@ impl<'a> Builder<'a> {
                 let c = c.clone();
                 return self.class_to_string(o, &c, span);
             }
+            // `String(sym)` is `Symbol(desc)`, and it is the one conversion a
+            // symbol has: node throws a `TypeError` for `` `${sym}` `` and
+            // for `sym + ""`, so this reaches only where the program asked
+            // for the string by name.
+            (Ty::Symbol, _) => {
+                let rv = self.rt_call("ts_symbol_to_string", vec![o], Ty::Str, Repr::F64);
+                return Ok(self.into_temp(rv, Ty::Str, Repr::F64));
+            }
             _ => {
                 return err(
                     self.file,

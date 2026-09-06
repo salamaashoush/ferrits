@@ -7,6 +7,10 @@ pub enum Ty {
     /// rather than 2. Counted, because the value spills to a heap limb array
     /// once it leaves the range a machine word holds.
     BigInt,
+    /// `symbol`. A value whose whole content is that it is not any other
+    /// value, so the identity is the pointer and two `Symbol("a")` are two
+    /// symbols. The description is a label `toString` reads and never a key.
+    Symbol,
     Bool,
     Str,
     Void,
@@ -1487,6 +1491,7 @@ impl Ty {
             | Ty::SharedArrayBuffer
             | Ty::DataView
             | Ty::RawJson
+            | Ty::Symbol
             | Ty::Class(_)
             | Ty::Shape(_)
             | Ty::Iface(_)
@@ -1797,6 +1802,7 @@ impl std::fmt::Display for Ty {
             Ty::Sum(i) => write!(f, "sum#{i}"),
             Ty::Unknown => f.write_str("unknown"),
             Ty::BigInt => f.write_str("bigint"),
+            Ty::Symbol => f.write_str("symbol"),
             Ty::ArrayBuffer => f.write_str("ArrayBuffer"),
             Ty::SharedArrayBuffer => f.write_str("SharedArrayBuffer"),
             Ty::DataView => f.write_str("DataView"),
@@ -2218,6 +2224,7 @@ pub static BUILTINS: &[Builtin] = &[
     ),
     b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),
     b(Ty::BigInt, Some("BigInt.prototype"), ("ts_bigint_dup", "ts_bigint_drop"), "@ts_elem_bigint"),
+    b(Ty::Symbol, Some("Symbol.prototype"), ("ts_symbol_dup", "ts_symbol_drop"), "@ts_elem_symbol"),
     b(Ty::ArrayBuffer, Some("ArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),
     b(Ty::SharedArrayBuffer, Some("SharedArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),
     // The same `TsArray` a typed array is, under a surface that has no width
@@ -2391,6 +2398,7 @@ pub fn type_of_name(t: &Ty) -> &'static str {
     match t {
         Ty::Num => "number",
         Ty::BigInt => "bigint",
+        Ty::Symbol => "symbol",
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "string",
         Ty::NumSet(_) => "number",
         Ty::BoolLit(_) => "boolean",

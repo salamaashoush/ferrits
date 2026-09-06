@@ -1441,6 +1441,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::SharedArrayBuffer
         | Ty::DataView
         | Ty::BigInt
+        | Ty::Symbol
         | Ty::Class(_)
         | Ty::Shape(_)
         | Ty::Fn(_)

@@ -4381,6 +4381,35 @@ impl<'a> Infer<'a> {
             .filter(|m| (crate::ty::type_of_name(m) == word) == keep)
             .cloned()
             .collect();
+        // A described box is one member however many types it holds, so a
+        // word naming one of them is not answerable by filtering the member
+        // list: every type in the box answers its own word and the member
+        // answers none. What the box can hold is known here, so the branch
+        // that keeps the word narrows to the types that answer it.
+        //
+        // Only where the ordinary filter found nothing, which is what keeps
+        // `"object"` out of this: that word is `Array`'s, `Dict`'s and
+        // `Null`'s as well, and they are members in their own right.
+        if keep && kept.is_empty() && members.contains(&Ty::Described) {
+            let hit: Vec<Ty> = self
+                .a
+                .described
+                .iter()
+                .filter(|t| crate::ty::type_of_name(t) == word)
+                .cloned()
+                .collect();
+            if !hit.is_empty() {
+                let narrowed = match hit.len() {
+                    1 => hit.into_iter().next().unwrap_or(Ty::Error),
+                    _ => Ty::Sum(self.intern_sum(hit)),
+                };
+                if narrowed == cur {
+                    return None;
+                }
+                let prev = self.narrowed.insert(key.clone(), narrowed);
+                return Some(vec![(key, prev)]);
+            }
+        }
         let narrowed = self.tagged_of(kept, &members, &of, left);
         if narrowed == cur {
             return None;

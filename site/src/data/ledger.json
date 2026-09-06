@@ -35,20 +35,20 @@
   ],
   "counts": {
     "all": {
-      "built": 2809,
-      "declared": 241,
-      "undeclared": 1454,
-      "no-type": 522,
+      "built": 2814,
+      "declared": 239,
+      "undeclared": 1455,
+      "no-type": 518,
       "no-module": 164,
       "unclear": 631,
       "total": 5821
     },
     "realms": {
       "ecmascript": {
-        "built": 686,
-        "declared": 104,
-        "undeclared": 12,
-        "no-type": 108,
+        "built": 691,
+        "declared": 102,
+        "undeclared": 13,
+        "no-type": 104,
         "no-module": 0,
         "unclear": 41,
         "total": 951
@@ -83,7 +83,7 @@
     },
     "editions": {
       "ES2015": {
-        "built": 22,
+        "built": 23,
         "total": 25
       },
       "ES2016": {
@@ -115,7 +115,7 @@
         "total": 6
       },
       "ES2023": {
-        "built": 1,
+        "built": 2,
         "total": 2
       },
       "ES2024": {
@@ -135,7 +135,7 @@
         "total": 261
       },
       "standard library through ES2025": {
-        "built": 395,
+        "built": 398,
         "total": 616
       }
     }
@@ -226,8 +226,7 @@
       "surface": "(syntax)",
       "name": "Symbol as a value",
       "kind": "syntax",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "edition": 2015,
       "proposal": "symbols",
       "source": "probe"
@@ -249,8 +248,7 @@
       "surface": "(syntax)",
       "name": "a symbol key in a WeakMap",
       "kind": "syntax",
-      "verdict": "unclear",
-      "reason": "this type is outside the supported subset",
+      "verdict": "built",
       "edition": 2023,
       "proposal": "symbols as WeakMap keys",
       "source": "probe"
@@ -8710,8 +8708,7 @@
       "surface": "Symbol",
       "name": "for",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Symbol.for` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8766,8 +8763,8 @@
       "surface": "Symbol",
       "name": "keyFor",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Symbol.keyFor` is declared and not built yet",
+      "verdict": "unclear",
+      "reason": "expected `symbol`, found `string`",
       "engines": [
         "node",
         "bun"
@@ -8934,8 +8931,7 @@
       "surface": "Symbol.prototype",
       "name": "description",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8948,8 +8944,7 @@
       "surface": "Symbol.prototype",
       "name": "toString",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8962,8 +8957,8 @@
       "surface": "Symbol.prototype",
       "name": "valueOf",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`symbol` has no method `valueOf`",
       "engines": [
         "node",
         "bun"

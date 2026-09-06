@@ -220,6 +220,7 @@ enum {
   TS_OBJ_DURATION_FORMAT = 0x96,
   TS_OBJ_LOCALE = 0x97,
   TS_OBJ_PORT = 0x98,
+  TS_OBJ_SYMBOL = 0x99,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

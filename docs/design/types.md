@@ -383,9 +383,28 @@ interfaces and reach their methods through a vtable slot that has no such
 read. What it is worth is the two spellings agreeing, which is the kind of gap
 that turns into a refusal a reader cannot act on.
 
-`symbol` has no answer at all. Every property key here is a string, so there
-is no type whose values are symbols, and `Symbol()` is refused as a decision
-rather than a gap.
+**`symbol` is a type**, and the entry that said it had no answer at all was
+wrong about which question it was answering. Every property key here is a
+string, which settles what a symbol may *name* and says nothing about what a
+symbol *is*: a value whose whole content is that it is not any other value.
+That is a counted object holding its description, identity being the pointer,
+so `Symbol("a")` twice is two symbols the way the standard says. `Symbol.for`
+is the one place two are the same one, and its registry holds them
+persistently: a value it can hand out again has to outlive every reference a
+program drops.
+
+`unique symbol` is unchanged and is the other half of the pair. It stays the
+name a computed key gives a property, that being the question about keys, and
+it was always answered. What the type buys is 7 of Effect's declaration sites
+and 56 of its bodies, `isSymbol(u): u is symbol` and
+`readonly symbol: symbol` being what a library writes.
+
+Two halves of it were nearly missed and are worth naming. `typeof x ===
+"symbol"` over an `unknown` is a test on the box's word rather than on a tag,
+and `interned_word` is the list of words a box may answer; without `symbol` on
+it the test compiled to `false`. And narrowing by that word cannot filter the
+member list, a described box being one member however many types it holds, so
+the branch that keeps the word narrows to the described types answering it.
 
 A computed key is a name whenever the program wrote one, which is `tsc`'s
 late-bound name read off the key's type: a string literal, a number literal or
@@ -580,7 +599,7 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 8,638 now.
+26,833 sites when this branch began and reads 8,532 now.
 
 **What a call answers is read from the position it sits in**, where the
 arguments left a type parameter unsettled. `Option.none()` takes nothing at
@@ -615,8 +634,8 @@ already taken, a shape being one layout either way, and the union is the one
 that is not. Inference is what keeps that case rare, there being one
 instantiation where there were two.
 
-The first count reads 142 and read 138 before the recovery paths were
-converted. The four are not new failures. A getter and a field whose type is
+The first count reads 135, having read 138 when this branch began and 142
+after the recovery paths were converted. The four are not new failures. A getter and a field whose type is
 read out of a body are held until the rounds that type one have run, and what
 is still the recovery type after them is refused; a body answering the false
 `number` said it had settled. Their spans were being reported against whatever

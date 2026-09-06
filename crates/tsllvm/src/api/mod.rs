@@ -691,6 +691,7 @@ macro_rules! t {
     // its own to the type checker.
     ($r:expr, Buffer) => { Ty::TypedArray(crate::ty::Prim::U8B) };
     ($r:expr, BigInt) => { Ty::BigInt };
+    ($r:expr, Symbol) => { Ty::Symbol };
     // What a value that came from outside the program is: the six shapes
     // `ty::unknown_members` names, narrowed by `typeof`, `Array.isArray` or a
     // comparison with `null`. `JSON.parse` is what answers one.

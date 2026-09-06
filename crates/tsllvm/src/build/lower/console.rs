@@ -312,6 +312,15 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
+            // A symbol prints as what `toString` answers, bare rather than
+            // quoted and at every depth: `Symbol(a)` inside an array is the
+            // same word it is on its own.
+            Ty::Symbol => {
+                let s = self.rt_call("ts_symbol_to_string", vec![o], Ty::Str, Repr::F64);
+                let sv = self.materialise(s, Ty::Str, Repr::F64);
+                let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
             // `/ab+c/gi`, which is one word rather than a list: node writes
             // the pattern back out at every depth and never expands it.
             // Node prints a date as its ISO form, bare rather than quoted,

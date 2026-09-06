@@ -2118,7 +2118,10 @@ impl<'a> Infer<'a> {
                     "an index signature and named properties in one type have no single \
                      representation; a type is either a layout or a record",
                 ),
-                other => self.err(other.span(), "this member is outside the supported subset"),
+                other => self.err(
+                    other.span(),
+                    format!("{} is outside the supported subset", member_kind(other)),
+                ),
             }
         }
         fields
@@ -4769,6 +4772,10 @@ impl<'a> Infer<'a> {
         match t {
             TSType::TSNumberKeyword(_) => Ty::Num,
             TSType::TSBigIntKeyword(_) => Ty::BigInt,
+            // A value whose whole content is that it is not any other value.
+            // `unique symbol` is the arm above and stays a name: it is how a
+            // program spells a property key, and a key here is a string.
+            TSType::TSSymbolKeyword(_) => Ty::Symbol,
             TSType::TSBooleanKeyword(_) => Ty::Bool,
             TSType::TSStringKeyword(_) => Ty::Str,
             TSType::TSVoidKeyword(_) => Ty::Void,
@@ -5492,7 +5499,10 @@ impl<'a> Infer<'a> {
                 self.type_ref(it.span, it.type_arguments.as_deref(), name.name.as_str(), home)
             }
             other => {
-                self.err(other.span(), "this type is outside the supported subset");
+                self.err(
+                    other.span(),
+                    format!("{} is outside the supported subset", type_kind(other)),
+                );
                 Ty::Error
             }
         }
@@ -8670,4 +8680,46 @@ fn all_any(params: &FormalParameters<'_>, ret: &TSType<'_>) -> bool {
     // A signature with nothing in it is `() => any`, which says a call takes
     // no arguments and is not the open door the rest of this is about.
     (params.items.len() + usize::from(params.rest.is_some()) > 0) && fixed && rest
+}
+
+/// What a refused member is, so that the refusal names it.
+///
+/// "An unsupported construct is a compile error naming it" is the contract,
+/// and a message reading only that a member is outside the subset names
+/// nothing a reader can act on: 19 of Effect's declaration-pass sites and 190
+/// of its body sites were one sentence, and which construct each was took a
+/// patched compiler to find out.
+fn member_kind(m: &TSSignature<'_>) -> &'static str {
+    match m {
+        TSSignature::TSIndexSignature(_) => "an index signature beside these members",
+        TSSignature::TSPropertySignature(_) => "this property",
+        TSSignature::TSCallSignatureDeclaration(_) => "a call signature beside these members",
+        TSSignature::TSConstructSignatureDeclaration(_) => {
+            "a construct signature beside these members"
+        }
+        TSSignature::TSMethodSignature(_) => "this method",
+    }
+}
+
+/// The same for a type, which is the other half of the same sentence.
+fn type_kind(t: &TSType<'_>) -> &'static str {
+    match t {
+        TSType::TSConstructorType(_) => "a constructor type",
+        TSType::TSMappedType(_) => "this mapped type",
+        TSType::TSConditionalType(_) => "this conditional type",
+        TSType::TSInferType(_) => "an `infer` in this position",
+        TSType::TSTemplateLiteralType(_) => "this template literal type",
+        TSType::TSTypeOperatorType(_) => "this type operator",
+        TSType::TSTypeQuery(_) => "this `typeof`",
+        TSType::TSImportType(_) => "this `import` type",
+        TSType::TSIndexedAccessType(_) => "this indexed access",
+        TSType::TSTypePredicate(_) => "this type predicate",
+        TSType::TSThisType(_) => "`this` as a type here",
+        TSType::TSIntersectionType(_) => "this intersection",
+        TSType::TSNamedTupleMember(_) => "this named tuple member",
+        TSType::TSLiteralType(_) => "this literal type",
+        TSType::TSFunctionType(_) => "this function type",
+        TSType::TSTypeLiteral(_) => "this type literal",
+        _ => "this type",
+    }
 }

@@ -74,6 +74,13 @@ members! {
         // the signature is `_` because the lowering is what decides which of
         // the four this is and refuses the rest by name.
         fn BigInt(_) -> BigInt = Lower::Custom(crate::build::lower::globals::big_int);
+        // `Symbol()` and `Symbol(desc)`, which are two different symbols
+        // however the description compares: the identity is the value's own
+        // and nothing about the description enters it. `Have(0)` is what
+        // tells `Symbol()` from `Symbol(undefined)`, whose descriptions are
+        // `undefined` in both and which node still prints the same way.
+        opt0 Symbol(Str) -> Symbol =
+            Lower::Rt("ts_symbol_new", &[Arg::AtOr(0, Lit::Undef), Arg::Have(0)]);
         // Node answers a `Timeout` rather than a number, and so does this: a
         // number would have to be looked up in a table the loop does not keep,
         // and `clearTimeout` is what the answer is for.

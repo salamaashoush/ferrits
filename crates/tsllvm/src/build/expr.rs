@@ -3354,6 +3354,7 @@ impl<'a> Builder<'a> {
 fn interned_word(word: &str) -> Option<&'static str> {
     [
         "string", "number", "boolean", "undefined", "object", "function", "bigint",
+        "symbol",
     ]
     .into_iter()
     .find(|w| *w == word)
