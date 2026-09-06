@@ -842,6 +842,17 @@ impl<'a> Infer<'a> {
                 };
                 let rt = self.tc_expr(&l.right, Some(&narrowed));
                 self.unnarrow(saved);
+                // A refused left contributes no half to the answer. It was
+                // reported where it was written, and `a ?? 0` over one is the
+                // `0` rather than the refusal carried on into whatever reads
+                // it: the arm below would take it for a left that cannot be
+                // nullish and answer it. What that cost was an empty container
+                // settling from `counts.set(w, (counts.get(w) ?? 0) + 1)`,
+                // which held the refusal instead of the `number` the default
+                // states.
+                if lt.refused() {
+                    return rt;
+                }
                 match l.operator {
                     LogicalOperator::And => {
                         // `a && b` is `b` when `a` is truthy, else `a`, so
@@ -1277,7 +1288,7 @@ impl<'a> Infer<'a> {
             Expression::FunctionExpression(f) => {
                 let Some(b) = &f.body else {
                     self.err(f.span, "function expression needs a body");
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 // A generator has a state machine and a frame; a function
                 // expression here is a closure over an environment and has
@@ -1288,7 +1299,7 @@ impl<'a> Infer<'a> {
                         f.span,
                         "a generator function expression is not supported yet: declare it as a `function*` and name it",
                     );
-                    return Ty::Num;
+                    return Ty::Error;
                 }
                 // A named function expression binds its own name inside its
                 // own body, which is how `function fact(n) { ... fact(n-1) }`
@@ -1684,6 +1695,34 @@ impl<'a> Infer<'a> {
         // is what `Date` and `Map` already were.
         let printable = |t: &Ty| !matches!(t, Ty::Void);
         let str_like = |t: &Ty| matches!(t, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_));
+        // An operator is an operation like any other, so a refusal already
+        // reported for an operand is not a second one about the pair. What the
+        // operator answers is still the operator's: a comparison answers
+        // `boolean` whatever it compared, and arithmetic answers what the side
+        // that was written says.
+        if l.refused() || r.refused() {
+            return match b.operator {
+                B::Equality
+                | B::Inequality
+                | B::StrictEquality
+                | B::StrictInequality
+                | B::LessThan
+                | B::LessEqualThan
+                | B::GreaterThan
+                | B::GreaterEqualThan
+                | B::In
+                | B::Instanceof => Ty::Bool,
+                B::Addition if str_like(&l) || str_like(&r) => Ty::Str,
+                _ => {
+                    let other = if l.refused() { &r } else { &l };
+                    match other.inner() {
+                        Ty::BigInt => Ty::BigInt,
+                        t if t.refused() => Ty::Error,
+                        _ => Ty::Num,
+                    }
+                }
+            };
+        }
         match b.operator {
             // JS string coercion: `"n=" + 1` is a string. Kept because every
             // benchmark and every console.log in the wild relies on it.
@@ -2003,7 +2042,7 @@ impl<'a> Infer<'a> {
                             m.span,
                             format!("`{ns}.{prop}` is read-only: it has no setter"),
                         );
-                        return Ty::Num;
+                        return Ty::Error;
                     }
                 }
                 let obj = self.tc_expr(&m.object, None);
@@ -2016,7 +2055,7 @@ impl<'a> Infer<'a> {
                     if ci.is_some_and(|ci| ci.getters.contains_key(prop) && ci.field(prop).is_none())
                     {
                         self.err(m.span, format!("`{prop}` is read-only: it has no setter"));
-                        return Ty::Num;
+                        return Ty::Error;
                     }
                 }
                 // A property the table declares a write half for. `url.hash =
@@ -2048,7 +2087,7 @@ impl<'a> Infer<'a> {
                 }
                 if crate::api::property_on(obj.inner(), prop).is_some() {
                     self.err(m.span, format!("`{}`'s `{prop}` is read-only: it has no setter", self.a.show(&obj)));
-                    return Ty::Num;
+                    return Ty::Error;
                 }
                 self.tc_member_of(obj.inner().clone(), prop, m.span)
             }
@@ -2562,7 +2601,7 @@ impl<'a> Infer<'a> {
             Some(FnKey::Method(c, _)) | Some(FnKey::Ctor(c)) => c,
             _ => {
                 self.err(m.span, "`super` is only valid inside a class");
-                return Ty::Num;
+                return Ty::Error;
             }
         };
         let Some(base) = self.a.classes.get(&cls).and_then(|ci| ci.base.clone()) else {
@@ -2635,7 +2674,7 @@ impl<'a> Infer<'a> {
         if let Some(ns) = self.namespace_of(&m.object) {
             if crate::api::surface_name(&format!("{ns}.{prop}")).is_some() {
                 self.err(m.span, format!("`{ns}.{prop}` is a namespace rather than a value"));
-                return Ty::Num;
+                return Ty::Error;
             }
             return self.module_member_ty(Dep::Builtin(ns), &prop, m.span, m.node_id());
         }

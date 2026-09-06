@@ -152,11 +152,12 @@ impl<'a> Infer<'a> {
         let mut out: Option<Ty> = None;
         for e in es {
             // `never` is a `throw` and what a call that has not settled
-            // answers; `void` is a function that answers nothing. Neither
-            // describes a value, so a container filled only with those is
-            // refused rather than given one of them to hold.
+            // answers; `void` is a function that answers nothing; the recovery
+            // type is a construct already refused. None of the three describes
+            // a value, so a container filled only with those is refused rather
+            // than given one of them to hold.
             let t = self.tc_expr(e, None).widen_lits();
-            if matches!(t, Ty::Never | Ty::Void) {
+            if matches!(t, Ty::Never | Ty::Void) || t.refused() {
                 return None;
             }
             match &out {

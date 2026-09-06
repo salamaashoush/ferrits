@@ -784,7 +784,7 @@ impl<'a> Infer<'a> {
                 Some(sg) => (sg.params, sg.ret, sg.min, sg.variadic),
                 None => {
                     self.err(span, format!("`{m}.{prop}` is not supported"));
-                    return Ty::Num;
+                    return Ty::Error;
                 }
             },
             Dep::Wasm(w) => {
@@ -794,7 +794,7 @@ impl<'a> Infer<'a> {
                         format!("`{prop}` is not exported by {}", self.wasm_at(w).path)
                     });
                     self.err(span, e);
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 (sig.params, sig.ret, sig.min_args, false)
             }
@@ -813,7 +813,7 @@ impl<'a> Infer<'a> {
                 }
                 let Some(k) = &e.func else {
                     self.err(span, format!("`{prop}` is not a function"));
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 let sig = self.a.fns[k].clone();
                 let ret = if sig.is_async { Ty::Promise(Box::new(sig.ret)) } else { sig.ret };
@@ -2744,7 +2744,7 @@ impl<'a> Infer<'a> {
             Ty::Str => {
                 let Some(body) = &m.type_annotation else {
                     self.err(m.span, "a mapped type needs a value type");
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 let mut scope = HashMap::default();
                 scope.insert(m.key.name.as_str().to_string(), Ty::Str);
@@ -2756,12 +2756,12 @@ impl<'a> Infer<'a> {
             Ty::Never => Vec::new(),
             other => {
                 self.err(m.span, format!("a mapped type's keys have to be names, got `{}`", self.a.show(other)));
-                return Ty::Num;
+                return Ty::Error;
             }
         };
         let Some(body) = &m.type_annotation else {
             self.err(m.span, "a mapped type needs a value type");
-            return Ty::Num;
+            return Ty::Error;
         };
         let param = m.key.name.as_str().to_string();
         let mut fields: Vec<Field> = Vec::new();
@@ -2794,7 +2794,7 @@ impl<'a> Infer<'a> {
                                  is not one name"
                             ),
                         );
-                        return Ty::Num;
+                        return Ty::Error;
                     }
                 },
             };
@@ -2844,7 +2844,7 @@ impl<'a> Infer<'a> {
         if let Some(g) = self.generic_aliases[file].get(name).cloned() {
             let Some(args) = self.bind_type_args(span, name, g.file, &g.params, written)
             else {
-                return Ty::Num;
+                return Ty::Error;
             };
             // An alias is a rewrite and has no layout to reserve, so one that
             // rewrites into itself has no fixed point to stop at. Bounding it
@@ -2925,12 +2925,12 @@ impl<'a> Infer<'a> {
         }
 
         let Some((from, d)) = self.generic_shapes[file].get(name).copied() else {
-            return Ty::Num;
+            return Ty::Error;
         };
         let params: Vec<crate::infer::TypeParam<'a>> =
             d.type_parameters.as_ref().map(|ps| type_params_of(ps)).unwrap_or_default();
         let Some(args) = self.bind_type_args(span, name, from, &params, written) else {
-            return Ty::Num;
+            return Ty::Error;
         };
         let key: Vec<Ty> =
             params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
@@ -2965,7 +2965,7 @@ impl<'a> Infer<'a> {
         }
         if self.type_params.len() > 32 {
             self.err(span, format!("`{name}` instantiates itself without end"));
-            return Ty::Num;
+            return Ty::Error;
         }
         let idx = self.a.shapes.len() as u32;
         // Declared as an interface, so it is one however many arguments it
@@ -4404,7 +4404,7 @@ impl<'a> Infer<'a> {
                     let t = arg(self, 0);
                     let Ty::Fn(f) = t.inner() else {
                         self.err(span, format!("`{n}` needs a function, got `{}`", self.a.show(&t)));
-                        return Ty::Num;
+                        return Ty::Error;
                     };
                     return if n == "Parameters" {
                         // A signature that is nothing but a rest has no
@@ -4455,7 +4455,7 @@ impl<'a> Infer<'a> {
                             span,
                             format!("`{n}` needs `typeof` a class this file declares"),
                         );
-                        return Ty::Num;
+                        return Ty::Error;
                     };
                     if n == "InstanceType" {
                         return Ty::Class(k);
@@ -4946,7 +4946,7 @@ impl<'a> Infer<'a> {
                         )));
                     }
                     self.err(q.span, "`typeof` here takes a plain name");
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 let name = id.name.as_str().to_string();
                 if let Some(sym) = self.sym_of(id) {
@@ -5551,7 +5551,7 @@ impl<'a> Infer<'a> {
         }
         if fields.is_empty() {
             self.err(span, "`&` with nothing on either side has no layout");
-            return Ty::Num;
+            return Ty::Error;
         }
         Ty::Shape(self.intern_shape(fields))
     }
@@ -6318,6 +6318,7 @@ impl<'a> Infer<'a> {
                                         self.pending_fields.push((
                                             name.to_string(),
                                             fname.clone(),
+                                            self.file,
                                             p.span,
                                         ));
                                         Ty::Error
@@ -6567,6 +6568,7 @@ impl<'a> Infer<'a> {
                                         self.pending_getters.push((
                                             name.to_string(),
                                             pname.clone(),
+                                            self.file,
                                             m.span,
                                         ));
                                         Ty::Error

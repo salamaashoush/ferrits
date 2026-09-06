@@ -3397,7 +3397,7 @@ impl<'a> Infer<'a> {
         // difference between a gap and a typo.
         if let Some(why) = stream_not_built(&cname) {
             self.err(n.span, why.to_string());
-            return Ty::Num;
+            return Ty::Error;
         }
         self.tc_new_class(cname, n)
     }
@@ -3414,7 +3414,7 @@ impl<'a> Infer<'a> {
             } else {
                 self.err(n.span, format!("unknown class `{cname}`"));
             }
-            return Ty::Num;
+            return Ty::Error;
         };
         let params = info.ctor.clone().unwrap_or_default();
         let min = info.ctor_min;
@@ -3627,7 +3627,7 @@ impl<'a> Infer<'a> {
     ) -> Ty {
         let Some(member) = crate::api::find(surface, prop) else {
             self.err(span, format!("`{surface}.{prop}` is not supported"));
-            return Ty::Num;
+            return Ty::Error;
         };
         if let Some(why) = member.lower.unbuilt(surface, prop) {
             self.err(span, why);
@@ -4069,11 +4069,11 @@ impl<'a> Infer<'a> {
                 span,
                 format!("`{}` has no `[{shown}]` to call", self.a.show(recv.inner())),
             );
-            return Ty::Num;
+            return Ty::Error;
         };
         let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(name)).cloned() else {
             self.err(span, format!("`{cls}` has no `[{shown}]`"));
-            return Ty::Num;
+            return Ty::Error;
         };
         let what = format!("`{cls}[{shown}]`");
         let out = sig_result(&sig);
@@ -4097,12 +4097,12 @@ impl<'a> Infer<'a> {
             let name = format!("#{}", pf.field.name);
             let Ty::Class(cls) = recv.inner().clone() else {
                 self.err(pf.span, format!("`{name}` is only on a class"));
-                return Ty::Num;
+                return Ty::Error;
             };
             let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned()
             else {
                 self.err(pf.span, format!("`{cls}` has no private method `{name}`"));
-                return Ty::Num;
+                return Ty::Error;
             };
             let what = format!("`{cls}.{name}`");
             if c.arguments.len() < sig.min_args || c.arguments.len() > sig.params.len() {
@@ -4183,17 +4183,17 @@ impl<'a> Infer<'a> {
                     Some(FnKey::Method(c, _)) | Some(FnKey::Ctor(c)) => c,
                     _ => {
                         self.err(m.span, "`super` is only valid inside a class");
-                        return Ty::Num;
+                        return Ty::Error;
                     }
                 };
                 let base = self.a.classes.get(&cls).and_then(|ci| ci.base.clone());
                 let Some(base) = base else {
                     self.err(m.span, format!("`{cls}` has no base class"));
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
                     self.err(m.span, format!("`{base}` has no method `{prop}`"));
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 for (arg, want) in c.arguments.iter().zip(&sig.params) {
                     if let Some(e) = arg.as_expression() {
@@ -4417,7 +4417,7 @@ impl<'a> Infer<'a> {
                     "Array" if prop == "from" => {
                         let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`Array.from` needs an argument");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         let t = self.tc_expr(e, None);
                         // `Array.from(xs, f)`, whose answer is what *`f`*
@@ -4525,11 +4525,11 @@ impl<'a> Infer<'a> {
                     "Date" => {
                         let Some(entry) = crate::api::find("Date", &prop) else {
                             self.err(m.span, format!("`Date.{prop}` is not a member of `Date`"));
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         if let Some(why) = entry.lower.unbuilt("Date", &prop) {
                             self.err(m.span, why);
-                            return Ty::Num;
+                            return Ty::Error;
                         }
                         let sg = entry.sig(&Ty::Void);
                         let n = c.arguments.len();
@@ -4623,19 +4623,19 @@ impl<'a> Infer<'a> {
                         )));
                         let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`map` needs a callback");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         let got = self.tc_expr(cb, Some(&hint));
                         let Ty::Fn(f) = got.inner() else {
                             self.err(cb.span(), "`map` needs a function");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         return Ty::Array(Box::new(f.ret.clone()));
                     }
                     "reduce" => {
                         let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`reduce` needs an initial value here");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         let acc = self.tc_expr(init, None);
                         let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
@@ -4651,7 +4651,7 @@ impl<'a> Infer<'a> {
                     "reduceRight" => {
                         let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`reduceRight` needs an initial value here");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         let acc = self.tc_expr(init, None);
                         let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
@@ -4691,12 +4691,12 @@ impl<'a> Infer<'a> {
                         )));
                         let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`flatMap` needs a callback");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         let got = self.tc_expr(cb, Some(&cbh));
                         let Ty::Fn(f) = got.inner() else {
                             self.err(cb.span(), "`flatMap` needs a function");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         return match f.ret.inner() {
                             Ty::Array(inner) => Ty::Array(inner.clone()),
@@ -4778,12 +4778,12 @@ impl<'a> Infer<'a> {
                         let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
                         let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`map` needs a callback");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         let got = self.tc_expr(cb, Some(&cbh));
                         let Ty::Fn(f) = got.inner() else {
                             self.err(cb.span(), "`map` needs a function");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         return Ty::Iter(Box::new(f.ret.clone()));
                     }
@@ -4798,12 +4798,12 @@ impl<'a> Infer<'a> {
                         let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
                         let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`flatMap` needs a callback");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         let got = self.tc_expr(cb, Some(&cbh));
                         let Ty::Fn(f) = got.inner() else {
                             self.err(cb.span(), "`flatMap` needs a function");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         return match f.ret.inner() {
                             Ty::Array(inner) => Ty::Iter(inner.clone()),
@@ -4813,7 +4813,7 @@ impl<'a> Infer<'a> {
                     "reduce" => {
                         let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`reduce` needs an initial value here");
-                            return Ty::Num;
+                            return Ty::Error;
                         };
                         let acc = self.tc_expr(init, None);
                         let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
@@ -4851,7 +4851,7 @@ impl<'a> Infer<'a> {
                 let e = p.elem_ty();
                 let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
                     self.err(c.span, format!("`{prop}` needs an initial value here"));
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 let acc = self.tc_expr(init, None);
                 let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
@@ -4886,19 +4886,19 @@ impl<'a> Infer<'a> {
                     let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Never)));
                     let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(m.span, "`then` takes a callback");
-                        return Ty::Num;
+                        return Ty::Error;
                     };
                     if c.arguments.len() > 1 {
                         self.err(
                             m.span,
                             "`then` with a second callback is not supported; use `.catch(...)` after it, which is the same thing and reads better",
                         );
-                        return Ty::Num;
+                        return Ty::Error;
                     }
                     let got = self.tc_expr(e, Some(&cb));
                     let Ty::Fn(f) = got.inner() else {
                         self.err(e.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
-                        return Ty::Num;
+                        return Ty::Error;
                     };
                     if f.params.len() > 1 {
                         self.err(e.span(), "`then`'s callback takes one argument");
@@ -4938,12 +4938,12 @@ impl<'a> Infer<'a> {
                     )));
                     let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(m.span, "`catch` takes a handler");
-                        return Ty::Num;
+                        return Ty::Error;
                     };
                     let got = self.tc_expr(e, Some(&cb));
                     let Ty::Fn(f) = got.inner() else {
                         self.err(e.span(), format!("`catch` takes a function, found `{}`", self.a.show(&got)));
-                        return Ty::Num;
+                        return Ty::Error;
                     };
                     if f.params.len() > 1 {
                         self.err(e.span(), "`catch`'s handler takes one argument");
@@ -4994,12 +4994,12 @@ impl<'a> Infer<'a> {
                     let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
                     let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(m.span, "`finally` takes a callback");
-                        return Ty::Num;
+                        return Ty::Error;
                     };
                     let got = self.tc_expr(e, Some(&cb));
                     let Ty::Fn(f) = got.inner() else {
                         self.err(e.span(), format!("`finally` takes a function, found `{}`", self.a.show(&got)));
-                        return Ty::Num;
+                        return Ty::Error;
                     };
                     if !f.params.is_empty() {
                         self.err(e.span(), "`finally`'s callback takes no arguments");
@@ -5049,7 +5049,7 @@ impl<'a> Infer<'a> {
                     _ => {
                         self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                     || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                        return Ty::Num;
+                        return Ty::Error;
                     }
                 }
             }
@@ -5173,7 +5173,7 @@ impl<'a> Infer<'a> {
                 }
                 self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                     || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                return Ty::Num;
+                return Ty::Error;
             }
 
             if let Ty::Gen(t) = &recv {
@@ -5189,7 +5189,7 @@ impl<'a> Infer<'a> {
                 }
                 self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                     || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                return Ty::Num;
+                return Ty::Error;
             }
 
             if let Ty::Iter(t) = &recv {
@@ -5208,7 +5208,7 @@ impl<'a> Infer<'a> {
                 if crate::api::method(&recv, &prop).is_none() {
                     self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                     || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                    return Ty::Num;
+                    return Ty::Error;
                 }
             }
             // A pattern's own members, and the string members that take one.
@@ -5448,7 +5448,7 @@ impl<'a> Infer<'a> {
                     self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
                 else {
                     self.err(m.span, format!("`{cname}` has no method `{prop}`"));
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 for p in sig.params.iter_mut() {
                     *p = crate::infer::decl::addon_ty(p, &own);
@@ -5460,7 +5460,7 @@ impl<'a> Infer<'a> {
             let Ty::Class(cname) = &recv else {
                 self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                     || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                return Ty::Num;
+                return Ty::Error;
             };
             // A method with type parameters of its own has no entry under the
             // name it was written as: one set of arguments is one member, and
@@ -5473,7 +5473,7 @@ impl<'a> Infer<'a> {
             let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
             else {
                 self.err(m.span, format!("`{cname}` has no method `{prop}`"));
-                return Ty::Num;
+                return Ty::Error;
             };
             let what = format!("`{cname}.{prop}`");
             return self.tc_sig_call(c, &sig, &what);
@@ -5506,7 +5506,7 @@ impl<'a> Infer<'a> {
                 }
                 let Some(sg) = crate::api::callable(&module, &member) else {
                     self.err(c.span, format!("`{module}.{member}` is not callable"));
-                    return Ty::Num;
+                    return Ty::Error;
                 };
                 let n = c.arguments.len();
                 if n < sg.min || (!sg.variadic && n > sg.params.len()) {
@@ -5560,7 +5560,7 @@ impl<'a> Infer<'a> {
             }
             if self.sym_of(id).is_none() && name == "Array" {
                 self.err(c.span, "call `Array.from(...)` rather than `Array(...)`");
-                return Ty::Num;
+                return Ty::Error;
             }
             if self.sym_of(id).is_none() {
                 if let Some(entry) = crate::api::find("", &name)

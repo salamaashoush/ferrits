@@ -2112,11 +2112,17 @@ pub struct Infer<'a> {
     /// typed by then, so the refusal is held here and reported after
     /// `infer_params` has had its rounds. What is kept is the class, the
     /// member and the line, which is all the message needs.
-    pending_getters: Vec<(String, String, Span)>,
+    ///
+    /// The file travels with the span because `err` reads `self.file` for
+    /// it, and by the time this is drained that is whatever the last walk
+    /// left behind: a span from the declaring file was being reported
+    /// against an unrelated one, at whatever line the offset happened to
+    /// land on.
+    pending_getters: Vec<(String, String, FileId, Span)>,
     /// The fields whose type only their initialiser knows, waiting for a pass
     /// that may ask it. The layout is sorted by name and every slot is one
     /// word, so a type settled later moves no offset.
-    pending_fields: Vec<(String, String, Span)>,
+    pending_fields: Vec<(String, String, FileId, Span)>,
     /// Whether the expression being typed is written outside every function
     /// and runs inside one.
     ///
@@ -2563,7 +2569,8 @@ fn analyze_once<'a>(
     inf.infer_params();
     // A getter whose body settled nothing still has none. Reported here rather
     // than where the class was declared, which is before any body is typed.
-    for (class, field, span) in std::mem::take(&mut inf.pending_fields) {
+    for (class, field, file, span) in std::mem::take(&mut inf.pending_fields) {
+        inf.file = file;
         let said = inf
             .a
             .classes
@@ -2578,7 +2585,8 @@ fn analyze_once<'a>(
             );
         }
     }
-    for (class, prop, span) in std::mem::take(&mut inf.pending_getters) {
+    for (class, prop, file, span) in std::mem::take(&mut inf.pending_getters) {
+        inf.file = file;
         let said = inf
             .a
             .classes

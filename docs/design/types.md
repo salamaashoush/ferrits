@@ -338,9 +338,27 @@ A construct with no such `A` is refused, and after a refusal the checker
 answers `Ty::Error`, a recovery type assignable in both directions on which
 every operation answers itself, which is what `tsc`'s own `errorType` is. It
 used to be `Ty::Num`, and thirty-eight paths reporting one error then
-manufacturing a second about a `number` nobody wrote were the bill. `Ty::Error`
-is recursive: a lambda whose parameters nothing could type is a function type
-of refusals and an `async` body answering one answers a promise of one.
+manufacturing a second about a `number` nobody wrote were the bill. Fifty-six
+more were left behind by that conversion and are gone now, which is worth 527
+sites in Effect's bodies and 38 of the 220 receivers reading `number` there.
+`Ty::Error` is recursive: a lambda whose parameters nothing could type is a
+function type of refusals and an `async` body answering one answers a promise
+of one.
+
+**Answering itself is a claim the operators have to honour**, and three did
+not. A binary operator refused the pair, so one mistake reported twice and the
+second message named a type nobody wrote; `??` took a refused left for one
+that cannot be nullish and answered it, so `a ?? 0` over a refusal was the
+refusal rather than the `0`; and an empty container settled on whatever its
+writes agreed, a refusal included. The three compound: `tests/modules/filled_js`
+is `counts.set(w, (counts.get(w) ?? 0) + 1)` over a `new Map()`, whose value
+type is read out of that write, and the receiver is unsettled while the round
+that settles it runs. A false `number` there had been carrying it, so
+converting the recovery paths broke it and the operators absorbing is what
+holds it. A refused operand contributes nothing: a comparison still answers
+`boolean`, arithmetic answers what the side that was written says, and a
+container filled only with refusals keeps the diagnostic it had rather than
+holding one.
 Anything that chooses on a type has to ask whether the type is one the program
 wrote, because a recovery that is assignable in both directions matches the
 first overload every time: a hintless quiet pass over an unannotated lambda
@@ -544,7 +562,16 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 9,961 now.
+26,833 sites when this branch began and reads 9,455 now.
+
+The first count reads 142 and read 138 before the recovery paths were
+converted. The four are not new failures. A getter and a field whose type is
+read out of a body are held until the rounds that type one have run, and what
+is still the recovery type after them is refused; a body answering the false
+`number` said it had settled. Their spans were being reported against whatever
+file the last walk left behind, which put all four in
+`internal/schema/fromJsonSchemaDocument.ts` at lines that hold no getter at
+all, so the file travels with the span now.
 
 **`dual` is what the second count is behind**, and most of that is now built.
 `Function.ts` checked on its own read 55 sites and reads 23. `Function` is
