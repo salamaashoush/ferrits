@@ -86,26 +86,43 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn resolve_constructor_class(&mut self, expression: &'a Expression<'a>) -> Option<String> {
-        if let Expression::CallExpression(call) = expression.without_parentheses()
-            && let Some(class) = self.resolve_factory_class(&call.callee)
+        self.resolve_callable_origin(expression).and_then(CallableOrigin::into_constructor)
+    }
+
+    /// Follow returned functions as well as constructors. The body identifies
+    /// the concrete layout; a public constructor annotation may hide it.
+    fn resolve_callable_origin(&mut self, expression: &'a Expression<'a>) -> Option<CallableOrigin> {
+        let expression = expression.without_parentheses();
+        match expression {
+            Expression::TSAsExpression(cast) => return self.resolve_callable_origin(&cast.expression),
+            Expression::TSSatisfiesExpression(cast) => return self.resolve_callable_origin(&cast.expression),
+            Expression::TSNonNullExpression(cast) => return self.resolve_callable_origin(&cast.expression),
+            Expression::CallExpression(call) => {
+                self.resolve_callable_origin(&call.callee);
+                self.tc_expr(expression, None);
+                let origin = self.callable_origin(expression);
+                if let Some(origin) = &origin {
+                    self.a.callable_calls.insert((self.scope, call.node_id()), origin.clone());
+                }
+                return origin;
+            }
+            _ => {}
+        }
+        if let Some(class) = self.class_value(expression) {
+            return Some(CallableOrigin::Constructor(class));
+        }
+        if let Some(symbol) = self.value_symbol(expression)
+            && self.const_initializers.contains_key(&symbol)
         {
-            self.a.constructor_calls.insert((self.scope, call.node_id()), class.clone());
-            return Some(class);
+            return self.with_const_initializer(symbol, |me, initializer| {
+                let previous = me.resolve_callable_origin(initializer.expression);
+                me.type_const_initializer(symbol, initializer);
+                let origin = me.callable_origin(initializer.expression).or(previous);
+                if let Some(origin) = &origin { me.a.callable_values.insert(symbol, origin.clone()); }
+                origin
+            });
         }
-        let Some(symbol) = self.value_symbol(expression) else {
-            return self.constructor_class(expression);
-        };
-        if let Some(class) = self.a.constructor_values.get(&symbol) { return Some(class.clone()); }
-        if !self.const_initializers.contains_key(&symbol) {
-            return self.constructor_class(expression);
-        }
-        self.with_const_initializer(symbol, |me, initializer| {
-            let previous = me.resolve_constructor_class(initializer.expression);
-            me.type_const_initializer(symbol, initializer);
-            let class = previous.or_else(|| me.constructor_class(initializer.expression));
-            if let Some(class) = &class { me.a.constructor_values.insert(symbol, class.clone()); }
-            class
-        })
+        self.callable_origin(expression)
     }
 
     /// Resolve a module initializer in its own lexical and type scope. Both
@@ -137,108 +154,93 @@ impl<'a> Infer<'a> {
         self.set_var_ty(symbol, hint.unwrap_or(actual));
     }
 
-    /// Follow an immutable factory to its checked body. A constructor return
-    /// annotation alone cannot identify a physical layout: it may expose a
-    /// base class while the body returns a larger subclass.
-    fn resolve_factory_class(&mut self, expression: &'a Expression<'a>) -> Option<String> {
-        let expression = expression.without_parentheses();
-        match expression {
-            Expression::TSAsExpression(cast) => return self.resolve_factory_class(&cast.expression),
-            Expression::TSSatisfiesExpression(cast) => return self.resolve_factory_class(&cast.expression),
-            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
-                let lambda = self.lam(expression.node_id())?;
-                return self.a.constructor_returns.get(&lambda.ll_name).cloned();
-            }
-            _ => {}
-        }
-        let symbol = self.value_symbol(expression)?;
-        self.with_const_initializer(symbol, |me, initializer| {
-            me.type_const_initializer(symbol, initializer);
-            me.resolve_factory_class(initializer.expression)
-        })
+    pub(super) fn constructor_class(&self, expression: &Expression<'a>) -> Option<String> {
+        self.callable_origin(expression).and_then(CallableOrigin::into_constructor)
     }
 
-    pub(super) fn constructor_class(&self, expression: &Expression<'a>) -> Option<String> {
+    fn callable_origin(&self, expression: &Expression<'a>) -> Option<CallableOrigin> {
         let expression = expression.without_parentheses();
-        if let Some(class) = self.class_value(expression) { return Some(class); }
+        if let Some(class) = self.class_value(expression) {
+            return Some(CallableOrigin::Constructor(class));
+        }
         if let Some(symbol) = self.value_symbol(expression)
-            && let Some(class) = self.a.constructor_values.get(&symbol)
+            && let Some(origin) = self.a.callable_values.get(&symbol)
         {
-            return Some(class.clone());
+            return Some(origin.clone());
         }
         match expression {
-            Expression::TSAsExpression(cast) => self.constructor_class(&cast.expression),
-            Expression::TSSatisfiesExpression(cast) => self.constructor_class(&cast.expression),
-            Expression::TSNonNullExpression(cast) => self.constructor_class(&cast.expression),
+            Expression::TSAsExpression(cast) => self.callable_origin(&cast.expression),
+            Expression::TSSatisfiesExpression(cast) => self.callable_origin(&cast.expression),
+            Expression::TSNonNullExpression(cast) => self.callable_origin(&cast.expression),
             Expression::ClassExpression(class) => self.a.local_class_nodes
-                .get(&(self.scope, class.node_id())).cloned(),
+                .get(&(self.scope, class.node_id())).cloned().map(CallableOrigin::Constructor),
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                self.lam(expression.node_id()).map(|lambda| CallableOrigin::Function(lambda.ll_name.clone()))
+            }
             Expression::Identifier(id) => {
+                if let Some(key) = self.fn_key(id.name.as_str()) {
+                    return Some(CallableOrigin::Function(key.clone()));
+                }
                 let sym = self.sym_of(id)?;
                 if let Some(class) = self.a.local_class_symbols.get(&(self.scope, sym)) {
-                    return Some(class.clone());
+                    return Some(CallableOrigin::Constructor(class.clone()));
                 }
                 match self.var_ty_of(sym)? {
                     Ty::Fn(sig) if sig.construct => match &sig.ret {
-                        Ty::Class(class) => Some(class.clone()),
+                        Ty::Class(class) => Some(CallableOrigin::Constructor(class.clone())),
                         _ => None,
                     },
                     _ => None,
                 }
             }
+            Expression::StaticMemberExpression(member) => {
+                let Dep::File(file) = self.module_of(&member.object)? else { return None };
+                self.exports[file as usize].get(member.property.name.as_str())?.func.clone()
+                    .map(CallableOrigin::Function)
+            }
             Expression::CallExpression(call) => {
-                if let Some(class) = self.a.constructor_calls.get(&(self.scope, call.node_id())) {
-                    return Some(class.clone());
+                if let Some(origin) = self.a.callable_calls.get(&(self.scope, call.node_id())) {
+                    return Some(origin.clone());
                 }
-                match call.callee.without_parentheses() {
-                    Expression::ArrowFunctionExpression(arrow) => {
-                        return self.constructor_return_class(GenericSyntax::Arrow(arrow));
-                    }
-                    Expression::FunctionExpression(function) => {
-                        return self.constructor_return_class(GenericSyntax::Fn(function));
-                    }
-                    _ => {}
-                }
-                let key = self.a.call_target.get(&(self.scope, call.node_id())).cloned()
-                    .or_else(|| match call.callee.without_parentheses() {
-                        Expression::Identifier(id) => self.fn_key(id.name.as_str()).cloned(),
-                        Expression::StaticMemberExpression(member) => {
-                            let Dep::File(file) = self.module_of(&member.object)? else { return None };
-                            self.exports[file as usize].get(member.property.name.as_str())?.func.clone()
-                        }
-                        _ => None,
-                    })?;
-                self.a.constructor_returns.get(&key).cloned()
+                let key = match self.a.call_target.get(&(self.scope, call.node_id())) {
+                    Some(key) => key.clone(),
+                    None => match self.callable_origin(&call.callee)? {
+                        CallableOrigin::Function(key) => key,
+                        CallableOrigin::Constructor(_) => return None,
+                    },
+                };
+                self.a.callable_returns.get(&key).cloned()
             }
             _ => None,
         }
     }
 
-    /// A physical base is known only when every return we can see names the
-    /// same class. Nested functions and class methods have their own returns.
-    pub(super) fn constructor_return_class(&self, body: GenericSyntax<'a>) -> Option<String> {
-        self.constructor_return_body(&body.body()?)
+    /// An origin is known only when every return names the same callable.
+    /// Nested functions and class methods have their own returns.
+    pub(super) fn callable_return_origin(&self, body: GenericSyntax<'a>) -> Option<CallableOrigin> {
+        self.callable_return_body(&body.body()?)
     }
 
-    fn constructor_return_body(&self, body: &LamBody<'a>) -> Option<String> {
-        struct Returns<'i, 'a> { infer: &'i Infer<'a>, classes: Vec<Option<String>> }
+    fn callable_return_body(&self, body: &LamBody<'a>) -> Option<CallableOrigin> {
+        struct Returns<'i, 'a> { infer: &'i Infer<'a>, origins: Vec<Option<CallableOrigin>> }
         impl<'a> Visit<'a> for Returns<'_, 'a> {
             fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
-                self.classes.push(statement.argument.as_ref().and_then(|expr| self.infer.constructor_class(expr)));
+                self.origins.push(statement.argument.as_ref().and_then(|expr| self.infer.callable_origin(expr)));
             }
             fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
             fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
             fn visit_class(&mut self, _: &Class<'a>) {}
         }
-        let mut returns = Returns { infer: self, classes: Vec::new() };
+        let mut returns = Returns { infer: self, origins: Vec::new() };
         match body {
             LamBody::Block(block) => returns.visit_function_body(block),
-            LamBody::Expr(expression) => returns.classes.push(self.constructor_class(expression)),
+            LamBody::Expr(expression) => returns.origins.push(self.callable_origin(expression)),
         }
         let mut result = None;
-        for class in returns.classes {
-            let class = class?;
-            if result.as_ref().is_some_and(|previous| previous != &class) { return None; }
-            result = Some(class);
+        for origin in returns.origins {
+            let origin = origin?;
+            if result.as_ref().is_some_and(|previous| previous != &origin) { return None; }
+            result = Some(origin);
         }
         result
     }
@@ -665,10 +667,10 @@ impl<'a> Infer<'a> {
             }
         }
         let name = self.lam(node).unwrap().ll_name.clone();
-        if let Some(class) = self.constructor_return_body(&body) {
-            self.a.constructor_returns.insert(name, class);
+        if let Some(class) = self.callable_return_body(&body) {
+            self.a.callable_returns.insert(name, class);
         } else {
-            self.a.constructor_returns.remove(&name);
+            self.a.callable_returns.remove(&name);
         }
         self.cur_fn = prev;
         self.binds_arguments.pop();

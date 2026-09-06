@@ -1144,12 +1144,11 @@ pub struct Analysis {
     /// Their layout is static, but their constructor and captures are values.
     pub local_class_nodes: HashMap<(u32, NodeId), String>,
     pub class_closures: HashMap<String, ClassClosure>,
-    /// The concrete class returned by a function whose public return type
-    /// may describe only a constructor interface.
-    pub constructor_returns: HashMap<String, String>,
-    /// Concrete factory results discovered through immutable closure values.
-    pub constructor_calls: HashMap<(u32, NodeId), String>,
-    pub constructor_values: HashMap<SymbolId, String>,
+    /// Concrete callable origins, independent of public structural views.
+    /// Returned functions let curried factories retain their final constructor.
+    pub callable_returns: HashMap<String, CallableOrigin>,
+    pub callable_calls: HashMap<(u32, NodeId), CallableOrigin>,
+    pub callable_values: HashMap<SymbolId, CallableOrigin>,
     pub static_alias_calls: HashSet<(u32, NodeId)>,
     pub class_base_signatures: HashMap<String, crate::ty::FnTy>,
     pub class_own_members: HashMap<String, HashSet<String>>,
@@ -1777,6 +1776,21 @@ impl Analysis {
     /// other element type has one shape, and `Repr` says nothing about it.
     pub fn elem_repr(&self, elem: &Ty) -> Repr {
         if elem.is_num() { self.num_elem } else { Repr::F64 }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum CallableOrigin {
+    Constructor(String),
+    Function(String),
+}
+
+impl CallableOrigin {
+    fn into_constructor(self) -> Option<String> {
+        match self {
+            Self::Constructor(class) => Some(class),
+            Self::Function(_) => None,
+        }
     }
 }
 

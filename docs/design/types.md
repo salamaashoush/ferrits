@@ -341,7 +341,10 @@ after its referenced interfaces are defined. Constructor values and factory
 closures share the same scope restoration and recursion guard.
 Immutable closure factories, including aliases and re-exports, retain the
 concrete class found in their checked body. Named functions and lambdas share
-that return-origin walk. A factory annotated to return a base constructor can
+that return-origin walk. It tracks returned functions as well as constructors,
+so curried factories retain their final class through nested calls. The same
+origin facts cover immutable aliases, calls, named bodies, and lambdas; runtime
+factory calls still execute once per class definition. A factory annotated to return a base constructor can
 therefore return a larger subclass without losing its fields or overrides;
 `closure_constructor_factory` checks this along with captured parameters and
 once-per-definition evaluation.

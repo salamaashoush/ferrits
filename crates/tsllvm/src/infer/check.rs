@@ -67,11 +67,11 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
-            let constructor = matches!(&sig.ret, Ty::Fn(sig) if sig.construct);
-            if f.return_type.is_some() && !constructor {
+            let callable = matches!(&sig.ret, Ty::Fn(_));
+            if f.return_type.is_some() && !callable {
                 continue;
             }
-            if sig.ret != Ty::Void && !constructor {
+            if sig.ret != Ty::Void && !callable {
                 continue;
             }
             let found = self.infer_body_return(GenericSyntax::Fn(f), &name, &sig);
@@ -97,10 +97,10 @@ impl<'a> Infer<'a> {
             LamBody::Block(block) => self.first_return_ty(&block.statements),
             LamBody::Expr(expr) => Some(self.tc_expr(expr, None)),
         };
-        if let Some(class) = self.constructor_return_class(body) {
-            self.a.constructor_returns.insert(name.to_string(), class);
+        if let Some(class) = self.callable_return_origin(body) {
+            self.a.callable_returns.insert(name.to_string(), class);
         } else {
-            self.a.constructor_returns.remove(name);
+            self.a.callable_returns.remove(name);
         }
         self.in_async = prev_async;
         self.cur_fn = prev;

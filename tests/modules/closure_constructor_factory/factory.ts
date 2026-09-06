@@ -17,3 +17,6 @@ export const make = original;
 export const makeLocal = (n: number) => {
   return class { value: number = n; };
 };
+export const curried: (n: number) => () => typeof Base = (n: number) => {
+  return () => { calls += n; return Bigger; };
+};
