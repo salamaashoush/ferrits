@@ -3277,6 +3277,39 @@ impl<'a> Builder<'a> {
         let callable = |t: &Ty| {
             matches!(t.inner(), Ty::Fn(_) | Ty::Sum(_))
         };
+        // A field every member of a union declares, which has no one offset:
+        // the read is the switch `union_field` writes and the call is through
+        // what came out. The checker allows it for the same reason it allows
+        // `const g = x.go; g()`, which is the same two steps written down.
+        if let Ty::Union(u) = &base {
+            let info = self.a.unions[*u as usize].clone();
+            if prop == info.tag {
+                return Ok(None);
+            }
+            let mut held: Option<Ty> = None;
+            for (_, o) in &info.members {
+                match self.a.member_fields(o).into_iter().find(|f| f.name == prop) {
+                    Some(f) if callable(&f.ty) => match &held {
+                        None => held = Some(f.ty.inner().clone()),
+                        Some(t) if *t == *f.ty.inner() => {}
+                        Some(_) => return Ok(None),
+                    },
+                    _ => return Ok(None),
+                }
+            }
+            let Some(Ty::Fn(sig)) = held else { return Ok(None) };
+            let fty = Ty::Fn(sig.clone());
+            let value =
+                self.union_field(recv, *u, prop, &fty, Repr::F64, c.span)?;
+            let held = self.into_temp(value, fty, Repr::F64);
+            let args = self.closure_args(c, &sig)?;
+            let n = c.arguments.len();
+            let rv =
+                self.closure_call(Callee::Closure(held), args, n, sig.ret.clone(), Repr::F64);
+            let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone())?;
+            let (rv, _, _) = self.convert(rv, t, r, ty, repr);
+            return Ok(Some(rv));
+        }
         let (index, owner, fty) = match &base {
             Ty::Shape(i) => {
                 let sh = &self.a.shapes[*i as usize];

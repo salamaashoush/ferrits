@@ -369,6 +369,20 @@ first overload every time: a hintless quiet pass over an unannotated lambda
 once picked a signature and compiled the body against a promise the call
 never made.
 
+**A member every member of a union declares is callable without narrowing.**
+Reading one as a value was already the rule, the members being laid out
+separately so the read is a switch over the tag the object carries with one
+load per arm and the same type out of every one. Calling it was not, so
+`const g = x.go; g()` compiled and `x.go()` did not, which is one mechanism
+reached by two spellings. A method in an interface is a field holding a
+function here, so the call is through what the switch answered and
+`union_field` is the one place that writes it.
+
+It is worth a single site in Effect, whose unions carry classes rather than
+interfaces and reach their methods through a vtable slot that has no such
+read. What it is worth is the two spellings agreeing, which is the kind of gap
+that turns into a refusal a reader cannot act on.
+
 `symbol` has no answer at all. Every property key here is a string, so there
 is no type whose values are symbols, and `Symbol()` is refused as a decision
 rather than a gap.

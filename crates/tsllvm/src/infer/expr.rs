@@ -4421,6 +4421,32 @@ impl<'a> Infer<'a> {
     /// which matching `Ty::Fn` exactly does not see, so the property looked
     /// like it was not there at all.
     pub(super) fn callable_field(&self, recv: &Ty, prop: &str) -> Option<(Box<crate::ty::FnTy>, bool)> {
+        // A field every member of a union declares at one type is readable
+        // without narrowing, and one holding a function is callable for the
+        // same reason: the read is the switch over the tag the object already
+        // carries, and the call is through whatever came out. `const g = x.go;
+        // g()` compiled and `x.go()` did not, which is one mechanism reached
+        // by two spellings.
+        if let Ty::Union(u) = recv {
+            let info = self.a.unions.get(*u as usize)?;
+            if prop == info.tag {
+                return None;
+            }
+            let mut common: Option<Ty> = None;
+            for (_, o) in &info.members {
+                let f = self.a.member_fields(o).into_iter().find(|f| f.name == prop)?;
+                match &common {
+                    None => common = Some(f.ty),
+                    Some(t) if *t == f.ty => {}
+                    Some(_) => return None,
+                }
+            }
+            let ty = common?;
+            return match ty.inner() {
+                Ty::Fn(f) => Some((f.clone(), ty.is_opt())),
+                _ => None,
+            };
+        }
         let ty = match recv {
             // An interface's members are the layout's fields, and a call
             // through one goes to the witness's table rather than to a slot of

@@ -379,6 +379,69 @@ impl<'a> Builder<'a> {
     /// Read a property off a receiver that has already been evaluated. Shared
     /// with the optional-chain lowering, which has to evaluate the object
     /// itself so it can test it first.
+    /// A field every member of a union declares, read without narrowing.
+    ///
+    /// The members are laid out separately, so the field has no shared offset
+    /// and the read is a switch over the tag the object already carries with
+    /// one load per arm. What comes out is the same type whichever ran, which
+    /// is what checking established before it got here.
+    ///
+    /// Its own function because a call through such a field wants the same
+    /// switch: `x.go()` where every member declares `go` is this read and then
+    /// a call through what it answered.
+    pub(in crate::build) fn union_field(
+        &mut self,
+        o: &Operand,
+        u: u32,
+        prop: &str,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<RValue> {
+        let info = self.a.unions[u as usize].clone();
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut bodies: Vec<(BlockId, FieldOwner, usize, crate::infer::Field)> = Vec::new();
+        for (_, owner) in &info.members {
+            let fields = self.a.member_fields(owner);
+            let Some(id) = self.a.layout_id(owner) else {
+                return err(self.file, span, "unknown object layout");
+            };
+            let Some(at) = fields.iter().position(|f| f.name == prop) else {
+                return err(
+                    self.file,
+                    span,
+                    format!("`{prop}` needs `{}` narrowed to one member first", info.tag),
+                );
+            };
+            let b = self.fresh();
+            arms.push((Const::Int(i64::from(id)), b));
+            bodies.push((b, owner.clone(), at, fields[at].clone()));
+        }
+        let Some(l) = o.local() else {
+            return err(self.file, span, "this field access is not supported yet in the MIR builder");
+        };
+        let idx = self.into_temp(RValue::UnionIndex(o.clone()), Ty::Num, Repr::Int);
+        let out = self.temp(ty.clone(), repr);
+        let join = self.fresh();
+        let default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: idx, arms, default });
+        for (b, owner, at, f) in bodies {
+            self.start(b);
+            let place = Place::Field { base: l, index: at as u32, owner };
+            let (rv, _, _) = self.convert(RValue::Load(place), f.ty, f.repr, ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+        }
+        // Every tag was written by a member of this union, so the default
+        // cannot be reached; it answers the type's zero rather than trapping,
+        // which is what an unreachable arm has to do to stay well formed.
+        self.start(default);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(ty, repr))));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
     pub(in crate::build) fn member_on(
         &mut self,
         recv: (Operand, Ty, Repr),
@@ -549,60 +612,8 @@ impl<'a> Builder<'a> {
             // one read per arm. What comes out is the same type whichever ran,
             // which is what checking established before it got here.
             if prop != info.tag {
-                let mut arms: Vec<(Const, BlockId)> = Vec::new();
-                let mut bodies: Vec<(BlockId, FieldOwner, usize, crate::infer::Field)> =
-                    Vec::new();
-                for (_, owner) in &info.members {
-                    let fields = self.a.member_fields(owner);
-                    let Some(id) = self.a.layout_id(owner) else {
-                        return err(self.file, span, "unknown object layout");
-                    };
-                    let Some(at) = fields.iter().position(|f| f.name == prop) else {
-                        return err(
-                            self.file,
-                            span,
-                            format!(
-                                "`{prop}` needs `{}` narrowed to one member first",
-                                info.tag
-                            ),
-                        );
-                    };
-                    let b = self.fresh();
-                    arms.push((Const::Int(i64::from(id)), b));
-                    bodies.push((b, owner.clone(), at, fields[at].clone()));
-                }
-                let Some(l) = o.local() else {
-                    return err(self.file, span, "this field access is not supported yet in the MIR builder");
-                };
-                let idx = self.into_temp(RValue::UnionIndex(o.clone()), Ty::Num, Repr::Int);
-                let out = self.temp(ty.clone(), repr);
-                let join = self.fresh();
-                let default = self.fresh();
-                self.terminate(Term::Switch { scrutinee: idx, arms, default });
-                for (b, owner, at, f) in bodies {
-                    self.start(b);
-                    let place = Place::Field { base: l, index: at as u32, owner };
-                    let (rv, _, _) =
-                        self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr);
-                    self.emit(StmtKind::Assign(Place::Local(out), rv));
-                    self.terminate(Term::Goto(join));
-                }
-                // Every tag was written by a member of this union, so the
-                // default cannot be reached; it answers the type's zero rather
-                // than trapping, which is what an unreachable arm has to do to
-                // stay well formed.
-                self.start(default);
-                self.emit(StmtKind::Assign(
-                    Place::Local(out),
-                    RValue::Use(zero_of(&ty, repr)),
-                ));
-                self.terminate(Term::Goto(join));
-                self.start(join);
-                return Ok((
-                    RValue::Use(Operand::Copy(Place::Local(out))),
-                    ty,
-                    repr,
-                ));
+                let rv = self.union_field(&o, *u, prop, &ty, repr, span)?;
+                return Ok((rv, ty, repr));
             }
             // A whole-number discriminant is not in the string table, so the
             // read is the member's own literal picked by which member it is.
