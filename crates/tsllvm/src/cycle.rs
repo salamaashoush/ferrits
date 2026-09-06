@@ -20,7 +20,8 @@
 //! a self-loop.
 //!
 //! **Only what the collector can walk is in the graph.** A field of a type the
-//! traversal cannot follow is not an edge: a cycle running through a promise is not collected, and leaving it out of the graph is what stops the
+//! traversal cannot follow is not an edge. A promise is not yet traced;
+//! leaving it out of the graph stops the
 //! objects on either side of it being buffered for a collection that could
 //! never free them. Nothing is unsafe about the omission. The reference the
 //! untraceable value holds is never trial-decremented, so everything behind it
@@ -46,7 +47,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::infer::Analysis;
-use crate::mir::{EnvSlot, FieldOwner, FrameSlot};
+use crate::mir::{EnvSlot, FieldOwner};
 use crate::ty::Ty;
 
 /// The layouts a cycle can pass through, and the identifier each one carries.
@@ -65,6 +66,7 @@ pub struct Cyclic {
     pub table: Vec<Option<FieldOwner>>,
     /// What `Analysis` holds about tuples and unions, carried here so that
     /// asking where a field keeps its count needs nothing else.
+    tagged: HashMap<Ty, Vec<(Ty, crate::ty::SumSlot, u8)>>,
     tuple_of: HashMap<Vec<Ty>, u32>,
     union_members: HashMap<u32, Vec<FieldOwner>>,
 }
@@ -91,6 +93,24 @@ impl Cyclic {
     /// trial decrement expected to take back and did not.
     pub fn traced_child(&self, ty: &Ty) -> Option<u32> {
         match ty.inner() {
+            Ty::Unknown | Ty::Sum(_) => {
+                let slots = self.tagged.get(ty.inner())?;
+                let mut encoding = CHILD_TAGGED;
+                for (member, slot, tag) in slots {
+                    let child = match slot {
+                        crate::ty::SumSlot::Desc => Some(CHILD_OBJECT),
+                        crate::ty::SumSlot::Ptr => match member.inner() {
+                            Ty::Array(_) | Ty::Dict(_) | Ty::Map(..) | Ty::Set(_) => Some(CHILD_HEAD),
+                            _ => self.traced_child(member),
+                        },
+                        _ => None,
+                    };
+                    if let Some(child) = child {
+                        encoding |= child << (2 + 2 * u32::from(*tag));
+                    }
+                }
+                (encoding != CHILD_TAGGED).then_some(encoding)
+            }
             Ty::Class(c) => {
                 self.id.contains_key(&FieldOwner::Class(c.clone())).then_some(CHILD_OBJECT)
             }
@@ -145,17 +165,26 @@ impl Cyclic {
 /// value's count is the eight bytes in front of it or its first field.
 pub const CHILD_OBJECT: u32 = 1;
 pub const CHILD_HEAD: u32 = 2;
+pub const CHILD_TAGGED: u32 = 3;
 
 /// The layout graph, then the layouts that reach themselves in it, then
 /// everything the walk has to pass through to get from one to the next.
-pub fn analyse(a: &Analysis, envs: &[Vec<EnvSlot>], frames: &[Vec<FrameSlot>]) -> Cyclic {
-    let _ = frames;
+pub fn analyse(
+    a: &Analysis,
+    envs: &[Vec<EnvSlot>],
+    described: &[Ty],
+    function_properties: bool,
+) -> Cyclic {
     let mut g =
-        Graph { a, edges: HashMap::default(), nodes: Vec::new(), has_closures: false };
-    g.build(envs);
+        Graph { a, described, edges: HashMap::default(), nodes: Vec::new(), has_closures: false };
+    g.build(envs, function_properties);
     let candidate = g.self_reaching();
+    let tagged = std::iter::once(Ty::Unknown)
+        .chain((0..a.sums.len() as u32).map(Ty::Sum))
+        .filter_map(|ty| a.tagged_slots(&ty).map(|slots| (ty, slots)))
+        .collect();
     if candidate.is_empty() {
-        return Cyclic::default();
+        return Cyclic { tagged, ..Cyclic::default() };
     }
 
     // Everything reachable from a candidate needs an identifier too. The walk
@@ -211,7 +240,7 @@ pub fn analyse(a: &Analysis, envs: &[Vec<EnvSlot>], frames: &[Vec<FrameSlot>]) -
         .enumerate()
         .map(|(i, u)| (i as u32, u.members.iter().map(|(_, m)| m.clone()).collect()))
         .collect();
-    Cyclic { id, candidate, table, tuple_of: a.tuple_shape.clone(), union_members }
+    Cyclic { id, candidate, table, tagged, tuple_of: a.tuple_shape.clone(), union_members }
 }
 
 /// A total order over layouts, so the identifiers are the same on every run.
@@ -231,6 +260,7 @@ fn owner_key(o: &FieldOwner) -> (u8, u32, String) {
 
 struct Graph<'a> {
     a: &'a Analysis,
+    described: &'a [Ty],
     edges: HashMap<FieldOwner, Vec<FieldOwner>>,
     nodes: Vec<FieldOwner>,
     /// Whether the program has a lambda at all. A slot of function type in one
@@ -247,7 +277,7 @@ impl Graph<'_> {
         self.edges.insert(o, out);
     }
 
-    fn build(&mut self, envs: &[Vec<EnvSlot>]) {
+    fn build(&mut self, envs: &[Vec<EnvSlot>], function_properties: bool) {
         self.has_closures = !envs.is_empty();
         // A captured environment is a layout like any other. A slot holding a
         // cell is not an edge: the cell is an allocation of its own that the
@@ -269,7 +299,8 @@ impl Graph<'_> {
         // every environment behind the one node is what makes that release
         // nothing at all.
         if self.has_closures {
-            let all = (0..envs.len() as u32).map(FieldOwner::Env).collect();
+            let mut all: Vec<_> = (0..envs.len() as u32).map(FieldOwner::Env).collect();
+            if function_properties { all.extend(self.reach_all(&[Ty::Unknown])); }
             self.node(FieldOwner::Closure, all);
         }
         let classes: Vec<String> = self.a.class_order.clone();
@@ -320,6 +351,18 @@ impl Graph<'_> {
             }
         };
         match t.inner() {
+            Ty::Unknown | Ty::Sum(_) => {
+                if let Some(members) = self.a.tagged_members(t.inner()) {
+                    for member in members {
+                        self.reach(&member, out, seen, depth + 1);
+                    }
+                }
+            }
+            Ty::Described => {
+                for member in self.described {
+                    self.reach(member, out, seen, depth + 1);
+                }
+            }
             Ty::Class(c) => {
                 // The field holds whichever class was constructed, so every
                 // one that derives from this is reachable through it.

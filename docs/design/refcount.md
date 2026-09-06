@@ -592,7 +592,7 @@ reproducible` keeps holding.
 
 **What cannot be walked is not walked through.** Only what the collector can
 walk is in the graph. A field of a type the traversal cannot follow is not an
-edge, so a cycle running through a promise or a described box is not
+edge, so a cycle running through a promise is not
 collected, and leaving it out of the graph is what stops the objects on either
 side of it being buffered for a collection that could never free them. Nothing
 is unsafe about the omission: the reference the untraceable value holds is
@@ -637,8 +637,24 @@ reference counting. The collector separates child release from block freeing,
 including a buffered map whose reference count reaches zero before collection.
 `tests/leaks/map_cycles.ts` exercises key and value cycles, captured callbacks,
 ordinary string payloads, cleared containers and a surviving external root.
-Captured mutable cells and described boxes still need tracing; cycles through
-those allocations remain leaks.
+Described boxes are distinct collector nodes. Their descriptor indexes the
+same element-operation table used by containers, so traversal and release do
+not need a second type registry. Tagged `unknown` and sum values carry child
+metadata with two bits per tag; emitted field traversal and runtime container
+traversal decode the same representation. Arrays also offer candidate roots,
+including cycles containing no compiler-owned layout.
+
+Collector buffers are thread-local. Workers finish collection before posting
+exit and retiring their allocation arenas; parallel threads collect before
+sleeping. The process exit hook is registered once. Function-property cleanup
+collects references released by persistent function roots.
+
+`tests/leaks/function_property_cycles.ts`, `unknown_cycles.ts` and
+`unknown_container_cycles.ts` cover callback boxes, externally shared boxes,
+container-only cycles and cleared buffered containers. The concurrent worker
+fixture is `tests/modules/worker_box_cycles/main.ts`.
+Captured mutable cells and promises still need tracing; cycles through those
+allocations remain leaks.
 
 ## Checking it
 
@@ -730,7 +746,7 @@ so a last read passed to one still pays its pair.
 `Report::cancelled` is printed and never incremented, so `TSLLVM_RC_STATS`
 counts what was emitted and not what was elided.
 
-A cycle through a promise, a described box or a captured variable something
+A cycle through a promise or a captured variable something
 assigns to is not collected and leaks. These are remaining implementation gaps:
 the collector needs a traversal for each owned allocation before it can
 trial-decrement the references held inside it.

@@ -573,7 +573,7 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 // thrown: only the throw site knows the type, and only the catch site knows
 // that anybody wants one.
 void *tsi_unknown_desc(void *v, int64_t id) {
-  void *box = ts_alloc_raw(16, TS_OBJ_PLAIN);
+  void *box = ts_alloc_raw(16, TS_OBJ_DESC);
   memcpy(box, &id, sizeof id);
   memcpy((char *)box + 8, &v, sizeof v);
   return tsi_unknown(box, TSI_UNK_DESC);
@@ -830,7 +830,8 @@ void ts_obj_dup(void *p) {
   // than into the count.
   if (tsi_rc_read(&h->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN)
+  if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN &&
+      (h->kind & TS_KIND_MASK) != TS_OBJ_DESC)
     rc_fail("dup of an object with a corrupt kind, probably already freed", p);
 #endif
   tsi_rc_dup(&h->rc);
@@ -844,7 +845,8 @@ int32_t ts_obj_release(void *p) {
   TsHeader *h = ts_header(p);
   if (tsi_rc_read(&h->rc) == TS_RC_PERSISTENT) return 0;
 #ifdef TS_RC_CHECK
-  if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN)
+  if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN &&
+      (h->kind & TS_KIND_MASK) != TS_OBJ_DESC)
     rc_fail("drop of an object with a corrupt kind, probably already freed", p);
 #endif
   return tsi_rc_release(&h->rc);
@@ -980,6 +982,7 @@ void tsi_function_properties_finish(void) {
     ts_map_drop(properties);
     ts_free(root, sizeof(*root));
   }
+  tsi_collect_cycles();
 }
 
 void ts_function_property_set(void *value, TsString *name, void *property,

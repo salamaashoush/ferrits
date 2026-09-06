@@ -703,6 +703,8 @@ static void *worker_thread(void *arg) {
   // the parent may run the delivery and drop the last one, and `w` is then
   // gone. The message holds one of its own, so this cannot be the last.
   worker_release(w);
+  // Finish this thread's collection before publishing exit or retiring its arena.
+  tsi_cycle_finish();
   post_to(w, TS_END_HOST, m);
   tsi_arena_retire();
   return NULL;

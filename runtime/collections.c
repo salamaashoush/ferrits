@@ -65,7 +65,7 @@ TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops)
 void ts_array_dup(TsArray *a) {
   if (!a || tsi_rc_read(&a->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (a->kind != TS_OBJ_ARRAY)
+  if ((a->kind & TS_KIND_MASK) != TS_OBJ_ARRAY)
     rc_fail("dup of an array with a corrupt kind, probably already freed", a);
 #endif
   tsi_rc_dup(&a->rc);
@@ -79,10 +79,14 @@ __attribute__((noinline)) static void array_free(TsArray *a);
 void ts_array_drop(TsArray *a) {
   if (!a || tsi_rc_read(&a->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (a->kind != TS_OBJ_ARRAY)
+  if ((a->kind & TS_KIND_MASK) != TS_OBJ_ARRAY)
     rc_fail("drop of an array with a corrupt kind, probably already freed", a);
 #endif
-  if (!tsi_rc_release(&a->rc)) return;
+  if (!tsi_rc_release(&a->rc)) {
+    if (tsi_rc_read(&a->rc) > 0 && !a->owner && a->eops && a->eops->child)
+      tsi_cycle_candidate((TsCounted *)a);
+    return;
+  }
   // At one, because `array_free` and everything under it read the count the
   // way a thread-local value carries it. A shared array reaches its last
   // reference from below, which leaves a zero that means persistent.
@@ -154,40 +158,9 @@ void ts_share_elems(void *p, void (*f)(void *)) {
 
 // The blocks an array is made of, without touching the elements.
 //
-// Only the cycle collector calls it: the elements of an array it is freeing
-// have already been accounted for by the trial decrement, and the ones that
-// were not are released by the caller before it gets here.
+// Normal release and cycle collection both arrive after releasing elements.
+// Keeping block cleanup here also preserves buffered roots until collection.
 void tsi_array_free_blocks(TsArray *a) {
-  if (a->owner) {
-    tsi_view_release(a->owner, a);
-    a->owner = NULL;
-    a->data = NULL;
-    tsi_stat_release(sizeof(TsArray));
-    free(a);
-    return;
-  }
-  tsi_stat_release((size_t)(a->cap * a->elem_size));
-  free(a->data);
-  a->data = NULL;
-  tsi_stat_release(sizeof(TsArray));
-  free(a);
-}
-
-__attribute__((noinline)) static void array_free(TsArray *a) {
-  if (a->eops && a->eops->drop) {
-    // The stride, the payload and the release are held rather than read per
-    // element. The call in the loop can write anything as far as the compiler
-    // knows, so it reloaded all four of them each time round and put an `imul`
-    // on the critical path; releasing a thousand strings was 20 instructions
-    // an element where the work is four. Nothing under here can move this
-    // array: its count is at one and the only reference left is the one being
-    // let go, so an element that reaches back is a cycle, which is the
-    // collector's and not this loop's.
-    void (*drop)(void *) = a->eops->drop;
-    const char *at = a->data;
-    int64_t w = a->elem_size;
-    for (int64_t i = 0, n = a->len; i < n; i++, at += w) drop(ts_load_ptr(at));
-  }
   // A view frees nothing of the payload: the bytes belong to the buffer and to
   // every other view of it, and what it gives back is the reference it holds.
   if (a->owner) {
@@ -212,6 +185,29 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
   memset(a, TS_POISON, sizeof(TsArray));
 #endif
   free(a);
+}
+
+__attribute__((noinline)) static void array_free(TsArray *a) {
+  // A buffered root whose last reference is gone must not be mistaken for
+  // an externally held value if a child release triggers collection.
+  if (!a->owner && a->eops && a->eops->child) a->rc = 0;
+  if (a->eops && a->eops->drop) {
+    // The stride, the payload and the release are held rather than read per
+    // element. The call in the loop can write anything as far as the compiler
+    // knows, so it reloaded all four of them each time round and put an `imul`
+    // on the critical path; releasing a thousand strings was 20 instructions
+    // an element where the work is four. Nothing under here can move this
+    // array: its last external reference is being released, so an element
+    // that reaches back would be a cycle, which is the
+    // collector's and not this loop's.
+    void (*drop)(void *) = a->eops->drop;
+    const char *at = a->data;
+    int64_t w = a->elem_size;
+    for (int64_t i = 0, n = a->len; i < n; i++, at += w) drop(ts_load_ptr(at));
+  }
+  if (!a->owner && a->eops && a->eops->child)
+    tsi_cycle_free((TsCounted *)a);
+  else tsi_array_free_blocks(a);
 }
 
 /// Every element a new array copied out of an existing one is a second

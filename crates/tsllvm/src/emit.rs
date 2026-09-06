@@ -63,6 +63,7 @@ const TRUE_VALUE: &str =
 /// union puts its layout index in the high bits, which is why the runtime
 /// masks before comparing.
 const TS_OBJ_PLAIN: u32 = 0x4F;
+const TS_OBJ_DESC: u32 = 0x9A;
 /// The bytes a compiler-laid-out value's count sits behind its pointer, which
 /// is the runtime's `TS_HDR`.
 const TS_HDR: i64 = 8;
@@ -427,6 +428,14 @@ impl<'a> Emitter<'a> {
 
     // ------------------------------------------------------------ module
 
+    pub fn analyse_cycles(&mut self, bodies: &[Body]) {
+        self.desc_types = described_types(bodies, self.a);
+        self.cyclic = crate::cycle::analyse(
+            self.a, &self.envs, &self.desc_types,
+            reaches_helper(bodies, |name| name == "ts_function_property_set"),
+        );
+    }
+
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
         self.drains_loop = drains_loop(bodies);
         self.sets_exit_code = reaches_helper(bodies, |n| n == "ts_set_exit_code");
@@ -435,10 +444,13 @@ impl<'a> Emitter<'a> {
         self.drains_port = reaches_helper(bodies, |n| {
             matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
         });
-        self.desc_types = described_types(bodies, self.a);
+        let desc_ops: Vec<_> = self.desc_types.clone().iter()
+            .map(|ty| format!("ptr {}", self.elem_ops_symbol(ty))).collect();
         let mut m = String::new();
         let _ = writeln!(m, "; ModuleID = '{module_name}'");
         m.push_str(PRELUDE);
+        let _ = writeln!(m, "@tsi_desc_count = constant i32 {}", desc_ops.len());
+        let _ = writeln!(m, "@tsi_desc_ops = constant [{} x ptr] [{}]", desc_ops.len(), desc_ops.join(", "));
 
         // String literals are constants in read-only memory with a count of
         // zero, which is what marks them persistent so a release leaves them
@@ -895,12 +907,12 @@ impl<'a> Emitter<'a> {
             m.push_str("\n@tsi_exc = external thread_local global ptr\n");
             m.push_str("@tsi_exc_ops = external thread_local global ptr\n");
         }
-        if !self.cyclic.is_empty() {
-            m.push_str("\ndeclare void @tsi_cycle_candidate(ptr)\n");
-            m.push_str("declare void @tsi_cycle_finish()\n");
-            m.push_str("declare void @tsi_cycle_free(ptr)\n");
-            m.push_str("declare i32 @tsi_traceable(ptr)\n");
-        }
+        // Runtime containers and described boxes can form cycles even when
+        // no compiler-owned layout needs a trace table.
+        m.push_str("\ndeclare void @tsi_cycle_candidate(ptr)\n");
+        m.push_str("declare void @tsi_cycle_finish()\n");
+        m.push_str("declare void @tsi_cycle_free(ptr)\n");
+        m.push_str("declare i32 @tsi_traceable(ptr)\n");
         m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
         // The two a wasm function takes. Neither claims `mustprogress`: a
         // `loop` with no exit is a legal wasm program that has to keep
@@ -3477,7 +3489,18 @@ impl<'a> Emitter<'a> {
         self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
         let last = self.t();
         self.line(format!("{last} = icmp ne i32 {dead}, 0"));
-        self.line(format!("br i1 {last}, label %free, label %done"));
+        self.rt_used("tsi_traceable");
+        self.rt_used("tsi_cycle_candidate");
+        self.rt_used("tsi_cycle_free");
+        self.line("%header = getelementptr inbounds i8, ptr %p, i64 -8");
+        self.line(format!("br i1 {last}, label %free, label %alive"));
+        self.body.push_str("alive:\n");
+        self.line("%traced = call i32 @tsi_traceable(ptr %header)");
+        self.line("%candidate = icmp ne i32 %traced, 0");
+        self.line("br i1 %candidate, label %buffer, label %done");
+        self.body.push_str("buffer:\n");
+        self.line("call void @tsi_cycle_candidate(ptr %header)");
+        self.line("br label %done");
         self.body.push_str("free:\n");
         if live.is_empty() {
             self.line("br label %gone");
@@ -3499,8 +3522,7 @@ impl<'a> Emitter<'a> {
             }
         }
         self.body.push_str("gone:\n");
-        self.rt_used("ts_free");
-        self.line("call void @ts_free(ptr %p, i64 16)");
+        self.line("call void @tsi_cycle_free(ptr %header)");
         self.line("br label %done");
         self.body.push_str("done:\n");
         self.line("ret void");
@@ -4226,13 +4248,7 @@ impl<'a> Emitter<'a> {
             let go = format!("tg{}", self.tmp);
             self.line(format!("br i1 {null}, label %{skip}, label %{go}"));
             let _ = writeln!(self.body, "{go}:");
-            let hdr = if child == crate::cycle::CHILD_OBJECT {
-                let h = self.t();
-                self.line(format!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
-                h
-            } else {
-                v
-            };
+            let hdr = self.child_header(&v, child);
             self.line(format!("call void %visit(ptr {hdr})"));
             self.line(format!("br label %{skip}"));
             let _ = writeln!(self.body, "{skip}:");
@@ -4252,44 +4268,22 @@ impl<'a> Emitter<'a> {
     /// all, so nothing reaches this for one of those.
     fn closure_trace_body(&mut self) -> String {
         let sym = trace_symbol(&FieldOwner::Closure);
-        let saved = std::mem::take(&mut self.body);
-        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
-
-        let obj = self.t();
-        self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
-        let pe = self.t();
-        self.line(format!(
-            "{pe} = getelementptr inbounds %TsClosure, ptr {obj}, i32 0, i32 1"
-        ));
-        let env = self.t();
-        self.line(format!("{env} = load ptr, ptr {pe}"));
-        let null = self.t();
-        self.line(format!("{null} = icmp eq ptr {env}, null"));
-        self.line(format!("br i1 {null}, label %done, label %go"));
-        self.body.push_str("go:\n");
-        let hdr = self.t();
-        self.line(format!("{hdr} = getelementptr inbounds i8, ptr {env}, i64 -{TS_HDR}"));
-        self.line(format!("call void %visit(ptr {hdr})"));
-        self.line("br label %done");
-        self.body.push_str("done:\n");
-        self.line("ret void");
-
-        let body = std::mem::replace(&mut self.body, saved);
-        self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n{body}}}\n")
+        format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n  %object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}\n  %envslot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 1\n  %env = load ptr, ptr %envslot\n  %absent = icmp eq ptr %env, null\n  br i1 %absent, label %properties, label %environment\nenvironment:\n  %header = getelementptr inbounds i8, ptr %env, i64 -{TS_HDR}\n  call void %visit(ptr %header)\n  br label %properties\nproperties:\n  %slot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 4\n  %map = load ptr, ptr %slot\n  call void %visit(ptr %map)\n  ret void\n}}\n")
     }
 
-    /// Release the property table of a doomed closure.
-    ///
-    /// Its environment is the reference the trial decrement already took, and
-    /// that holds however the environment was laid out: `src/cycle.rs` puts
-    /// every one of them behind the single closure node, so a closure the walk
-    /// can follow never has an environment it cannot. Maps are not yet traced,
-    /// so the property table still needs its ordinary release here.
+    /// The environment is always traced; a property map may be untraced.
     fn closure_crelease_body(&mut self) -> String {
         let sym = crelease_symbol(&FieldOwner::Closure);
-        self.rt_used("ts_map_drop");
-        format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n  %object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}\n  %slot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 4\n  %properties = load ptr, ptr %slot\n  call void @ts_map_drop(ptr %properties)\n  ret void\n}}\n")
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        self.line(format!("%object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
+        self.line("%slot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 4");
+        self.line("%properties = load ptr, ptr %slot");
+        self.release_if_untraced("%properties", &Ty::Dict(Box::new(Ty::Unknown)));
+        self.line("ret void");
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n{body}}}\n")
     }
 
     /// What a value the collector proved unreachable still has to let go of.
@@ -4325,12 +4319,10 @@ impl<'a> Emitter<'a> {
                 // none and it did not. That is the same question an array
                 // already asks of each element, asked here for the same
                 // reason.
-                if matches!(ty.inner(), Ty::Fn(_) | Ty::Map(..) | Ty::Dict(_) | Ty::Set(_)) {
-                    let fp = self.field_ptr(&obj, i, owner);
-                    let v = self.t();
-                    self.line(format!("{v} = load ptr, ptr {fp}"));
-                    self.release_if_untraced(&v, &ty);
-                }
+                let fp = self.field_ptr(&obj, i, owner);
+                let v = self.t();
+                self.line(format!("{v} = load ptr, ptr {fp}"));
+                self.release_if_untraced(&v, &ty);
                 continue;
             }
             let fp = self.field_ptr(&obj, i, owner);
@@ -4350,6 +4342,48 @@ impl<'a> Emitter<'a> {
         format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n{body}}}\n")
     }
 
+    /// Decode the collector's child metadata without a runtime call. Tagged
+    /// values use the same two bits per tag as `tsi_child_of` in the runtime.
+    fn child_header(&mut self, value: &str, child: u32) -> String {
+        if child == crate::cycle::CHILD_HEAD { return value.to_string(); }
+        if child == crate::cycle::CHILD_OBJECT {
+            let header = self.t();
+            self.line(format!("{header} = getelementptr inbounds i8, ptr {value}, i64 -{TS_HDR}"));
+            return header;
+        }
+        let word = self.t();
+        self.line(format!("{word} = ptrtoint ptr {value} to i64"));
+        let tag = self.t();
+        self.line(format!("{tag} = and i64 {word}, 7"));
+        let twice = self.t();
+        self.line(format!("{twice} = shl i64 {tag}, 1"));
+        let shift = self.t();
+        self.line(format!("{shift} = add i64 {twice}, 2"));
+        let shifted = self.t();
+        self.line(format!("{shifted} = lshr i64 {child}, {shift}"));
+        let kind = self.t();
+        self.line(format!("{kind} = and i64 {shifted}, 3"));
+        let bare = self.t();
+        self.line(format!("{bare} = and i64 {word}, -8"));
+        let object = self.t();
+        self.line(format!("{object} = icmp eq i64 {kind}, 1"));
+        let offset = self.t();
+        self.line(format!("{offset} = select i1 {object}, i64 {TS_HDR}, i64 0"));
+        let address = self.t();
+        self.line(format!("{address} = sub i64 {bare}, {offset}"));
+        let pointer = self.t();
+        self.line(format!("{pointer} = inttoptr i64 {address} to ptr"));
+        let present = self.t();
+        self.line(format!("{present} = icmp ne i64 {bare}, 0"));
+        let counted = self.t();
+        self.line(format!("{counted} = icmp ne i64 {kind}, 0"));
+        let active = self.t();
+        self.line(format!("{active} = and i1 {present}, {counted}"));
+        let header = self.t();
+        self.line(format!("{header} = select i1 {active}, ptr {pointer}, ptr null"));
+        header
+    }
+
     /// Release a child only when the trial traversal left its count alone.
     fn release_if_untraced(&mut self, v: &str, ty: &Ty) {
         self.rt_used("tsi_traceable");
@@ -4358,13 +4392,8 @@ impl<'a> Emitter<'a> {
         let n = self.tmp;
         self.line(format!("br i1 {null}, label %cs{n}, label %ca{n}"));
         let _ = writeln!(self.body, "ca{n}:");
-        let hdr = if self.cyclic.traced_child(ty) == Some(crate::cycle::CHILD_OBJECT) {
-            let hdr = self.t();
-            self.line(format!("{hdr} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
-            hdr
-        } else {
-            v.to_string()
-        };
+        let child = self.cyclic.traced_child(ty).expect("a potentially traced child");
+        let hdr = self.child_header(v, child);
         let ans = self.t();
         self.line(format!("{ans} = call i32 @tsi_traceable(ptr {hdr})"));
         let no = self.t();
@@ -5800,7 +5829,7 @@ impl<'a> Emitter<'a> {
                         self.rt_used("ts_alloc_raw");
                         let p = self.t();
                         self.line(format!(
-                            "{p} = call ptr @ts_alloc_raw(i64 16, i32 {TS_OBJ_PLAIN})"
+                            "{p} = call ptr @ts_alloc_raw(i64 16, i32 {TS_OBJ_DESC})"
                         ));
                         self.line(format!("store i64 {id}, ptr {p}"));
                         let slot = self.t();

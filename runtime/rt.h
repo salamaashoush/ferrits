@@ -221,6 +221,7 @@ enum {
   TS_OBJ_LOCALE = 0x97,
   TS_OBJ_PORT = 0x98,
   TS_OBJ_SYMBOL = 0x99,
+  TS_OBJ_DESC = 0x9A,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*
@@ -572,6 +573,8 @@ enum {
 #define TS_CHILD_NONE 0
 #define TS_CHILD_OBJECT 1
 #define TS_CHILD_HEAD 2
+// Low two bits identify a tagged pointer; two bits per tag follow.
+#define TS_CHILD_TAGGED 3
 
 // What the collector hands each traced child to.
 typedef void (*TsVisit)(TsCounted *child);
@@ -593,6 +596,12 @@ typedef struct TsTraceEntry {
 // The count of a child, or null where the walk cannot follow it.
 static inline TsCounted *tsi_child_of(void *p, int32_t child) {
   if (!p || child == TS_CHILD_NONE) return NULL;
+  if ((child & 3) == TS_CHILD_TAGGED) {
+    uintptr_t word = (uintptr_t)p;
+    child = (child >> (2 + 2 * (word & 7))) & 3;
+    p = (void *)(word & ~(uintptr_t)7);
+    if (!p || child == TS_CHILD_NONE) return NULL;
+  }
   // Assumed aligned for the reason `ts_header` assumes it: a payload is eight
   // bytes past a block the allocator aligned, so the pair in front of it is
   // aligned too, and the cast is what the warning cannot see that about.

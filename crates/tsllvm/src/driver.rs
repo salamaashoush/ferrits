@@ -17,7 +17,7 @@ use crate::runtime::objects::{
     base_cflags, icu_data_object, program_objects, runtime_objects, shard_count, IcuSlice,
 };
 use crate::toolchain::Toolchain;
-use crate::{build, coro, cycle, devirt, emit, fail, icu, infer, loader, mir, rc, shard, verify, wasm};
+use crate::{build, coro, devirt, emit, fail, icu, infer, loader, mir, rc, shard, verify, wasm};
 
 /// How the runtime is linked: as objects, or as bitcode the optimiser sees
 /// beside the program's own, which is what lets a refcount dup and drop
@@ -789,7 +789,7 @@ fn build_via_mir(
     e.used_str_index = b.str_index_used;
     e.fast_math = fast_math;
     e.rc_check = rc_check;
-    e.cyclic = cycle::analyse(analysis, &e.envs, &e.frames);
+    e.analyse_cycles(&bodies);
     if std::env::var_os("TSLLVM_CYCLES").is_some() {
         eprintln!(
             "cyclic: {} candidate, {} traced",

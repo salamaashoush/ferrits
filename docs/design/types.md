@@ -557,11 +557,13 @@ checks for absence before reading a payload, including the distinct numeric
 encodings of null and undefined.
 
 This is not complete support for function objects. Enumeration, deletion and
-accessors still need work. Described callback boxes are not yet walked by the
-cycle collector: a callback property capturing its owning function keeps that
-cycle alive. The
-acyclic `function_properties.ts` leak test stays at the existing 408-byte live
-baseline at 1,000 and 20,000 iterations, but that does not prove cycle collection.
+accessors still need work. Function-property cycles now traverse the property
+map, the described callback box, the callback and its environment as distinct
+owned allocations. Described boxes reuse the existing element-operation tables
+for traversal and release. `function_property_cycles.ts` checks a retained
+callback outside the collected cycles; its 20,000-iteration sanitizer and
+reference-count run finishes at 424 live bytes. Cycles through promises or
+captured mutable cells still need support.
 
 An interface of several call signatures is one closure with one entry, so it
 settles on the widest signature: per position the union of the parameter

@@ -23,7 +23,7 @@
 // beside the `drop` it already writes. There is no header to grow: the number
 // goes in bits the word already had spare.
 //
-// **What cannot be walked is not walked through.** A cycle running through a promise is not collected. That is a leak and not a mistake: the
+// A cycle running through a promise is still not collected. The
 // reference such a value holds is never trial-decremented, so everything
 // behind it looks externally referenced and survives, which is the direction a
 // conservative collector has to err in.
@@ -48,6 +48,8 @@
 
 #include "rt.h"
 
+#include <pthread.h>
+
 #include "collections.h"
 #include "event.h"
 
@@ -63,12 +65,12 @@ extern const int32_t tsi_trace_count __attribute__((weak));
 // Growable rather than fixed, because a program that makes many cycles at once
 // should collect once rather than many times, and because a root dropped for
 // lack of room is a leak.
-static TsCounted **roots;
-static size_t roots_len, roots_cap;
-static size_t roots_limit = 8192;
+static _Thread_local TsCounted **roots;
+static _Thread_local size_t roots_len, roots_cap;
+static const size_t roots_limit = 8192;
 // Set while a collection is running, so a release from inside one buffers
 // nothing.
-static int collecting;
+static _Thread_local int collecting;
 
 static inline uint32_t colour_of(const TsCounted *h) {
   return (uint32_t)h->kind & TS_COLOUR_MASK;
@@ -100,16 +102,16 @@ static inline int is_array(const TsCounted *h) {
   return (h->kind & TS_KIND_MASK) == TS_OBJ_ARRAY;
 }
 
+static inline int is_map(const TsCounted *h) {
+  return (h->kind & TS_KIND_MASK) == TS_OBJ_MAP;
+}
+
 // The second value the runtime lays out that the walk goes through, and the
 // reason for it: an `EventTarget`'s registrations hold closures, and a
 // listener that captured the target it was registered on is the cycle every
 // emitter makes. The four builtin emitters answer that cycle by releasing
 // their lists when the socket closes; the standard gives an `EventTarget` no
 // such moment, so this is the answer for one.
-static inline int is_map(const TsCounted *h) {
-  return (h->kind & TS_KIND_MASK) == TS_OBJ_MAP;
-}
-
 static inline int is_target(const TsCounted *h) {
   return (h->kind & TS_KIND_MASK) == TS_OBJ_TARGET;
 }
@@ -118,6 +120,26 @@ static inline int is_target(const TsCounted *h) {
 // construction, which is what the alignment warning cannot see.
 static inline TsArray *as_array(const TsCounted *h) {
   return (TsArray *)__builtin_assume_aligned((void *)(uintptr_t)h, alignof(TsArray));
+}
+
+// Described boxes own one value. The compiler supplies its existing element
+// operations, indexed by the same descriptor id used for unboxing.
+extern const TsElemOps *const tsi_desc_ops[] __attribute__((weak));
+extern const int32_t tsi_desc_count __attribute__((weak));
+
+static int is_desc(const TsCounted *h) {
+  return (h->kind & TS_KIND_MASK) == TS_OBJ_DESC;
+}
+
+static const TsElemOps *desc_ops(const TsCounted *h) {
+  if (!tsi_desc_ops || !&tsi_desc_count) return NULL;
+  int64_t id;
+  memcpy(&id, (const char *)h + TS_HDR, sizeof id);
+  return id >= 0 && id < tsi_desc_count ? tsi_desc_ops[id] : NULL;
+}
+
+static void *desc_value(const TsCounted *h) {
+  return ts_load_ptr((const char *)h + TS_HDR + 8);
 }
 
 // Whether the walk can follow this value.
@@ -131,6 +153,10 @@ static int traceable(const TsCounted *h) {
   if (is_array(h)) {
     const TsArray *a = as_array(h);
     return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner;
+  }
+  if (is_desc(h)) {
+    const TsElemOps *ops = desc_ops(h);
+    return ops && ops->child != TS_CHILD_NONE;
   }
   if (is_target(h)) return 1;
   if (is_map(h)) return ((uint32_t)h->kind & TS_TRACED) != 0;
@@ -166,6 +192,12 @@ static inline void check_traceable(const TsCounted *h) { (void)h; }
 // the escape analysis put in a frame has a zeroed header and no layout number,
 // and it arrives here through a field of exactly the type that does.
 static void children(TsCounted *h, TsVisit visit) {
+  if (is_desc(h)) {
+    const TsElemOps *ops = desc_ops(h);
+    TsCounted *c = ops ? tsi_child_of(desc_value(h), ops->child) : NULL;
+    if (c) visit(c);
+    return;
+  }
   if (is_array(h)) {
     TsArray *a = as_array(h);
     for (int64_t i = 0; i < a->len; i++) {
@@ -209,14 +241,17 @@ static void roots_push(TsCounted *h) {
 // program with no cyclic layout has no handler at all. It runs before the leak
 // checker's, `atexit` being last in first out and this one registered from
 // inside `main`.
-static int finish_registered;
+static _Thread_local int finish_registered;
+static pthread_once_t finish_once = PTHREAD_ONCE_INIT;
+
+static void register_finish(void) { atexit(tsi_cycle_finish); }
 
 void tsi_cycle_candidate(TsCounted *h) {
   if (collecting || !h || h->rc <= 0 || buffered(h)) return;
   check_traceable(h);
   if (!finish_registered) {
     finish_registered = 1;
-    atexit(tsi_cycle_finish);
+    pthread_once(&finish_once, register_finish);
   }
   set_colour(h, TS_PURPLE);
   set_buffered(h, 1);
@@ -226,6 +261,14 @@ void tsi_cycle_candidate(TsCounted *h) {
 
 // The block of a value whose children have already been released.
 static void free_block(TsCounted *h) {
+  if (is_array(h)) {
+    tsi_array_free_blocks(as_array(h));
+    return;
+  }
+  if (is_desc(h)) {
+    ts_free((char *)h + TS_HDR, 16);
+    return;
+  }
   if (is_map(h)) {
     tsi_map_free_blocks((TsMap *)h);
     return;
@@ -294,8 +337,8 @@ void tsi_scan_child(TsCounted *c) {
 // gone back: two paths into one value is ordinary, and the second reads what
 // the first freed. Gathering costs one pointer a value and leaves the walk
 // reading only live memory.
-static TsCounted **doomed;
-static size_t doomed_len, doomed_cap;
+static _Thread_local TsCounted **doomed;
+static _Thread_local size_t doomed_len, doomed_cap;
 
 static void doom(TsCounted *h) {
   if (doomed_len == doomed_cap) {
@@ -326,6 +369,15 @@ void tsi_collect_child(TsCounted *c) {
 // else is released here, which is what stops a cycle of objects holding
 // strings from taking the strings with it.
 static void release_white(TsCounted *h) {
+  if (is_desc(h)) {
+    const TsElemOps *ops = desc_ops(h);
+    if (ops && ops->drop) {
+      void *v = desc_value(h);
+      TsCounted *c = tsi_child_of(v, ops->child);
+      if (!c || !traceable(c)) ops->drop(v);
+    }
+    return;
+  }
   if (is_array(h)) {
     TsArray *a = as_array(h);
     for (int64_t i = 0; i < a->len; i++) {

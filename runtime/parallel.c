@@ -446,7 +446,10 @@ static void *par_thread(void *arg) {
     if (gen != seen) {
       seen = gen;
       TsParJob *j = par_job;
-      if (j && id < j->width - 1) run_slice(j, id);
+      if (j && id < j->width - 1) {
+        run_slice(j, id);
+        tsi_collect_cycles();
+      }
       pthread_mutex_lock(&par_lock);
       par_finished++;
       pthread_cond_signal(&par_done);
@@ -457,6 +460,7 @@ static void *par_thread(void *arg) {
     // it again.
     while (steal_one()) {
     }
+    tsi_collect_cycles();
     __atomic_store_n(&par_pushed, 0, __ATOMIC_RELAXED);
     __atomic_fetch_sub(&par_awake, 1, __ATOMIC_RELAXED);
   }
