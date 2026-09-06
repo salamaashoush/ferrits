@@ -2310,6 +2310,14 @@ impl<'a> Infer<'a> {
             want.sort();
             ms == want
         };
+        // `unknown` beside anything is `unknown`: the cell is the widest type
+        // a value here can have, so a union with one in it says nothing the
+        // cell does not. That is `tsc`'s own simplification, and without it
+        // `string | unknown` was a sum of two whose `unknown` member no plain
+        // `unknown` fitted.
+        if members.contains(&Ty::Unknown) {
+            return Ty::Unknown;
+        }
         if is_cell {
             // The cell's own member list rather than `unknown`, which is that
             // list plus the described box. The box is why the two cannot be the
