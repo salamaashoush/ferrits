@@ -35,8 +35,8 @@
   ],
   "counts": {
     "all": {
-      "built": 2807,
-      "declared": 243,
+      "built": 2809,
+      "declared": 241,
       "undeclared": 1454,
       "no-type": 522,
       "no-module": 164,
@@ -45,8 +45,8 @@
     },
     "realms": {
       "ecmascript": {
-        "built": 684,
-        "declared": 106,
+        "built": 686,
+        "declared": 104,
         "undeclared": 12,
         "no-type": 108,
         "no-module": 0,
@@ -135,7 +135,7 @@
         "total": 261
       },
       "standard library through ES2025": {
-        "built": 393,
+        "built": 395,
         "total": 616
       }
     }
@@ -3475,8 +3475,7 @@
       "surface": "Function.prototype",
       "name": "apply",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Function.prototype.apply` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -3503,8 +3502,7 @@
       "surface": "Function.prototype",
       "name": "call",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Function.prototype.call` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"

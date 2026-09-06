@@ -9,8 +9,8 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2807** built
-- **243** declared and refused by name
+- **2809** built
+- **241** declared and refused by name
 - **1454** refused, and not in the API table at all
 - **522** on a type that does not exist here
 - **164** on a module this compiler does not implement
@@ -274,10 +274,10 @@ which is the `conformance` group's question.
 - `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1..1 argument(s), got 2
 
 
-### standard library through ES2025: 393 of 616 built
+### standard library through ES2025: 395 of 616 built
 
-****, 393 of 616.
-104 declared, 3 undeclared, 30 unclear, 393 built, 86 no-type.
+****, 395 of 616.
+102 declared, 3 undeclared, 30 unclear, 395 built, 86 no-type.
 - `AggregateError.prototype.message` no-type: `AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
@@ -335,9 +335,7 @@ which is the `conformance` group's question.
 - `FinalizationRegistry.prototype.register` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.unregister` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `Function.prototype.Symbol(Symbol.hasInstance)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Function.prototype.apply` declared: `Function.prototype.apply` is declared and not built yet
 - `Function.prototype.bind` declared: `Function.prototype.bind` is declared and not built yet
-- `Function.prototype.call` declared: `Function.prototype.call` is declared and not built yet
 - `Function.prototype.toString` declared: `Function.prototype.toString` is declared and not built: it answers the function's own source text, which this compiler does not keep: a body is compiled and the text it came from is not carried into the binary
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `Intl.Collator.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one

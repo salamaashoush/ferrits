@@ -1027,7 +1027,13 @@ impl<'a> Builder<'a> {
     /// body was compiled for a `number`, and reading the cell as one without
     /// the test is the wrong load `ts_unknown_cast` exists to stop. Anything
     /// else is `convert`'s, including the widening the other direction.
-    fn adapt_one(&mut self, rv: RValue, from: Ty, to: &Ty, wr: Repr) -> (RValue, Ty, Repr) {
+    pub(in crate::build) fn adapt_one(
+        &mut self,
+        rv: RValue,
+        from: Ty,
+        to: &Ty,
+        wr: Repr,
+    ) -> (RValue, Ty, Repr) {
         let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
         if tagged(&from)
             && !tagged(to)

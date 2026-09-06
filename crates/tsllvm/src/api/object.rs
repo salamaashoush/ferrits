@@ -43,8 +43,19 @@ members! {
     // environment rather than an object with methods on it. Each of these
     // reaches for the object half.
     "Function.prototype" {
-        fn call(_) -> _ = Lower::Todo;
-        fn apply(_, _) -> _ = Lower::Todo;
+        // `f.call(this, a, b)` and `f.apply(this, args)`, written out at the
+        // call as `f(a, b)`. The arity comes from the receiver's own type, so
+        // there is nothing dynamic in either: what `apply` needs beyond `call`
+        // is that the arguments arrive in one array, which is read out by
+        // index because the arity says how many to read.
+        //
+        // The receiver is dropped. A closure here carries its environment and
+        // nothing else, so there is no `this` for either to rebind, and a
+        // program that passes one other than the receiver it already has is
+        // refused at the lowering by name.
+        fn call(_) -> _ from applied_ty = Lower::Custom(crate::build::lower::function::call);
+        fn apply(_, _) -> _ from applied_ty =
+            Lower::Custom(crate::build::lower::function::apply);
         fn bind(_) -> _ = Lower::Todo;
         fn toString() -> Str = Lower::Refused(
             "it answers the function's own source text, which this compiler does not keep: \
@@ -189,6 +200,18 @@ fn has_own_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         Some(t) => Err(format!("`Object.hasOwn` needs an object, got `{t}`")),
         None => Err("`Object.hasOwn` needs an object and a property name".into()),
     }
+}
+
+/// What `call` and `apply` answer, which is what the function itself does.
+///
+/// The arity is the receiver's own, so the lowering writes the call out from
+/// it. A signature that is a rest has one parameter and it is the array, which
+/// is `Function`'s shape and so `pipe`'s.
+fn applied_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Ty::Fn(f) = r.recv().inner() else {
+        return Err("`call` and `apply` are on a function".into());
+    };
+    Ok(f.ret.clone())
 }
 
 fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {

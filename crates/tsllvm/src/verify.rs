@@ -71,10 +71,16 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
             ) {
                 continue;
             }
+            // A count is an integer: a constant at nearly every call site, and
+            // a local where it is handed on, which is what an adapter does
+            // with the one it was itself called with and what `apply` does
+            // with the array's length.
             match args.last() {
                 Some(crate::mir::Operand::Const(crate::mir::Const::Int(_))) => {}
                 Some(crate::mir::Operand::Copy(crate::mir::Place::Local(l)))
-                    if body.argc == Some(*l) => {}
+                    if body.locals.get(*l as usize).is_some_and(|d| {
+                        d.ty.is_num() && body.repr_of(*l) == crate::ty::Repr::Int
+                    }) => {}
                 _ => p.push(problem(
                     body,
                     &format!("bb{i}"),

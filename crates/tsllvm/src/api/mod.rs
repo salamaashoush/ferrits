@@ -1484,6 +1484,12 @@ fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
         Ty::CloseEvent => &["CloseEvent.prototype", "Event.prototype"],
         Ty::ErrorEvent => &["ErrorEvent.prototype", "Event.prototype"],
         Ty::CustomEvent => &["CustomEvent.prototype", "Event.prototype"],
+        // A function value's own surface. `surface_of` has no arm for one, a
+        // closure carrying no builtin row, so `prototype_surface` is where it
+        // was said and only a property read went through that: `f.call` and
+        // `f.apply` reported that a `(number, number) => number` has no
+        // method of either name.
+        Ty::Fn(_) => &["Function.prototype"],
         _ => &[],
     }
 }
