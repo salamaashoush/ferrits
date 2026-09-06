@@ -2046,6 +2046,12 @@ impl<'a> Infer<'a> {
             match m {
                 TSSignature::TSPropertySignature(p) => {
                     let Some(name) = self.key_name(&p.key) else {
+                        // Nothing names it *yet*: a `declare const` in another
+                        // file is what a brand's spelling comes from, and a
+                        // file read before that one has no answer. The
+                        // instantiation around this is provisional, which is
+                        // what a base with no members already says.
+                        self.key_unnamed = true;
                         self.err(
                             p.span,
                             "a computed property name is a name only where its type is one \
@@ -2944,11 +2950,8 @@ impl<'a> Infer<'a> {
         // a generic base could not be read in the declaration pass beside the
         // plain ones: the arguments do not exist until there is a use.
         let outer_unfilled = std::mem::take(&mut self.base_unfilled);
+        let outer_unnamed = std::mem::take(&mut self.key_unnamed);
         let inherited = self.inherited_fields(&d.extends, from);
-        if self.base_unfilled && let Some(log) = &mut self.fresh_instances {
-            log.push(id);
-        }
-        self.base_unfilled = outer_unfilled;
         let value = self.index_value(&d.body.body);
         let built = match value {
             Some(v) => Some(Ty::Dict(Box::new(v))),
@@ -2983,6 +2986,17 @@ impl<'a> Infer<'a> {
                 None
             }
         };
+        // A base with no members yet, or a member whose computed key nothing
+        // could name yet: either way this layout is what was reachable at the
+        // moment it was asked for rather than what the declaration says, and
+        // whoever asked this early undoes it so the walk builds it again.
+        if (self.base_unfilled || self.key_unnamed)
+            && let Some(log) = &mut self.fresh_instances
+        {
+            log.push(id);
+        }
+        self.base_unfilled = outer_unfilled;
+        self.key_unnamed = outer_unnamed;
         self.type_params.pop();
         self.file = save;
         built.unwrap_or_else(|| self.a.shape_ty(idx))

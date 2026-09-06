@@ -1953,6 +1953,17 @@ pub struct Infer<'a> {
     /// Whether the base just merged had no members yet, which is what makes
     /// the instantiation around it provisional.
     base_unfilled: bool,
+    /// Whether a member just read had a computed key nothing could name yet,
+    /// which makes the instantiation around it provisional for the same
+    /// reason a base with no members does.
+    ///
+    /// `readonly [Unify.typeSymbol]?: unknown` is a name another file's
+    /// `declare const` hands out, and a file walked before that one dropped
+    /// the member and kept the layout. Effect's `Effect` was then four fields
+    /// where it was read early and seven where it was read late, which is two
+    /// layouts for one instantiation and every value of it refused for the
+    /// other.
+    key_unnamed: bool,
     /// The type each parameter in scope stands for, innermost last.
     type_params: Vec<HashMap<String, Ty>>,
     /// An `interface C` standing beside a `class C`, by the name both carry.
@@ -2285,6 +2296,7 @@ fn analyze_once<'a>(
         instantiations: HashMap::default(),
         fresh_instances: None,
         base_unfilled: false,
+        key_unnamed: false,
         type_params: Vec::new(),
         class_ifaces: vec![HashMap::default(); n],
         ext_decls: HashMap::default(),
