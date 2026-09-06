@@ -3610,8 +3610,14 @@ impl<'a> Infer<'a> {
                 _ => self.union_of(&info.tag, left).unwrap_or_else(|| a.clone()),
             };
         }
-        self.err(span, format!("`{name}` needs a union; `{a}` is not one"));
-        a
+        // A type that is not a set at all is one member, which is what the
+        // conditional these two stand for degenerates to: `Exclude<T, U>` is
+        // `T extends U ? never : T`, so a `T` with nothing to distribute over
+        // is itself or nothing. That is `tsc`'s own answer and it is what an
+        // erased type parameter reaches: `Exclude<unknown, X>` is `unknown`,
+        // and Effect writes 296 of those.
+        let inside = self.compatible(&a, &b);
+        if inside == keep { a } else { Ty::Never }
     }
 
     /// A layout's fields in the order a program enumerates them, which is not
