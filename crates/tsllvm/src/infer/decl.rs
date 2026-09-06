@@ -7609,6 +7609,33 @@ impl<'a> Infer<'a> {
     }
 
     fn const_init_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
+        // Builtins with a fixed result already declare that result in the API
+        // table. Reading it does not type arguments or instantiate user code;
+        // the statement pass still validates the call itself. Respect lexical
+        // shadowing, and leave argument-dependent results to normal inference.
+        if let Expression::CallExpression(call) = e {
+            let member = match &call.callee {
+                Expression::Identifier(id) if self.sym_of(id).is_none() => {
+                    crate::api::find("", id.name.as_str())
+                }
+                Expression::StaticMemberExpression(member) => {
+                    if let Expression::Identifier(id) = &member.object
+                        && self.sym_of(id).is_none()
+                    {
+                        crate::api::find(id.name.as_str(), member.property.name.as_str())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(member) = member
+                && !member.is_property
+                && member.ret_from.is_none()
+            {
+                return Some((member.ret)(&Ty::Void));
+            }
+        }
         if let Expression::NewExpression(n) = e {
             let Expression::Identifier(c) = &n.callee else { return None };
             let name = c.name.as_str();
