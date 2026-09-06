@@ -5421,7 +5421,21 @@ impl<'a> Infer<'a> {
                 if optional && !c.optional {
                     self.err(c.span, format!("`{prop}` may be undefined; call it with `?.()`"));
                 }
-                return if optional || make_opt { ft.ret.clone().opt() } else { ft.ret.clone() };
+                // The signature the call matched, which is what it answers.
+                // The same rule a call through a local makes, said here
+                // because a field holding an overload set is reached by a
+                // path of its own: `box.f(2, 3)` answered the widest and
+                // `* 2` on it had a sum where a number was.
+                let mut out = ft.ret.clone();
+                if let Some(set) = ft.overloads
+                    && let Ok(Some(i)) = self.overload_call_fits(c, set)
+                    && let Some(o) = self.a.fn_sets.get(set as usize).and_then(|s| s.get(i))
+                    && o.ret != ft.ret
+                {
+                    out = o.ret.clone();
+                    self.a.narrow_call.insert((self.scope, c.node_id()), out.clone());
+                }
+                return if optional || make_opt { out.opt() } else { out };
             }
 
             // A method on an object the addon made, whose signature is its
@@ -5696,15 +5710,31 @@ impl<'a> Infer<'a> {
         // so the set is checked first, in declaration order and first match
         // wins, which is `tsc`'s rule. Without it `newResponse(data, init,
         // headers)` fits the widest and matches neither of the two.
-        if let Some(set) = ft.overloads
-            && !self.overload_call_fits(c, set)
-        {
-            for a in &c.arguments {
-                if let Some(e) = a.as_expression() {
-                    self.tc_expr(e, None);
+        // The signature the call matched, which is what it answers. A closure
+        // is one value with one entry, so what the *value* declares is the
+        // widest of the set and the answer is read out of that: where the two
+        // differ the widest is a sum, the entry really did build one, and the
+        // read is the tag test `checked_narrow` makes. `Analysis::narrow_call`
+        // is what the builder reads it back from, so the two halves cannot
+        // disagree about which member.
+        let mut matched = None;
+        if let Some(set) = ft.overloads {
+            match self.overload_call_fits(c, set) {
+                Err(()) => {
+                    for a in &c.arguments {
+                        if let Some(e) = a.as_expression() {
+                            self.tc_expr(e, None);
+                        }
+                    }
+                    return ft.ret.clone();
+                }
+                Ok(i) => {
+                    matched = i
+                        .and_then(|i| self.a.fn_sets.get(set as usize)?.get(i))
+                        .map(|o| o.ret.clone())
+                        .filter(|r| *r != ft.ret);
                 }
             }
-            return ft.ret.clone();
         }
         // A function type carries whether its last parameter is a rest, so a
         // call through one packs what is left into it exactly as a call to a
@@ -5717,6 +5747,10 @@ impl<'a> Infer<'a> {
         } else {
             self.tc_call_args_min(c, &ft.params, ft.min_args, ft.ret.clone(), "this function")
         };
+        if let Some(narrow) = matched {
+            self.a.narrow_call.insert((self.scope, c.node_id()), narrow.clone());
+            return if c.optional && callee.is_opt() { narrow.opt() } else { narrow };
+        }
         if c.optional && callee.is_opt() { ret.opt() } else { ret }
     }
 
@@ -5847,13 +5881,21 @@ impl<'a> Infer<'a> {
     /// for the argument list as a whole. That is the same shape
     /// `check_overload_set` has for a named set, and the same `overload_fit`
     /// decides it.
-    fn overload_call_fits(&mut self, c: &'a CallExpression<'a>, set: u32) -> bool {
-        let Some(overloads) = self.a.fn_sets.get(set as usize).cloned() else { return true };
-        let Some(flat) = self.flat_args(c) else { return true };
+    /// Which signature of the set the call matched, `Ok(None)` where nothing
+    /// here can tell, and `Err` where none did and it has said so.
+    fn overload_call_fits(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        set: u32,
+    ) -> Result<Option<usize>, ()> {
+        let Some(overloads) = self.a.fn_sets.get(set as usize).cloned() else {
+            return Ok(None);
+        };
+        let Some(flat) = self.flat_args(c) else { return Ok(None) };
         // A spread stands for however many arguments it holds, so there is no
         // count here to match a signature against.
         if flat.iter().any(|f| matches!(f, Flat::Rest(..))) {
-            return true;
+            return Ok(None);
         }
         let args: Vec<&'a Expression<'a>> = flat
             .iter()
@@ -5863,11 +5905,11 @@ impl<'a> Infer<'a> {
             })
             .collect();
         if args.len() != flat.len() {
-            return true;
+            return Ok(None);
         }
         let (fits, got) = self.overload_fit(&args, &overloads);
-        if fits.is_some() {
-            return true;
+        if let Some(i) = fits {
+            return Ok(Some(i));
         }
         let shapes: Vec<String> = overloads
             .iter()
@@ -5886,7 +5928,7 @@ impl<'a> Infer<'a> {
                 shapes.join(" and ")
             ),
         );
-        false
+        Err(())
     }
 
     pub(super) fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {

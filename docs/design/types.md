@@ -544,7 +544,7 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 10,559 now.
+26,833 sites when this branch began and reads 9,961 now.
 
 **`dual` is what the second count is behind**, and most of that is now built.
 `Function.ts` checked on its own read 55 sites and reads 23. `Function` is
@@ -568,6 +568,18 @@ that nothing could call. And `(...args: any[]) => any` is `Function` by
 another name, `any` being bivariant in a parameter position there, so the flag
 above is set for it at either end of an assignment. `dual` is declared over
 that type and Effect writes its answer into an overload set every time.
+
+**A call through an overload-set value answers the signature it matched**,
+which was refused here for a reason the measurement outlived. A closure is one
+value with one entry, so what the value declares is the widest of the set, and
+answering a member of that used to mean reading an untagged word as a narrower
+type. It does not now: the widest *is* what the entry declares, so the value it
+built is a member of that sum and the read is the tag test `checked_narrow`
+makes, which stops on a value that is not the member. `dual` compiling was
+supposed to close the 198 sites this shape had and closed two of them; saying
+so directly closed 602. `Analysis::narrow_call` is where the two halves agree
+about which member, a call through a local and one through a field each
+reaching it by a path of its own.
 
 The two counts move independently, and the second is where the work of this
 branch landed. A generic arrow bound to a `const` cost one site in the first

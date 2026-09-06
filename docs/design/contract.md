@@ -135,6 +135,10 @@ the answer.
   it diverges from nothing. Both are the `x as T` rule one level out: reading a
   string as a double is a wrong load rather than a wrong answer.
   `tests/conformance/fn_adapter.ts` is the half that agrees.
+- A call through an overload-set value reads its answer out of the widest of
+  the set with the tag checked, so a value that is not the member the call
+  matched stops. node has no set to match against and no tag to check: the
+  value is whatever the body returned. `tests/conformance/overload_return.ts`.
 - A `unique symbol` is a reserved string spelling rather than a symbol, so
   reading its name as a value answers that spelling and `typeof` it answers
   `"string"`. It has no reachable witness: such a name is either `declare`d,

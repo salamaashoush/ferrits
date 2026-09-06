@@ -963,6 +963,12 @@ pub struct Analysis {
     /// Captured variables that are also assigned, so they live in a heap cell
     /// shared between the closure and the frame that declared them.
     pub boxed: HashSet<SymbolId>,
+    /// A call through an overload-set value whose answer is narrower than the
+    /// entry declares, by the call's node. The entry answers the widest of the
+    /// set, one closure having one entry, and the signature the call matched
+    /// says which member of it: the builder reads that out with the tag
+    /// checked rather than taking the widest at its word.
+    pub narrow_call: HashMap<(u32, NodeId), Ty>,
     /// True when `Error` was synthesised rather than declared.
     pub builtin_error: bool,
     /// The standard error subclasses synthesised beside it, in declaration

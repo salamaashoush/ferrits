@@ -1072,7 +1072,7 @@ impl<'a> Builder<'a> {
                     let n = c.arguments.len();
                     let rv = self
                         .closure_call(Callee::Closure(held), args, n, f.ret.clone(), Repr::F64);
-                    return Ok((rv, f.ret.clone(), Repr::F64));
+                    return self.narrowed_call(c, rv, f.ret.clone());
                 }
                 if matches!(self.body.ty_of(l).inner(), Ty::Fn(_)) {
                     let Ty::Fn(f) = self.body.ty_of(l).inner().clone() else { unreachable!() };
@@ -1089,7 +1089,7 @@ impl<'a> Builder<'a> {
                     let callee = Callee::Closure(Operand::Copy(place));
                     let n = c.arguments.len();
                     let rv = self.closure_call(callee, args, n, f.ret.clone(), Repr::F64);
-                    return Ok((rv, f.ret.clone(), Repr::F64));
+                    return self.narrowed_call(c, rv, f.ret.clone());
                 }
             }
             if !shadowed {
@@ -1110,6 +1110,30 @@ impl<'a> Builder<'a> {
         self.value_call(c)
     }
 
+    /// The answer of a call through an overload-set value, read down to the
+    /// signature the call matched.
+    ///
+    /// A closure is one value with one entry, so what the entry declares is
+    /// the widest of the set and the value it built is one member of that.
+    /// Which member is what the call site matched, and the checker recorded
+    /// it: the read is the tag test `checked_narrow` makes, so a value that
+    /// is not the member stops rather than being taken at the widest's word.
+    fn narrowed_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        rv: RValue,
+        ret: Ty,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(want) = self.a.narrow_call.get(&(self.scope, c.node_id())).cloned() else {
+            return Ok((rv, ret, Repr::F64));
+        };
+        if want == ret {
+            return Ok((rv, ret, Repr::F64));
+        }
+        let (rv, ty, r) = self.checked_narrow(rv, ret, Repr::F64, &want)?;
+        Ok((rv, ty, r))
+    }
+
     /// A function value reached through anything but a name: an element of an
     /// array of them, a field read out of a record, the answer of another
     /// call, or a `const` a module exported. There is nothing to look up, so
@@ -1123,7 +1147,7 @@ impl<'a> Builder<'a> {
             let n = c.arguments.len();
             let rv =
                 self.closure_call(Callee::Closure(held), args, n, f.ret.clone(), Repr::F64);
-            return Ok((rv, f.ret.clone(), Repr::F64));
+            return self.narrowed_call(c, rv, f.ret.clone());
         }
         // A C function, reached the same way and lowered to one `call` with the
         // C types its signature named. The address is a field read like any
@@ -3293,7 +3317,13 @@ impl<'a> Builder<'a> {
         // a `(...args: string[]) => number` answered 1.
         let args = self.closure_args(c, &sig)?;
         let n = c.arguments.len();
-        Ok(Some(self.closure_call(Callee::Closure(held), args, n, ty.clone(), repr)))
+        let rv = self.closure_call(Callee::Closure(held), args, n, sig.ret.clone(), Repr::F64);
+        let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone())?;
+        // The caller asked for a type of its own, which for a field call is
+        // what the checker recorded on the node; where the narrowing already
+        // answered it there is nothing left to do.
+        let (rv, _, _) = self.convert(rv, t, r, ty, repr);
+        Ok(Some(rv))
     }
 
     /// A call whose result the escape analysis put in this frame.
