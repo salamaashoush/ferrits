@@ -1971,6 +1971,17 @@ impl<'a> Infer<'a> {
         crate::ty::FnTy::with_rest(ptys, r, min, params.rest.is_some())
     }
 
+    /// Close a speculative resolution and forget only instances that read
+    /// unfinished declarations. Keep both representation caches in step.
+    fn discard_provisional_instances(&mut self, outer: Option<Vec<InstantiationKey>>) -> bool {
+        let made = std::mem::replace(&mut self.fresh_instances, outer).unwrap_or_default();
+        for key in &made {
+            self.instantiations.remove(key);
+            self.call_instantiations.remove(key);
+        }
+        !made.is_empty()
+    }
+
     /// Discover a callable's header before reading self-referential members.
     /// The reserved shape identifies the original declaration across imports;
     /// it also gives every copy of the signature one shared member layout.
@@ -2003,10 +2014,7 @@ impl<'a> Infer<'a> {
             signature.properties = Some(idx);
             self.call_ifaces[file].insert(name.to_string(), signature);
         }
-        for key in std::mem::replace(&mut self.fresh_instances, outer_instances).unwrap_or_default() {
-            self.instantiations.remove(&key);
-            self.call_instantiations.remove(&key);
-        }
+        self.discard_provisional_instances(outer_instances);
         self.file = outer_file;
         self.ns_scope = outer_ns;
         self.type_params = outer_params;
@@ -3167,6 +3175,9 @@ impl<'a> Infer<'a> {
             return Ty::Fn(Box::new(f.clone()));
         }
         if let Some(i) = self.instantiations.get(&id) {
+            if self.a.shapes[*i as usize].fields.is_empty() {
+                self.base_unfilled = true;
+            }
             return self.a.shape_ty(*i);
         }
         if self.type_params.len() > 32 {
@@ -3195,20 +3206,21 @@ impl<'a> Infer<'a> {
             let outer_unfilled = std::mem::take(&mut self.base_unfilled);
             let outer_unnamed = std::mem::take(&mut self.key_unnamed);
             let outer_shape = self.cur_shape.replace(idx);
+            // Heritage may instantiate this interface while discovering its
+            // inherited header. Publish that header before building members,
+            // and discard bases that captured an unfinished reservation.
+            let outer_instances = self.fresh_instances.replace(Vec::new());
             let mut callable = self.call_signature_header(&d.body.body);
+            if callable.is_none() && !d.extends.is_empty() {
+                let clauses: Vec<_> = d.extends.iter().collect();
+                callable = self.inherited_signature(&clauses, d.span);
+            }
+            self.discard_provisional_instances(outer_instances);
             if let Some(signature) = &mut callable {
                 signature.properties = Some(idx);
                 self.call_instantiations.insert(id.clone(), signature.clone());
                 let fields = self.signature_fields_inner(&d.body.body, Some(signature));
                 signature.properties = if fields.is_empty() { None } else { Some(self.intern_shape(fields)) };
-            }
-            if callable.is_none() && !d.extends.is_empty() {
-                let clauses: Vec<_> = d.extends.iter().collect();
-                callable = self.inherited_signature(&clauses, d.span);
-                if let Some(signature) = &mut callable {
-                    let fields = self.signature_fields(&d.body.body);
-                    signature.properties = if fields.is_empty() { None } else { Some(self.intern_shape(fields)) };
-                }
             }
             if let Some(f) = &mut callable
                 && !d.extends.is_empty()
@@ -7591,13 +7603,8 @@ impl<'a> Infer<'a> {
                         // it again where everything it needs exists.
                         let outer = self.fresh_instances.replace(Vec::new());
                         let t = self.resolve(&a.type_annotation);
-                        let made = std::mem::replace(&mut self.fresh_instances, outer);
-                        let fresh = made.unwrap_or_default();
-                        for key in &fresh {
-                            self.instantiations.remove(key);
-                            self.call_instantiations.remove(key);
-                        }
-                        if self.errors.len() == before && fresh.is_empty() {
+                        let provisional = self.discard_provisional_instances(outer);
+                        if self.errors.len() == before && !provisional {
                             Some(t)
                         } else {
                             // Whatever it could not resolve, `tc_var_decl`

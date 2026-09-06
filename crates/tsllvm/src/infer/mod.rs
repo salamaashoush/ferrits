@@ -1778,6 +1778,8 @@ impl Analysis {
     }
 }
 
+type InstantiationKey = (FileId, String, Vec<Ty>);
+
 #[derive(Clone, Copy)]
 enum InterfaceHeaderState {
     Resolving,
@@ -2061,7 +2063,7 @@ pub struct Infer<'a> {
     generic_classes: Vec<HashMap<String, GenericClass<'a>>>,
     /// The class each `(file, name, arguments)` already produced, so a second
     /// use with the same arguments names the first one.
-    class_instances: HashMap<(FileId, String, Vec<Ty>), String>,
+    class_instances: HashMap<InstantiationKey, String>,
     /// The declaration of every method that has type parameters of its own,
     /// under the class it is on. There is no signature until a call says what
     /// the parameters are, so this is kept the way a generic function's
@@ -2102,7 +2104,7 @@ pub struct Infer<'a> {
     class_depth: usize,
     /// The instantiation each `(file, name, arguments)` already produced, so a
     /// second call with the same arguments calls the first body.
-    fn_instances: HashMap<(FileId, String, Vec<Ty>), String>,
+    fn_instances: HashMap<InstantiationKey, String>,
     /// Bodies still to be typed, queued because typing one may ask for
     /// another.
     pending_instances: Vec<(GenericFn<'a>, HashMap<String, Ty>, u32, String)>,
@@ -2111,11 +2113,11 @@ pub struct Infer<'a> {
     ///
     /// Reserved before the body is resolved, so a type that mentions itself
     /// finds the slot rather than instantiating again forever.
-    instantiations: HashMap<(FileId, String, Vec<Ty>), u32>,
+    instantiations: HashMap<InstantiationKey, u32>,
     /// The same, for a generic interface whose members are all call
     /// signatures. That is a function type at every instantiation rather than
     /// a layout, so it has no shape to key and is kept here instead.
-    call_instantiations: HashMap<(FileId, String, Vec<Ty>), crate::ty::FnTy>,
+    call_instantiations: HashMap<InstantiationKey, crate::ty::FnTy>,
     /// The instantiations made since a caller asked to be told, so it can undo
     /// them.
     ///
@@ -2126,7 +2128,7 @@ pub struct Infer<'a> {
     /// reads an annotation ahead of everything, undoes those and lets the walk
     /// build them again against a filled base. Only those: an instantiation
     /// whose bases were filled is the same layout whenever it is made.
-    fresh_instances: Option<Vec<(FileId, String, Vec<Ty>)>>,
+    fresh_instances: Option<Vec<InstantiationKey>>,
     /// Whether the base just merged had no members yet, which is what makes
     /// the instantiation around it provisional.
     base_unfilled: bool,

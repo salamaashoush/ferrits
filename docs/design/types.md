@@ -544,11 +544,12 @@ members. The reserved member shape records the original declaration, so type
 imports resolve that same callable even before exports are fully defined.
 Header discovery uses the ordinary signature and heritage resolvers and drops
 provisional generic bases before they can preserve an object-only self reference.
-Generic interfaces with their own call or construct signature also publish it
-before resolving named members. `t_recursive_callable_properties.ts` and the
+Generic interfaces publish their own or inherited call or construct signature
+before resolving named members, rebuilding provisional bases against that
+published signature. `t_recursive_callable_properties.ts` and the
 `recursive_callable_properties` module test cover recursive calls, generic
-members, inherited constructors, and imports. Recursive generic *inherited*
-headers still need the same publication ordering.
+members, inherited constructors, and imports. The generic inherited constructor regression covers the same recursive
+`Bottom<T, Model<T>>` pattern used by Schema's `Rebuild` member.
 
 Function objects carry a fifth pointer for lazily allocated own properties.
 `Object.assign` from a structural source writes into this table on the
