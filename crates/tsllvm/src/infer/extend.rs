@@ -888,9 +888,9 @@ impl<'a> Infer<'a> {
             mtp,
             decl_file,
             &written,
-            items,
-            None,
+            Decl { params: items, rest: None, ret: None },
             &c.arguments,
+            None,
         );
         self.type_params.pop();
         self.file = save;

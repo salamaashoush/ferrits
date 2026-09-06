@@ -566,7 +566,40 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 8,574 now.
+26,833 sites when this branch began and reads 8,638 now.
+
+**What a call answers is read from the position it sits in**, where the
+arguments left a type parameter unsettled. `Option.none()` takes nothing at
+all, so nothing but the result's own type can say what its parameter is, and
+the declared `A = never` stood instead: the `Option<never>` that made is a
+second union with a layout of its own, and joining it with the `Option<number>`
+beside it in a ternary answered `None | Some | None | Some`. Read after every
+argument and before the default, which is the order TypeScript infers in, it
+making the same inference at a priority below all the others.
+
+A generic alias has no layout to remember what it was made with, so `Option<A>`
+against a value has no origin to read the argument back out of the way
+`Tree<T>` and `Box<A>` do. What it has is the body it rewrites to, and unifying
+that under the alias's own parameter names says what each was; the syntax the
+use wrote carries the answer back out. Last of the routes rather than first,
+because an alias to an object type is interned as a layout and remembers its
+arguments, and expanding the body instead walks a recursive alias with nothing
+to stop it.
+
+It is worth 165 of the 919 sites reading "cannot tell what `A` is", and the
+total went up 64 while that happened: a call that stopped refusing is a call
+whose result is checked, and `has no property` and `expected _, found _` took
+99 of those between them.
+
+**What it does not answer is two instantiations meeting in a slot.** A
+`Ty::Union` is a pointer to one of its member layouts with that layout's number
+in the word before it. So `Option<never>` into `Option<number>` is a question
+about the layout rather than about the types. The number in the cell names a
+member of the union the value was built for, and a reader through the other one
+looks for it among layouts it does not have. `Box<never>` into `Box<number>` is
+already taken, a shape being one layout either way, and the union is the one
+that is not. Inference is what keeps that case rare, there being one
+instantiation where there were two.
 
 The first count reads 142 and read 138 before the recovery paths were
 converted. The four are not new failures. A getter and a field whose type is

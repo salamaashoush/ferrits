@@ -743,6 +743,7 @@ impl<'a> Infer<'a> {
         prop: &str,
         c: &'a CallExpression<'a>,
         span: Span,
+        hint: Option<&Ty>,
     ) -> Ty {
         // `connect(port[, host][, callback])`, whose optional tail node
         // overloads: the second argument is a string or a function and a
@@ -778,7 +779,7 @@ impl<'a> Infer<'a> {
         }
         let (params, ret, min, variadic) = match dep {
             Dep::Napi(_, dts) => {
-                return self.tc_module_call(Dep::File(dts), prop, c, span);
+                return self.tc_module_call(Dep::File(dts), prop, c, span, hint);
             }
             Dep::Builtin(m) => match crate::api::callable(m, prop) {
                 Some(sg) => (sg.params, sg.ret, sg.min, sg.variadic),
@@ -809,7 +810,7 @@ impl<'a> Infer<'a> {
                 // `Array.map(...)`, and it read as `is not a function` because
                 // this path knew only `func`.
                 if let Some(g) = e.generic_fn.clone() {
-                    return self.tc_generic_call(c, &g);
+                    return self.tc_generic_call(c, &g, hint);
                 }
                 let Some(k) = &e.func else {
                     self.err(span, format!("`{prop}` is not a function"));

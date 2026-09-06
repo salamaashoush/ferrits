@@ -16,8 +16,9 @@ impl<'a> Infer<'a> {
         &mut self,
         c: &'a CallExpression<'a>,
         g: &GenericFn<'a>,
+        hint: Option<&Ty>,
     ) -> Ty {
-        let Some(args) = self.type_args_for(c, g) else { return Ty::Error };
+        let Some(args) = self.type_args_for(c, g, hint) else { return Ty::Error };
         let over = self.layout_overrides(c, g, &args);
         let Some(key) = self.instantiate_fn(g, args, &over, None) else { return Ty::Error };
         let scope = self.scope;
@@ -230,6 +231,7 @@ impl<'a> Infer<'a> {
         c: &'a CallExpression<'a>,
         cname: &str,
         prop: &str,
+        hint: Option<&Ty>,
     ) -> Option<Ty> {
         let key = (cname.to_string(), prop.to_string());
         
@@ -264,9 +266,13 @@ impl<'a> Infer<'a> {
             &params,
             file,
             &written,
-            &f.params.items,
-            f.params.rest.as_ref().and_then(|r| rest_type(r)),
+            Decl {
+                params: &f.params.items,
+                rest: f.params.rest.as_ref().and_then(|r| rest_type(r)),
+                ret: f.return_type.as_ref().map(|a| &a.type_annotation),
+            },
             &c.arguments,
+            hint,
         );
         self.type_params.pop();
         let args = args?;
@@ -510,6 +516,7 @@ impl<'a> Infer<'a> {
         &mut self,
         c: &'a CallExpression<'a>,
         g: &GenericFn<'a>,
+        hint: Option<&Ty>,
     ) -> Option<HashMap<String, Ty>> {
         let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
             Some(a) => a.params.iter().collect(),
@@ -521,9 +528,13 @@ impl<'a> Infer<'a> {
             &g.params,
             g.file,
             &written,
-            &g.decl.params().items,
-            g.decl.params().rest.as_ref().and_then(|r| rest_type(r)),
+            Decl {
+                params: &g.decl.params().items,
+                rest: g.decl.params().rest.as_ref().and_then(|r| rest_type(r)),
+                ret: g.decl.return_type().map(|a| &a.type_annotation),
+            },
             &c.arguments,
+            hint,
         )
     }
 
@@ -540,10 +551,11 @@ impl<'a> Infer<'a> {
         gparams: &[TypeParam<'a>],
         gfile: FileId,
         written: &[&'a TSType<'a>],
-        decl_params: &'a [FormalParameter<'a>],
-        decl_rest: Option<&'a TSType<'a>>,
+        decl: Decl<'a>,
         arguments: &'a [Argument<'a>],
+        ctx: Option<&Ty>,
     ) -> Option<HashMap<String, Ty>> {
+        let Decl { params: decl_params, rest: decl_rest, ret: decl_ret } = decl;
         let mut out: HashMap<String, Ty> = HashMap::default();
         for (p, w) in gparams.iter().zip(written) {
             let t = self.resolve(w);
@@ -615,6 +627,30 @@ impl<'a> Infer<'a> {
                 }
             }
             self.const_ctx = saved;
+            self.quiet = quiet;
+        }
+        // What the position the call sits in says, where the arguments left a
+        // parameter unsettled. `none()` takes no argument at all and Effect
+        // writes it wherever an `Option<A>` is wanted, so the return type is
+        // the only thing that can say what `A` is; without this it fell to the
+        // declared default and every `Option<never>` so made was a second
+        // union with a layout of its own.
+        //
+        // After the arguments and before the default, which is the order
+        // TypeScript infers in: it makes the same inference at a priority
+        // below every other one, so an argument that says something wins and
+        // a default is what is left when nothing did.
+        if out.len() < g_params.len()
+            && let (Some(ret), Some(want)) = (decl_ret, ctx)
+            && !want.refused()
+        {
+            let names: Vec<String> = g_params.iter().map(|p| p.name.clone()).collect();
+            let want = want.inner().clone();
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let save = self.file;
+            self.file = g_file;
+            self.unify_ty(ret, &want, &names, &mut out);
+            self.file = save;
             self.quiet = quiet;
         }
         for p in g_params {
@@ -700,6 +736,35 @@ impl<'a> Infer<'a> {
             }
         }
         Some(out)
+    }
+
+    /// A generic alias's arguments, read by unifying what it rewrites to.
+    ///
+    /// The alias's own parameter names are what its body mentions, so the body
+    /// is walked under those and the answers are carried back out through the
+    /// syntax the use wrote for each. Two passes rather than a substitution
+    /// because the syntax at the use may itself name a parameter being read.
+    fn alias_args(
+        &mut self,
+        n: &str,
+        got: &Ty,
+        passed: &[&'a TSType<'a>],
+        names: &[String],
+        out: &mut HashMap<String, Ty>,
+    ) {
+        let Some(g) = self.generic_aliases[self.file as usize].get(n).cloned() else {
+            return;
+        };
+        let inner_names: Vec<String> = g.params.iter().map(|p| p.name.clone()).collect();
+        let mut inner: HashMap<String, Ty> = HashMap::default();
+        let save = self.file;
+        self.file = g.file;
+        self.unify_ty(g.body, got, &inner_names, &mut inner);
+        self.file = save;
+        for (w, p) in passed.iter().zip(&g.params) {
+            let Some(t) = inner.get(&p.name).cloned() else { continue };
+            self.unify_ty(w, &t, names, out);
+        }
     }
 
     /// Reads a type argument off one call argument.
@@ -975,6 +1040,32 @@ impl<'a> Infer<'a> {
                 let ret = got.ret.clone();
                 self.unify_ty(&f.return_type.type_annotation, &ret, names, out);
             }
+            // `A | B` against a value that turned out to be one of them.
+            // Every member syntax is tried against every member the type has,
+            // which needs no pairing rule: the arm below reads the layout's
+            // own origin and answers nothing for a name that is not it, so
+            // `None<A>` against a `Some<number>` inserts nothing and the
+            // `None<number>` beside it is what settles `A`.
+            TSType::TSUnionType(u) => {
+                let members: Vec<Ty> = match got.inner() {
+                    Ty::Union(i) => match self.a.unions.get(*i as usize) {
+                        Some(info) => {
+                            info.members.clone().iter().map(|(_, o)| self.a.member_ty(o)).collect()
+                        }
+                        None => return,
+                    },
+                    Ty::Sum(i) => match self.a.sums.get(*i as usize) {
+                        Some(sum) => sum.members.clone(),
+                        None => return,
+                    },
+                    _ => return,
+                };
+                for w in &u.types {
+                    for g in &members {
+                        self.unify_ty(w, g, names, out);
+                    }
+                }
+            }
             TSType::TSTypeReference(r) => {
                 let TSTypeName::IdentifierReference(id) = &r.type_name else { return };
                 let n = id.name.as_str();
@@ -1036,7 +1127,25 @@ impl<'a> Infer<'a> {
                         Some(args) => args,
                         None => return,
                     },
-                    _ => return,
+                    // A generic alias is a rewrite and keeps no layout to
+                    // remember what it was made with, so none of the origins
+                    // above has anything to say about one. What there is is
+                    // the body it rewrites to: unifying that against the value
+                    // under the alias's own parameter names says what each of
+                    // them was, and the syntax written at the use carries the
+                    // answer back out. `Option<A>` is the case, and
+                    // `type Option<T> = None<T> | Some<T>` is how Effect
+                    // writes every one of its unions.
+                    //
+                    // Last, because an alias to an object type is interned as
+                    // a layout and remembers its own arguments: `Tree<T>`
+                    // reads them off `shape_origin` above, and expanding the
+                    // body instead walks a recursive alias with nothing to
+                    // stop it.
+                    _ => {
+                        self.alias_args(n, got, &passed, names, out);
+                        return;
+                    }
                 };
                 for (w, g) in passed.iter().zip(&inner) {
                     self.unify_ty(w, g, names, out);
@@ -1368,9 +1477,13 @@ impl<'a> Infer<'a> {
             &g.params,
             g.file,
             &written,
-            ctor.map(|(items, _)| items.as_slice()).unwrap_or(empty),
-            ctor.and_then(|(_, rest)| rest),
+            Decl {
+                params: ctor.map(|(items, _)| items.as_slice()).unwrap_or(empty),
+                rest: ctor.and_then(|(_, rest)| rest),
+                ret: None,
+            },
             &n.arguments,
+            None,
         );
         self.file = save;
         let Some(args) = args else { return Some(None) };

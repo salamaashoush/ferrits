@@ -4222,14 +4222,14 @@ impl<'a> Infer<'a> {
                 if crate::infer::module_value_fn(&self.a, dep, &prop) {
                     return self.tc_value_call(c);
                 }
-                return self.tc_module_call(dep, &prop, c, m.span);
+                return self.tc_module_call(dep, &prop, c, m.span, hint);
             }
             if let Some(cls) = self.class_value(&m.object) {
                 // A generic static has no signature until this call says what
                 // its parameters are, which is the ordinary generic path.
                 let gkey = format!("{cls}.static.{prop}");
                 if let Some(g) = self.generic_statics.get(&gkey).cloned() {
-                    return self.tc_generic_call(c, &g);
+                    return self.tc_generic_call(c, &g, hint);
                 }
                 let Some(sg) = self.a.static_method(&cls, &prop) else {
                     // A class the compiler synthesised can also be a surface
@@ -5466,7 +5466,7 @@ impl<'a> Infer<'a> {
             // name it was written as: one set of arguments is one member, and
             // which one this call reaches is what the call decides.
             let cname = cname.clone();
-            if let Some(t) = self.tc_generic_method_call(c, &cname, &prop) {
+            if let Some(t) = self.tc_generic_method_call(c, &cname, &prop, hint) {
                 return t;
             }
             self.check_overload_set(c, &prop, &format!("{cname}.{prop}"));
@@ -5613,7 +5613,7 @@ impl<'a> Infer<'a> {
             if !shadowed {
                 let file = self.file as usize;
                 if let Some(g) = self.generic_fns[file].get(&name).cloned() {
-                    return self.tc_generic_call(c, &g);
+                    return self.tc_generic_call(c, &g, hint);
                 }
             }
             if let Some(sig) = self.fn_sig(&name).cloned().filter(|_| !shadowed) {

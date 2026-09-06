@@ -1367,6 +1367,19 @@ impl<'a> GenericSyntax<'a> {
     }
 }
 
+/// Where a call's arguments are read from and what it answers, which is the
+/// declaration's half of working out a type argument. One value because the
+/// three travel together and are read together.
+#[derive(Clone, Copy)]
+pub struct Decl<'a> {
+    pub params: &'a [FormalParameter<'a>],
+    pub rest: Option<&'a TSType<'a>>,
+    /// The result, which is what the position a call sits in is matched
+    /// against. `None` for a `new`, whose answer is the class and not a type
+    /// the declaration wrote.
+    pub ret: Option<&'a TSType<'a>>,
+}
+
 /// A `function f<T>(x: A): B`, kept whole until a call site says what `T` is.
 #[derive(Clone)]
 pub struct GenericFn<'a> {
