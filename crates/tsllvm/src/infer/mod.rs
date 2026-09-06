@@ -1997,6 +1997,10 @@ pub struct Infer<'a> {
     /// Reserved before the body is resolved, so a type that mentions itself
     /// finds the slot rather than instantiating again forever.
     instantiations: HashMap<(FileId, String, Vec<Ty>), u32>,
+    /// The same, for a generic interface whose members are all call
+    /// signatures. That is a function type at every instantiation rather than
+    /// a layout, so it has no shape to key and is kept here instead.
+    call_instantiations: HashMap<(FileId, String, Vec<Ty>), crate::ty::FnTy>,
     /// The instantiations made since a caller asked to be told, so it can undo
     /// them.
     ///
@@ -2354,6 +2358,7 @@ fn analyze_once<'a>(
         fn_instances: HashMap::default(),
         pending_instances: Vec::new(),
         instantiations: HashMap::default(),
+        call_instantiations: HashMap::default(),
         fresh_instances: None,
         base_unfilled: false,
         key_unnamed: false,

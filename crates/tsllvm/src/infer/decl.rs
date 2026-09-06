@@ -2941,6 +2941,28 @@ impl<'a> Infer<'a> {
         if let Some(i) = self.instantiations.get(&id) {
             return self.a.shape_ty(*i);
         }
+        if let Some(f) = self.call_instantiations.get(&id) {
+            return Ty::Fn(Box::new(f.clone()));
+        }
+        // A call signature is the whole of some interfaces, and that is a
+        // function type rather than a layout at every instantiation:
+        // `interface Predicate<in A> { (a: A): boolean }` is Effect's, and
+        // reserving a shape for it made `Predicate<number>` an `object#12` that
+        // nothing could call. The plain declaration pass asks the same question
+        // and skips a generic one, having no arguments to resolve the signature
+        // in; here there are, so it is asked before anything is reserved.
+        {
+            let save = self.file;
+            self.file = from;
+            self.type_params.push(args.clone());
+            let callable = self.call_signature(&d.body.body);
+            self.type_params.pop();
+            self.file = save;
+            if let Some(f) = callable {
+                self.call_instantiations.insert(id, f.clone());
+                return Ty::Fn(Box::new(f));
+            }
+        }
         if self.type_params.len() > 32 {
             self.err(span, format!("`{name}` instantiates itself without end"));
             return Ty::Num;
@@ -4842,11 +4864,21 @@ impl<'a> Infer<'a> {
                 self.a.shape_ty(i)
             }
             TSType::TSFunctionType(f) => {
-                let sig = self.declared_signature(
+                let mut sig = self.declared_signature(
                     f.type_parameters.as_deref(),
                     &f.params,
                     Some(&f.return_type.type_annotation),
                 );
+                // `(...args: any[]) => any` is TypeScript's other spelling of
+                // `Function`, and it has to behave like one: `any` in a
+                // parameter position is bivariant there, so `tsc` takes a
+                // typed function written into it where it refuses the same
+                // function written into a hand-spelled `unknown` one. `any`
+                // reads as `unknown` here, which loses exactly that, and
+                // `dual` is declared over this type: without the flag its
+                // result was `(unknown[]) => unknown` and would go into none
+                // of the overload sets Effect annotates it with.
+                sig.any = all_any(&f.params, &f.return_type.type_annotation);
                 Ty::Fn(Box::new(sig))
             }
             // Every union goes through one place. `T | null`, a set of
@@ -8592,4 +8624,47 @@ fn napi_unbuildable(
         ));
     }
     None
+}
+
+/// Whether every parameter of a written function type is `any` and so is its
+/// return, which is what makes it `Function` by another name.
+///
+/// Syntactic on purpose: `any` resolves to `unknown` and the two are the same
+/// `Ty` afterwards, so the question can only be asked of what was written.
+fn all_any(params: &FormalParameters<'_>, ret: &TSType<'_>) -> bool {
+    fn is_any(t: &TSType<'_>) -> bool {
+        matches!(t, TSType::TSAnyKeyword(_))
+    }
+    // An array of `any`, which is what a rest of them is written as either
+    // way round: `...args: any[]` and `...args: Array<any>`.
+    fn any_array(t: &TSType<'_>) -> bool {
+        match t {
+            TSType::TSArrayType(a) => is_any(&a.element_type),
+            TSType::TSTypeReference(r) => {
+                let TSTypeName::IdentifierReference(id) = &r.type_name else { return false };
+                id.name == "Array"
+                    && r.type_arguments.as_ref().is_some_and(|a| {
+                        a.params.len() == 1 && a.params.first().is_some_and(is_any)
+                    })
+            }
+            _ => false,
+        }
+    }
+    if !is_any(ret) {
+        return false;
+    }
+    let fixed = params
+        .items
+        .iter()
+        .all(|p| p.type_annotation.as_ref().is_some_and(|a| is_any(&a.type_annotation)));
+    let rest = match &params.rest {
+        Some(r) => r
+            .type_annotation
+            .as_ref()
+            .is_some_and(|a| any_array(&a.type_annotation)),
+        None => true,
+    };
+    // A signature with nothing in it is `() => any`, which says a call takes
+    // no arguments and is not the open door the rest of this is about.
+    (params.items.len() + usize::from(params.rest.is_some()) > 0) && fixed && rest
 }

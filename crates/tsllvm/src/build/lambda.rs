@@ -1213,14 +1213,33 @@ impl<'a> Builder<'a> {
                     );
                     given.push(self.into_temp(rv, t, r));
                 }
+                // The destination passes its arguments positionally and the
+                // source wants them in one array, so the adapter packs them:
+                // that is what a call through the source's own signature does
+                // at every call site, done once here instead. `dual` answers
+                // a `(...args: any[]) => any` and Effect writes it into an
+                // overload set that names its parameters, which is this.
                 None => {
-                    let (g, w) = (self.a.show(&Ty::Fn(Box::new(src.clone()))), self.a.show(&Ty::Fn(Box::new(dst.clone()))));
-                    self.refuse(format!(
-                        "a `{g}` cannot be held as a `{w}`: the first packs its arguments \
-                         into a rest and the second passes them positionally, so there is \
-                         no array for the body to read"
-                    ));
-                    given.push(zero_of(want, Repr::F64));
+                    let elem = match want {
+                        Ty::Array(e) => (**e).clone(),
+                        other => other.clone(),
+                    };
+                    let mut items = Vec::new();
+                    for (i, from) in dst.params.iter().enumerate() {
+                        let (rv, _, _) = self.adapt_one(
+                            RValue::Use(Operand::Copy(Place::Local(taken[i]))),
+                            from.clone(),
+                            &elem,
+                            Repr::F64,
+                        );
+                        items.push(self.into_temp(rv, elem.clone(), Repr::F64));
+                    }
+                    let made = self.into_temp(
+                        RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items },
+                        Ty::Array(Box::new(elem)),
+                        Repr::F64,
+                    );
+                    given.push(made);
                 }
             }
         }

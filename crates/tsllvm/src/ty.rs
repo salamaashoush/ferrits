@@ -1657,7 +1657,12 @@ impl Ty {
             // arguments back into the shape the body was compiled for. A
             // hand-spelled `(...args: unknown[]) => unknown` is not this and
             // still matches exactly, which is what `tsc` does.
-            (Ty::Fn(_), Ty::Fn(b)) if b.any => true,
+            //
+            // Both ways round, because `(...args: any[]) => any` is the other
+            // spelling of it and `any` is bivariant in `tsc` at either end:
+            // `dual` answers that type and Effect writes the answer into an
+            // overload set every time.
+            (Ty::Fn(a), Ty::Fn(b)) if a.any || b.any => true,
             _ => false,
         }
     }

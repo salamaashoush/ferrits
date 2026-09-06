@@ -544,7 +544,7 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 11,744 now.
+26,833 sites when this branch began and reads 10,559 now.
 
 **`dual` is what the second count is behind**, and most of that is now built.
 `Function.ts` checked on its own read 55 sites and reads 23. `Function` is
@@ -557,9 +557,17 @@ two call signatures already was, and `Parameters<F>["length"]` is the arity
 `dual` itself types now, its body reporting nothing. What is left in the file
 is the higher-kinded encoding above it and `pipeArguments` calling `args[0]`,
 which is an `unknown` here because `IArguments`'s element is `any` to `tsc` and
-`any` is `unknown` in this compiler. The six leaf modules each fell by the same
-thirty-two, that being the `Function.ts` and `Pipeable.ts` prefix they all
-import.
+`any` is `unknown` in this compiler.
+
+Two rules about `any` came out of reading what was still behind it, and
+together they were worth 1,139 sites. A generic interface whose members are
+all call signatures is a function type at every instantiation, which the
+declaration pass could not say for want of arguments to resolve the signature
+in: `interface Predicate<in A> { (a: A): boolean }` reserved an empty layout
+that nothing could call. And `(...args: any[]) => any` is `Function` by
+another name, `any` being bivariant in a parameter position there, so the flag
+above is set for it at either end of an assignment. `dual` is declared over
+that type and Effect writes its answer into an overload set every time.
 
 The two counts move independently, and the second is where the work of this
 branch landed. A generic arrow bound to a `const` cost one site in the first
