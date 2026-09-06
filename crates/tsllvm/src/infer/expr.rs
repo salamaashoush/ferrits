@@ -1261,6 +1261,7 @@ impl<'a> Infer<'a> {
                         f.return_type.as_deref(),
                         f.r#async,
                         hint,
+                        true,
                     )
                 })
             }
@@ -1312,6 +1313,7 @@ impl<'a> Infer<'a> {
                         f.return_type.as_deref(),
                         f.r#async,
                         hint,
+                        false,
                     )
                 })
             }

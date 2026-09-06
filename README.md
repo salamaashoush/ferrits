@@ -1126,10 +1126,21 @@ are rejected and `class` is required: a nominal declaration pins an order. This
 is also what makes the escape analysis above tractable.
 
 **3. The dynamic semantics are load-bearing in real code.** Prototype mutation,
-getters and setters, `Proxy`, `eval`, `with`, `arguments`, and adding a property
-after construction all defeat static layout. Each has to be banned or handled by
-falling back to a hash-map object model, and the fallback is where the
-performance goes.
+getters and setters, `Proxy`, `eval`, `new Function("...")`, `with`, and adding
+a property after construction all defeat static layout. Each has to be banned
+or handled by falling back to a hash-map object model, and the fallback is
+where the performance goes.
+
+`arguments` was on that list and is not one of them. What a call passed is the
+parameters the signature declares and a count, and both are words the compiler
+already has: the count rides on every closure entry, and the array is built
+from the parameter locals on entry to a body whose own source names the word.
+So it costs one array and one branch per parameter, in the bodies that read it
+and nowhere else, with no object model behind it. `Function` as a *type* is the
+same mistake one level up: it is TypeScript's way of saying "some function",
+and every function goes into one through an adapter that reads the packed
+arguments back into the shape the body was compiled for.
+[docs/design/types.md](docs/design/types.md) has both.
 
 **4. Closures and objects need collecting.** The largest remaining gap. A
 closure outliving its frame needs its captured environment heap-allocated, which

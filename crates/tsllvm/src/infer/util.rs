@@ -98,6 +98,21 @@ impl<'a> Infer<'a> {
     /// have something to say about one. Hono's four `throw PATH_ERROR`s
     /// reported six sites that way.
     pub(super) fn undefined(&mut self, span: Span, name: &str) -> Ty {
+        // `arguments`, which is not a binding any scope holds: it is the
+        // arguments the call passed, materialised from the parameters the body
+        // declares and cut to the count the closure ABI carries. Only inside a
+        // `function` whose body names it, an arrow taking the enclosing one
+        // and having no parameters of its own to build it from.
+        if name == "arguments" {
+            if self.binds_arguments.last().copied().unwrap_or(false) {
+                return Ty::Arguments;
+            }
+            self.err(
+                span,
+                "`arguments` is the arguments a `function` was called with, and an arrow                  has none of its own; write the parameters out or use a `function`",
+            );
+            return Ty::Error;
+        }
         // A global the program declared and wrote, which no file's scope holds
         // a symbol for: `declare global { var x: T }` binds a name and nothing
         // else, so the name is what it is looked up by.

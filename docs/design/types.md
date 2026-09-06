@@ -290,6 +290,31 @@ rather than the narrower one `PropertyKey` costs. So it is a row in
 `ty::BUILTINS` over the array layout, with `length` and the index arm beside
 the array's and nothing else: the two operations a program has for one.
 
+### `arguments` is the parameters and a count
+
+What a call passed is two things the compiler already has. The parameters are
+the ones the signature declares, sitting in locals the prologue bound. The
+count is the word every closure entry now takes last
+([optimisations.md](optimisations.md)), which is what a call site knows and a
+callee cannot work out. So `arguments` is an array built from those locals on
+entry, cut to that count, and `IArguments` is the type of it.
+
+It is built only where the body's own source names the word, which is a
+syntactic question asked once where the signature is collected. A body that
+does not name it pays nothing; one that does pays one array and one branch per
+parameter, on entry, and no object model at all. `Function.ts:111` is what
+wanted it: `dual` returns a `function(a, b) { if (arguments.length >= 2) ... }`
+and its callers write one argument or two.
+
+Two things it is not. A call that passed more arguments than the signature
+declares loses the extra values, the ABI having nowhere to put them; the count
+still reports them, which is what `arguments.length >= 2` reads and is the half
+`dual` needs. And an arrow has no `arguments` of its own: reading the enclosing
+function's is a capture with no slot for it, `this` riding in one after the
+captures because it is a value the lambda records where this is built on entry
+by the body that owns it. An arrow that names it is refused where it is
+written.
+
 ## What a sound answer is
 
 The three answers a checker can give for a construct it cannot lay out are a

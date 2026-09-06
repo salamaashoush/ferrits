@@ -1612,6 +1612,10 @@ pub struct Lambda {
     /// unpacked the array it had just been handed.
     pub rest: bool,
     pub min_args: usize,
+    /// Whether the body names `arguments`, in which case the lifted body
+    /// builds one on entry from its own parameters and the count the closure
+    /// ABI carries.
+    pub reads_arguments: bool,
 }
 
 impl Analysis {
@@ -1797,6 +1801,11 @@ struct Slot {
 
 pub struct Infer<'a> {
     graph: &'a Graph<'a>,
+    /// Whether the body being typed binds `arguments`, one entry per function
+    /// body entered. A `function` whose body names it does; an arrow never
+    /// does, taking the enclosing one instead, so the entry it pushes is the
+    /// one already there.
+    binds_arguments: Vec<bool>,
     /// Switches that name every value their discriminant can take, by file
     /// and by the offset the statement starts at. A switch over a set of
     /// string literals needs no `default`, so a function whose every arm
@@ -2304,6 +2313,7 @@ fn analyze_once<'a>(
     let n = graph.units.len();
     let mut inf = Infer {
         graph,
+        binds_arguments: Vec::new(),
         quiet: false,
         runs_elsewhere: false,
         pending_getters: Vec::new(),

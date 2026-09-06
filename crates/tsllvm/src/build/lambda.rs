@@ -308,6 +308,15 @@ impl<'a> Builder<'a> {
                     self.body.params.push(l);
                 }
 
+                // The count the caller wrote, which every closure entry takes
+                // last. Reserved here rather than after the entry block,
+                // because the emitter reads parameters positionally.
+                if lam.reads_arguments {
+                    let l = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+                    self.body.params.push(l);
+                    self.body.argc = Some(l);
+                }
+
                 let entry = self.fresh();
                 self.reachable.clear();
                 self.start_entry(entry);
@@ -345,6 +354,64 @@ impl<'a> Builder<'a> {
             );
             self.emit(StmtKind::Assign(Place::Local(held), rv));
             self.vars.insert(sym, held);
+        }
+
+        // `arguments`, built from the parameters this body declares and cut to
+        // the count the caller wrote. There is nothing dynamic in it: the
+        // arity is the signature's and the count is a word the ABI already
+        // carries, so what a body pays is one array and one branch per
+        // parameter, and only where its own source names the word.
+        //
+        // A call that passed more than the signature declares loses the extra
+        // values, the ABI having nowhere to put them; the count still reports
+        // them, which is what `arguments.length >= 2` in `dual` reads.
+        self.arguments_local = None;
+        if lam.reads_arguments
+            && let Some(argc) = self.body.argc
+        {
+            let elem = Ty::Unknown;
+            let made = self.into_temp(
+                RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: Vec::new() },
+                Ty::Array(Box::new(elem.clone())),
+                Repr::F64,
+            );
+            let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
+            self.emit(StmtKind::Assign(Place::Local(arr), RValue::Use(made)));
+            let recv = Operand::Copy(Place::Local(arr));
+            for i in 0..lam.params.len() {
+                let Some(&p) = self.body.params.get(i + 1) else { break };
+                let have = self.into_temp(
+                    RValue::Binary(
+                        BinOp::Gt,
+                        Operand::Copy(Place::Local(argc)),
+                        Operand::Const(Const::Int(i as i64)),
+                    ),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let push = self.fresh();
+                let done = self.fresh();
+                self.terminate(Term::If { cond: have, then: push, else_: done });
+                self.start(push);
+                let pty = self.body.ty_of(p).clone();
+                let prepr = self.body.repr_of(p);
+                let (rv, t, r) = self.convert(
+                    RValue::Use(Operand::Copy(Place::Local(p))),
+                    pty,
+                    prepr,
+                    &elem,
+                    Repr::F64,
+                );
+                let v = self.materialise(rv, t, r);
+                let slot = self.slot_temp(elem.clone(), Repr::F64, &recv);
+                let call =
+                    self.rt_call("ts_array_push_slot", vec![recv.clone()], elem.clone(), Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(slot), call));
+                self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                self.terminate(Term::Goto(done));
+                self.start(done);
+            }
+            self.arguments_local = Some(arr);
         }
 
         // The receiver, out of the slot after the captures, into the local

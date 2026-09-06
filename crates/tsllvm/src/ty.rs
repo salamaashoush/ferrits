@@ -1337,6 +1337,10 @@ impl Ty {
     pub fn into_elem(self) -> Option<Ty> {
         match self {
             Ty::Array(e) => Some(*e),
+            // `arguments` is a `TsArray` of `unknown` under its own name, so a
+            // spread of one walks the same payload: `body(self, ...arguments)`
+            // in `dual` is the shape that needs it.
+            Ty::Arguments => Some(Ty::Unknown),
             _ => None,
         }
     }

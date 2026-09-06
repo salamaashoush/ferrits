@@ -295,7 +295,12 @@ impl<'a> Builder<'a> {
                     // The checker has already refused one that lands anywhere
                     // else.
                     let at = self.node_ty_opt(sp.argument.node_id());
-                    if at.as_ref().is_some_and(|t| matches!(t.inner(), Ty::Array(_))) {
+                    // `arguments` is a `TsArray` under its own name, so it
+                    // collects into a rest the way an array does.
+                    if at
+                        .as_ref()
+                        .is_some_and(|t| matches!(t.inner(), Ty::Array(_) | Ty::Arguments))
+                    {
                         out.push(ArgSrc::Rest(&sp.argument));
                         continue;
                     }

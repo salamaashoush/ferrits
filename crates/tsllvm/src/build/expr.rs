@@ -1488,6 +1488,13 @@ impl<'a> Builder<'a> {
     }
 
     fn ident(&mut self, id: &'a IdentifierReference<'a>) -> R<(RValue, Ty, Repr)> {
+        // `arguments`, which no scope holds a symbol for: the body built it on
+        // entry from its own parameters and the count it was called with.
+        if id.name == "arguments"
+            && let Some(l) = self.arguments_local
+        {
+            return Ok((RValue::Use(Operand::Copy(Place::Local(l))), Ty::Arguments, Repr::F64));
+        }
         // A global the program declared, which has no symbol to look up: the
         // name is the binding.
         if let Some(g) = self.a.ext_globals.get(id.name.as_str()).cloned() {

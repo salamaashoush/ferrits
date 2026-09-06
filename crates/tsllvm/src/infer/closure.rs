@@ -212,6 +212,9 @@ impl<'a> Infer<'a> {
         ret_ann: Option<&'a TSTypeAnnotation<'a>>,
         is_async: bool,
         hint: Option<&Ty>,
+        // `is_arrow`: an arrow takes `arguments` from where it is written
+        // rather than from how it is called, so it binds none of its own.
+        is_arrow: bool,
     ) -> Ty {
         // Contextual typing: `xs.map(x => x * 2)` gets `x: number` from the
         // signature of `map`, so the annotation is optional in the common case.
@@ -433,9 +436,26 @@ impl<'a> Infer<'a> {
                 // them rather than working them out from `params` again.
                 rest: params.rest.is_some(),
                 min_args: crate::infer::decl::type_min_args(params, np),
+                // Set below, once the body is known to name it.
+                reads_arguments: false,
             },
         );
 
+        // `arguments` is built from the parameters this body declares, so a
+        // body that never names it pays nothing. The test is over the source
+        // the body spans, which over-approximates only into a body that has
+        // the word in a comment or a string.
+        let reads_arguments = !is_arrow && self.body_names_arguments(&body);
+        // An arrow reads the enclosing function's `arguments`, and that is a
+        // capture the builder has no slot for: `this` rides in one after the
+        // captures because it is a value the lambda records, and `arguments`
+        // is built on entry and belongs to the body that built it. So an arrow
+        // that names it is refused rather than typed, which keeps the checker
+        // and the builder saying the same thing about it.
+        self.binds_arguments.push(reads_arguments);
+        if let Some(l) = self.lam_mut(node) {
+            l.reads_arguments = reads_arguments;
+        }
         let prev = self.cur_fn.replace(FnKey::Lambda(node));
         let prev_async = std::mem::replace(&mut self.in_async, is_async);
         let prev_hinted =
@@ -454,6 +474,7 @@ impl<'a> Infer<'a> {
             }
         }
         self.cur_fn = prev;
+        self.binds_arguments.pop();
         self.in_async = prev_async;
         self.ret_hinted = prev_hinted;
         self.narrowed = outer;
@@ -512,5 +533,25 @@ pub(crate) fn hint_param(f: &crate::ty::FnTy, i: usize) -> Option<Ty> {
         // position it names is the tuple's own.
         Ty::Tuple(parts) => parts.get(i - fixed).cloned(),
         _ => None,
+    }
+}
+
+impl<'a> Infer<'a> {
+    /// Whether the body's own source names `arguments`.
+    ///
+    /// A syntactic question, asked once where the signature is collected: what
+    /// `arguments` costs is an array built on entry, and a body that does not
+    /// name it should pay nothing. Over the source the body spans rather than
+    /// over its statements, because the walk would have to know which nested
+    /// `function` rebinds it and the answer only ever costs an array nobody
+    /// reads.
+    fn body_names_arguments(&self, body: &LamBody<'a>) -> bool {
+        let span = match body {
+            LamBody::Block(b) => b.span,
+            LamBody::Expr(e) => e.span(),
+        };
+        let src = &self.graph.unit(self.file).source;
+        let (a, b) = (span.start as usize, span.end as usize);
+        src.get(a..b).is_some_and(|s| s.contains("arguments"))
     }
 }

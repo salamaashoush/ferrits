@@ -286,6 +286,10 @@ pub struct Builder<'a> {
     /// shape, keyed by the pair they bridge, so two values crossing the same
     /// boundary share one.
     fn_adapters: HashMap<(crate::ty::FnTy, crate::ty::FnTy), (String, u32)>,
+    /// The local holding `arguments` in the body being built, where its own
+    /// source names it. There is no symbol to look one up by, `arguments`
+    /// being a binding the language makes rather than the program.
+    arguments_local: Option<LocalId>,
     /// Coroutine frame layouts, one per async function.
     pub frames: Vec<Vec<FrameSlot>>,
     /// Which frame belongs to which async function.
