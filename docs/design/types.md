@@ -433,6 +433,7 @@ it. Site counts over that set, as the work went:
 | `any` as `unknown`, `Function` and `PropertyKey` answered | 155 |
 | a `unique symbol` and a template literal as the names they are | 144 |
 | a method taking the name a computed key gave it | 140 |
+| `Exclude` over a non-set, and `keyof` of `unknown` | 138 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -441,10 +442,10 @@ sites.
 
 **Every number in that table is the declaration passes alone**, and knowing
 that is what makes the rest of it readable. The walk stops before a body is
-typed where anything earlier reported, so a reachable set with 140 sites in it
+typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 13,256 now.
+26,833 sites when this branch began and reads 12,159 now.
 
 The two counts move independently, and the second is where the work of this
 branch landed. A generic arrow bound to a `const` cost one site in the first
@@ -452,6 +453,15 @@ and 6,799 in the second, because the files that write one fail earlier for
 other reasons: `Channel.ts`, `Stream.ts` and `internal/effect.ts` are two
 thirds of that. Read the first count as what stands between Effect and a build
 and the second as how much of it is typed once that is gone.
+
+**The body count is taken under `--unchecked-index`**, and taking it any other
+way holds the library to a setting it was not written against. Effect's own
+`tsconfig.base.json` sets `strict` and not `noUncheckedIndexedAccess`, so
+`hexCharCodes[i]` is a `number` to the compiler that checked it and a
+`number | undefined` here; the difference is 486 sites, and every one of them
+is this compiler being stricter rather than the program being wrong. The flag
+types the read as `T` and leaves the check in place, so an out-of-range read
+traps rather than answering `undefined`.
 
 What was refused by decision was 106 of 261, and 95 of those are now answered:
 `any` is `unknown`, `Function` is the narrowest callable and `PropertyKey` is
