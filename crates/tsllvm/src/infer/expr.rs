@@ -3940,7 +3940,19 @@ impl<'a> Infer<'a> {
             None => self.path_ty(target),
         };
         let of = cur.inner().clone();
-        let members = self.a.tagged_members(&of)?;
+        // A type that is not a union at all is its own one member on the
+        // branch the test took, and that branch cannot be reached where it
+        // does not match: `Array.isArray(c)` on a `Set` proves nothing there.
+        // Answering the `Set` made `Array.isArray(c) ? c : Array.from(c)` a
+        // union of the two, which is the shape a library writes to accept
+        // either. The other branch keeps what it had, because ruling one
+        // shape out of a type that is not a union rules nothing out, which is
+        // `tsc`'s own rule and what leaves `Array.from(c)` a call.
+        let members = match self.a.tagged_members(&of) {
+            Some(m) => m,
+            None if keep => vec![of.clone()],
+            None => return None,
+        };
         let kept: Vec<Ty> = members.iter().filter(|m| pred(m) == keep).cloned().collect();
         let nullish = cur.nullish().unwrap_or(Nullish { null: false, undef: false });
         // Neither `null` nor `undefined` is an array, so both survive only on

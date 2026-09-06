@@ -527,6 +527,13 @@ impl<'a> Builder<'a> {
                 return self.module_call(Dep::Builtin(nested), &prop, c, ty, repr);
             }
             if let Some(module) = self.module_of(&m.object) {
+                // A `const` holding a function is a value in a module slot, so
+                // the call is the indirect one below rather than the direct
+                // one a declaration takes. `infer` decides that with the same
+                // helper, so the two cannot disagree about which it is.
+                if crate::infer::module_value_fn(self.a, module, &prop) {
+                    return self.value_call(c);
+                }
                 return self.module_call(module, &prop, c, ty, repr);
             }
             if let Some(cls) = self.class_value(&m.object) {
@@ -1035,11 +1042,15 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        // A function value reached through anything but a name: an element of
-        // an array of them, a field read out of a record, the answer of
-        // another call. There is nothing to look up, so the callee is the
-        // ordinary expression it is written as and the call is the indirect
-        // one a closure in a variable already gets.
+        self.value_call(c)
+    }
+
+    /// A function value reached through anything but a name: an element of an
+    /// array of them, a field read out of a record, the answer of another
+    /// call, or a `const` a module exported. There is nothing to look up, so
+    /// the callee is the ordinary expression it is written as and the call is
+    /// the indirect one a closure in a variable already gets.
+    fn value_call(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
         if let Ty::Fn(f) = self.node_ty(c.callee.node_id()).inner().clone() {
             let (rv, t, r) = self.expr(&c.callee)?;
             let held = self.materialise(rv, t, r);

@@ -59,7 +59,7 @@ impl<'a> Infer<'a> {
             if matches!(e, Expression::ObjectExpression(_)) {
                 continue;
             }
-            if !matches!(want.inner(), Ty::Shape(_)) {
+            if !matches!(want.inner(), Ty::Shape(_) | Ty::Gen(_)) {
                 continue;
             }
             // Quietly, and at no hint: this is a question about the layout the
@@ -69,6 +69,13 @@ impl<'a> Infer<'a> {
             let quiet = std::mem::replace(&mut self.quiet, true);
             let got = self.tc_expr(e, None);
             self.quiet = quiet;
+            if let Some(with) = self.iterable_override(want, &got) {
+                out.push((i, with));
+                continue;
+            }
+            if !matches!(want.inner(), Ty::Shape(_)) {
+                continue;
+            }
             if self.compatible(&got, want) || !self.contains_layout(&got, want) {
                 continue;
             }
@@ -81,6 +88,46 @@ impl<'a> Infer<'a> {
             out.push((i, with));
         }
         out
+    }
+
+    /// What one step of an iterable hands over, where the type alone decides.
+    ///
+    /// The `for...of` walk in `check.rs` is the full question, with the
+    /// receiver's own members and the two symbols in it. This is the subset a
+    /// parameter can be specialised on: a container whose element the type
+    /// already names.
+    pub(super) fn iterable_elem(&self, t: &Ty) -> Option<Ty> {
+        match t.inner() {
+            Ty::Array(e) | Ty::Set(e) | Ty::Gen(e) | Ty::AsyncGen(e) => Some((**e).clone()),
+            Ty::TypedArray(_) => Some(Ty::Num),
+            Ty::Str => Some(Ty::Str),
+            Ty::Map(k, v) => Some(Ty::Tuple(vec![(**k).clone(), (**v).clone()])),
+            _ => None,
+        }
+    }
+
+    /// The concrete iterable this argument is, where the parameter asks for
+    /// any of them and the argument is not already one.
+    ///
+    /// `Iterable<T>` resolves to `Ty::Gen(T)`, which is one shape: a parameter
+    /// declared that way took a generator and refused the array, set, string
+    /// and map that are every other thing `for...of` walks. The callee is
+    /// specialised on what it was handed instead, which is the answer a
+    /// whole-program compiler has and the same one a structural parameter
+    /// already gets; a body reaching for something only a generator has is
+    /// then a refusal in that body rather than a wrong answer here.
+    fn iterable_override(&mut self, want: &Ty, got: &Ty) -> Option<Ty> {
+        let Ty::Gen(elem) = want.inner() else { return None };
+        if matches!(got.inner(), Ty::Gen(_) | Ty::AsyncGen(_)) {
+            return None;
+        }
+        let step = self.iterable_elem(got)?;
+        // `unknown` is what an erased parameter leaves behind, and every
+        // element fits one, so the container decides on its own there.
+        if **elem != Ty::Unknown && !self.compatible(&step, elem) {
+            return None;
+        }
+        Some(got.inner().clone())
     }
 
     /// A non-generic callee compiled again against the layouts this call hands
@@ -115,12 +162,19 @@ impl<'a> Infer<'a> {
             if matches!(e, Expression::ObjectExpression(_)) {
                 continue;
             }
-            if !matches!(want.inner(), Ty::Shape(_)) {
+            if !matches!(want.inner(), Ty::Shape(_) | Ty::Gen(_)) {
                 continue;
             }
             let quiet = std::mem::replace(&mut self.quiet, true);
             let got = self.tc_expr(e, None);
             self.quiet = quiet;
+            if let Some(with) = self.iterable_override(want, &got) {
+                over.push((i, with));
+                continue;
+            }
+            if !matches!(want.inner(), Ty::Shape(_)) {
+                continue;
+            }
             if self.compatible(&got, want) || !self.contains_layout(&got, want) {
                 continue;
             }
@@ -942,6 +996,20 @@ impl<'a> Infer<'a> {
                         vec![(**k).clone(), (**v).clone()]
                     }
                     ("Record", Ty::Dict(v)) => vec![Ty::Str, (**v).clone()],
+                    // Every other thing `for...of` walks, against the one
+                    // shape `Iterable<T>` resolves to. `take(xs: Iterable<A>)`
+                    // handed an array had nothing to read `A` off and said it
+                    // could not tell, which is the shape a library's whole
+                    // collection surface is written in.
+                    (
+                        "Iterable" | "IterableIterator" | "Iterator" | "Generator"
+                        | "AsyncIterable" | "AsyncIterableIterator" | "AsyncIterator"
+                        | "AsyncGenerator",
+                        _,
+                    ) => match self.iterable_elem(got) {
+                        Some(e) => vec![e],
+                        None => return,
+                    },
                     // A layout the checker built for a generic declaration
                     // remembers which one and with what, so `G<T>` against it
                     // is positional.

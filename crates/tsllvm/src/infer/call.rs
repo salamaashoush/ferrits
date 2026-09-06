@@ -4203,6 +4203,14 @@ impl<'a> Infer<'a> {
                 return self.tc_surface_call(nested, &prop, c, m.span);
             }
             if let Some(dep) = self.module_of(&m.object) {
+                // A `const` holding a function is a value in a module slot,
+                // so a call to it is the indirect one any function value
+                // gets. The export list carries no `func` for one, and this
+                // path knew only that, so `Effect.map(...)` read as `map` is
+                // not a function: that is Effect's whole public surface.
+                if crate::infer::module_value_fn(&self.a, dep, &prop) {
+                    return self.tc_value_call(c);
+                }
                 return self.tc_module_call(dep, &prop, c, m.span);
             }
             if let Some(cls) = self.class_value(&m.object) {
@@ -5593,6 +5601,14 @@ impl<'a> Infer<'a> {
             }
         }
         // Anything else must evaluate to a function value.
+        self.tc_value_call(c)
+    }
+
+    /// A call whose callee is a value rather than a name the tables carry: a
+    /// closure in a variable, a field holding one, the answer of another call,
+    /// or a `const` a module exported. It is the last thing `tc_call` tries
+    /// and the first thing a module member reaching for one needs.
+    fn tc_value_call(&mut self, c: &'a CallExpression<'a>) -> Ty {
         let callee = self.tc_expr(&c.callee, None);
         // A callee whose type is `never` is one an error has already been
         // reported for. Reporting a second here is how one undefined name

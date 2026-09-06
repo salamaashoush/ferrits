@@ -631,6 +631,24 @@ pub(crate) type Narrowed = HashMap<String, Ty>;
 /// others do not: a member the checker filed under a brand and the builder
 /// looked up by syntax alone was declared and never defined, and what the
 /// linker said was that the call had no target.
+/// Whether a module's export is a `const` holding a function rather than a
+/// declaration.
+///
+/// `export const map: { ... } = internal.map` is a value in a module slot, so
+/// a call to it is the indirect one any function value gets rather than the
+/// direct one a `function` declaration takes. That is Effect's whole public
+/// surface, and both halves read this before dispatching so neither reaches
+/// for a name the export list does not carry.
+pub fn module_value_fn(a: &Analysis, dep: Dep, prop: &str) -> bool {
+    let Dep::File(f) = dep else { return false };
+    let Some(e) = a.exports.get(f as usize).and_then(|m| m.get(prop)) else { return false };
+    if e.func.is_some() {
+        return false;
+    }
+    let Some(v) = e.var else { return false };
+    matches!(a.var_ty.get(&v), Some(Ty::Fn(_) | Ty::Foreign(_)))
+}
+
 pub fn member_name(a: &Analysis, key: &PropertyKey<'_>) -> Option<String> {
     if let Some(n) = field_name(key) {
         return Some(n);
