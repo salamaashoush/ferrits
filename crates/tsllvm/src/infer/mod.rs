@@ -1778,6 +1778,12 @@ impl Analysis {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InterfaceHeaderState {
+    Resolving,
+    Resolved,
+}
+
 /// What one exported name gives the file that imports it. A name can be more
 /// than one of these at once: a class is a value and a type, and an interface
 /// may share a name with a function.
@@ -2039,6 +2045,10 @@ pub struct Infer<'a> {
     /// which is what makes a generic type cost nothing: there is no `I` at run
     /// time, only the layouts a program actually asked for.
     generic_shapes: Vec<HashMap<String, (FileId, &'a TSInterfaceDeclaration<'a>)>>,
+    /// Plain interface bodies remain available while recursive callable headers
+    /// are discovered, before their member layouts are filled.
+    interface_declarations: HashMap<u32, (FileId, String, &'a TSInterfaceDeclaration<'a>)>,
+    interface_headers: HashMap<u32, InterfaceHeaderState>,
     /// A `function f<T>(...)`, by name. It has no signature until a call site
     /// says what `T` is, so what is kept is the declaration.
     generic_fns: Vec<HashMap<String, GenericFn<'a>>>,
@@ -2454,6 +2464,8 @@ fn analyze_once<'a>(
         global_types: HashMap::default(),
         generic_aliases: vec![HashMap::default(); n],
         generic_shapes: vec![HashMap::default(); n],
+        interface_declarations: HashMap::default(),
+        interface_headers: HashMap::default(),
         generic_fns: vec![HashMap::default(); n],
         generic_statics: HashMap::default(),
         generic_classes: vec![HashMap::default(); n],

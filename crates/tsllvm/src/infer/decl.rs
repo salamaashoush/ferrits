@@ -1281,7 +1281,12 @@ impl<'a> Infer<'a> {
                         continue;
                     }
                     let idx = self.a.shapes.len() as u32;
-                    self.a.shapes.push(Shape { name: Some(name.clone()), ..Default::default() });
+                    self.interface_declarations.insert(idx, (self.file, name.clone(), d));
+                    self.a.shapes.push(Shape {
+                        name: Some(name.clone()),
+                        iface: Self::all_methods(&d.body.body),
+                        ..Default::default()
+                    });
                     self.shape_by_name[file].insert(name, idx);
                 }
                 Statement::TSTypeAliasDeclaration(d) => {
@@ -1417,6 +1422,9 @@ impl<'a> Infer<'a> {
             if d.type_parameters.is_some() {
                 continue;
             }
+            if let Some(&idx) = self.shape_by_name[file].get(name) {
+                self.predeclare_interface_call(idx);
+            }
             // The call signature and named members belong to the same value.
             // Keep the reserved member layout so heritage can fill it below.
             let outer_shape = self.cur_shape;
@@ -1490,7 +1498,7 @@ impl<'a> Infer<'a> {
                 self.quiet = quiet;
                 if !matches!(
                     built.inner(),
-                    Ty::Shape(_) | Ty::Iface(_) | Ty::Error | Ty::Void
+                    Ty::Shape(_) | Ty::Iface(_) | Ty::Fn(_) | Ty::Error | Ty::Void
                 ) {
                     self.iface_alias[file].insert(name.to_string(), built);
                     continue;
@@ -1963,6 +1971,53 @@ impl<'a> Infer<'a> {
         crate::ty::FnTy::with_rest(ptys, r, min, params.rest.is_some())
     }
 
+    /// Discover a callable's header before reading self-referential members.
+    /// The reserved shape identifies the original declaration across imports;
+    /// it also gives every copy of the signature one shared member layout.
+    /// Bases resolved during discovery may capture the temporary reservation,
+    /// so the existing provisional-instance log discards those cache entries.
+    fn predeclare_interface_call(&mut self, idx: u32) -> Option<crate::ty::FnTy> {
+        let (home, name, d) = self.interface_declarations.get(&idx)?.clone();
+        let file = home as usize;
+        if let Some(signature) = self.call_ifaces[file].get(&name) {
+            return Some(signature.clone());
+        }
+        if let Some(state) = self.interface_headers.get(&idx) {
+            if matches!(state, InterfaceHeaderState::Resolving) { self.base_unfilled = true; }
+            return None;
+        }
+        self.interface_headers.insert(idx, InterfaceHeaderState::Resolving);
+        let outer_file = std::mem::replace(&mut self.file, home);
+        let outer_ns = std::mem::replace(&mut self.ns_scope, ns_prefix(&name));
+        let outer_params = std::mem::take(&mut self.type_params);
+        let outer_shape = self.cur_shape.replace(idx);
+        let outer_quiet = std::mem::replace(&mut self.quiet, true);
+        let outer_unfilled = std::mem::take(&mut self.base_unfilled);
+        let outer_unnamed = std::mem::take(&mut self.key_unnamed);
+        let outer_instances = self.fresh_instances.replace(Vec::new());
+        let mut signature = self.call_signature_header(&d.body.body);
+        if signature.is_none() && !d.extends.is_empty() {
+            signature = self.inherited_signature(&d.extends.iter().collect::<Vec<_>>(), d.span);
+        }
+        if let Some(mut signature) = signature {
+            signature.properties = Some(idx);
+            self.call_ifaces[file].insert(name.to_string(), signature);
+        }
+        for key in std::mem::replace(&mut self.fresh_instances, outer_instances).unwrap_or_default() {
+            self.instantiations.remove(&key);
+            self.call_instantiations.remove(&key);
+        }
+        self.file = outer_file;
+        self.ns_scope = outer_ns;
+        self.type_params = outer_params;
+        self.cur_shape = outer_shape;
+        self.quiet = outer_quiet;
+        self.base_unfilled = outer_unfilled;
+        self.key_unnamed = outer_unnamed;
+        self.interface_headers.insert(idx, InterfaceHeaderState::Resolved);
+        self.call_ifaces[file].get(&name).cloned()
+    }
+
     /// The function type a members list is, where call signatures are all of
     /// it: `interface Fmt { (v: number): string }` is a way of writing
     /// `(v: number) => string` and nothing a value has fields at.
@@ -1981,6 +2036,13 @@ impl<'a> Infer<'a> {
     /// however the signature was written, so a generic one contributes the
     /// widest it admits the same way a plain one contributes itself.
     fn call_signature(&mut self, members: &'a [TSSignature<'a>]) -> Option<crate::ty::FnTy> {
+        let mut sig = self.call_signature_header(members)?;
+        let fields = self.signature_fields_inner(members, Some(&sig));
+        if !fields.is_empty() { sig.properties = Some(self.intern_shape(fields)); }
+        Some(sig)
+    }
+
+    fn call_signature_header(&mut self, members: &'a [TSSignature<'a>]) -> Option<crate::ty::FnTy> {
         // Calls and construction share signature resolution and member storage.
         // A value declaring both still needs two entries; the unresolved
         // signature remains a diagnostic in `signature_fields_inner`.
@@ -2006,8 +2068,6 @@ impl<'a> Infer<'a> {
             _ => self.widest_signature(sigs),
         }?;
         sig.construct = construct;
-        let fields = self.signature_fields_inner(members, Some(&sig));
-        if !fields.is_empty() { sig.properties = Some(self.intern_shape(fields)); }
         Some(sig)
     }
 
@@ -3135,7 +3195,13 @@ impl<'a> Infer<'a> {
             let outer_unfilled = std::mem::take(&mut self.base_unfilled);
             let outer_unnamed = std::mem::take(&mut self.key_unnamed);
             let outer_shape = self.cur_shape.replace(idx);
-            let mut callable = self.call_signature(&d.body.body);
+            let mut callable = self.call_signature_header(&d.body.body);
+            if let Some(signature) = &mut callable {
+                signature.properties = Some(idx);
+                self.call_instantiations.insert(id.clone(), signature.clone());
+                let fields = self.signature_fields_inner(&d.body.body, Some(signature));
+                signature.properties = if fields.is_empty() { None } else { Some(self.intern_shape(fields)) };
+            }
             if callable.is_none() && !d.extends.is_empty() {
                 let clauses: Vec<_> = d.extends.iter().collect();
                 callable = self.inherited_signature(&clauses, d.span);
@@ -4219,8 +4285,16 @@ impl<'a> Infer<'a> {
             if let Some(t) = self.iface_alias[file].get(&n).cloned() {
                 return t;
             }
-            if let Some(i) = self.shape_by_name[file].get(&n) {
-                return self.a.shape_ty(*i);
+            if let Some(&idx) = self.shape_by_name[file].get(&n) {
+                return match self.predeclare_interface_call(idx) {
+                    Some(signature) => Ty::Fn(Box::new(signature)),
+                    // A declared method-only interface already determines
+                    // the witness representation, even before its members
+                    // have been filled by the definition pass.
+                    None if self.a.shapes[idx as usize].iface
+                        && self.interface_declarations.contains_key(&idx) => Ty::Iface(idx),
+                    None => self.a.shape_ty(idx),
+                };
             }
             if let Some(k) = self.class_key_in(&n, home) {
                 return Ty::Class(k.clone());

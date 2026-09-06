@@ -539,6 +539,16 @@ Interfaces adding members also retain inherited call or construct signatures,
 including generic bases and function type aliases. Generic interfaces reserve
 their member shape before examining heritage, so recursive base arguments can
 refer back to the in-progress instantiation.
+Plain interface headers are now discovered before their recursive named
+members. The reserved member shape records the original declaration, so type
+imports resolve that same callable even before exports are fully defined.
+Header discovery uses the ordinary signature and heritage resolvers and drops
+provisional generic bases before they can preserve an object-only self reference.
+Generic interfaces with their own call or construct signature also publish it
+before resolving named members. `t_recursive_callable_properties.ts` and the
+`recursive_callable_properties` module test cover recursive calls, generic
+members, inherited constructors, and imports. Recursive generic *inherited*
+headers still need the same publication ordering.
 
 Function objects carry a fifth pointer for lazily allocated own properties.
 `Object.assign` from a structural source writes into this table on the
