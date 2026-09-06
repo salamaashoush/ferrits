@@ -4601,7 +4601,15 @@ impl<'a> Infer<'a> {
                         let want = hint
                             .and_then(|h| h.inner().clone().into_elem())
                             .unwrap_or(Ty::Never);
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
+                        // The array itself is the third parameter, which is
+                        // node's own signature and which a callback declaring
+                        // one reads. The loop passes it only where the
+                        // callback declared it, so nothing costs an argument
+                        // for a parameter it does not have.
+                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![e, Ty::Num, recv.clone()],
+                            want,
+                        )));
                         let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`map` needs a callback");
                             return Ty::Num;
@@ -4620,7 +4628,7 @@ impl<'a> Infer<'a> {
                         };
                         let acc = self.tc_expr(init, None);
                         let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![acc.clone(), e, Ty::Num],
+                            vec![acc.clone(), e, Ty::Num, recv.clone()],
                             acc.clone(),
                         )));
                         if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
@@ -4636,7 +4644,7 @@ impl<'a> Infer<'a> {
                         };
                         let acc = self.tc_expr(init, None);
                         let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![acc.clone(), e, Ty::Num],
+                            vec![acc.clone(), e, Ty::Num, recv.clone()],
                             acc.clone(),
                         )));
                         if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
@@ -4647,7 +4655,7 @@ impl<'a> Infer<'a> {
                     }
                     "find" | "findLast" => {
                         let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![e.clone(), Ty::Num],
+                            vec![e.clone(), Ty::Num, recv.clone()],
                             Ty::Bool,
                         )));
                         if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
@@ -4666,7 +4674,10 @@ impl<'a> Infer<'a> {
                         let want = hint
                             .and_then(|h| h.inner().clone().into_elem())
                             .unwrap_or(Ty::Never);
-                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
+                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![e, Ty::Num, recv.clone()],
+                            want,
+                        )));
                         let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                             self.err(c.span, "`flatMap` needs a callback");
                             return Ty::Num;

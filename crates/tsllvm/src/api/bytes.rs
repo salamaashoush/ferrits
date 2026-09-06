@@ -206,23 +206,23 @@ members! {
         // answers one of the receiver's own width, the callback having had to
         // return a number. `reduce` is the one left out, its accumulator being
         // the callback's to decide, and it is typed beside `Array`'s.
-        fn forEach((Fn(Elem, Num) -> Void)) -> Void =
+        fn forEach((Fn(Elem, Num, Self) -> Void)) -> Void =
             Lower::Custom(crate::build::lower::bytes::method);
-        fn map((Fn(Elem, Num) -> Elem)) -> Self =
+        fn map((Fn(Elem, Num, Self) -> Elem)) -> Self =
             Lower::Custom(crate::build::lower::bytes::method);
-        fn filter((Fn(Elem, Num) -> Bool)) -> Self =
+        fn filter((Fn(Elem, Num, Self) -> Bool)) -> Self =
             Lower::Custom(crate::build::lower::bytes::method);
-        fn some((Fn(Elem, Num) -> Bool)) -> Bool =
+        fn some((Fn(Elem, Num, Self) -> Bool)) -> Bool =
             Lower::Custom(crate::build::lower::bytes::method);
-        fn every((Fn(Elem, Num) -> Bool)) -> Bool =
+        fn every((Fn(Elem, Num, Self) -> Bool)) -> Bool =
             Lower::Custom(crate::build::lower::bytes::method);
-        fn find((Fn(Elem, Num) -> Bool)) -> (Opt<Elem>) =
+        fn find((Fn(Elem, Num, Self) -> Bool)) -> (Opt<Elem>) =
             Lower::Custom(crate::build::lower::bytes::method);
-        fn findIndex((Fn(Elem, Num) -> Bool)) -> Num =
+        fn findIndex((Fn(Elem, Num, Self) -> Bool)) -> Num =
             Lower::Custom(crate::build::lower::bytes::method);
-        fn findLast((Fn(Elem, Num) -> Bool)) -> (Opt<Elem>) =
+        fn findLast((Fn(Elem, Num, Self) -> Bool)) -> (Opt<Elem>) =
             Lower::Custom(crate::build::lower::bytes::method);
-        fn findLastIndex((Fn(Elem, Num) -> Bool)) -> Num =
+        fn findLastIndex((Fn(Elem, Num, Self) -> Bool)) -> Num =
             Lower::Custom(crate::build::lower::bytes::method);
     }
 }

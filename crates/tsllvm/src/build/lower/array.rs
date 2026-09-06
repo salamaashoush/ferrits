@@ -988,7 +988,7 @@ impl<'a> Builder<'a> {
                 Repr::Int,
             )
         } else {
-            let len = self.into_temp(RValue::Len(recv), Ty::Num, Repr::Int);
+            let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
             self.into_temp(
                 RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
                 Ty::Bool,
@@ -1015,6 +1015,17 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
 
+        // The array itself is the last argument, which is node's own
+        // signature. Passed only where the callback declared a parameter for
+        // it, because the entry a closure has is the arity its type says and
+        // an argument for a parameter nobody wrote is one the loop pays for
+        // every element.
+        let declared = match self.node_ty(arg.node_id()).inner() {
+            Ty::Fn(f) => f.params.len(),
+            _ => 0,
+        };
+        let fixed = if matches!(prop, "reduce" | "reduceRight") { 3 } else { 2 };
+        let takes_recv = !bare_truth && declared > fixed;
         let call_args = match prop {
             // The index is the third argument, and leaving it off is what made
             // `[1, 2, 3].reduce((acc, v, i) => acc + v * i, 0)` answer 0 here
@@ -1025,6 +1036,14 @@ impl<'a> Builder<'a> {
                 vec![Operand::Copy(Place::Local(out)), arg_item, index_arg]
             }
             _ => vec![arg_item, index_arg],
+        };
+        let call_args = match takes_recv {
+            true => {
+                let mut a = call_args;
+                a.push(recv);
+                a
+            }
+            false => call_args,
         };
         let cb_ret = match prop {
             // A typed array's `map` answers one of the same width, so what the

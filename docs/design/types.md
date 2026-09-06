@@ -511,12 +511,10 @@ compiles.
 Not built, each `tsc`-clean and measured. `return p` inside an `async`
 function where `p` is a promise, which TypeScript awaits implicitly and this
 compiler hands back unflattened; write `return await`. `then` whose callback
-answers a promise, the same question one level over. The third parameter of an
-array callback, `filter((v, i, a) => ...)`, which is a checker and builder
-change together and an argument per element. A global function read as a value
+answers a promise, the same question one level over. A global function read as a value
 (`decodeURI`, `Boolean`), which a generated thunk closing over nothing would
 answer. Indexing a union of arrays whose element types differ. A record with a
-type per known key. And a rest parameter on a class field's arrow, which the
+type per known key. `super[k](...)`, where `k` is a computed name. And a rest parameter on a class field's arrow, which the
 parameter walk declines. Interning a layout by its fields, which would make
 two instantiations that produce one field list one index rather than two that
 `same_slot` has to relate, is a design decision rather than a fix; what

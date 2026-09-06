@@ -76,13 +76,13 @@ members! {
         fn entries() -> (Iter<(Tuple<Num, Elem>)>) =
             Lower::Custom(crate::build::lower::array::method);
 
-        fn forEach((Fn(Elem, Num) -> Void)) -> Void = Lower::Custom(crate::build::lower::array::method);
-        fn filter((Fn(Elem, Num) -> Bool)) -> _ from filter_ty =
+        fn forEach((Fn(Elem, Num, Self) -> Void)) -> Void = Lower::Custom(crate::build::lower::array::method);
+        fn filter((Fn(Elem, Num, Self) -> Bool)) -> _ from filter_ty =
             Lower::Custom(crate::build::lower::array::method);
-        fn findIndex((Fn(Elem, Num) -> Bool)) -> Num = Lower::Custom(crate::build::lower::array::method);
-        fn findLastIndex((Fn(Elem, Num) -> Bool)) -> Num = Lower::Custom(crate::build::lower::array::method);
-        fn some((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
-        fn every((Fn(Elem, Num) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
+        fn findIndex((Fn(Elem, Num, Self) -> Bool)) -> Num = Lower::Custom(crate::build::lower::array::method);
+        fn findLastIndex((Fn(Elem, Num, Self) -> Bool)) -> Num = Lower::Custom(crate::build::lower::array::method);
+        fn some((Fn(Elem, Num, Self) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
+        fn every((Fn(Elem, Num, Self) -> Bool)) -> Bool = Lower::Custom(crate::build::lower::array::method);
         opt0 sort((Fn(Elem, Elem) -> Num)) -> Self = Lower::Custom(crate::build::lower::array::method);
     
         // `join` with a comma, which is what both of these are. The second
