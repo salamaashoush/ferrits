@@ -22,5 +22,13 @@ import { build } from "acme-widget";
 // silently. `types` names a package and `path` a file beside this one; `lib`
 // names a TypeScript standard library and is skipped, because that surface is
 // `crates/tsllvm/src/api/` here.
+//
+// A `types` reference finds the package's entry the way its manifest gives it,
+// which is the rule `tsconfig.json`'s own `types` list follows. Asking the
+// declaration resolver instead reads `typesVersions` and takes its first range
+// rather than the one this TypeScript matches, so `@types/acme-shapes` answers
+// the `ts5.6/` tree beside it, where a corner is a number. `@types/node` ships
+// two such ranges and neither is current, and it arrived twice under two
+// entries because of it.
 const w: Widget = { label: "gauge", width: 3, shape: { sides: 4, corner: { radius: 1 } } };
 console.log(build(w.label, w.width));
