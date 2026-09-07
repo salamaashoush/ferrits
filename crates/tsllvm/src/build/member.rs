@@ -71,14 +71,14 @@ impl<'a> Builder<'a> {
                     let Ty::Fn(f) = cty.inner().clone() else {
                         return err(self.file, call.span, format!("`{cty}` is not callable"));
                     };
-                    let args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
+                    let (args, count) = self.closure_args(call, &f)?;
                     let Some(place) = callee.place().cloned() else {
                         return err(self.file, call.span, "this call form is not supported yet in the MIR builder");
                     };
-                    let rv = self.closure_call(
+                    let rv = self.closure_call_n(
                         Callee::Closure(Operand::Copy(place)),
                         args,
-                        call.arguments.len(),
+                        count,
                         f.ret.clone(),
                         Repr::F64,
                     );
@@ -165,13 +165,12 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: nullish, then: bail, else_: present });
         self.start(present);
         let Ty::Fn(f) = fty.inner().clone() else { unreachable!("just matched") };
-        let mut args = self.args_as(call, &f.params, &vec![Repr::F64; f.params.len()])?;
-        self.pad_closure_args(&mut args, &f.params);
+        let (args, count) = self.closure_args(call, &f)?;
         let rv =
-            self.closure_call(
+            self.closure_call_n(
                 Callee::Bound { witness: recv, slot },
                 args,
-                call.arguments.len(),
+                count,
                 f.ret.clone(),
                 Repr::F64,
             );

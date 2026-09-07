@@ -1597,8 +1597,8 @@ impl<'a> Builder<'a> {
     /// every parameter the type declares whether or not the source wrote one:
     /// handing a closure fewer arguments than it takes is undefined. A
     /// parameter the type marked `?` and the call left off is `undefined`,
-    /// which is what node binds it to. There is no count to append, because a
-    /// closure's ABI has none.
+    /// which is what node binds it to. The returned count is the number of
+    /// source arguments, passed separately through the closure ABI.
     /// The operands a call through a function *type* passes.
     ///
     /// The packing `args_for` does for a named function, over a `FnTy` rather
@@ -3197,10 +3197,9 @@ impl<'a> Builder<'a> {
                 let Ty::Fn(sig) = f.ty.inner().clone() else {
                     return err(self.file, m_span, format!("`{base}.{prop}` is not a method"));
                 };
-                let mut args = self.args_as(c, &sig.params, &vec![Repr::F64; sig.params.len()])?;
-                self.pad_closure_args(&mut args, &sig.params);
+                let (args, count) = self.closure_args(c, &sig)?;
                 let func = Callee::Bound { witness: recv, slot };
-                let rv = self.closure_call(func, args, c.arguments.len(), ty.clone(), repr);
+                let rv = self.closure_call_n(func, args, count, ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
             _ => {}
