@@ -450,7 +450,8 @@ impl<'a> Infer<'a> {
         for (local, exported, _) in self.declared_export_names(body) {
             let e = self.local_export(&local);
             if !e.is_empty() {
-                self.exports[self.file as usize].insert(exported, e);
+                let home = self.export_home();
+                self.exports[home].insert(exported, e);
             }
         }
     }
@@ -496,7 +497,7 @@ impl<'a> Infer<'a> {
     /// after its own declarations are collected, and after the files it
     /// re-exports from, which dependency-first order guarantees.
     pub(super) fn collect_exports(&mut self, body: &'a [Statement<'a>]) {
-        let file = self.file as usize;
+        let file = self.export_home();
         for (local, exported, span) in self.declared_export_names(body) {
             let e = self.local_export(&local);
             self.record_export(&exported, e, span, None);
@@ -587,7 +588,18 @@ impl<'a> Infer<'a> {
             }
             return;
         }
-        self.exports[self.file as usize].insert(name.to_string(), e);
+        let home = self.export_home();
+        self.exports[home].insert(name.to_string(), e);
+    }
+
+    /// Where a name this file exports is recorded, which is the file itself
+    /// for all but one shape. A `declare module "x"` part records into the
+    /// view instead, so an import of `x` finds every part's names through the
+    /// one specifier; the part keeps its own scope, which is what the export's
+    /// `type_origin` still points at.
+    fn export_home(&self) -> usize {
+        let unit = self.graph.unit(self.file);
+        unit.ambient_parent.unwrap_or(self.file) as usize
     }
 
     /// True when a declarator is `const m = require(...)` or
