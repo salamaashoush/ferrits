@@ -693,6 +693,19 @@ impl<'a> Infer<'a> {
             .map(|d| (d.span, d.file, d.surface.to_string(), d.name.clone(), d.prop))
             .collect();
         for (span, file, surface, name, prop) in lonely {
+            // A declaration file has no code in it, so it is not where the
+            // body was going to be and its declaration is a description of the
+            // surface rather than an addition to it. `@types/node` naming the
+            // thirty `Buffer` members this compiler has not built is that, and
+            // refusing there refused a program that reads none of them. The
+            // pair still matches across files, which is what `@types/acme`
+            // declaring what `acme` implements needs; what is gone is the
+            // refusal of a half that no file with code in it wrote. A member
+            // nothing built is then named where it is called, which is the
+            // line the program wrote.
+            if self.graph.unit(file).declaration {
+                continue;
+            }
             let base = surface.strip_suffix(".prototype").unwrap_or(&surface);
             let target =
                 if surface.ends_with(".prototype") { format!("{base}.prototype") } else { base.into() };
