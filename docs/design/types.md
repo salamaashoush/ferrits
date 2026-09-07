@@ -760,6 +760,8 @@ it. Site counts over that set, as the work went:
 | a `unique symbol` and a template literal as the names they are | 144 |
 | a method taking the name a computed key gave it | 140 |
 | `Exclude` over a non-set, and `keyof` of `unknown` | 138 |
+| an ambient module declared in more than one file | 122 |
+| `@types/node` describing a surface this compiler is | 107 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -771,7 +773,20 @@ that is what makes the rest of it readable. The walk stops before a body is
 typed where anything earlier reported, so a reachable set with 138 sites in it
 has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
-26,833 sites when this branch began and reads 8,107 now.
+26,833 sites when this branch began.
+
+**The last two rows are not Effect's code.** The reading was 414 sites in 103
+files, and 307 of them were in `@types/node` and the `undici-types` it pulls:
+declarations of node's surface, in files no program imports from, describing
+what `crates/tsllvm/src/api/` already describes. `dep` has always answered a
+`node:` specifier from that table before looking at any declaration, so the
+package was a second description of a surface this compiler is, and every
+refusal it produced was about a member held under another name or not built.
+Not reading it took the count to 107 and left no name unresolved. What remains
+is Effect's own, in 36 files, and all nine corpus programs read the same 107:
+each imports `effect`, whose index reaches most of the library.
+
+Fourteen of the 107 mention `<refused>` and are cascades of the rest.
 
 **A conditional's pattern is matched and never resolved**, and `has_infer` is
 what decides which of the two happens. It has to be complete over the shapes an
@@ -958,22 +973,37 @@ this compiler makes rather than a wrong answer it gives.
 
 Four roots held most of what was left, and two of them are closed. Twenty-one
 were a `unique symbol` as a key, which is the reserved spelling above, and
-twenty-one more were a computed key built from a template literal. What
-remains is the two that are walls rather than gaps.
-Forty-five are `class X extends Data.TaggedError("X")<{...}>`, a base that is
-a call: both factories are a `const` carrying a constructor type over an
-implementation cast to `any`, so there is no declaration for the closed world
-to compile again and the base is a class value the program makes at run time.
-Twenty-one are `[A, ...Array<A>]`, which is an array at run time and a length
-the checker has no way to hold: answering `A[]` would take the `[]` that `tsc`
-refuses. And nineteen are an interface that is callable and has properties,
-which is a function type and a layout in one value.
+twenty-one more were a computed key built from a template literal. The rest are
+walls rather than gaps, and the 107 that remain are three of them and a tail.
 
-Thirty-odd sites sit outside those, and every one now reads as something behind
-a wall rather than a gap of its own: `Transaction` has no `Service` because its
-base is a call, `CookiesError` has no `reason` for the same reason, and
-`typeof Yield` names nothing because `Symbol()` is refused. What this branch
-worked through was the rest of that tail.
+**A base that is a call**, 14 sites and the 11 in `SqlError.ts` behind them.
+`class X extends Context.Service<X, S>()(id, opts)` and
+`class X extends Schema.TaggedError<X>(id)(tag, fields)` name a base whose type
+is `ServiceClass<...> & { readonly make: ... }`: an interface carrying a
+`new(_: never)` signature, intersected with an object type. The factory is a
+`const` over an implementation cast to `any`, so there is no declaration for
+the closed world to compile again and the base is a class value the program
+makes while it runs. `resolve_base_expressions` wants a `Ty::Fn` whose
+`construct` is set and a concrete class to name; an intersection is neither,
+which is what `(new (never) => { }) & Defect` reads as at every call that
+passes one.
+
+**An index signature beside named properties**, 6 sites directly and the 11
+mapped-type sites and much of the 10 `&` ones as cascades of it. `Struct.Fields`
+is a `Record<string, Schema.Top>`, so `keyof F` in
+`{ readonly [K in keyof F]: F[K][S] }` is `<refused>` before the mapped type is
+reached. A type here is a layout or a dictionary and this asks to be both.
+
+**An open variadic tuple**, 18 sites. `[A, ...Array<A>]` is every schema
+library's non-empty array. It is an array at run time and a minimum length the
+checker has no way to hold: `TupleTy` is a required prefix over a fixed list,
+and answering `A[]` accepts the `[]` that `tsc` refuses, which is the first
+rule in [contract.md](contract.md) rather than a trade to make.
+
+The tail is 36 sites over 30 files, several of them behind those three:
+`Transaction` has no `Service` because its base is a call, `CookiesError` has
+no `reason` for the same reason, and `typeof Yield` names nothing because
+`Symbol()` is refused.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to

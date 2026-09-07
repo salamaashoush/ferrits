@@ -325,6 +325,42 @@ an addon's declaration file, where the code exists and is the addon's and what
 crosses is converted by Node-API's ABI rather than read at this compiler's
 offsets ([napi.md](napi.md)).
 
+**Who is doing the importing decides where that boundary is.** A class is a
+type as well as a value, so the rule fired on `import type { Stream }`, which
+is erased and carries nothing across, and on a `.d.ts` naming another `.d.ts`'s
+class, which `code_files` skips for having no code in it. `undici-types` writes
+`node:stream`'s `Duplex` in a hundred and six signatures and reached none of
+them. Neither can call anything, so the boundary is checked one file later,
+where something with code in it imports the name and can do something with it.
+
+The same question settles three other refusals a declaration file used to
+draw. A class it declares is a type there and never a layout, an ambient
+specifier answering no value import at all, so a base this compiler holds in
+its table rather than as a class costs nothing until something builds one. A
+member it declares with no body is describing a surface rather than extending
+it, the pair rule still matching across files for the `@types/acme` and `acme`
+split that needs it. And a global it declares with no write is describing the
+host: `@types/node` says node has an `AbortController`, and nothing in it was
+ever going to assign one. All three are refused where a file with code in it
+writes them, which is what `merge_split_decl.ts` and `merge_global_bare_write.ts`
+pin.
+
+### `declare module "x"` in more than one file
+
+TypeScript merges them and so does this. The specifier names a *view*, which
+owns the exports and is what an import resolves to, and each declaration is a
+*part*, registered as an ordinary unit with its own lexical scope and its own
+source spans. `ambient_parent` and `ambient_parts` carry the relation and a
+part arrives as a file dependency of the view, so dependency-first order fills
+the view before anything reads through it and a part discovered later joins the
+view the first one reached rather than starting a second.
+
+`export_home` is the whole of the difference at the checker: a part records
+what it exports into its `ambient_parent`, which is the file itself for
+everything that is not one. A name a part declares and does not export stays
+private to it, and an export's `type_origin` still names the part, so the
+merge is over the exports and not over the scopes.
+
 By TypeScript's own rule, a declaration file with no top-level `import` or
 `export` is a *global script*: what it declares is what a program writes without
 importing it, and `declare_types` files its names as it reads it. Every `@types`
@@ -380,6 +416,41 @@ any file under the code root at the same path under the declaration root.
 lands on another declaration, and a value read across one of those edges had no
 code behind it. Both fail closed: no file at the rewritten path is
 the answer they had before. `tests/modules/parallel_dts` is the fixture.
+
+### `@types/node` describes a surface this compiler is
+
+`crates/tsllvm/src/api/` is one table holding every node module, global and
+member, and `dep` answers a `node:` specifier from it before it looks at any
+declaration at all. `@types/node` describes the same surface to `tsc`, so
+reading it adds a second description that can only disagree with the first.
+Checking its 85 `/// <reference />` files is where every refusal about
+`undici-types`, `Buffer`'s alias spellings, node's web globals and
+`class Stream extends EventEmitter` came from: declarations of members held
+under another name or not built, in files no program imports from. `types` in a
+`tsconfig.json` and `/// <reference types="node" />` both skip it now, which is
+`own_types_package`, and Effect's corpus went from 414 refusals to 107 with no
+name left unresolved. `tests/modules/tsconfig_types/tsconfig.json` avoided
+naming `node` for this reason before there was a rule.
+
+A program wanting a type only the package has names it and is told the name is
+unknown, which is this compiler's answer everywhere else.
+
+### A type package's entry is what its manifest says
+
+`declaration_entry` reads `types` from the manifest, and `types_package` is the
+walk up `node_modules/@types` that finds it. Both halves of the question use
+it: the `types` list in a `tsconfig.json` and a `/// <reference types="x" />`
+in someone's declaration file, so a package named both ways is one file and one
+`FileId`.
+
+Asking the declaration resolver instead reads `typesVersions`, and it takes the
+first range in the map rather than the one this TypeScript matches.
+`@types/node` publishes `<=5.6` and `<=5.7` and neither is current, so
+`undici-types`' reference to it answered `ts5.6/index.d.ts` while
+`tsconfig.json`'s `types` answered `index.d.ts`, and the package arrived twice
+under two entries with `Buffer.of`, `copyBytesFrom` and `allocUnsafeSlow` each
+declared in both. `tests/modules/at_types` ships a range of its own where a
+corner is a number, so picking it fails rather than answering a second shape.
 
 ### A type-only import wants the declaration and nothing else
 
