@@ -350,7 +350,19 @@ impl<'a> Infer<'a> {
         // crosses is converted by Node-API's ABI rather than read at this
         // compiler's offsets. That is the one boundary where trusting a
         // declaration is trusting the thing that produced it.
-        if e.is_value() && self.graph.unit(from).declaration && !self.a.napi_dts.contains_key(&from)
+        //
+        // Or unless the file doing the importing is a declaration file too,
+        // which `code_files` skips for having no code in it: a name it binds
+        // reaches no call and no layout, so the value never crosses anything.
+        // `undici-types` naming `node:stream`'s `Duplex` in a hundred and six
+        // signatures is that shape, and refusing there refused a program for
+        // the types its dependency's dependency is written in. The boundary is
+        // still checked, one file later, where a file with code in it imports
+        // the name and something can be done with it.
+        if e.is_value()
+            && self.graph.unit(from).declaration
+            && !self.graph.unit(self.file).declaration
+            && !self.a.napi_dts.contains_key(&from)
         {
             let what = self.graph.unit(from).display();
             self.err(
