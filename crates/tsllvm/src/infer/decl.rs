@@ -351,6 +351,11 @@ impl<'a> Infer<'a> {
         // compiler's offsets. That is the one boundary where trusting a
         // declaration is trusting the thing that produced it.
         //
+        // Or unless the program wrote `import type`, which is erased: a class
+        // is a type as well as a value, so `import type { Stream }` from a
+        // `.d.ts` was refused for the value half of a name the program had
+        // already said it wanted no value of.
+        //
         // Or unless the file doing the importing is a declaration file too,
         // which `code_files` skips for having no code in it: a name it binds
         // reaches no call and no layout, so the value never crosses anything.
@@ -360,6 +365,7 @@ impl<'a> Infer<'a> {
         // still checked, one file later, where a file with code in it imports
         // the name and something can be done with it.
         if e.is_value()
+            && !type_only
             && self.graph.unit(from).declaration
             && !self.graph.unit(self.file).declaration
             && !self.a.napi_dts.contains_key(&from)
@@ -5168,7 +5174,12 @@ impl<'a> Infer<'a> {
             TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation),
             TSType::TSTupleType(t) => {
                 let mut elems = crate::ty::TupleTy::default();
-                for m in &t.element_types {
+                let last = t.element_types.len().saturating_sub(1);
+                // A rest last, over an array, whose element is what every
+                // fixed position before it holds. Set where that happens and
+                // read after the loop.
+                let mut open: Option<Ty> = None;
+                for (i, m) in t.element_types.iter().enumerate() {
                     match m {
                         TSTupleElement::TSOptionalType(o) => {
                             let e = self.resolve(&o.type_annotation);
@@ -5183,10 +5194,22 @@ impl<'a> Infer<'a> {
                         // The spliced type has to be a tuple: a rest over an
                         // array has no length, and a tuple whose length is not
                         // known has no offsets to read its elements at.
+                        //
+                        // Unless the rest is last, where there is nothing
+                        // after it to be at an offset. `[A, ...Array<A>]` is
+                        // how every schema library spells a non-empty array
+                        // and how Effect spells it eighteen times, and where
+                        // the fixed positions hold the array's own element
+                        // type the whole thing is that array exactly. The
+                        // non-emptiness is a refinement no array here carries,
+                        // so nothing else is lost. A rest of another element
+                        // type still has no representation and is still
+                        // refused.
                         TSTupleElement::TSRestType(r) => {
                             let e = self.resolve(&r.type_annotation);
                             match e.inner() {
                                 Ty::Tuple(items) => elems.extend(items),
+                                Ty::Array(elem) if i == last => open = Some((**elem).clone()),
                                 other => {
                                     let shown = self.a.show(other).to_string();
                                     self.err(
@@ -5208,6 +5231,20 @@ impl<'a> Infer<'a> {
                             None => self.err(t.span, "unsupported tuple element"),
                         },
                     }
+                }
+                if let Some(elem) = open {
+                    if elems.iter().all(|e| *e == elem) {
+                        return Ty::Array(Box::new(elem));
+                    }
+                    let shown = self.a.show(&Ty::Array(Box::new(elem))).to_string();
+                    self.err(
+                        t.span,
+                        format!(
+                            "a tuple spread needs a tuple; `{shown}` has no length, and \
+                             the positions before it do not all hold its element type, so \
+                             this is neither a tuple nor that array"
+                        ),
+                    );
                 }
                 Ty::Tuple(elems)
             }
@@ -6707,6 +6744,18 @@ impl<'a> Infer<'a> {
                 _ => None,
             };
             let Some(base) = base else {
+                // A class a declaration file declares is a type there and
+                // never a layout: its value cannot cross the boundary and an
+                // ambient specifier answers no value import at all, so nothing
+                // constructs one and no offsets are ever read. `@types/node`
+                // writing `class Stream extends EventEmitter` over a surface
+                // this compiler holds in its table rather than as a class is
+                // thirty-three of those, and refusing them stopped programs
+                // that name no stream. What the class does not inherit is
+                // answered where a member is read, by name.
+                if self.graph.unit(self.file).declaration {
+                    continue;
+                }
                 self.err(heritage.expression.span(), "this base constructor needs a concrete instance layout");
                 continue;
             };
