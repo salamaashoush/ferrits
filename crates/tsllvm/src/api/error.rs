@@ -14,7 +14,7 @@ members! {
     // `name: message`, which `console.log` and an uncaught error already write
     // and which nothing yet lets a program ask for.
     "Error.prototype" {
-        fn toString() -> Str = Lower::Todo;
+        fn toString() -> Str = Lower::Rt("ts_error_to_str", &[Arg::Recv]);
     }
 
     "Error" {

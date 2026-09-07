@@ -317,6 +317,14 @@ impl<'a> Builder<'a> {
     /// body the symbol does not exist: `abstract class A { abstract v(): number }`
     /// with one subclass implementing it called `@ts.A.v`, which nothing
     /// defines. Asking for the implementation answers the subclass's.
+    /// Resolve one class method for calls, bound adapters and string conversion.
+    pub(in crate::build) fn method_callee(&self, class: &str, member: &VSlot, receiver: Operand, fallback: &str) -> Callee {
+        match self.virtual_slot(class, member) {
+            Some(slot) => Callee::Virtual { recv: receiver, class: class.to_string(), slot },
+            None => Callee::Static(self.exact_impl(class, member).unwrap_or_else(|| fallback.to_string())),
+        }
+    }
+
     pub(in crate::build) fn exact_impl(&self, class: &str, member: &VSlot) -> Option<String> {
         let names = crate::infer::Infer::method_impls(self.a, class, member);
         (names.len() == 1).then(|| names[0].clone())
@@ -3170,12 +3178,7 @@ impl<'a> Builder<'a> {
                 let mut args = vec![recv.clone()];
                 args.extend(self.args_for(c, &sig)?);
                 let member = VSlot::Method(prop);
-                let func = match self.virtual_slot(name, &member) {
-                    Some(slot) => Callee::Virtual { recv, class: name.clone(), slot },
-                    None => Callee::Static(
-                        self.exact_impl(name, &member).unwrap_or_else(|| sig.ll_name.clone()),
-                    ),
-                };
+                let func = self.method_callee(name, &member, recv, &sig.ll_name);
                 if let Some(rv) = self.call_into_frame(c, &func, &args)? {
                     return Ok((rv, ty, repr));
                 }

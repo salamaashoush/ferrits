@@ -1069,6 +1069,8 @@ pub struct Analysis {
     /// order. Each needs a constructor of its own, because each stores its own
     /// `name`, and the emitter writes those out from this list.
     pub synth_errors: Vec<String>,
+    /// Synthesized inherited Error string methods, by symbol and receiver class.
+    pub error_string_methods: HashMap<String, String>,
     /// `import { readFileSync } from "node:fs"` binds a symbol to a builtin.
     pub imports: HashMap<SymbolId, (String, String)>,
     /// `import { Buffer } from "node:buffer"` binds a name the table knows as

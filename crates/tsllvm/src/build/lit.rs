@@ -624,19 +624,8 @@ impl<'a> Builder<'a> {
         }
         // Dispatched, for the reason a getter is: a base-typed value holding a
         // subclass has to reach the subclass's.
-        let rv = match self.virtual_slot(class, &member) {
-            Some(slot) => self.call_with(
-                Callee::Virtual { recv: o.clone(), class: class.to_string(), slot },
-                vec![o],
-                Ty::Str,
-                Repr::F64,
-            ),
-            None => {
-                let sym =
-                    self.exact_impl(class, &member).unwrap_or_else(|| sig.ll_name.clone());
-                self.user_call(sym, vec![o], Ty::Str, Repr::F64)
-            }
-        };
+        let callee = self.method_callee(class, &member, o.clone(), &sig.ll_name);
+        let rv = self.call_with(callee, vec![o], Ty::Str, Repr::F64);
         Ok(self.into_temp(rv, Ty::Str, Repr::F64))
     }
 
@@ -786,12 +775,6 @@ impl<'a> Builder<'a> {
             // A URL's string form is its `href`, which is what node answers
             // and what `pathToFileURL` is usually printed through.
             (Ty::Url, _) => "ts_url_href",
-            // An error's string form is its name and its message, the way
-            // `Error.prototype.toString` builds it. Nothing else has a
-            // `toString` here, so nothing else converts.
-            (Ty::Class(c), _) if crate::infer::Infer::derives_from(self.a, c, "Error") => {
-                "ts_error_to_str"
-            }
             // An array's string form is its elements joined by commas, which
             // is what `Array.prototype.toString` does. It is a loop rather
             // than a call wherever the elements have no bounded spelling, so

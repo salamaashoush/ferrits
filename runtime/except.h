@@ -60,5 +60,6 @@ void ts_discard_exc(void);
 // matches a `throws` pattern against. Declared here rather than only in the
 // table because `assert.c` calls it.
 TsString *ts_error_to_str(void *exc);
+TsString *ts_error_format(TsString *name, TsString *message);
 
 #endif

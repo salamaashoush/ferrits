@@ -48,10 +48,7 @@ impl<'a> Builder<'a> {
             args.push(Operand::Copy(Place::Local(input.count)));
         }
         let method = crate::infer::VSlot::Method(member.to_string());
-        let callee = match self.virtual_slot(class, &method) {
-            Some(slot) => Callee::Virtual { recv: looked_up, class: class.to_string(), slot },
-            None => Callee::Static(self.exact_impl(class, &method).unwrap_or(sig.ll_name)),
-        };
+        let callee = self.method_callee(class, &method, looked_up, &sig.ll_name);
         (self.call_with(callee, args, sig.ret.clone(), sig.ret_repr), sig.ret, sig.ret_repr)
     }
 

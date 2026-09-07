@@ -9,9 +9,9 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2815** built
+- **2816** built
 - **239** declared and refused by name
-- **1459** refused, and not in the API table at all
+- **1458** refused, and not in the API table at all
 - **514** on a type that does not exist here
 - **164** on a module this compiler does not implement
 - **630** known to the checker, no probe could call them
@@ -273,10 +273,10 @@ which is the `conformance` group's question.
 - `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1..1 argument(s), got 2
 
 
-### standard library through ES2025: 398 of 616 built
+### standard library through ES2025: 399 of 616 built
 
-****, 398 of 616.
-100 declared, 31 unclear, 398 built, 4 undeclared, 83 no-type.
+****, 399 of 616.
+100 declared, 3 undeclared, 31 unclear, 399 built, 83 no-type.
 - `AggregateError.prototype.message` no-type: `AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
@@ -329,7 +329,6 @@ which is the `conformance` group's question.
 - `captureStackTrace` declared: `Error.captureStackTrace` is declared and not built yet
 - `prepareStackTrace` declared: `Error.prepareStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `stackTraceLimit` declared: `Error.stackTraceLimit` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
-- `Error.prototype.toString` undeclared: `Error` has no method `toString`
 - `FinalizationRegistry.prototype.Symbol(Symbol.toStringTag)` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.register` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.unregister` no-type: `FinalizationRegistry` is declared but not implemented yet

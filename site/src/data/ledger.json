@@ -35,9 +35,9 @@
   ],
   "counts": {
     "all": {
-      "built": 2815,
+      "built": 2816,
       "declared": 239,
-      "undeclared": 1459,
+      "undeclared": 1458,
       "no-type": 514,
       "no-module": 164,
       "unclear": 630,
@@ -45,9 +45,9 @@
     },
     "realms": {
       "ecmascript": {
-        "built": 692,
+        "built": 693,
         "declared": 102,
-        "undeclared": 13,
+        "undeclared": 12,
         "no-type": 104,
         "no-module": 0,
         "unclear": 40,
@@ -135,7 +135,7 @@
         "total": 261
       },
       "standard library through ES2025": {
-        "built": 398,
+        "built": 399,
         "total": 616
       }
     }
@@ -3312,8 +3312,7 @@
       "surface": "Error.prototype",
       "name": "toString",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`Error` has no method `toString`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"

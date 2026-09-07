@@ -578,7 +578,47 @@ impl<'a> Builder<'a> {
     pub fn build_classes(&mut self) -> R<Vec<Body>> {
         let mut out = self.each_file(Self::classes_of)?;
         out.extend(self.build_class_instances()?);
+        let mut strings: Vec<_> = self.a.error_string_methods.iter().collect();
+        strings.sort_by(|a, b| a.0.cmp(b.0));
+        for (symbol, class) in strings {
+            out.push(self.builtin_error_string(symbol, class)?);
+        }
         Ok(out)
+    }
+
+    /// The builtin participates in ordinary inheritance, virtual dispatch and
+    /// method adapters. Formatting stays in the shared runtime implementation.
+    fn builtin_error_string(&mut self, symbol: &str, class: &str) -> R<Body> {
+        let saved = self.swap_out();
+        self.unwind_entry.clear();
+        self.body = Body::new(symbol.trim_start_matches('@').into(), (Ty::Str, Repr::F64));
+        self.body.self_class = Some(class.to_string());
+        let receiver_type = Ty::Class(class.to_string());
+        let recv = self.body.new_local(receiver_type.clone(), Repr::F64, Some("this".into()));
+        self.body.params.push(recv);
+        let receiver = Operand::Copy(Place::Local(recv));
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let result = if let Some(getter) = self.a.classes[class].getters.get("name").cloned() {
+            let member = crate::infer::VSlot::Get("name".to_string());
+            let callee = self.method_callee(class, &member, receiver.clone(), &getter.ll_name);
+            let name = self.call_with(callee, vec![receiver.clone()], getter.ret.clone(), getter.ret_repr);
+            let name = self.materialise(name, getter.ret.clone(), getter.ret_repr);
+            let name = self.to_string_op(name, &getter.ret, getter.ret_repr, self.span)?;
+            // Error(message) creates its own message property, which shadows
+            // a prototype getter. The name is inherited and must use its getter.
+            let (message, ty, repr) = self.named_field_value(&receiver, &receiver_type, "message", self.span)?
+                .expect("Error has message storage");
+            let message = self.materialise(message, ty, repr);
+            self.rt_call("ts_error_format", vec![name, message], Ty::Str, Repr::F64)
+        } else {
+            self.rt_call("ts_error_to_str", vec![receiver], Ty::Str, Repr::F64)
+        };
+        let result = self.into_temp(result, Ty::Str, Repr::F64);
+        self.terminate(Term::Return(Some(result)));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        Ok(body)
     }
 
     fn classes_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {

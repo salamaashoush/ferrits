@@ -217,16 +217,18 @@ static TsString *error_name(void *exc) {
   return n;
 }
 
-// `String(e)` is `e.toString()`, which for an Error is its name and its
-// message. Nothing here declares a `name`, so the prefix is the one node uses
-// for every error whose `name` was never assigned, including a subclass.
-TsString *ts_error_to_str(void *exc) {
-  TsString *own = error_name(exc);
+// Shared Error.prototype.toString formatting after reading the properties.
+// A null name or message represents the corresponding undefined default.
+TsString *ts_error_format(TsString *own, TsString *msg) {
   TsString *head = own ? (ts_str_dup(own), own) : ts_str_new_lit("Error");
   // The message belongs to the error, and `ts_str_concat` borrows what it is
   // given and takes its own references, so only what is built here is dropped.
-  TsString *msg = error_message(exc);
   if (!msg || msg->len == 0) return head;
+  if (head->len == 0) {
+    ts_str_drop(head);
+    ts_str_dup(msg);
+    return msg;
+  }
   TsString *colon = ts_str_new_lit(": ");
   TsString *pre = ts_str_concat(head, colon);
   ts_str_drop(head);
@@ -234,6 +236,10 @@ TsString *ts_error_to_str(void *exc) {
   TsString *out = ts_str_concat(pre, msg);
   ts_str_drop(pre);
   return out;
+}
+
+TsString *ts_error_to_str(void *exc) {
+  return ts_error_format(error_name(exc), error_message(exc));
 }
 
 void tsi_print_error(const char *what, void *exc) {

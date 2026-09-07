@@ -6126,6 +6126,16 @@ impl<'a> Infer<'a> {
                 size: 16,
             },
         );
+        self.a.classes.get_mut("Error").expect("registered Error").methods.insert(
+            "toString".into(),
+            FnSig {
+                ll_name: "@ts.Error.toString".into(), min_args: 0, rest: false,
+                is_async: false, is_generator: false, yields: Ty::Void,
+                params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
+                ret_repr: Repr::F64, predicate: None,
+            },
+        );
+        self.a.error_string_methods.insert("@ts.Error.toString".into(), "Error".into());
         self.a.builtin_error = true;
         // The runtime is handed this layout and its vtable and fills one in
         // itself, so an `Error` exists whether or not the program writes
@@ -7277,6 +7287,15 @@ impl<'a> Infer<'a> {
         slots.append(&mut extra);
         c.vslots = slots;
         c.polymorphic = true;
+        // A name accessor changes the root builtin's property read. Its
+        // adapter dispatches the getter virtually, so descendants reuse it.
+        if c.getters.contains_key("name")
+            && let Some(method) = c.methods.get_mut("toString")
+            && self.a.error_string_methods.get(&method.ll_name).is_some_and(|owner| owner == "Error")
+        {
+            method.ll_name = format!("@ts.{name}.toString.builtin");
+            self.a.error_string_methods.insert(method.ll_name.clone(), name.to_string());
+        }
         self.flattened.insert(name.to_string());
     }
 
