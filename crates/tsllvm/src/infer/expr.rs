@@ -94,7 +94,7 @@ impl<'a> Infer<'a> {
     /// array literal written against it has exactly one shape it can be. Only
     /// the direct hint was read, so the literal fell through to the array rule
     /// and reported holding a `string` and a `number`.
-    fn hint_tuple(&self, hint: Option<&Ty>) -> Option<Vec<Ty>> {
+    fn hint_tuple(&self, hint: Option<&Ty>) -> Option<crate::ty::TupleTy> {
         match hint.map(Ty::inner) {
             Some(Ty::Tuple(want)) => Some(want.clone()),
             Some(Ty::Sum(u)) => {
@@ -443,7 +443,7 @@ impl<'a> Infer<'a> {
                             }
                         }
                         if ok {
-                            let t = Ty::Tuple(items);
+                            let t = Ty::tuple(items);
                             self.set_ty(a.expression.node_id(), t.clone());
                             return t;
                         }
@@ -1144,10 +1144,7 @@ impl<'a> Infer<'a> {
                     // trailing optional position may be left off, exactly as a
                     // trailing optional parameter may. Everything before the
                     // first optional one has to be there.
-                    let least = want
-                        .iter()
-                        .position(|t| t.is_opt())
-                        .unwrap_or(want.len());
+                    let least = want.required_count();
                     if a.elements.len() < least || a.elements.len() > want.len() {
                         let bound = if least == want.len() {
                             format!("{}", want.len())
@@ -1195,7 +1192,7 @@ impl<'a> Infer<'a> {
                                 let items = items.clone();
                                 self.tuple_walk(&items, sp.span, "a spread")
                             }
-                            Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+                            Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
                             // Segments spread as the records they hold, which
                             // is the same walk `for...of` makes over one.
                             Ty::Segments(word) => {

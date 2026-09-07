@@ -279,7 +279,7 @@ impl<'a> Builder<'a> {
                 let Some(ty) = parts.get(index) else {
                     return err(self.file, m.span, "a tuple index must be a literal in range");
                 };
-                let shape = self.a.tuple_shape[parts];
+                let shape = self.a.tuple_shape[parts.as_slice()];
                 Ok((Place::Field { base: base_local, index: index as u32,
                     owner: FieldOwner::Tuple(shape) }, ty.clone(), Repr::F64))
             }

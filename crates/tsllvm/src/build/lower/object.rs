@@ -163,7 +163,7 @@ impl<'a> Builder<'a> {
                 let Ty::Tuple(parts) = elem.inner().clone() else {
                     return err(self.file, c.span, "`Object.entries` should produce pairs");
                 };
-                let Some(&tshape) = self.a.tuple_shape.get(&parts) else {
+                let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
                     return err(self.file, c.span, "this tuple type has no layout");
                 };
                 let vty = parts.get(1).cloned().unwrap_or(Ty::Num);
@@ -635,7 +635,7 @@ pub fn from_entries<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     let Ty::Tuple(parts) = pair.inner().clone() else {
         return err(b.file, cx.span, format!("`Object.fromEntries` needs an array of pairs, got `{at}`"));
     };
-    let Some(&ti) = b.a.tuple_shape.get(&parts) else {
+    let Some(&ti) = b.a.tuple_shape.get(parts.as_slice()) else {
         return err(b.file, cx.span, "this pair has no layout");
     };
     let pairs = b.materialise(rv, at, ar);

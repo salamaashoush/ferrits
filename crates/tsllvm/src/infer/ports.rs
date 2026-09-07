@@ -331,7 +331,7 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
         Ty::Dict(v) => carriable(a, v, seen),
         Ty::Set(k) => carriable(a, k, seen),
         Ty::Tuple(items) => {
-            if !a.tuple_shape.contains_key(items) {
+            if !a.tuple_shape.contains_key(items.as_slice()) {
                 return Err(format!("a `{}` has no layout in this program", a.show(t)));
             }
             for it in items {

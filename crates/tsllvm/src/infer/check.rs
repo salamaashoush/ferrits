@@ -1253,10 +1253,10 @@ impl<'a> Infer<'a> {
                     // A statement being walked, which `iterate` answers: the
                     // row it steps to, built where the loop consumes it.
                     Ty::RowIter(row) => (**row).clone(),
-                    Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+                    Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
                     // The same pairs a `Map` walks, and for the same reason:
                     // a query is a list of name and value.
-                    Ty::SearchParams => Ty::Tuple(vec![Ty::Str, Ty::Str]),
+                    Ty::SearchParams => Ty::tuple(vec![Ty::Str, Ty::Str]),
                     // Segments walk as the records they hold. Which record it
                     // is came from the granularity written at the call, which
                     // is why the type carries it.
@@ -1589,7 +1589,7 @@ impl<'a> Infer<'a> {
                         // not a slice.
                         Ty::Tuple(items) => {
                             let at = ap.elements.len().min(items.len());
-                            let t = Ty::Tuple(items[at..].to_vec());
+                            let t = Ty::Tuple(items.slice(at..items.len()));
                             self.bind_pattern(&rest.argument, t, mutable);
                         }
                         other => self.err(

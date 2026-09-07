@@ -1094,7 +1094,7 @@ impl<'a> Builder<'a> {
                 let Some(ety) = items.get(at).cloned() else {
                     return err(self.file, m_span, format!("this tuple has no element {at}"));
                 };
-                let Some(&shape) = self.a.tuple_shape.get(items) else {
+                let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
                     return err(self.file, m_span, "this tuple type has no layout");
                 };
                 let Some(l) = o.local() else {

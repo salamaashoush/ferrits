@@ -1161,7 +1161,7 @@ impl<'a> Builder<'a> {
             let base = input.taken[fixed];
             match &input.sig.params[fixed] {
                 Ty::Tuple(parts) => parts.get(index - fixed).map(|ty| {
-                    let shape = self.a.tuple_shape[parts];
+                    let shape = self.a.tuple_shape[parts.as_slice()];
                     (RValue::Load(Place::Field { base, index: (index - fixed) as u32,
                         owner: FieldOwner::Tuple(shape) }), ty.clone(), Repr::F64)
                 }),
@@ -1220,7 +1220,7 @@ impl<'a> Builder<'a> {
             return Operand::Copy(Place::Local(input.taken[start]));
         }
         if let Ty::Tuple(parts) = want {
-            let shape = self.a.tuple_shape[parts];
+            let shape = self.a.tuple_shape[parts.as_slice()];
             let items = parts.iter().enumerate().map(|(i, ty)|
                 self.adapter_argument(input, start + i, ty, !ty.is_opt(), Repr::F64)
             ).collect();

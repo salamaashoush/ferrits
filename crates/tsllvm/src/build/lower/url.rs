@@ -82,7 +82,7 @@ pub fn iterate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (_, ty, repr, m_span) = (cx.call, cx.ty.clone(), cx.repr, cx.span);
     let prop = cx.name();
         let arr = if prop == "entries" {
-            let pair = Ty::Tuple(vec![Ty::Str, Ty::Str]);
+            let pair = Ty::tuple(vec![Ty::Str, Ty::Str]);
             let arr_ty = Ty::Array(Box::new(pair));
             let rv = b.zip_entries(
                 recv,

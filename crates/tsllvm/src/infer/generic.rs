@@ -146,7 +146,7 @@ impl<'a> Infer<'a> {
             Ty::Array(e) | Ty::Set(e) | Ty::Gen(e) | Ty::AsyncGen(e) => Some((**e).clone()),
             Ty::TypedArray(_) => Some(Ty::Num),
             Ty::Str => Some(Ty::Str),
-            Ty::Map(k, v) => Some(Ty::Tuple(vec![(**k).clone(), (**v).clone()])),
+            Ty::Map(k, v) => Some(Ty::tuple(vec![(**k).clone(), (**v).clone()])),
             _ => None,
         }
     }

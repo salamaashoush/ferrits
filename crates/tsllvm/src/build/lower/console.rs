@@ -565,7 +565,7 @@ impl<'a> Builder<'a> {
                     return err(self.file, Span::default(), "this tuple cannot be printed yet");
                 };
                 let Ty::Tuple(inner) = ty.inner().clone() else { unreachable!() };
-                let Some(&shape) = self.a.tuple_shape.get(&inner) else {
+                let Some(&shape) = self.a.tuple_shape.get(inner.as_slice()) else {
                     return err(self.file, Span::default(), "this tuple type has no layout");
                 };
                 for (i, it) in items.iter().enumerate() {

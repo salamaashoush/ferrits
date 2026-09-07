@@ -402,7 +402,7 @@ fn values_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     if parts.is_empty() {
         return Err("`values` needs a statement that answers columns".to_string());
     }
-    Ok(Ty::Array(Box::new(Ty::Tuple(parts))))
+    Ok(Ty::Array(Box::new(Ty::tuple(parts))))
 }
 
 /// What `run` answers, which is the count postgres puts in its

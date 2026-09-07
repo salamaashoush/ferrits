@@ -3293,7 +3293,7 @@ impl<'a> Emitter<'a> {
             Ty::Sum(u) => Some(FieldOwner::Sum(*u)),
             Ty::Unknown => Some(FieldOwner::Unknown),
             Ty::Tuple(items) => {
-                self.a.tuple_shape.get(items).copied().map(FieldOwner::Tuple)
+                self.a.tuple_shape.get(items.as_slice()).copied().map(FieldOwner::Tuple)
             }
             _ => None,
         }

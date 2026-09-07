@@ -156,7 +156,7 @@ fn join_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         )),
     };
     let (a, b) = (ret(0)?, ret(1)?);
-    Ok(Ty::Tuple(vec![a, b]))
+    Ok(Ty::tuple(vec![a, b]))
 }
 
 /// A `parMap` answers an array of the same width as the one it was given.

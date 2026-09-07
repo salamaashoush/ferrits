@@ -539,7 +539,7 @@ pub fn copy<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             ),
         );
     }
-    let Some(&tshape) = b.a.tuple_shape.get(&parts) else {
+    let Some(&tshape) = b.a.tuple_shape.get(parts.as_slice()) else {
         return err(b.file, cx.span, "this tuple type has no layout");
     };
     let sql = format!("COPY {table} ({}) FROM STDIN", columns.join(", "));
@@ -1309,7 +1309,7 @@ pub fn run_many<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             ),
         );
     };
-    let Some(&tshape) = b.a.tuple_shape.get(&parts) else {
+    let Some(&tshape) = b.a.tuple_shape.get(parts.as_slice()) else {
         return err(b.file, cx.span, "this tuple type has no layout");
     };
     let rows = b.materialise(rv, ty, repr);
@@ -1471,7 +1471,7 @@ pub fn values<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Ty::Tuple(parts) = elem.inner().clone() else {
         return err(b.file, cx.span, "`values` answers a tuple per row");
     };
-    let Some(&tshape) = b.a.tuple_shape.get(&parts) else {
+    let Some(&tshape) = b.a.tuple_shape.get(parts.as_slice()) else {
         return err(b.file, cx.span, "this tuple type has no layout");
     };
     let rows = b.into_temp(

@@ -156,7 +156,7 @@ impl Cyclic {
         match ty.inner() {
             Ty::Tuple(items) => self
                 .tuple_of
-                .get(items)
+                .get(items.as_slice())
                 .is_some_and(|i| self.id.contains_key(&FieldOwner::Tuple(*i))),
             Ty::Union(u) => self
                 .union_members
@@ -399,7 +399,7 @@ impl Graph<'_> {
             }
             Ty::Shape(i) | Ty::Iface(i) => push(FieldOwner::Shape(*i), out),
             Ty::Tuple(items) => {
-                if let Some(i) = self.a.tuple_shape.get(items) {
+                if let Some(i) = self.a.tuple_shape.get(items.as_slice()) {
                     push(FieldOwner::Tuple(*i), out);
                 }
                 for x in items {

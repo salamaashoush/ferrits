@@ -735,7 +735,7 @@ macro_rules! t {
     ($r:expr, Fn($($p:tt),*) -> $fr:tt) => {
         Ty::Fn(Box::new(crate::ty::FnTy::new(vec![$(t!($r, $p)),*], t!($r, $fr))))
     };
-    ($r:expr, Tuple<$a:tt, $b:tt>) => { Ty::Tuple(vec![t!($r, $a), t!($r, $b)]) };
+    ($r:expr, Tuple<$a:tt, $b:tt>) => { Ty::tuple(vec![t!($r, $a), t!($r, $b)]) };
     ($r:expr, Promise<$inner:tt>) => { Ty::Promise(Box::new(t!($r, $inner))) };
     ($r:expr, Opt<$inner:tt>) => { t!($r, $inner).opt() };
     // What `.groups` answers: the named groups, or `undefined` where the

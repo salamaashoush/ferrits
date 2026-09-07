@@ -1981,7 +1981,7 @@ pub fn join<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let va = read(sa, &ra);
     let vb = read(sb, &rb);
     let rv = RValue::Tuple { items: vec![va, vb], shape };
-    Ok((rv, Ty::Tuple(items), Repr::F64))
+    Ok((rv, Ty::tuple(items), Repr::F64))
 }
 
 pub fn scope<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
@@ -2601,7 +2601,7 @@ fn shareable_at(a: &crate::infer::Analysis, t: &Ty, seen: &mut Vec<u32>) -> bool
         | Ty::TypedArray(_) => true,
         Ty::Array(e) => shareable_at(a, e, seen),
         Ty::Tuple(items) => {
-            a.tuple_shape.contains_key(items) && items.iter().all(|i| shareable_at(a, i, seen))
+            a.tuple_shape.contains_key(items.as_slice()) && items.iter().all(|i| shareable_at(a, i, seen))
         }
         Ty::Shape(i) => {
             if seen.contains(i) {

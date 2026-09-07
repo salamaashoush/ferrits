@@ -445,7 +445,7 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // The checker built the step out of exactly these, so reading it back is
     // what keeps the two halves saying the same thing.
     let parts: Vec<Ty> = match step.inner() {
-        Ty::Tuple(items) => items.clone(),
+        Ty::Tuple(items) => items.to_vec(),
         Ty::Shape(i) => b.a.shapes[*i as usize].fields.iter().map(|f| f.ty.clone()).collect(),
         other => {
             return err(
@@ -585,7 +585,7 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     }
     let one = match step.inner() {
         Ty::Tuple(tys) => {
-            let Some(&shape) = b.a.tuple_shape.get(tys) else {
+            let Some(&shape) = b.a.tuple_shape.get(tys.as_slice()) else {
                 return err(b.file, cx.span, "this tuple type has no layout");
             };
             RValue::Tuple { shape, items }

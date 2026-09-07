@@ -159,7 +159,7 @@ impl<'a> Builder<'a> {
         let node = a.node_id();
         let ty = self.node_ty(node);
         if let Ty::Tuple(items) = ty.inner().clone() {
-            let Some(&shape) = self.a.tuple_shape.get(&items) else {
+            let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
                 return err(self.file, a.span, "unknown tuple layout");
             };
             let mut fields = Vec::new();
@@ -300,7 +300,7 @@ impl<'a> Builder<'a> {
                         // payload, so its positions are read out and appended
                         // one at a time. The checker has already established
                         // that they agree about their type.
-                        let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                        let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
                             return err(self.file, sp.span, "this tuple type has no layout");
                         };
                         let Some(base) = src.local() else {
@@ -345,7 +345,7 @@ impl<'a> Builder<'a> {
                         // used it as a pointer, so `[...m]` compiled, verified
                         // and then took the bus error `[...m.entries()]` never
                         // did.
-                        let pair = Ty::Tuple(vec![(*kty).clone(), (*vty).clone()]);
+                        let pair = Ty::tuple(vec![(*kty).clone(), (*vty).clone()]);
                         let arr_ty = Ty::Array(Box::new(pair));
                         let rv = self.map_entries(src, &kty, &vty, sp.span)?;
                         self.materialise(rv, arr_ty, Repr::F64)

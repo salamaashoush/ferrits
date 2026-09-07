@@ -2463,7 +2463,7 @@ impl<'a> Infer<'a> {
                 // `Parameters<DataFirst>["length"]` and switches on it. A
                 // tuple has one, and it is the literal `tsc` answers.
                 Ty::Tuple(parts) if name == "length" => {
-                    Ty::NumSet(vec![parts.len() as i64])
+                    Ty::NumSet((parts.required_count()..=parts.len()).map(|n| n as i64).collect())
                 }
                 Ty::Tuple(parts) if name.parse::<i64>().is_ok_and(|i| i.to_string() == name) => {
                     me.tuple_index_type(span, parts, name.parse().expect("checked tuple index"))
@@ -2622,9 +2622,7 @@ impl<'a> Infer<'a> {
             let tail = if sig.rest && fixed + 1 == sig.params.len() {
                 sig.params[fixed].clone()
             } else {
-                Ty::Tuple(sig.params.iter().enumerate().skip(fixed).map(|(i, t)| {
-                    if i >= sig.min_args { t.clone().opt() } else { t.clone() }
-                }).collect())
+                Ty::Tuple(sig.parameter_tuple(fixed))
             };
             if !self.infer_match(rest, &tail, out) { return false; }
         }
@@ -2748,7 +2746,7 @@ impl<'a> Infer<'a> {
                     TSType::TSInferType(i) => {
                         out.insert(
                             i.type_parameter.name.name.to_string(),
-                            Ty::Tuple(middle.to_vec()),
+                            Ty::Tuple(items.slice(head.len()..from)),
                         );
                         true
                     }
@@ -2874,7 +2872,7 @@ impl<'a> Infer<'a> {
 
     /// Resolve a mapped value in the current key scope, applying its modifier
     /// consistently for fields, dictionary entries, and array elements.
-    fn mapped_value(&mut self, m: &'a TSMappedType<'a>, index_signature: bool) -> Ty {
+    fn mapped_value(&mut self, m: &'a TSMappedType<'a>, preserve_undefined: bool) -> Ty {
         let Some(body) = &m.type_annotation else {
             self.err(m.span, "a mapped type needs a value type");
             return Ty::Error;
@@ -2882,36 +2880,52 @@ impl<'a> Infer<'a> {
         let ty = self.resolve(body);
         match m.optional {
             Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => ty.opt(),
-            // Index signatures are never optional properties: `-?` must
-            // preserve undefined explicitly present in their value type.
-            Some(TSMappedTypeModifierOperator::Minus) if !index_signature => ty.without_undef(),
+            // Index signatures and required tuple positions keep explicitly
+            // allowed undefined when an optional modifier is removed.
+            Some(TSMappedTypeModifierOperator::Minus) if !preserve_undefined => ty.without_undef(),
             _ => ty,
         }
     }
 
-    /// `{ [K in keyof T]: body }` preserves an array when `T` is a type
-    /// parameter and there is no key remapping. Its numeric elements are
-    /// mapped, not its methods or length property.
-    fn mapped_array(&mut self, m: &'a TSMappedType<'a>) -> Option<Ty> {
+    /// Homomorphic maps preserve array and tuple containers. Array keys are
+    /// numeric; tuple keys are string positions, retaining optionality. Methods
+    /// and length are not mapped. Key remapping instead uses the object path.
+    fn mapped_sequence(&mut self, m: &'a TSMappedType<'a>) -> Option<Ty> {
         if m.name_type.is_some() { return None; }
         let TSType::TSTypeOperatorType(op) = &m.constraint else { return None };
         if op.operator != TSTypeOperatorOperator::Keyof { return None; }
         let TSType::TSTypeReference(reference) = &op.type_annotation else { return None };
         if reference.type_arguments.is_some() { return None; }
         let TSTypeName::IdentifierReference(id) = &reference.type_name else { return None };
-        let source = self.type_params.iter().rev().find_map(|scope| scope.get(id.name.as_str()))?;
-        if !matches!(source, Ty::Array(_)) { return None; }
-        let mut scope = HashMap::default();
-        scope.insert(m.key.name.as_str().to_string(), Ty::Num);
-        self.type_params.push(scope);
-        let element = self.mapped_value(m, false);
-        self.type_params.pop();
-        Some(Ty::Array(Box::new(element)))
+        let source = self.type_params.iter().rev().find_map(|scope| scope.get(id.name.as_str()))?.clone();
+        let keys: Vec<Ty> = match &source {
+            Ty::Array(_) => vec![Ty::Num],
+            Ty::Tuple(items) => (0..items.len()).map(|i| Ty::StrLit(i.to_string())).collect(),
+            _ => return None,
+        };
+        let mut result = crate::ty::TupleTy::default();
+        for (i, key) in keys.into_iter().enumerate() {
+            let source_optional = matches!(&source, Ty::Tuple(items) if items.is_optional(i));
+            let optional = match m.optional {
+                Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => true,
+                Some(TSMappedTypeModifierOperator::Minus) => false,
+                None => source_optional,
+            };
+            let mut scope = HashMap::default();
+            scope.insert(m.key.name.as_str().to_string(), key);
+            self.type_params.push(scope);
+            let preserve_undefined = matches!(&source, Ty::Tuple(_)) && !source_optional;
+            let value = self.mapped_value(m, preserve_undefined);
+            self.type_params.pop();
+            if matches!(&source, Ty::Array(_)) { return Some(Ty::Array(Box::new(value))); }
+            result.push(if optional { value.opt() } else { value }, optional);
+        }
+        Some(Ty::Tuple(result))
     }
 
     /// Resolve a mapped type through the shared value evaluator.
     fn mapped_type(&mut self, m: &'a TSMappedType<'a>) -> Ty {
-        if let Some(array) = self.mapped_array(m) { return array; }
+        if let Some(array) = self.mapped_sequence(m) { return array; }
         let keys = self.resolve(&m.constraint);
         let names: Vec<String> = match &keys {
             Ty::StrLit(v) => vec![v.clone()],
@@ -3998,17 +4012,17 @@ impl<'a> Infer<'a> {
                     Ty::Map(k, v) => {
                         walk(k, out);
                         walk(v, out);
-                        out.push(Ty::Tuple(vec![(**k).clone(), (**v).clone()]));
+                        out.push(Ty::tuple(vec![(**k).clone(), (**v).clone()]));
                     }
                     // A record's pairs, for the same reason: `Object.entries`
                     // over one answers an array of them and nothing else
                     // registers the layout.
                     Ty::Dict(v) => {
                         walk(v, out);
-                        out.push(Ty::Tuple(vec![Ty::Str, (**v).clone()]));
+                        out.push(Ty::tuple(vec![Ty::Str, (**v).clone()]));
                     }
                     // The same for a query, whose pairs are always strings.
-                    Ty::SearchParams => out.push(Ty::Tuple(vec![Ty::Str, Ty::Str])),
+                    Ty::SearchParams => out.push(Ty::tuple(vec![Ty::Str, Ty::Str])),
                     Ty::Fn(f) => {
                         for p in &f.params {
                             walk(p, out);
@@ -4055,10 +4069,10 @@ impl<'a> Infer<'a> {
         }
         for t in seen {
             if let Ty::Tuple(es) = &t
-                && !self.a.tuple_shape.contains_key(es)
+                && !self.a.tuple_shape.contains_key(es.as_slice())
             {
                 let idx = self.tuple_shape(es);
-                self.a.tuple_shape.insert(es.clone(), idx);
+                self.a.tuple_shape.insert(es.to_vec(), idx);
             }
         }
     }
@@ -4633,7 +4647,7 @@ impl<'a> Infer<'a> {
                         // `tsc`, and `dual` indexes that by `"length"`.
                         match (f.rest, f.params.len()) {
                             (true, 1) => f.params[0].clone(),
-                            _ => Ty::Tuple(f.params.clone()),
+                            _ => Ty::Tuple(f.parameter_tuple(0)),
                         }
                     } else {
                         f.ret.clone()
@@ -4668,9 +4682,7 @@ impl<'a> Infer<'a> {
                     } else if sig.rest && sig.params.len() == 1 {
                         sig.params[0].clone()
                     } else {
-                        Ty::Tuple(sig.params.iter().enumerate().map(|(i, t)| {
-                            if i >= sig.min_args { t.clone().opt() } else { t.clone() }
-                        }).collect())
+                        Ty::Tuple(sig.parameter_tuple(0))
                     };
                 }
                 // The four string intrinsics. `tsc` computes these in the
@@ -4995,12 +5007,12 @@ impl<'a> Infer<'a> {
             }
             TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation),
             TSType::TSTupleType(t) => {
-                let mut elems = Vec::new();
+                let mut elems = crate::ty::TupleTy::default();
                 for m in &t.element_types {
                     match m {
                         TSTupleElement::TSOptionalType(o) => {
                             let e = self.resolve(&o.type_annotation);
-                            elems.push(e.opt());
+                            elems.push(e.opt(), true);
                         }
                         // `[...T, V]`, which is how a tuple is extended
                         // without writing its elements again. Spliced here, so
@@ -5014,7 +5026,7 @@ impl<'a> Infer<'a> {
                         TSTupleElement::TSRestType(r) => {
                             let e = self.resolve(&r.type_annotation);
                             match e.inner() {
-                                Ty::Tuple(items) => elems.extend(items.iter().cloned()),
+                                Ty::Tuple(items) => elems.extend(items),
                                 other => {
                                     let shown = self.a.show(other).to_string();
                                     self.err(
@@ -5031,7 +5043,7 @@ impl<'a> Infer<'a> {
                         other => match other.as_ts_type() {
                             Some(x) => {
                                 let e = self.resolve(x);
-                                elems.push(e);
+                                elems.push(e, matches!(x, TSType::TSNamedTupleMember(m) if m.optional));
                             }
                             None => self.err(t.span, "unsupported tuple element"),
                         },

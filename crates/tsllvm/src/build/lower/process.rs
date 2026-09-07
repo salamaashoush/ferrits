@@ -85,7 +85,7 @@ pub fn hrtime<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 format!("`process.hrtime` takes a previous reading, and this is a `{t}`"),
             );
         };
-        let Some(&shape) = b.a.tuple_shape.get(items) else {
+        let Some(&shape) = b.a.tuple_shape.get(items.as_slice()) else {
             return err(b.file, cx.span, "unknown tuple layout");
         };
         let Some(base) = o.local() else {
@@ -130,7 +130,7 @@ pub fn hrtime<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // computed in, which is what `tuple_shape` pins.
     let s = b.into_temp(RValue::Cast { op: CastOp::IntToF64, val: secs }, Ty::Num, Repr::F64);
     let r = b.into_temp(RValue::Cast { op: CastOp::IntToF64, val: rem }, Ty::Num, Repr::F64);
-    Ok((RValue::Tuple { shape, items: vec![s, r] }, Ty::Tuple(items), Repr::F64))
+    Ok((RValue::Tuple { shape, items: vec![s, r] }, Ty::tuple(items), Repr::F64))
 }
 
 /// Which of the four `ts_proc_setid` is setting. `runtime/sys.c` numbers them

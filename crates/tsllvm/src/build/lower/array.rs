@@ -442,7 +442,7 @@ impl<'a> Builder<'a> {
                 Ok((rv, ty, repr))
             }
             "entries" => {
-                let pair = Ty::Tuple(vec![Ty::Num, elem.clone()]);
+                let pair = Ty::tuple(vec![Ty::Num, elem.clone()]);
                 let Some(&shape) = self.a.tuple_shape.get(&vec![Ty::Num, elem.clone()]) else {
                     return err(self.file, span, "`entries` here has no tuple layout");
                 };

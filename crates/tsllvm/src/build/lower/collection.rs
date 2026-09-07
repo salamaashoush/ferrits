@@ -244,7 +244,7 @@ impl<'a> Builder<'a> {
             if items.len() != 2 {
                 return err(self.file, span, "a `Map`'s entries are `[key, value]` pairs");
             }
-            let Some(&shape) = self.a.tuple_shape.get(&items) else {
+            let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
                 return err(self.file, span, "this tuple type has no layout");
             };
             let Some(pair) = item.local() else {
@@ -314,7 +314,7 @@ impl<'a> Builder<'a> {
         let Some(&shape) = self.a.tuple_shape.get(&items) else {
             return err(self.file, span, "this tuple type has no layout");
         };
-        let pair = Ty::Tuple(items);
+        let pair = Ty::tuple(items);
         let kt = Ty::Array(Box::new(k.clone()));
         let vt = Ty::Array(Box::new(v.clone()));
         let arr_ty = Ty::Array(Box::new(pair.clone()));
@@ -782,7 +782,7 @@ impl<'a> Builder<'a> {
                     Ty::Set(t) => ((**t).clone(), (**t).clone()),
                     _ => return err(self.file, span, "`entries` needs a collection"),
                 };
-                let pair = Ty::Tuple(vec![kt.clone(), vt.clone()]);
+                let pair = Ty::tuple(vec![kt.clone(), vt.clone()]);
                 let arr_ty = Ty::Array(Box::new(pair));
                 let rv = self.map_entries(recv, &kt, &vt, span)?;
                 let arr = self.materialise(rv, arr_ty, Repr::F64);

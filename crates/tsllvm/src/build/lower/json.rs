@@ -229,7 +229,7 @@ impl<'a> Builder<'a> {
             Ty::TypedArray(_) => return self.json_list(w, v, &Ty::Num, true, span),
             Ty::Tuple(items) => {
                 let items = items.clone();
-                let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
                     return err(self.file, span, "this tuple type has no layout");
                 };
                 let Some(base) = v.local() else {

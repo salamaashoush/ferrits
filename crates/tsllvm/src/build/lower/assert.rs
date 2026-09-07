@@ -339,7 +339,7 @@ impl<'a> Builder<'a> {
                     return Ok(Operand::Const(Const::Bool(false)));
                 }
                 let (Some(&sa), Some(&sb)) =
-                    (self.a.tuple_shape.get(ea), self.a.tuple_shape.get(eb))
+                    (self.a.tuple_shape.get(ea.as_slice()), self.a.tuple_shape.get(eb.as_slice()))
                 else {
                     return err(self.file, span, "this tuple type has no layout");
                 };

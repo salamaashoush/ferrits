@@ -1,0 +1,25 @@
+type Boxed<T> = { [K in keyof T]: { value: T[K] } };
+type RequiredValues<T> = { [K in keyof T]-?: T[K] };
+type OptionalValues<T> = { [K in keyof T]?: T[K] };
+type Values<T extends ReadonlyArray<{ value: unknown }>> = { [K in keyof T]: T[K]["value"] };
+const projected: Values<[{ value: number }, { value: string }]> = [42, "tuple"];
+const boxed: Boxed<[number, string?]> = [{ value: 7 }];
+const required: RequiredValues<[number | undefined, (string | null)?]> = [undefined, null];
+const optional: OptionalValues<[number, string]> = [];
+const present: Boxed<[string?]> = [{ value: undefined }];
+console.log(projected[0], projected[1], boxed[0].value, boxed[1]);
+console.log(required[0], required[1], optional[0], present[0]?.value);
+type Expanded = [boolean, ...[number?, string?]];
+type Tail<T> = T extends [unknown, ...infer R] ? R : never;
+const tail: Tail<Expanded> = [];
+const allowedLength: Expanded["length"] = 1;
+const empty: Boxed<[]> = [];
+console.log(tail[0], allowedLength, empty.length);
+function named(...values: [number, string?]): string { return String(values[0]) + ":" + String(values[1]); }
+console.log(named(42), named(7, "yes"));
+type RequiredAfterSpread = [...[string?], number];
+const normalized: RequiredValues<RequiredAfterSpread> = [undefined, 42];
+console.log(normalized[0], normalized[1]);
+const one: [number | undefined] = [9];
+const maybeOne: [number?] = one;
+console.log(maybeOne[0]);

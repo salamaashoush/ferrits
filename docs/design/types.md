@@ -1024,3 +1024,23 @@ optionality preserves null; index signatures also preserve explicitly allowed
 undefined. `t_mapped_arrays.ts` covers projection, nested values, numeric keys,
 and modifiers. Tuple maps still need explicit optional-position metadata, and
 readonly enforcement and general mapped key remapping remain incomplete.
+
+Fixed tuples now carry `TupleTy`: element types plus a required-prefix count.
+Optional positions are distinct from required values permitting undefined. The
+metadata is boxed to avoid enlarging the type enum; the count replaces repeated
+scans and normalizes required elements after optional spreads. Tuple slices,
+parameter extraction, array literal arity, tuple-rest calls, and type-level length
+preserve this distinction. Physical layout lookup still uses element types only.
+Both type printers use the same tuple formatter.
+
+Homomorphic tuple maps now share mapped-value evaluation with arrays and fields,
+using string position keys and preserving optional positions. Removing optionality
+retains explicit undefined in required positions. `t_mapped_tuples.ts` and four
+rejection cases cover projection, modifiers, inferred tails, normalized spreads,
+and required-versus-optional assignment. Effect's four schema tuple-map refusals
+are gone: 130 remaining checker sites at this checkpoint.
+
+Actual tuple length remains a runtime limitation: `[number?] = []` reports one
+instead of zero. Slots are allocated to capacity and absence is initialized as
+undefined; an explicit undefined element must remain distinguishable from an
+omitted one, so this needs stored length rather than a value-based guess.

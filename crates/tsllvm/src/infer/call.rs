@@ -904,7 +904,7 @@ impl<'a> Infer<'a> {
     fn init_hint(t: &Ty) -> Ty {
         match t {
             Ty::Set(e) => Ty::Array(e.clone()),
-            Ty::Map(k, v) => Ty::Array(Box::new(Ty::Tuple(vec![(**k).clone(), (**v).clone()]))),
+            Ty::Map(k, v) => Ty::Array(Box::new(Ty::tuple(vec![(**k).clone(), (**v).clone()]))),
             other => other.clone(),
         }
     }
@@ -3650,7 +3650,7 @@ impl<'a> Infer<'a> {
                 return Ty::Error;
             }
             self.tuple_shape(&items);
-            return Ty::Iter(Box::new(Ty::Tuple(items)));
+            return Ty::Iter(Box::new(Ty::tuple(items)));
         }
         if named.is_empty() {
             self.err(span, "`Iterator.zipKeyed` with no sources has nothing to walk");
@@ -4056,7 +4056,7 @@ impl<'a> Infer<'a> {
             );
             return Some(Ty::Never);
         };
-        let want = Ty::Tuple(sig.params.clone());
+        let want = Ty::tuple(sig.params.clone());
         let got = self.tc_expr(list, Some(&want));
         let Ty::Tuple(items) = got.inner().clone() else {
             self.err(
@@ -6015,12 +6015,14 @@ impl<'a> Infer<'a> {
         // two and nothing else. Reported here because `sig.rest` otherwise
         // means there is no upper bound at all.
         let tuple_rest = match sig.params.last() {
-            Some(Ty::Tuple(parts)) if sig.rest => Some(parts.len()),
+            Some(Ty::Tuple(parts)) if sig.rest => Some((parts.required_count(), parts.len())),
             _ => None,
         };
-        if let (Some(len), false) = (tuple_rest, unknown_len) {
-            let want = fixed + len;
-            if n != want {
+        if let (Some((least, len)), false) = (tuple_rest, unknown_len) {
+            let min = sig.min_args.max(fixed + least);
+            let max = fixed + len;
+            if n < min || n > max {
+                let want = if min == max { max.to_string() } else { format!("{min}..{max}") };
                 self.err(
                     span,
                     format!("{what} expects {want} argument(s), got {n}"),

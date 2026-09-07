@@ -79,7 +79,7 @@ impl<'s> ArgumentPack<'s> {
         }
         let packed = match rest {
             Ty::Tuple(parts) => {
-                let Some(&shape) = b.a.tuple_shape.get(parts) else {
+                let Some(&shape) = b.a.tuple_shape.get(parts.as_slice()) else {
                     return err(b.file, span, "unknown tuple layout for a rest parameter");
                 };
                 for ty in parts.iter().skip(self.items.len()) {
@@ -315,7 +315,7 @@ impl<'a> Builder<'a> {
                 let Ty::Tuple(parts) = ty.inner() else {
                     return err(self.file, sp.span, "this spread needs a tuple or array");
                 };
-                let Some(&shape) = self.a.tuple_shape.get(parts) else {
+                let Some(&shape) = self.a.tuple_shape.get(parts.as_slice()) else {
                     return err(self.file, sp.span, "this tuple type has no layout");
                 };
                 let base = self.into_temp(RValue::Use(tuple), ty.clone(), repr).local().unwrap();

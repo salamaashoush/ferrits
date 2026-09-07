@@ -655,16 +655,7 @@ impl Analysis {
                 inner(f, e)?;
                 f.write_str(">")
             }
-            Ty::Tuple(items) => {
-                f.write_str("[")?;
-                for (n, x) in items.iter().enumerate() {
-                    if n > 0 {
-                        f.write_str(", ")?;
-                    }
-                    self.write_ty(f, x, d + 1)?;
-                }
-                f.write_str("]")
-            }
+            Ty::Tuple(items) => items.fmt_with(f, |f, ty| self.write_ty(f, ty, d + 1)),
             Ty::Fn(sig) => {
                 if sig.properties.is_some() { f.write_str("(")?; }
                 if sig.abstract_construct { f.write_str("abstract ")?; }

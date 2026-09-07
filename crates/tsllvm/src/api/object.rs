@@ -227,7 +227,7 @@ fn values_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 fn entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let ft = one_field_ty(r, "entries")?;
-    Ok(Ty::Array(Box::new(Ty::Tuple(vec![Ty::Str, ft]))))
+    Ok(Ty::Array(Box::new(Ty::tuple(vec![Ty::Str, ft]))))
 }
 
 /// `Object.assign(target, ...sources)`.

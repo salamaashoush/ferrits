@@ -1,3 +1,86 @@
+/// Tuple positions retain optionality separately from their value types.
+/// `[number | undefined]` requires one element; `[number?]` also admits none.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Default)]
+pub struct TupleTy(Box<TupleData>);
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Default)]
+struct TupleData {
+    elements: Vec<Ty>,
+    required: usize,
+}
+
+impl TupleTy {
+    pub fn required(elements: Vec<Ty>) -> Self {
+        Self(Box::new(TupleData { required: elements.len(), elements }))
+    }
+
+    pub fn push(&mut self, ty: Ty, optional: bool) {
+        self.0.elements.push(ty);
+        // A required position after a spread makes preceding optional
+        // positions required values which may still contain undefined.
+        if !optional { self.0.required = self.0.elements.len(); }
+    }
+
+    pub fn is_optional(&self, index: usize) -> bool { index >= self.0.required }
+
+    pub fn required_count(&self) -> usize { self.0.required }
+
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        Self(Box::new(TupleData {
+            required: self.0.required.min(range.end).saturating_sub(range.start),
+            elements: self.0.elements[range].to_vec(),
+        }))
+    }
+
+    pub fn extend(&mut self, other: &Self) {
+        if other.0.required > 0 { self.0.required = self.len() + other.0.required; }
+        self.0.elements.extend_from_slice(&other.0.elements);
+    }
+
+    pub fn fmt_with(
+        &self, f: &mut std::fmt::Formatter<'_>,
+        mut element: impl FnMut(&mut std::fmt::Formatter<'_>, &Ty) -> std::fmt::Result,
+    ) -> std::fmt::Result {
+        f.write_str("[")?;
+        for (i, ty) in self.iter().enumerate() {
+            if i > 0 { f.write_str(", ")?; }
+            if self.is_optional(i) {
+                f.write_str("(")?;
+                element(f, &ty.clone().without_undef())?;
+                f.write_str(")?")?;
+            } else { element(f, ty)?; }
+        }
+        f.write_str("]")
+    }
+
+    pub fn as_slice(&self) -> &[Ty] { &self.0.elements }
+
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Ty> { self.0.elements.iter_mut() }
+}
+
+impl std::ops::Deref for TupleTy {
+    type Target = [Ty];
+    fn deref(&self) -> &[Ty] { &self.0.elements }
+}
+
+impl<'a> IntoIterator for &'a TupleTy {
+    type Item = &'a Ty;
+    type IntoIter = std::slice::Iter<'a, Ty>;
+    fn into_iter(self) -> Self::IntoIter { self.0.elements.iter() }
+}
+
+impl IntoIterator for TupleTy {
+    type Item = Ty;
+    type IntoIter = std::vec::IntoIter<Ty>;
+    fn into_iter(self) -> Self::IntoIter { self.0.elements.into_iter() }
+}
+
+impl FromIterator<Ty> for TupleTy {
+    fn from_iter<I: IntoIterator<Item = Ty>>(iter: I) -> Self {
+        Self::required(iter.into_iter().collect())
+    }
+}
+
 /// The TypeScript-level type. This is what `tsc` would say.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Ty {
@@ -115,7 +198,7 @@ pub enum Ty {
     /// JavaScript calling `.join()` on one is a TypeError.
     Iter(Box<Ty>),
     /// A fixed-length heterogeneous list, e.g. `[string, number]`.
-    Tuple(Vec<Ty>),
+    Tuple(TupleTy),
     /// A string literal type: `"fulfilled"`. Held exactly as a `string` is, so
     /// it costs nothing at run time; what it buys is that the set of values is
     /// known, which is what makes a discriminated union decidable.
@@ -1133,6 +1216,15 @@ pub struct FnTy {
 }
 
 impl FnTy {
+    pub fn parameter_tuple(&self, start: usize) -> TupleTy {
+        let mut tuple = TupleTy::default();
+        for (i, ty) in self.params.iter().enumerate().skip(start) {
+            let optional = i >= self.min_args;
+            tuple.push(if optional { ty.clone().opt() } else { ty.clone() }, optional);
+        }
+        tuple
+    }
+
     /// The type a hint gives the parameter at this position.
     ///
     /// Past the fixed ones of a rest signature it is the rest's *element*: a
@@ -1181,7 +1273,7 @@ impl FnTy {
     pub fn required_count(&self) -> usize {
         match self.params.last() {
             Some(Ty::Tuple(parts)) if self.rest => self.min_args.max(
-                self.params.len() - 1 + parts.iter().rposition(|t| !t.is_opt()).map_or(0, |i| i + 1)
+                self.params.len() - 1 + parts.required_count()
             ),
             _ => self.min_args,
         }
@@ -1289,6 +1381,8 @@ impl Repr {
 }
 
 impl Ty {
+    pub fn tuple(elements: Vec<Ty>) -> Ty { Ty::Tuple(TupleTy::required(elements)) }
+
     /// The declared named members, independently of the value's runtime ABI.
     /// A callable still uses a closure, even when its members have a shape.
     pub fn named_shape(&self) -> Option<u32> {
@@ -1695,6 +1789,12 @@ impl Ty {
             return true;
         }
         match (self, want) {
+            // Identical tuple slots can admit more missing trailing values
+            // without changing representation; the reverse loses an arity guarantee.
+            (Ty::Tuple(a), Ty::Tuple(b)) if a.as_slice() == b.as_slice() => {
+                a.required_count() >= b.required_count()
+            }
+
             (Ty::Null, w) => w.nullish().is_some_and(|n| n.null),
             (Ty::Undef, w) => w.nullish().is_some_and(|n| n.undef),
             // A `Buffer` is a `Uint8Array`, which `compatible_inner` in the
@@ -1948,16 +2048,7 @@ impl std::fmt::Display for Ty {
                 }
                 Ok(())
             }
-            Ty::Tuple(ts) => {
-                f.write_str("[")?;
-                for (i, t) in ts.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{t}")?;
-                }
-                f.write_str("]")
-            }
+            Ty::Tuple(ts) => ts.fmt_with(f, |f, ty| write!(f, "{ty}")),
             Ty::Fn(ft) if ft.any => f.write_str("Function"),
             Ty::Fn(ft) => {
                 if ft.properties.is_some() { f.write_str("(")?; }

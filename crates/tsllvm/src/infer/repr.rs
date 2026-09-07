@@ -1093,7 +1093,7 @@ impl<'a> Infer<'a> {
             Some(Ty::Tuple(items)) => self
                 .a
                 .tuple_shape
-                .get(items)
+                .get(items.as_slice())
                 .and_then(|sh| self.a.shapes.get(*sh as usize))
                 .and_then(|sh| sh.fields.get(i))
                 .map_or(Repr::F64, |f| f.repr),

@@ -445,8 +445,8 @@ impl<'a> Builder<'a> {
                     // reason a tuple is not an array.
                     if let Ty::Tuple(items) = src_ty.inner().clone() {
                         let at = a.elements.len().min(items.len());
-                        let parts: Vec<Ty> = items[at..].to_vec();
-                        let Some(&shape) = self.a.tuple_shape.get(&parts) else {
+                        let parts = items.slice(at..items.len());
+                        let Some(&shape) = self.a.tuple_shape.get(parts.as_slice()) else {
                             return err(self.file, rest.span, "unknown tuple layout for a rest binding");
                         };
                         let mut fields = Vec::new();
@@ -572,7 +572,7 @@ impl<'a> Builder<'a> {
                 let Some(ety) = items.get(at).cloned() else {
                     return err(self.file, span, format!("this tuple has no element {at}"));
                 };
-                let Some(&shape) = self.a.tuple_shape.get(items) else {
+                let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
                     return err(self.file, span, "unknown tuple layout");
                 };
                 Ok((
@@ -1543,7 +1543,7 @@ impl<'a> Builder<'a> {
             // which is what lets the loop bind one.
             Ty::Tuple(items) => {
                 let elem = items.first().cloned().unwrap_or(Ty::Void);
-                let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
                     return err(self.file, s.span, "this tuple type has no layout");
                 };
                 let Some(base) = subject.local() else {
@@ -1578,7 +1578,7 @@ impl<'a> Builder<'a> {
                 (v, arr_ty)
             }
             Ty::Map(k, v) => {
-                let pair = Ty::Tuple(vec![(*k).clone(), (*v).clone()]);
+                let pair = Ty::tuple(vec![(*k).clone(), (*v).clone()]);
                 let arr_ty = Ty::Array(Box::new(pair));
                 let rv = self.map_entries(subject, &k, &v, s.span)?;
                 let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
@@ -1618,7 +1618,7 @@ impl<'a> Builder<'a> {
             // A query walks as its pairs, which is the same zip a `Map` gets
             // over a different pair of helpers.
             Ty::SearchParams => {
-                let pair = Ty::Tuple(vec![Ty::Str, Ty::Str]);
+                let pair = Ty::tuple(vec![Ty::Str, Ty::Str]);
                 let arr_ty = Ty::Array(Box::new(pair));
                 let rv = self.zip_entries(
                     subject,
