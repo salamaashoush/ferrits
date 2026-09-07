@@ -2039,6 +2039,8 @@ pub struct Infer<'a> {
     /// its own and was refused. A member's own namespace wins, which is what
     /// this says and what makes the rewrite unnecessary for it.
     ns_scope: Option<String>,
+    /// Lexical namespace recovered from the semantic AST for lazy type reads.
+    type_namespace_cache: HashMap<(FileId, NodeId), Option<String>>,
     /// An interface whose whole content is one `extends` naming a type that is
     /// not a layout, and the type it therefore is.
     ///
@@ -2486,6 +2488,7 @@ fn analyze_once<'a>(
         type_ns: vec![HashMap::default(); n],
         ns_bare: vec![HashMap::default(); n],
         ns_scope: None,
+        type_namespace_cache: HashMap::default(),
         iface_alias: vec![HashMap::default(); n],
         global_types: HashMap::default(),
         generic_aliases: vec![HashMap::default(); n],

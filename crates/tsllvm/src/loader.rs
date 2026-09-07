@@ -185,11 +185,15 @@ pub struct Unit<'a> {
 }
 
 impl<'a> Unit<'a> {
+    /// Translate program-wide AST ids to this file's semantic node table.
+    pub fn local_node_id(&self, node: NodeId) -> Option<NodeId> {
+        let local = node.index().checked_sub(self.node_base)?;
+        (local < self.semantic.nodes().len()).then(|| NodeId::from_usize(local))
+    }
+
     /// Class syntax by program-wide node id, including classes inside functions.
     pub fn class_at(&self, node: oxc_syntax::node::NodeId) -> Option<&'a Class<'a>> {
-        let local = node.index().checked_sub(self.node_base)?;
-        if local >= self.semantic.nodes().len() { return None; }
-        match self.semantic.nodes().kind(NodeId::from_usize(local)) {
+        match self.semantic.nodes().kind(self.local_node_id(node)?) {
             oxc_ast::AstKind::Class(class) => Some(class),
             _ => None,
         }

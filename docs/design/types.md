@@ -88,6 +88,13 @@ walk builds them again where the bases are filled. Only those, an
 instantiation whose bases were filled being the same layout whenever it is
 made.
 
+Named types recover their lexical namespace from the semantic AST, cached per
+source node, so lazy generic resolution and renamed imports keep their original
+scope. Bare type names search outward, after type parameters; qualified names
+resolve their namespace head first, including empty namespaces that shadow outer
+ones. Types, classes, and nested namespace identities use one declaration walk.
+Heritage still has older lookup paths that need consolidation with this resolver.
+
 A structural type every member of which is a method is satisfied by any value
 that has those methods: the value travels as a witness carrying the pointer
 and the table of those methods bound to it, which is what `process.stdout`

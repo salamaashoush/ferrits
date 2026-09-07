@@ -8,6 +8,15 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use super::*;
 use super::ALIAS_DEPTH;
 
+/// Declarations flattened by one namespace walk. Namespace identities are
+/// retained even when empty, because an empty inner namespace still shadows.
+#[derive(Default)]
+struct ScopedDeclarations<'a> {
+    types: Vec<(String, &'a Statement<'a>)>,
+    classes: Vec<(&'a Class<'a>, String)>,
+    namespaces: Vec<String>,
+}
+
 /// A numeric literal type's value, where it is a whole number a `double` holds
 /// exactly. Anything else is refused where it is written.
 pub(super) fn whole(v: f64) -> Option<i64> {
@@ -998,70 +1007,30 @@ impl<'a> Infer<'a> {
     /// `index.d.ts` is, which is why it reported `names no module this file
     /// imported as a namespace` eight times.
     fn type_decls(body: &'a [Statement<'a>]) -> Vec<(String, &'a Statement<'a>)> {
-        let mut out = Vec::new();
-        Self::collect_type_decls(body, "", &mut out);
-        out
+        Self::scoped_declarations(body).types
     }
 
-    /// Every class a file's top level holds, under the name it is reachable
-    /// by, which inside a namespace carries its prefix. The class half of
-    /// `type_decls`, and flattened for the same reason: `dayjs.Dayjs` is one
-    /// name and `class_scope` is keyed by one.
     fn class_decls(body: &'a [Statement<'a>]) -> Vec<(&'a Class<'a>, String)> {
-        let mut out = Vec::new();
-        Self::collect_class_decls(body, "", &mut out);
+        Self::scoped_declarations(body).classes
+    }
+
+    fn scoped_declarations(body: &'a [Statement<'a>]) -> ScopedDeclarations<'a> {
+        let mut out = ScopedDeclarations::default();
+        Self::collect_scoped_declarations(body, "", &mut out);
         out
     }
 
-    fn collect_class_decls(
-        body: &'a [Statement<'a>],
-        prefix: &str,
-        out: &mut Vec<(&'a Class<'a>, String)>,
-    ) {
-        for top in crate::loader::top_level(body) {
-            match top {
-                crate::loader::Top::Class(c, name) => {
-                    out.push((c, format!("{prefix}{name}")));
-                }
-                crate::loader::Top::Stmt(Statement::TSNamespaceDeclaration(m)) => {
-                    Self::collect_namespace_classes(m, prefix, out);
-                }
-                crate::loader::Top::Stmt(Statement::TSGlobalDeclaration(g)) => {
-                    Self::collect_class_decls(&g.body.body, prefix, out);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn collect_namespace_classes(
-        m: &'a TSNamespaceDeclaration<'a>,
-        prefix: &str,
-        out: &mut Vec<(&'a Class<'a>, String)>,
-    ) {
-        let inside = format!("{prefix}{}.", m.id.name);
-        match &m.body {
-            TSNamespaceDeclarationBody::TSModuleBlock(b) => {
-                Self::collect_class_decls(&b.body, &inside, out);
-            }
-            TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
-                Self::collect_namespace_classes(inner, &inside, out);
-            }
-        }
-    }
-
-    /// `namespace Foo { ... }`, and `namespace Foo.Bar { ... }`, which is the
-    /// same declaration with the prefixes elided and arrives as one namespace
-    /// inside another.
+    /// Dotted and nested namespace declarations share the same prefix walk.
     fn collect_namespace(
-        m: &'a TSNamespaceDeclaration<'a>,
-        prefix: &str,
-        out: &mut Vec<(String, &'a Statement<'a>)>,
+        namespace: &'a TSNamespaceDeclaration<'a>, prefix: &str,
+        out: &mut ScopedDeclarations<'a>,
     ) {
-        let inside = format!("{prefix}{}.", m.id.name);
-        match &m.body {
-            TSNamespaceDeclarationBody::TSModuleBlock(b) => {
-                Self::collect_type_decls(&b.body, &inside, out);
+        let name = format!("{prefix}{}", namespace.id.name);
+        let inside = format!("{name}.");
+        out.namespaces.push(name);
+        match &namespace.body {
+            TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+                Self::collect_scoped_declarations(&block.body, &inside, out);
             }
             TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
                 Self::collect_namespace(inner, &inside, out);
@@ -1069,39 +1038,37 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn collect_type_decls(
-        body: &'a [Statement<'a>],
-        prefix: &str,
-        out: &mut Vec<(String, &'a Statement<'a>)>,
+    fn collect_scoped_declarations(
+        body: &'a [Statement<'a>], prefix: &str, out: &mut ScopedDeclarations<'a>,
     ) {
-        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+        for top in crate::loader::top_level(body) {
+            if let crate::loader::Top::Class(class, name) = top {
+                out.classes.push((class, format!("{prefix}{name}")));
+                continue;
+            }
+            let Some(stmt) = top.as_stmt() else { continue };
             match stmt {
-                Statement::TSInterfaceDeclaration(d) => {
-                    out.push((format!("{prefix}{}", d.id.name), stmt));
+                Statement::TSInterfaceDeclaration(declaration) => {
+                    out.types.push((format!("{prefix}{}", declaration.id.name), stmt));
                 }
-                Statement::TSTypeAliasDeclaration(d) => {
-                    out.push((format!("{prefix}{}", d.id.name), stmt));
+                Statement::TSTypeAliasDeclaration(declaration) => {
+                    out.types.push((format!("{prefix}{}", declaration.id.name), stmt));
                 }
-                Statement::TSNamespaceDeclaration(m) => {
-                    Self::collect_namespace(m, prefix, out);
+                Statement::TSNamespaceDeclaration(namespace) => {
+                    Self::collect_namespace(namespace, prefix, out);
                 }
-                // `declare global { interface Window {} }` carries no prefix,
-                // because that is what it means: the members are the ones a
-                // program writes without qualifying them.
-                //
-                // An interface naming a builtin surface is not a type at all,
-                // it is an extension, and `extend.rs` is what reads it. Left
-                // here it registered a second `Array`, which then won every
-                // `Array<number>` in the program: the annotation resolved to
-                // an empty shape and every method on it was missing.
-                Statement::TSGlobalDeclaration(g) => {
-                    let mut inner = Vec::new();
-                    Self::collect_type_decls(&g.body.body, prefix, &mut inner);
-                    inner.retain(|(n, _)| {
-                        let bare = n.rsplit('.').next().unwrap_or(n);
+                Statement::TSGlobalDeclaration(global) => {
+                    let mut inner = ScopedDeclarations::default();
+                    Self::collect_scoped_declarations(&global.body.body, prefix, &mut inner);
+                    // Builtin surface interfaces are handled by extension
+                    // collection, not registered as competing object layouts.
+                    inner.types.retain(|(name, _)| {
+                        let bare = name.rsplit('.').next().unwrap_or(name);
                         crate::api::extended_surface(bare).is_none()
                     });
-                    out.extend(inner);
+                    out.types.extend(inner.types);
+                    out.classes.extend(inner.classes);
+                    out.namespaces.extend(inner.namespaces);
                 }
                 _ => {}
             }
@@ -1193,25 +1160,20 @@ impl<'a> Infer<'a> {
     /// resolved, so a type may refer to itself or to one declared later.
     pub(super) fn declare_types(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
-        // Every namespace this file's top level declares, so that a file
-        // importing the name by itself can reach the members under it. Inside
-        // the declaring file `Repeat.Options` is already the flat name a
-        // member is registered under, and that is what the prefix is for.
-        for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
-            let Statement::TSNamespaceDeclaration(m) = stmt else { continue };
-            let name = m.id.name.as_str().to_string();
+        let declarations = Self::scoped_declarations(body);
+        for name in declarations.namespaces {
             let prefix = format!("{name}.");
             self.type_ns[file].insert(name, (self.file, prefix));
         }
         let cyclic = Self::cyclic_layout_aliases(body);
-        let mut decls = Self::type_decls(body);
+        let mut decls = declarations.types;
         // `class C {}` beside `interface C {}` is one thing with the members
         // of both, so the interface is not a layout of its own: registering it
         // would put a second `C` in the shape table, and `type_ref` reads that
         // before it reads the class, so every `C` in the program became the
         // empty interface.
         let class_names: HashSet<String> =
-            Self::class_decls(body).into_iter().map(|(_, n)| n).collect();
+            declarations.classes.iter().map(|(_, name)| name.clone()).collect();
         decls.retain(|(n, stmt)| {
             let Statement::TSInterfaceDeclaration(d) = stmt else { return true };
             if !class_names.contains(n) || d.type_parameters.is_some() {
@@ -1232,7 +1194,7 @@ impl<'a> Infer<'a> {
         let names = decls
             .iter()
             .map(|(n, _)| n.clone())
-            .chain(Self::class_decls(body).into_iter().map(|(_, n)| n));
+            .chain(declarations.classes.into_iter().map(|(_, name)| name));
         for name in names {
             let name = &name;
             match name.rsplit_once('.') {
@@ -4217,6 +4179,51 @@ impl<'a> Infer<'a> {
             || self.class_key_in(name, home).is_some()
     }
 
+    /// Lazy resolution may run in a different namespace from the source.
+    /// Semantic parents retain its lexical home, including dotted namespaces.
+    fn type_namespace_at(&mut self, node: NodeId) -> Option<String> {
+        let key = (self.file, node);
+        if let Some(scope) = self.type_namespace_cache.get(&key) { return scope.clone(); }
+        let unit = self.graph.unit(self.file);
+        let local = unit.local_node_id(node)?;
+        let mut parts = Vec::new();
+        for kind in unit.semantic.nodes().ancestor_kinds(local) {
+            match kind {
+                oxc_ast::AstKind::TSNamespaceDeclaration(namespace) => {
+                    parts.push(namespace.id.name.as_str());
+                }
+                oxc_ast::AstKind::TSGlobalDeclaration(_) => break,
+                _ => {}
+            }
+        }
+        parts.reverse();
+        let scope = (!parts.is_empty()).then(|| format!("{}.", parts.join(".")));
+        self.type_namespace_cache.insert(key, scope.clone());
+        scope
+    }
+
+    fn namespace_prefixes(&self) -> impl Iterator<Item = &str> {
+        std::iter::successors(Some(self.ns_scope.as_deref().unwrap_or("")), |prefix| {
+            if prefix.is_empty() { return None; }
+            Some(prefix.trim_end_matches('.').rsplit_once('.')
+                .map_or("", |(parent, _)| &prefix[..parent.len() + 1]))
+        })
+    }
+
+    fn lexical_type_name(&self, name: &str) -> Option<String> {
+        self.namespace_prefixes().map(|prefix| format!("{prefix}{name}"))
+            .find(|candidate| self.knows_type(candidate, self.file))
+    }
+
+    /// Resolve the namespace head first. A nearer namespace shadows even
+    /// when it does not export the requested member; type parameters occupy
+    /// a different name space and do not hide namespace-qualified names.
+    fn lexical_namespace(&self, name: &str) -> Option<(FileId, String)> {
+        self.namespace_prefixes().find_map(|prefix| {
+            self.type_ns[self.file as usize].get(&format!("{prefix}{name}")).cloned()
+        })
+    }
+
     /// A type reference resolved against the file that is current.
     ///
     /// The name is a parameter rather than read off the node, because a
@@ -4816,11 +4823,11 @@ impl<'a> Infer<'a> {
             // name reaches before anything outside it does. That is ordinary
             // lexical scope, and it is what `ns_bare` cannot say for a name
             // two namespaces both declare.
-            if let Some(prefix) = self.ns_scope.clone() {
-                let scoped = format!("{prefix}{n}");
-                if scoped != n && self.knows_type(&scoped, home) {
-                    return self.type_ref(span, targs, &scoped, home);
-                }
+            if home == self.file
+                && let Some(scoped) = self.lexical_type_name(&n)
+                && scoped != n
+            {
+                return self.type_ref(span, targs, &scoped, home);
             }
             // A namespace member written the way its own namespace writes it,
             // which is unqualified. `ns_bare` carries the rewrite and holds
@@ -4897,9 +4904,23 @@ impl<'a> Infer<'a> {
         tn: &'a TSTypeName<'a>,
         targs: Option<&'a TSTypeParameterInstantiation<'a>>,
     ) -> Ty {
+        let scope = self.type_namespace_at(tn.node_id());
+        let saved = std::mem::replace(&mut self.ns_scope, scope);
+        let result = self.named_ty_in_scope(span, tn, targs);
+        self.ns_scope = saved;
+        result
+    }
+
+    fn named_ty_in_scope(
+        &mut self, span: Span, tn: &'a TSTypeName<'a>,
+        targs: Option<&'a TSTypeParameterInstantiation<'a>>,
+    ) -> Ty {
         match tn {
             TSTypeName::IdentifierReference(id) => {
-                let n = id.name.as_str().to_string();
+                let name = id.name.as_str();
+                let parameter = self.type_params.iter().rev().any(|scope| scope.contains_key(name));
+                let n = if parameter { name.to_string() }
+                    else { self.lexical_type_name(name).unwrap_or_else(|| name.to_string()) };
                 let here = self.file;
                 self.type_ref(span, targs, &n, here)
             }
@@ -4916,6 +4937,12 @@ impl<'a> Infer<'a> {
             // names are not supported here" in a file that had them.
             // zod's core reports that 220 times.
             TSTypeName::QualifiedName(q) => {
+                if let Some(flat) = dotted(tn)
+                    && let Some((head, rest)) = flat.split_once('.')
+                    && let Some((home, prefix)) = self.lexical_namespace(head)
+                {
+                    return self.type_ref(span, targs, &format!("{prefix}{rest}"), home);
+                }
                 // `N.M.I`, where a namespace holds a namespace, is the
                 // same name with two prefixes. Flattened whole, so the
                 // depth is the declaration's rather than this compiler's.
@@ -4924,21 +4951,6 @@ impl<'a> Infer<'a> {
                 {
                     let here = self.file;
                     return self.type_ref(span, targs, &flat, here);
-                }
-                // `import type { Repeat }` and then `Repeat.Options`, where
-                // `Repeat` is a namespace another file declares. The member is
-                // registered flat there, so what this needs is that file and
-                // the prefix; a namespace import is the other spelling of the
-                // same reach and carries no prefix at all.
-                if let Some(head) = leftmost(tn)
-                    && let Some((f, prefix)) = self.type_ns[self.file as usize]
-                        .get(head.name.as_str())
-                        .cloned()
-                    && let Some(flat) = dotted(tn)
-                    && let Some((_, rest)) = flat.split_once('.')
-                {
-                    let name = format!("{prefix}{rest}");
-                    return self.type_ref(span, targs, &name, f);
                 }
                 // A namespace import with a name of any depth behind it,
                 // which is the one-level case below with the depth left to
