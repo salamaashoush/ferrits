@@ -448,6 +448,30 @@ const JSON_PREFIX: &str = "const json = ";
 /// The file is parsed as a JavaScript object literal, which is how a `.json`
 /// import is read here too, and it is what makes this tolerate the comments
 /// and trailing commas a `tsconfig.json` is allowed to have.
+/// The type packages this compiler is the implementation of.
+///
+/// `@types/node` describes node's surface to `tsc`. This compiler *is* that
+/// surface: `crates/tsllvm/src/api/` is one table holding every module, global
+/// and member, and `dep` answers a `node:` specifier from it before it looks
+/// at any declaration at all. The package therefore describes something
+/// already described, and loading it adds a second description that can only
+/// disagree with the first.
+///
+/// Disagreeing is what it did. Its `index.d.ts` is 85 `/// <reference />`
+/// files, and checking them is where every refusal about `undici-types`,
+/// `Buffer`'s alias spellings, node's web globals and `class Stream extends
+/// EventEmitter` came from: declarations of surfaces this compiler either
+/// holds under its own name or has not built, in files no program imports
+/// from. Effect's corpus went from 122 refusals to 89 when they stopped being
+/// read, all 33 of them in packages it never names, and not one name went
+/// unresolved for want of them.
+///
+/// A program wanting a type only the package has names it, and is told the
+/// name is unknown, which is this compiler's answer everywhere else.
+fn own_types_package(name: &str) -> bool {
+    name == "node"
+}
+
 fn tsconfig_types(entry: &Path) -> Vec<PathBuf> {
     let mut dir = entry.parent();
     let mut found = None;
@@ -504,6 +528,9 @@ fn tsconfig_types(entry: &Path) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     for name in &names {
+        if own_types_package(name) {
+            continue;
+        }
         for root in &roots {
             let pkg = root.join(name);
             let entry = declaration_entry(&pkg);
@@ -668,6 +695,26 @@ fn package_name(pkg: &Path) -> Option<String> {
 fn napi_family(pkg: &Path) -> Option<String> {
     let name = package_name(pkg)?;
     Some(name.strip_suffix(&format!("-{}", napi_suffix()))?.to_string())
+}
+
+/// The declaration entry of a type package of this name, from the `@types`
+/// directories above a file that named it.
+///
+/// The same walk `tsconfig_types` does for `types`, so a package named both
+/// ways is one file and one `FileId` rather than two trees of the same
+/// declarations disagreeing about what they declare.
+fn types_package(from: &Path, name: &str) -> Option<PathBuf> {
+    let mut dir = from.parent();
+    while let Some(at) = dir {
+        let pkg = at.join("node_modules").join("@types").join(name);
+        if pkg.is_dir()
+            && let Some(entry) = declaration_entry(&pkg)
+        {
+            return Some(entry);
+        }
+        dir = at.parent();
+    }
+    None
 }
 
 /// A type package's declaration entry: what its manifest says, or `index.d.ts`.
@@ -1240,6 +1287,31 @@ impl<'a> Loader<'a> {
             && (spec.starts_with("node:") || (NODE_BUILTINS.contains(&bare) && !spec.starts_with('.'))) {
             self.err(from, span, format!("`{spec}` is not one of the node modules this compiler implements"));
             return None;
+        }
+        // `/// <reference types="node" />` is `undici-types` asking for the
+        // surface this compiler already is, so it is answered by the table
+        // the same way `tsconfig.json`'s `types` is.
+        if usage == DependencyUse::Reference && own_types_package(spec) {
+            return None;
+        }
+        // Any other `types` reference names a type package, and a type
+        // package's entry is what its manifest says. Asking the declaration
+        // resolver instead answered `@types/node/ts5.6/index.d.ts`: the
+        // `typesVersions` ranges are `<=5.6` and `<=5.7`, neither of which
+        // this TypeScript is, and the resolver takes the first entry rather
+        // than the matching one. Nothing in the package points at that tree,
+        // so `@types/node` arrived twice under two entries and `Buffer.of`,
+        // `copyBytesFrom` and `allocUnsafeSlow` each read as declared twice.
+        //
+        // `tsconfig.json`'s `types` already goes through `declaration_entry`,
+        // so this is the same rule and the same file, which `by_path` then
+        // gives the same `FileId`. A package with no `@types` beside it falls
+        // through to the resolution it always had.
+        if usage == DependencyUse::Reference
+            && bare_specifier(spec)
+            && let Some(entry) = types_package(file, spec)
+        {
+            return self.add(&entry, Some((from, span))).map(Dep::File);
         }
         // `import type { Request } from "express"` wants `@types/express` and
         // nothing else. Resolving it the way a value import is resolved found
