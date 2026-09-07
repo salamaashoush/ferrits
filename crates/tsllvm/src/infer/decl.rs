@@ -5174,12 +5174,7 @@ impl<'a> Infer<'a> {
             TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation),
             TSType::TSTupleType(t) => {
                 let mut elems = crate::ty::TupleTy::default();
-                let last = t.element_types.len().saturating_sub(1);
-                // A rest last, over an array, whose element is what every
-                // fixed position before it holds. Set where that happens and
-                // read after the loop.
-                let mut open: Option<Ty> = None;
-                for (i, m) in t.element_types.iter().enumerate() {
+                for m in &t.element_types {
                     match m {
                         TSTupleElement::TSOptionalType(o) => {
                             let e = self.resolve(&o.type_annotation);
@@ -5195,21 +5190,17 @@ impl<'a> Infer<'a> {
                         // array has no length, and a tuple whose length is not
                         // known has no offsets to read its elements at.
                         //
-                        // Unless the rest is last, where there is nothing
-                        // after it to be at an offset. `[A, ...Array<A>]` is
-                        // how every schema library spells a non-empty array
-                        // and how Effect spells it eighteen times, and where
-                        // the fixed positions hold the array's own element
-                        // type the whole thing is that array exactly. The
-                        // non-emptiness is a refinement no array here carries,
-                        // so nothing else is lost. A rest of another element
-                        // type still has no representation and is still
-                        // refused.
+                        // A rest last is an open variadic tuple, and answering
+                        // the array it is at run time is what this may not do:
+                        // `[A, ...Array<A>]` accepts no `[]` and an `A[]`
+                        // does, so the widening takes a program `tsc` refuses.
+                        // Effect writes the form eighteen times and the length
+                        // is what has no representation here, `TupleTy` being
+                        // a required prefix and a fixed one.
                         TSTupleElement::TSRestType(r) => {
                             let e = self.resolve(&r.type_annotation);
                             match e.inner() {
                                 Ty::Tuple(items) => elems.extend(items),
-                                Ty::Array(elem) if i == last => open = Some((**elem).clone()),
                                 other => {
                                     let shown = self.a.show(other).to_string();
                                     self.err(
@@ -5231,20 +5222,6 @@ impl<'a> Infer<'a> {
                             None => self.err(t.span, "unsupported tuple element"),
                         },
                     }
-                }
-                if let Some(elem) = open {
-                    if elems.iter().all(|e| *e == elem) {
-                        return Ty::Array(Box::new(elem));
-                    }
-                    let shown = self.a.show(&Ty::Array(Box::new(elem))).to_string();
-                    self.err(
-                        t.span,
-                        format!(
-                            "a tuple spread needs a tuple; `{shown}` has no length, and \
-                             the positions before it do not all hold its element type, so \
-                             this is neither a tuple nor that array"
-                        ),
-                    );
                 }
                 Ty::Tuple(elems)
             }
