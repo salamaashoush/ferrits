@@ -1016,3 +1016,11 @@ index aliases, and unions alike. Numeric and canonical string positions select
 the corresponding elements with bounds diagnostics; `T[number]` still joins all
 elements. The separate AST literal shortcut has been removed. Regression coverage
 is in `t_tuple_indexed_positions.ts` and its position/bounds rejection cases.
+
+Homomorphic mapped types over array type parameters preserve their array
+representation and evaluate the body with a numeric key. Mapped fields,
+dictionaries, and arrays share value evaluation and optional modifiers. Removing
+optionality preserves null; index signatures also preserve explicitly allowed
+undefined. `t_mapped_arrays.ts` covers projection, nested values, numeric keys,
+and modifiers. Tuple maps still need explicit optional-position metadata, and
+readonly enforcement and general mapped key remapping remain incomplete.

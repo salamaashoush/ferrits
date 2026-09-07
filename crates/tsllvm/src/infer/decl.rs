@@ -2872,8 +2872,46 @@ impl<'a> Infer<'a> {
         self.compatible(a, b)
     }
 
-    /// `{ [K in keyof T]: body }`, as a layout with one field per key.
+    /// Resolve a mapped value in the current key scope, applying its modifier
+    /// consistently for fields, dictionary entries, and array elements.
+    fn mapped_value(&mut self, m: &'a TSMappedType<'a>, index_signature: bool) -> Ty {
+        let Some(body) = &m.type_annotation else {
+            self.err(m.span, "a mapped type needs a value type");
+            return Ty::Error;
+        };
+        let ty = self.resolve(body);
+        match m.optional {
+            Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => ty.opt(),
+            // Index signatures are never optional properties: `-?` must
+            // preserve undefined explicitly present in their value type.
+            Some(TSMappedTypeModifierOperator::Minus) if !index_signature => ty.without_undef(),
+            _ => ty,
+        }
+    }
+
+    /// `{ [K in keyof T]: body }` preserves an array when `T` is a type
+    /// parameter and there is no key remapping. Its numeric elements are
+    /// mapped, not its methods or length property.
+    fn mapped_array(&mut self, m: &'a TSMappedType<'a>) -> Option<Ty> {
+        if m.name_type.is_some() { return None; }
+        let TSType::TSTypeOperatorType(op) = &m.constraint else { return None };
+        if op.operator != TSTypeOperatorOperator::Keyof { return None; }
+        let TSType::TSTypeReference(reference) = &op.type_annotation else { return None };
+        if reference.type_arguments.is_some() { return None; }
+        let TSTypeName::IdentifierReference(id) = &reference.type_name else { return None };
+        let source = self.type_params.iter().rev().find_map(|scope| scope.get(id.name.as_str()))?;
+        if !matches!(source, Ty::Array(_)) { return None; }
+        let mut scope = HashMap::default();
+        scope.insert(m.key.name.as_str().to_string(), Ty::Num);
+        self.type_params.push(scope);
+        let element = self.mapped_value(m, false);
+        self.type_params.pop();
+        Some(Ty::Array(Box::new(element)))
+    }
+
+    /// Resolve a mapped type through the shared value evaluator.
     fn mapped_type(&mut self, m: &'a TSMappedType<'a>) -> Ty {
+        if let Some(array) = self.mapped_array(m) { return array; }
         let keys = self.resolve(&m.constraint);
         let names: Vec<String> = match &keys {
             Ty::StrLit(v) => vec![v.clone()],
@@ -2881,14 +2919,10 @@ impl<'a> Infer<'a> {
             // Mapping over `string` keeps a record a record: there is no field
             // list to write out, and the body is what every value becomes.
             Ty::Str => {
-                let Some(body) = &m.type_annotation else {
-                    self.err(m.span, "a mapped type needs a value type");
-                    return Ty::Error;
-                };
                 let mut scope = HashMap::default();
                 scope.insert(m.key.name.as_str().to_string(), Ty::Str);
                 self.type_params.push(scope);
-                let v = self.resolve(body);
+                let v = self.mapped_value(m, true);
                 self.type_params.pop();
                 return Ty::Dict(Box::new(v));
             }
@@ -2897,10 +2931,6 @@ impl<'a> Infer<'a> {
                 self.err(m.span, format!("a mapped type's keys have to be names, got `{}`", self.a.show(other)));
                 return Ty::Error;
             }
-        };
-        let Some(body) = &m.type_annotation else {
-            self.err(m.span, "a mapped type needs a value type");
-            return Ty::Error;
         };
         let param = m.key.name.as_str().to_string();
         let mut fields: Vec<Field> = Vec::new();
@@ -2937,17 +2967,8 @@ impl<'a> Infer<'a> {
                     }
                 },
             };
-            let mut ty = self.resolve(body);
+            let ty = self.mapped_value(m, false);
             self.type_params.pop();
-            // `?` adds optionality and `-?` takes it away; without either the
-            // field keeps whatever the body gave it.
-            match m.optional {
-                Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => {
-                    ty = ty.opt();
-                }
-                Some(TSMappedTypeModifierOperator::Minus) => ty = ty.inner().clone(),
-                None => {}
-            }
             fields.push(Field { name, ty, repr: Repr::Int });
         }
         Ty::Shape(self.intern_shape(fields))
