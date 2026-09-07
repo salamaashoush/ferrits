@@ -1672,17 +1672,8 @@ impl<'a> Loader<'a> {
         let wrapped = format!("{JSON_PREFIX}{text}\n;\nexport default json;\n");
         let source: &'a str = self.alloc.alloc_str(&wrapped);
 
-        let t = Instant::now();
-        let parsed = Parser::new(self.alloc, source, SourceType::ts().with_module(true)).parse();
-        self.timing.parse += t.elapsed();
-        let id = self.units.len() as FileId;
-        for d in &parsed.diagnostics {
-            let sp = d.labels.first().map_or(Span::default(), |l| {
-                Span::new(l.offset(), l.offset() + l.len())
-            });
-            self.errors.push(Error { file: id, span: sp, msg: d.message.to_string() });
-        }
-        let program: &'a Program<'a> = self.alloc.alloc(parsed.program);
+        let id = self.parse_unit(path, source, SourceType::ts().with_module(true), true);
+        let program = self.units[id as usize].program;
 
         // `{"__proto__": x}` is an own property to `JSON.parse` and the
         // prototype to an object literal, which is the one place the two
@@ -1698,38 +1689,6 @@ impl<'a> Loader<'a> {
             });
         }
 
-        let t = Instant::now();
-        let semantic = SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
-        self.timing.semantic += t.elapsed();
-
-        let t = Instant::now();
-        let base = self.node_base;
-        for (nid, node) in semantic.nodes().iter_enumerated() {
-            node.kind().set_node_id(NodeId::from_usize(base + nid.index()));
-        }
-        self.node_base += semantic.nodes().len();
-        self.timing.renumber += t.elapsed();
-
-        let sym_base = self.sym_base;
-        self.sym_base += semantic.scoping().symbols_len();
-
-        self.by_path.insert(path.clone(), id);
-        self.units.push(Unit {
-            declaration: false,
-            global_script: false,
-            json: true,
-            types: None,
-            path,
-            source,
-            program,
-            semantic,
-            node_base: base,
-            sym_base,
-            deps: Vec::new(),
-            value_deps: HashSet::default(),
-            body_deps: HashSet::default(),
-            worker_specs: HashMap::default(),
-        });
         Some(id)
     }
 
@@ -1771,6 +1730,14 @@ impl<'a> Loader<'a> {
         if !source_type.is_commonjs() {
             source_type = source_type.with_module(true);
         }
+        Some(self.parse_unit(path, source, source_type, false))
+    }
+
+    /// Source modules and generated JSON modules use one parser, semantic
+    /// registration and global identifier allocation path.
+    fn parse_unit(
+        &mut self, path: PathBuf, source: &'a str, source_type: SourceType, json: bool,
+    ) -> FileId {
         let t = Instant::now();
         let mut parsed = Parser::new(self.alloc, source, source_type).parse();
         name_default_exports(&mut parsed.program, self.alloc);
@@ -1784,7 +1751,17 @@ impl<'a> Loader<'a> {
                 self.errors.push(Error { file: id, span, msg: d.message.to_string() });
             }
         }
-        let program: &'a Program<'a> = self.alloc.alloc(parsed.program);
+        self.register_program(path, source, parsed.program, json)
+    }
+
+    /// Give a program its own lexical scope and disjoint node and symbol ids.
+    /// This is independent of how its AST was obtained.
+    fn register_program(
+        &mut self, path: PathBuf, source: &'a str, program: Program<'a>, json: bool,
+    ) -> FileId {
+        let id = self.units.len() as FileId;
+        let source_type = program.source_type;
+        let program: &'a Program<'a> = self.alloc.alloc(program);
         // The node table is what makes the renumbering below possible: without
         // it the builder still hands every node an id but keeps no way to
         // reach them all afterwards.
@@ -1807,23 +1784,12 @@ impl<'a> Loader<'a> {
         self.sym_base += semantic.scoping().symbols_len();
 
         let declaration = source_type.is_typescript_definition();
-        let global_script = declaration
-            && !program.body.iter().any(|s| {
-                matches!(
-                    s,
-                    Statement::ImportDeclaration(_)
-                        | Statement::ExportNamedDeclaration(_)
-                        | Statement::ExportFromDeclaration(_)
-                        | Statement::ExportAllDeclaration(_)
-                        | Statement::ExportDefaultDeclaration(_)
-                        | Statement::TSExportAssignment(_)
-                )
-            });
+        let global_script = declaration && !program.body.iter().any(is_external_module_indicator);
         self.by_path.insert(path.clone(), id);
         self.units.push(Unit {
             declaration,
             global_script,
-            json: false,
+            json,
             types: None,
             path,
             source,
@@ -1836,7 +1802,7 @@ impl<'a> Loader<'a> {
             body_deps: HashSet::default(),
             worker_specs: HashMap::default(),
         });
-        Some(id)
+        id
     }
 
     /// The project's own package manager, run once, because a dependency the
@@ -2258,6 +2224,16 @@ struct Specs<'a, 'e> {
     sem: &'a Semantic<'a>,
     file: FileId,
     errors: &'e mut Vec<Error>,
+}
+
+/// An import/export makes a declaration file a module rather than a global
+/// script. Use the AST's module-declaration family so exported declarations
+/// cannot be missed when their spelling differs from an export list.
+fn is_external_module_indicator(statement: &Statement<'_>) -> bool {
+    statement.as_module_declaration().is_some_and(|declaration| {
+        !matches!(declaration, ModuleDeclaration::TSNamespaceExportDeclaration(_))
+    }) || matches!(statement, Statement::TSImportEqualsDeclaration(declaration)
+        if matches!(declaration.module_reference, TSModuleReference::ExternalModuleReference(_)))
 }
 
 /// Whether an `import` reaches only for types: the declaration says so, or

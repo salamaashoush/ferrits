@@ -1,0 +1,1 @@
+interface GlobalRecord { label: string; }
