@@ -185,6 +185,16 @@ impl crate::api::Ret for RetCtx<'_, '_> {
 use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON, UNDEFINED_JSON};
 
 impl<'a> Infer<'a> {
+    /// The current native step layout used by generators, iterators and readers.
+    /// This is not the discriminated TypeScript `IteratorResult<T, TReturn>`:
+    /// native generators currently carry no distinct return-value type.
+    fn native_step_type(&mut self, value: &Ty) -> Ty {
+        Ty::Shape(self.intern_shape(vec![
+            Field { name: "value".into(), ty: value.clone().opt(), repr: Repr::F64 },
+            Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
+        ]))
+    }
+
     /// `JSON.stringify(value, replacer, space)`, checked at the call.
     ///
     /// The value's type is what decides whether this can be written at all, so
@@ -5120,11 +5130,7 @@ impl<'a> Infer<'a> {
                         "`read` with a view is the BYOB reader, which is not built yet",
                     );
                 }
-                let fields = vec![
-                    Field { name: "value".into(), ty: (**t).clone().opt(), repr: Repr::F64 },
-                    Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
-                ];
-                let step = Ty::Shape(self.intern_shape(fields));
+                let step = self.native_step_type(t);
                 return Ty::Promise(Box::new(step));
             }
 
@@ -5214,53 +5220,20 @@ impl<'a> Infer<'a> {
             if recv.inner() == &Ty::Library && prop == "registerCallback" {
                 return self.tc_ffi_callback(c, m.span);
             }
-            if let Ty::AsyncGen(t) = &recv {
+            if let Ty::AsyncGen(t) | Ty::Gen(t) | Ty::Iter(t) = &recv {
                 if prop == "next" {
-                    if !c.arguments.is_empty() {
+                    if !matches!(recv, Ty::Iter(_)) && !c.arguments.is_empty() {
                         self.err(m.span, "`next` with an argument is not supported: nothing here reads what a `yield` is sent");
                     }
-                    let fields = vec![
-                        Field { name: "value".into(), ty: (**t).clone().opt(), repr: Repr::F64 },
-                        Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
-                    ];
-                    let step = Ty::Shape(self.intern_shape(fields));
-                    return Ty::Promise(Box::new(step));
+                    let step = self.native_step_type(t);
+                    return if matches!(recv, Ty::AsyncGen(_)) {
+                        Ty::Promise(Box::new(step))
+                    } else {
+                        step
+                    };
                 }
-                self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
-                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                return Ty::Error;
-            }
-
-            if let Ty::Gen(t) = &recv {
-                if prop == "next" {
-                    if !c.arguments.is_empty() {
-                        self.err(m.span, "`next` with an argument is not supported: nothing here reads what a `yield` is sent");
-                    }
-                    let fields = vec![
-                        Field { name: "value".into(), ty: (**t).clone().opt(), repr: Repr::F64 },
-                        Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
-                    ];
-                    return Ty::Shape(self.intern_shape(fields));
-                }
-                self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
-                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                return Ty::Error;
-            }
-
-            if let Ty::Iter(t) = &recv {
-                if prop == "next" {
-                    // `{ done: boolean; value: T | undefined }`
-                    let fields = vec![
-                        Field { name: "value".into(), ty: (**t).clone().opt(), repr: Repr::F64 },
-                        Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
-                    ];
-                    return Ty::Shape(self.intern_shape(fields));
-                }
-                // Everything else an iterator has is a helper, and those are
-                // in the table, which the lookup below reaches. Refusing here
-                // is what made this surface unreachable: eleven declared
-                // members and nothing that could find one.
-                if crate::api::method(&recv, &prop).is_none() {
+                // Iterator helpers are resolved by the common method table below.
+                if !matches!(recv, Ty::Iter(_)) || crate::api::method(&recv, &prop).is_none() {
                     self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                     || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
                     return Ty::Error;
