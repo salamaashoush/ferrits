@@ -121,7 +121,8 @@ impl<'a> Infer<'a> {
                     ImportDeclarationSpecifier::ImportSpecifier(is) => {
                         let name = export_name(&is.imported);
                         let local = is.local.name.as_str().to_string();
-                        self.bind_import(dep, &name, &local, &is.local, is.span);
+                        self.bind_import(dep, &name, &local, &is.local, is.span,
+                            self.graph.unit(self.file).declaration || d.import_kind.is_type() || is.import_kind.is_type());
                     }
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(ds) => {
                         let local = ds.local.name.as_str().to_string();
@@ -135,7 +136,8 @@ impl<'a> Infer<'a> {
                                 }
                             }
                             Dep::File(_) => {
-                                self.bind_import(dep, "default", &local, &ds.local, ds.span)
+                                self.bind_import(dep, "default", &local, &ds.local, ds.span,
+                                    self.graph.unit(self.file).declaration || d.import_kind.is_type())
                             }
                             // The WebAssembly ESM integration gives a module
                             // no default export: what it has is its own
@@ -178,7 +180,7 @@ impl<'a> Infer<'a> {
                     && self.graph.unit(f).json
                 {
                     let local = id.name.as_str().to_string();
-                    self.bind_import(dep, "default", &local, id, id.span);
+                    self.bind_import(dep, "default", &local, id, id.span, false);
                     return;
                 }
                 if let Some(sym) = self.binding_sym(id) {
@@ -199,7 +201,7 @@ impl<'a> Infer<'a> {
                         continue;
                     };
                     let l = local.name.as_str().to_string();
-                    self.bind_import(dep, &name, &l, local, p.span);
+                    self.bind_import(dep, &name, &l, local, p.span, false);
                 }
             }
             other => self.err(other.span(), "this form cannot name a module"),
@@ -219,6 +221,7 @@ impl<'a> Infer<'a> {
         let mut e = self.exports[from as usize].get(name).cloned().unwrap_or_default();
         let Some(d) = self.graph.unit(from).types else { return e };
         let Some(t) = self.exports[d as usize].get(name) else { return e };
+        if !e.has_type() { e.type_origin = t.type_origin.clone(); }
         e.shape = e.shape.or(t.shape);
         e.alias = e.alias.or(t.alias);
         e.generic_alias = e.generic_alias.or_else(|| t.generic_alias.clone());
@@ -237,39 +240,23 @@ impl<'a> Infer<'a> {
         local: &str,
         binding: &BindingIdentifier<'a>,
         span: Span,
+        type_only: bool,
     ) {
         let from = match dep {
             Dep::Builtin(module) => {
-                // `node:tty`'s two classes are one type here, both being a
-                // descriptor that is a terminal; `src/api/tty.rs` says why.
-                // Scoped to that module, because `fs.ReadStream` is a
-                // different thing entirely.
-                let name = if module == "tty" && name == "ReadStream" {
-                    "WriteStream"
-                } else {
-                    name
+                let resolved = crate::api::module_export(module, name);
+                let (name, kind) = resolved.map_or((name, None), |(name, kind)| (name, Some(kind)));
+                let is_class = matches!(kind, Some(crate::api::ModuleExport::Class));
+                let nested = match kind {
+                    Some(crate::api::ModuleExport::Namespace(nested)) => Some(nested),
+                    _ => None,
                 };
-                // A class is neither a member that is called nor one that is
-                // read: `import { Console } from "node:console"` binds a
-                // constructor, and the table names it by its prototype
-                // surface rather than by an entry on the module.
-                //
-                // Both halves, because the surface is a question about the
-                // whole program and the export is a question about this
-                // module. Asking only the first accepted `import { Blob } from
-                // "node:fs"`, which node answers with a `SyntaxError`.
-                let is_class = crate::api::module_class(module, name)
-                    && (crate::api::has_surface(&format!("{name}.prototype"))
-                        || crate::api::constructor_only(name));
-                // A namespace inside the module, which `import { subtle } from
-                // "node:crypto"` binds: `crypto.subtle` is a surface and not a
-                // member, so neither of the two lookups below finds it.
-                let nested = crate::api::surface_name(&format!("{module}.{name}"));
-                if !is_class
-                    && nested.is_none()
-                    && crate::api::callable(module, name).is_none()
-                    && crate::api::property(module, name).is_none()
-                {
+                if kind.is_none() {
+                    if type_only && let Some(declaration) = self.graph.unit(self.file)
+                        .dep(&crate::loader::builtin_types_key(module)) {
+                        self.bind_import(declaration, name, local, binding, span, true);
+                        return;
+                    }
                     // Named the way the program wrote it, which is an import
                     // and not a property read, and pointing at the module that
                     // does have it where one does: `Terminal` is in
@@ -335,7 +322,8 @@ impl<'a> Infer<'a> {
             Dep::Napi(_, dts) => dts,
             Dep::File(f) => f,
         };
-        let e = self.export_of(from, name);
+        let mut e = self.export_of(from, name);
+        if type_only && e.type_ns.is_some() { e.var = None; }
         if e.is_empty() {
             let what = self.graph.unit(from).display();
             // A JSON module's whole surface is its default export, which is
@@ -386,33 +374,8 @@ impl<'a> Infer<'a> {
         if let Some(k) = &e.func {
             self.a.fn_scope[file].insert(local.to_string(), k.clone());
         }
-        if let Some(k) = &e.class {
-            self.a.class_scope[file].insert(local.to_string(), k.clone());
-        }
-        if let Some(i) = e.shape {
-            self.shape_by_name[file].insert(local.to_string(), i);
-        }
-        if let Some(t) = e.alias {
-            self.aliases[file].insert(local.to_string(), t);
-        }
-        if let Some(g) = e.generic_alias {
-            self.generic_aliases[file].insert(local.to_string(), g);
-        }
-        if let Some(d) = e.generic_shape {
-            self.generic_shapes[file].insert(local.to_string(), d);
-        }
-        if let Some(g) = e.generic_fn {
-            self.generic_fns[file].insert(local.to_string(), g);
-        }
-        if let Some(g) = e.generic_class {
-            self.generic_classes[file].insert(local.to_string(), g);
-        }
-        if let Some(n) = e.type_ns {
-            self.type_ns[file].insert(local.to_string(), n);
-        }
-        if let Some(k) = &e.enumeration {
-            self.a.enum_scope[file].insert(local.to_string(), k.clone());
-        }
+        self.bind_export_type(file, local, &e);
+        if let Some(g) = e.generic_fn { self.generic_fns[file].insert(local.to_string(), g); }
         if let Some(m) = e.module
             && let Some(sym) = self.binding_sym(binding)
         {
@@ -423,6 +386,47 @@ impl<'a> Infer<'a> {
         {
             self.a.alias.insert(sym, v);
         }
+    }
+
+    /// Install a type view of an export for imports and qualified references.
+    /// Value bindings are handled separately by the ordinary import path.
+    fn bind_export_type(&mut self, file: usize, local: &str, e: &Export<'a>) -> bool {
+        if let Some(origin) = &e.type_origin {
+            self.imported_type_origins[file].insert(local.to_string(), origin.clone());
+        }
+        let mut found = false;
+        if let Some(k) = &e.class {
+            self.a.class_scope[file].insert(local.to_string(), k.clone());
+            found = true;
+        }
+        if let Some(k) = &e.shape {
+            self.shape_by_name[file].insert(local.to_string(), *k);
+            found = true;
+        }
+        if let Some(k) = &e.alias {
+            self.aliases[file].insert(local.to_string(), *k);
+            found = true;
+        }
+        if let Some(k) = &e.generic_alias {
+            self.generic_aliases[file].insert(local.to_string(), k.clone());
+            found = true;
+        }
+        if let Some(k) = &e.generic_shape {
+            self.generic_shapes[file].insert(local.to_string(), *k);
+            found = true;
+        }
+        if let Some(k) = &e.generic_class {
+            self.generic_classes[file].insert(local.to_string(), k.clone());
+            found = true;
+        }
+        if let Some(k) = &e.type_ns {
+            self.type_ns[file].insert(local.to_string(), k.clone());
+        }
+        if let Some(k) = &e.enumeration {
+            self.a.enum_scope[file].insert(local.to_string(), k.clone());
+            found = true;
+        }
+        found
     }
 
     /// The half of `collect_exports` a file can answer before any import is
@@ -443,26 +447,49 @@ impl<'a> Infer<'a> {
     /// afterwards over the same statements and reports what is still absent.
     /// A re-export is left to it entirely, that one needing another file.
     pub(super) fn declare_exports(&mut self, body: &'a [Statement<'a>]) {
-        for stmt in body {
-            let pairs: Vec<(String, String)> = match stmt {
-                Statement::ExportDeclaration(d) => declared_names(&d.declaration)
-                    .into_iter()
-                    .map(|n| (n.clone(), n))
-                    .collect(),
-                Statement::ExportNamedDeclaration(d) => d
-                    .specifiers
-                    .iter()
-                    .map(|sp| (export_name(&sp.local), export_name(&sp.exported)))
-                    .collect(),
-                _ => continue,
-            };
-            for (local, exported) in pairs {
-                let e = self.local_export(&local);
-                if !e.is_empty() {
-                    self.exports[self.file as usize].insert(exported, e);
-                }
+        for (local, exported, _) in self.declared_export_names(body) {
+            let e = self.local_export(&local);
+            if !e.is_empty() {
+                self.exports[self.file as usize].insert(exported, e);
             }
         }
+    }
+
+    /// Export names shared by the declaration prepass and settled binding pass.
+    /// An export assignment exposes its target and that target's namespace
+    /// members, rather than unrelated declarations beside the target.
+    fn declared_export_names(&mut self, body: &'a [Statement<'a>]) -> Vec<(String, String, Span)> {
+        let mut out = Vec::new();
+        for stmt in body {
+            match stmt {
+                Statement::ExportDeclaration(d) => {
+                    out.extend(declared_names(&d.declaration).into_iter().map(|n| (n.clone(), n, d.span)));
+                }
+                Statement::ExportNamedDeclaration(d) => {
+                    out.extend(d.specifiers.iter().map(|sp| (export_name(&sp.local), export_name(&sp.exported), sp.span)));
+                }
+                Statement::TSExportAssignment(d) if self.graph.unit(self.file).declaration => {
+                    let Expression::Identifier(target) = d.expression.without_parentheses() else {
+                        self.err(d.span, "a declaration export assignment needs a named target");
+                        continue;
+                    };
+                    let target = target.name.as_str();
+                    out.push((target.to_string(), "default".to_string(), d.span));
+                    let prefix = format!("{target}.");
+                    let declarations = Self::scoped_declarations(body);
+                    let names = declarations.types.into_iter().map(|(name, _)| name)
+                        .chain(declarations.classes.into_iter().map(|(_, name)| name))
+                        .chain(declarations.namespaces);
+                    for name in names {
+                        if let Some(exported) = name.strip_prefix(&prefix).filter(|name| !name.contains('.')) {
+                            out.push((name.clone(), exported.to_string(), d.span));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Records what this file exports, for the files that import it. Runs
@@ -470,22 +497,12 @@ impl<'a> Infer<'a> {
     /// re-exports from, which dependency-first order guarantees.
     pub(super) fn collect_exports(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
+        for (local, exported, span) in self.declared_export_names(body) {
+            let e = self.local_export(&local);
+            self.record_export(&exported, e, span, None);
+        }
         for stmt in body {
             match stmt {
-                Statement::ExportDeclaration(d) => {
-                    for name in declared_names(&d.declaration) {
-                        let e = self.local_export(&name);
-                        self.record_export(&name, e, d.span, None);
-                    }
-                }
-                Statement::ExportNamedDeclaration(d) => {
-                    for sp in &d.specifiers {
-                        let local = export_name(&sp.local);
-                        let exported = export_name(&sp.exported);
-                        let e = self.local_export(&local);
-                        self.record_export(&exported, e, sp.span, None);
-                    }
-                }
                 // `export { a } from "./m"` never binds `a` here.
                 Statement::ExportFromDeclaration(d) => {
                     let from = match self.dep_of(d.source.value.as_str()) {
@@ -587,6 +604,7 @@ impl<'a> Infer<'a> {
     fn local_export(&mut self, name: &str) -> Export<'a> {
         let file = self.file as usize;
         let mut e = Export {
+            type_origin: None,
             func: self.a.fn_scope[file].get(name).cloned(),
             class: self.a.class_scope[file].get(name).cloned(),
             shape: self.shape_by_name[file].get(name).copied(),
@@ -600,6 +618,10 @@ impl<'a> Infer<'a> {
             var: None,
             module: None,
         };
+        if e.has_type() {
+            e.type_origin = Some(self.imported_type_origins[file].get(name).cloned()
+                .unwrap_or_else(|| (self.file, name.to_string())));
+        }
         if let Some(sym) = self.top_binding(name).or_else(|| self.import_binding(name)) {
             // Through whatever re-exported it, so a barrel's export names the
             // binding that has a global rather than the one in the middle.
@@ -4259,11 +4281,18 @@ impl<'a> Infer<'a> {
     /// came from, because `import("m").N` is the same question asked from a
     /// syntax that is not a `TSTypeReference` at all.
     fn type_ref(
-        &mut self,
-        span: Span,
-        targs: Option<&'a TSTypeParameterInstantiation<'a>>,
-        name: &str,
-        home: FileId,
+        &mut self, span: Span, targs: Option<&'a TSTypeParameterInstantiation<'a>>,
+        name: &str, home: FileId,
+    ) -> Ty { self.type_ref_with_params(span, targs, name, home, true) }
+
+    fn declared_type_ref(
+        &mut self, span: Span, targs: Option<&'a TSTypeParameterInstantiation<'a>>,
+        name: &str, home: FileId,
+    ) -> Ty { self.type_ref_with_params(span, targs, name, home, false) }
+
+    fn type_ref_with_params(
+        &mut self, span: Span, targs: Option<&'a TSTypeParameterInstantiation<'a>>,
+        name: &str, home: FileId, parameters: bool,
     ) -> Ty {
         self.reached(home, name, span);
         let n = name.to_string();
@@ -4303,8 +4332,12 @@ impl<'a> Infer<'a> {
             // A parameter in scope stands for whatever the instantiation
             // bound it to, and it shadows a type of the same name, which
             // is what `T` means inside the declaration that named it.
-            if let Some(t) = self.type_params.iter().rev().find_map(|s| s.get(&n)) {
+            if parameters && let Some(t) = self.type_params.iter().rev().find_map(|s| s.get(&n)) {
                 return t.clone();
+            }
+            if let Some((origin, name)) = self.imported_type_origins[home as usize].get(&n).cloned()
+                && (origin != home || name != n) {
+                return self.declared_type_ref(span, targs, &name, origin);
             }
             let file = home as usize;
             if self.generic_aliases[file].contains_key(&n)
@@ -4881,40 +4914,9 @@ impl<'a> Infer<'a> {
             // makes the answer the declaring file's own, type arguments and
             // all, and it is what an `index.ts` barrel means anywhere else
             // too.
-            if let Some(e) = self.exports[home as usize].get(&n).cloned() {
-                let file = home as usize;
-                let mut found = false;
-                if let Some(k) = &e.class {
-                    self.a.class_scope[file].insert(n.clone(), k.clone());
-                    found = true;
-                }
-                if let Some(i) = e.shape {
-                    self.shape_by_name[file].insert(n.clone(), i);
-                    found = true;
-                }
-                if let Some(t) = e.alias {
-                    self.aliases[file].insert(n.clone(), t);
-                    found = true;
-                }
-                if let Some(g) = e.generic_alias {
-                    self.generic_aliases[file].insert(n.clone(), g);
-                    found = true;
-                }
-                if let Some(d) = e.generic_shape {
-                    self.generic_shapes[file].insert(n.clone(), d);
-                    found = true;
-                }
-                if let Some(g) = e.generic_class {
-                    self.generic_classes[file].insert(n.clone(), g);
-                    found = true;
-                }
-                if let Some(k) = &e.enumeration {
-                    self.a.enum_scope[file].insert(n.clone(), k.clone());
-                    found = true;
-                }
-                if found {
-                    return self.type_ref(span, targs, &n, home);
-                }
+            if let Some(e) = self.exports[home as usize].get(&n).cloned()
+                && self.bind_export_type(home as usize, &n, &e) {
+                return self.type_ref(span, targs, &n, home);
             }
             self.err(span, format!("unknown type `{n}`"));
             Ty::Error
@@ -4940,6 +4942,37 @@ impl<'a> Infer<'a> {
         result
     }
 
+    /// Qualified module types must cross the same export boundary as named
+    /// imports before the ordinary type resolver reads the declaration.
+    fn module_type_ref(
+        &mut self, span: Span, targs: Option<&'a TSTypeParameterInstantiation<'a>>,
+        name: &str, home: FileId,
+    ) -> Ty {
+        let (head, rest) = name.split_once('.').map_or((name, None), |(head, rest)| (head, Some(rest)));
+        let e = self.export_of(home, head);
+        if e.is_empty() {
+            self.err(span, format!("`{head}` is not exported by {}", self.graph.unit(home).display()));
+            return Ty::Error;
+        }
+        if let Some(rest) = rest {
+            if let Some((home, prefix)) = e.type_ns {
+                return self.declared_type_ref(span, targs, &format!("{prefix}{rest}"), home);
+            }
+            if let Some(Dep::File(home)) = e.module {
+                return self.module_type_ref(span, targs, rest, home);
+            }
+        } else {
+            if let Some((origin, name)) = e.type_origin {
+                return self.declared_type_ref(span, targs, &name, origin);
+            }
+            if self.bind_export_type(home as usize, head, &e) {
+                return self.declared_type_ref(span, targs, head, home);
+            }
+        }
+        self.err(span, format!("`{name}` is not an exported type"));
+        Ty::Error
+    }
+
     fn named_ty_in_scope(
         &mut self, span: Span, tn: &'a TSTypeName<'a>,
         targs: Option<&'a TSTypeParameterInstantiation<'a>>,
@@ -4947,11 +4980,16 @@ impl<'a> Infer<'a> {
         match tn {
             TSTypeName::IdentifierReference(id) => {
                 let name = id.name.as_str();
-                let parameter = self.type_params.iter().rev().any(|scope| scope.contains_key(name));
+                // Caller parameters must not capture a declaration's own
+                // type name merely because they share a spelling.
+                let parameters = id.reference_id.get()
+                    .and_then(|reference| self.sem().scoping().get_reference(reference).symbol_id())
+                    .is_none_or(|symbol| self.sem().scoping().symbol_flags(symbol).is_type_parameter());
+                let parameter = parameters && self.type_params.iter().rev().any(|scope| scope.contains_key(name));
                 let n = if parameter { name.to_string() }
                     else { self.lexical_type_name(name).unwrap_or_else(|| name.to_string()) };
                 let here = self.file;
-                self.type_ref(span, targs, &n, here)
+                self.type_ref_with_params(span, targs, &n, here, parameters)
             }
             // `net.Socket`, which is how every node program annotates a
             // builtin: the left half names a module the program imported
@@ -4995,12 +5033,7 @@ impl<'a> Infer<'a> {
                         && let Some((_, rest)) = flat.split_once('.')
                     {
                         let rest = rest.to_string();
-                        return self.type_ref(
-                            span,
-                            targs,
-                            &rest,
-                            f,
-                        );
+                        return self.module_type_ref(span, targs, &rest, f);
                     }
                     self.err(span, "a qualified type name is one namespace deep here");
                     return Ty::Error;
@@ -5060,7 +5093,7 @@ impl<'a> Infer<'a> {
                     );
                     return Ty::Error;
                 };
-                self.type_ref(span, targs, q.right.name.as_str(), f)
+                self.module_type_ref(span, targs, q.right.name.as_str(), f)
             }
             _ => {
                 self.err(span, "a qualified type name is one namespace deep here");

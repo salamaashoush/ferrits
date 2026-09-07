@@ -33,6 +33,9 @@ use crate::infer::Error;
 
 pub type FileId = u32;
 
+/// A declaration-only dependency supplementing an implemented builtin.
+pub(crate) fn builtin_types_key(module: &str) -> String { format!("\0builtin-types:{module}") }
+
 /// What one import specifier names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dep {
@@ -997,8 +1000,19 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         let t = Instant::now();
         let scan = {
             let u = &l.units[id as usize];
-            specifiers(u.program, &u.semantic, id, u.global_script, &mut l.errors)
+            specifiers(u.program, &u.semantic, id, u.global_script, u.declaration, &mut l.errors)
         };
+        for (spec, name) in &scan.type_imports {
+            let Some(module) = builtin(spec) else { continue };
+            if crate::api::module_export(module, name).is_some() { continue; }
+            let key = builtin_types_key(module);
+            if l.units[id as usize].dep(&key).is_some() { continue; }
+            let canonical = format!("node:{module}");
+            let declaration = if l.ambient.contains_key(&canonical) { canonical } else { spec.clone() };
+            if let Some(view) = l.ambient_unit(&declaration) {
+                l.units[id as usize].deps.push((key, Dep::File(view)));
+            }
+        }
         let specs = scan.specs;
         l.units[id as usize].value_deps = scan.values;
         l.units[id as usize].body_deps = scan.body;
@@ -1891,9 +1905,10 @@ impl<'a> Loader<'a> {
             oxc_allocator::Vec::new_in(&ast), oxc_allocator::Vec::new_in(&ast), &ast,
         );
         if let Some(body) = &declaration.body {
+            let assigned = body.body.iter().any(|s| matches!(s, Statement::TSExportAssignment(_)));
             for statement in &body.body {
                 let statement = statement.clone_in(self.alloc);
-                let statement = if statement.is_declaration() {
+                let statement = if !assigned && statement.is_declaration() {
                     Statement::new_export_declaration(statement.span(), statement.into_declaration(), &ast)
                 } else { statement };
                 program.body.push(statement);
@@ -2237,6 +2252,7 @@ fn globals_used(sem: &Semantic<'_>) -> Vec<&'static str> {
 /// reaches for a value, which of them it reads while its own body runs, and
 /// which a `new Worker(...)` named.
 struct Scan {
+    type_imports: Vec<(String, String)>,
     specs: Vec<(String, Span)>,
     values: HashSet<String>,
     body: HashSet<String>,
@@ -2250,10 +2266,13 @@ fn specifiers<'a>(
     sem: &'a Semantic<'a>,
     file: FileId,
     ambient_declarations: bool,
+    declaration: bool,
     errors: &mut Vec<Error>,
 ) -> Scan {
     let mut v = Specs {
         out: Vec::new(),
+        type_imports: Vec::new(),
+        declaration,
         values: HashSet::default(),
         eager: HashSet::default(),
         bound: Vec::new(),
@@ -2281,10 +2300,12 @@ fn specifiers<'a>(
     // something that is not true, and a cycle through one is not a cycle.
     let keys: HashSet<String> = v.workers.values().cloned().collect();
     body.retain(|s| !keys.contains(s));
-    Scan { specs: v.out, values: v.values, body, workers: v.workers, members: v.members }
+    Scan { type_imports: v.type_imports, specs: v.out, values: v.values, body, workers: v.workers, members: v.members }
 }
 
 struct Specs<'a, 'e> {
+    type_imports: Vec<(String, String)>,
+    declaration: bool,
     ambient_declarations: bool,
     out: Vec<(String, Span)>,
     /// The specifiers this file reaches for a *value*, which is what decides
@@ -2401,6 +2422,15 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         let spec = it.source.value.to_string();
+        if let Some(specifiers) = &it.specifiers {
+            for specifier in specifiers {
+                if let ImportDeclarationSpecifier::ImportSpecifier(named) = specifier
+                    && (self.declaration || it.import_kind.is_type() || named.import_kind.is_type()) {
+                    self.type_imports.push((spec.clone(), named.imported.name().to_string()));
+                }
+            }
+        }
+
         if !import_is_type_only(it) {
             self.values.insert(spec.clone());
             match &it.specifiers {

@@ -1884,6 +1884,8 @@ enum InterfaceHeaderState {
 /// may share a name with a function.
 #[derive(Clone, Default)]
 pub struct Export<'a> {
+    /// Canonical declaration identity, retained across renamed type exports.
+    type_origin: Option<(FileId, String)>,
     func: Option<String>,
     class: Option<String>,
     shape: Option<u32>,
@@ -1905,6 +1907,12 @@ pub struct Export<'a> {
 }
 
 impl Export<'_> {
+    fn has_type(&self) -> bool {
+        self.class.is_some() || self.shape.is_some() || self.alias.is_some()
+            || self.generic_alias.is_some() || self.generic_shape.is_some()
+            || self.generic_class.is_some() || self.enumeration.is_some()
+    }
+
     fn is_empty(&self) -> bool {
         self.func.is_none()
             && self.class.is_none()
@@ -2296,6 +2304,7 @@ pub struct Infer<'a> {
     /// signature and never the shape reserved for it.
     call_ifaces: Vec<HashMap<String, crate::ty::FnTy>>,
     exports: Vec<HashMap<String, Export<'a>>>,
+    imported_type_origins: Vec<HashMap<String, (FileId, String)>>,
     /// Every global key handed out, so a second `Point` gets a second key
     /// rather than overwriting the first.
     taken: HashSet<String>,
@@ -2604,6 +2613,7 @@ fn analyze_once<'a>(
         shape_by_name: vec![HashMap::default(); n],
         call_ifaces: vec![HashMap::default(); n],
         exports: vec![HashMap::default(); n],
+        imported_type_origins: vec![HashMap::default(); n],
         taken: HashSet::default(),
         shape_intern: HashMap::default(),
         lambda_n: 0,

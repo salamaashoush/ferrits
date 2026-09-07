@@ -1072,6 +1072,29 @@ pub fn module_class(module: &str, name: &str) -> bool {
         .any(|(m, cs)| *m == module && cs.contains(&name))
 }
 
+/// The implemented binding behind a named builtin export.
+#[derive(Clone, Copy)]
+pub enum ModuleExport {
+    Class,
+    Namespace(&'static str),
+    Member,
+}
+
+/// Resolve named builtin exports once for import binding and dependency discovery.
+/// TTY's two stream classes intentionally use the same implemented surface.
+pub fn module_export<'a>(module: &str, name: &'a str) -> Option<(&'a str, ModuleExport)> {
+    let name = if module == "tty" && name == "ReadStream" { "WriteStream" } else { name };
+    let kind = if let Some(nested) = surface_name(&format!("{module}.{name}")) {
+        ModuleExport::Namespace(nested)
+    } else if module_class(module, name)
+        && (has_surface(&format!("{name}.prototype")) || constructor_only(name)) {
+        ModuleExport::Class
+    } else if callable(module, name).is_some() || property(module, name).is_some() {
+        ModuleExport::Member
+    } else { return None };
+    Some((name, kind))
+}
+
 /// The classes whose whole surface is the constructor.
 ///
 /// `new X(...)` is an arm in `tc_new` and in `new_expr` rather than a member,
