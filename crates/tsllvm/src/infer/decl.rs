@@ -5230,10 +5230,7 @@ impl<'a> Infer<'a> {
                     return Ty::Fn(Box::new(info.constructor_type()));
                 }
                 if let Some(sig) = self.fn_sig(&name) {
-                    return Ty::Fn(Box::new(crate::ty::FnTy::new(
-                        sig.params.clone(),
-                        sig.ret.clone(),
-                    )));
+                    return Ty::Fn(Box::new(sig.as_value()));
                 }
                 self.err(q.span, format!("`typeof {name}` names nothing this file declares"));
                 Ty::Error

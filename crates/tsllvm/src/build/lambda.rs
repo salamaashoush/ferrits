@@ -1178,13 +1178,20 @@ impl<'a> Builder<'a> {
             let (rv, ty, repr) = self.adapt_one(raw, from, want, repr);
             return self.materialise(rv, ty, repr);
         }
+        let has = self.into_temp(RValue::Binary(BinOp::Gt,
+            Operand::Copy(Place::Local(input.count)), Operand::Const(Const::Int(index as i64))),
+            Ty::Bool, Repr::Int);
+        self.guarded_argument(raw, want, repr, has, required)
+    }
+
+    pub(in crate::build) fn guarded_argument(
+        &mut self, raw: Option<(RValue, Ty, Repr)>, want: &Ty, repr: Repr,
+        has: Operand, required: bool,
+    ) -> Operand {
         let out = self.temp(want.clone(), repr);
         let missing = self.fresh();
         let present = self.fresh();
         let join = self.fresh();
-        let has = self.into_temp(RValue::Binary(BinOp::Gt,
-            Operand::Copy(Place::Local(input.count)), Operand::Const(Const::Int(index as i64))),
-            Ty::Bool, Repr::Int);
         self.terminate(Term::If { cond: has, then: present, else_: missing });
         self.start(missing);
         if required {

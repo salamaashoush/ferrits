@@ -1055,3 +1055,17 @@ rest calls, writes, and repeated allocation. Both also pass strict tsc and nativ
 ASAN/reference-count checks. Remaining work includes actual counts for tuple
 call spreads, sparse tuple holes, length assignment/truncation, and open variadic
 tuples. An empty optional tuple spread still passes its capacity into a call.
+
+Argument packing returns `PackedArguments { values, count }`. Named functions,
+closures, constructor values, class constructors, and method call/apply adapters
+consume that result, replacing the AST argument-count scan and separate named
+call padding. Tuple spreads use stored length; array rests append only present
+tuple elements. Slot reads share `guarded_argument` with function adapters, so
+omitted values are not converted. `typeof` function queries use `FnSig::as_value`
+to retain defaults' minimum arity and rest status.
+
+`tuple_argument_counts.ts` covers full/empty spreads, single evaluation, defaults
+on named/closure/method/constructor calls, array-rest interleaving, and method
+call/apply. Optional spreads followed by later values still need a dynamic write
+position for fixed or tuple-rest slots. Explicit undefined for defaulted parameters
+and partial apply lists remain blocked by default-parameter type/ABI limitations.
