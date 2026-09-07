@@ -1,0 +1,12 @@
+type Common = ("left" | "shared") & ("right" | "shared");
+type Numbers = (1 | 2 | 3) & (2 | 3 | 4);
+type More = Numbers & (3 | 5);
+const text: Common = "shared";
+const count: Numbers = 2;
+const more: More = 3;
+const yes: boolean & true = true;
+const no: false & boolean = false;
+const wide: string & ("a" | "b") = "b";
+const big: bigint & bigint = 17n;
+console.log(text, count, more, yes, no, wide, big);
+export {};

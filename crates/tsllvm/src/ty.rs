@@ -1381,6 +1381,50 @@ impl Repr {
 }
 
 impl Ty {
+    /// Exact intersections for primitive types and their finite literal sets.
+    /// Object intersections require declaration/layout metadata instead.
+    pub fn intersect_primitive(&self, other: &Self) -> Option<Self> {
+        fn base(ty: &Ty) -> Option<u8> {
+            Some(match ty {
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 0,
+                Ty::Num | Ty::NumSet(_) => 1,
+                Ty::Bool | Ty::BoolLit(_) => 2,
+                Ty::BigInt => 3,
+                Ty::Symbol => 4,
+                _ => return None,
+            })
+        }
+        fn overlap<T: Eq + std::hash::Hash + Ord + Clone>(left: &[T], right: &[T]) -> Vec<T> {
+            let right: rustc_hash::FxHashSet<&T> = right.iter().collect();
+            let mut values: Vec<T> = left.iter().filter(|value| right.contains(*value)).cloned().collect();
+            values.sort_unstable();
+            values.dedup();
+            values
+        }
+        if matches!(self, Self::Never) || matches!(other, Self::Never) { return Some(Self::Never); }
+        if base(self)? != base(other)? { return Some(Self::Never); }
+        Some(match (self, other) {
+            (Self::Str, ty) | (ty, Self::Str)
+                | (Self::Num, ty) | (ty, Self::Num)
+                | (Self::Bool, ty) | (ty, Self::Bool) => ty.clone(),
+            (Self::NumSet(left), Self::NumSet(right)) => {
+                let values = overlap(left, right);
+                if values.is_empty() { Self::Never } else { Self::NumSet(values) }
+            }
+            (left, right) if left.string_literals().is_some() => {
+                let mut values = overlap(left.string_literals()?, right.string_literals()?);
+                match values.len() {
+                    0 => Self::Never,
+                    1 => Self::StrLit(values.pop().expect("one literal")),
+                    _ => Self::StrSet(values),
+                }
+            }
+            _ if self == other => self.clone(),
+            // Distinct boolean literals have no common value.
+            _ => Self::Never,
+        })
+    }
+
     pub fn tuple(elements: Vec<Ty>) -> Ty { Ty::Tuple(TupleTy::required(elements)) }
 
     /// The finite string values a type names. `never` names no values.

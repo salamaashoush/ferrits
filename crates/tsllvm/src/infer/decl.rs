@@ -5630,27 +5630,10 @@ impl<'a> Infer<'a> {
                 let parts: Vec<Ty> = kept.iter().map(|k| all[*k].clone()).collect();
                 let written: Vec<&'a TSType<'a>> =
                     kept.iter().map(|k| &i.types[*k]).collect();
-                // `string & K`, which is how a mapped type narrows a key to
-                // the half of it that can be spelled: `keyof T` is
-                // `string | number | symbol` to `tsc`, and `Capitalize` takes
-                // a string. Every part here is already a string, so the
-                // intersection is the most precise of them and there is no
-                // layout in it.
-                if parts.iter().all(|p| {
-                    matches!(p.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
-                }) {
-                    let narrowest = parts
-                        .iter()
-                        .filter(|p| !matches!(p.inner(), Ty::Str))
-                        .min_by_key(|p| match p.inner() {
-                            Ty::StrLit(_) => 1,
-                            Ty::StrSet(s) => s.len(),
-                            _ => usize::MAX,
-                        });
-                    return match narrowest {
-                        Some(p) => p.inner().clone(),
-                        None => Ty::Str,
-                    };
+                if let Some(intersection) = parts.iter().skip(1)
+                    .try_fold(parts[0].clone(), |left, right| left.intersect_primitive(right))
+                {
+                    return intersection;
                 }
                 // One part that is not a layout, beside layouts that hold no
                 // fields, is that part. `ContextVariableMap & Record<string,
