@@ -39,6 +39,11 @@ pub struct WitnessTable {
     pub entries: Vec<Option<String>>,
 }
 
+impl WitnessTable {
+    /// Release and canonical identity operations precede member entries.
+    pub const HEADER_SLOTS: u32 = 2;
+}
+
 /// A function body. Methods, lambdas and the module's top level are all one of
 /// these; nothing about the CFG cares which it came from.
 #[derive(Debug)]
@@ -576,7 +581,7 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
         | RValue::Len(o) | RValue::NewCell(o) | RValue::Box(o, _) | RValue::Unbox(o, _)
         | RValue::ToBits(o) | RValue::FromBits(o, _) | RValue::UnionIndex(o)
         | RValue::SumTag(o) | RValue::DescWord(o) | RValue::DescId(o)
-        | RValue::IfaceData(o) => operand_names(o, out),
+        | RValue::IfaceIdentity(o) => operand_names(o, out),
         // The pool is emitted rather than called, so nothing here names a
         // body: the thunks are the emitter's own and reach the closure
         // through a slot rather than through a symbol this pass can see.
@@ -1234,10 +1239,10 @@ pub enum RValue {
     /// pointer. The table is a module constant naming that value's type's
     /// methods bound to it, and the release for what it carries.
     IfaceNew { value: Operand, vtable: String },
-    /// The value a witness carries, which is the value that crossed into it.
-    /// Reading it is what makes `sink === process.stdout` the comparison it
+    /// The receiver's canonical identity, including closure adapters or
+    /// nested views. Reading it is what makes `sink === process.stdout` the comparison it
     /// looks like, TypeScript's coercion being nothing at run time.
-    IfaceData(Operand),
+    IfaceIdentity(Operand),
     /// One entry of a witness's table, as a value rather than as a call.
     ///
     /// An optional member is a null in the slot, so `s.flush?.()` is this read
@@ -1728,7 +1733,7 @@ impl std::fmt::Display for RValue {
             RValue::DescId(value) => write!(f, "descid {value}"),
             RValue::SumTag(o) => write!(f, "sumtag {o}"),
             RValue::IfaceNew { value, vtable } => write!(f, "witness {value} : {vtable}"),
-            RValue::IfaceData(o) => write!(f, "witnessed {o}"),
+            RValue::IfaceIdentity(o) => write!(f, "witnessed {o}"),
             RValue::IfaceSlot { witness, slot } => write!(f, "witness {witness}.{slot}"),
             RValue::SumGet { value, ty, .. } => write!(f, "sumget {value} as {ty}"),
             RValue::SumRetag { value, .. } => write!(f, "retag {value}"),

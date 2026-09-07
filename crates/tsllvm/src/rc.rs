@@ -301,7 +301,7 @@ fn produces_owned(rv: &RValue) -> bool {
         // The value is still the witness's; reading it back takes nothing, and
         // neither does reading a table entry: the table is a module constant
         // and the entry a bare function pointer nothing holds a reference to.
-        | RValue::IfaceData(_) | RValue::IfaceSlot { .. }
+        | RValue::IfaceIdentity(_) | RValue::IfaceSlot { .. }
         | RValue::Unbox(..) | RValue::ToBits(_) => false,
     }
 }
@@ -465,7 +465,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
         | RValue::IfaceNew { value: o, .. }
-        | RValue::IfaceData(o)
+        | RValue::IfaceIdentity(o)
         | RValue::IfaceSlot { witness: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o, _)

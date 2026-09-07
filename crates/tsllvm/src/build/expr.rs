@@ -1201,6 +1201,15 @@ impl<'a> Builder<'a> {
         (RValue::IfaceNew { value, vtable }, want.clone(), wr)
     }
 
+    fn reference_identity(&mut self, value: Operand, ty: &Ty) -> Operand {
+        let rv = match ty.inner() {
+            Ty::Iface(_) => RValue::IfaceIdentity(value),
+            Ty::Fn(_) => self.rt_call("ts_closure_identity", vec![value], Ty::Undef, Repr::F64),
+            _ => return value,
+        };
+        self.into_temp(rv, Ty::Undef, Repr::F64)
+    }
+
     /// `x === y` where one side is a tagged cell and the other is a value of
     /// one of its members.
     ///
@@ -2171,16 +2180,6 @@ impl<'a> Builder<'a> {
         let (rrv, rt, rr) = self.expr(&b.right)?;
         let r = self.materialise(rrv, rt.clone(), rr);
 
-        if matches!(op, BinOp::Eq | BinOp::Ne)
-            && matches!(lt.inner(), Ty::Fn(_)) && matches!(rt.inner(), Ty::Fn(_))
-        {
-            let left = self.rt_call("ts_closure_identity", vec![l], Ty::Undef, Repr::F64);
-            let left = self.into_temp(left, Ty::Undef, Repr::F64);
-            let right = self.rt_call("ts_closure_identity", vec![r], Ty::Undef, Repr::F64);
-            let right = self.into_temp(right, Ty::Undef, Repr::F64);
-            return Ok((RValue::Binary(op, left, right), Ty::Bool, Repr::Int));
-        }
-
         // Strings order by content. Comparing the pointers would order them by
         // where they happen to sit in memory.
         if lt.inner() == &Ty::Str && rt.inner() == &Ty::Str {
@@ -2205,27 +2204,15 @@ impl<'a> Builder<'a> {
             }
         }
 
-        // A witness compared with anything. TypeScript's coercion into a
-        // structural type is nothing at run time, so the two sides of
-        // `sink === process.stdout` are one reference there; here the witness
-        // is beside the value rather than being it, and what the comparison
-        // reads is the value it carries. Two witnesses over one value are then
-        // equal to each other and to the value, which is what node answers.
-        if matches!(op, BinOp::Eq | BinOp::Ne) {
-            let witness = |t: &Ty| matches!(t.inner(), Ty::Iface(_));
-            if witness(&lt) || witness(&rt) {
-                let l = if witness(&lt) {
-                    self.into_temp(RValue::IfaceData(l), Ty::Undef, Repr::F64)
-                } else {
-                    l
-                };
-                let r = if witness(&rt) {
-                    self.into_temp(RValue::IfaceData(r), Ty::Undef, Repr::F64)
-                } else {
-                    r
-                };
-                return Ok((RValue::Binary(op, l, r), Ty::Bool, Repr::Int));
-            }
+        // Views and callable ABI adapters preserve the receiver's identity.
+        // Use the same normalization for either side of either comparison.
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && (matches!(lt.inner(), Ty::Iface(_)) || matches!(rt.inner(), Ty::Iface(_))
+                || (matches!(lt.inner(), Ty::Fn(_)) && matches!(rt.inner(), Ty::Fn(_))))
+        {
+            let l = self.reference_identity(l, &lt);
+            let r = self.reference_identity(r, &rt);
+            return Ok((RValue::Binary(op, l, r), Ty::Bool, Repr::Int));
         }
 
         // A tagged value compared with one of its members. What the cell

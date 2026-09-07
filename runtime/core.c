@@ -940,7 +940,12 @@ TS_ELEM_OPS(ts_elem_box, void, ts_obj_dup, ts_box_drop);
 /// whose environment is the promise itself.
 // The value a witness carries. A witness that is not there carries nothing,
 // which is the null the caller compares against.
-void *ts_iface_data(void *w) { return w ? ((TsIface *)w)->data : NULL; }
+void *ts_iface_identity(void *p) {
+  if (!p) return NULL;
+  TsIface *w = p;
+  void *(*identity)(void *) = (void *(*)(void *))w->vt[1];
+  return identity ? identity(w->data) : w->data;
+}
 
 void ts_iface_drop(void *p) {
   if (!ts_obj_release(p)) return;

@@ -1421,6 +1421,15 @@ impl<'a> Emitter<'a> {
             }
             None => slots.push("ptr null".to_string()),
         }
+        let identity = match table.receiver.inner() {
+            Ty::Fn(_) => Some("ts_closure_identity"),
+            Ty::Iface(_) => Some("ts_iface_identity"),
+            _ => None,
+        };
+        slots.push(match identity {
+            Some(helper) => { self.rt_used(helper); format!("ptr @{helper}") }
+            None => "ptr null".to_string(),
+        });
         slots.extend(table.entries.iter().map(|entry| match entry {
             Some(name) => format!("ptr @{name}"),
             None => "ptr null".to_string(),
@@ -5358,16 +5367,16 @@ impl<'a> Emitter<'a> {
             // A witness that is not there carries nothing, so the read is a
             // helper rather than a load: `undefined` is the null pointer and
             // the field of one faults.
-            RValue::IfaceData(o) => {
+            RValue::IfaceIdentity(o) => {
                 let (v, _) = self.operand(b, o);
-                self.rt_used("ts_iface_data");
+                self.rt_used("ts_iface_identity");
                 let t = self.t();
-                self.line(format!("{t} = call ptr @ts_iface_data(ptr {v})"));
+                self.line(format!("{t} = call ptr @ts_iface_identity(ptr {v})"));
                 (t, "ptr".into())
             }
             // The same walk `Callee::Bound` makes, stopping at the entry
             // rather than calling it: the table out of field 1 of the witness,
-            // and the slot one past the release the table leads with.
+            // and the slot after the ownership and identity header.
             RValue::IfaceSlot { witness, slot } => {
                 let (w, _) = self.operand(b, witness);
                 let tp = self.t();
@@ -5375,7 +5384,7 @@ impl<'a> Emitter<'a> {
                 let vt = self.t();
                 self.line(format!("{vt} = load ptr, ptr {tp}"));
                 let ep = self.t();
-                self.line(format!("{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}", slot + 1));
+                self.line(format!("{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}", slot + WitnessTable::HEADER_SLOTS));
                 let t = self.t();
                 self.line(format!("{t} = load ptr, ptr {ep}"));
                 (t, "ptr".into())
@@ -6282,9 +6291,9 @@ impl<'a> Emitter<'a> {
                 self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
-            // A method reached through a witness. Slot zero is the release
-            // for the value it carries, so the methods begin at one; what the
-            // slot holds is that method already bound, so the value goes in
+            // A method reached through a witness. Entries follow the release
+            // and identity operations. Each entry is bound to the receiver,
+            // so the value goes in
             // first and the call is a load and an indirect.
             Callee::Bound { witness, slot } => {
                 let (w, _) = self.operand(b, witness);
@@ -6299,7 +6308,7 @@ impl<'a> Emitter<'a> {
                 let ep = self.t();
                 self.line(format!(
                     "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
-                    slot + 1
+                    slot + WitnessTable::HEADER_SLOTS
                 ));
                 let f = self.t();
                 self.line(format!("{f} = load ptr, ptr {ep}"));

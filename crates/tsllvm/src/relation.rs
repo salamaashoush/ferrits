@@ -376,20 +376,19 @@ impl TypeRelation<'_> {
                     || ci.getters.contains_key(name)
                     || ci.methods.contains_key(name)
             }),
-            Ty::Shape(s) => self
-                .a
-                .shapes
-                .get(*s as usize)
+            Ty::Shape(s) => self.a.shapes.get(*s as usize).is_some_and(|sh| sh.field(name).is_some()),
+            Ty::Fn(sig) => sig.properties.and_then(|s| self.a.shapes.get(s as usize))
                 .is_some_and(|sh| sh.field(name).is_some()),
             other => crate::api::method(other, name).is_some(),
         }
     }
 
     pub(crate) fn bound_method(&self, got: &Ty, name: &str) -> Option<crate::ty::FnTy> {
-        // A layout already holds the method as a field, so what a witness over
-        // one carries is a load and a call rather than a thunk.
-        if let Ty::Shape(s) = got.inner() {
-            let (_, f) = self.a.shapes.get(*s as usize)?.field(name)?;
+        // Records and callable values expose declared function properties.
+        // The witness reads the current property through its storage ABI.
+        if matches!(got.inner(), Ty::Shape(_) | Ty::Fn(_)) {
+            let s = got.named_shape()?;
+            let (_, f) = self.a.shapes.get(s as usize)?.field(name)?;
             let Ty::Fn(sig) = &f.ty else { return None };
             return Some((**sig).clone());
         }

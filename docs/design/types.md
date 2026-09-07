@@ -99,6 +99,13 @@ in TypeScript and two here: the first is a set of methods a value satisfies,
 the second a record of function-typed properties a program spreads, indexes
 and writes out, and the interning key carries the difference.
 
+Callable values can satisfy method interfaces through their declared function
+properties. The witness loads the current property on every call, so later
+replacement remains visible. Its table carries a canonical-identity operation
+alongside the receiver release, preserving equality across function adapters.
+Data-property views and dynamically optional function-property views still need
+separate support; this does not turn those interfaces into concrete layouts.
+
 Witness entries are MIR bodies built with the function adapter's argument and
 return conversions. Fixed/rest repacking, omitted optional parameters, boxed
 results, nested callable conversions, and discarded owned results therefore use
