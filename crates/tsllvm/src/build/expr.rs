@@ -478,6 +478,12 @@ impl<'a> Builder<'a> {
             Ty::Null | Ty::Undef => return (rv, want.clone(), wr),
             _ => {}
         }
+        // A nullish-only option has no payload to unbox. Its two pointer
+        // sentinels are already the representation used by pointer options
+        // and tagged values, including a narrowed null singleton.
+        if matches!(&ty, Ty::Opt(inner, _) if **inner == Ty::Null) && want.is_ptr() {
+            return (rv, want.clone(), wr);
+        }
         let tagged = |t: &Ty| matches!(t, Ty::Sum(_) | Ty::Unknown);
         // Optional payloads still cross the same ABI boundaries as present
         // values. Guard absence before allocating an adapter or a witness.
@@ -2589,6 +2595,9 @@ impl<'a> Builder<'a> {
         let test_null = n.is_some_and(|n| n.null) && base != "object";
 
         let v = self.materialise(rv, t.clone(), r);
+        if matches!(t.inner(), Ty::Null | Ty::Undef) {
+            return Ok((RValue::Use(self.nullish_word(v, "object")), Ty::Str, Repr::F64));
+        }
         // A sum is the one type whose answer is not decidable here: which
         // member is in the cell is what the tag says, so this is a switch over
         // the members rather than a constant. Members that answer the same
@@ -3068,7 +3077,7 @@ impl<'a> Builder<'a> {
     /// has to be tested against both.
     pub(in crate::build) fn is_nullish(&mut self, o: Operand, ty: &Ty) -> Operand {
         let nullish = match ty {
-            Ty::Unknown => Some(crate::ty::Nullish { null: true, undef: true }),
+            Ty::Unknown | Ty::Null | Ty::Undef => Some(crate::ty::Nullish { null: true, undef: true }),
             Ty::Sum(_) => self.a.tagged_members(ty).map(|members| crate::ty::Nullish {
                 null: members.contains(&Ty::Null),
                 undef: members.contains(&Ty::Undef),
@@ -3079,6 +3088,12 @@ impl<'a> Builder<'a> {
             // Nothing about this type can be nullish, so the test is constant.
             return Operand::Const(Const::Bool(false));
         };
+        self.nullish_test(o, n)
+    }
+
+    /// Test the requested runtime sentinels without interpreting a placeholder
+    /// MIR type as proof that the value is absent.
+    pub(in crate::build) fn nullish_test(&mut self, o: Operand, n: crate::ty::Nullish) -> Operand {
         let undef = if n.undef {
             Some(self.into_temp(
                 RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
@@ -3114,7 +3129,7 @@ impl<'a> Builder<'a> {
         // Neither is ever truthy, and neither can be tested for it: `null` is
         // a singleton whose address is not the null pointer, so comparing it
         // against `undefined` answered that it was there.
-        if matches!(ty, Ty::Null | Ty::Undef) {
+        if matches!(ty.inner(), Ty::Null | Ty::Undef) {
             return Operand::Const(Const::Bool(false));
         }
         // An empty string is falsy even though its pointer is not null, so the

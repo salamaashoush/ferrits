@@ -182,7 +182,7 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         Ok(Ty::Shape(self.inf.intern_shape(fields)))
     }
 }
-use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON, UNDEFINED_JSON};
+use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON};
 
 impl<'a> Infer<'a> {
     /// The current native step layout used by generators, iterators and readers.
@@ -739,27 +739,9 @@ impl<'a> Infer<'a> {
             return Ty::Str;
         };
         let got = self.tc_expr(e, None);
-        // A value that may be absent, at the top, where the answer is not a
-        // string. `JSON.stringify(undefined)` is `undefined` and this used to
-        // write `null`, which is a different document; the arm below never saw
-        // it, that one testing for a bare `undefined` and an optional not
-        // being one. Inside an object the same value is node's own behaviour
-        // and is left alone, the key being dropped.
-        //
-        // A type that may be either is refused instead. Both travel as the
-        // null pointer, so nothing at run time can say which arrived, and the
-        // two answers are `undefined` and `"null"`.
-        let absent = got.nullish().filter(|n| n.undef);
-        if absent.is_some_and(|n| n.null) {
-            self.err(
-                e.span(),
-                format!(
-                    "`JSON.stringify` of a `{}` cannot say which of the two arrived, and \
-                     they answer `undefined` and `\"null\"`; narrow it first",
-                    self.a.show(&got)
-                ),
-            );
-        }
+        // Only undefined suppresses the top-level document. Null has its own
+        // runtime sentinel and serializes as the string "null".
+        let absent = got.nullish().is_some_and(|n| n.undef);
         let mut seen = Vec::new();
         if let Some(why) = self.json_unwritable(&got, &mut seen) {
             self.err(e.span(), why);
@@ -784,7 +766,7 @@ impl<'a> Infer<'a> {
         if c.arguments.len() > 3 {
             self.err(span, "`JSON.stringify` takes a value, a replacer and a spacing");
         }
-        if absent.is_some_and(|n| !n.null) { Ty::Str.opt() } else { Ty::Str }
+        if absent { Ty::Str.opt() } else { Ty::Str }
     }
 
     /// Whether a type is built out of another, which is how a recursive one
@@ -812,7 +794,7 @@ impl<'a> Infer<'a> {
     fn json_unwritable(&self, t: &Ty, seen: &mut Vec<u32>) -> Option<String> {
         match t.inner() {
             Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)
-            | Ty::Null | Ty::TypedArray(_) | Ty::RawJson => None,
+            | Ty::Null | Ty::Undef | Ty::TypedArray(_) | Ty::RawJson => None,
             Ty::Array(e) => self.json_unwritable(e, seen),
             Ty::Tuple(es) => es.iter().find_map(|e| self.json_unwritable(e, seen)),
             Ty::Shape(i) => {
@@ -879,7 +861,6 @@ impl<'a> Infer<'a> {
             // engine. The catch-all below used to claim otherwise and refuse
             // it, which is the one builtin that claim is wrong about.
             Ty::Date => None,
-            Ty::Undef => Some(UNDEFINED_JSON.into()),
             // Whatever was refused was refused where it was written, and a
             // second sentence here names a type nobody wrote.
             Ty::Error => None,

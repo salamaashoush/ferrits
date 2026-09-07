@@ -723,6 +723,32 @@ impl<'a> Builder<'a> {
         Ok(self.into_temp(rv, Ty::Str, Repr::F64))
     }
 
+    /// Nullish sentinels have the same representation even after a type
+    /// assertion narrows the declared type. Select their text from the value.
+    pub(in crate::build) fn nullish_word(&mut self, value: Operand, null_word: &str) -> Operand {
+        let undefined = Operand::Const(Const::Str(self.intern("undefined")));
+        let null = Operand::Const(Const::Str(self.intern(null_word)));
+        match &value {
+            Operand::Const(Const::Undef) => return undefined,
+            Operand::Const(Const::Null) => return null,
+            _ => {}
+        }
+        let out = self.temp(Ty::Str, Repr::F64);
+        let yes = self.fresh();
+        let no = self.fresh();
+        let join = self.fresh();
+        let cond = self.into_temp(RValue::Binary(BinOp::Eq, value, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond, then: yes, else_: no });
+        self.start(yes);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(undefined)));
+        self.terminate(Term::Goto(join));
+        self.start(no);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(null)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Operand::Copy(Place::Local(out))
+    }
+
     /// The string form of a value.
     ///
     /// This used to answer a type it had no conversion for with the value
@@ -730,6 +756,9 @@ impl<'a> Builder<'a> {
     /// something that then read it as a string and faulted, a long way from
     /// the cause. A type with no string form is named here instead.
     pub(in crate::build) fn to_string_op(&mut self, o: Operand, ty: &Ty, repr: Repr, span: Span) -> R<Operand> {
+        if matches!(ty.inner(), Ty::Null | Ty::Undef) {
+            return Ok(self.nullish_word(o, "null"));
+        }
         // A tagged value is whichever shape the tag says, so its string form
         // is a switch and one arm per shape. The option around it is the null
         // pointer, which is `"undefined"`, and that is tested first because
@@ -743,14 +772,8 @@ impl<'a> Builder<'a> {
         if ty.nullish().is_some() && *ty != Ty::Null && *ty != Ty::Undef {
             return self.optional_to_string(o, ty, repr, span);
         }
-        // The two absences are constants: there is no value to convert, so
-        // the word is the answer.
-        if let Some(w) = match ty {
-            Ty::Undef | Ty::Void => Some("undefined"),
-            Ty::Null => Some("null"),
-            _ => None,
-        } {
-            let i = self.intern(w);
+        if *ty == Ty::Void {
+            let i = self.intern("undefined");
             return Ok(Operand::Const(Const::Str(i)));
         }
         let helper: &'static str = match (ty, repr) {

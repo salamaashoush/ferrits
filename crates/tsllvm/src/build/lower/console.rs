@@ -57,11 +57,12 @@ impl<'a> Builder<'a> {
         // result of a call that answers nothing is the same value node prints
         // for it. `console.log(f())` over a `void` function was refused where
         // node prints `undefined` and tsc accepts the call.
-        if *ty == Ty::Undef || *ty == Ty::Void {
+        if *ty == Ty::Void {
             return self.log_word("undefined");
         }
-        if *ty == Ty::Null {
-            return self.log_word("null");
+        if matches!(ty.inner(), Ty::Null | Ty::Undef) {
+            let text = self.nullish_word(o, "null");
+            return self.log_one(text, &Ty::Str, Repr::F64);
         }
         if let Ty::Opt(inner, n) = ty {
             let inner = (**inner).clone();
@@ -238,12 +239,14 @@ impl<'a> Builder<'a> {
             b.emit(StmtKind::Eval(rv));
         };
 
-        if *ty == Ty::Undef || *ty == Ty::Void {
+        if *ty == Ty::Void {
             word(self, "undefined");
             return Ok(());
         }
-        if *ty == Ty::Null {
-            word(self, "null");
+        if matches!(ty.inner(), Ty::Null | Ty::Undef) {
+            let text = self.nullish_word(o, "null");
+            let rv = self.rt_call("ts_ins_word", vec![text], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
             return Ok(());
         }
         // `T | null` inside a container branches exactly as it does at the top

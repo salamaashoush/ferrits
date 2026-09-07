@@ -700,7 +700,7 @@ impl Analysis {
                 if wrap {
                     f.write_str(")")?;
                 }
-                if n.null {
+                if n.null && **e != Ty::Null {
                     f.write_str(" | null")?;
                 }
                 if n.undef {

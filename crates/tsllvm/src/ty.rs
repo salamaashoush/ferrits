@@ -1626,6 +1626,8 @@ impl Ty {
 
     pub fn opt_with(self, n: Nullish) -> Ty {
         match self {
+            Ty::Null if n.undef => Ty::Opt(Box::new(Ty::Null), Nullish { null: true, undef: true }),
+            Ty::Undef if n.null => Ty::Opt(Box::new(Ty::Null), Nullish { null: true, undef: true }),
             Ty::Null | Ty::Undef => self,
             // `unknown` already admits both: `undefined` is the null pointer
             // it may be and `null` is one of the six shapes. Wrapping it would
@@ -1877,7 +1879,9 @@ impl Ty {
             // three values were meant.
             (Ty::NumSet(_), Ty::Num) => true,
             (Ty::NumSet(a), Ty::NumSet(w)) => a.iter().all(|m| w.contains(m)),
-            (Ty::Opt(s, sn), Ty::Opt(w, wn)) => wn.covers(*sn) && s.assignable_to(w),
+            (Ty::Opt(s, sn), Ty::Opt(w, wn)) => {
+                wn.covers(*sn) && (**s == Ty::Null || s.assignable_to(w))
+            },
             (s, Ty::Opt(w, _)) => s.assignable_to(w),
             // Either the value or a promise of it, which is the whole of what
             // the type means.
@@ -1937,7 +1941,7 @@ impl std::fmt::Display for Ty {
             Ty::Iface(i) => write!(f, "interface#{i}"),
             Ty::Opt(t, n) => {
                 write!(f, "{t}")?;
-                if n.null {
+                if n.null && **t != Ty::Null {
                     f.write_str(" | null")?;
                 }
                 if n.undef {

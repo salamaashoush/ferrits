@@ -61,13 +61,13 @@ impl<'a> Builder<'a> {
         // not one. The checker gives the call `string | undefined` for it, and
         // the two sides meet in a slot.
         let spacing = Spacing { num, text, compact };
-        let optional = matches!(&vty, Ty::Opt(_, n) if n.undef && !n.null);
+        let optional = vty.nullish().is_some_and(|n| n.undef);
         if optional {
             let out = Ty::Str.opt();
             let slot = self.temp(out.clone(), Repr::F64);
-            let nullish = self.json_is_nullish(&v);
+            let missing = self.nullish_test(v.clone(), crate::ty::Nullish::UNDEF);
             let (gone, here, after) = (self.fresh(), self.fresh(), self.fresh());
-            self.terminate(Term::If { cond: nullish, then: gone, else_: here });
+            self.terminate(Term::If { cond: missing, then: gone, else_: here });
             self.start(gone);
             self.emit(StmtKind::Assign(
                 Place::Local(slot),
@@ -75,16 +75,7 @@ impl<'a> Builder<'a> {
             ));
             self.terminate(Term::Goto(after));
             self.start(here);
-            let inner = match &vty {
-                Ty::Opt(inner, _) => (**inner).clone(),
-                _ => Ty::Str,
-            };
-            let held = if crate::ty::opt_boxed(&inner) {
-                self.into_temp(RValue::Unbox(v.clone(), inner.clone()), inner.clone(), Repr::F64)
-            } else {
-                v.clone()
-            };
-            let doc = self.json_document(held, &inner, Repr::F64, &spacing, span)?;
+            let doc = self.json_document(v, &vty, vrepr, &spacing, span)?;
             self.emit(StmtKind::Assign(Place::Local(slot), doc));
             self.terminate(Term::Goto(after));
             self.start(after);
@@ -127,7 +118,7 @@ impl<'a> Builder<'a> {
         // for both in a value position, and the difference only matters for a
         // property, where `undefined` is what makes the name disappear.
         if let Ty::Opt(inner, _) = ty {
-            let nullish = self.json_is_nullish(&v);
+            let nullish = self.nullish_test(v.clone(), crate::ty::Nullish { null: true, undef: true });
             let (as_null, as_value, after) = (self.fresh(), self.fresh(), self.fresh());
             self.terminate(Term::If { cond: nullish, then: as_null, else_: as_value });
             self.start(as_null);
@@ -165,7 +156,7 @@ impl<'a> Builder<'a> {
             Ty::RawJson => {
                 self.rt_call("ts_json_raw", vec![w.clone(), v], Ty::Void, Repr::Int)
             }
-            Ty::Null => self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int),
+            Ty::Null | Ty::Undef => self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int),
             // Node reaches `Date.prototype.toJSON` for this, which answers the
             // ISO string, and `null` for an instant that is not one. Written
             // here for the reason the `Buffer` form below is: this is where the
@@ -264,7 +255,7 @@ impl<'a> Builder<'a> {
                 for name in json_key_order(&sh) {
                     let Some(i) = sh.fields.iter().position(|f| f.name == name) else { continue };
                     let f = sh.fields[i].clone();
-                    let skips = f.ty.nullish().is_some_and(|n| n.undef);
+                    let skips = json_field_may_be_absent(&f.ty);
                     self.json_field(w, base, i as u32, FieldOwner::Shape(*idx), &f, lead, span)?;
                     lead = if skips { None } else { lead.map(|_| ",") };
                 }
@@ -422,7 +413,7 @@ impl<'a> Builder<'a> {
                         continue;
                     }
                     let f = f.clone();
-                    let skips = f.ty.nullish().is_some_and(|n| n.undef);
+                    let skips = json_field_may_be_absent(&f.ty);
                     self.json_field(
                         w,
                         base,
@@ -471,22 +462,6 @@ impl<'a> Builder<'a> {
         o
     }
 
-    /// Whether a value is `null` or `undefined`, which JSON does not tell
-    /// apart in a value position.
-    fn json_is_nullish(&mut self, v: &Operand) -> Operand {
-        let a = self.into_temp(
-            RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(Const::Undef)),
-            Ty::Bool,
-            Repr::Int,
-        );
-        let b = self.into_temp(
-            RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(Const::Null)),
-            Ty::Bool,
-            Repr::Int,
-        );
-        self.into_temp(RValue::Binary(BinOp::BitOr, a, b), Ty::Bool, Repr::Int)
-    }
-
     /// One property of a layout. A field holding `undefined` takes its name
     /// with it, which is the one place the two nullish values differ.
     fn json_field(
@@ -505,13 +480,9 @@ impl<'a> Builder<'a> {
     ) -> R<()> {
         let load = RValue::Load(Place::Field { base, index, owner });
         let v = self.borrow_temp(load, f.ty.clone(), f.repr, base);
-        let skips = f.ty.nullish().is_some_and(|n| n.undef);
+        let skips = json_field_may_be_absent(&f.ty);
         let after = if skips {
-            let missing = self.into_temp(
-                RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(Const::Undef)),
-                Ty::Bool,
-                Repr::Int,
-            );
+            let missing = self.nullish_test(v.clone(), crate::ty::Nullish::UNDEF);
             let (skip, write) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: missing, then: skip, else_: write });
             self.start(write);
@@ -715,4 +686,10 @@ struct Spacing {
     num: Operand,
     text: Operand,
     compact: bool,
+}
+
+/// Nullish assertions keep their operand's sentinel, so even a field narrowed
+/// to `null` can contain undefined. Share this decision with separator planning.
+fn json_field_may_be_absent(ty: &Ty) -> bool {
+    matches!(ty.inner(), Ty::Null | Ty::Undef) || ty.nullish().is_some_and(|n| n.undef)
 }

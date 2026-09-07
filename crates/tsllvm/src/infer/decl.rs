@@ -2396,7 +2396,7 @@ impl<'a> Infer<'a> {
                 (false, false) => Ty::Never,
                 (true, false) => Ty::Null,
                 (false, true) => Ty::Undef,
-                _ => Ty::Undef,
+                (true, true) => Ty::Null.opt_with(n),
             },
             1 => opt_if(members.pop().expect("one member"), n),
             _ => {
@@ -8132,7 +8132,6 @@ fn key_index(s: &str) -> Option<u64> {
 /// inline so the wrapping does not change what a program reads.
 pub(super) const RECURSIVE_JSON: &str = "a layout that contains itself is not written yet: the walk is emitted where the call is, so it has nowhere to stop";
 pub(super) const CONFLICTING_JSON: &str = "this layout was written with more than one property order, so it has no single order to write it as JSON in";
-pub(super) const UNDEFINED_JSON: &str = "`JSON.stringify` of `undefined` answers `undefined` rather than a string, which is not a value this can hold";
 
 /// Two spellings of one layout's property order, merged where they agree.
 ///
