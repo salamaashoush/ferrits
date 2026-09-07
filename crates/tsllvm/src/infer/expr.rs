@@ -195,18 +195,44 @@ impl<'a> Infer<'a> {
                 Ty::Shape(i) => self.a.shapes.get(*i as usize),
                 _ => None,
             };
+            // Literal property values rule out incompatible members before a
+            // contextual type is chosen. Keys alone cannot distinguish two
+            // variants that both declare `done` and `value`.
+            let fits = |shape: &Shape| {
+                if keys.len() == o.properties.len()
+                    && shape.fields.iter().any(|f| {
+                        !keys.contains(&f.name) && !f.ty.nullish().is_some_and(|n| n.undef)
+                    })
+                {
+                    return false;
+                }
+                o.properties.iter().all(|p| {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else { return true };
+                    let Some(name) = crate::infer::decl::prop_name(&p.key) else { return true };
+                    let Some((_, field)) = shape.field(&name) else { return false };
+                    let literal = match p.value.without_parentheses() {
+                        Expression::BooleanLiteral(b) => Ty::BoolLit(b.value),
+                        Expression::StringLiteral(s) => Ty::StrLit(s.value.to_string()),
+                        Expression::NumericLiteral(n) => crate::infer::decl::whole(n.value)
+                            .map_or(Ty::Num, |v| Ty::NumSet(vec![v])),
+                        Expression::NullLiteral(_) => Ty::Null,
+                        _ => return true,
+                    };
+                    self.compatible(&literal, &field.ty)
+                })
+            };
             // The member whose field list is exactly what was written, and
             // failing that the one that has room for all of it, which is what
             // an optional field on a member allows.
             let exact = members.iter().find(|m| {
                 fields(m).is_some_and(|s| {
-                    s.fields.len() == keys.len()
+                    fits(s) && s.fields.len() == keys.len()
                         && keys.iter().all(|k| s.field(k).is_some())
                 })
             });
             let covers = || {
                 members.iter().find(|m| {
-                    fields(m).is_some_and(|s| keys.iter().all(|k| s.field(k).is_some()))
+                    fields(m).is_some_and(|s| fits(s) && keys.iter().all(|k| s.field(k).is_some()))
                 })
             };
             if let Some(m) = exact.or_else(covers) {
@@ -3849,6 +3875,17 @@ impl<'a> Infer<'a> {
             // point of the discriminant.
             if matches!(b.operator, B::StrictEquality | B::StrictInequality) {
                 let eq = b.operator == B::StrictEquality;
+                let boolean = |e: &Expression<'_>| match e.without_parentheses() {
+                    Expression::BooleanLiteral(b) => Some(b.value),
+                    _ => None,
+                };
+                let pair = boolean(&b.right).and_then(|v| union_tag_of(&b.left).map(|(o, p)| (o, p, v)))
+                    .or_else(|| boolean(&b.left).and_then(|v| union_tag_of(&b.right).map(|(o, p)| (o, p, v))));
+                if let Some((obj, prop, value)) = pair
+                    && let Some(r) = self.narrow_boolean_property(obj, &prop, Some(value), eq == positive)
+                {
+                    return r;
+                }
                 let pair = union_tag_test(&b.left, &b.right)
                     .or_else(|| union_tag_test(&b.right, &b.left));
                 if let Some((obj, prop, lit)) = pair
@@ -3917,6 +3954,11 @@ impl<'a> Infer<'a> {
             {
                 return r;
             }
+        }
+        if let Some((obj, prop)) = union_tag_of(test)
+            && let Some(narrowed) = self.narrow_boolean_property(obj, &prop, None, positive)
+        {
+            return narrowed;
         }
         let (target, want_nonnull, remove) = match test {
             Expression::Identifier(_) | Expression::StaticMemberExpression(_) => {
@@ -4074,6 +4116,57 @@ impl<'a> Infer<'a> {
             _ => Ty::Sum(self.intern_sum(kept)),
         };
         if left.null || left.undef { base.opt_with(left) } else { base }
+    }
+
+    /// Keep every variant whose property can take this branch. An optional
+    /// boolean may survive both branches; absence is falsy, not a false tag.
+    fn narrow_boolean_property(
+        &mut self,
+        obj: &'a Expression<'a>,
+        prop: &str,
+        expected: Option<bool>,
+        positive: bool,
+    ) -> Option<Vec<(String, Option<Ty>)>> {
+        let key = self.path_key(obj)?;
+        let cur = self.narrowed.get(&key).cloned().unwrap_or_else(|| self.path_ty(obj));
+        let Ty::Sum(_) = cur.inner() else { return None };
+        let members = self.a.tagged_members(cur.inner())?;
+        let mut kept = Vec::new();
+        for member in &members {
+            let field = self.a.declared_field(member, prop)?.ty.clone();
+            // Boolean discriminants have exact truth halves. Other property
+            // types stay possible until their truth partition is modeled.
+            let possible = if !matches!(field.inner(), Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef) {
+                true
+            } else if let Some(expected) = expected {
+                let present = field.inner();
+                let truthy = self.truthy_part(present).is_some();
+                let falsy = !matches!(present, Ty::Null | Ty::Undef)
+                    && self.falsy_part(present).is_some();
+                let absent = field.nullish().is_some();
+                if positive {
+                    if expected { truthy } else { falsy }
+                } else {
+                    absent || if expected { falsy } else { truthy }
+                }
+            } else if positive {
+                self.truthy_part(&field).is_some()
+            } else {
+                self.falsy_part(&field).is_some()
+            };
+            if possible {
+                kept.push(member.clone());
+            }
+        }
+        let left = if positive {
+            Nullish { null: false, undef: false }
+        } else {
+            cur.nullish().unwrap_or(Nullish { null: false, undef: false })
+        };
+        let narrowed = self.tagged_of(kept, &members, cur.inner(), left);
+        if narrowed == cur { return None; }
+        let prev = self.narrowed.insert(key.clone(), narrowed);
+        Some(vec![(key, prev)])
     }
 
     /// Which members of a discriminated union a set of tag literals leaves.

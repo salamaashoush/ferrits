@@ -410,6 +410,15 @@ impl Analysis {
         self.tagged_slots(of)?.into_iter().find(|(t, _, _)| t == member).map(|(_, s, g)| (s, g))
     }
 
+    /// A declared data field, shared by flow analysis and representation inference.
+    pub fn declared_field(&self, ty: &Ty, name: &str) -> Option<&Field> {
+        match ty.inner() {
+            Ty::Shape(i) => self.shapes.get(*i as usize)?.field(name).map(|(_, f)| f),
+            Ty::Class(c) => self.classes.get(c)?.field(name).map(|(_, f)| f),
+            _ => None,
+        }
+    }
+
     /// Whether one member of a tagged type has a field of this name.
     ///
     /// A member that is not an object has no fields, which is the answer for
@@ -417,12 +426,7 @@ impl Analysis {
     /// give up on the test.
     pub fn member_has_field(&self, m: &Ty, name: &str) -> bool {
         match m {
-            Ty::Shape(i) => {
-                self.shapes.get(*i as usize).is_some_and(|s| s.field(name).is_some())
-            }
-            Ty::Class(c) => {
-                self.classes.get(c).is_some_and(|ci| ci.field(name).is_some())
-            }
+            Ty::Shape(_) | Ty::Class(_) => self.declared_field(m, name).is_some(),
             // A record's keys are not a layout, so whether one is there is a
             // question about the value rather than about the type and the
             // answer here is that it may be. Answering `false` took the record

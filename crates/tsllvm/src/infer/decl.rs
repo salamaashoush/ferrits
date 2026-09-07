@@ -2262,6 +2262,16 @@ impl<'a> Infer<'a> {
         Some((name, out))
     }
 
+    /// The standard result variants are ordinary object types. In particular,
+    /// an absent yield discriminator remains absent when the field is read.
+    fn iterator_result_variant(&mut self, value: Ty, done: bool) -> Ty {
+        let discriminator = Ty::BoolLit(done);
+        Ty::Shape(self.intern_shape(vec![
+            Field { name: "done".into(), ty: if done { discriminator } else { discriminator.opt() }, repr: Repr::F64 },
+            Field { name: "value".into(), ty: value, repr: Repr::F64 },
+        ]))
+    }
+
     fn union_ty(&mut self, span: Span, types: &'a [TSType<'a>]) -> Ty {
         let mut u = UnionParts::default();
         for m in types {
@@ -4409,6 +4419,20 @@ impl<'a> Infer<'a> {
                 // refuses a program `tsc` accepts only where that program had
                 // a thenable of its own, which nothing here can make.
                 "PromiseLike" => return Ty::Promise(Box::new(arg(self, 0))),
+                "IteratorYieldResult" | "IteratorReturnResult" => {
+                    let value = arg(self, 0);
+                    return self.iterator_result_variant(value, n == "IteratorReturnResult");
+                }
+                "IteratorResult" => {
+                    let value = arg(self, 0);
+                    let returned = arg_default(self, 1, Ty::Unknown);
+                    let yielded = self.iterator_result_variant(value, false);
+                    let returned = self.iterator_result_variant(returned, true);
+                    let mut parts = UnionParts::default();
+                    self.collect_member(yielded, &mut parts);
+                    self.collect_member(returned, &mut parts);
+                    return self.assemble_union(span, parts);
+                }
                 // `Generator<T, TReturn, TNext>`: only the yielded type is
                 // carried. A `return` with a value and a `next(v)` that
                 // sends one are both compile errors, so the other two
@@ -4740,9 +4764,6 @@ impl<'a> Infer<'a> {
             let refused = match n.as_str() {
                 "ArrayBufferView" => Some(
                     "`ArrayBufferView` is every typed array and `DataView`, which is thirteen shapes and more tags than a cell has; name the width the value has, as `Uint8Array`",
-                ),
-                "IteratorResult" => Some(
-                    "`IteratorResult<T, TReturn>` is `{ done: false, value: T } | { done: true, value: TReturn }`, and no one layout is both; `next()` answers what a loop reads without naming it",
                 ),
                 _ => None,
             };

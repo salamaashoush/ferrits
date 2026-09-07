@@ -992,8 +992,15 @@ signature beside named properties. A structural type with a data member
 satisfied by another layout. A stored property added to a builtin. A write
 through an index into a union of records, where a `string[]` into the map of
 strings is a wrong store rather than a wrong type. A method as a value (`c.m`,
-write `c.m.bind(c)`). `ArrayBufferView` and `IteratorResult` still have explicit
-refusals. `ArrayBufferLike` now resolves to `ArrayBuffer | SharedArrayBuffer`;
+write `c.m.bind(c)`). `ArrayBufferView` still has an explicit refusal.
+`IteratorResult<T, R>` now uses the ordinary union of `{ done?: false; value: T }`
+and `{ done: true; value: R }`; the two named result variants resolve to those
+object types. Contextual object selection checks literal property values, and
+boolean property tests and strict comparisons narrow through the existing sum
+representation. Missing `done` still reads as `undefined`. Native generator
+return/send types and interoperability with their current step layout remain
+unfinished; the default return type uses the compiler's `unknown` representation
+of `any`. `ArrayBufferLike` now resolves to `ArrayBuffer | SharedArrayBuffer`;
 the existing tagged representation handles both members, including narrowing
 and reads of their shared `byteLength` property. A default beside a rest
 parameter, the body deciding whether to run a default from the count the call

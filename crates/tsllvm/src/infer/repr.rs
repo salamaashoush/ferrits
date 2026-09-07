@@ -1069,15 +1069,9 @@ impl<'a> Infer<'a> {
     /// The type of one property, for the same walk one shape along.
     fn member_ty(&self, obj: Option<&Ty>, prop: &str) -> Option<Ty> {
         match obj.map(Ty::inner) {
-            Some(Ty::Class(c)) => {
-                self.a.classes.get(c).and_then(|ci| ci.field(prop)).map(|(_, f)| f.ty.clone())
+            Some(t @ (Ty::Class(_) | Ty::Shape(_))) => {
+                self.a.declared_field(t, prop).map(|f| f.ty.clone())
             }
-            Some(Ty::Shape(i)) => self
-                .a
-                .shapes
-                .get(*i as usize)
-                .and_then(|sh| sh.fields.iter().find(|f| f.name == prop))
-                .map(|f| f.ty.clone()),
             Some(Ty::Dict(v)) => Some((**v).clone()),
             _ => None,
         }
