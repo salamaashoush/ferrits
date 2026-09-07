@@ -2418,6 +2418,16 @@ impl<'a> Infer<'a> {
         }
     }
 
+    fn tuple_index_type(&mut self, span: Span, items: &[Ty], index: i64) -> Ty {
+        if let Ok(index) = usize::try_from(index)
+            && let Some(ty) = items.get(index)
+        {
+            return ty.clone();
+        }
+        self.err(span, format!("a tuple of length {} has no element at index {index}", items.len()));
+        Ty::Error
+    }
+
     /// `T[K]`, where `K` may name one key or a set of them.
     fn indexed_access(&mut self, span: Span, obj: &Ty, key: &Ty) -> Ty {
         let one = |me: &mut Self, name: &str| -> Ty {
@@ -2455,6 +2465,9 @@ impl<'a> Infer<'a> {
                 Ty::Tuple(parts) if name == "length" => {
                     Ty::NumSet(vec![parts.len() as i64])
                 }
+                Ty::Tuple(parts) if name.parse::<i64>().is_ok_and(|i| i.to_string() == name) => {
+                    me.tuple_index_type(span, parts, name.parse().expect("checked tuple index"))
+                }
                 Ty::Array(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) if name == "length" => {
                     Ty::Num
                 }
@@ -2487,6 +2500,16 @@ impl<'a> Infer<'a> {
             // over an `as const` array is the idiom this exists for, and it is
             // a type-level read rather than one at an index: what comes out is
             // every element the type admits and never the absent case.
+            Ty::NumSet(indices) if matches!(obj.inner(), Ty::Tuple(_)) => {
+                let Ty::Tuple(items) = obj.inner() else { unreachable!() };
+                let mut union = UnionParts::default();
+                for index in indices {
+                    let element = self.tuple_index_type(span, items, *index);
+                    if element == Ty::Error { return Ty::Error; }
+                    self.collect_member(element, &mut union);
+                }
+                self.assemble_union(span, union)
+            }
             Ty::Num | Ty::NumSet(_) => match obj.inner() {
                 Ty::Array(e) => (**e).clone(),
                 Ty::TypedArray(p) => p.elem_ty(),
@@ -5273,28 +5296,6 @@ impl<'a> Infer<'a> {
             // type over `keyof T` reads.
             TSType::TSIndexedAccessType(ix) => {
                 let obj = self.resolve(&ix.object_type);
-                // A tuple indexed by a number, which is the shape
-                // `Parameters<typeof f>[0]` has. The index is read off the
-                // syntax rather than resolved to a type: a numeric literal
-                // type has no representation distinct from `number` here, so
-                // there is nothing for `resolve` to answer with.
-                if let Ty::Tuple(items) = obj.inner()
-                    && let TSType::TSLiteralType(l) = &ix.index_type
-                    && let TSLiteral::NumericLiteral(nl) = &l.literal
-                {
-                    let i = nl.value as usize;
-                    return match items.get(i) {
-                        Some(t) => t.clone(),
-                        None => {
-                            self.err(
-                                ix.span,
-                                format!("this tuple has {} members, so there is no {i}",
-                                        items.len()),
-                            );
-                            Ty::Error
-                        }
-                    };
-                }
                 let key = self.resolve(&ix.index_type);
                 self.indexed_access(ix.span, &obj, &key)
             }

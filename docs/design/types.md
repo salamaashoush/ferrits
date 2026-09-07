@@ -1010,3 +1010,9 @@ parameter walk declines. Interning a layout by its fields, which would make
 two instantiations that produce one field list one index rather than two that
 `same_slot` has to relate, is a design decision rather than a fix; what
 zod's remaining sites asked for is the relation, and that is built.
+
+Tuple indexed-access types now use the resolved index type for literal syntax,
+index aliases, and unions alike. Numeric and canonical string positions select
+the corresponding elements with bounds diagnostics; `T[number]` still joins all
+elements. The separate AST literal shortcut has been removed. Regression coverage
+is in `t_tuple_indexed_positions.ts` and its position/bounds rejection cases.
