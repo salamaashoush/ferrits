@@ -1224,7 +1224,8 @@ impl<'a> Builder<'a> {
             let items = parts.iter().enumerate().map(|(i, ty)|
                 self.adapter_argument(input, start + i, ty, !ty.is_opt(), Repr::F64)
             ).collect();
-            return self.into_temp(RValue::Tuple { shape, items }, want.clone(), Repr::F64);
+            let length = self.bounded_tail_length(Operand::Copy(Place::Local(input.count)), start, parts.len());
+            return self.into_temp(RValue::Tuple { shape, items, length }, want.clone(), Repr::F64);
         }
         let Ty::Array(elem) = want else { unreachable!("a checked rest is a tuple or array") };
         let elem_repr = self.elem_r(elem);
@@ -1244,7 +1245,7 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: has, then: yes, else_: next });
             self.start(yes);
             let value = self.adapter_argument(input, index, elem, false, elem_repr);
-            self.adapter_push(&array, value, elem, elem_repr);
+            self.push_array(&array, value, elem, elem_repr);
             self.terminate(Term::Goto(next));
             self.start(next);
         }
@@ -1270,20 +1271,13 @@ impl<'a> Builder<'a> {
             let (raw, _, _) = self.convert(raw, (**from).clone(), self.elem_r(from), from, Repr::F64);
             let (rv, ty, repr) = self.adapt_one(raw, (**from).clone(), elem, elem_repr);
             let value = self.materialise(rv, ty, repr);
-            self.adapter_push(&array, value, elem, elem_repr);
+            self.push_array(&array, value, elem, elem_repr);
             self.emit(StmtKind::Assign(Place::Local(index), RValue::Binary(BinOp::Add,
                 Operand::Copy(Place::Local(index)), Operand::Const(Const::Int(1)))));
             self.terminate(Term::Goto(head));
             self.start(exit);
         }
         array
-    }
-
-    fn adapter_push(&mut self, array: &Operand, value: Operand, elem: &Ty, repr: Repr) {
-        let slot = self.slot_temp(elem.clone(), repr, array);
-        let push = self.rt_call("ts_array_push_slot", vec![array.clone()], elem.clone(), repr);
-        self.emit(StmtKind::Assign(Place::Local(slot), push));
-        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
     }
 
     /// Start a closure or witness adapter with the same argument-count ABI.

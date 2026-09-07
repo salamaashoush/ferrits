@@ -298,10 +298,13 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
             check_operand(body, a, n, at, p);
             check_operand(body, b, n, at, p);
         }
+        RValue::Tuple { items, length, .. } => {
+            check_operand(body, length, n, at, p);
+            for item in items { check_operand(body, item, n, at, p); }
+        }
         RValue::New { args: xs, .. }
         | RValue::Array { items: xs, .. }
         | RValue::Object { fields: xs, .. }
-        | RValue::Tuple { items: xs, .. }
         | RValue::Closure { env: xs, .. }
         | RValue::ConcatN(xs)
         | RValue::AppendN(xs) => {
@@ -481,10 +484,13 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
             op(a);
             op(b);
         }
+        RValue::Tuple { items, length, .. } => {
+            op(length);
+            for item in items { op(item); }
+        }
         RValue::New { args: xs, .. }
         | RValue::Array { items: xs, .. }
         | RValue::Object { fields: xs, .. }
-        | RValue::Tuple { items: xs, .. }
         | RValue::Closure { env: xs, .. }
         | RValue::ConcatN(xs)
         | RValue::AppendN(xs) => {

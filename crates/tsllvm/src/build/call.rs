@@ -48,10 +48,7 @@ impl<'s> ArgumentPack<'s> {
             self.out.push(value);
         } else if let (Some(array), Some(Ty::Array(elem))) = (&self.array, self.rest) {
             let repr = b.elem_r(elem);
-            let slot = b.slot_temp((**elem).clone(), repr, array);
-            let push = b.rt_call("ts_array_push_slot", vec![array.clone()], (**elem).clone(), repr);
-            b.emit(StmtKind::Assign(Place::Local(slot), push));
-            b.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
+            b.push_array(array, value, elem, repr);
         } else {
             self.items.push(value);
         }
@@ -82,10 +79,11 @@ impl<'s> ArgumentPack<'s> {
                 let Some(&shape) = b.a.tuple_shape.get(parts.as_slice()) else {
                     return err(b.file, span, "unknown tuple layout for a rest parameter");
                 };
+                let length = Operand::Const(Const::Int(self.items.len() as i64));
                 for ty in parts.iter().skip(self.items.len()) {
                     self.items.push(zero_of(ty, Repr::F64));
                 }
-                b.into_temp(RValue::Tuple { shape, items: self.items }, rest.clone(), Repr::F64)
+                b.into_temp(RValue::Tuple { shape, items: self.items, length }, rest.clone(), Repr::F64)
             }
             Ty::Array(elem) => self.array(b, elem),
             _ => return err(b.file, span, "a rest parameter should be an array or tuple"),

@@ -303,6 +303,9 @@ impl<'a> Builder<'a> {
         seen: &mut Vec<(Ty, Ty)>,
         span: Span,
     ) -> R<Operand> {
+        if l.ty.is_opt() || r.ty.is_opt() {
+            return self.deep_eq_opt(l, r, mode, seen, span);
+        }
         let (a, b) = (l.kind(), r.kind());
         if let Some(v) = disjoint(&a, &b) {
             return Ok(Operand::Const(Const::Bool(v)));
@@ -320,12 +323,6 @@ impl<'a> Builder<'a> {
             );
         }
 
-        // An optional on either side is a branch: absent matches absent, and
-        // anything else compares what is inside.
-        if l.ty.is_opt() || r.ty.is_opt() {
-            return self.deep_eq_opt(l, r, mode, seen, span);
-        }
-
         match (&a, &b) {
             (Ty::Array(ea), Ty::Array(eb)) => {
                 let (ea, eb) = (ea.as_ref().clone(), eb.as_ref().clone());
@@ -335,28 +332,40 @@ impl<'a> Builder<'a> {
                 out
             }
             (Ty::Tuple(ea), Ty::Tuple(eb)) => {
-                if ea.len() != eb.len() {
-                    return Ok(Operand::Const(Const::Bool(false)));
-                }
-                let (Some(&sa), Some(&sb)) =
-                    (self.a.tuple_shape.get(ea.as_slice()), self.a.tuple_shape.get(eb.as_slice()))
-                else {
-                    return err(self.file, span, "this tuple type has no layout");
-                };
-                let pairs = (0..ea.len())
-                    .map(|i| (i as u32, i as u32, ea[i].clone(), eb[i].clone()))
-                    .collect();
+                let left_len = self.tuple_length(&l.o, ea);
+                let right_len = self.tuple_length(&r.o, eb);
+                let same_len = self.into_temp(RValue::Binary(BinOp::Eq, left_len, right_len), Ty::Bool, Repr::Int);
+                let out = self.temp(Ty::Bool, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                let present = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: same_len, then: present, else_: join });
+                self.start(present);
+                let right_shape = self.a.tuple_shape[eb.as_slice()];
+                let right_base = r.o.local().expect("a compared tuple is materialised");
                 seen.push(pair);
-                let out = self.deep_eq_fields(
-                    (&l.o, FieldOwner::Tuple(sa)),
-                    (&r.o, FieldOwner::Tuple(sb)),
-                    pairs,
-                    mode,
-                    seen,
-                    span,
-                );
+                self.walk_tuple(&l.o, ea, |b, index, left_ty, left_load| {
+                    // Equal logical lengths guarantee that positions beyond
+                    // the other tuple's capacity cannot be present.
+                    let Some(right_ty) = eb.get(index) else { return Ok(()) };
+                    let left = b.materialise(left_load, left_ty.clone(), Repr::F64);
+                    let right = b.borrow_temp(RValue::Load(Place::Field {
+                        base: right_base, index: index as u32, owner: FieldOwner::Tuple(right_shape),
+                    }), right_ty.clone(), Repr::F64, right_base);
+                    let same = b.deep_eq(
+                        Side { o: left, ty: left_ty.clone(), repr: Repr::F64 },
+                        Side { o: right, ty: right_ty.clone(), repr: Repr::F64 }, mode, seen, span,
+                    )?;
+                    let next = b.fresh();
+                    b.terminate(Term::If { cond: same, then: next, else_: join });
+                    b.start(next);
+                    Ok(())
+                })?;
                 seen.pop();
-                out
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok(Operand::Copy(Place::Local(out)))
             }
             (Ty::Shape(ia), Ty::Shape(ib)) => {
                 let (ia, ib) = (*ia, *ib);
@@ -434,83 +443,39 @@ impl<'a> Builder<'a> {
         let (l, r) = (l.o, r.o);
         let out = self.body.new_temp(Ty::Bool, Repr::Int);
         let join = self.fresh();
-        // `undefined` is the null pointer and `null` is a singleton address,
-        // so comparing the words settles both absent cases at once. What is
-        // left is two present values, or one present and one not.
-        let same_word = self.into_temp(
-            RValue::Binary(BinOp::Eq, l.clone(), r.clone()),
-            Ty::Bool,
-            Repr::Int,
-        );
-        let (word_b, deeper) = (self.fresh(), self.fresh());
-        self.terminate(Term::If { cond: same_word, then: word_b, else_: deeper });
-        self.start(word_b);
-        self.emit(StmtKind::Assign(
-            Place::Local(out),
-            RValue::Use(Operand::Const(Const::Bool(true))),
-        ));
+        let left_missing = self.is_nullish(l.clone(), &lt);
+        let right_missing = self.is_nullish(r.clone(), &rt);
+        let any_missing = self.into_temp(RValue::Binary(BinOp::BitOr, left_missing.clone(), right_missing.clone()), Ty::Bool, Repr::Int);
+        let missing = self.fresh();
+        let present = self.fresh();
+        self.terminate(Term::If { cond: any_missing, then: missing, else_: present });
+        self.start(missing);
+        let both_missing = self.into_temp(RValue::Binary(BinOp::BitAnd, left_missing, right_missing), Ty::Bool, Repr::Int);
+        let equal = if mode == Mode::Loose { both_missing } else {
+            let mut is_null = |value: &Operand, ty: &Ty| {
+                if ty.nullish().is_some_and(|n| n.null) {
+                    self.into_temp(RValue::Binary(BinOp::Eq, value.clone(), Operand::Const(Const::Null)), Ty::Bool, Repr::Int)
+                } else { Operand::Const(Const::Bool(false)) }
+            };
+            let left_null = is_null(&l, &lt);
+            let right_null = is_null(&r, &rt);
+            let same_kind = self.into_temp(RValue::Binary(BinOp::Eq, left_null, right_null), Ty::Bool, Repr::Int);
+            self.into_temp(RValue::Binary(BinOp::BitAnd, both_missing, same_kind), Ty::Bool, Repr::Int)
+        };
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(equal)));
         self.terminate(Term::Goto(join));
-
-        self.start(deeper);
         let li = lt.inner().clone();
         let ri = rt.inner().clone();
-        // Either side still absent means unequal: the words differ and one of
-        // them holds nothing to walk into.
-        let absent = |me: &mut Self, o: &Operand, t: &Ty| -> Option<Operand> {
-            let n = t.nullish()?;
-            let mut test: Option<Operand> = None;
-            if n.undef {
-                test = Some(me.into_temp(
-                    RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
-                    Ty::Bool,
-                    Repr::Int,
-                ));
-            }
-            if n.null {
-                let is_null = me.into_temp(
-                    RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Null)),
-                    Ty::Bool,
-                    Repr::Int,
-                );
-                test = Some(match test {
-                    Some(t) => me.into_temp(
-                        RValue::Binary(BinOp::BitOr, t, is_null),
-                        Ty::Bool,
-                        Repr::Int,
-                    ),
-                    None => is_null,
-                });
-            }
-            test
-        };
-        let mut gone: Option<Operand> = None;
-        for (o, t) in [(&l, &lt), (&r, &rt)] {
-            if let Some(test) = absent(self, o, t) {
-                gone = Some(match gone {
-                    Some(g) => self.into_temp(
-                        RValue::Binary(BinOp::BitOr, g, test),
-                        Ty::Bool,
-                        Repr::Int,
-                    ),
-                    None => test,
-                });
-            }
-        }
-        let present = self.fresh();
-        if let Some(g) = gone {
-            let missing = self.fresh();
-            self.terminate(Term::If { cond: g, then: missing, else_: present });
-            self.start(missing);
-            self.emit(StmtKind::Assign(
-                Place::Local(out),
-                RValue::Use(Operand::Const(Const::Bool(false))),
-            ));
-            self.terminate(Term::Goto(join));
-        } else {
-            self.terminate(Term::Goto(present));
-        }
 
         self.start(present);
+        // A literal nullish type has no present payload to compare.
+        if matches!(lt, Ty::Null | Ty::Undef) || matches!(rt, Ty::Null | Ty::Undef) {
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(Operand::Copy(Place::Local(out)));
+        }
+
         let (lrv, lty, lrepr) = self.convert(RValue::Use(l), lt, lr, &li, Repr::F64);
         let lo = self.materialise(lrv, lty.clone(), lrepr);
         let (rrv, rty, rrepr) = self.convert(RValue::Use(r), rt, rr, &ri, Repr::F64);

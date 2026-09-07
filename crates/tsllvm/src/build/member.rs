@@ -603,10 +603,7 @@ impl<'a> Builder<'a> {
                 Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::Arguments => {
                     RValue::Len(o)
                 }
-                // A tuple's arity is fixed by its type.
-                Ty::Tuple(items) => {
-                    RValue::Use(Operand::Const(Const::Int(items.len() as i64)))
-                }
+                Ty::Tuple(items) => RValue::Use(self.tuple_length(&o, &items)),
                 _ => unreachable!("the match above is the same list"),
             };
             return Ok(self.convert(rv, Ty::Num, Repr::Int, &ty, repr));

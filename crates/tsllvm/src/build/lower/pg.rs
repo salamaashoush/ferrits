@@ -1498,7 +1498,7 @@ pub fn values<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         items.push(read_field(b, &stmt, at, want)?);
     }
     let value = b.into_temp(
-        RValue::Tuple { shape: tshape, items },
+        RValue::tuple(tshape, items),
         (*elem).clone(),
         Repr::F64,
     );

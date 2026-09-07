@@ -477,10 +477,13 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
             op(a);
             op(b);
         }
+        RValue::Tuple { items, length, .. } => {
+            op(length);
+            for item in items { op(item); }
+        }
         RValue::New { args: xs, .. }
         | RValue::Array { items: xs, .. }
         | RValue::Object { fields: xs, .. }
-        | RValue::Tuple { items: xs, .. }
         | RValue::Closure { env: xs, .. }
         | RValue::ConcatN(xs)
         | RValue::AppendN(xs) => {

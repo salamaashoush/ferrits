@@ -1980,7 +1980,7 @@ pub fn join<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     };
     let va = read(sa, &ra);
     let vb = read(sb, &rb);
-    let rv = RValue::Tuple { items: vec![va, vb], shape };
+    let rv = RValue::tuple(shape, vec![va, vb]);
     Ok((rv, Ty::tuple(items), Repr::F64))
 }
 

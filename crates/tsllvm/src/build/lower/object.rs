@@ -193,10 +193,7 @@ impl<'a> Builder<'a> {
                             self.convert(load, f.ty.clone(), f.repr, &vty, Repr::F64);
                         let v = self.materialise(conv, vty.clone(), Repr::F64);
                         let pair = self.into_temp(
-                            RValue::Tuple {
-                                shape: tshape,
-                                items: vec![Operand::Const(Const::Str(name)), v],
-                            },
+                            RValue::tuple(tshape, vec![Operand::Const(Const::Str(name)), v]),
                             elem.clone(),
                             Repr::F64,
                         );
@@ -218,10 +215,7 @@ impl<'a> Builder<'a> {
                     let (conv, _, _) = self.convert(load, f.ty.clone(), f.repr, &vty, Repr::F64);
                     let v = self.materialise(conv, vty.clone(), Repr::F64);
                     let pair = self.into_temp(
-                        RValue::Tuple {
-                            shape: tshape,
-                            items: vec![Operand::Const(Const::Str(name)), v],
-                        },
+                        RValue::tuple(tshape, vec![Operand::Const(Const::Str(name)), v]),
                         elem.clone(),
                         Repr::F64,
                     );

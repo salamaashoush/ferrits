@@ -619,7 +619,11 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
                 operand_names(a, out);
             }
         }
-        RValue::Array { items, .. } | RValue::Tuple { items, .. } => {
+        RValue::Tuple { items, length, .. } => {
+            operand_names(length, out);
+            for item in items { operand_names(item, out); }
+        }
+        RValue::Array { items, .. } => {
             for i in items {
                 operand_names(i, out);
             }
@@ -1129,7 +1133,7 @@ pub enum RValue {
         /// here: reading it at construction time read freed memory.
         spread: Vec<(Operand, Vec<(u32, u32)>)>,
     },
-    Tuple { shape: u32, items: Vec<Operand> },
+    Tuple { shape: u32, items: Vec<Operand>, length: Operand },
     /// Reading a field, an index, or a length.
     Load(Place),
     Len(Operand),
@@ -1802,4 +1806,12 @@ fn join<T: std::fmt::Display>(xs: &[T]) -> String {
         let _ = write!(s, "{x}");
     }
     s
+}
+
+impl RValue {
+    /// A full tuple. Partial constructions carry their actual length explicitly.
+    pub fn tuple(shape: u32, items: Vec<Operand>) -> Self {
+        let length = Operand::Const(Const::Int(items.len() as i64));
+        Self::Tuple { shape, items, length }
+    }
 }

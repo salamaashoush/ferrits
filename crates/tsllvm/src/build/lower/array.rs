@@ -504,7 +504,7 @@ impl<'a> Builder<'a> {
                 );
                 let v = self.into_temp(v, elem.clone(), Repr::F64);
                 let tup = self.into_temp(
-                    RValue::Tuple { shape, items: vec![n, v] },
+                    RValue::tuple(shape, vec![n, v]),
                     pair,
                     Repr::F64,
                 );

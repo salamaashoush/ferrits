@@ -374,7 +374,7 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
         let tup = self.into_temp(
-            RValue::Tuple { shape, items: vec![kv, vv] },
+            RValue::tuple(shape, vec![kv, vv]),
             pair,
             Repr::F64,
         );

@@ -575,12 +575,15 @@ impl<'a> Builder<'a> {
     /// The three walks that enumerate a layout with an optional property build
     /// their answer rather than writing it out, because how many entries there
     /// are is not known until the object says.
+    pub(in crate::build) fn push_array(&mut self, array: &Operand, value: Operand, elem: &Ty, repr: Repr) {
+        let slot = self.slot_temp(elem.clone(), repr, array);
+        let push = self.rt_call("ts_array_push_slot", vec![array.clone()], elem.clone(), repr);
+        self.emit(StmtKind::Assign(Place::Local(slot), push));
+        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
+    }
+
     pub(in crate::build) fn push_onto(&mut self, arr: &Operand, v: Operand, elem: &Ty) {
-        let slot = self.slot_temp(elem.clone(), Repr::F64, arr);
-        let call =
-            self.rt_call("ts_array_push_slot", vec![arr.clone()], elem.clone(), Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(slot), call));
-        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+        self.push_array(arr, v, elem, Repr::F64);
     }
 
     pub(in crate::build) fn into_temp(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {

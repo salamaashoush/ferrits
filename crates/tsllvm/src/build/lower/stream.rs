@@ -33,7 +33,7 @@ pub fn tee<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 fields.push(b.into_temp(load, branch.clone(), Repr::F64));
             }
             let pair = Ty::tuple(items);
-            Ok((RValue::Tuple { shape, items: fields }, pair, Repr::F64))
+            Ok((RValue::tuple(shape, fields), pair, Repr::F64))
 }
 
 /// What this answers depends on its argument rather than on its

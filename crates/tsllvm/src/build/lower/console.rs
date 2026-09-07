@@ -561,26 +561,10 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 );
                 self.emit(StmtKind::Eval(begin));
-                let Some(base) = o.local() else {
-                    return err(self.file, Span::default(), "this tuple cannot be printed yet");
-                };
-                let Ty::Tuple(inner) = ty.inner().clone() else { unreachable!() };
-                let Some(&shape) = self.a.tuple_shape.get(inner.as_slice()) else {
-                    return err(self.file, Span::default(), "this tuple type has no layout");
-                };
-                for (i, it) in items.iter().enumerate() {
-                    let r = self.a.elem_repr(it);
-                    let fv = self.into_temp(
-                        RValue::Load(Place::Field {
-                            base,
-                            index: i as u32,
-                            owner: FieldOwner::Shape(shape),
-                        }),
-                        it.clone(),
-                        r,
-                    );
-                    self.ins_one(fv, it, r, depth + 1)?;
-                }
+                self.walk_tuple(&o, &items, |b, _, ty, load| {
+                    let field = b.materialise(load, ty.clone(), Repr::F64);
+                    b.ins_one(field, ty, Repr::F64, depth + 1)
+                })?;
                 call0(self, "ts_ins_end");
             }
             Ty::Shape(sh) => {

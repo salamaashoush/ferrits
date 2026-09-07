@@ -1040,7 +1040,18 @@ rejection cases cover projection, modifiers, inferred tails, normalized spreads,
 and required-versus-optional assignment. Effect's four schema tuple-map refusals
 are gone: 130 remaining checker sites at this checkpoint.
 
-Actual tuple length remains a runtime limitation: `[number?] = []` reports one
-instead of zero. Slots are allocated to capacity and absence is initialized as
-undefined; an explicit undefined element must remain distinguishable from an
-omitted one, so this needs stored length rather than a value-based guess.
+Tuples store actual length in an i64 after their positional fields. Allocation
+and release include this slot; it is not a traced child. Full construction uses
+`RValue::tuple`, while partial literals, rest packing/adaptation, and destructuring
+supply explicit length. Tuple stores extend it through aliases. `walk_tuple`
+shares length-aware traversal across iteration, array spreading, JSON, inspection,
+and deep equality. Array insertion shares `push_array` with call adapters.
+Optional-value deep equality uses the common nullish checks rather than assuming
+absence has pointer representation.
+
+`tuple_runtime_length.ts` and `deep_optional_values.ts` in Node conformance cover
+omitted versus explicit undefined, aliases, destructuring, output, equality,
+rest calls, writes, and repeated allocation. Both also pass strict tsc and native
+ASAN/reference-count checks. Remaining work includes actual counts for tuple
+call spreads, sparse tuple holes, length assignment/truncation, and open variadic
+tuples. An empty optional tuple spread still passes its capacity into a call.

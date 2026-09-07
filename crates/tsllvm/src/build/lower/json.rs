@@ -229,24 +229,16 @@ impl<'a> Builder<'a> {
             Ty::TypedArray(_) => return self.json_list(w, v, &Ty::Num, true, span),
             Ty::Tuple(items) => {
                 let items = items.clone();
-                let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
-                    return err(self.file, span, "this tuple type has no layout");
-                };
                 let Some(base) = v.local() else {
                     return err(self.file, span, "writing this tuple is not supported yet in the MIR builder");
                 };
                 let open =
                     self.rt_call("ts_json_arr_open", vec![w.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(open));
-                for (i, it) in items.iter().enumerate() {
-                    let load = RValue::Load(Place::Field {
-                        base,
-                        index: i as u32,
-                        owner: FieldOwner::Tuple(shape),
-                    });
-                    let f = self.borrow_temp(load, it.clone(), Repr::F64, base);
-                    self.json_write(w, f, it, Repr::F64, span)?;
-                }
+                self.walk_tuple(&v, &items, |b, _, ty, load| {
+                    let field = b.borrow_temp(load, ty.clone(), Repr::F64, base);
+                    b.json_write(w, field, ty, Repr::F64, span)
+                })?;
                 self.rt_call("ts_json_arr_close", vec![w.clone()], Ty::Void, Repr::Int)
             }
             // The order is the one the literal was written in rather than the

@@ -4,6 +4,76 @@
 use super::*;
 
 impl<'a> Builder<'a> {
+    pub(in crate::build) fn tuple_length(&mut self, value: &Operand, items: &crate::ty::TupleTy) -> Operand {
+        let shape = self.a.tuple_shape[items.as_slice()];
+        let base = value.local().expect("a tuple value is materialised before reading its length");
+        self.into_temp(RValue::Load(Place::Field {
+            base, owner: FieldOwner::Tuple(shape), index: items.len() as u32,
+        }), Ty::Num, Repr::Int)
+    }
+
+    /// Walk present tuple positions using their static types and actual length.
+    pub(in crate::build) fn walk_tuple(
+        &mut self, value: &Operand, items: &crate::ty::TupleTy,
+        mut visit: impl FnMut(&mut Self, usize, &Ty, RValue) -> R<()>,
+    ) -> R<()> {
+        let length = self.tuple_length(value, items);
+        let shape = self.a.tuple_shape[items.as_slice()];
+        let base = value.local().expect("a tuple walk has a materialised source");
+        let exit = self.fresh();
+        for (index, ty) in items.iter().enumerate() {
+            let body = self.fresh();
+            let present = self.into_temp(RValue::Binary(BinOp::Gt, length.clone(),
+                Operand::Const(Const::Int(index as i64))), Ty::Bool, Repr::Int);
+            self.terminate(Term::If { cond: present, then: body, else_: exit });
+            self.start(body);
+            let load = RValue::Load(Place::Field { base, owner: FieldOwner::Tuple(shape), index: index as u32 });
+            visit(self, index, ty, load)?;
+        }
+        self.terminate(Term::Goto(exit));
+        self.start(exit);
+        Ok(())
+    }
+
+    pub(in crate::build) fn tuple_array(&mut self, value: &Operand, items: &crate::ty::TupleTy, elem: &Ty) -> R<Operand> {
+        let repr = self.elem_r(elem);
+        let array = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new() },
+            Ty::Array(Box::new(elem.clone())), Repr::F64);
+        self.walk_tuple(value, items, |b, _, ty, load| {
+            let (rv, ty, repr) = b.convert(load, ty.clone(), Repr::F64, elem, repr);
+            let value = b.materialise(rv, ty, repr);
+            b.push_array(&array, value, elem, repr);
+            Ok(())
+        })?;
+        Ok(array)
+    }
+
+    /// Number of present elements in a fixed slice, including explicit undefined.
+    pub(in crate::build) fn bounded_tail_length(&mut self, length: Operand, start: usize, capacity: usize) -> Operand {
+        let out = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Int(0)))));
+        let present = self.fresh();
+        let partial = self.fresh();
+        let full = self.fresh();
+        let join = self.fresh();
+        let more = self.into_temp(RValue::Binary(BinOp::Gt, length.clone(),
+            Operand::Const(Const::Int(start as i64))), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: more, then: present, else_: join });
+        self.start(present);
+        let all = self.into_temp(RValue::Binary(BinOp::Ge, length.clone(),
+            Operand::Const(Const::Int((start + capacity) as i64))), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: all, then: full, else_: partial });
+        self.start(full);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Int(capacity as i64)))));
+        self.terminate(Term::Goto(join));
+        self.start(partial);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Binary(BinOp::Sub, length,
+            Operand::Const(Const::Int(start as i64)))));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Operand::Copy(Place::Local(out))
+    }
+
     pub(in crate::build) fn object_lit(&mut self, o: &'a ObjectExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node_ty = self.node_ty(o.node_id());
         if let Ty::Dict(v) = node_ty.inner() {
@@ -183,7 +253,8 @@ impl<'a> Builder<'a> {
             for want in items.iter().skip(fields.len()) {
                 fields.push(zero_of(want, Repr::F64));
             }
-            return Ok((RValue::Tuple { shape, items: fields }, ty, Repr::F64));
+            let length = Operand::Const(Const::Int(a.elements.len() as i64));
+            return Ok((RValue::Tuple { shape, items: fields, length }, ty, Repr::F64));
         }
         let Ty::Array(elem) = ty.inner().clone() else {
             return err(self.file, a.span, "an array literal of this type is not supported yet in the MIR builder");
@@ -296,43 +367,13 @@ impl<'a> Builder<'a> {
                         );
                         self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
                     } else if let Ty::Tuple(items) = st.inner().clone() {
-                        // A tuple is a fixed set of slots rather than a
-                        // payload, so its positions are read out and appended
-                        // one at a time. The checker has already established
-                        // that they agree about their type.
-                        let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
-                            return err(self.file, sp.span, "this tuple type has no layout");
-                        };
-                        let Some(base) = src.local() else {
-                            return err(
-                                self.file,
-                                sp.span,
-                                "a tuple spread here has to be in a local",
-                            );
-                        };
-                        for (i, ty) in items.iter().enumerate() {
-                            let load = RValue::Load(Place::Field {
-                                base,
-                                index: i as u32,
-                                owner: FieldOwner::Tuple(shape),
-                            });
-                            let (rv, t, r) =
-                                self.convert(load, ty.clone(), Repr::F64, &elem, elem_repr);
-                            let v = self.materialise(rv, t, r);
-                            let slot = self.slot_temp(
-                                (*elem).clone(),
-                                elem_repr,
-                                &Operand::Copy(Place::Local(out)),
-                            );
-                            let call = self.rt_call(
-                                "ts_array_push_slot",
-                                vec![Operand::Copy(Place::Local(out))],
-                                (*elem).clone(),
-                                elem_repr,
-                            );
-                            self.emit(StmtKind::Assign(Place::Local(slot), call));
-                            self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
-                        }
+                        let array = Operand::Copy(Place::Local(out));
+                        self.walk_tuple(&src, &items, |b, _, ty, load| {
+                            let (rv, ty, repr) = b.convert(load, ty.clone(), Repr::F64, &elem, elem_repr);
+                            let value = b.materialise(rv, ty, repr);
+                            b.push_array(&array, value, &elem, repr);
+                            Ok(())
+                        })?;
                         continue;
                     } else if let Ty::Map(kty, vty) = st.inner().clone() {
                         // Spreading a Map yields its entries, and an entry is

@@ -588,7 +588,7 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             let Some(&shape) = b.a.tuple_shape.get(tys.as_slice()) else {
                 return err(b.file, cx.span, "this tuple type has no layout");
             };
-            RValue::Tuple { shape, items }
+            RValue::tuple(shape, items)
         }
         Ty::Shape(i) => {
             // Every field written, which is what a step always is: a source

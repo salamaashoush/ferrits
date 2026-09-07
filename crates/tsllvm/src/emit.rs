@@ -4479,7 +4479,11 @@ impl<'a> Emitter<'a> {
                 Some(info) => (pick(&info.fields), info.size),
                 None => (Vec::new(), 8),
             },
-            FieldOwner::Shape(i) | FieldOwner::Tuple(i) => {
+            FieldOwner::Tuple(i) => match self.a.shapes.get(*i as usize) {
+                Some(sh) => (pick(&sh.fields), ((sh.fields.len() + 1) * 8) as u64),
+                None => (Vec::new(), 8),
+            },
+            FieldOwner::Shape(i) => {
                 match self.a.shapes.get(*i as usize) {
                     Some(sh) => (pick(&sh.fields), sh.size),
                     None => (Vec::new(), 8),
@@ -4874,6 +4878,19 @@ impl<'a> Emitter<'a> {
                 // ordinary `o.x = v` agree without any of them knowing about
                 // it. `delete` clears the same bit through `store_presence`.
                 self.mark_present(&obj, *index, owner);
+                if let FieldOwner::Tuple(shape) = owner
+                    && let Some(fields) = self.a.shapes.get(*shape as usize).map(|s| s.fields.len())
+                    && (*index as usize) < fields
+                {
+                    let length_ptr = self.field_ptr(&obj, fields as u32, owner);
+                    let old = self.t();
+                    self.line(format!("{old} = load i64, ptr {length_ptr}"));
+                    let grows = self.t();
+                    self.line(format!("{grows} = icmp ult i64 {old}, {}", index + 1));
+                    let length = self.t();
+                    self.line(format!("{length} = select i1 {grows}, i64 {}, i64 {old}", index + 1));
+                    self.line(format!("store i64 {length}, ptr {length_ptr}"));
+                }
             }
             Place::Index { base, index } => {
                 let arr = self.load_base(b, *base);
@@ -5389,8 +5406,8 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{t} = load ptr, ptr {ep}"));
                 (t, "ptr".into())
             }
-            RValue::Tuple { shape, items } => {
-                let size = (items.len().max(1) * 8) as u64;
+            RValue::Tuple { shape, items, length } => {
+                let size = ((items.len() + 1) * 8) as u64;
                 self.rt_used("ts_alloc");
                 let obj = self.t();
                 self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
@@ -5407,6 +5424,10 @@ impl<'a> Emitter<'a> {
                     ));
                     self.line(format!("store {ll} {v}, ptr {p}"));
                 }
+                let (len, _) = self.operand(b, length);
+                let p = self.t();
+                self.line(format!("{p} = getelementptr inbounds %T.{shape}, ptr {obj}, i32 0, i32 {}", items.len()));
+                self.line(format!("store i64 {len}, ptr {p}"));
                 (obj, "ptr".into())
             }
             RValue::Object { shape, fields, present, spread } => {
@@ -5795,9 +5816,9 @@ impl<'a> Emitter<'a> {
             FieldOwner::Tuple(i) => match self.a.shapes.get(*i as usize) {
                 Some(sh) => match sh.fields.get(index as usize) {
                     Some(f) => f.ty.ll_repr(f.repr).to_string(),
-                    None => "ptr".into(),
+                    None => "i64".into(),
                 },
-                None => "ptr".into(),
+                None => "i64".into(),
             },
             // Every captured slot is held in the widest form, so a lambda's
             // view of a capture does not depend on how the frame held it.
@@ -6790,7 +6811,7 @@ fn tuple_layouts(a: &Analysis) -> Vec<(u32, Vec<&'static str>)> {
     let mut out: Vec<(u32, Vec<&'static str>)> = a
         .tuple_shape
         .iter()
-        .map(|(tys, i)| (*i, tys.iter().map(|t| t.ll_repr(Repr::F64)).collect()))
+        .map(|(tys, i)| (*i, tys.iter().map(|t| t.ll_repr(Repr::F64)).chain(std::iter::once("i64")).collect()))
         .collect();
     out.sort_by_key(|(i, _)| *i);
     out
