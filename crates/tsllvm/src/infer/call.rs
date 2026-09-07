@@ -4131,7 +4131,7 @@ impl<'a> Infer<'a> {
             return Ty::Error;
         };
         let what = format!("`{cls}[{shown}]`");
-        let out = sig_result(&sig);
+        let out = sig.call_result();
         self.tc_call_args_min(c, &sig.params, sig.min_args, out, &what)
     }
 
@@ -4206,7 +4206,7 @@ impl<'a> Infer<'a> {
                 && let Some(sg) = self.a.static_method(&cls, &name)
             {
                 let what = format!("`{cls}[{}]`", shown_key(&name));
-                let out = sig_result(&sg);
+                let out = sg.call_result();
                 return self.tc_call_args_min(c, &sg.params, sg.min_args, out, &what);
             }
             let quiet = std::mem::replace(&mut self.quiet, true);
@@ -4261,7 +4261,7 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 };
                 self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super` method");
-                return sig_result(&sig);
+                return sig.call_result();
             }
             // `util.types.isDate(x)`, whose object is a namespace inside a
             // module rather than a module. The surface is named for the whole
@@ -4318,7 +4318,7 @@ impl<'a> Infer<'a> {
                 // `sig_result` rather than `sg.ret`: a generator's body
                 // returns nothing and what a call to one answers is the state
                 // machine, exactly as for a free `function*`.
-                let out = sig_result(&sg);
+                let out = sg.call_result();
                 return self.tc_call_args_min(c, &sg.params, sg.min_args, out, &what);
             }
             if let Some(g) = self.global_name(&m.object) {
@@ -5472,6 +5472,26 @@ impl<'a> Infer<'a> {
                 let what = format!("`{cname}.{prop}`");
                 return self.tc_sig_call(c, &sig, &what);
             }
+            if let Some(methods) = self.a.union_methods(&recv, &prop) {
+                let mut first = methods[0].1.clone();
+                if methods.iter().any(|(_, sig)| sig.params != first.params || sig.rest != first.rest) {
+                    self.err(m.span, "calling union methods with different parameter lists is not supported yet");
+                    return Ty::Error;
+                }
+                first.min_args = methods.iter().map(|(_, sig)| sig.min_args).max().unwrap_or(first.min_args);
+                for (member, _) in &methods {
+                    let Ty::Class(class) = member else { unreachable!("union_methods returns classes") };
+                    self.check_overload_set(c, &prop, &format!("{class}.{prop}"));
+                }
+                let result = self.tc_sig_call(c, &first, &prop);
+                if methods.iter().all(|(_, sig)| sig.call_result() == result) {
+                    return if make_opt { result.opt() } else { result };
+                }
+                let mut returns = UnionParts::default();
+                for (_, sig) in methods { self.collect_member(sig.call_result(), &mut returns); }
+                let out = self.assemble_union(c.span, returns);
+                return if make_opt { out.opt() } else { out };
+            }
             let Ty::Class(cname) = &recv else {
                 self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                     || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
@@ -5948,7 +5968,7 @@ impl<'a> Infer<'a> {
 
     pub(super) fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {
         self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, what);
-        sig_result(sig)
+        sig.call_result()
     }
 
     /// A call checked against a parameter list whose last entry may be a rest.
@@ -6274,19 +6294,6 @@ pub fn shown_key(name: &str) -> String {
     name.to_string()
 }
 
-fn sig_result(sig: &FnSig) -> Ty {
-    if sig.is_generator {
-        return if sig.is_async {
-            Ty::AsyncGen(Box::new(sig.yields.clone()))
-        } else {
-            Ty::Gen(Box::new(sig.yields.clone()))
-        };
-    }
-    if sig.is_async {
-        return Ty::Promise(Box::new(sig.ret.clone()));
-    }
-    sig.ret.clone()
-}
 
 /// The string a literal writes for a given property, when it writes one
 /// directly. This is how an object literal says which member of a union it is.

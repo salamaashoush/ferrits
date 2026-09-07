@@ -1102,3 +1102,17 @@ protected members are omitted while a public override remains visible. This does
 not claim complete access checking or complete utility types: broad/numeric key
 sets, union projection, and structural views across different runtime layouts
 still need further work.
+
+
+Class methods on object unions now reuse the dispatch used for sum property
+reads. A sum selects by its tag, while a discriminated object union selects by
+layout id. The receiver is evaluated once and only the selected branch evaluates
+arguments. Each method keeps its own parameter and return representation; the
+branch result is then converted to the common result type. Void calls need no
+result slot. `FnSig::call_result` supplies the same async/generator result rule to
+checking and lowering.
+
+Currently these union calls require matching parameter types and rest layout.
+Required argument counts use the largest member minimum, and existing overload
+checks run for each member. Differing parameter types, generic union methods,
+and inherited builtin methods remain unfinished.

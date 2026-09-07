@@ -2941,6 +2941,14 @@ impl<'a> Builder<'a> {
         let base = ot.inner().widen_lits();
         let m_span = span;
 
+        if let Some(methods) = self.a.union_methods(&base, &prop) {
+            return self.dispatch_members(recv, &base, ty, repr, span, |b, value, member| {
+                let sig = &methods.iter().find(|(t, _)| *t == member).expect("checked union member").1;
+                let result = sig.call_result();
+                let result_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
+                b.method_on((value, member, Repr::F64), &prop, c, result, result_repr, span)
+            });
+        }
         // A method on an object the addon made, which is the same call its
         // free exports are with the receiver handed over as `this`.
         if let Ty::Addon(cname) = &base {

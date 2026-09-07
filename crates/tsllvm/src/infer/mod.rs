@@ -113,6 +113,20 @@ pub struct FnSig {
 }
 
 impl FnSig {
+    pub fn call_result(&self) -> Ty {
+        if self.is_generator {
+            return if self.is_async {
+                Ty::AsyncGen(Box::new(self.yields.clone()))
+            } else {
+                Ty::Gen(Box::new(self.yields.clone()))
+            };
+        }
+        if self.is_async {
+            return Ty::Promise(Box::new(self.ret.clone()));
+        }
+        self.ret.clone()
+    }
+
     /// The type a value of this function has.
     ///
     /// `rest` travels with it, or a function read as a value loses that its
@@ -330,6 +344,22 @@ impl ClassInfo {
 }
 
 impl Analysis {
+    /// Class methods reachable through every member of an object union.
+    pub fn union_methods(&self, ty: &Ty, name: &str) -> Option<Vec<(Ty, FnSig)>> {
+        let members = match ty.inner() {
+            Ty::Sum(i) => self.sums.get(*i as usize)?.members.clone(),
+            Ty::Union(i) => self.unions.get(*i as usize)?.members.iter().map(|(_, o)| self.member_ty(o)).collect(),
+            _ => return None,
+        };
+        if members.is_empty() { return None; }
+        members.into_iter().map(|member| {
+            let Ty::Class(class) = &member else { return None };
+            if !self.class_member_visible(class, name) { return None; }
+            let sig = self.classes.get(class)?.methods.get(name)?.clone();
+            Some((member, sig))
+        }).collect()
+    }
+
     pub fn class_member_visible(&self, class: &str, member: &str) -> bool {
         if self.class_own_members.get(class).is_some_and(|own| own.contains(member)) {
             return true;

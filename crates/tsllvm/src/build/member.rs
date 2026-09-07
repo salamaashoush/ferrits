@@ -4,6 +4,56 @@
 use super::*;
 
 impl<'a> Builder<'a> {
+    /// Dispatch an operation using the existing sum tag or object layout id.
+    /// The receiver is evaluated once; only the selected arm executes.
+    pub(in crate::build) fn dispatch_members(
+        &mut self, value: Operand, source: &Ty, result: Ty, repr: Repr, span: Span,
+        mut operation: impl FnMut(&mut Self, Operand, Ty) -> R<(RValue, Ty, Repr)>,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (selector, members) = if let Ty::Union(i) = source {
+            let members: Vec<_> = self.a.unions[*i as usize].members.iter().filter_map(|(_, owner)| {
+                Some((self.a.member_ty(owner), i64::from(self.a.layout_id(owner)?), None))
+            }).collect();
+            (RValue::UnionIndex(value.clone()), members)
+        } else {
+            let members = self.a.tagged_slots(source).unwrap_or_default().into_iter()
+                .map(|(ty, slot, tag)| (ty, i64::from(tag), Some(slot))).collect();
+            (RValue::SumTag(value.clone()), members)
+        };
+        if members.is_empty() { return err(self.file, span, "union dispatch has no members"); }
+        let selector = self.into_temp(selector, Ty::Num, Repr::Int);
+        let out = (result != Ty::Void).then(|| self.temp(result.clone(), repr));
+        let join = self.fresh();
+        let default = self.fresh();
+        let bodies: Vec<_> = members.into_iter().map(|(ty, tag, slot)| (self.fresh(), ty, tag, slot)).collect();
+        let arms = bodies.iter().map(|(block, _, tag, _)| (Const::Int(*tag), *block)).collect();
+        self.terminate(Term::Switch { scrutinee: selector, arms, default });
+        for (block, member, _, slot) in bodies {
+            self.start(block);
+            let read = match slot {
+                Some(slot) => RValue::SumGet { value: value.clone(), ty: member.clone(), slot },
+                None => RValue::Use(value.clone()),
+            };
+            let receiver = self.into_temp(read, member.clone(), Repr::F64);
+            let (rv, ty, from_repr) = operation(self, receiver, member)?;
+            let (rv, _, _) = self.convert(rv, ty, from_repr, &result, repr);
+            if let Some(out) = out {
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+            } else {
+                self.emit(StmtKind::Eval(rv));
+            }
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        if let Some(out) = out {
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(&result, repr))));
+        }
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        let value = out.map_or_else(|| zero_of(&result, repr), |out| Operand::Copy(Place::Local(out)));
+        Ok((RValue::Use(value), result, repr))
+    }
+
     /// `a?.b.c` stops at the first nullish link and yields undefined for the
     /// whole chain, rather than for that one step. The bail block is shared by
     /// every link, so a chain of any length is one branch per link and one
@@ -676,46 +726,10 @@ impl<'a> Builder<'a> {
         // tag, so this is a switch over it and each arm reads the member it
         // untagged to. What comes out is one type, which is what checking
         // established before it got here.
-        if let Ty::Sum(_) = &base {
-            let members = self.a.tagged_members(&base).unwrap_or_default();
-            let mut arms: Vec<(Const, BlockId)> = Vec::new();
-            let mut bodies: Vec<(BlockId, Ty)> = Vec::new();
-            for m in &members {
-                let Some((slot, tag)) = self.a.slot_of(&base, m) else { continue };
-                let _ = slot;
-                let b = self.fresh();
-                arms.push((Const::Int(i64::from(tag)), b));
-                bodies.push((b, m.clone()));
-            }
-            if arms.is_empty() {
-                return err(self.file, span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"));
-            }
-            let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
-            let out = self.temp(ty.clone(), repr);
-            let join = self.fresh();
-            let default = self.fresh();
-            self.terminate(Term::Switch { scrutinee: tag, arms, default });
-            for (b, m) in bodies {
-                self.start(b);
-                let Some((slot, _)) = self.a.slot_of(&base, &m) else { continue };
-                let one = self.into_temp(
-                    RValue::SumGet { value: o.clone(), ty: m.clone(), slot },
-                    m.clone(),
-                    Repr::F64,
-                );
-                let (rv, mt, mr) = self.member_on((one, m, Repr::F64), prop, node, span)?;
-                let (rv, _, _) = self.convert(rv, mt, mr, &ty, repr);
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                self.terminate(Term::Goto(join));
-            }
-            // Every tag in the cell was written by a value of this sum, so the
-            // default cannot be reached; it answers the type's zero rather
-            // than trapping, to stay well formed.
-            self.start(default);
-            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(&ty, repr))));
-            self.terminate(Term::Goto(join));
-            self.start(join);
-            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+        if matches!(base, Ty::Sum(_)) {
+            return self.dispatch_members(o, &base, ty, repr, span, |b, value, member| {
+                b.member_on((value, member, Repr::F64), prop, node, span)
+            });
         }
 
         if let Ty::Shape(idx) = &base {
