@@ -5904,11 +5904,29 @@ impl<'a> Infer<'a> {
     fn join_shapes(&mut self, parts: &[Ty], written: &[&'a TSType<'a>], span: Span) -> Ty {
         let mut fields: Vec<Field> = Vec::new();
         let mut signatures = Vec::new();
+        // The index signatures among the parts, and how many parts named their
+        // keys. Read after the loop, because a join of nothing but index
+        // signatures is one and a join with a layout in it is the layout.
+        let mut indexed: Vec<Ty> = Vec::new();
+        let mut named = 0usize;
         let callable = parts.iter().any(|part| matches!(part.inner(), Ty::Fn(_)));
         for (p, t) in parts.iter().zip(written) {
             let idx = match p.inner() {
                 Ty::Shape(idx) => *idx,
                 Ty::Iface(idx) if callable => *idx,
+                // An index signature says the keys are not known and a layout
+                // beside it says which of them are, and a type here is one or
+                // the other. The layout is what the join answers: a key only
+                // the index signature would have typed is then answered by
+                // name, which is a refusal rather than a wrong answer, and a
+                // value carrying a key the layout has not got is already
+                // refused where it is written. `Simplify<{ _tag: T } & Fields>`
+                // is how Effect describes every tagged struct and it stopped
+                // there, twenty-one sites counting what cascaded off it.
+                Ty::Dict(value) => {
+                    indexed.push((**value).clone());
+                    continue;
+                }
                 Ty::Fn(signature) => {
                     // Members describe the same closure value, not another
                     // call entry. Merge them with ordinary object members,
@@ -5924,6 +5942,7 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 }
             };
+            named += 1;
             let from = self.a.shapes[idx as usize].clone();
             // In the order the shape enumerates rather than the order it lays
             // out, because that is what the result enumerates in and
@@ -5962,6 +5981,26 @@ impl<'a> Infer<'a> {
                     None => fields.push(f),
                 }
             }
+        }
+        if named == 0 && !indexed.is_empty() && signatures.is_empty() {
+            // Nothing named a key, so there is no layout to answer and the
+            // join is the index signature it is made of.
+            let mut value = indexed[0].clone();
+            for other in &indexed[1..] {
+                if narrower(other, &value) {
+                    value = other.clone();
+                } else if !narrower(&value, other) && !self.compatible(other, &value) {
+                    self.err(
+                        span,
+                        format!(
+                            "these index signatures answer `{value}` and `{other}`, and \
+                             neither is the other, so a read through one has two types"
+                        ),
+                    );
+                    return Ty::Error;
+                }
+            }
+            return Ty::Dict(Box::new(value));
         }
         if !signatures.is_empty() {
             let construct = signatures[0].construct;
