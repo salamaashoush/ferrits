@@ -127,6 +127,8 @@ pub struct Unit<'a> {
     pub global_script: bool,
     /// A declaration-module view, retaining its physical source for diagnostics.
     pub ambient: Option<String>,
+    pub ambient_parent: Option<FileId>,
+    pub ambient_parts: Vec<FileId>,
     /// A `.json`, read at compile time and rewritten as the one constant it
     /// is. Carried so an import of a name node does not export from one can
     /// say which rule refused it rather than that the name is missing.
@@ -1171,7 +1173,7 @@ struct Loader<'a> {
     /// pair its entry resolved to. See `parallel_dts`.
     dts_roots: Vec<(PathBuf, PathBuf)>,
     ambient: HashMap<String, Vec<(FileId, &'a TSExternalModuleDeclaration<'a>)>>,
-    ambient_units: HashMap<String, Option<FileId>>,
+    ambient_units: HashMap<String, FileId>,
     pending_references: Vec<FileId>,
 }
 
@@ -1828,6 +1830,8 @@ impl<'a> Loader<'a> {
             declaration,
             global_script,
             ambient,
+            ambient_parent: None,
+            ambient_parts: Vec::new(),
             json,
             types: None,
             path,
@@ -1854,8 +1858,8 @@ impl<'a> Loader<'a> {
                 if let Statement::TSExternalModuleDeclaration(module) = statement {
                     let name = module.id.value.to_string();
                     self.ambient.entry(name.clone()).or_default().push((id, module));
-                    if self.ambient_units.get(&name).is_some_and(Option::is_some) {
-                        self.ambient_merge_error(&name, id, module.span);
+                    if let Some(owner) = self.ambient_units.get(&name).copied() {
+                        self.extend_ambient_unit(&name, owner);
                     }
                 }
             }
@@ -1880,31 +1884,44 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn ambient_merge_error(&mut self, spec: &str, file: FileId, span: Span) {
-        self.ambient_units.insert(spec.to_string(), None);
-        self.err(file, span, format!("merging ambient module `{spec}` declaration scopes is not implemented yet"));
+    /// Each declaration part retains its own lexical scope and source. The
+    /// module view owns the shared exports and can accept parts discovered later.
+    fn ambient_unit(&mut self, spec: &str) -> Option<FileId> {
+        if let Some(id) = self.ambient_units.get(spec) { return Some(*id); }
+        let &(source_file, declaration) = self.ambient.get(spec)?.first()?;
+        let program = self.ambient_program(source_file, declaration.span, None);
+        let source = &self.units[source_file as usize];
+        let owner = self.register_program(source.path.clone(), source.source, program, false, Some(spec.to_string()));
+        self.ambient_units.insert(spec.to_string(), owner);
+        self.extend_ambient_unit(spec, owner);
+        Some(owner)
     }
 
-    /// An ambient body is a module with its own bindings. Clone its AST into
-    /// the ordinary registration path, keeping source spans for diagnostics.
-    fn ambient_unit(&mut self, spec: &str) -> Option<FileId> {
-        if let Some(id) = self.ambient_units.get(spec) { return *id; }
-        let parts = self.ambient.get(spec)?;
-        let &(source_file, declaration) = parts.first()?;
-        if parts.len() != 1 {
-            self.ambient_merge_error(spec, source_file, declaration.span);
-            return None;
+    fn extend_ambient_unit(&mut self, spec: &str, owner: FileId) {
+        let start = self.units[owner as usize].ambient_parts.len();
+        let parts = self.ambient[spec][start..].to_vec();
+        for (source_file, declaration) in parts {
+            let program = self.ambient_program(source_file, declaration.span, declaration.body.as_deref());
+            let source = &self.units[source_file as usize];
+            let part = self.register_program(source.path.clone(), source.source, program, false, Some(spec.to_string()));
+            self.units[part as usize].ambient_parent = Some(owner);
+            let module = &mut self.units[owner as usize];
+            module.ambient_parts.push(part);
+            module.deps.push((format!("\0ambient-part:{part}"), Dep::File(part)));
         }
-        let unit = &self.units[source_file as usize];
-        let path = unit.path.clone();
-        let source = unit.source;
+    }
+
+    fn ambient_program(
+        &self, source_file: FileId, span: Span, body: Option<&'a TSModuleBlock<'a>>,
+    ) -> Program<'a> {
+        let source = &self.units[source_file as usize];
         let ast = oxc_ast::builder::AstBuilder::new(self.alloc);
         let mut program = Program::new(
-            declaration.span, unit.program.source_type, source,
+            span, source.program.source_type, source.source,
             oxc_allocator::Vec::new_in(&ast), None,
             oxc_allocator::Vec::new_in(&ast), oxc_allocator::Vec::new_in(&ast), &ast,
         );
-        if let Some(body) = &declaration.body {
+        if let Some(body) = body {
             let assigned = body.body.iter().any(|s| matches!(s, Statement::TSExportAssignment(_)));
             for statement in &body.body {
                 let statement = statement.clone_in(self.alloc);
@@ -1914,9 +1931,7 @@ impl<'a> Loader<'a> {
                 program.body.push(statement);
             }
         }
-        let id = self.register_program(path, source, program, false, Some(spec.to_string()));
-        self.ambient_units.insert(spec.to_string(), Some(id));
-        Some(id)
+        program
     }
 
     /// The project's own package manager, run once, because a dependency the
