@@ -93,7 +93,8 @@ source node, so lazy generic resolution and renamed imports keep their original
 scope. Bare type names search outward, after type parameters; qualified names
 resolve their namespace head first, including empty namespaces that shadow outer
 ones. Types, classes, and nested namespace identities use one declaration walk.
-Heritage still has older lookup paths that need consolidation with this resolver.
+Heritage uses this resolver too; inheritance ordering and cycle checks use the
+resolved shape identity for bare and qualified names alike.
 
 A structural type every member of which is a method is satisfied by any value
 that has those methods: the value travels as a witness carrying the pointer

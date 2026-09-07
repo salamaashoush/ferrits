@@ -1506,74 +1506,8 @@ impl<'a> Infer<'a> {
         let mut keys: Vec<String> = Vec::new();
         let mut conflicts: Vec<Conflict> = Vec::new();
         for h in clauses {
-            // A base written with a namespace on it, `Equal.Equal`, is the
-            // same name resolved the way a type reference resolves one. It is
-            // always another file's, so the cycle and ordering machinery below
-            // has nothing to say about it: that file built the layout before
-            // this one was read.
-            let TSTypeName::IdentifierReference(id) = &h.type_name else {
-                let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
-                let Some(base) = built.named_shape() else {
-                    if matches!(built.inner(), Ty::Fn(signature) if signature.properties.is_none()) { continue; }
-                    if !matches!(built.inner(), Ty::Error) {
-                        self.err(h.span, "a base has to name an interface");
-                    }
-                    continue;
-                };
-                let name = dotted(&h.type_name).unwrap_or_default();
-                let inherited = self.a.shapes[base as usize].clone();
-                Self::merge_base(&mut fields, &mut keys, &inherited, &name, span, &mut conflicts);
-                continue;
-            };
-            let name = id.name.as_str().to_string();
-            let name = &name;
-            // A base carrying arguments has no fields until they are bound, so
-            // it is built rather than looked up. `instantiate` reserves its
-            // layout before it fills one, so a cycle through one answers the
-            // reservation rather than recurring, and its own bases are merged
-            // there. That is why this is the whole of the generic case.
-            if let Some(a) = &h.type_arguments {
-                let written: Vec<&'a TSType<'a>> = a.params.iter().collect();
-                let built = self.instantiate(name, h.span, &written, file as FileId);
-                let Some(base) = built.named_shape() else {
-                    if matches!(built.inner(), Ty::Fn(signature) if signature.properties.is_none()) { continue; }
-                    self.err(h.span, format!("`{name}` is not an interface, so it is not a base"));
-                    continue;
-                };
-                let inherited = self.a.shapes[base as usize].clone();
-                Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
-                continue;
-            }
-            let Some(&base) = self.shape_by_name[file].get(name.as_str()) else {
-                // A generic interface named without arguments, or an object
-                // type alias. `interface ObjectSchema extends JSONSchema` is
-                // the second, where `JSONSchema` is a `type`, and TypeScript
-                // takes any object type as a base rather than an interface
-                // alone.
-                if let Some(base) = self.base_shape(name, h.span, file as FileId) {
-                    let inherited = self.a.shapes[base as usize].clone();
-                    Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
-                    continue;
-                }
-                // A name its own namespace writes unqualified, which is what
-                // `interface Offset extends Proto` inside `namespace DateTime`
-                // is: `shape_by_name` files it under the dotted name and
-                // `type_ref` is what knows the short one. Quietly, because the
-                // sentence below is the one to print if it answers nothing.
-                let quiet = std::mem::replace(&mut self.quiet, true);
-                let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
-                self.quiet = quiet;
-                if let Some(base) = built.named_shape() {
-                    let inherited = self.a.shapes[base as usize].clone();
-                    Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
-                    continue;
-                }
-                if matches!(built.inner(), Ty::Fn(signature) if signature.properties.is_none()) {
-                    continue;
-                }
-                self.err(span, format!("`{name}` is not an interface in this file"));
-                continue;
-            };
+            let Some(base) = self.heritage_shape(h) else { continue };
+            let name = dotted(&h.type_name).unwrap_or_default();
             if seen.contains(&base) {
                 self.err(span, format!("`{name}` extends itself, directly or through another"));
                 continue;
@@ -1587,7 +1521,7 @@ impl<'a> Infer<'a> {
                 seen.pop();
             }
             let inherited = self.a.shapes[base as usize].clone();
-            Self::merge_base(&mut fields, &mut keys, &inherited, name, span, &mut conflicts);
+            Self::merge_base(&mut fields, &mut keys, &inherited, &name, span, &mut conflicts);
         }
         for k in own_keys {
             if !keys.contains(&k) {
@@ -1651,29 +1585,15 @@ impl<'a> Infer<'a> {
         Some(signature)
     }
 
-    /// The layout a base names, where this file's interface table does not
-    /// have it under that name.
-    ///
-    /// Two shapes reach here: a generic interface written without arguments,
-    /// whose fields do not exist until the defaults are bound, and an object
-    /// type alias, which TypeScript takes as a base exactly as it takes an
-    /// interface. Neither is in `shape_by_name`, and both are a layout.
-    fn base_shape(&mut self, name: &str, span: Span, home: FileId) -> Option<u32> {
-        let none: Vec<&'a TSType<'a>> = Vec::new();
-        let file = home as usize;
-        if self.generic_aliases[file].contains_key(name)
-            || self.generic_shapes[file].contains_key(name)
-        {
-            return self.instantiate(name, span, &none, home).named_shape();
+    /// Every heritage spelling resolves through the normal lexical type
+    /// resolver. Callable bases without named properties add only a header.
+    fn heritage_shape(&mut self, heritage: &'a TSInterfaceHeritage<'a>) -> Option<u32> {
+        let base = self.named_ty(heritage.span, &heritage.type_name, heritage.type_arguments.as_deref());
+        if let Some(shape) = base.named_shape() { return Some(shape); }
+        if !matches!(base.inner(), Ty::Error | Ty::Fn(_)) {
+            self.err(heritage.span, "a base has to name an object type");
         }
-        let (from, body) = *self.aliases[file].get(name)?;
-        let save = self.file;
-        self.file = from;
-        let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(name));
-        let t = self.resolve(body);
-        self.ns_scope = outer;
-        self.file = save;
-        t.named_shape()
+        None
     }
 
     /// One base's fields and keys folded into what the interface has so far.
@@ -3188,7 +3108,7 @@ impl<'a> Infer<'a> {
             if let Some(f) = &mut callable
                 && !d.extends.is_empty()
             {
-                let mut fields = self.inherited_fields(&d.extends, from);
+                let mut fields = self.inherited_fields(&d.extends);
                 if let Some(properties) = f.properties {
                     for own in self.a.shapes[properties as usize].fields.clone() {
                         match fields.iter_mut().find(|field| field.name == own.name) {
@@ -3234,7 +3154,7 @@ impl<'a> Infer<'a> {
         // plain ones: the arguments do not exist until there is a use.
         let outer_unfilled = std::mem::take(&mut self.base_unfilled);
         let outer_unnamed = std::mem::take(&mut self.key_unnamed);
-        let inherited = self.inherited_fields(&d.extends, from);
+        let inherited = self.inherited_fields(&d.extends);
         let value = self.index_value(&d.body.body);
         let built = match value {
             Some(v) => Some(Ty::Dict(Box::new(v))),
@@ -3292,60 +3212,10 @@ impl<'a> Infer<'a> {
     /// imported `$ZodType` are both a type reference and neither is a name in
     /// this file's interface table. A clause that does not resolve to a layout
     /// contributes nothing and says so once.
-    fn inherited_fields(
-        &mut self,
-        extends: &'a [TSInterfaceHeritage<'a>],
-        home: FileId,
-    ) -> Vec<Field> {
+    fn inherited_fields(&mut self, extends: &'a [TSInterfaceHeritage<'a>]) -> Vec<Field> {
         let mut out: Vec<Field> = Vec::new();
-        for h in extends {
-            // The same as `inherit`: a qualified base is a name another file
-            // declares, and `named_ty` is where a name is resolved.
-            let TSTypeName::IdentifierReference(id) = &h.type_name else {
-                let built = self.named_ty(h.span, &h.type_name, h.type_arguments.as_deref());
-                let Some(bi) = built.named_shape() else {
-                    if matches!(built.inner(), Ty::Fn(signature) if signature.properties.is_none()) { continue; }
-                    if !matches!(built.inner(), Ty::Error) {
-                        self.err(h.span, "a base has to name an interface");
-                    }
-                    continue;
-                };
-                for f in self.a.shapes[bi as usize].fields.clone() {
-                    match out.iter().position(|b: &Field| b.name == f.name) {
-                        Some(i) => out[i] = f,
-                        None => out.push(f),
-                    }
-                }
-                continue;
-            };
-            let written: Vec<&'a TSType<'a>> = match &h.type_arguments {
-                Some(a) => a.params.iter().collect(),
-                None => Vec::new(),
-            };
-            let base = if written.is_empty() {
-                match self.shape_by_name[home as usize].get(id.name.as_str()) {
-                    Some(i) => self.a.shape_ty(*i),
-                    None => match self.base_shape(id.name.as_str(), h.span, home) {
-                        Some(i) => self.a.shape_ty(i),
-                        None => Ty::Error,
-                    },
-                }
-            } else {
-                self.instantiate(id.name.as_str(), h.span, &written, home)
-            };
-            // `Ty::Iface` as well as `Ty::Shape`: an interface every member
-            // of which is a method is a witness rather than a layout, and it
-            // is still a set of members a derived one inherits. Reading only
-            // the layout made `interface Some<A> extends Pipeable` a base that
-            // was not an interface.
-            let Some(bi) = base.named_shape() else {
-                    if matches!(base.inner(), Ty::Fn(signature) if signature.properties.is_none()) { continue; }
-                self.err(
-                    h.span,
-                    format!("`{}` is not an interface, so it is not a base", id.name),
-                );
-                continue;
-            };
+        for heritage in extends {
+            let Some(bi) = self.heritage_shape(heritage) else { continue };
             // A base with no members yet is one `define_types` has not
             // reached, and merging it contributes nothing that will still be
             // true later. The instantiation around this is provisional, and
