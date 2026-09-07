@@ -256,10 +256,8 @@ impl<'a> Builder<'a> {
                 ) {
                     continue;
                 }
-                // A namespace of types has nothing to run. One that is not
-                // `declare` has statements that do, and stays refused: the
-                // checker draws the same line and for the same reason.
-                if matches!(stmt, Statement::TSNamespaceDeclaration(m) if m.declare)
+                // Use the checker's erasure rule for ordinary and ambient namespaces.
+                if matches!(stmt, Statement::TSNamespaceDeclaration(m) if crate::loader::namespace_is_erased(m))
                     || matches!(stmt, Statement::TSGlobalDeclaration(g) if g.declare)
                     || matches!(stmt, Statement::TSExternalModuleDeclaration(_))
                 {

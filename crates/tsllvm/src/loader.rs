@@ -2049,6 +2049,31 @@ fn named_class<'a>(c: &'a Class<'a>) -> Top<'a> {
     Top::Class(c, c.id.as_ref().map_or("", |id| id.name.as_str()))
 }
 
+/// Whether a namespace contributes only erased TypeScript declarations.
+/// Export wrappers and nested/dotted namespaces do not create runtime values
+/// when their contents are all erased.
+pub fn namespace_is_erased(namespace: &TSNamespaceDeclaration<'_>) -> bool {
+    if namespace.declare { return true; }
+    match &namespace.body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => namespace_is_erased(inner),
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => block.body.iter().all(statement_is_erased),
+    }
+}
+
+fn statement_is_erased(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::TSTypeAliasDeclaration(_) | Statement::TSInterfaceDeclaration(_)
+            | Statement::EmptyStatement(_) => true,
+        Statement::TSNamespaceDeclaration(namespace) => namespace_is_erased(namespace),
+        Statement::ExportDeclaration(export) => statement_is_erased(export.declaration.as_statement()),
+        Statement::ClassDeclaration(class) => class.declare,
+        Statement::FunctionDeclaration(function) => function.declare,
+        Statement::VariableDeclaration(variable) => variable.declare,
+        Statement::TSEnumDeclaration(enumeration) => enumeration.declare,
+        _ => false,
+    }
+}
+
 pub fn top_level<'a>(body: &'a [Statement<'a>]) -> Vec<Top<'a>> {
     let mut out = Vec::with_capacity(body.len());
     for s in body {

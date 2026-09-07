@@ -1525,12 +1525,9 @@ impl<'a> Infer<'a> {
             }
             Statement::LabeledStatement(l) => self.tc_stmt(&l.body),
             Statement::ClassDeclaration(class) => { self.local_class(class); }
-            // A namespace holding only types is the declaration syntax that
-            // predates ES modules, and it contributes what an `interface`
-            // beside it does: `declare_types` has already registered its
-            // members under the name each is reachable by. One that is not
-            // `declare` has statements that run and is not this.
-            Statement::TSNamespaceDeclaration(m) if m.declare || self.graph.unit(self.file).declaration => {}
+            // Ordinary namespaces containing only types are erased too.
+            Statement::TSNamespaceDeclaration(m)
+                if crate::loader::namespace_is_erased(m) || self.graph.unit(self.file).declaration => {}
             Statement::TSGlobalDeclaration(g) if g.declare || self.graph.unit(self.file).declaration => {}
             // `declare module "./lib.ts" { interface X { ... } }`, which
             // `apply_augmentations` performed and which runs nothing: the
