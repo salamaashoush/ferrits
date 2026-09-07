@@ -199,6 +199,20 @@ pub enum Ty {
     Iter(Box<Ty>),
     /// A fixed-length heterogeneous list, e.g. `[string, number]`.
     Tuple(TupleTy),
+    /// An array known to hold at least one element: `[A, ...Array<A>]`, which
+    /// is how a schema library spells a non-empty array and how Effect spells
+    /// it eighteen times.
+    ///
+    /// The inner type is always an `Array`, and that is the whole of what it
+    /// is at run time: there is no length to hold, a minimum being a promise
+    /// about writing rather than a fact about the bytes. `inner` strips it for
+    /// the same reason it strips `Opt`, so every member lookup, every index
+    /// and every layout sees the array and nothing here has to know.
+    ///
+    /// What it buys is the one direction that is not free. `A[]` is not
+    /// assignable to it, which is `tsc`'s `Source has 0 element(s) but target
+    /// requires 1`, and answering the array outright took that program.
+    NonEmpty(Box<Ty>),
     /// A string literal type: `"fulfilled"`. Held exactly as a `string` is, so
     /// it costs nothing at run time; what it buys is that the set of values is
     /// known, which is what makes a discriminated union decidable.
@@ -1608,9 +1622,20 @@ impl Ty {
     }
 
     /// Strips the nullish part, leaving the underlying type.
+    /// Through an `Opt` and no further, which is what a hint is read through:
+    /// `inner` also strips `NonEmpty`, and a reader asking whether the
+    /// position wanted a non-empty array has to be able to see one.
+    pub fn peel_opt(&self) -> &Ty {
+        match self {
+            Ty::Opt(t, _) => t.peel_opt(),
+            other => other,
+        }
+    }
+
     pub fn inner(&self) -> &Ty {
         match self {
-            Ty::Opt(t, _) => t,
+            Ty::Opt(t, _) => t.inner(),
+            Ty::NonEmpty(t) => t.inner(),
             other => other,
         }
     }
@@ -1678,6 +1703,7 @@ impl Ty {
             // The class it names was declared, so nothing about it was refused.
             Ty::Addon(_) => false,
             Ty::Array(t)
+            | Ty::NonEmpty(t)
             | Ty::Opt(t, _)
             | Ty::Dict(t)
             | Ty::Set(t)
@@ -1851,6 +1877,21 @@ impl Ty {
                 a.required_count() >= b.required_count()
             }
 
+            // A non-empty array is the array it is, so it goes where one goes.
+            (Ty::NonEmpty(a), w) if !matches!(w, Ty::NonEmpty(_)) => a.assignable_to(w),
+            // Nothing goes the other way but another non-empty array of the
+            // same element and a tuple that has one. That is the whole of what
+            // the type is for: `const xs: [A, ...A[]] = []` is `Source has 0
+            // element(s) but target requires 1` and an `A[]` may be that `[]`.
+            (Ty::NonEmpty(a), Ty::NonEmpty(b)) => a.assignable_to(b),
+            (Ty::Tuple(items), Ty::NonEmpty(b)) => {
+                items.required_count() >= 1
+                    && match b.inner() {
+                        Ty::Array(e) => items.iter().all(|i| i.assignable_to(e)),
+                        _ => false,
+                    }
+            }
+
             (Ty::Null, w) => w.nullish().is_some_and(|n| n.null),
             (Ty::Undef, w) => w.nullish().is_some_and(|n| n.undef),
             // A `Buffer` is a `Uint8Array`, which `compatible_inner` in the
@@ -1935,6 +1976,12 @@ impl std::fmt::Display for Ty {
             // a message says where it came from.
             Ty::Error => f.write_str("<refused>"),
             Ty::Array(t) => write!(f, "{t}[]"),
+            // The way the program wrote it, which is a tuple with a rest
+            // rather than an array with a promise on it.
+            Ty::NonEmpty(t) => match t.inner() {
+                Ty::Array(e) => write!(f, "[{e}, ...{e}[]]"),
+                other => write!(f, "[{other}, ...]"),
+            },
             Ty::TypedArray(p) => f.write_str(p.name()),
             Ty::Class(n) => f.write_str(n),
             Ty::Shape(i) => write!(f, "object#{i}"),

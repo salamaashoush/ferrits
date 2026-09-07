@@ -1095,6 +1095,46 @@ impl<'a> Infer<'a> {
                     self.unify_ty(&a.element_type, &e, names, out);
                 }
             }
+            // `readonly` is a promise about writing and says nothing about
+            // what the value holds, so it is looked through here as it is
+            // where the pattern of a conditional is matched.
+            TSType::TSTypeOperatorType(o)
+                if o.operator == TSTypeOperatorOperator::Readonly =>
+            {
+                self.unify_ty(&o.type_annotation, got, names, out);
+            }
+            // A tuple, position by position, with a rest last taking the array
+            // it stands for. There was no arm at all, so
+            // `type NonEmpty<A> = readonly [A, ...Array<A>]` had nothing to
+            // read `A` off and every call taking one said it could not tell.
+            TSType::TSTupleType(t) => match got.inner() {
+                Ty::Array(e) => {
+                    let e = (**e).clone();
+                    for m in &t.element_types {
+                        match m {
+                            TSTupleElement::TSRestType(r) => {
+                                let rest = Ty::Array(Box::new(e.clone()));
+                                self.unify_ty(&r.type_annotation, &rest, names, out);
+                            }
+                            other => {
+                                if let Some(x) = other.as_ts_type() {
+                                    self.unify_ty(x, &e, names, out);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ty::Tuple(items) => {
+                    let items = items.clone();
+                    for (m, g) in t.element_types.iter().zip(items.iter()) {
+                        if let Some(x) = m.as_ts_type() {
+                            let g = g.clone();
+                            self.unify_ty(x, &g, names, out);
+                        }
+                    }
+                }
+                _ => {}
+            },
             // A callback's own parameters and result, which is where a type
             // parameter appears whenever a generic takes a function.
             TSType::TSFunctionType(f) => {

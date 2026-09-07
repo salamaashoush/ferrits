@@ -5200,7 +5200,10 @@ impl<'a> Infer<'a> {
             TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation),
             TSType::TSTupleType(t) => {
                 let mut elems = crate::ty::TupleTy::default();
-                for m in &t.element_types {
+                let last = t.element_types.len().saturating_sub(1);
+                // Set where a rest last is an array, and read after the loop.
+                let mut open: Option<Ty> = None;
+                for (i, m) in t.element_types.iter().enumerate() {
                     match m {
                         TSTupleElement::TSOptionalType(o) => {
                             let e = self.resolve(&o.type_annotation);
@@ -5216,17 +5219,26 @@ impl<'a> Infer<'a> {
                         // array has no length, and a tuple whose length is not
                         // known has no offsets to read its elements at.
                         //
-                        // A rest last is an open variadic tuple, and answering
-                        // the array it is at run time is what this may not do:
-                        // `[A, ...Array<A>]` accepts no `[]` and an `A[]`
-                        // does, so the widening takes a program `tsc` refuses.
-                        // Effect writes the form eighteen times and the length
-                        // is what has no representation here, `TupleTy` being
-                        // a required prefix and a fixed one.
+                        // A rest last has nothing after it to be at an
+                        // offset, and where the fixed positions hold the
+                        // array's own element type the whole thing is
+                        // `Ty::NonEmpty` over that array: the same array at
+                        // run time, and a type an `A[]` is not assignable to,
+                        // which is the `Source has 0 element(s) but target
+                        // requires 1` that answering the array outright took.
+                        // Effect writes `[A, ...Array<A>]` eighteen times and
+                        // `SchemaAST`'s `Encoding` and `Checks` are two of
+                        // them, which is why `Schema.ts` cascades off it.
+                        //
+                        // A rest of another element type is a tuple whose
+                        // positions read as a union, which is wider than what
+                        // `tsc` gives position zero, and one with elements
+                        // after it has no offsets at all. Both stay refused.
                         TSTupleElement::TSRestType(r) => {
                             let e = self.resolve(&r.type_annotation);
                             match e.inner() {
                                 Ty::Tuple(items) => elems.extend(items),
+                                Ty::Array(elem) if i == last => open = Some((**elem).clone()),
                                 other => {
                                     let shown = self.a.show(other).to_string();
                                     self.err(
@@ -5248,6 +5260,24 @@ impl<'a> Infer<'a> {
                             None => self.err(t.span, "unsupported tuple element"),
                         },
                     }
+                }
+                if let Some(elem) = open {
+                    let array = Ty::Array(Box::new(elem.clone()));
+                    if elems.is_empty() {
+                        return array;
+                    }
+                    if elems.iter().all(|e| *e == elem) {
+                        return Ty::NonEmpty(Box::new(array));
+                    }
+                    let shown = self.a.show(&array).to_string();
+                    self.err(
+                        t.span,
+                        format!(
+                            "a tuple spread needs a tuple; `{shown}` has no length, and the \
+                             positions before it do not all hold its element type, so this \
+                             is neither a tuple nor that array"
+                        ),
+                    );
                 }
                 Ty::Tuple(elems)
             }

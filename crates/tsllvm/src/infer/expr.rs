@@ -1305,6 +1305,17 @@ impl<'a> Infer<'a> {
                     }
                 }
                 match inferred {
+                    // A literal with an element written in it is non-empty,
+                    // and where that is what the position wanted it is what
+                    // the literal is. Only a written element counts: a spread
+                    // may be of an empty array, which is the `[...xs]` that
+                    // `tsc` also refuses here.
+                    Some(t)
+                        if matches!(hint.map(Ty::peel_opt), Some(Ty::NonEmpty(_)))
+                            && a.elements.iter().any(|el| el.as_expression().is_some()) =>
+                    {
+                        Ty::NonEmpty(Box::new(Ty::Array(Box::new(t))))
+                    }
                     Some(t) => Ty::Array(Box::new(t)),
                     // Nothing in it and nothing around it saying what it
                     // holds, so what does is what is put into it later.

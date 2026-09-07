@@ -1459,6 +1459,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         // The box is sixteen bytes of the allocator's, holding the value it
         // describes, so letting go of it is letting go of that too.
         | Ty::Described
+        // Its inner type is the array it is, and an array is counted.
+        | Ty::NonEmpty(_)
         | Ty::Array(_)
         | Ty::TypedArray(_)
         // Counted before the runtime can count them, which is the staging
