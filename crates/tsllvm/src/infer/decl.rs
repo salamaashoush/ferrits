@@ -6766,13 +6766,61 @@ impl<'a> Infer<'a> {
             return (None, false);
         }
         self.a.class_base_signatures.insert(key.to_string(), (*sig).clone());
+        let ret = sig.ret.inner().clone();
+        let properties = sig.properties;
         let found = actual
             .or_else(|| self.constructor_class(expression))
-            .or_else(|| match sig.ret.inner() {
-                Ty::Class(class) => Some(class.clone()),
+            .or_else(|| match ret {
+                Ty::Class(class) => Some(class),
+                // The signature answers a layout with no class carrying it,
+                // which is what a factory typed against an interface gives
+                // back: `Context.Service<Self, S>()(id)` answers a
+                // `ServiceClass` whose `new` is declared to make a
+                // `ServiceClass.Shape`, and fourteen of Effect's classes
+                // extend one. The layout is named, so a class standing for it
+                // is a name for what is already there rather than a guess.
+                Ty::Shape(idx) | Ty::Iface(idx) => Some(self.class_for_shape(idx, properties)),
                 _ => None,
             });
         (found, false)
+    }
+
+    /// A class standing for the layout a construct signature answers.
+    ///
+    /// One per layout and cached, so two bases over one instance type are one
+    /// class: `instanceof` is a comparison against a constant here, and two
+    /// would make it two.
+    ///
+    /// It has no constructor of its own, which is the truth about it: the
+    /// value that constructs one is the factory's result, and
+    /// `class_base_signatures` is what a `new` through the derived class is
+    /// checked against.
+    fn class_for_shape(&mut self, idx: u32, properties: Option<u32>) -> String {
+        if let Some(name) = self.shape_classes.get(&(idx, properties)) {
+            return name.clone();
+        }
+        let shape = &self.a.shapes[idx as usize];
+        let stem = shape.name.clone().unwrap_or_else(|| format!("layout{idx}"));
+        let fields = shape.fields.clone();
+        // Sanitised whole rather than only the stem: the name reaches the IR,
+        // where a `#` is not a character an identifier may start with.
+        let name = self.unique(&sanitise_name(&format!("{stem}$instance")));
+        self.shape_classes.insert((idx, properties), name.clone());
+        let mut info = blank_class(name.clone());
+        info.fields = fields;
+        // What the constructor value carries beside constructing: a member on
+        // the interface that is not its `new` is a static, which is where
+        // `Context.Service`'s `key` is and what a derived class reads through
+        // its own name. Keyed with the instance layout rather than beside it,
+        // because two factories may answer one instance type with different
+        // members of their own.
+        if let Some(props) = properties {
+            info.statics = self.a.shapes[props as usize].fields.clone();
+        }
+        info.polymorphic = true;
+        self.a.class_order.push(name.clone());
+        self.a.classes.insert(name.clone(), info);
+        name
     }
 
     fn set_base(&mut self, name: &str, base: &str) {

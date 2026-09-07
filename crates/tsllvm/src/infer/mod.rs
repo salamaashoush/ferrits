@@ -2167,6 +2167,10 @@ pub struct Infer<'a> {
     /// The class each `(file, name, arguments)` already produced, so a second
     /// use with the same arguments names the first one.
     class_instances: HashMap<InstantiationKey, String>,
+    /// The class standing for each layout a construct signature answers, so
+    /// two bases over one instance type are one layout and `instanceof`
+    /// compares against one constant.
+    shape_classes: HashMap<(u32, Option<u32>), String>,
     /// The declaration of every method that has type parameters of its own,
     /// under the class it is on. There is no signature until a call says what
     /// the parameters are, so this is kept the way a generic function's
@@ -2580,6 +2584,7 @@ fn analyze_once<'a>(
         generic_statics: HashMap::default(),
         generic_classes: vec![HashMap::default(); n],
         class_instances: HashMap::default(),
+        shape_classes: HashMap::default(),
         generic_methods: HashMap::default(),
         class_args: HashMap::default(),
         method_instances: HashMap::default(),
