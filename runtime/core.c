@@ -941,7 +941,7 @@ TS_ELEM_OPS(ts_elem_box, void, ts_obj_dup, ts_box_drop);
 // The value a witness carries. A witness that is not there carries nothing,
 // which is the null the caller compares against.
 void *ts_iface_identity(void *p) {
-  if (!p) return NULL;
+  if (!p || p == tsi_null) return p;
   TsIface *w = p;
   void *(*identity)(void *) = (void *(*)(void *))w->vt[1];
   return identity ? identity(w->data) : w->data;
@@ -966,7 +966,7 @@ void *ts_closure_new(void *code, void *env) {
 }
 
 void *ts_closure_identity(void *p) {
-  if (!p) return NULL;
+  if (!p || p == tsi_null) return p;
   TsClosureRef *c = p;
   return c->identity ? c->identity : p;
 }

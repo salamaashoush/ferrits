@@ -472,10 +472,25 @@ impl<'a> Builder<'a> {
             // An optional number's absence is one of its spare NaNs. Passing
             // the null pointer through would store a pointer in a double.
             Ty::Null | Ty::Undef if is_opt_num(want) => {
-                return (RValue::Use(zero_of(want, wr)), want.clone(), wr)
+                let bits = if ty == Ty::Null { crate::ty::OPT_NUM_NULL } else { crate::ty::OPT_NUM_UNDEF };
+                return (RValue::Use(Operand::Const(Const::F64(bits))), want.clone(), wr)
             }
             Ty::Null | Ty::Undef => return (rv, want.clone(), wr),
             _ => {}
+        }
+        let tagged = |t: &Ty| matches!(t, Ty::Sum(_) | Ty::Unknown);
+        // Optional payloads still cross the same ABI boundaries as present
+        // values. Guard absence before allocating an adapter or a witness.
+        if ty.is_opt() && want.is_opt() && ty.inner() != want.inner() {
+            return self.convert_optional(rv, ty, repr, want, wr);
+        }
+        // Tagged sources carry absence in their tag space without Ty::Opt.
+        // Their checked optional narrowing below must test before unboxing.
+        if let Ty::Opt(inner, _) = want
+            && !ty.is_opt() && !tagged(ty.inner()) && &ty != inner.as_ref()
+        {
+            let (rv, _, r) = self.convert(rv, ty, repr, inner, wr);
+            return self.convert(rv, (**inner).clone(), r, want, wr);
         }
         // A typed function into a `Function`, which is the one assignment
         // between two function types whose parameters need not agree. What
@@ -500,7 +515,6 @@ impl<'a> Builder<'a> {
         // hand a pointer straight through when the payload is one, and a cell
         // is a pointer, so a narrowed `V | undefined` came out still a cell and
         // was then read as whatever the branch had proved it was.
-        let tagged = |t: &Ty| matches!(t, Ty::Sum(_) | Ty::Unknown);
         if tagged(want.inner()) || tagged(ty.inner()) {
             let (w, g) = (want.inner().clone(), ty.inner().clone());
             if tagged(&g) && want.is_opt() && !tagged(&w) {
@@ -558,7 +572,7 @@ impl<'a> Builder<'a> {
                 // null pointer either side, and wrapping it would make a cell
                 // holding nothing that every later read would follow.
                 if ty.is_opt() && want.is_opt() {
-                    return self.widen_opt_tagged(rv, ty, repr, want, wr);
+                    return self.convert_optional(rv, ty, repr, want, wr);
                 }
                 // An option into a union that is not one, which is a union
                 // naming `null` or `undefined` among its members. The absence
@@ -566,7 +580,7 @@ impl<'a> Builder<'a> {
                 // one it is, so the branch is the same one above and only the
                 // arm for the absent side differs.
                 if ty.is_opt() && !want.is_opt() {
-                    return self.widen_opt_into_sum(rv, ty, repr, want, wr);
+                    return self.convert_optional(rv, ty, repr, want, wr);
                 }
                 // Widening puts the value in a cell and writes which member it
                 // is. It goes to the member's own type first, so a `number`
@@ -790,7 +804,7 @@ impl<'a> Builder<'a> {
                     return self.convert(RValue::Use(o), Ty::Num, Repr::F64, w, wr);
                 }
                 if inner.is_ptr() {
-                    (rv, w.clone(), wr)
+                    self.convert(rv, (**inner).clone(), repr, w, wr)
                 } else {
                     let held = (**inner).clone();
                     let o = self.materialise(rv, ty.clone(), repr);
@@ -815,92 +829,46 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Widening a value that may be absent into a tagged type that may be.
-    ///
-    /// The cell is built only where there is something to put in it, so the
-    /// absent case stays the null pointer it already was and a later test for
-    /// it still answers.
-    /// An option into a union naming its absence as a member.
-    ///
-    /// `number | null` into `number | bigint | string | null | Uint8Array` is
-    /// the shape: a double with a spare NaN on one side and a tagged pointer
-    /// on the other, so the two representations have to be told apart at run
-    /// time and each side tagged for what it is.
-    fn widen_opt_into_sum(
-        &mut self,
-        rv: RValue,
-        ty: Ty,
-        repr: Repr,
-        want: &Ty,
-        wr: Repr,
+    /// Convert an optional payload through the ordinary conversion path,
+    /// preserving each absent value without allocating a wrapper around it.
+    fn convert_optional(
+        &mut self, rv: RValue, ty: Ty, repr: Repr, want: &Ty, wr: Repr,
     ) -> (RValue, Ty, Repr) {
-        let o = self.materialise(rv, ty.clone(), repr);
+        let value = self.materialise(rv, ty.clone(), repr);
         let out = self.temp(want.clone(), wr);
-        let here = self.fresh();
-        let gone = self.fresh();
+        let present = self.fresh();
+        let absent = self.fresh();
         let join = self.fresh();
-        let absent = self.is_nullish(o.clone(), &ty);
-        self.terminate(Term::If { cond: absent, then: gone, else_: here });
-
-        self.start(gone);
-        // Which of the two absences the option carries. A `T | null` becomes
-        // the union's `null` and a `T | undefined` its `undefined`; where the
-        // option admits both, `null` is what the value already is.
-        let nullish = ty.nullish().unwrap_or(crate::ty::Nullish::UNDEF);
-        let (miss, mty) = if nullish.null {
-            (RValue::Use(Operand::Const(Const::Null)), Ty::Null)
-        } else {
-            (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef)
+        let missing = self.is_nullish(value.clone(), &ty);
+        self.terminate(Term::If { cond: missing, then: absent, else_: present });
+        self.start(absent);
+        let nullish = ty.nullish().expect("an optional source");
+        let write_absent = |this: &mut Self, literal: Const, literal_ty: Ty| {
+            let (rv, _, _) = this.convert(RValue::Use(Operand::Const(literal)), literal_ty, Repr::F64, want, wr);
+            this.emit(StmtKind::Assign(Place::Local(out), rv));
+            this.terminate(Term::Goto(join));
         };
-        let (miss, _, _) = self.convert(miss, mty, Repr::F64, want, wr);
-        self.emit(StmtKind::Assign(Place::Local(out), miss));
-        self.terminate(Term::Goto(join));
-
-        self.start(here);
-        // The inner type, read out of the option first: a `number | null` is a
-        // double here and the union wants it boxed under a tag, which is the
-        // ordinary conversion once the absence is out of the way.
+        if nullish.null && nullish.undef {
+            let is_null = self.into_temp(RValue::Binary(BinOp::Eq,
+                value.clone(), Operand::Const(Const::Null)), Ty::Bool, Repr::Int);
+            let null = self.fresh();
+            let undefined = self.fresh();
+            self.terminate(Term::If { cond: is_null, then: null, else_: undefined });
+            self.start(null);
+            write_absent(self, Const::Null, Ty::Null);
+            self.start(undefined);
+            write_absent(self, Const::Undef, Ty::Undef);
+        } else if nullish.null {
+            write_absent(self, Const::Null, Ty::Null);
+        } else {
+            write_absent(self, Const::Undef, Ty::Undef);
+        }
+        self.start(present);
         let inner = ty.inner().clone();
-        let ir = if inner.is_num() { Repr::F64 } else { wr };
-        let (held, _, _) = self.convert(RValue::Use(o), ty.clone(), repr, &inner, ir);
-        let (wrapped, _, _) = self.convert(held, inner, ir, want, wr);
-        self.emit(StmtKind::Assign(Place::Local(out), wrapped));
-        self.terminate(Term::Goto(join));
-
-        self.start(join);
-        (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr)
-    }
-
-    fn widen_opt_tagged(
-        &mut self,
-        rv: RValue,
-        ty: Ty,
-        repr: Repr,
-        want: &Ty,
-        wr: Repr,
-    ) -> (RValue, Ty, Repr) {
-        let o = self.materialise(rv, ty.clone(), repr);
-        let out = self.temp(want.clone(), wr);
-        let here = self.fresh();
-        let gone = self.fresh();
-        let join = self.fresh();
-        let absent = self.is_nullish(o.clone(), &ty);
-        self.terminate(Term::If { cond: absent, then: gone, else_: here });
-        self.start(gone);
-        self.emit(StmtKind::Assign(
-            Place::Local(out),
-            RValue::Use(Operand::Const(Const::Undef)),
-        ));
-        self.terminate(Term::Goto(join));
-        self.start(here);
-        // At the full type rather than its inner one: where the absence is
-        // boxed, which is what `boolean | undefined` is, the value here is
-        // still the box and saying it is a `boolean` handed a pointer to the
-        // `select` that picks the singleton. Where the inner type is a
-        // pointer the two are the same value and this costs nothing.
-        let (wrapped, _, _) =
-            self.convert(RValue::Use(o), ty.clone(), repr, want.inner(), wr);
-        self.emit(StmtKind::Assign(Place::Local(out), wrapped));
+        let ir = if inner.is_num() { Repr::F64 } else { repr };
+        let (held, _, _) = self.convert(RValue::Use(value), ty, repr, &inner, ir);
+        let (converted, _, _) = self.convert(held, inner, ir, want, wr);
+        self.emit(StmtKind::Assign(Place::Local(out), converted));
         self.terminate(Term::Goto(join));
         self.start(join);
         (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr)

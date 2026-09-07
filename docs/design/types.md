@@ -106,6 +106,13 @@ alongside the receiver release, preserving equality across function adapters.
 Data-property views and dynamically optional function-property views still need
 separate support; this does not turn those interfaces into concrete layouts.
 
+Optional payload conversion uses one nullish split for tagged values, callable
+adapters, and interface views. It preserves null and undefined separately and
+converts only the present payload. Unknown-to-optional casts keep their checked
+tag test before unboxing. Optional numbers retain the specific null/undefined
+NaN sentinel, and canonical identity operations preserve both absent pointers.
+`t_optional_payload_conversion.ts` covers these conversions and identities.
+
 Witness entries are MIR bodies built with the function adapter's argument and
 return conversions. Fixed/rest repacking, omitted optional parameters, boxed
 results, nested callable conversions, and discarded owned results therefore use
