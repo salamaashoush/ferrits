@@ -364,7 +364,13 @@ impl<'a> Infer<'a> {
                 }
             }
             Expression::BigIntLiteral(_) => Ty::BigInt,
-            Expression::BooleanLiteral(_) => Ty::Bool,
+            Expression::BooleanLiteral(b) => {
+                if self.const_ctx || self.hint_has(hint, &|t| matches!(t, Ty::BoolLit(_))) {
+                    Ty::BoolLit(b.value)
+                } else {
+                    Ty::Bool
+                }
+            },
             // A string literal takes a literal type only where one is wanted.
             // Everywhere else it is a `string`, so `let s = "a"` stays widened
             // the way `let` does in TypeScript. Giving it the literal type even

@@ -2279,6 +2279,7 @@ impl<'a> Infer<'a> {
     /// built the same way or two spellings of one type would not be equal.
     pub(super) fn assemble_union(&mut self, span: Span, u: UnionParts) -> Ty {
         let UnionParts { n, mut lits, mut nums, mut members } = u;
+        Self::normalize_boolean_members(&mut members);
         if !lits.is_empty() {
             lits.sort();
             lits.dedup();
@@ -3522,7 +3523,7 @@ impl<'a> Infer<'a> {
         i
     }
 
-    pub(super) fn intern_sum(&mut self, mut members: Vec<Ty>) -> u32 {
+    fn normalize_boolean_members(members: &mut Vec<Ty>) {
         // `true | false` is `boolean`, and so is `boolean | true`. Both
         // spellings would otherwise want two tags for one slot: a literal
         // boolean is held as the singleton a `boolean` is, and the encoding
@@ -3535,6 +3536,10 @@ impl<'a> Infer<'a> {
                 members.push(Ty::Bool);
             }
         }
+    }
+
+    pub(super) fn intern_sum(&mut self, mut members: Vec<Ty>) -> u32 {
+        Self::normalize_boolean_members(&mut members);
         // The order is the type's own rather than a string built out of it:
         // this runs once per union the program spells, and formatting every
         // member to compare them was an allocation per member per union.
@@ -5428,14 +5433,13 @@ impl<'a> Infer<'a> {
             // time; what they buy is that the set of values is known, which is
             // what makes `100 | 101 | 102` reject `999` the way `tsc` does.
             //
-            // A boolean literal type is `boolean`: `true` and `false` are the
-            // whole of that type, so a set of them buys nothing. A fractional
-            // one is refused by name, because membership is an equality
+            // Boolean literals retain their value for compatibility and flow
+            // analysis. A fractional numeric literal is refused because membership is an equality
             // between doubles and two spellings of the same fraction are not
             // always the same double.
             TSType::TSLiteralType(l) => match &l.literal {
                 TSLiteral::StringLiteral(sl) => Ty::StrLit(sl.value.as_str().to_string()),
-                TSLiteral::BooleanLiteral(_) => Ty::Bool,
+                TSLiteral::BooleanLiteral(b) => Ty::BoolLit(b.value),
                 TSLiteral::NumericLiteral(nl) => match whole(nl.value) {
                     Some(v) => Ty::NumSet(vec![v]),
                     None => {

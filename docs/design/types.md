@@ -161,9 +161,11 @@ call from every test. A `string | number` assigned to a `string | number |
 boolean` moves nothing, the tags being renumbered rather than the value
 walked. A set of numeric literals, `100 | 101 | 102`, is held exactly as a
 `number` is, and what the set buys is which values a program may write: `999`
-there is the error `tsc` reports. A boolean literal type stays `boolean`, and
-a fractional literal in a set is refused where it is written, membership
-being an equality between doubles.
+there is the error `tsc` reports. Boolean literal types retain `true` or `false`
+for checking while sharing the boolean representation. Both literals together,
+or either beside `boolean`, normalize to `boolean` through the same rule used
+when assembling and interning unions. A fractional numeric literal in a set is
+refused where it is written, membership being an equality between doubles.
 
 A sum is compared by what its slot holds, in the three places a comparison
 happens and no fourth: `===`, a collection's key, and a scan by `includes` or
