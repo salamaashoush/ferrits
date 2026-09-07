@@ -2696,12 +2696,15 @@ pub fn unknown_members() -> Vec<Ty> {
 /// no class, no `Date` and no object literal, which is most of what `object`
 /// means.
 pub fn object_members() -> Vec<Ty> {
-    let mut ms: Vec<Ty> = unknown_members()
-        .into_iter()
-        .filter(|m| !matches!(m, Ty::Str | Ty::Num | Ty::Bool | Ty::Null))
-        .collect();
-    ms.push(Ty::Described);
-    ms
+    non_nullish_members().into_iter()
+        .filter(|m| !matches!(m, Ty::Str | Ty::Num | Ty::Bool))
+        .collect()
+}
+
+/// All non-nullish values, the domain of `NonNullable<unknown>` and `{}`.
+pub fn non_nullish_members() -> Vec<Ty> {
+    unknown_members().into_iter().filter(|m| !matches!(m, Ty::Null))
+        .chain([Ty::Described]).collect()
 }
 
 /// Whether a tagged type's array tag stands for any array, its record tag for

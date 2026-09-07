@@ -2393,6 +2393,7 @@ impl<'a> Infer<'a> {
         }
         match members.len() {
             0 => match (n.null, n.undef) {
+                (false, false) => Ty::Never,
                 (true, false) => Ty::Null,
                 (false, true) => Ty::Undef,
                 _ => Ty::Undef,
@@ -3653,15 +3654,35 @@ impl<'a> Infer<'a> {
         Some(Ty::Union(self.a.unions.len() as u32 - 1))
     }
 
-    /// `Partial`, `Required`, `Readonly` and `NonNullable`, which are one
-    /// rule each over what a field may be.
-    ///
-    /// `Readonly` is the identity: nothing here writes through a type, so
-    /// there is no second layout for it to name. The other three rewrite every
-    /// field's type and keep the layout, which is why they are free.
+    /// Remove nullish alternatives using the same union normalization as `|`.
+    /// `unknown` must expand to the non-nullish value domain, including boxes
+    /// for classes and other described values, rather than remain the top type.
+    fn non_nullable(&mut self, span: Span, ty: Ty) -> Ty {
+        // TypeScript keeps `void & {}` distinct from `never`, even though
+        // undefined is excluded. Do not replace that opaque intersection
+        // with an empty union and give conditional types the wrong answer.
+        if ty == Ty::Void {
+            self.err(span, "a non-nullish void intersection is not represented yet");
+            return Ty::Error;
+        }
+        let mut parts = UnionParts::default();
+        self.collect_member(ty, &mut parts);
+        if parts.members.contains(&Ty::Unknown) {
+            parts = UnionParts::default();
+            for member in crate::ty::non_nullish_members() {
+                self.collect_member(member, &mut parts);
+            }
+        }
+        parts.n = Nullish::default();
+        self.assemble_union(span, parts)
+    }
+
+    /// Object utility types and the shared non-nullish value operation.
+    /// Field modifiers preserve the existing layout; NonNullable normalizes
+    /// the value domain before any field projection is considered.
     fn map_fields(&mut self, span: Span, name: &str, t: Ty) -> Ty {
         if name == "NonNullable" {
-            return t.inner().clone();
+            return self.non_nullable(span, t);
         }
         if name == "Readonly" {
             return t;
@@ -5611,23 +5632,24 @@ impl<'a> Infer<'a> {
                 // here, and `any & T` is `any` there, so this narrows in the
                 // one direction the contract allows. Hono's renderer props
                 // are the shape that reaches it.
-                let empty = |me: &Self, t: &Ty| match t.inner() {
+                let empty = |me: &Self, t: &Ty| match t {
                     Ty::Shape(i) => {
                         let sh = &me.a.shapes[*i as usize];
                         sh.name.is_none() && sh.fields.is_empty()
                     }
-                    Ty::Unknown => true,
                     _ => false,
                 };
-                let kept: Vec<usize> =
-                    (0..all.len()).filter(|k| !empty(self, &all[*k])).collect();
+                let excludes_nullish = all.iter().any(|ty| empty(self, ty));
+                let kept: Vec<usize> = (0..all.len())
+                    .filter(|k| all[*k] != Ty::Unknown && !empty(self, &all[*k])).collect();
                 if kept.is_empty() {
-                    return all.into_iter().next().unwrap_or(Ty::Unknown);
+                    return if excludes_nullish { self.non_nullable(i.span, Ty::Unknown) } else { Ty::Unknown };
                 }
-                if kept.len() == 1 {
-                    return all[kept[0]].clone();
-                }
-                let parts: Vec<Ty> = kept.iter().map(|k| all[*k].clone()).collect();
+                let parts: Vec<Ty> = kept.iter().map(|k| {
+                    let ty = all[*k].clone();
+                    if excludes_nullish { self.non_nullable(i.span, ty) } else { ty }
+                }).collect();
+                if parts.len() == 1 { return parts[0].clone(); }
                 let written: Vec<&'a TSType<'a>> =
                     kept.iter().map(|k| &i.types[*k]).collect();
                 if let Some(intersection) = parts.iter().skip(1)
