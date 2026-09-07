@@ -1431,6 +1431,16 @@ impl<'a> Infer<'a> {
         // The name each of those was declared under, so an `extends` that
         // cannot resolve is held against the interface that wrote it.
         let mut named: Vec<String> = Vec::new();
+        // A name two `interface` declarations share is one type built from
+        // both, which the merge below does. The record rule cannot take one of
+        // those: its answer replaces the layout rather than adding to it.
+        let mut seen_names: HashSet<String> = HashSet::default();
+        let mut merged: HashSet<String> = HashSet::default();
+        for (name, _) in Self::type_decls(body) {
+            if !seen_names.insert(name.clone()) {
+                merged.insert(name);
+            }
+        }
         for (name, stmt) in Self::type_decls(body) {
             let name = name.as_str();
             self.defer_to(name);
@@ -1486,6 +1496,22 @@ impl<'a> Infer<'a> {
                     }
                 }
                 self.call_ifaces[file].insert(name.to_string(), f);
+                continue;
+            }
+            // The record half of the `JsonArray` rule below. An interface
+            // whose one member is an index signature is a name for the record
+            // that says the keys are not known, exactly as the
+            // `type X = { [k: string]: V }` beside it already is. Only the
+            // alias spelling asked `index_value`, so `interface JsonSchema {
+            // [x: string]: unknown }` reported that an index signature and
+            // named properties have no single representation, there being no
+            // named properties. A base or a second declaration makes it a
+            // mixture again and it stays refused.
+            if d.extends.is_empty()
+                && !merged.contains(name)
+                && let Some(v) = self.index_value(&d.body.body)
+            {
+                self.iface_alias[file].insert(name.to_string(), Ty::Dict(Box::new(v)));
                 continue;
             }
             let Some(&idx) = self.shape_by_name[file].get(name) else { continue };
