@@ -434,6 +434,17 @@ impl<'a> Infer<'a> {
                     continue;
                 }
                 if !written.contains(&name) {
+                    // Unless a declaration file is what declared it, which has
+                    // no code in it and so could not have been the write
+                    // either. `@types/node` says node has an `AbortController`
+                    // and a `FormData`; it is describing the host rather than
+                    // adding to it, and sixty-seven of those refused a program
+                    // for naming a global it never reads. What this compiler
+                    // has answers, and `undefined` names what it has not, at
+                    // the line that reads it.
+                    if self.graph.unit(f).declaration {
+                        continue;
+                    }
                     self.err(
                         id.span,
                         format!(
