@@ -1828,25 +1828,8 @@ impl<'a> Builder<'a> {
         sig: &FnSig,
         env_shape: u32,
     ) -> R<Body> {
-        self.body = Body::new(func.to_string(), (sig.ret.clone(), Repr::F64));
-        self.body.env_shape = Some(env_shape);
-        self.vars.clear();
-        self.loops.clear();
-        self.labels.clear();
-        self.unwind.clear();
-        self.unwind_entry.clear();
-        let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
-        self.body.params.push(env);
-        let mut given = Vec::new();
-        for (i, t) in sig.params.iter().enumerate() {
-            let l = self.body.new_local(t.clone(), Repr::F64, Some(format!("a{i}")));
-            self.body.params.push(l);
-            given.push(l);
-        }
-        let entry = self.fresh();
-        self.reachable.clear();
-        self.start_entry(entry);
-
+        let signature = sig.as_value();
+        let (env, taken, count) = self.start_adapter_body(func, &signature, Ty::Undef, Some(env_shape));
         let looked_up = self.into_temp(
             RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
             Ty::Class(cls.to_string()),
@@ -1857,49 +1840,9 @@ impl<'a> Builder<'a> {
             Ty::Class(cls.to_string()),
             Repr::F64,
         );
-        let mut args = vec![recv];
-        for (i, t) in sig.params.iter().enumerate() {
-            let want = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            let (rv, _, _) = self.convert(
-                RValue::Use(Operand::Copy(Place::Local(given[i]))),
-                t.clone(),
-                Repr::F64,
-                t,
-                want,
-            );
-            let v = self.into_temp(rv, t.clone(), want);
-            args.push(v);
-        }
-        // The count, for the same reason `fn_thunk` appends one: a bound
-        // method is reached through a closure, whose ABI carries no count, and
-        // the body behind it takes one wherever a parameter has a default.
-        if !sig.rest && sig.params.len() > sig.min_args {
-            args.push(Operand::Const(Const::Int(sig.params.len() as i64)));
-        }
-        let member = VSlot::Method(name.to_string());
-        let callee = match self.virtual_slot(cls, &member) {
-            Some(slot) => Callee::Virtual { recv: looked_up, class: cls.to_string(), slot },
-            None => Callee::Static(
-                self.exact_impl(cls, &member).unwrap_or_else(|| sig.ll_name.clone()),
-            ),
-        };
-        let rv = self.call_with(callee, args, sig.ret.clone(), sig.ret_repr);
-        if sig.ret == Ty::Void {
-            self.into_temp(rv, Ty::Void, Repr::Int);
-            self.terminate(Term::Return(None));
-        } else {
-            let v = self.into_temp(rv, sig.ret.clone(), sig.ret_repr);
-            let (conv, _, _) = self.convert(
-                RValue::Use(v),
-                sig.ret.clone(),
-                sig.ret_repr,
-                &sig.ret,
-                Repr::F64,
-            );
-            let out = self.into_temp(conv, sig.ret.clone(), Repr::F64);
-            self.terminate(Term::Return(Some(out)));
-        }
-        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+        let input = super::lambda::AdapterInput { sig: &signature, taken: &taken, count };
+        let (rv, ret, repr) = self.adapter_method_call(&input, cls, name, looked_up, recv);
+        Ok(self.finish_adapter_body(rv, ret, repr, &signature.ret))
     }
 
     /// A named function read as a value: a closure over nothing.

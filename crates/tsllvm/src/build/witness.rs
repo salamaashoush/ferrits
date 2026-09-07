@@ -35,6 +35,26 @@ impl<'a> Builder<'a> {
         self.witnesses.get_mut(symbol).expect("registered witness").entries = entries;
     }
 
+    /// Bound closures and interface entries share class dispatch and ABI
+    /// adaptation. Lookup and `this` are distinct for `a.method.bind(b)`.
+    pub(in crate::build) fn adapter_method_call(
+        &mut self, input: &AdapterInput<'_>, class: &str, member: &str,
+        looked_up: Operand, recv: Operand,
+    ) -> (RValue, Ty, Repr) {
+        let sig = self.a.classes[class].methods[member].clone();
+        let mut args = vec![recv];
+        args.extend(self.adapter_arguments(input, &sig.as_value(), &sig.param_repr));
+        if !sig.rest && sig.params.len() > sig.min_args {
+            args.push(Operand::Copy(Place::Local(input.count)));
+        }
+        let method = crate::infer::VSlot::Method(member.to_string());
+        let callee = match self.virtual_slot(class, &method) {
+            Some(slot) => Callee::Virtual { recv: looked_up, class: class.to_string(), slot },
+            None => Callee::Static(self.exact_impl(class, &method).unwrap_or(sig.ll_name)),
+        };
+        (self.call_with(callee, args, sig.ret.clone(), sig.ret_repr), sig.ret, sig.ret_repr)
+    }
+
     fn witness_entry(
         &mut self, symbol: &str, receiver: &Ty, member: &str,
         source: &crate::ty::FnTy, target: &crate::ty::FnTy,
@@ -43,18 +63,7 @@ impl<'a> Builder<'a> {
         let input = AdapterInput { sig: target, taken: &taken, count };
         let recv = Operand::Copy(Place::Local(data));
         let (rv, ret, repr) = if let Ty::Class(class) = receiver {
-            let sig = self.a.classes[class].methods[member].clone();
-            let mut args = vec![recv.clone()];
-            args.extend(self.adapter_arguments(&input, source, &sig.param_repr));
-            if !sig.rest && sig.params.len() > sig.min_args {
-                args.push(Operand::Copy(Place::Local(count)));
-            }
-            let method = crate::infer::VSlot::Method(member.to_string());
-            let callee = match self.virtual_slot(class, &method) {
-                Some(slot) => Callee::Virtual { recv, class: class.clone(), slot },
-                None => Callee::Static(self.exact_impl(class, &method).unwrap_or(sig.ll_name)),
-            };
-            (self.call_with(callee, args, sig.ret.clone(), sig.ret_repr), sig.ret, sig.ret_repr)
+            self.adapter_method_call(&input, class, member, recv.clone(), recv)
         } else if let Some((value, ty, repr)) = self.named_field_value(&recv, receiver, member, self.span)? {
             let callee = self.materialise(value, ty, repr);
             let args = self.adapter_arguments(&input, source, &[]);

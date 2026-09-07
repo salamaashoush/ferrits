@@ -4250,13 +4250,8 @@ impl<'a> Infer<'a> {
                     self.err(m.span, format!("`{base}` has no method `{prop}`"));
                     return Ty::Error;
                 };
-                for (arg, want) in c.arguments.iter().zip(&sig.params) {
-                    if let Some(e) = arg.as_expression() {
-                        let got = self.tc_expr(e, Some(want));
-                        self.check_assign(e.span(), &got, want);
-                    }
-                }
-                return sig.ret;
+                self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super` method");
+                return sig_result(&sig);
             }
             // `util.types.isDate(x)`, whose object is a namespace inside a
             // module rather than a module. The surface is named for the whole
