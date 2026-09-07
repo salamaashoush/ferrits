@@ -19,7 +19,7 @@ use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use oxc_allocator::Allocator;
+use oxc_allocator::{Allocator, CloneIn};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -122,6 +122,8 @@ pub struct Unit<'a> {
     /// writes without importing it. Every `@types` package reached by
     /// `/// <reference />` is one of these.
     pub global_script: bool,
+    /// A declaration-module view, retaining its physical source for diagnostics.
+    pub ambient: Option<String>,
     /// A `.json`, read at compile time and rewritten as the one constant it
     /// is. Carried so an import of a name node does not export from one can
     /// say which rule refused it rather than that the name is missing.
@@ -206,6 +208,9 @@ impl<'a> Unit<'a> {
     }
 
     pub fn display(&self) -> String {
+        if let Some(spec) = &self.ambient {
+            return format!("ambient module `{spec}` in {}", shortest(&self.path));
+        }
         // A file this binary unpacked itself is named by what a program calls
         // it rather than by where the unpacking put it: nothing can be done
         // with `~/.cache/tsllvm/runtime/<hash>/lib/temporal/index.ts`, and it
@@ -939,6 +944,9 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         resolver: code,
         dts,
         dts_roots: Vec::new(),
+        ambient: HashMap::default(),
+        ambient_units: HashMap::default(),
+        pending_references: Vec::new(),
     };
 
     let entry = absolute(entry);
@@ -983,18 +991,15 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
 
     let mut next = 0;
     while next < l.units.len() {
+        l.resolve_references();
         let id = next as FileId;
         next += 1;
         let t = Instant::now();
         let scan = {
             let u = &l.units[id as usize];
-            specifiers(u.program, &u.semantic, id, &mut l.errors)
+            specifiers(u.program, &u.semantic, id, u.global_script, &mut l.errors)
         };
-        let mut specs = scan.specs;
-        {
-            let u = &l.units[id as usize];
-            specs.extend(references(u.program, u.source));
-        }
+        let specs = scan.specs;
         l.units[id as usize].value_deps = scan.values;
         l.units[id as usize].body_deps = scan.body;
         l.units[id as usize].worker_specs = scan.workers;
@@ -1031,6 +1036,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         l.timing.specifiers += specs.len();
         let file = l.units[id as usize].path.clone();
         for (spec, span) in specs {
+            l.resolve_references();
             if l.units[id as usize].dep(&spec).is_some() {
                 continue;
             }
@@ -1047,7 +1053,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 || !l.units[id as usize].value_deps.contains(&spec);
             let worker = is_worker_key(&l.units[id as usize], &spec);
             let before = l.errors.len();
-            let dep = l.dep(&file, &spec, id, span, type_only);
+            let usage = if type_only { DependencyUse::Type } else { DependencyUse::Value };
+            let dep = l.dep(&file, &spec, id, span, usage);
             // A bare `new Worker("./w.ts")` is relative to the working
             // directory, which is node's rule, so compiling from a directory
             // that is not the file's does not find it. Node fails the same way
@@ -1116,6 +1123,13 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DependencyUse {
+    Value,
+    Type,
+    Reference,
+}
+
 struct Loader<'a> {
     alloc: &'a Allocator,
     units: Vec<Unit<'a>>,
@@ -1142,6 +1156,9 @@ struct Loader<'a> {
     /// One entry per package that ships a parallel tree, recorded from the
     /// pair its entry resolved to. See `parallel_dts`.
     dts_roots: Vec<(PathBuf, PathBuf)>,
+    ambient: HashMap<String, Vec<(FileId, &'a TSExternalModuleDeclaration<'a>)>>,
+    ambient_units: HashMap<String, Option<FileId>>,
+    pending_references: Vec<FileId>,
 }
 
 impl<'a> Loader<'a> {
@@ -1154,7 +1171,7 @@ impl<'a> Loader<'a> {
         spec: &str,
         from: FileId,
         span: Span,
-        type_only: bool,
+        usage: DependencyUse,
     ) -> Option<Dep> {
         // The TypeScript half first, because a name may be in both lists and
         // only one of them can answer it: `timers/promises` is a `lib/` file
@@ -1181,8 +1198,11 @@ impl<'a> Loader<'a> {
             let id = self.add(&path, Some((from, span)))?;
             return Some(Dep::File(id));
         }
-        if let Some(m) = builtin(spec) {
+        if usage != DependencyUse::Reference && let Some(m) = builtin(spec) {
             return Some(Dep::Builtin(m));
+        }
+        if usage == DependencyUse::Type && self.ambient.contains_key(spec) {
+            return self.ambient_unit(spec).map(Dep::File);
         }
         // A name in this project's own namespace that is not one of them.
         //
@@ -1200,7 +1220,8 @@ impl<'a> Loader<'a> {
             return None;
         }
         let bare = spec.trim_start_matches("node:");
-        if spec.starts_with("node:") || (NODE_BUILTINS.contains(&bare) && !spec.starts_with('.')) {
+        if usage != DependencyUse::Reference
+            && (spec.starts_with("node:") || (NODE_BUILTINS.contains(&bare) && !spec.starts_with('.'))) {
             self.err(from, span, format!("`{spec}` is not one of the node modules this compiler implements"));
             return None;
         }
@@ -1213,7 +1234,7 @@ impl<'a> Loader<'a> {
         // Only where the declaration is one. A local `import type { T } from
         // "./t"` answers `./t.ts`, which is not a `.d.ts` and is the file that
         // types itself, so it falls through to the resolution it always had.
-        if type_only
+        if usage != DependencyUse::Value
             && let Ok(r) = self.dts.resolve_dts(file, spec)
         {
             let p = absolute(r.path());
@@ -1730,7 +1751,9 @@ impl<'a> Loader<'a> {
         if !source_type.is_commonjs() {
             source_type = source_type.with_module(true);
         }
-        Some(self.parse_unit(path, source, source_type, false))
+        let id = self.parse_unit(path, source, source_type, false);
+        self.discover_declarations(id);
+        Some(id)
     }
 
     /// Source modules and generated JSON modules use one parser, semantic
@@ -1751,13 +1774,14 @@ impl<'a> Loader<'a> {
                 self.errors.push(Error { file: id, span, msg: d.message.to_string() });
             }
         }
-        self.register_program(path, source, parsed.program, json)
+        self.register_program(path, source, parsed.program, json, None)
     }
 
     /// Give a program its own lexical scope and disjoint node and symbol ids.
     /// This is independent of how its AST was obtained.
     fn register_program(
         &mut self, path: PathBuf, source: &'a str, program: Program<'a>, json: bool,
+        ambient: Option<String>,
     ) -> FileId {
         let id = self.units.len() as FileId;
         let source_type = program.source_type;
@@ -1784,11 +1808,12 @@ impl<'a> Loader<'a> {
         self.sym_base += semantic.scoping().symbols_len();
 
         let declaration = source_type.is_typescript_definition();
-        let global_script = declaration && !program.body.iter().any(is_external_module_indicator);
-        self.by_path.insert(path.clone(), id);
+        let global_script = declaration && ambient.is_none() && !program.body.iter().any(is_external_module_indicator);
+        if ambient.is_none() { self.by_path.insert(path.clone(), id); }
         self.units.push(Unit {
             declaration,
             global_script,
+            ambient,
             json,
             types: None,
             path,
@@ -1803,6 +1828,80 @@ impl<'a> Loader<'a> {
             worker_specs: HashMap::default(),
         });
         id
+    }
+
+    /// Register named ambient declarations before resolving imports that may
+    /// refer to them, including declarations reached through references.
+    fn discover_declarations(&mut self, id: FileId) {
+        let unit = &self.units[id as usize];
+        let program = unit.program;
+        if unit.global_script {
+            for statement in &program.body {
+                if let Statement::TSExternalModuleDeclaration(module) = statement {
+                    let name = module.id.value.to_string();
+                    self.ambient.entry(name.clone()).or_default().push((id, module));
+                    if self.ambient_units.get(&name).is_some_and(Option::is_some) {
+                        self.ambient_merge_error(&name, id, module.span);
+                    }
+                }
+            }
+        }
+        self.pending_references.push(id);
+    }
+
+    /// Reference closures are discovered with a worklist, so a long chain of
+    /// declaration files does not consume the compiler's call stack.
+    fn resolve_references(&mut self) {
+        while let Some(id) = self.pending_references.pop() {
+            let unit = &self.units[id as usize];
+            let refs = references(unit.program, unit.source);
+            let path = unit.path.clone();
+            for (spec, span) in refs {
+                let key = format!("\0reference:{spec}");
+                if self.units[id as usize].dep(&key).is_some() { continue; }
+                if let Some(dep) = self.dep(&path, &spec, id, span, DependencyUse::Reference) {
+                    self.units[id as usize].deps.push((key, dep));
+                }
+            }
+        }
+    }
+
+    fn ambient_merge_error(&mut self, spec: &str, file: FileId, span: Span) {
+        self.ambient_units.insert(spec.to_string(), None);
+        self.err(file, span, format!("merging ambient module `{spec}` declaration scopes is not implemented yet"));
+    }
+
+    /// An ambient body is a module with its own bindings. Clone its AST into
+    /// the ordinary registration path, keeping source spans for diagnostics.
+    fn ambient_unit(&mut self, spec: &str) -> Option<FileId> {
+        if let Some(id) = self.ambient_units.get(spec) { return *id; }
+        let parts = self.ambient.get(spec)?;
+        let &(source_file, declaration) = parts.first()?;
+        if parts.len() != 1 {
+            self.ambient_merge_error(spec, source_file, declaration.span);
+            return None;
+        }
+        let unit = &self.units[source_file as usize];
+        let path = unit.path.clone();
+        let source = unit.source;
+        let ast = oxc_ast::builder::AstBuilder::new(self.alloc);
+        let mut program = Program::new(
+            declaration.span, unit.program.source_type, source,
+            oxc_allocator::Vec::new_in(&ast), None,
+            oxc_allocator::Vec::new_in(&ast), oxc_allocator::Vec::new_in(&ast), &ast,
+        );
+        if let Some(body) = &declaration.body {
+            for statement in &body.body {
+                let statement = statement.clone_in(self.alloc);
+                let statement = if statement.is_declaration() {
+                    Statement::new_export_declaration(statement.span(), statement.into_declaration(), &ast)
+                } else { statement };
+                program.body.push(statement);
+            }
+        }
+        let id = self.register_program(path, source, program, false, Some(spec.to_string()));
+        self.ambient_units.insert(spec.to_string(), Some(id));
+        Some(id)
     }
 
     /// The project's own package manager, run once, because a dependency the
@@ -2110,7 +2209,7 @@ fn references(program: &Program<'_>, source: &str) -> Vec<(String, Span)> {
         };
         let Some(value) = quote[1..].split(q).next() else { continue };
         let spec = match key.trim() {
-            "path" if value.starts_with('.') => value.to_string(),
+            "path" if value.starts_with('.') || Path::new(value).is_absolute() => value.to_string(),
             "path" => format!("./{value}"),
             "types" => value.to_string(),
             _ => continue,
@@ -2150,6 +2249,7 @@ fn specifiers<'a>(
     program: &'a Program<'a>,
     sem: &'a Semantic<'a>,
     file: FileId,
+    ambient_declarations: bool,
     errors: &mut Vec<Error>,
 ) -> Scan {
     let mut v = Specs {
@@ -2163,6 +2263,7 @@ fn specifiers<'a>(
         worker_names: HashSet::default(),
         depth: 0,
         types: 0,
+        ambient_declarations,
         sem,
         file,
         errors,
@@ -2184,6 +2285,7 @@ fn specifiers<'a>(
 }
 
 struct Specs<'a, 'e> {
+    ambient_declarations: bool,
     out: Vec<(String, Span)>,
     /// The specifiers this file reaches for a *value*, which is what decides
     /// evaluation order. `import type { T } from "./t"` reaches for a type and
@@ -2288,6 +2390,12 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         self.visit_expression(&it.left);
         if !dead_right {
             self.visit_expression(&it.right);
+        }
+    }
+
+    fn visit_ts_external_module_declaration(&mut self, declaration: &TSExternalModuleDeclaration<'a>) {
+        if !self.ambient_declarations {
+            walk::walk_ts_external_module_declaration(self, declaration);
         }
     }
 
