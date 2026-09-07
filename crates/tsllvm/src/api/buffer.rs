@@ -10,7 +10,7 @@
 //!
 //! The chain is `Buffer.prototype`, then `Uint8Array.prototype`, then the
 //! shared `%TypedArray%.prototype`, which is the one the specification has and
-//! is what `api::own_surfaces_of` spells out. Everything not named here comes
+//! is what `api::inherited` spells out. Everything not named here comes
 //! from one of the other two: `subarray`, `slice`, `fill`, `indexOf` and the
 //! callback methods are all a typed array's and need nothing of their own.
 //!

@@ -1494,11 +1494,7 @@ pub fn property(module: &str, name: &str) -> Option<Ty> {
 fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
     match t.inner() {
         Ty::TypedArray(crate::ty::Prim::U8) => &["Uint8Array.prototype"],
-        // Node's `Buffer` inherits from `Uint8Array`, which inherits from
-        // `%TypedArray%`, and the chain is spelled out because each level has
-        // members the one below does not: `readUInt32BE` is a `Buffer`'s,
-        // `toBase64` is a `Uint8Array`'s, and `subarray` is shared.
-        Ty::TypedArray(crate::ty::Prim::U8B) => &["Buffer.prototype", "Uint8Array.prototype"],
+        Ty::TypedArray(crate::ty::Prim::U8B) => &["Buffer.prototype"],
         // The `BigInt64Array` pair shadows every shared member that takes or
         // answers an element. Those are shaped for a `number` and would hand
         // the runtime a double where the value is a counted pointer, which is
@@ -1507,10 +1503,10 @@ fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
         // The four event subclasses, each of which is an `Event` as well:
         // `type` is declared once and `code` is a `CloseEvent`'s alone, which
         // is the same structure the typed array widths have.
-        Ty::MessageEvent => &["MessageEvent.prototype", "Event.prototype"],
-        Ty::CloseEvent => &["CloseEvent.prototype", "Event.prototype"],
-        Ty::ErrorEvent => &["ErrorEvent.prototype", "Event.prototype"],
-        Ty::CustomEvent => &["CustomEvent.prototype", "Event.prototype"],
+        Ty::MessageEvent => &["MessageEvent.prototype"],
+        Ty::CloseEvent => &["CloseEvent.prototype"],
+        Ty::ErrorEvent => &["ErrorEvent.prototype"],
+        Ty::CustomEvent => &["CustomEvent.prototype"],
         // A function value's own surface. `surface_of` has no arm for one, a
         // closure carrying no builtin row, so `prototype_surface` is where it
         // was said and only a property read went through that: `f.call` and
@@ -1521,11 +1517,37 @@ fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
     }
 }
 
+/// What a surface inherits, nearest first, named rather than typed.
+///
+/// Node's `Buffer` inherits from `Uint8Array`, which inherits from
+/// `%TypedArray%`, and each level has members the one below does not:
+/// `readUInt32BE` is a `Buffer`'s, `toBase64` is a `Uint8Array`'s, and
+/// `subarray` is shared. The four event subclasses are the same structure.
+///
+/// A receiver's type used to carry the chain and a surface's name used to
+/// carry one level of it, so the two answered different questions: `buf.fill`
+/// resolved on `%TypedArray%.prototype` while `surface_has("Buffer.prototype",
+/// "fill")` said no. `@types/node` merging into `interface Buffer` therefore
+/// read as thirty-seven members declared with nothing giving them a body, and
+/// `"fill" in Buffer.prototype` folded to `false` for a member that is there,
+/// which is a wrong answer rather than an error.
+fn inherited(surface: &str) -> &'static [&'static str] {
+    match surface {
+        "Buffer.prototype" => &["Uint8Array.prototype", "TypedArray.prototype"],
+        "Uint8Array.prototype" => &["TypedArray.prototype"],
+        "MessageEvent.prototype" | "CloseEvent.prototype" | "ErrorEvent.prototype"
+        | "CustomEvent.prototype" => &["Event.prototype"],
+        _ => &[],
+    }
+}
+
 /// The member a lookup finds, its own surface before the one it inherits.
 fn on_surface(recv: &Ty, name: &str, half: Half) -> Option<&'static Member> {
     for s in own_surfaces_of(recv) {
-        if let Some(m) = index().get(&(*s, name, half)) {
-            return Some(m);
+        for s in std::iter::once(s).chain(inherited(s)) {
+            if let Some(m) = index().get(&(*s, name, half)) {
+                return Some(m);
+            }
         }
     }
     let s = surface_of(recv)?;
@@ -1545,7 +1567,12 @@ pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
 /// matters: an extension on the narrower one wins, the way a built member on
 /// it already does.
 pub fn surfaces_for(recv: &Ty) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = own_surfaces_of(recv).to_vec();
+    let mut out: Vec<&'static str> = Vec::new();
+    for s in own_surfaces_of(recv).iter().flat_map(|s| std::iter::once(s).chain(inherited(s))) {
+        if !out.contains(s) {
+            out.push(s);
+        }
+    }
     if let Some(s) = surface_of(recv)
         && !out.contains(&s)
     {
@@ -1681,7 +1708,8 @@ pub fn surface_has(surface: &str, name: &str) -> Option<bool> {
     if !surfaces().contains(surface) {
         return None;
     }
-    Some(find(surface, name).is_some_and(|m| m.lower.unbuilt(surface, name).is_none()))
+    let built = |s: &str| find(s, name).is_some_and(|m| m.lower.unbuilt(s, name).is_none());
+    Some(std::iter::once(surface).chain(inherited(surface).iter().copied()).any(built))
 }
 
 /// `node:fs` and `fs` name the same module; anything else is not one we have.
