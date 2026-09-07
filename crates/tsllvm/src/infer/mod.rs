@@ -2813,17 +2813,8 @@ fn analyze_once<'a>(
     // after a layout is computed would be a wrong answer rather than a coarse
     // one. Returns settle inside the same walk, the two being mutually
     // recursive.
-    // What a class's own members answer, where they said nothing and their
-    // bodies say something. Before `infer_params`, which does nothing at all
-    // for a program with every parameter annotated, and in rounds because a
-    // member may answer what another one does.
-    for _ in 0..3 {
-        for f in inf.code.clone() {
-            inf.file = f;
-            let body = &graph.unit(f).program.body;
-            inf.infer_member_returns(body);
-        }
-    }
+    // Member inference also runs when every function parameter is annotated.
+    inf.infer_members();
     inf.infer_params();
     // A getter whose body settled nothing still has none. Reported here rather
     // than where the class was declared, which is before any body is typed.
