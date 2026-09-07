@@ -6671,14 +6671,7 @@ impl<'a> Infer<'a> {
             && self.class_value(&h.expression).is_none()
             && self.generic_class_value(&h.expression).is_none()
         {
-            let actual = self.resolve_constructor_class(&h.expression);
-            match self.tc_expr(&h.expression, None) {
-                Ty::Fn(sig) if sig.construct => {
-                    self.a.class_base_signatures.insert(name.to_string(), (*sig).clone());
-                    actual.or_else(|| self.constructor_class(&h.expression))
-                },
-                _ => None,
-            }
+            self.constructed_base(&h.expression, name).0
         } else { None };
         let base = match runtime_base.or_else(|| self.class_value(&h.expression)) {
             Some(k) => k,
@@ -6715,6 +6708,43 @@ impl<'a> Infer<'a> {
         self.set_base(name, &base);
     }
 
+    /// The class a base expression constructs, and whether typing it failed.
+    ///
+    /// `class X extends make()` names no class, so what the base is comes from
+    /// the value rather than the name, and three sources answer in order. The
+    /// factory's own returns are first, `callable_returns` reading them off
+    /// its body, because that names the class exactly and survives an
+    /// annotation that widened the return to a base of it. The expression
+    /// itself is second. The construct signature's own result is last, for a
+    /// factory with no body anywhere for either to read:
+    /// `declare const make: () => typeof Base` says what it makes, and
+    /// `class X extends make()` used to report that it needed a concrete
+    /// instance layout with one named two tokens away.
+    ///
+    /// One function because there are two callers, a local class and a module
+    /// one, and they are the two halves this compiler writes by hand and can
+    /// let disagree. They did: only one of them recorded the base signature
+    /// against the right name.
+    fn constructed_base(&mut self, expression: &'a Expression<'a>, key: &str) -> (Option<String>, bool) {
+        let actual = self.resolve_constructor_class(expression);
+        let ty = self.tc_expr(expression, None);
+        if matches!(ty, Ty::Error) {
+            return (None, true);
+        }
+        let Ty::Fn(sig) = ty else { return (None, false) };
+        if !sig.construct {
+            return (None, false);
+        }
+        self.a.class_base_signatures.insert(key.to_string(), (*sig).clone());
+        let found = actual
+            .or_else(|| self.constructor_class(expression))
+            .or_else(|| match sig.ret.inner() {
+                Ty::Class(class) => Some(class.clone()),
+                _ => None,
+            });
+        (found, false)
+    }
+
     fn set_base(&mut self, name: &str, base: &str) {
         if let Some(c) = self.a.classes.get_mut(name) {
             c.base = Some(base.to_string());
@@ -6736,16 +6766,10 @@ impl<'a> Infer<'a> {
             self.file = file;
             self.scope = scope;
             let heritage = class.heritage.as_ref().unwrap();
-            let actual = self.resolve_constructor_class(&heritage.expression);
-            let ty = self.tc_expr(&heritage.expression, None);
-            let base = match ty {
-                Ty::Fn(sig) if sig.construct => {
-                    self.a.class_base_signatures.insert(key.clone(), (*sig).clone());
-                    actual.or_else(|| self.constructor_class(&heritage.expression))
-                },
-                Ty::Error => continue,
-                _ => None,
-            };
+            let (base, refused) = self.constructed_base(&heritage.expression, &key);
+            if refused {
+                continue;
+            }
             let Some(base) = base else {
                 // A class a declaration file declares is a type there and
                 // never a layout: its value cannot cross the boundary and an
