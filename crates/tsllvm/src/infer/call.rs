@@ -4274,6 +4274,11 @@ impl<'a> Infer<'a> {
                 // gets. The export list carries no `func` for one, and this
                 // path knew only that, so `Effect.map(...)` read as `map` is
                 // not a function: that is Effect's whole public surface.
+                if let Dep::File(file) = dep
+                    && let Some(symbol) = self.exports[file as usize].get(&prop).and_then(|export| export.var)
+                {
+                    self.ensure_const_type(symbol);
+                }
                 if crate::infer::module_value_fn(&self.a, dep, &prop) {
                     return self.tc_value_call(c);
                 }

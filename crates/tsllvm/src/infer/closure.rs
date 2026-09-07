@@ -125,6 +125,17 @@ impl<'a> Infer<'a> {
         self.callable_origin(expression)
     }
 
+    /// A value used during heritage or return inference may precede its
+    /// initializer's ordinary checking pass. Resolve immutable values from
+    /// their source instead of inventing a numeric type for a missing entry.
+    pub(super) fn ensure_const_type(&mut self, symbol: SymbolId) {
+        if !self.initializers_ready || self.var_ty_of(symbol).is_some() { return; }
+        self.with_const_initializer(symbol, |me, initializer| {
+            me.type_const_initializer(symbol, initializer);
+            Some(())
+        });
+    }
+
     /// Resolve a module initializer in its own lexical and type scope. Both
     /// constructor values and factory closures use the same recursion guard.
     fn with_const_initializer<T>(
@@ -136,7 +147,15 @@ impl<'a> Infer<'a> {
         let saved_file = std::mem::replace(&mut self.file, initializer.file);
         let saved_scope = std::mem::replace(&mut self.scope, 0);
         let saved_types = std::mem::take(&mut self.type_params);
+        let saved_fn = self.cur_fn.take();
+        let saved_class = self.cur_class.take();
+        let saved_this = std::mem::take(&mut self.this_sym);
+        let saved_narrowed = std::mem::take(&mut self.narrowed);
         let result = resolve(self, initializer);
+        self.cur_fn = saved_fn;
+        self.cur_class = saved_class;
+        self.this_sym = saved_this;
+        self.narrowed = saved_narrowed;
         self.file = saved_file;
         self.scope = saved_scope;
         self.type_params = saved_types;
@@ -150,6 +169,7 @@ impl<'a> Infer<'a> {
         // erased initializer type such as `any`.
         let hint = initializer.annotation.map(|annotation| self.resolve(&annotation.type_annotation))
             .or_else(|| self.var_ty_of(symbol).cloned());
+        if let Some(hint) = &hint { self.set_var_ty(symbol, hint.clone()); }
         let actual = self.tc_expr(initializer.expression, hint.as_ref());
         self.set_var_ty(symbol, hint.unwrap_or(actual));
     }

@@ -555,6 +555,7 @@ impl<'a> Infer<'a> {
                             return t;
                         }
                     }
+                    self.ensure_const_type(s);
                     match self.var_ty_of(s) {
                         Some(t) => t.clone(),
                         None => match self.fn_sig(id.name.as_str()) {

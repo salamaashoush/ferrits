@@ -715,6 +715,7 @@ impl<'a> Infer<'a> {
                 self.reached(f, prop, span);
                 let Some(e) = self.exported(f, prop, span) else { return Ty::Error };
                 if let Some(v) = e.var {
+                    self.ensure_const_type(v);
                     return self.a.var_ty.get(&v).cloned().unwrap_or(Ty::Num);
                 }
                 if let Some(k) = &e.func {

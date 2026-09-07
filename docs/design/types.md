@@ -337,8 +337,12 @@ module's type scope, even when a generic factory first needs them. A known
 constructor keeps its entry through an `as any` assertion; a public constructor
 annotation still determines the interface exposed by a derived class. The
 initializer record retains that annotation so on-demand resolution can retry it
-after its referenced interfaces are defined. Constructor values and factory
-closures share the same scope restoration and recursion guard.
+after its referenced interfaces are defined. Missing immutable value types are
+also resolved from their initializers when heritage or return inference needs
+them, after module declarations are bound. Both identifier and namespace-member
+reads use this path. Constructor values and factory closures share its scope
+restoration and recursion guard; caller-specific `this`, class, and narrowing
+state do not leak into module initializers.
 Immutable closure factories, including aliases and re-exports, retain the
 concrete class found in their checked body. Named functions and lambdas share
 that return-origin walk. It tracks returned functions as well as constructors,

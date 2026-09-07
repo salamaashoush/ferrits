@@ -2112,6 +2112,8 @@ pub struct Infer<'a> {
     class_sources: HashMap<String, (FileId, u32, &'a Class<'a>)>,
     pending_bases: Vec<String>,
     const_initializers: HashMap<SymbolId, ConstInitializer<'a>>,
+    /// On-demand value resolution starts after module declarations are bound.
+    initializers_ready: bool,
     resolving_constructors: HashSet<SymbolId>,
     /// The last instantiation scope handed out. Zero is the program's own, so
     /// the first body that needs one of its own gets one.
@@ -2503,6 +2505,7 @@ fn analyze_once<'a>(
         class_sources: HashMap::default(),
         pending_bases: Vec::new(),
         const_initializers: HashMap::default(),
+        initializers_ready: false,
         resolving_constructors: HashSet::default(),
         scope_n: 0,
         class_depth: 0,
@@ -2746,6 +2749,7 @@ fn analyze_once<'a>(
                 .collect()
         })
         .collect();
+    inf.initializers_ready = true;
     // A heritage expression can call a factory whose return is inferred.
     // Resolve those returns before fixing the layouts that inherit them.
     if !inf.pending_bases.is_empty() {
