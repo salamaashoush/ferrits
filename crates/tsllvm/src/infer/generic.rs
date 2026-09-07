@@ -1492,6 +1492,9 @@ impl<'a> Infer<'a> {
             .filter(|(f, n, _)| *f == g.file && *n == g.name)
             .count();
         let scope = if seen <= 1 { 0 } else { self.fresh_scope() };
+        // Declaration collection precedes allocation of the instance scope.
+        // Publish that scope to the source record used by later inference.
+        if let Some(source) = self.class_sources.get_mut(&name) { source.1 = scope; }
         self.a.class_instances.push(ClassInstance {
             file: g.file,
             node: g.decl.node_id(),
@@ -1500,6 +1503,7 @@ impl<'a> Infer<'a> {
         });
         self.class_args.insert(name.clone(), args.clone());
         self.pending_classes.push((g.clone(), args, scope, name.clone()));
+        if self.initializers_ready { self.infer_members(); }
         Some(name)
     }
 

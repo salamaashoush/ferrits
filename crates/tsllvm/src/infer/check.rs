@@ -6,6 +6,7 @@ use super::*;
 
 struct PendingMember<'a> {
     file: FileId,
+    scope: u32,
     class: String,
     name: String,
     body: MemberBody<'a>,
@@ -125,25 +126,31 @@ impl<'a> Infer<'a> {
     /// them. Each successful step replaces an unresolved type, so termination
     /// depends on progress rather than a limit on dependency-chain length.
     pub(super) fn infer_members(&mut self) {
-        // Flattening retains a signature in each receiving class. Index those
-        // views once by implementation identity so inference publishes one
-        // answer to every inherited view, without touching overrides.
-        let mut aliases: HashMap<String, Vec<(String, String, bool)>> = HashMap::default();
-        for (class, info) in &self.a.classes {
-            for (is_get, table) in [(false, &info.methods), (true, &info.getters)] {
-                for (name, sig) in table {
-                    aliases.entry(sig.ll_name.clone()).or_default()
-                        .push((class.clone(), name.clone(), is_get));
-                }
-            }
-        }
+        if self.inferring_members { return; }
+        self.inferring_members = true;
         let file = self.file;
+        let scope = self.scope;
+        let params = std::mem::take(&mut self.type_params);
+        let mut seen = HashSet::default();
         let mut pending = Vec::new();
-        for file in self.code.clone() {
-            self.file = file;
-            for top in crate::loader::top_level(&self.graph.unit(file).program.body) {
-                let Some((class, local)) = top.as_class() else { continue };
-                let Some(key) = self.class_key(local).cloned() else { continue };
+        let mut aliases: HashMap<String, Vec<(String, String, bool)>> = HashMap::default();
+        let mut field_aliases: HashMap<(String, String), Vec<(String, usize)>> = HashMap::default();
+        let mut indexed = HashSet::default();
+        loop {
+            // Sources and instantiations are registered in one place for
+            // ordinary, namespace, local and generic classes. New classes can
+            // appear while an initializer is inferred; enqueue each once.
+            let classes: Vec<_> = self.a.class_order.iter()
+                .filter(|key| !seen.contains(*key) && self.class_sources.contains_key(*key))
+                .cloned().collect();
+            let mut added = false;
+            for key in classes {
+                seen.insert(key.clone());
+                let (file, scope, class) = self.class_sources[&key];
+                self.file = file;
+                self.scope = scope;
+                self.type_params.clear();
+                if let Some(args) = self.class_args.get(&key) { self.type_params.push(args.clone()); }
                 for element in &class.body.body {
                     let (name, body) = match element {
                         ClassElement::MethodDefinition(method)
@@ -156,8 +163,6 @@ impl<'a> Infer<'a> {
                         ClassElement::PropertyDefinition(field)
                             if !field.r#static && field.type_annotation.is_none() => {
                             let Some(init) = &field.value else { continue };
-                            // Generic arrows need their instantiation's type
-                            // parameter scope, unavailable during this pass.
                             let generic = match init {
                                 Expression::ArrowFunctionExpression(a) => a.type_parameters.is_some(),
                                 Expression::FunctionExpression(f) => f.type_parameters.is_some(),
@@ -169,14 +174,37 @@ impl<'a> Infer<'a> {
                         }
                         _ => continue,
                     };
-                    pending.push(PendingMember { file, class: key.clone(), name, body });
+                    pending.push(PendingMember { file, scope, class: key.clone(), name, body });
+                    added = true;
                 }
             }
-        }
-        loop {
+            // Each flattened view names its implementation, including newly
+            // registered generic instances.
+            for (class, info) in &self.a.classes {
+                if indexed.contains(class) { continue; }
+                indexed.insert(class.clone());
+                for (index, field) in info.fields.iter().enumerate() {
+                    if field.ty == Ty::Error {
+                        let owner = info.field_origins.get(&field.name).unwrap_or(class);
+                        field_aliases.entry((owner.clone(), field.name.clone())).or_default()
+                            .push((class.clone(), index));
+                    }
+                }
+                for (is_get, table) in [(false, &info.methods), (true, &info.getters)] {
+                    for (name, sig) in table {
+                        if matches!(sig.ret, Ty::Void | Ty::Error) {
+                            aliases.entry(sig.ll_name.clone()).or_default()
+                                .push((class.clone(), name.clone(), is_get));
+                        }
+                    }
+                }
+            }
             let mut changed = false;
             pending.retain(|member| {
                 self.file = member.file;
+                self.scope = member.scope;
+                self.type_params.clear();
+                if let Some(args) = self.class_args.get(&member.class) { self.type_params.push(args.clone()); }
                 let Some(info) = self.a.classes.get(&member.class) else { return false };
                 let signature = match member.body {
                     MemberBody::Method(method) => {
@@ -223,17 +251,22 @@ impl<'a> Infer<'a> {
                             }
                         }
                     }
-                } else if let Some(info) = self.a.classes.get_mut(&member.class)
-                    && let Some(field) = info.fields.iter_mut().find(|field| field.name == member.name)
-                {
-                    field.ty = ty;
+                } else if let Some(views) = field_aliases.get(&(member.class.clone(), member.name.clone())) {
+                    for (class, index) in views {
+                        if let Some(field) = self.a.classes.get_mut(class).and_then(|info| info.fields.get_mut(*index)) {
+                            field.ty = ty.clone();
+                        }
+                    }
                 }
                 changed = true;
                 false
             });
-            if !changed { break; }
+            if !changed && !added { break; }
         }
+        self.type_params = params;
+        self.scope = scope;
         self.file = file;
+        self.inferring_members = false;
     }
 
     /// What a parameter is, where it did not say, from the calls that reach it.

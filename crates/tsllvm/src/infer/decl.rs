@@ -6111,6 +6111,7 @@ impl<'a> Infer<'a> {
         self.a.classes.insert(
             "Error".into(),
             ClassInfo {
+                field_origins: HashMap::default(),
                 constructor_surface: None,
                 name: "Error".into(),
                 base: None,
@@ -6192,6 +6193,7 @@ impl<'a> Infer<'a> {
         self.a.classes.insert(
             "AggregateError".into(),
             ClassInfo {
+                field_origins: HashMap::default(),
                 constructor_surface: None,
                 name: "AggregateError".into(),
                 base: Some("Error".into()),
@@ -6255,6 +6257,7 @@ impl<'a> Infer<'a> {
         self.a.classes.insert(
             "CancellationError".into(),
             ClassInfo {
+                field_origins: HashMap::default(),
                 constructor_surface: None,
                 name: "CancellationError".into(),
                 base: Some("Error".into()),
@@ -6310,6 +6313,7 @@ impl<'a> Infer<'a> {
             self.a.classes.insert(
                 name.into(),
                 ClassInfo {
+                    field_origins: HashMap::default(),
                     constructor_surface: None,
                     name: name.into(),
                     base: Some("Error".into()),
@@ -7239,7 +7243,12 @@ impl<'a> Infer<'a> {
         // Base fields come first so the prefix layouts agree.
         let own = std::mem::take(&mut c.fields);
         let mut fields = b.fields.clone();
+        c.field_origins = b.field_origins.clone();
+        for field in &b.fields {
+            c.field_origins.entry(field.name.clone()).or_insert_with(|| base.clone());
+        }
         for f in own {
+            c.field_origins.remove(&f.name);
             if let Some(existing) = fields.iter_mut().find(|x| x.name == f.name) {
                 *existing = f;
             } else {
@@ -8594,6 +8603,7 @@ fn opt_if(ty: Ty, n: Nullish) -> Ty {
 /// have not been read yet.
 pub(super) fn blank_class(name: String) -> ClassInfo {
     ClassInfo {
+        field_origins: HashMap::default(),
         constructor_surface: None,
         name,
         base: None,

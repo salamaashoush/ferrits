@@ -278,6 +278,8 @@ pub struct ClassInfo {
     pub name: String,
     pub base: Option<String>,
     pub fields: Vec<Field>,
+    /// Defining class for inherited data fields; absent entries are owned here.
+    pub field_origins: HashMap<String, String>,
     pub methods: HashMap<String, FnSig>,
     /// Virtual dispatch slot for each method reachable on this class,
     /// inherited slots keeping their base-class index.
@@ -2297,6 +2299,7 @@ pub struct Infer<'a> {
     /// left behind: a span from the declaring file was being reported
     /// against an unrelated one, at whatever line the offset happened to
     /// land on.
+    inferring_members: bool,
     pending_getters: Vec<(String, String, FileId, Span)>,
     /// The fields whose type only their initialiser knows, waiting for a pass
     /// that may ask it. The layout is sorted by name and every slot is one
@@ -2522,6 +2525,7 @@ fn analyze_once<'a>(
         binds_arguments: Vec::new(),
         quiet: false,
         runs_elsewhere: false,
+        inferring_members: false,
         pending_getters: Vec::new(),
         pending_fields: Vec::new(),
         file: 0,
