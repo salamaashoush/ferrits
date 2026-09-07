@@ -2529,28 +2529,9 @@ impl<'a> Infer<'a> {
     /// The class an expression names, when it is the class itself rather than
     /// an instance of one.
     pub(super) fn class_value(&self, e: &Expression<'a>) -> Option<String> {
-        let e = e.without_parentheses();
-        // `import * as T from "./types"` and then `T.Image.of(...)`. A class
-        // reached through a namespace is the same class importing it by name
-        // would have bound, and every static lookup is keyed on the class it
-        // answers, so resolving the name here is the whole of it. Without this
-        // the namespace form was refused while the named import was not, which
-        // is a difference TypeScript does not make.
-        if let Expression::StaticMemberExpression(m) = e {
-            if let Expression::Identifier(ns) = &m.object
-                && let Some(f) = self.namespace_file(ns)
-            {
-                return self.exports[f as usize]
-                    .get(m.property.name.as_str())
-                    .and_then(|x| x.class.clone());
-            }
-            return None;
-        }
-        let Expression::Identifier(id) = e else { return None };
-        if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
-            return None;
-        }
-        self.class_key(id.name.as_str()).cloned()
+        self.a.class_value(e, self.file, |id| self.sym_of(id), |namespace, name| {
+            self.exports[self.namespace_file(namespace)? as usize].get(name)?.class.clone()
+        })
     }
 
     /// The builtin type the right of an `instanceof` names, where it names one

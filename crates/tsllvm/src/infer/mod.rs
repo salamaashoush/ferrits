@@ -346,6 +346,33 @@ impl ClassInfo {
 }
 
 impl Analysis {
+    /// A directly named class value, shared by checking and lowering.
+    /// Module exports can still be under construction during declaration
+    /// inference, so the caller supplies that lookup from its current table.
+    pub fn class_value<'a>(
+        &self,
+        expression: &Expression<'a>,
+        file: FileId,
+        symbol: impl Fn(&IdentifierReference<'a>) -> Option<SymbolId>,
+        exported_class: impl Fn(&IdentifierReference<'a>, &str) -> Option<String>,
+    ) -> Option<String> {
+        match expression.without_parentheses() {
+            Expression::StaticMemberExpression(member) => {
+                let Expression::Identifier(namespace) = &member.object else { return None };
+                exported_class(namespace, member.property.name.as_str())
+            }
+            Expression::Identifier(id) => {
+                // A lexical variable shadows a class or builtin of the same
+                // spelling. Runtime constructor values use callable origins.
+                if symbol(id).is_some_and(|symbol| self.var_ty.contains_key(&symbol)) {
+                    return None;
+                }
+                self.class_scope.get(file as usize)?.get(id.name.as_str()).cloned()
+            }
+            _ => None,
+        }
+    }
+
     /// Class methods reachable through every member of an object union.
     pub fn union_methods(&self, ty: &Ty, name: &str) -> Option<Vec<(Ty, FnSig)>> {
         let members = match ty.inner() {
