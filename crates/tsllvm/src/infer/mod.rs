@@ -410,6 +410,19 @@ impl Analysis {
         self.tagged_slots(of)?.into_iter().find(|(t, _, _)| t == member).map(|(_, s, g)| (s, g))
     }
 
+    pub fn public_class_member(&self, class: &str, member: &str) -> bool {
+        let mut current = Some(class);
+        // Invalid inheritance cycles are diagnosed separately.
+        for _ in 0..=self.classes.len() {
+            let Some(name) = current else { return true };
+            if let Some(visible) = self.class_member_visibility.get(name).and_then(|m| m.get(member)) {
+                return *visible;
+            }
+            current = self.classes.get(name).and_then(|c| c.base.as_deref());
+        }
+        false
+    }
+
     /// A declared data field, shared by flow analysis and representation inference.
     pub fn declared_field(&self, ty: &Ty, name: &str) -> Option<&Field> {
         match ty.inner() {
@@ -1138,6 +1151,8 @@ pub struct Analysis {
     /// Classes evaluated inside a function, keyed by syntax and type scope.
     /// Their layout is static, but their constructor and captures are values.
     pub local_class_nodes: HashMap<(u32, NodeId), String>,
+    /// Declared visibility, kept apart from runtime storage and inherited layouts.
+    pub class_member_visibility: HashMap<String, HashMap<String, bool>>,
     pub class_closures: HashMap<String, ClassClosure>,
     /// Concrete callable origins, independent of public structural views.
     /// Returned functions let curried factories retain their final constructor.

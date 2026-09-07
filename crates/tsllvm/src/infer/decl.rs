@@ -8,6 +8,26 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use super::*;
 use super::ALIAS_DEPTH;
 
+/// Borrowed property metadata; materialize a type only when a projection keeps it.
+enum ProjectionMember<'a> {
+    Field(&'a Field),
+    Method(&'a FnSig),
+    Getter(&'a FnSig),
+    Setter(&'a FnSig),
+}
+
+impl ProjectionMember<'_> {
+    fn materialize(self, name: &str) -> Field {
+        let (ty, repr) = match self {
+            Self::Field(field) => return field.clone(),
+            Self::Method(sig) => (Ty::Fn(Box::new(sig.as_value())), Repr::F64),
+            Self::Getter(sig) => (sig.ret.clone(), sig.ret_repr),
+            Self::Setter(sig) => (sig.params.first().cloned().unwrap_or(Ty::Undef), Repr::F64),
+        };
+        Field { name: name.to_string(), ty, repr }
+    }
+}
+
 /// Declarations flattened by one namespace walk. Namespace identities are
 /// retained even when empty, because an empty inner namespace still shadows.
 #[derive(Default)]
@@ -2939,8 +2959,7 @@ impl<'a> Infer<'a> {
         if let Some(array) = self.mapped_sequence(m) { return array; }
         let keys = self.resolve(&m.constraint);
         let names: Vec<String> = match &keys {
-            Ty::StrLit(v) => vec![v.clone()],
-            Ty::StrSet(vs) => vs.clone(),
+            t if t.string_literals().is_some() => t.string_literals().expect("finite keys").to_vec(),
             // Mapping over `string` keeps a record a record: there is no field
             // list to write out, and the body is what every value becomes.
             Ty::Str => {
@@ -2951,7 +2970,6 @@ impl<'a> Infer<'a> {
                 self.type_params.pop();
                 return Ty::Dict(Box::new(v));
             }
-            Ty::Never => Vec::new(),
             other => {
                 self.err(m.span, format!("a mapped type's keys have to be names, got `{}`", self.a.show(other)));
                 return Ty::Error;
@@ -3717,24 +3735,53 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Named properties selected by utility types and enumerated by `keyof`.
+    /// Call and construct signatures are not properties of their own value.
+    fn projection_members(&self, t: &Ty) -> Option<Vec<(&str, ProjectionMember<'_>)>> {
+        Some(if let Some(i) = t.named_shape() {
+            self.ordered_field_refs(&self.a.shapes[i as usize]).into_iter()
+                .map(|f| (f.name.as_str(), ProjectionMember::Field(f))).collect()
+        } else if let Ty::Class(class) = t.inner() {
+            let info = self.a.classes.get(class)?;
+            let mut fields: Vec<_> = info.fields.iter()
+                .map(|f| (f.name.as_str(), ProjectionMember::Field(f))).collect();
+            fields.extend(info.methods.iter().map(|(name, sig)| (name.as_str(), ProjectionMember::Method(sig))));
+            fields.extend(info.getters.iter().map(|(name, sig)| (name.as_str(), ProjectionMember::Getter(sig))));
+            for (name, sig) in &info.setters {
+                if !fields.iter().any(|(n, _)| *n == name) {
+                    fields.push((name.as_str(), ProjectionMember::Setter(sig)));
+                }
+            }
+            fields.retain(|(name, _)| self.a.public_class_member(class, name));
+            fields.sort_by(|a, b| a.0.cmp(b.0));
+            fields
+        } else if matches!(t.inner(), Ty::Fn(_)) {
+            Vec::new()
+        } else {
+            return None;
+        })
+    }
+
     /// `Pick<T, K>` and `Omit<T, K>`, where `K` is a literal or a set of them.
     fn pick_fields(&mut self, span: Span, name: &str, t: Ty, k: Ty) -> Ty {
-        let keys: Vec<String> = match &k {
-            Ty::StrLit(v) => vec![v.clone()],
-            Ty::StrSet(vs) => vs.clone(),
-            other => {
-                self.err(span, format!("`{name}` needs literal keys; `{}` is not a set of them", self.a.show(other)));
-                return t;
-            }
+        let Some(keys) = k.string_literals() else {
+            self.err(span, format!("`{name}` needs literal keys; `{}` is not a set of them", self.a.show(&k)));
+            return t;
         };
-        let Ty::Shape(i) = t.inner() else { return t };
-        let sh = self.a.shapes[*i as usize].clone();
         let want = name == "Pick";
-        let fields: Vec<Field> = self
-            .ordered_fields(&sh)
-            .into_iter()
-            .filter(|f| keys.contains(&f.name) == want)
-            .collect();
+        if want && keys.is_empty() {
+            return Ty::Shape(self.intern_shape(Vec::new()));
+        }
+        let Some(fields) = self.projection_members(&t) else { return t };
+        let missing: Vec<_> = if want {
+            keys.iter().filter(|key| !fields.iter().any(|(name, _)| name == key)).collect()
+        } else { Vec::new() };
+        let fields = fields.into_iter()
+            .filter(|(name, _)| keys.iter().any(|k| k == name) == want)
+            .map(|(name, member)| member.materialize(name)).collect();
+        for key in missing {
+            self.err(span, format!("`{}` has no property `{key}`", self.a.show(&t)));
+        }
         Ty::Shape(self.intern_shape(fields))
     }
 
@@ -3742,16 +3789,9 @@ impl<'a> Infer<'a> {
     /// members of a sum, which are the things here that are a set.
     fn set_difference(&mut self, span: Span, name: &str, a: Ty, b: Ty) -> Ty {
         let keep = name == "Extract";
-        let of = |t: &Ty| -> Option<Vec<String>> {
-            match t {
-                Ty::StrLit(v) => Some(vec![v.clone()]),
-                Ty::StrSet(vs) => Some(vs.clone()),
-                _ => None,
-            }
-        };
-        if let (Some(xs), Some(ys)) = (of(&a), of(&b)) {
+        if let (Some(xs), Some(ys)) = (a.string_literals(), b.string_literals()) {
             let mut left: Vec<String> =
-                xs.into_iter().filter(|x| ys.contains(x) == keep).collect();
+                xs.iter().filter(|x| ys.contains(x) == keep).cloned().collect();
             left.sort();
             left.dedup();
             return match left.len() {
@@ -3856,15 +3896,19 @@ impl<'a> Infer<'a> {
     /// handed. So a derived layout has to be handed its fields the way the
     /// original spelled them, or `Object.keys` over the two disagrees.
     fn ordered_fields(&self, sh: &Shape) -> Vec<Field> {
-        let mut out: Vec<Field> = Vec::new();
+        self.ordered_field_refs(sh).into_iter().cloned().collect()
+    }
+
+    fn ordered_field_refs<'s>(&self, sh: &'s Shape) -> Vec<&'s Field> {
+        let mut out: Vec<&Field> = Vec::new();
         for k in &sh.keys {
             if let Some((_, f)) = sh.field(k) {
-                out.push(f.clone());
+                out.push(f);
             }
         }
         for f in &sh.fields {
             if !out.iter().any(|o| o.name == f.name) {
-                out.push(f.clone());
+                out.push(f);
             }
         }
         out
@@ -5295,12 +5339,9 @@ impl<'a> Infer<'a> {
             {
                 let t = self.resolve(&o.type_annotation);
                 match t.inner() {
-                    t if t.named_shape().is_some() => {
-                        let mut names: Vec<String> = self.a.shapes[t.named_shape().unwrap() as usize]
-                            .fields
-                            .iter()
-                            .map(|f| f.name.clone())
-                            .collect();
+                    t if t.named_shape().is_some() || matches!(t, Ty::Class(_)) => {
+                        let mut names: Vec<String> = self.projection_members(t)
+                            .unwrap_or_default().into_iter().map(|(name, _)| name.to_string()).collect();
                         names.sort();
                         names.dedup();
                         match names.len() {
@@ -6472,6 +6513,31 @@ impl<'a> Infer<'a> {
     /// `class Sub<T> extends Base<T>` is the instantiation being made.
     pub(super) fn record_base(&mut self, class: &'a Class<'a>, name: &str) {
         self.class_sources.insert(name.to_string(), (self.file, self.scope, class));
+        let public = |access| !matches!(access, Some(TSAccessibility::Private | TSAccessibility::Protected));
+        let mut visibility = HashMap::default();
+        for element in &class.body.body {
+            let (key, access, is_static) = match element {
+                ClassElement::PropertyDefinition(p) => (&p.key, p.accessibility, p.r#static),
+                ClassElement::MethodDefinition(m) => {
+                    if m.kind == MethodDefinitionKind::Constructor {
+                        for parameter in &m.value.params.items {
+                            if is_param_property(parameter)
+                                && let BindingPattern::BindingIdentifier(id) = &parameter.pattern
+                            {
+                                visibility.insert(id.name.to_string(), public(parameter.accessibility));
+                            }
+                        }
+                    }
+                    (&m.key, m.accessibility, m.r#static)
+                }
+                ClassElement::AccessorProperty(p) => (&p.key, p.accessibility, p.r#static),
+                _ => continue,
+            };
+            if !is_static && let Some(field) = field_name(key) {
+                visibility.insert(field, public(access) && !matches!(key, PropertyKey::PrivateIdentifier(_)));
+            }
+        }
+        self.a.class_member_visibility.insert(name.to_string(), visibility);
         let Some(h) = &class.heritage else { return };
         let runtime_base = if self.a.local_class_nodes.contains_key(&(self.scope, class.node_id()))
             && self.class_value(&h.expression).is_none()

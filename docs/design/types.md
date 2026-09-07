@@ -1086,3 +1086,19 @@ array append, so an array can fill a missing fixed prefix before entering a rest
 Fixed calls retain direct operand packing. `variable_tuple_arguments.ts` covers
 multiple optional spreads, subsequent values, array rests, mixed types, constructors,
 closures, interface methods, single evaluation, and 1,000 owned-string iterations.
+
+
+Finite string sets now share `Ty::string_literals`: a literal, a set of literals,
+and `never` expose borrowed slices of one, several, and zero names. Mapped types,
+`Pick`/`Omit`, and string `Exclude`/`Extract` use this rule. `Pick<T, never>` is an
+empty property shape. Projecting callable types retains their properties without
+retaining their call or construct signatures.
+
+`Pick`, `Omit`, and class `keyof` share borrowed property metadata. Only retained
+properties materialize their types; enumerating keys does not clone method
+signatures. Class properties include methods and accessors. Declared visibility
+is stored separately from runtime fields and follows inheritance, so private and
+protected members are omitted while a public override remains visible. This does
+not claim complete access checking or complete utility types: broad/numeric key
+sets, union projection, and structural views across different runtime layouts
+still need further work.

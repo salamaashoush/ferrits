@@ -1383,6 +1383,16 @@ impl Repr {
 impl Ty {
     pub fn tuple(elements: Vec<Ty>) -> Ty { Ty::Tuple(TupleTy::required(elements)) }
 
+    /// The finite string values a type names. `never` names no values.
+    pub fn string_literals(&self) -> Option<&[String]> {
+        match self {
+            Ty::StrLit(value) => Some(std::slice::from_ref(value)),
+            Ty::StrSet(values) => Some(values),
+            Ty::Never => Some(&[]),
+            _ => None,
+        }
+    }
+
     /// The declared named members, independently of the value's runtime ABI.
     /// A callable still uses a closure, even when its members have a shape.
     pub fn named_shape(&self) -> Option<u32> {
