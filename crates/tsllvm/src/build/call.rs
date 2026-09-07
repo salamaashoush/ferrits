@@ -25,6 +25,10 @@ struct ArgumentPack<'s> {
     out: Vec<Operand>,
     items: Vec<Operand>,
     array: Option<Operand>,
+    // Runtime cursor and materialised fixed slots, used only after variable arity.
+    dynamic: Option<(LocalId, Vec<LocalId>)>,
+    // Inclusive bounds on reachable positions; MAX represents an unbounded array.
+    positions: (usize, usize),
 }
 
 impl<'s> ArgumentPack<'s> {
@@ -33,7 +37,7 @@ impl<'s> ArgumentPack<'s> {
             params, reprs, rest: rest.then(|| params.last()).flatten(),
             fixed: params.len() - usize::from(rest), index: 0,
             count: Operand::Const(Const::Int(0)),
-            out: Vec::new(), items: Vec::new(), array: None,
+            out: Vec::new(), items: Vec::new(), array: None, dynamic: None, positions: (0, 0),
         }
     }
 
@@ -44,17 +48,75 @@ impl<'s> ArgumentPack<'s> {
         };
     }
 
-    fn expected(&self, b: &Builder<'_>) -> Option<(Ty, Repr)> {
-        if self.index < self.fixed {
-            return Some((self.params[self.index].clone(),
-                self.reprs.get(self.index).copied().unwrap_or(Repr::F64)));
+    fn expected(&self, b: &Builder<'_>) -> Option<(Ty, Repr)> { self.type_at(b, self.index) }
+
+    fn type_at(&self, b: &Builder<'_>, index: usize) -> Option<(Ty, Repr)> {
+        if index < self.fixed {
+            return Some((self.params[index].clone(),
+                self.reprs.get(index).copied().unwrap_or(Repr::F64)));
         }
         match self.rest {
-            Some(Ty::Tuple(parts)) => parts.get(self.index - self.fixed)
+            Some(Ty::Tuple(parts)) => parts.get(index - self.fixed)
                 .map(|t| (t.clone(), Repr::F64)),
             Some(Ty::Array(elem)) => Some(((**elem).clone(), b.elem_r(elem))),
             _ => None,
         }
+    }
+
+    fn enable_dynamic(&mut self, b: &mut Builder<'_>) {
+        if self.dynamic.is_some() { return; }
+        let capacity = self.fixed + match self.rest { Some(Ty::Tuple(parts)) => parts.len(), _ => 0 };
+        let mut slots = Vec::with_capacity(capacity);
+        for index in 0..capacity {
+            let (ty, repr) = self.type_at(b, index).expect("a packed fixed slot has a type");
+            let value = if index < self.fixed { self.out.get(index) }
+                else { self.items.get(index - self.fixed) }.cloned().unwrap_or_else(|| zero_of(&ty, repr));
+            let local = b.temp(ty, repr);
+            b.emit(StmtKind::Assign(Place::Local(local), RValue::Use(value)));
+            slots.push(local);
+        }
+        self.out = slots[..self.fixed].iter().map(|l| Operand::Copy(Place::Local(*l))).collect();
+        if matches!(self.rest, Some(Ty::Tuple(_))) {
+            self.items = slots[self.fixed..].iter().map(|l| Operand::Copy(Place::Local(*l))).collect();
+        }
+        if let Some(Ty::Array(elem)) = self.rest { self.array(b, elem); }
+        let cursor = b.temp(Ty::Num, Repr::Int);
+        b.emit(StmtKind::Assign(Place::Local(cursor), RValue::Use(self.count.clone())));
+        self.dynamic = Some((cursor, slots));
+        self.positions = (self.index, self.index);
+    }
+
+    fn push_dynamic(&mut self, b: &mut Builder<'_>, value: Operand, from: &Ty, repr: Repr) {
+        let (cursor, slots) = self.dynamic.clone().expect("dynamic packing has a cursor");
+        let join = b.fresh();
+        for (index, slot) in slots.into_iter().enumerate() {
+            if index < self.positions.0 || index > self.positions.1 { continue; }
+            let here = b.fresh();
+            let next = b.fresh();
+            let at = b.into_temp(RValue::Binary(BinOp::Eq, Operand::Copy(Place::Local(cursor)),
+                Operand::Const(Const::Int(index as i64))), Ty::Bool, Repr::Int);
+            b.terminate(Term::If { cond: at, then: here, else_: next });
+            b.start(here);
+            let (want, wr) = self.type_at(b, index).expect("a packed fixed slot has a type");
+            let (rv, _, _) = b.convert(RValue::Use(value.clone()), from.clone(), repr, &want, wr);
+            b.emit(StmtKind::Assign(Place::Local(slot), rv));
+            b.terminate(Term::Goto(join));
+            b.start(next);
+        }
+        if let Some(Ty::Array(elem)) = self.rest
+            && self.positions.1 >= self.fixed
+        {
+            let array = self.array(b, elem);
+            let wr = b.elem_r(elem);
+            let (rv, ty, repr) = b.convert(RValue::Use(value), from.clone(), repr, elem, wr);
+            let value = b.materialise(rv, ty, repr);
+            b.push_array(&array, value, elem, repr);
+        }
+        b.terminate(Term::Goto(join));
+        b.start(join);
+        b.emit(StmtKind::Assign(Place::Local(cursor), RValue::Binary(BinOp::Add,
+            Operand::Copy(Place::Local(cursor)), Operand::Const(Const::Int(1)))));
+        self.positions = (self.positions.0.saturating_add(1), self.positions.1.saturating_add(1));
     }
 
     fn push(&mut self, b: &mut Builder<'_>, value: Operand) {
@@ -83,6 +145,20 @@ impl<'s> ArgumentPack<'s> {
     }
 
     fn spread_tuple(&mut self, b: &mut Builder<'_>, tuple: Operand, parts: &crate::ty::TupleTy, span: Span) -> R<()> {
+        if parts.required_count() < parts.len()
+            && (matches!(self.rest, Some(Ty::Tuple(_))) || self.index < self.fixed)
+        { self.enable_dynamic(b); }
+        if self.dynamic.is_some() {
+            let positions = self.positions;
+            b.walk_tuple(&tuple, parts, |b, _, from, load| {
+                let value = b.materialise(load, from.clone(), Repr::F64);
+                self.push_dynamic(b, value, from, Repr::F64);
+                Ok(())
+            })?;
+            self.positions = (positions.0.saturating_add(parts.required_count()), positions.1.saturating_add(parts.len()));
+            self.index += parts.len();
+            return Ok(());
+        }
         let length = b.tuple_length(&tuple, parts);
         self.add_count(b, length.clone());
         if let Some(Ty::Array(elem)) = self.rest
@@ -115,6 +191,7 @@ impl<'s> ArgumentPack<'s> {
     }
 
     fn finish(mut self, b: &mut Builder<'_>, span: Span) -> R<PackedArguments> {
+        if let Some((cursor, _)) = &self.dynamic { self.count = Operand::Copy(Place::Local(*cursor)); }
         let Some(rest) = self.rest else { return Ok(PackedArguments { values: self.out, count: self.count }) };
         while self.out.len() < self.fixed {
             let i = self.out.len();
@@ -134,8 +211,10 @@ impl<'s> ArgumentPack<'s> {
             Ty::Array(elem) => {
                 let array = self.array(b, elem);
                 let length = b.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
-                self.count = b.into_temp(RValue::Binary(BinOp::Add, length,
-                    Operand::Const(Const::Int(self.fixed as i64))), Ty::Num, Repr::Int);
+                if self.dynamic.is_none() {
+                    self.count = b.into_temp(RValue::Binary(BinOp::Add, length,
+                        Operand::Const(Const::Int(self.fixed as i64))), Ty::Num, Repr::Int);
+                }
                 array
             },
             _ => return err(b.file, span, "a rest parameter should be an array or tuple"),
@@ -366,6 +445,16 @@ impl<'a> Builder<'a> {
                     if pack.index < pack.fixed {
                         return err(self.file, sp.span, "an array spread cannot fill fixed parameters");
                     }
+                    if pack.dynamic.is_some() {
+                        let least = pack.positions.0;
+                        pack.positions = (least, usize::MAX);
+                        self.walk_array_source(&sp.argument, span, |b, value, ty, repr| {
+                            pack.push_dynamic(b, value, ty, repr);
+                            Ok(())
+                        })?;
+                        pack.positions = (least, usize::MAX);
+                        continue;
+                    }
                     let array = pack.array(self, elem);
                     self.append_spread(&sp.argument, &array, elem, self.elem_r(elem), span)?;
                     continue;
@@ -380,6 +469,13 @@ impl<'a> Builder<'a> {
                 let Some(e) = arg.as_expression() else {
                     return err(self.file, span, "this argument form is not supported");
                 };
+                if pack.dynamic.is_some() {
+                    let (rv, ty, repr) = self.expr(e)?;
+                    let value = self.materialise(rv, ty.clone(), repr);
+                    pack.push_dynamic(self, value, &ty, repr);
+                    pack.index += 1;
+                    continue;
+                }
                 pack.add_count(self, Operand::Const(Const::Int(1)));
                 if let Some((want, wr)) = pack.expected(self) {
                     let (rv, ty, repr) = self.expr_as(e, &want, wr)?;

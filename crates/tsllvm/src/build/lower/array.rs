@@ -1226,13 +1226,9 @@ impl<'a> Builder<'a> {
     ///
     /// Each element is read and stored the way one written out by hand is, so
     /// the counting is the one `rc.rs` already inserts for a store.
-    pub(in crate::build) fn append_spread(
-        &mut self,
-        src: &'a Expression<'a>,
-        recv: &Operand,
-        elem: &Ty,
-        elem_repr: Repr,
-        span: Span,
+    pub(in crate::build) fn walk_array_source(
+        &mut self, src: &'a Expression<'a>, span: Span,
+        mut visit: impl FnMut(&mut Self, Operand, &Ty, Repr) -> R<()>,
     ) -> R<()> {
         let (rv, sty, sr) = self.expr(src)?;
         let Some(selem) = sty.inner().clone().into_elem() else {
@@ -1271,14 +1267,7 @@ impl<'a> Builder<'a> {
             selem.clone(),
             selem_repr,
         );
-        let (rv, t, r) =
-            self.convert(RValue::Use(item), selem, selem_repr, elem, elem_repr);
-        let v = self.materialise(rv, t, r);
-        let slot = self.slot_temp(elem.clone(), elem_repr, recv);
-        let call =
-            self.rt_call("ts_array_push_slot", vec![recv.clone()], elem.clone(), elem_repr);
-        self.emit(StmtKind::Assign(Place::Local(slot), call));
-        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+        visit(self, item, &selem, selem_repr)?;
         self.emit(StmtKind::Assign(
             Place::Local(idx),
             RValue::Binary(
@@ -1292,6 +1281,18 @@ impl<'a> Builder<'a> {
         self.start(exit);
         Ok(())
     }
+    pub(in crate::build) fn append_spread(
+        &mut self, src: &'a Expression<'a>, recv: &Operand,
+        elem: &Ty, elem_repr: Repr, span: Span,
+    ) -> R<()> {
+        self.walk_array_source(src, span, |b, item, from, repr| {
+            let (rv, ty, repr) = b.convert(RValue::Use(item), from.clone(), repr, elem, elem_repr);
+            let value = b.materialise(rv, ty, repr);
+            b.push_array(recv, value, elem, repr);
+            Ok(())
+        })
+    }
+
 }
 
 /// Every `Array.prototype` member the table marks `Custom`.

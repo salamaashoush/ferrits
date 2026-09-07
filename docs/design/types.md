@@ -1052,9 +1052,8 @@ absence has pointer representation.
 `tuple_runtime_length.ts` and `deep_optional_values.ts` in Node conformance cover
 omitted versus explicit undefined, aliases, destructuring, output, equality,
 rest calls, writes, and repeated allocation. Both also pass strict tsc and native
-ASAN/reference-count checks. Remaining work includes actual counts for tuple
-call spreads, sparse tuple holes, length assignment/truncation, and open variadic
-tuples. An empty optional tuple spread still passes its capacity into a call.
+ASAN/reference-count checks. Remaining tuple work includes sparse holes,
+length assignment/truncation, and open variadic tuples.
 
 Argument packing returns `PackedArguments { values, count }`. Named functions,
 closures, constructor values, class constructors, and method call/apply adapters
@@ -1066,6 +1065,15 @@ to retain defaults' minimum arity and rest status.
 
 `tuple_argument_counts.ts` covers full/empty spreads, single evaluation, defaults
 on named/closure/method/constructor calls, array-rest interleaving, and method
-call/apply. Optional spreads followed by later values still need a dynamic write
-position for fixed or tuple-rest slots. Explicit undefined for defaulted parameters
-and partial apply lists remain blocked by default-parameter type/ABI limitations.
+call/apply. Explicit undefined for defaulted parameters and partial apply lists
+remain blocked by default-parameter type/ABI limitations.
+
+After a tuple with optional positions, `ArgumentPack` uses a runtime cursor and
+materialised destination slots. Only present elements advance the cursor; later
+arguments therefore fill the next actual position. Inclusive position bounds
+limit conversions to reachable slots, including mixed-type parameters. Array
+spreads use the shared `walk_array_source` traversal, also used by ordinary
+array append, so an array can fill a missing fixed prefix before entering a rest.
+Fixed calls retain direct operand packing. `variable_tuple_arguments.ts` covers
+multiple optional spreads, subsequent values, array rests, mixed types, constructors,
+closures, interface methods, single evaluation, and 1,000 owned-string iterations.
