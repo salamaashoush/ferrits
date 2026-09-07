@@ -17,13 +17,17 @@ enum ProjectionMember<'a> {
 }
 
 impl ProjectionMember<'_> {
-    fn materialize(self, name: &str) -> Field {
-        let (ty, repr) = match self {
-            Self::Field(field) => return field.clone(),
+    fn type_and_repr(self) -> (Ty, Repr) {
+        match self {
+            Self::Field(field) => (field.ty.clone(), field.repr),
             Self::Method(sig) => (Ty::Fn(Box::new(sig.as_value())), Repr::F64),
             Self::Getter(sig) => (sig.ret.clone(), sig.ret_repr),
             Self::Setter(sig) => (sig.params.first().cloned().unwrap_or(Ty::Undef), Repr::F64),
-        };
+        }
+    }
+
+    fn materialize(self, name: &str) -> Field {
+        let (ty, repr) = self.type_and_repr();
         Field { name: name.to_string(), ty, repr }
     }
 }
@@ -2463,12 +2467,8 @@ impl<'a> Infer<'a> {
     fn indexed_access(&mut self, span: Span, obj: &Ty, key: &Ty) -> Ty {
         let one = |me: &mut Self, name: &str| -> Ty {
             match obj.inner() {
-                // A class is a layout with named fields, so `C["field"]` is
-                // the field's type exactly as it is for a shape. Effect writes
-                // `Transaction["Service"]` and `CookiesError["reason"]["_tag"]`,
-                // and neither is a question about a shape.
-                Ty::Class(c) => match me.a.classes.get(c).and_then(|ci| ci.field(name)) {
-                    Some((_, f)) => f.ty.clone(),
+                Ty::Class(_) => match me.class_projection_member(obj, name) {
+                    Some(member) => member.type_and_repr().0,
                     None if !me.type_params.is_empty() => Ty::Undef,
                     None => {
                         me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));
@@ -2477,11 +2477,8 @@ impl<'a> Infer<'a> {
                 },
                 t if t.named_shape().is_some() => match me.a.shapes[t.named_shape().unwrap() as usize].field(name) {
                     Some((_, f)) => f.ty.clone(),
-                    // Inside an instantiation the access was licensed by the
-                    // parameter's constraint rather than by this layout:
-                    // `A['action']` on an `A extends ArgDef` is legal because
-                    // `ArgDef` declares `action`, and a value that left the
-                    // optional one out reads `undefined`.
+                    // An instantiated constraint can declare an optional
+                    // property absent from the concrete argument's layout.
                     None if !me.type_params.is_empty() => Ty::Undef,
                     None => {
                         me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));
@@ -3735,6 +3732,23 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Borrow a class property's metadata without constructing a projected layout.
+    /// Visibility belongs to the operation: `keyof` excludes private members,
+    /// while TypeScript permits a literal indexed type to name one.
+    fn class_projection_member(&self, t: &Ty, name: &str) -> Option<ProjectionMember<'_>> {
+        let Ty::Class(class) = t.inner() else { return None };
+        let info = self.a.classes.get(class)?;
+        if let Some((_, field)) = info.field(name) {
+            Some(ProjectionMember::Field(field))
+        } else if let Some(sig) = info.methods.get(name) {
+            Some(ProjectionMember::Method(sig))
+        } else if let Some(sig) = info.getters.get(name) {
+            Some(ProjectionMember::Getter(sig))
+        } else {
+            info.setters.get(name).map(ProjectionMember::Setter)
+        }
+    }
+
     /// Named properties selected by utility types and enumerated by `keyof`.
     /// Call and construct signatures are not properties of their own value.
     fn projection_members(&self, t: &Ty) -> Option<Vec<(&str, ProjectionMember<'_>)>> {
@@ -3743,18 +3757,16 @@ impl<'a> Infer<'a> {
                 .map(|f| (f.name.as_str(), ProjectionMember::Field(f))).collect()
         } else if let Ty::Class(class) = t.inner() {
             let info = self.a.classes.get(class)?;
-            let mut fields: Vec<_> = info.fields.iter()
-                .map(|f| (f.name.as_str(), ProjectionMember::Field(f))).collect();
-            fields.extend(info.methods.iter().map(|(name, sig)| (name.as_str(), ProjectionMember::Method(sig))));
-            fields.extend(info.getters.iter().map(|(name, sig)| (name.as_str(), ProjectionMember::Getter(sig))));
-            for (name, sig) in &info.setters {
-                if !fields.iter().any(|(n, _)| *n == name) {
-                    fields.push((name.as_str(), ProjectionMember::Setter(sig)));
-                }
-            }
-            fields.retain(|(name, _)| self.a.public_class_member(class, name));
-            fields.sort_by(|a, b| a.0.cmp(b.0));
-            fields
+            let mut names: Vec<&str> = info.fields.iter().map(|f| f.name.as_str())
+                .chain(info.methods.keys().map(String::as_str))
+                .chain(info.getters.keys().map(String::as_str))
+                .chain(info.setters.keys().map(String::as_str)).collect();
+            names.sort_unstable();
+            names.dedup();
+            names.into_iter()
+                .filter(|name| self.a.public_class_member(class, name))
+                .filter_map(|name| self.class_projection_member(t, name).map(|member| (name, member)))
+                .collect()
         } else if matches!(t.inner(), Ty::Fn(_)) {
             Vec::new()
         } else {
