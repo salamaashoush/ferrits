@@ -346,9 +346,9 @@ pub struct Builder<'a> {
     constructor_thunks: std::collections::BTreeSet<String>,
     class_envs: HashMap<String, u32>,
     /// The witness tables the program needs, by the symbol each is emitted
-    /// under: the type of the value that crossed in and the layout naming the
-    /// methods. The emitter writes one table and one thunk per method.
-    pub witnesses: std::collections::BTreeMap<String, (Ty, u32)>,
+    /// under. Entries are ordinary MIR adapter bodies; the emitter only
+    /// writes their symbols and the receiver release into the table.
+    pub witnesses: std::collections::BTreeMap<String, crate::mir::WitnessTable>,
     /// Whether anything indexed a string, so the emitter writes the inline
     /// form of it.
     pub str_index_used: bool,
@@ -393,6 +393,7 @@ mod member;
 mod new;
 mod plumb;
 mod stmt;
+mod witness;
 pub mod lower;
 
 /// The numeric constants `Math` and `Number` expose. These are values, not

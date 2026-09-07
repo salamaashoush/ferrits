@@ -1197,7 +1197,7 @@ impl<'a> Builder<'a> {
             shape,
             crate::emit::sanitise_ty(&format!("{}", ty.inner()))
         );
-        self.witnesses.insert(vtable.clone(), (ty.inner().clone(), shape));
+        self.ensure_witness_table(&vtable, ty.inner(), shape);
         (RValue::IfaceNew { value, vtable }, want.clone(), wr)
     }
 

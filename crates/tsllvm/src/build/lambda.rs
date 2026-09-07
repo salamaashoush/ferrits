@@ -1208,7 +1208,7 @@ impl<'a> Builder<'a> {
         Operand::Copy(Place::Local(out))
     }
 
-    fn adapter_rest(
+    pub(in crate::build) fn adapter_rest(
         &mut self,
         input: &AdapterInput<'_>,
         start: usize,
@@ -1286,24 +1286,22 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
     }
 
-    /// The adapter's own body: the closure out of the environment, one
-    /// argument per parameter the callee declared, the call, and the result
-    /// converted to what the slot answers.
-    fn fn_adapter_body(
+    /// Start a closure or witness adapter with the same argument-count ABI.
+    pub(in crate::build) fn start_adapter_body(
         &mut self,
         func: &str,
-        src: &crate::ty::FnTy,
         dst: &crate::ty::FnTy,
-        env_shape: u32,
-    ) -> Body {
+        receiver: Ty,
+        env_shape: Option<u32>,
+    ) -> (LocalId, Vec<LocalId>, LocalId) {
         self.body = Body::new(func.to_string(), (dst.ret.clone(), Repr::F64));
-        self.body.env_shape = Some(env_shape);
+        self.body.env_shape = env_shape;
         self.vars.clear();
         self.loops.clear();
         self.labels.clear();
         self.unwind.clear();
         self.unwind_entry.clear();
-        let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+        let env = self.body.new_local(receiver, Repr::F64, Some("receiver".into()));
         self.body.params.push(env);
         let mut taken = Vec::new();
         for (i, t) in dst.params.iter().enumerate() {
@@ -1321,51 +1319,68 @@ impl<'a> Builder<'a> {
         self.reachable.clear();
         self.start_entry(entry);
 
-        let callee = self.into_temp(
-            RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
-            Ty::Fn(Box::new(src.clone())),
-            Repr::F64,
-        );
-        let input = AdapterInput { sig: dst, taken: &taken, count };
-        let src_fixed = src.params.len() - usize::from(src.rest);
+        (env, taken, count)
+    }
+
+    /// Adapt source positions once for closure and witness calls alike.
+    pub(in crate::build) fn adapter_arguments(
+        &mut self,
+        input: &AdapterInput<'_>,
+        src: &crate::ty::FnTy,
+        reprs: &[Repr],
+    ) -> Vec<Operand> {
+        let fixed = src.params.len() - usize::from(src.rest);
         let mut given = Vec::new();
-        for (i, want) in src.params.iter().enumerate().take(src_fixed) {
-            given.push(self.adapter_argument(&input, i, want,
-                i < src.min_args && !want.is_opt(), Repr::F64));
+        for (i, want) in src.params.iter().enumerate().take(fixed) {
+            given.push(self.adapter_argument(input, i, want,
+                i < src.min_args && !want.is_opt(), reprs.get(i).copied().unwrap_or(Repr::F64)));
         }
         if src.rest {
-            given.push(self.adapter_rest(&input, src_fixed, &src.params[src_fixed]));
+            given.push(self.adapter_rest(input, fixed, &src.params[fixed]));
         }
-        // The count the destination was called with, passed on unchanged:
-        // what the source's `arguments` reports is what the caller of the
-        // slot wrote, not the arity this adapter happens to fill in.
-        let ret = src.ret.clone();
-        let rv = self.closure_call_n(
-            Callee::Closure(callee),
-            given,
-            Operand::Copy(Place::Local(count)),
-            ret.clone(),
-            Repr::F64,
-        );
-        if dst.ret == Ty::Void || dst.ret == Ty::Never {
-            self.into_temp(rv, Ty::Void, Repr::Int);
+        given
+    }
+
+    /// Finish an adapter through normal conversion and ownership lowering.
+    pub(in crate::build) fn finish_adapter_body(
+        &mut self, rv: RValue, ret: Ty, repr: Repr, want: &Ty,
+    ) -> Body {
+        if *want == Ty::Void || *want == Ty::Never {
+            self.into_temp(rv, ret, repr);
             self.terminate(Term::Return(None));
-            return std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
-        }
-        if ret == Ty::Void || ret == Ty::Never {
-            self.into_temp(rv, Ty::Void, Repr::Int);
-            let out = self.into_temp(
-                RValue::Use(zero_of(&dst.ret, Repr::F64)),
-                dst.ret.clone(),
-                Repr::F64,
-            );
+        } else if ret == Ty::Void || ret == Ty::Never {
+            self.into_temp(rv, ret, repr);
+            let out = self.into_temp(RValue::Use(zero_of(want, Repr::F64)), want.clone(), Repr::F64);
             self.terminate(Term::Return(Some(out)));
-            return std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        } else {
+            let v = self.into_temp(rv, ret.clone(), repr);
+            let (rv, _, _) = self.convert(RValue::Use(v), ret.clone(), repr, &ret, Repr::F64);
+            let (rv, _, _) = self.adapt_one(rv, ret, want, Repr::F64);
+            let out = self.into_temp(rv, want.clone(), Repr::F64);
+            self.terminate(Term::Return(Some(out)));
         }
-        let v = self.into_temp(rv, ret.clone(), Repr::F64);
-        let (conv, _, _) = self.adapt_one(RValue::Use(v), ret, &dst.ret, Repr::F64);
-        let out = self.into_temp(conv, dst.ret.clone(), Repr::F64);
-        self.terminate(Term::Return(Some(out)));
         std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)))
+    }
+
+    /// A closure adapter loads its target from the environment and shares
+    /// argument and result conversion with structural witness entries.
+    fn fn_adapter_body(
+        &mut self,
+        func: &str,
+        src: &crate::ty::FnTy,
+        dst: &crate::ty::FnTy,
+        env_shape: u32,
+    ) -> Body {
+        let (env, taken, count) = self.start_adapter_body(func, dst, Ty::Undef, Some(env_shape));
+        let callee = self.into_temp(
+            RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
+            Ty::Fn(Box::new(src.clone())), Repr::F64,
+        );
+        let input = AdapterInput { sig: dst, taken: &taken, count };
+        let given = self.adapter_arguments(&input, src, &[]);
+        let ret = src.ret.clone();
+        let rv = self.closure_call_n(Callee::Closure(callee), given,
+            Operand::Copy(Place::Local(count)), ret.clone(), Repr::F64);
+        self.finish_adapter_body(rv, ret, Repr::F64, &dst.ret)
     }
 }

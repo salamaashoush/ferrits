@@ -31,6 +31,14 @@ use crate::ty::{Repr, Ty};
 pub type BlockId = u32;
 pub type LocalId = u32;
 
+/// A structural view's receiver ownership and callable entry symbols.
+/// Entries are ordinary MIR bodies; absent optional members have no entry.
+#[derive(Clone, Debug)]
+pub struct WitnessTable {
+    pub receiver: Ty,
+    pub entries: Vec<Option<String>>,
+}
+
 /// A function body. Methods, lambdas and the module's top level are all one of
 /// these; nothing about the CFG cares which it came from.
 #[derive(Debug)]

@@ -704,17 +704,10 @@ fn build_via_mir(
             roots.insert(sig.ll_name.trim_start_matches('@').to_string());
         }
     }
-    // A witness table over a class calls that class's members, through the
-    // vtable where it dispatches and by name where it does not. Every method
-    // rather than the ones the interface declares: the table is written from
-    // the shape and the receiver, and duplicating which of the two decides
-    // each slot would be a second copy of `bound_entry` to keep in step.
-    for (recv, _) in b.witnesses.values() {
-        let crate::ty::Ty::Class(c) = recv.inner() else { continue };
-        let Some(ci) = analysis.classes.get(c) else { continue };
-        for sig in ci.methods.values() {
-            roots.insert(sig.ll_name.trim_start_matches('@').to_string());
-        }
+    // Witness entries are ordinary MIR bodies. Root the table's entries;
+    // the reachability walk discovers only the implementations they call.
+    for table in b.witnesses.values() {
+        roots.extend(table.entries.iter().flatten().cloned());
     }
     let virt = |class: &str, slot: u32| -> Vec<String> {
         let Some(ci) = analysis.classes.get(class) else { return Vec::new() };

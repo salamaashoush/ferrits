@@ -99,6 +99,14 @@ in TypeScript and two here: the first is a set of methods a value satisfies,
 the second a record of function-typed properties a program spreads, indexes
 and writes out, and the interning key carries the difference.
 
+Witness entries are MIR bodies built with the function adapter's argument and
+return conversions. Fixed/rest repacking, omitted optional parameters, boxed
+results, nested callable conversions, and discarded owned results therefore use
+one lowering. Virtual calls use the normal class dispatch lookup. Reachability
+roots the table entries and follows their calls instead of retaining every method
+on a witnessed class. `t_interface_signature_adapters.ts` checks these boundaries,
+including exception propagation, against Node with ASAN and reference counting.
+
 An index signature beside named properties is refused: a type is either a
 layout or a record, and one with both has no single representation. A record,
 `Record<string, T>`, is the runtime's hash table under a second type, indexed,

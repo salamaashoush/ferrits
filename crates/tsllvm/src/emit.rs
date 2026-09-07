@@ -111,7 +111,7 @@ pub struct Emitter<'a> {
     /// Empty for a program whose data cannot be cyclic, which is most of them.
     pub cyclic: crate::cycle::Cyclic,
     /// The witness tables the program needs. See `Builder::witness`.
-    pub witnesses: std::collections::BTreeMap<String, (Ty, u32)>,
+    pub witnesses: std::collections::BTreeMap<String, crate::mir::WitnessTable>,
     /// The classes the program can build, from `mir::reachable_bodies`.
     ///
     /// A vtable is written for one of these and for nothing else, and every
@@ -595,8 +595,8 @@ impl<'a> Emitter<'a> {
             m.push_str(&self.fn_thunk(&name));
         }
 
-        for (sym, (recv, shape)) in self.witnesses.clone() {
-            m.push_str(&self.witness_table(&sym, &recv, shape));
+        for (sym, table) in self.witnesses.clone() {
+            m.push_str(&self.witness_table(&sym, &table));
         }
 
         // After the thunks and the witness tables, because writing a traversal
@@ -1407,293 +1407,26 @@ impl<'a> Emitter<'a> {
     /// entries are depends on where the method came from: a layout holds it as
     /// a field and the entry loads and calls it, and a builtin has it in the
     /// api table and the entry calls what that lowers to.
-    fn witness_table(&mut self, sym: &str, recv: &Ty, shape: u32) -> String {
-        let Some(sh) = self.a.shapes.get(shape as usize).cloned() else { return String::new() };
-        let mut bodies = String::new();
+    fn witness_table(&mut self, sym: &str, table: &crate::mir::WitnessTable) -> String {
         let mut slots = Vec::new();
-        match crate::rc::counting_ops(recv) {
+        match crate::rc::counting_ops(&table.receiver) {
             Some((_, drop)) => {
                 self.rt_used(drop);
                 slots.push(format!("ptr @{drop}"));
             }
-            None if crate::mir::rc_managed(recv) => {
-                let owner = self.layout_of(recv).expect("a layout for a witnessed value");
+            None if crate::mir::rc_managed(&table.receiver) => {
+                let owner = self.layout_of(&table.receiver).expect("a layout for a witnessed value");
                 let d = self.layout_drop(&owner);
                 slots.push(format!("ptr @{d}"));
             }
             None => slots.push("ptr null".to_string()),
         }
-        for (k, f) in sh.fields.iter().enumerate() {
-            // An optional method is a `T | undefined` in the shape and a
-            // method in the table, so the signature is read through the
-            // option. What makes it optional at run time is the slot: a value
-            // that does not have the member leaves a null there, which is what
-            // `s.flush?.()` tests before it calls.
-            let Ty::Fn(sig) = f.ty.inner() else {
-                slots.push("ptr null".to_string());
-                continue;
-            };
-            if f.ty.is_opt() && !self.has_member(recv, &f.name) {
-                slots.push("ptr null".to_string());
-                continue;
-            }
-            let entry = format!("{sym}.{k}");
-            bodies.push_str(&self.bound_entry(&entry, recv, &f.name, sig, shape));
-            slots.push(format!("ptr @{entry}"));
-        }
-        format!(
-            "{bodies}\n@{sym} = internal unnamed_addr constant [{} x ptr] [{}]\n",
-            slots.len(),
-            slots.join(", ")
-        )
-    }
-
-    /// Whether a witnessed value has this member at all, which is the whole of
-    /// what an optional one on an interface means: a class that declares it
-    /// gets an entry, and one that does not gets the null `?.()` tests.
-    fn has_member(&self, recv: &Ty, name: &str) -> bool {
-        match recv.inner() {
-            Ty::Shape(s) => {
-                self.a.shapes.get(*s as usize).is_some_and(|sh| sh.field(name).is_some())
-            }
-            Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| ci.methods.contains_key(name)),
-            other => crate::api::method(other, name).is_some(),
-        }
-    }
-
-    /// Whether the parameter at this position arrived absent, which is what a
-    /// call site that left it off padded it with. `None` where the type admits
-    /// no absence, so nothing there could have been left off.
-    ///
-    /// The tests are the ones `is_nullish` places in a body: `undefined` is
-    /// the null pointer, `null` is a singleton address of its own, and for a
-    /// number both are spare NaNs, which have to be compared as bits because a
-    /// NaN is not equal to itself.
-    fn absent_arg(&mut self, ty: &crate::ty::Ty, i: usize) -> Option<String> {
-        let n = ty.nullish()?;
-        let outer = if ty.is_num() { "double" } else { ty.ll() };
-        let mut tests: Vec<String> = Vec::new();
-        match outer {
-            "double" => {
-                let raw = self.t();
-                self.line(format!("{raw} = bitcast double %p{i} to i64"));
-                for bits in [
-                    n.undef.then_some(crate::ty::OPT_NUM_UNDEF),
-                    n.null.then_some(crate::ty::OPT_NUM_NULL),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let t = self.t();
-                    self.line(format!("{t} = icmp eq i64 {raw}, {bits}"));
-                    tests.push(t);
-                }
-            }
-            "ptr" => {
-                for what in
-                    [n.undef.then_some("null"), n.null.then_some(NULL_VALUE)].into_iter().flatten()
-                {
-                    let t = self.t();
-                    self.line(format!("{t} = icmp eq ptr %p{i}, {what}"));
-                    tests.push(t);
-                }
-            }
-            _ => return None,
-        }
-        let mut acc = tests.pop()?;
-        while let Some(next) = tests.pop() {
-            let t = self.t();
-            self.line(format!("{t} = or i1 {acc}, {next}"));
-            acc = t;
-        }
-        Some(acc)
-    }
-
-    /// One entry of a witness table: the method, with the value it was bound
-    /// to arriving as the first argument.
-    fn bound_entry(
-        &mut self,
-        sym: &str,
-        recv: &Ty,
-        name: &str,
-        sig: &crate::ty::FnTy,
-        shape: u32,
-    ) -> String {
-        let saved = std::mem::take(&mut self.body);
-        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
-        let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll_ret() };
-        let mut done = false;
-
-        if let Ty::Shape(s) = recv.inner() {
-            // The value holds the method itself, so the entry is the load and
-            // the indirect call a field of function type already is.
-            let idx = self
-                .a
-                .shapes
-                .get(*s as usize)
-                .and_then(|sh| sh.field(name).map(|(i, _)| i))
-                .unwrap_or(0);
-            let fp = self.t();
-            self.line(format!(
-                "{fp} = getelementptr inbounds %S.{s}, ptr %data, i32 0, i32 {idx}"
-            ));
-            let clo = self.t();
-            self.line(format!("{clo} = load ptr, ptr {fp}"));
-            let code = self.t();
-            self.line(format!("{code} = load ptr, ptr {clo}"));
-            let ep = self.t();
-            self.line(format!("{ep} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"));
-            let env = self.t();
-            self.line(format!("{env} = load ptr, ptr {ep}"));
-            let mut parts = vec![format!("ptr {env}")];
-            for (i, p) in sig.params.iter().enumerate() {
-                let outer = if p.is_num() { "double" } else { p.ll() };
-                parts.push(format!("{outer} %p{i}"));
-            }
-            // The count the caller wrote, passed straight on: the field holds
-            // a closure and a closure entry takes one.
-            parts.push("i64 %argcount".to_string());
-            if ret_outer == "void" {
-                self.line(format!("call void {code}({})", parts.join(", ")));
-                self.line("ret void");
-            } else {
-                let r = self.t();
-                self.line(format!("{r} = call {ret_outer} {code}({})", parts.join(", ")));
-                self.line(format!("ret {ret_outer} {r}"));
-            }
-            done = true;
-        } else if let Ty::Class(c) = recv.inner() {
-            // A class keeps its methods in a table of its own rather than as
-            // fields, so the entry is a call to the member the class declared
-            // with the witnessed value arriving as the receiver. Without this
-            // the table was written with a null in every slot and the first
-            // call through it read past the end of it.
-            //
-            // A class that dispatches reaches its member the way a method call
-            // on it does, through the slot rather than the name: the witness
-            // may have been made at a base whose subclass overrides this.
-            let member = crate::infer::VSlot::Method(name.to_string());
-            let slot = self.a.classes.get(c).filter(|ci| ci.polymorphic).and_then(|ci| {
-                (crate::infer::Infer::method_impls(self.a, c, &member).len() >= 2)
-                    .then(|| ci.vslots.iter().position(|s| *s == member))
-                    .flatten()
-                    .map(|i| i + 2)
-            });
-            // The class's method has a representation of its own: the witness
-            // takes and answers a `number` as a double, and the member may
-            // hold one as an `i64`. Calling it at the witness's widths read
-            // `9` back as `4.4e-323`, which is its own bit pattern.
-            let msig = self.a.classes.get(c).and_then(|ci| ci.methods.get(name)).cloned();
-            let mut parts = vec!["ptr %data".to_string()];
-            for (i, p) in sig.params.iter().enumerate() {
-                let outer = if p.is_num() { "double" } else { p.ll() };
-                let want = match &msig {
-                    Some(ms) => ms
-                        .params
-                        .get(i)
-                        .map(|t| t.ll_repr(ms.param_repr.get(i).copied().unwrap_or(Repr::F64)))
-                        .unwrap_or(outer),
-                    None => outer,
-                };
-                let v = self.coerce(&format!("%p{i}"), outer, want);
-                parts.push(format!("{want} {v}"));
-            }
-            // A member with a default or an optional parameter takes the count
-            // that arrived as an argument of its own, and the witness slot now
-            // takes one too, so it is handed straight on. It used to be worked
-            // out from which trailing arguments looked absent, because there
-            // was no count to pass; a `0` a caller wrote and a `0` the call
-            // site padded with are the same word, so that reading could not
-            // tell them apart.
-            if msig.as_ref().is_some_and(|ms| !ms.rest && ms.params.len() > ms.min_args) {
-                parts.push("i64 %argcount".to_string());
-            }
-            let call_ret = match &msig {
-                Some(ms) => ms.ret.ll_repr(ms.ret_repr),
-                None => ret_outer,
-            };
-            let callee = match slot {
-                Some(slot) => {
-                    let vp = self.t();
-                    self.line(format!(
-                        "{vp} = getelementptr inbounds %C.{c}, ptr %data, i32 0, i32 0"
-                    ));
-                    let vt = self.t();
-                    self.line(format!("{vt} = load ptr, ptr {vp}"));
-                    let ep = self.t();
-                    self.line(format!(
-                        "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {slot}"
-                    ));
-                    let f = self.t();
-                    self.line(format!("{f} = load ptr, ptr {ep}"));
-                    f
-                }
-                None => self
-                    .a
-                    .classes
-                    .get(c)
-                    .and_then(|ci| ci.methods.get(name))
-                    .map(|s| s.ll_name.clone())
-                    .unwrap_or_else(|| "null".to_string()),
-            };
-            if ret_outer == "void" {
-                if call_ret == "void" {
-                    self.line(format!("call void {callee}({})", parts.join(", ")));
-                } else {
-                    let r = self.t();
-                    self.line(format!("{r} = call {call_ret} {callee}({})", parts.join(", ")));
-                }
-                self.line("ret void");
-            } else {
-                let r = self.t();
-                self.line(format!("{r} = call {call_ret} {callee}({})", parts.join(", ")));
-                let v = self.coerce(&r, call_ret, ret_outer);
-                self.line(format!("ret {ret_outer} {v}"));
-            }
-            done = true;
-        } else if let Some(m) = crate::api::method(recv.inner(), name)
-            && let crate::api::Lower::Rt(helper, _) = m.lower
-            && let Some(rt) = crate::rt::find(helper)
-        {
-            self.rt_used(helper);
-            let mut parts = vec!["ptr %data".to_string()];
-            for (i, (p, want)) in
-                sig.params.iter().zip(rt.params.iter().skip(1)).enumerate()
-            {
-                let outer = if p.is_num() { "double" } else { p.ll() };
-                let v = self.coerce(&format!("%p{i}"), outer, want);
-                parts.push(format!("{want} {v}"));
-            }
-            if rt.ret == "void" {
-                self.line(format!("call void @{helper}({})", parts.join(", ")));
-            } else {
-                let r = self.t();
-                self.line(format!("{r} = call {} @{helper}({})", rt.ret, parts.join(", ")));
-                if ret_outer != "void" {
-                    let v = self.coerce(&r, rt.ret, ret_outer);
-                    self.line(format!("ret {ret_outer} {v}"));
-                    done = true;
-                }
-            }
-            if !done {
-                self.line("ret void");
-                done = true;
-            }
-        }
-        if !done {
-            // Nothing here could write the entry, which the checker refused
-            // before the program reached this point. A trap says so rather
-            // than a function that falls off its end.
-            self.rt_used("ts_oob");
-            self.line("call void @ts_oob(i64 0, i64 0)");
-            self.line("unreachable");
-        }
-
-        let body = std::mem::replace(&mut self.body, saved);
-        self.tmp = saved_tmp;
-        let _ = shape;
-        let decls = thunk_params(&sig.params);
-        format!("\ndefine internal {ret_outer} @{sym}({decls}) #0 {{\nentry:\n{body}}}\n")
+        slots.extend(table.entries.iter().map(|entry| match entry {
+            Some(name) => format!("ptr @{name}"),
+            None => "ptr null".to_string(),
+        }));
+        format!("\n@{sym} = internal unnamed_addr constant [{} x ptr] [{}]\n",
+            slots.len(), slots.join(", "))
     }
 
     fn fn_thunk(&mut self, name: &str) -> String {
@@ -7169,18 +6902,6 @@ fn eops_symbol(ty: &Ty) -> String {
 }
 
 /// A bound method's parameter list, in the form a closure is called with.
-fn thunk_params(params: &[Ty]) -> String {
-    let mut decls = vec!["ptr %data".to_string()];
-    for (i, p) in params.iter().enumerate() {
-        let outer = if p.is_num() { "double" } else { p.ll() };
-        decls.push(format!("{outer} %p{i}"));
-    }
-    // The count the caller wrote, which every closure entry takes last. A
-    // witness slot is one, so it declares one whether or not it reads it.
-    decls.push("i64 %argcount".to_string());
-    decls.join(", ")
-}
-
 pub fn sanitise_ty(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
