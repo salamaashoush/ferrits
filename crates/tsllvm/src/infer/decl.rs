@@ -8191,13 +8191,25 @@ impl<'a> Infer<'a> {
         }
     }
 
-    pub(super) fn declare_consts(&mut self, body: &'a [Statement<'a>]) {
+    ///
+    /// In two halves, because the second reads types and the first is what
+    /// reading a type needs. The names come first: which bindings are the
+    /// module's, what each `const` was written with, and the string a
+    /// computed key reads. The types come after `define_types` has filled
+    /// this file's interfaces, so an annotation naming one instantiates it
+    /// whole: read before that, `W<Plain>` was built while `Plain` had no
+    /// fields, and where the walk did not undo it the answer stayed.
+    pub(super) fn declare_consts(&mut self, body: &'a [Statement<'a>], stage: ConstStage) {
         for top in crate::loader::top_level(body) {
             let crate::loader::Top::Stmt(stmt) = top else { continue };
             let Statement::VariableDeclaration(v) = stmt else { continue };
             for d in &v.declarations {
                 let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
                 let Some(sym) = self.binding_sym(id) else { continue };
+                if stage == ConstStage::Types {
+                    self.declare_const_type(sym, id, d);
+                    continue;
+                }
                 // Which bindings are the module's rather than a frame's. It is
                 // recorded again when the file is typechecked; here as well,
                 // because a parameter default is resolved before that and has
@@ -8216,8 +8228,24 @@ impl<'a> Infer<'a> {
                     self.a.const_str.insert(sym, text.clone());
                     self.a.const_str_at.insert((self.file, id.name.as_str().to_string()), text);
                 }
+                // `declare const TypeId: unique symbol` has no initialiser to
+                // read and the annotation is the whole of what it says, and a
+                // computed key reads it before this file's types are filled.
+                // A literal type instantiates nothing, so it is read here.
+                if let Some(a) = &d.type_annotation
+                    && matches!(a.type_annotation, TSType::TSTypeOperatorType(_) | TSType::TSLiteralType(_))
+                {
+                    self.declare_const_type(sym, id, d);
+                }
+            }
+        }
+    }
+
+    /// The second half of `declare_consts`: what one `const` is, from its
+    /// annotation or from an initialiser simple enough to be looked at.
+    fn declare_const_type(&mut self, sym: SymbolId, id: &BindingIdentifier<'a>, d: &'a VariableDeclarator<'a>) {
                 if self.a.var_ty.contains_key(&sym) {
-                    continue;
+                    return;
                 }
                 let t = match &d.type_annotation {
                     // Quietly, and only where nothing was reported. This runs
@@ -8277,8 +8305,6 @@ impl<'a> Infer<'a> {
                 if let Some(t) = t {
                     self.a.var_ty.insert(sym, t);
                 }
-            }
-        }
     }
 
     /// The type an initialiser settles on by being looked at, before the file

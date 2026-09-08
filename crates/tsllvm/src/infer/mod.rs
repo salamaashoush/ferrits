@@ -1546,6 +1546,14 @@ impl<'a> GenericSyntax<'a> {
     }
 }
 
+/// Which half of `declare_consts` to run: `Infer::declare_consts` says why
+/// there are two.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConstStage {
+    Names,
+    Types,
+}
+
 /// Where a call's arguments are read from and what it answers, which is the
 /// declaration's half of working out a type argument. One value because the
 /// three travel together and are read together.
@@ -2818,8 +2826,10 @@ fn analyze_once<'a>(
         inf.declare_classes(body);
         inf.declare_exports(body);
     }
-    // Every const in the program typed before any layout is built, reporting
-    // nothing.
+    // Every const in the program named before any layout is built, reporting
+    // nothing. Named and not typed: what a layout needs of one is the string
+    // a computed key reads, and typing an annotation here would instantiate
+    // every generic it names against interfaces no file has filled yet.
     //
     // A computed key is a name read off the key's own type, so `[TypeId]` is
     // the property `~effect/Effect` only where `TypeId` has been typed. The
@@ -2853,7 +2863,7 @@ fn analyze_once<'a>(
         }
         for f in graph.order.clone() {
             inf.file = f;
-            inf.declare_consts(&graph.unit(f).program.body);
+            inf.declare_consts(&graph.unit(f).program.body, ConstStage::Names);
         }
         inf.quiet = quiet;
         inf.taken = taken;
@@ -2891,8 +2901,9 @@ fn analyze_once<'a>(
             inf.file = f;
             let body = &graph.unit(f).program.body;
             inf.collect_imports(body);
-            inf.declare_consts(body);
+            inf.declare_consts(body, ConstStage::Names);
             inf.define_types(body);
+            inf.declare_consts(body, ConstStage::Types);
             inf.define_classes(body);
             inf.collect_fns(body);
             inf.collect_exports(body);
@@ -2923,8 +2934,9 @@ fn analyze_once<'a>(
         // default is an expression that `define_classes` and `collect_fns`
         // both resolve, and an unknown symbol answers `number` there.
         inf.check_redeclared(body);
-        inf.declare_consts(body);
+        inf.declare_consts(body, ConstStage::Names);
         inf.define_types(body);
+        inf.declare_consts(body, ConstStage::Types);
         inf.define_classes(body);
         inf.collect_fns(body);
         inf.collect_exports(body);
