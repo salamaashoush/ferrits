@@ -997,20 +997,33 @@ is a conversion and not a comparison, and reading one as the other is a wrong
 load. That is the nineteen this document already counted as an interface that
 is callable and has properties, arriving from the other end.
 
-Answering the properties instead is the shape of the fix and it does not stand
-alone. Tried, the type becomes `{ kind: string; defect: true }` and the
-comparison against `Constraint` still fails, because a layout here is a fixed
-set of offsets and assignability is width subtyping over the alphabetical order
-`intern_layout` canonicalises every shape into. `interface Defect extends
-Constraint` shares no prefix with `Constraint` whenever the base's names sort
-after the derived's, so whether a derived interface is assignable to its base
-comes down to name luck: `{ a }` and `{ a, z }` work and `{ z }` and `{ a, z }`
-do not. A class does not have that problem, `inherit_class` writing the base's
-fields before its own on purpose, and doing the same for an interface was tried
-too: it fixes the named case and breaks the anonymous one, `intern_layout`
-sorting every literal type the other way. The three have to move together, and
-what moves with them is [contract.md](contract.md)'s open invariant, since the
-relation they are making work is the one whose release frees the wrong size.
+Answering the properties instead is the shape of the fix, and it was built far
+enough to say what it costs. Four things have to move together and the fourth
+is why it is not landed.
+
+The brand has to stop making the interface callable, which is three places: a
+plain `interface`, a generic one, and `join_shapes` where it arrives as part of
+an intersection. A join every name of which came from one layout has to answer
+*that* layout rather than an interned copy, or the copy comes back in the
+canonical order rather than the one the base laid its members out in. And a
+derived interface's layout has to begin with its base's, which is the rule
+`inherit_class` already keeps and `inherit` did not. Whether `interface B
+extends A` was assignable to `A` came down to whether `A`'s names sort before
+`B`'s: `{ a }` with `{ a, z }` worked and `{ z }` with `{ a, z }` did not.
+
+With those three the phantom is gone from Effect's whole reading, `Defect` is a
+`Constraint`, and three sites close. Three others open, because the phantom was
+hiding them: `Config.ts` has `~type.parameters` as `any` in the base and an
+array in the derived, which is one slot holding a tagged value and a pointer,
+and that is a refusal this compiler has to make.
+
+The fourth is the one that stops it. A brand is what makes a type nominal, and
+`tsc` refuses a plain object where a branded type is wanted for exactly that
+reason. Dropping the signature accepts it, which is the first rule in
+[contract.md](contract.md). What the brand needs is to stay in the relation
+without being the value's representation, which is a nominal mark on a layout
+and a type this compiler does not have. `just check` is green on the three,
+and the reading is 60 rather than 58, so the count is not what settles it.
 
 **An index signature beside named properties**, 1 site left. `Headers` is
 `readonly [TypeId]: TypeId` and `readonly [key: string]: string` in one type,
