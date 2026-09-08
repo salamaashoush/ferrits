@@ -11,6 +11,14 @@ interface B extends A { z: string }
 interface C extends B { q: string[] }
 
 function widen(b: B): A { return b; }
+// Two hops: a `C` reaches a `B` slot and the `B` reaches an `A` slot, so the
+// record has the two pairs and the release through `A` has to know a `C`
+// may be there.
+function makeB(n: number): B {
+  const c: C = { a: `a${n}`, z: "z", q: ["one", "two"] };
+  return c;
+}
+const hopped: A = widen(makeB(1));
 
 const b: B = { a: "AYE", z: "ZED" };
 const c: C = { a: "AC", z: "ZC", q: ["one", "two"] };
@@ -20,4 +28,4 @@ const holder: { inner: A | null } = { inner: null };
 for (let i = 0; i < 3; i++) {
   holder.inner = i % 2 === 0 ? c : b;
 }
-console.log(list.map((x) => x.a).join(","), one.a, holder.inner?.a, list.length);
+console.log(list.map((x) => x.a).join(","), one.a, holder.inner?.a, list.length, hopped.a);

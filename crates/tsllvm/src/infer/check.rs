@@ -865,9 +865,32 @@ impl<'a> Infer<'a> {
                 out.entry(a).or_default().extend(wides.iter().copied());
             }
         }
-        for list in out.values_mut() {
-            list.sort_unstable();
-            list.dedup();
+        // And transitively. A `C` that reached a `B` slot and then an `A`
+        // slot recorded the two hops and never the pair, and the release
+        // through `A` has to know a `C` may be there.
+        loop {
+            let mut grew = false;
+            let keys: Vec<u32> = out.keys().copied().collect();
+            for a in keys {
+                let direct = out[&a].clone();
+                let mut more: Vec<u32> = Vec::new();
+                for w in &direct {
+                    if let Some(further) = out.get(w) {
+                        more.extend(further.iter().copied().filter(|f| !direct.contains(f)));
+                    }
+                }
+                if !more.is_empty() {
+                    grew = true;
+                    out.get_mut(&a).expect("key").extend(more);
+                }
+            }
+            for list in out.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
+            if !grew {
+                break;
+            }
         }
         out
     }
