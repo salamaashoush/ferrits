@@ -397,6 +397,30 @@ impl<'a> Builder<'a> {
         let Some(first) = args.first().copied() else {
             return err(self.file, span, "`Object.assign` needs a target");
         };
+        // Onto a class's prototype: each named property of each source is
+        // stored into the class's slot for it, held once per class.
+        if let Some((class, names)) = self.a.proto_assigns.get(&(self.scope, c.node_id())).cloned() {
+            for source in &args[1..] {
+                let (rv, at, ar) = self.expr(source)?;
+                let Some(shape) = at.named_shape() else {
+                    return err(self.file, span, "a prototype's assigned properties need a declared source layout");
+                };
+                let value = self.materialise(rv, at.clone(), ar);
+                let fields = self.a.shapes[shape as usize].fields.clone();
+                for field in &fields {
+                    if !names.contains(&field.name) {
+                        continue;
+                    }
+                    let Some((slot_owner, slot)) = self.a.proto_slot(&class, &field.name) else { continue };
+                    let g = Analysis::proto_global(&slot_owner, &field.name);
+                    let (rv, fty, fr) = self.member_value(value.clone(), &at, &field.name, &field.ty)?;
+                    let (rv, _, _) = self.convert(rv, fty, fr, &slot.ty, slot.repr);
+                    let v = self.materialise(rv, slot.ty.clone(), slot.repr);
+                    self.emit(StmtKind::Assign(Place::Global(g), RValue::Use(v)));
+                }
+            }
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+        }
         if matches!(self.node_ty(first.node_id()).inner(), Ty::Fn(_)) {
             let (rv, at, ar) = self.expr(first)?;
             let target = self.materialise(rv, at, ar);

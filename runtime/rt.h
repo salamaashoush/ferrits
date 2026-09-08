@@ -222,6 +222,10 @@ enum {
   TS_OBJ_PORT = 0x98,
   TS_OBJ_SYMBOL = 0x99,
   TS_OBJ_DESC = 0x9A,
+  // A witness: the value it views and the table it reads it through. The
+  // number in the id bits is the view's, so a method that reads `this`
+  // through another view can find the table for it from the header.
+  TS_OBJ_IFACE = 0x9B,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

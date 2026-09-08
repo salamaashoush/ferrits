@@ -108,6 +108,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_unknown_opaque", "void", &[], Flag::NONE),
     // An `x as T` on a tagged value whose tag says it is not a `T`.
     rt("ts_unknown_cast", "void", &[], Flag::NONE),
+    // A method read `this` through a view its object has no table for, or
+    // was called off its object: `ts.view.*` in the emitter is the switch
+    // that reaches it.
+    rt("ts_view_missing", "void", &["ptr"], Flag::NONE),
     // A `Function` call that left off a parameter whose type has no
     // `undefined` in it.
     rt("ts_fn_missing_arg", "void", &[], Flag::NONE),

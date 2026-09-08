@@ -36,9 +36,12 @@ impl TypeRelation<'_> {
         }
         // Only a layout can be the one that comes back round, so the rest
         // pays nothing for this.
+        // A class too, now that one may go into a layout as a view: a class
+        // whose field names the interface it implements comes back round
+        // through that field.
         let cyclic = matches!(
             (got.inner(), want.inner()),
-            (Ty::Shape(_) | Ty::Iface(_), Ty::Shape(_) | Ty::Iface(_))
+            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_), Ty::Shape(_) | Ty::Iface(_))
         ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if a.properties.is_some() && b.properties.is_some());
         if !cyclic {
             return self.compatible_inner(got, want);
@@ -70,6 +73,16 @@ impl TypeRelation<'_> {
         };
         ys.iter()
             .any(|y| m.assignable_to(y) && t.iter().any(|(n, s, _)| n == y && s == ms))
+            || ys.iter().any(|y| self.member_converts(m, y) && t.iter().any(|(n, s, _)| n == y && s == ms))
+    }
+
+    /// A member that goes under another by conversion rather than by the
+    /// word it is: a layout into a view of it, a subclass into a base.
+    /// The builder converts each such member on its way into the cell,
+    /// where a retag would have kept a pointer the target cannot read.
+    pub(crate) fn member_converts(&self, m: &Ty, y: &Ty) -> bool {
+        let layout = |t: &Ty| matches!(t, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_));
+        m != y && layout(m) && layout(y) && self.compatible(m, y)
     }
 
     fn compatible_inner(&self, got: &Ty, want: &Ty) -> bool {
@@ -200,6 +213,14 @@ impl TypeRelation<'_> {
                 }
                 None => false,
             },
+            // A discriminated union into something that is not one: every
+            // member has to go, each on its own terms, and the builder
+            // converts whichever one the tag says is there.
+            (Ty::Union(u), w) if !matches!(w, Ty::Union(_)) => {
+                let members: Vec<Ty> =
+                    self.a.unions[*u as usize].members.iter().map(|(_, o)| self.a.member_ty(o)).collect();
+                !members.is_empty() && members.iter().all(|m| self.compatible(m, w))
+            }
             (g, Ty::Sum(_) | Ty::Unknown) => match self.a.tagged_members(want) {
                 Some(ms) => ms.iter().any(|m| self.compatible(g, m)),
                 None => false,
@@ -348,11 +369,12 @@ impl TypeRelation<'_> {
         if sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_))) {
             return false;
         }
+        // A member of a discriminated union is told apart by the layout
+        // number in its header, which a witness has not got. A sum is not
+        // that: its tag is the member's position, and a witness is a
+        // pointer like the layout was.
         let owner = FieldOwner::Shape(b);
         if self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == owner)) {
-            return false;
-        }
-        if self.a.sums.iter().any(|u| u.members.iter().any(|m| matches!(m, Ty::Shape(i) if *i == b))) {
             return false;
         }
         if !self.satisfies(got, b) {
@@ -425,6 +447,12 @@ impl TypeRelation<'_> {
             && self.same_layout(*a, *b, &mut Vec::new())
     }
 
+    /// `satisfies`, asked from the builder: whether a value of this type
+    /// may be read through the view without a conversion of its own.
+    pub(crate) fn satisfies_view(&self, got: &Ty, i: u32) -> bool {
+        self.satisfies(got, i)
+    }
+
     fn satisfies(&self, got: &Ty, i: u32) -> bool {
         let Some(sh) = self.a.shapes.get(i as usize) else {
             return false;
@@ -471,6 +499,7 @@ impl TypeRelation<'_> {
                 ci.field(name)
                     .map(|(_, f)| f.ty.clone())
                     .or_else(|| ci.getters.get(name).map(|g| g.ret.clone()))
+                    .or_else(|| self.a.proto_slot(c, name).map(|(_, f)| f.ty))
             }
             Ty::Shape(s) | Ty::Iface(s) => {
                 self.a.shapes.get(*s as usize)?.field(name).map(|(_, f)| f.ty.clone())
@@ -492,6 +521,7 @@ impl TypeRelation<'_> {
                 ci.field(name).is_some()
                     || ci.getters.contains_key(name)
                     || ci.methods.contains_key(name)
+                    || self.a.proto_slot(c, name).is_some()
             }),
             Ty::Shape(s) => self.a.shapes.get(*s as usize).is_some_and(|sh| sh.field(name).is_some()),
             Ty::Fn(sig) => sig.properties.and_then(|s| self.a.shapes.get(s as usize))
@@ -524,8 +554,13 @@ impl TypeRelation<'_> {
             if !self.a.class_member_visible(c, name) {
                 return None;
             }
-            let sig = self.a.classes.get(c)?.methods.get(name)?;
-            return Some(sig.as_value());
+            if let Some(sig) = self.a.classes.get(c)?.methods.get(name) {
+                return Some(sig.as_value());
+            }
+            // A closure in a prototype slot is a method of the class too.
+            let (_, f) = self.a.proto_slot(c, name)?;
+            let Ty::Fn(sig) = f.ty.inner() else { return None };
+            return Some((**sig).clone());
         }
         let m = crate::api::method(got.inner(), name)?;
         if !crate::api::thunkable(m) {

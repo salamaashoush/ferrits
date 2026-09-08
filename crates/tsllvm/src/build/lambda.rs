@@ -84,6 +84,41 @@ impl<'a> Builder<'a> {
         ))
     }
 
+    /// The receiver parameter of a method body, and the local `this` reads:
+    /// the object arrives as whatever it is, and a body that reads it
+    /// through a view finds the view's table from the object's own
+    /// header, so a method copied into any object that has the members
+    /// reads that object. A class receiver is the pointer itself.
+    ///
+    /// Declared with the parameters, ahead of the entry block; the view is
+    /// taken in `receiver_view` once there is a block to write it in.
+    pub(in crate::build) fn receiver_param(&mut self, this: &Ty) -> (Option<LocalId>, Option<(LocalId, u32)>) {
+        match this.inner() {
+            Ty::Iface(view) => {
+                let raw = self.body.new_local(Ty::Undef, Repr::F64, Some("this.raw".into()));
+                self.body.params.push(raw);
+                (None, Some((raw, *view)))
+            }
+            _ => {
+                let l = self.body.new_local(this.clone(), Repr::F64, Some("this".into()));
+                self.body.params.push(l);
+                (Some(l), None)
+            }
+        }
+    }
+
+    /// The other half: `this` read through its view, in the entry block,
+    /// after every parameter has been declared.
+    pub(in crate::build) fn receiver_view(&mut self, this: &Ty, raw: LocalId, view: u32) -> LocalId {
+        self.ensure_views(view);
+        let l = self.body.new_local(this.clone(), Repr::F64, Some("this".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(l),
+            RValue::ViewOf { value: Operand::Copy(Place::Local(raw)), view },
+        ));
+        l
+    }
+
     /// Allocate one layout and collect its captured values. A class factory
     /// uses the same cells and ownership as a lambda; its leading slot is a
     /// non-owning reference to its constructor closure.
@@ -383,11 +418,13 @@ impl<'a> Builder<'a> {
                 env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
                 self.body.params.push(env);
                 // The receiver, ahead of the parameters, for a body whose
-                // `this` is whatever the call handed over.
+                // `this` is whatever the call handed over: the object as
+                // it is, read through the body's view by its layout number.
+                let mut pending_this = None;
                 if let Some(t) = &lam.this_param {
-                    let l = self.body.new_local(t.clone(), Repr::F64, Some("this".into()));
-                    self.body.params.push(l);
-                    self.this_local = Some(l);
+                    let (l, pending) = self.receiver_param(t);
+                    self.this_local = l;
+                    pending_this = pending.map(|p| (t.clone(), p));
                 }
 
                 for (i, p) in params.items.iter().enumerate() {
@@ -434,6 +471,10 @@ impl<'a> Builder<'a> {
                 let entry = self.fresh();
                 self.reachable.clear();
                 self.start_entry(entry);
+                if let Some((t, (raw, view))) = pending_this {
+                    let l = self.receiver_view(&t, raw, view);
+                    self.this_local = Some(l);
+                }
                 self.create_param_cells();
                 self.flush_param_cells();
                 self.unpack_params()?;
@@ -1397,7 +1438,7 @@ impl<'a> Builder<'a> {
         dst: &crate::ty::FnTy,
         env_shape: u32,
     ) -> Body {
-        let this = dst.this_param.as_deref().cloned();
+        let this = dst.this_param.as_ref().map(|_| Ty::Undef);
         let (env, this_local, taken, count) =
             self.start_adapter_body_with(func, dst, Ty::Undef, Some(env_shape), this);
         let callee = self.into_temp(
@@ -1409,19 +1450,10 @@ impl<'a> Builder<'a> {
         // A target taking a receiver is handed the one this was called
         // with, or `undefined` where the slot passes none, which is what a
         // method called off its object reads.
-        if let Some(want) = src.this_param.as_deref() {
-            let recv = match (this_local, dst.this_param.as_deref()) {
-                (Some(l), Some(have)) => {
-                    let (rv, _, _) = self.convert(
-                        RValue::Use(Operand::Copy(Place::Local(l))),
-                        have.clone(),
-                        Repr::F64,
-                        want,
-                        Repr::F64,
-                    );
-                    self.materialise(rv, want.clone(), Repr::F64)
-                }
-                _ => Operand::Const(Const::Undef),
+        if src.this_param.is_some() {
+            let recv = match this_local {
+                Some(l) => Operand::Copy(Place::Local(l)),
+                None => Operand::Const(Const::Undef),
             };
             given.insert(0, recv);
         }

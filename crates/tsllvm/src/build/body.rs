@@ -109,6 +109,13 @@ impl<'a> Builder<'a> {
                 }
                 self.static_globals.insert(g.clone(), f.ty.ll_repr(f.repr));
             }
+            for f in &ci.proto {
+                let g = Analysis::proto_global(name, &f.name);
+                if worker_classes.contains(name) {
+                    self.worker_globals.insert(g.clone(), (f.ty.clone(), f.repr));
+                }
+                self.static_globals.insert(g.clone(), f.ty.ll_repr(f.repr));
+            }
         }
     }
 

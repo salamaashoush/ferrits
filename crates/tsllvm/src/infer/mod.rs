@@ -326,6 +326,12 @@ pub struct ClassInfo {
     /// owns, so it is a module global rather than a slot in an instance, and a
     /// subclass reaches the same one by walking up to whoever declared it.
     pub statics: Vec<Field>,
+    /// What the program wrote onto the class's prototype after declaring
+    /// it, `Object.assign(C.prototype, proto)` and `C.prototype.m = f`: a
+    /// slot per name, held once per class the way a static is, read by an
+    /// instance that has no member of the name itself. A closure in one
+    /// takes the instance as its receiver.
+    pub proto: Vec<Field>,
     /// Method name to the key `fns` holds its signature under, so the
     /// representation fixpoint sees a static call like any other call.
     pub static_methods: HashMap<String, String>,
@@ -462,6 +468,24 @@ impl Analysis {
 
     /// The class that declared a static, walking up the chain, because a
     /// subclass reads and writes the one variable its base owns.
+    /// A prototype slot of this class or of a base, and the class it is on.
+    pub fn proto_slot(&self, class: &str, name: &str) -> Option<(String, Field)> {
+        let mut cur = Some(class.to_string());
+        while let Some(k) = cur {
+            let ci = self.classes.get(&k)?;
+            if let Some(f) = ci.proto.iter().find(|f| f.name == name) {
+                return Some((k, f.clone()));
+            }
+            cur = ci.base.clone();
+        }
+        None
+    }
+
+    /// The global a prototype slot is held in.
+    pub fn proto_global(owner: &str, name: &str) -> String {
+        format!("g.{}.proto.{}", sanitise_name(owner), sanitise_name(name))
+    }
+
     pub fn static_field(&self, class: &str, name: &str) -> Option<(String, Field)> {
         let mut cur = Some(class.to_string());
         while let Some(k) = cur {
@@ -1110,16 +1134,12 @@ impl Analysis {
     ///
     /// Sorted, so the numbers do not depend on hash iteration and
     /// `just reproducible` keeps holding.
+    ///
+    /// Every class, now, and not the union members alone: a method reads
+    /// its `this` through a view by the number in the object's header, and
+    /// an instance of any class may be the object.
     pub fn number_union_classes(&mut self) {
-        let mut names: Vec<String> = self
-            .unions
-            .iter()
-            .flat_map(|u| u.members.iter())
-            .filter_map(|(_, o)| match o {
-                FieldOwner::Class(c) => Some(c.clone()),
-                _ => None,
-            })
-            .collect();
+        let mut names: Vec<String> = self.classes.keys().cloned().collect();
         names.sort();
         names.dedup();
         self.union_classes = names;
@@ -1284,6 +1304,9 @@ pub struct Analysis {
     /// says which member of it: the builder reads that out with the tag
     /// checked rather than taking the widest at its word.
     pub narrow_call: HashMap<(u32, NodeId), Ty>,
+    /// `Object.assign(C.prototype, source)` calls, by node: the class and
+    /// the names copied, for the builder to store into the slots.
+    pub proto_assigns: HashMap<(u32, NodeId), (String, Vec<String>)>,
     /// True when `Error` was synthesised rather than declared.
     pub builtin_error: bool,
     /// The standard error subclasses synthesised beside it, in declaration
@@ -2387,6 +2410,10 @@ pub struct Infer<'a> {
     widened: std::cell::RefCell<HashSet<(u32, u32)>>,
     /// The layouts the relation made views of this pass: `TypeRelation::viewed`.
     viewed: std::cell::RefCell<HashSet<u32>>,
+    /// The properties `delete` took off a local, by the local: what
+    /// `Object.assign` from it then leaves out. `delete (proto as any).toString`
+    /// before `Object.assign(Class.prototype, proto)` is Effect's `YieldableError`.
+    deleted: HashMap<SymbolId, HashSet<String>>,
     /// Whether literals are being read for a `const` type parameter, which is
     /// what keeps `"number"` a `"number"` rather than a `string`.
     const_ctx: bool,
@@ -3009,6 +3036,7 @@ fn analyze_once<'a>(
         assuming: std::cell::RefCell::new(HashSet::default()),
         widened: std::cell::RefCell::new(HashSet::default()),
         viewed: std::cell::RefCell::new(HashSet::default()),
+        deleted: HashMap::default(),
         const_ctx: false,
         exhaustive: HashSet::default(),
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),

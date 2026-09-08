@@ -73,6 +73,9 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Class(_)
             | Ty::Addon(_)
             | Ty::Shape(_)
+            // A witness is one object holding the value it views and the
+            // table it reads it through, counted like any other layout.
+            | Ty::Iface(_)
             // A union is one of its member layouts, so it is counted the way
             // they are. Which one it is comes from the tag, and the release
             // the emitter writes for it is what reads that.
@@ -256,7 +259,9 @@ fn produces_owned(rv: &RValue) -> bool {
         | RValue::SumNew { .. }
         // The witness is fresh and the value it carries went into it, so the
         // caller holds the one and the witness holds the other.
-        | RValue::IfaceNew { .. } => true,
+        | RValue::IfaceNew { .. }
+        // A view is fresh too; what it carries it took a reference to itself.
+        | RValue::ViewOf { .. } => true,
         // Concatenation allocates; the other operators do not produce
         // references at all.
         RValue::Binary(op, ..) => *op == BinOp::Concat,
@@ -465,6 +470,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
         | RValue::IfaceNew { value: o, .. }
+        | RValue::ViewOf { value: o, .. }
         | RValue::IfaceIdentity(o)
         | RValue::IfaceSlot { witness: o, .. }
         | RValue::NewCell(o)
@@ -497,6 +503,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
             }
             if let Callee::Virtual { recv, .. }
             | Callee::Closure(recv)
+            | Callee::Bound { witness: recv, .. }
             | Callee::Lambda { closure: recv, .. } = func
         {
                 op(recv);
@@ -532,6 +539,7 @@ pub(crate) fn terminator_reads(t: &Term) -> Vec<LocalId> {
             }
             if let Callee::Virtual { recv, .. }
             | Callee::Closure(recv)
+            | Callee::Bound { witness: recv, .. }
             | Callee::Lambda { closure: recv, .. } = func
         {
                 op(recv);

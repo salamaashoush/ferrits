@@ -499,6 +499,14 @@ impl<'a> Builder<'a> {
             Ty::Class(class) => self.a.classes.get(class).and_then(|info| info.field(name)).map(|(index, field)| (index, FieldOwner::Class(class.clone()), field.clone())),
             _ => None,
         };
+        // A prototype slot, held once per class: the read is of the global.
+        if field.is_none()
+            && let Ty::Class(class) = base.inner()
+            && let Some((owner, f)) = self.a.proto_slot(class, name)
+        {
+            let g = Analysis::proto_global(&owner, name);
+            return Ok(Some((RValue::Load(Place::Global(g)), f.ty, f.repr)));
+        }
         let Some((index, owner, field)) = field else { return Ok(None) };
         let Some(base) = recv.local() else { return err(self.file, span, "a field read needs its receiver in a local") };
         Ok(Some((RValue::Load(Place::Field { base, index: index as u32, owner }), field.ty, field.repr)))
@@ -800,6 +808,10 @@ impl<'a> Builder<'a> {
                 return Ok(self.convert(rv, g.ret, g.ret_repr, &ty, repr));
             }
             let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
+                if let Some((owner, f)) = self.a.proto_slot(name, prop) {
+                    let g = Analysis::proto_global(&owner, prop);
+                    return Ok(self.convert(RValue::Load(Place::Global(g)), f.ty, f.repr, &ty, repr));
+                }
                 return err(self.file, span, format!("`{name}` has no field `{prop}`"));
             };
             let Some(l) = o.local() else {
@@ -812,6 +824,14 @@ impl<'a> Builder<'a> {
             };
             let f = info.fields[index].clone();
             return Ok(self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr));
+        }
+        // `d.name` on a record is `d["name"]`, reached here through a
+        // chain rather than as a member written bare.
+        if let Ty::Dict(v) = &base {
+            let v = (**v).clone();
+            let i = self.intern(prop);
+            let rv = self.dict_get(o, Operand::Const(Const::Str(i)), &v, ty.clone(), repr);
+            return Ok((rv, ty, repr));
         }
         err(self.file, span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"))
     }

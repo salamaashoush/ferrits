@@ -286,6 +286,7 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
         | RValue::IfaceNew { value: o, .. }
+        | RValue::ViewOf { value: o, .. }
         | RValue::IfaceIdentity(o)
         | RValue::IfaceSlot { witness: o, .. }
         | RValue::NewCell(o)
@@ -318,6 +319,7 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
             }
             if let Callee::Virtual { recv, .. }
             | Callee::Closure(recv)
+            | Callee::Bound { witness: recv, .. }
             | Callee::Lambda { closure: recv, .. } = func
         {
                 check_operand(body, recv, n, at, p);
@@ -472,6 +474,7 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
         | RValue::IfaceNew { value: o, .. }
+        | RValue::ViewOf { value: o, .. }
         | RValue::IfaceIdentity(o)
         | RValue::IfaceSlot { witness: o, .. }
         | RValue::NewCell(o)

@@ -9,7 +9,7 @@ impl<'a> Builder<'a> {
         // Register before adapting recursive signatures, which may need this
         // same table while building an argument or return conversion.
         self.witnesses.insert(symbol.to_string(), WitnessTable {
-            receiver: receiver.clone(), entries: Vec::new(),
+            receiver: receiver.clone(), entries: Vec::new(), view: Some(shape),
         });
         let fields = self.a.shapes[shape as usize].fields.clone();
         // One slot per member, and after them one per member again for the
@@ -37,6 +37,16 @@ impl<'a> Builder<'a> {
                     Err(error) => self.refusals.push(error),
                 }
                 entries.push(Some(name));
+                // A prototype slot is the class's, not the instance's: a
+                // write through the view would make an own property in
+                // JavaScript, which no instance here has room for, so the
+                // view has no setter for it.
+                let on_proto = matches!(receiver.inner(), Ty::Class(c)
+                    if self.a.classes.get(c).is_some_and(|ci| ci.field(&field.name).is_none() && !ci.setters.contains_key(&field.name))
+                        && self.a.proto_slot(c, &field.name).is_some());
+                if on_proto {
+                    continue;
+                }
                 let name = format!("{symbol}.set.{slot}");
                 let saved = self.swap_out();
                 let built = self.witness_setter(&name, receiver, &field.name, &held, &field.ty);
@@ -63,6 +73,20 @@ impl<'a> Builder<'a> {
                 Err(error) => self.refusals.push(error),
             }
             entries.push(Some(name));
+            // A function-typed member has no setter, so its second slot
+            // holds a getter for the closure itself, for a read of the
+            // member as a value where the value holds one: what
+            // `Object.assign` from a witness copies.
+            if relation.data_member(receiver, &field.name).is_some() {
+                let name = format!("{symbol}.get.{slot}");
+                let saved = self.swap_out();
+                let built = self.witness_getter(&name, receiver, &field.name, &field.ty, &field.ty);
+                self.swap_in(saved);
+                if let Ok(body) = built {
+                    self.extra.push(body);
+                    setters[slot] = Some(name);
+                }
+            }
         }
         if setters.iter().any(Option::is_some) {
             entries.extend(setters);
@@ -100,12 +124,16 @@ impl<'a> Builder<'a> {
 
     /// One data member read off a value of a known layout: a field of a
     /// layout or a class, a class getter, or a callable's property.
-    fn member_value(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty) -> R<(RValue, Ty, Repr)> {
-        // A view over a view reads through the inner table.
+    pub(in crate::build) fn member_value(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty) -> R<(RValue, Ty, Repr)> {
+        // A view over a view reads through the inner table: a data member
+        // through its getter, a function-typed one through the getter its
+        // second slot holds, the first being the method bound to the value.
         if let Ty::Iface(s) = receiver.inner() {
-            let Some((slot, _)) = self.a.shapes[*s as usize].field(member) else {
+            let shape = self.a.shapes[*s as usize].clone();
+            let Some((slot, f)) = shape.field(member) else {
                 return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
             };
+            let slot = if matches!(f.ty.inner(), Ty::Fn(_)) { shape.fields.len() + slot } else { slot };
             let rv = self.closure_call(
                 Callee::Bound { witness: recv, slot: slot as u32 },
                 Vec::new(),
@@ -179,6 +207,59 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Every table a value may be read through this view with, one per
+    /// layout, class and view that has the members, for `ts.view.<shape>`
+    /// to switch over. Asked once per view a method reads `this` through.
+    pub(in crate::build) fn ensure_views(&mut self, view: u32) {
+        if self.views.contains_key(&view) {
+            return;
+        }
+        self.views.insert(view, Vec::new());
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true };
+        let mut candidates: Vec<(bool, u32, Ty)> = Vec::new();
+        for i in 0..self.a.shapes.len() as u32 {
+            let sh = &self.a.shapes[i as usize];
+            if sh.fields.is_empty() {
+                continue;
+            }
+            // The view's own layout is what a witness of it carries, and
+            // what a table entry hands a method as its receiver.
+            if i == view {
+                candidates.push((false, i, Ty::Shape(i)));
+                continue;
+            }
+            let is_view = self.a.viewed.contains(&i) || self.a.is_method_shape(i);
+            let ty = if is_view { Ty::Iface(i) } else { Ty::Shape(i) };
+            if relation.satisfies_view(&ty, view) {
+                candidates.push((is_view, i, ty));
+                // A viewed layout is also carried raw inside its witnesses,
+                // and a table entry over one hands the raw layout on.
+                if is_view && !self.a.is_method_shape(i) && relation.satisfies_view(&Ty::Shape(i), view) {
+                    candidates.push((false, i, Ty::Shape(i)));
+                }
+            }
+        }
+        for name in self.a.class_order.clone() {
+            let ty = Ty::Class(name.clone());
+            if let Some(id) = self.a.layout_id(&FieldOwner::Class(name.clone()))
+                && relation.satisfies_view(&ty, view)
+            {
+                candidates.push((false, id, ty));
+            }
+        }
+        let mut arms = Vec::new();
+        for (is_view, id, ty) in candidates {
+            let symbol = format!("vt.{}.{}", view, crate::emit::sanitise_ty(&format!("{}", ty.inner())));
+            self.ensure_witness_table(&symbol, &ty, view);
+            arms.push(crate::mir::ViewArm { is_view, id, table: symbol });
+        }
+        self.views.insert(view, arms);
+    }
+
     /// Bound closures and interface entries share class dispatch and ABI
     /// adaptation. Lookup and `this` are distinct for `a.method.bind(b)`.
     pub(in crate::build) fn adapter_method_call(
@@ -203,8 +284,24 @@ impl<'a> Builder<'a> {
         let (data, taken, count) = self.start_adapter_body(symbol, target, receiver.clone(), None);
         let input = AdapterInput { sig: target, taken: &taken, count };
         let recv = Operand::Copy(Place::Local(data));
-        let (rv, ret, repr) = if let Ty::Class(class) = receiver {
+        let (rv, ret, repr) = if let Ty::Class(class) = receiver
+            && self.a.classes.get(class).is_some_and(|ci| ci.methods.contains_key(member))
+        {
             self.adapter_method_call(&input, class, member, recv.clone(), recv)
+        } else if let Ty::Class(class) = receiver
+            && let Some((owner, f)) = self.a.proto_slot(class, member)
+        {
+            // A closure in a prototype slot, called with the instance as
+            // its receiver where it takes one.
+            let g = Analysis::proto_global(&owner, member);
+            let callee = self.into_temp(RValue::Load(Place::Global(g)), f.ty, Repr::F64);
+            let mut args = self.adapter_arguments(&input, source, &[]);
+            if source.this_param.is_some() {
+                args.insert(0, recv);
+            }
+            (self.closure_call_n(Callee::Closure(callee), args,
+                Operand::Copy(Place::Local(count)), source.ret.clone(), Repr::F64),
+                source.ret.clone(), Repr::F64)
         } else if let Ty::Iface(s) = receiver {
             // A method of a view over a view goes through the inner table's
             // entry, which is bound to the value already.

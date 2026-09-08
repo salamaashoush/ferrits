@@ -251,6 +251,10 @@ pub struct Builder<'a> {
     reachable: HashSet<BlockId>,
     /// The receiver of the method being built, which is its first local.
     this_local: Option<LocalId>,
+    /// Whether the read out of a tagged value being converted has had its
+    /// test made already: `checked_narrow` sets it around the read it
+    /// guarded, so `convert` does not guard it twice.
+    guarded: bool,
     /// Storage the caller supplied for what this body returns, which is its
     /// first parameter. Set only while an `.out` variant is being built; see
     /// `Analysis::stack_call`.
@@ -349,6 +353,8 @@ pub struct Builder<'a> {
     /// under. Entries are ordinary MIR adapter bodies; the emitter only
     /// writes their symbols and the receiver release into the table.
     pub witnesses: std::collections::BTreeMap<String, crate::mir::WitnessTable>,
+    /// Per view, the tables `ts.view.<shape>` switches over: `ensure_views`.
+    pub views: std::collections::BTreeMap<u32, Vec<crate::mir::ViewArm>>,
     /// Whether anything indexed a string, so the emitter writes the inline
     /// form of it.
     pub str_index_used: bool,

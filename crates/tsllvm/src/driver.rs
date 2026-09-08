@@ -779,6 +779,7 @@ fn build_via_mir(
     e.frames = frames;
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
     e.witnesses = std::mem::take(&mut b.witnesses);
+    e.views = std::mem::take(&mut b.views);
     e.used_str_index = b.str_index_used;
     e.fast_math = fast_math;
     e.rc_check = rc_check;

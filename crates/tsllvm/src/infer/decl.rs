@@ -1668,7 +1668,7 @@ impl<'a> Infer<'a> {
         // being built is the base's member with the same fields at the same
         // offsets, and the walk that decides so has to be able to see them.
         for c in conflicts {
-            if c.own_repr == c.base_repr && self.compatible(&c.own, &c.base) {
+            if c.own_repr == c.base_repr && self.compatible_strict(&c.own, &c.base) {
                 continue;
             }
             let (o, b, name) = (c.own, c.base, c.base_name);
@@ -2842,6 +2842,10 @@ impl<'a> Infer<'a> {
                 Ty::Array(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) if name == "length" => {
                     Ty::Num
                 }
+                // `any["k"]` is `any`, which is what a parameter written
+                // `any` reaches an indexed access as, and `unknown` is what
+                // `any` reads as here.
+                Ty::Unknown => Ty::Unknown,
                 other => {
                     me.err(span, format!("`{}` cannot be indexed by a type", me.a.show(other)));
                     Ty::Never
@@ -2861,6 +2865,7 @@ impl<'a> Infer<'a> {
             }
             Ty::Str => match obj.inner() {
                 Ty::Dict(v) => (**v).clone().opt(),
+                Ty::Unknown => Ty::Unknown,
                 other => {
                     self.err(span, format!("`{}` cannot be indexed by `string`", self.a.show(other)));
                     Ty::Never
@@ -2884,6 +2889,7 @@ impl<'a> Infer<'a> {
             Ty::Num | Ty::NumSet(_) => match obj.inner() {
                 Ty::Array(e) => (**e).clone(),
                 Ty::TypedArray(p) => p.elem_ty(),
+                Ty::Unknown => Ty::Unknown,
                 // A tuple's positions have different types, so what it holds
                 // at an unknown index is whichever of them a value could be.
                 Ty::Tuple(items) => {
@@ -3234,11 +3240,15 @@ impl<'a> Infer<'a> {
     /// It is assignability with one addition the value world has no use for:
     /// `never` extends everything, because a type with no values satisfies
     /// every constraint vacuously.
+    /// A question about the types alone: an `unknown` extends nothing but
+    /// `unknown`, `any` reading as it does, and a layout that would need a
+    /// view to be another is not it. `compatible` answers for a value on
+    /// its way into a slot, which is a different question.
     fn extends(&mut self, a: &Ty, b: &Ty) -> bool {
         if *a == Ty::Never {
             return true;
         }
-        self.compatible(a, b)
+        self.compatible_strict(a, b)
     }
 
     /// Resolve a mapped value in the current key scope, applying its modifier
@@ -4291,7 +4301,7 @@ impl<'a> Infer<'a> {
         // is itself or nothing. That is `tsc`'s own answer and it is what an
         // erased type parameter reaches: `Exclude<unknown, X>` is `unknown`,
         // and Effect writes 296 of those.
-        let inside = self.compatible(&a, &b);
+        let inside = self.extends(&a, &b);
         if inside == keep { a } else { Ty::Never }
     }
 
@@ -6402,11 +6412,11 @@ impl<'a> Infer<'a> {
                         fields[k].repr = f.repr;
                     }
                     Some(k) if narrower(&fields[k].ty, &f.ty) => {}
-                    Some(k) if self.compatible(&f.ty, &fields[k].ty) => {
+                    Some(k) if self.compatible_strict(&f.ty, &fields[k].ty) => {
                         fields[k].ty = f.ty.clone();
                         fields[k].repr = f.repr;
                     }
-                    Some(k) if self.compatible(&fields[k].ty, &f.ty) => {}
+                    Some(k) if self.compatible_strict(&fields[k].ty, &f.ty) => {}
                     Some(k) => {
                         let own = fields[k].ty.clone();
                         self.err(
@@ -6429,7 +6439,7 @@ impl<'a> Infer<'a> {
             for other in &indexed[1..] {
                 if narrower(other, &value) {
                     value = other.clone();
-                } else if !narrower(&value, other) && !self.compatible(other, &value) {
+                } else if !narrower(&value, other) && !self.compatible_strict(other, &value) {
                     self.err(
                         span,
                         format!(
@@ -6786,6 +6796,7 @@ impl<'a> Infer<'a> {
                 getters: HashMap::default(),
                 setters: HashMap::default(),
                 statics: vec![],
+                proto: vec![],
                 static_methods: HashMap::default(),
                 // `name` is what `toString` and an uncaught error print, and
                 // what a subclass assigns in its constructor. node reads it
@@ -6872,6 +6883,7 @@ impl<'a> Infer<'a> {
                 getters: HashMap::default(),
                 setters: HashMap::default(),
                 statics: vec![],
+                proto: vec![],
                 static_methods: HashMap::default(),
                 // `message` is inherited from `Error` and prepended by the
                 // hierarchy pass, so only the new field is named here.
@@ -6936,6 +6948,7 @@ impl<'a> Infer<'a> {
                 getters: HashMap::default(),
                 setters: HashMap::default(),
                 statics: vec![],
+                proto: vec![],
                 static_methods: HashMap::default(),
                 // `message` is inherited and prepended by the hierarchy pass.
                 fields: vec![],
@@ -6993,6 +7006,7 @@ impl<'a> Infer<'a> {
                     getters: HashMap::default(),
                     setters: HashMap::default(),
                     statics: vec![],
+                    proto: vec![],
                     static_methods: HashMap::default(),
                     // `message`, `name` and `cause` are inherited from
                     // `Error` and prepended by the hierarchy pass.
@@ -7491,7 +7505,7 @@ impl<'a> Infer<'a> {
         let brands = self.a.shapes.get(idx as usize)?.brands.clone();
         let narrowest = brands
             .iter()
-            .find(|b| brands.iter().all(|o| o == *b || self.compatible(b, o)))
+            .find(|b| brands.iter().all(|o| o == *b || self.compatible_strict(b, o)))
             .or(brands.first())?;
         Some(narrowest.clone())
     }
@@ -9846,6 +9860,7 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
         getters: HashMap::default(),
         setters: HashMap::default(),
         statics: vec![],
+        proto: vec![],
         static_methods: HashMap::default(),
         fields: vec![],
         methods: HashMap::default(),

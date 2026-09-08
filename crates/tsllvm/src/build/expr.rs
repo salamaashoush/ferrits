@@ -517,6 +517,33 @@ impl<'a> Builder<'a> {
             let (src, dst) = ((**src).clone(), (**dst).clone());
             return self.fn_adapter(rv, src, dst, want, wr);
         }
+        // A discriminated union into something that is not one: which
+        // member is there is the layout number in the header, so this is a
+        // switch over it and each arm converts the member it holds.
+        if let Ty::Union(u) = ty.inner()
+            && !ty.is_opt()
+            && !want.is_opt()
+            && !matches!(want.inner(), Ty::Union(_) | Ty::Unknown)
+            // Not a narrowing to one of its own members, which a tag test
+            // has already decided and which is the pointer read back.
+            && !self.a.unions[*u as usize].members.iter().any(|(_, o)| match (o, want.inner()) {
+                (FieldOwner::Shape(i), Ty::Shape(j)) => i == j,
+                (FieldOwner::Class(c), Ty::Class(d)) => c == d,
+                _ => false,
+            })
+        {
+            let o = self.materialise(rv, ty.clone(), repr);
+            let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |b, value, member| {
+                Ok(b.convert(RValue::Use(value), member, Repr::F64, want, wr))
+            });
+            return match out {
+                Ok(x) => x,
+                Err(e) => {
+                    self.refusals.push(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
+        }
         // A tagged type inside an option is still tagged. The `Opt` arms below
         // hand a pointer straight through when the payload is one, and a cell
         // is a pointer, so a narrowed `V | undefined` came out still a cell and
@@ -529,6 +556,46 @@ impl<'a> Builder<'a> {
             // Two tagged types whose members agree are the same value: the tag
             // in the cell is the member's own, so it reads the same in both.
             if tagged(&w) && tagged(&g) {
+                // A member that goes under another by conversion, a layout
+                // into a view of it, is read out of its cell, converted, and
+                // put under the member it becomes; a retag would have kept a
+                // pointer the target's reader cannot follow.
+                if !ty.is_opt()
+                    && let (Some(from), Some(to)) = (self.a.tagged_members(&g), self.a.tagged_members(&w))
+                {
+                    let boxed = std::cell::RefCell::default();
+                    let assuming = std::cell::RefCell::default();
+                    let widened = std::cell::RefCell::default();
+                    let viewed = std::cell::RefCell::default();
+                    let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true };
+                    let plan: Vec<(Ty, Option<Ty>)> = from
+                        .iter()
+                        .map(|m| {
+                            let direct = to.contains(m)
+                                || crate::ty::shape_tagged(&w, &to).then(|| crate::ty::unknown_member_for(m)).flatten().is_some_and(|u| to.contains(&u))
+                                || to.iter().any(|y| m.assignable_to(y));
+                            let via = (!direct).then(|| to.iter().find(|y| relation.member_converts(m, y)).cloned()).flatten();
+                            (m.clone(), via)
+                        })
+                        .collect();
+                    if plan.iter().any(|(_, via)| via.is_some()) {
+                        let o = self.materialise(rv, ty.clone(), repr);
+                        let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |b, value, member| {
+                            let target = plan.iter().find(|(m, _)| *m == member).and_then(|(_, via)| via.clone());
+                            match target {
+                                Some(y) => Ok(b.convert(RValue::Use(value), member, Repr::F64, &y, Repr::F64)),
+                                None => Ok((RValue::Use(value), member, Repr::F64)),
+                            }
+                        });
+                        return match out {
+                            Ok(x) => x,
+                            Err(e) => {
+                                self.refusals.push(e);
+                                (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                            }
+                        };
+                    }
+                }
                 // The member is the same and only the number naming it differs,
                 // so this is a re-tag rather than a move. Where the two agree,
                 // which is the same type twice, it is nothing.
@@ -647,7 +714,16 @@ impl<'a> Builder<'a> {
                 return (rv, ty, repr);
             }
             // Narrowing out of one. A tag test has already decided which member
-            // is in the cell, so this is the load that reads it.
+            // is in the cell, so this is the load that reads it; where none
+            // has, which is an `unknown` written where a type is wanted the
+            // way `any` lets a program write it, the test is made here and
+            // the program stops on the value that fails it, on the same
+            // terms `x as T` does.
+            if g == Ty::Unknown && !self.guarded && !self.narrowing_proved(&ty, want) {
+                let v = self.materialise(rv, ty.clone(), repr);
+                self.narrow_guard(&v, &ty, want);
+                return self.convert_unguarded(RValue::Use(v), ty, repr, want, wr);
+            }
             //
             // A described box is read at the type the test named rather than
             // at a member's: `instanceof Error` proved the class, and the
@@ -1028,6 +1104,17 @@ impl<'a> Builder<'a> {
                     _ => None,
                 }
             })
+            // A member the value becomes by conversion: a layout or a class
+            // under the view of it the sum names. The widening converts to
+            // the member before it tags, so the cell holds the witness.
+            .or_else(|| {
+                let boxed = std::cell::RefCell::default();
+                let assuming = std::cell::RefCell::default();
+                let widened = std::cell::RefCell::default();
+                let viewed = std::cell::RefCell::default();
+                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true };
+                members.iter().find(|m| relation.member_converts(ty, m)).cloned()
+            })
     }
 
     /// A member read out of a tagged value after checking the tag says so.
@@ -1043,20 +1130,57 @@ impl<'a> Builder<'a> {
         r: Repr,
         want: &Ty,
     ) -> R<(RValue, Ty, Repr)> {
+        let v = self.materialise(rv, got.clone(), r);
+        if !self.narrow_guard(&v, &got, want) {
+            return Ok((RValue::Use(v), got, r));
+        }
+        // The cell holds all sixty-four bits whatever representation a
+        // `number` has elsewhere in the program.
+        let wr = if want.inner().is_num() { Repr::F64 } else { r };
+        self.guarded = true;
+        let out = self.convert(RValue::Use(v), got, r, want, wr);
+        self.guarded = false;
+        Ok(out)
+    }
+
+    /// The test that a tagged value holds the member a narrowing names,
+    /// stopping the program where it does not: the tag first, and for a
+    /// described box, which stands for every object type, the id of the
+    /// type it was boxed as. Whether there was anything to test.
+    pub(in crate::build) fn narrow_guard(&mut self, v: &Operand, got: &Ty, want: &Ty) -> bool {
         let of = got.inner().clone();
         let Some(member) = self.tagged_member_for(&of, want.inner()) else {
-            return Ok((rv, got, r));
+            return false;
         };
         let Some((_, tag)) = self.a.slot_of(&of, &member) else {
-            return Ok((rv, got, r));
+            return false;
         };
-        let v = self.materialise(rv, got.clone(), r);
         let seen = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
         let mut ok = self.into_temp(
             RValue::Binary(BinOp::Eq, seen, Operand::Const(Const::Int(i64::from(tag)))),
             Ty::Bool,
             Repr::Int,
         );
+        // A described box says which type is in it, and only that type
+        // may come out: a `Date` handed over where a `Foo` was wanted is
+        // the wrong answer this exists to stop.
+        if member == Ty::Described {
+            let ask = match want.inner() {
+                Ty::Class(c) => Some(crate::mir::DescAsk::Class(c.clone())),
+                other if crate::ty::boxable(other) && !matches!(other, Ty::Fn(_)) => {
+                    Some(crate::mir::DescAsk::Builtin(other.clone()))
+                }
+                _ => None,
+            };
+            if let Some(ask) = ask {
+                let is = self.into_temp(
+                    RValue::DescIs { value: v.clone(), ask, tag },
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                ok = is;
+            }
+        }
         if let Some(nullish) = want.nullish() {
             for (allowed, absent) in [(nullish.null, Const::Null), (nullish.undef, Const::Undef)] {
                 if allowed {
@@ -1073,10 +1197,22 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Goto(good));
         self.start(good);
-        // The cell holds all sixty-four bits whatever representation a
-        // `number` has elsewhere in the program.
-        let wr = if want.inner().is_num() { Repr::F64 } else { r };
-        Ok(self.convert(RValue::Use(v), got, r, want, wr))
+        true
+    }
+
+    /// `convert` with the guard already made.
+    fn convert_unguarded(&mut self, rv: RValue, ty: Ty, repr: Repr, want: &Ty, wr: Repr) -> (RValue, Ty, Repr) {
+        let was = std::mem::replace(&mut self.guarded, true);
+        let out = self.convert(rv, ty, repr, want, wr);
+        self.guarded = was;
+        out
+    }
+
+    /// Whether a read out of an `unknown` needs no test: the target is a
+    /// member the cell can only hold one way, `undefined` being the null
+    /// pointer, or a tagged type itself.
+    fn narrowing_proved(&self, _ty: &Ty, want: &Ty) -> bool {
+        matches!(want.inner(), Ty::Undef | Ty::Null | Ty::Void | Ty::Never | Ty::Unknown | Ty::Sum(_))
     }
 
     /// A boxed optional compared with a value of the type it holds.
@@ -2483,6 +2619,14 @@ impl<'a> Builder<'a> {
             // true for a property it removed, and every one that reaches here
             // is one.
             UnaryOperator::Delete => {
+                // `delete (proto as any).name`: the checker took the name
+                // off what the local is read as, and the layout keeps its
+                // slot, so there is nothing to do here.
+                if let Expression::StaticMemberExpression(m) = &u.argument
+                    && matches!(m.object.without_parentheses(), Expression::TSAsExpression(_))
+                {
+                    return Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int));
+                }
                 // A record's entry comes out of the table. Nothing else here
                 // removes a key, because every other object's properties are
                 // its layout and a layout does not lose one.

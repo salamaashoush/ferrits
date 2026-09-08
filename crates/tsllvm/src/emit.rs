@@ -63,6 +63,7 @@ const TRUE_VALUE: &str =
 /// union puts its layout index in the high bits, which is why the runtime
 /// masks before comparing.
 const TS_OBJ_PLAIN: u32 = 0x4F;
+const TS_OBJ_IFACE: u32 = 0x9B;
 const TS_OBJ_DESC: u32 = 0x9A;
 /// The bytes a compiler-laid-out value's count sits behind its pointer, which
 /// is the runtime's `TS_HDR`.
@@ -112,6 +113,10 @@ pub struct Emitter<'a> {
     pub cyclic: crate::cycle::Cyclic,
     /// The witness tables the program needs. See `Builder::witness`.
     pub witnesses: std::collections::BTreeMap<String, crate::mir::WitnessTable>,
+    /// Per view, the tables a value may be read through it with, by the
+    /// number in its header: a layout's, or a view's for a witness over a
+    /// witness. `ts.view.<shape>` switches over them. See `Builder::ensure_views`.
+    pub views: std::collections::BTreeMap<u32, Vec<crate::mir::ViewArm>>,
     /// The classes the program can build, from `mir::reachable_bodies`.
     ///
     /// A vtable is written for one of these and for nothing else, and every
@@ -307,6 +312,7 @@ impl<'a> Emitter<'a> {
             fn_thunks: BTreeSet::new(),
             cyclic: crate::cycle::Cyclic::default(),
             witnesses: std::collections::BTreeMap::new(),
+            views: std::collections::BTreeMap::new(),
             live_classes: rustc_hash::FxHashSet::default(),
             desc_types: Vec::new(),
             desc_tests: BTreeSet::new(),
@@ -597,6 +603,9 @@ impl<'a> Emitter<'a> {
 
         for (sym, table) in self.witnesses.clone() {
             m.push_str(&self.witness_table(&sym, &table));
+        }
+        for (view, arms) in self.views.clone() {
+            m.push_str(&self.view_function(view, &arms));
         }
 
         // After the thunks and the witness tables, because writing a traversal
@@ -1437,6 +1446,55 @@ impl<'a> Emitter<'a> {
     /// entries are depends on where the method came from: a layout holds it as
     /// a field and the entry loads and calls it, and a builtin has it in the
     /// api table and the entry calls what that lowers to.
+    /// The switch a method reads its `this` through: the object's header
+    /// says which layout it is, or which view a witness is of, and each
+    /// arm names the table for reading that as this view. A witness of
+    /// the view itself is answered as it is. Nothing found stops the
+    /// program by name, `undefined` included.
+    fn view_function(&mut self, view: u32, arms: &[crate::mir::ViewArm]) -> String {
+        self.rt_used("ts_alloc");
+        self.rt_used("ts_obj_dup");
+        self.rt_used("ts_view_missing");
+        let mut out = format!("\ndefine internal ptr @ts.view.{view}(ptr %p) #0 {{\nentry:\n");
+        // No object is no view, the way a method called off its object
+        // reads `this` as `undefined`: a body that never reads it runs.
+        out.push_str("  %isnull = icmp eq ptr %p, null\n  br i1 %isnull, label %none, label %read\nnone:\n  ret ptr null\nread:\n");
+        out.push_str("  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  %k = load i32, ptr %kp\n");
+        out.push_str("  %kind = and i32 %k, 255\n  %id0 = lshr i32 %k, 8\n  %id = and i32 %id0, 1048575\n");
+        let _ = write!(out, "  %isw = icmp eq i32 %kind, {TS_OBJ_IFACE}\n  br i1 %isw, label %wit, label %lay\n");
+        let mut blocks = String::new();
+        let mut phis: Vec<String> = Vec::new();
+        let mut wit_arms: Vec<String> = Vec::new();
+        let mut lay_arms: Vec<String> = Vec::new();
+        for (n, arm) in arms.iter().enumerate() {
+            let label = format!("arm{n}");
+            if arm.is_view {
+                wit_arms.push(format!("i32 {}, label %{label}", arm.id));
+            } else {
+                lay_arms.push(format!("i32 {}, label %{label}", arm.id));
+            }
+            let _ = write!(blocks, "{label}:\n  br label %make\n");
+            phis.push(format!("[@{}, %{label}]", arm.table));
+        }
+        let _ = write!(out, 
+            "wit:\n  %same = icmp eq i32 %id, {view}\n  br i1 %same, label %self, label %witsw\nwitsw:\n  switch i32 %id, label %missing [{}]\n",
+            wit_arms.join(" ")
+        );
+        let _ = write!(out, "lay:\n  switch i32 %id, label %missing [{}]\n", lay_arms.join(" "));
+        out.push_str(&blocks);
+        if phis.is_empty() {
+            out.push_str("make:\n  br label %missing\n");
+        } else {
+            let _ = write!(out, "make:\n  %table = phi ptr {}\n", phis.join(", "));
+            out.push_str("  call void @ts_obj_dup(ptr %p)\n  %w = call ptr @ts_alloc(i64 16)\n  store ptr %p, ptr %w\n");
+            out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  store ptr %table, ptr %tp\n");
+            let _ = write!(out, "  %wk = getelementptr inbounds i8, ptr %w, i64 -4\n  store i32 {}, ptr %wk\n  ret ptr %w\n", TS_OBJ_IFACE | (view << 8));
+        }
+        out.push_str("self:\n  call void @ts_obj_dup(ptr %p)\n  ret ptr %p\n");
+        out.push_str("missing:\n  call void @ts_view_missing(ptr %p)\n  unreachable\n}\n");
+        out
+    }
+
     fn witness_table(&mut self, sym: &str, table: &crate::mir::WitnessTable) -> String {
         let mut slots = Vec::new();
         match crate::rc::counting_ops(&table.receiver) {
@@ -4026,7 +4084,11 @@ impl<'a> Emitter<'a> {
         // the narrower one: `layout_drop_body` reads the number back to run
         // the release the value actually needs.
         let widened = matches!(owner, FieldOwner::Shape(i) if self.a.widened_layout(*i));
-        if !union_member && traced.is_none() && !widened {
+        // And every layout and class, now that a method reads its `this`
+        // through whichever view its object has: the number is what says
+        // which object that is.
+        let numbered = matches!(owner, FieldOwner::Shape(_) | FieldOwner::Class(_));
+        if !union_member && traced.is_none() && !widened && !numbered {
             return None;
         }
         // One numbering for both, which is what `Analysis::layout_id` is: a
@@ -5464,6 +5526,20 @@ impl<'a> Emitter<'a> {
                 let tp = self.t();
                 self.line(format!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
                 self.line(format!("store ptr @{vtable}, ptr {tp}"));
+                // The header says it is a witness and of which view, for a
+                // method that reads `this` through another view to find
+                // its table from.
+                if let Some(view) = self.witnesses.get(vtable).and_then(|t| t.view) {
+                    let kp = self.t();
+                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
+                    self.line(format!("store i32 {}, ptr {kp}", TS_OBJ_IFACE | (view << 8)));
+                }
+                (w, "ptr".into())
+            }
+            RValue::ViewOf { value, view } => {
+                let (v, _) = self.operand(b, value);
+                let w = self.t();
+                self.line(format!("{w} = call ptr @ts.view.{view}(ptr {v})"));
                 (w, "ptr".into())
             }
             // A witness that is not there carries nothing, so the read is a
@@ -6233,6 +6309,14 @@ impl<'a> Emitter<'a> {
                 "{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"
             ));
             self.line(format!("store %C.{class} zeroinitializer, ptr {obj}"));
+            // The layout number goes in the header of a frame object too:
+            // a union member is told apart by it wherever it is, and a
+            // count of zero already says the frame owns it.
+            if let Some(k) = self.kind_word(&FieldOwner::Class(class.to_string())) {
+                let kp = self.t();
+                self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                self.line(format!("store i32 {k}, ptr {kp}"));
+            }
         } else {
             self.rt_used("ts_alloc");
             self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));

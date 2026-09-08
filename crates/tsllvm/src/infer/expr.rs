@@ -792,6 +792,17 @@ impl<'a> Infer<'a> {
                 t
             }
             Expression::UnaryExpression(u) => {
+                // `delete (proto as any).name` on a local holding a layout:
+                // the property is taken off what the local is read as from
+                // here, which is what a later `Object.assign` from it
+                // copies. The layout itself keeps the slot, so there is
+                // nothing to type the argument as.
+                if u.operator == UnaryOperator::Delete
+                    && let Some((sym, name)) = self.deleted_off_local(&u.argument)
+                {
+                    self.deleted.entry(sym).or_default().insert(name);
+                    return Ty::Bool;
+                }
                 let a = self.tc_expr(&u.argument, None);
                 match u.operator {
                     UnaryOperator::LogicalNot => Ty::Bool,
@@ -2808,6 +2819,24 @@ impl<'a> Infer<'a> {
     ///
     /// The object is type-checked here rather than by the caller, so the error
     /// this produces names the property rather than the expression.
+    /// `(x as any).name` or `x.name` with `x` a local holding a layout that
+    /// has the name: the local and the name.
+    fn deleted_off_local(&mut self, e: &'a Expression<'a>) -> Option<(SymbolId, String)> {
+        let Expression::StaticMemberExpression(m) = e else { return None };
+        let mut obj = m.object.without_parentheses();
+        while let Expression::TSAsExpression(a) = obj {
+            obj = a.expression.without_parentheses();
+        }
+        let Expression::Identifier(id) = obj else { return None };
+        let sym = self.sym_of(id)?;
+        let t = self.var_ty_of(sym).cloned()?;
+        t.named_shape()?;
+        // A name the layout has not got is one `any` let the program name
+        // anyway: nothing to take off, and nothing to say about it.
+        let name = m.property.name.as_str().to_string();
+        Some((sym, name))
+    }
+
     fn delete_target(&mut self, e: &'a Expression<'a>) -> DeleteTarget {
         match e {
             Expression::ComputedMemberExpression(m) => {
@@ -3462,6 +3491,11 @@ impl<'a> Infer<'a> {
                             ),
                         );
                         Ty::Never
+                    }
+                    // A prototype slot the program wrote after declaring the
+                    // class, read where the instance has no member of the name.
+                    None if self.a.proto_slot(c, prop).is_some() => {
+                        self.a.proto_slot(c, prop).map(|(_, f)| f.ty).unwrap_or(Ty::Error)
                     }
                     None => {
                         self.err(m_span, format!("`{c}` has no property `{prop}`"));
@@ -4846,7 +4880,16 @@ impl<'a> Infer<'a> {
             }
             Ty::Class(c) => self.a.classes.get(c)?.field(prop).map(|(_, f)| &f.ty),
             _ => None,
-        }?;
+        };
+        let proto;
+        let ty = match ty {
+            Some(t) => t,
+            None => {
+                let Ty::Class(c) = recv else { return None };
+                proto = self.a.proto_slot(c, prop)?.1.ty;
+                &proto
+            }
+        };
         match ty.inner() {
             Ty::Fn(f) => Some((f.clone(), ty.is_opt())),
             _ => None,

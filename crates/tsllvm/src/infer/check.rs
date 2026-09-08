@@ -823,7 +823,24 @@ impl<'a> Infer<'a> {
     /// Structural compatibility. Shapes match when their field lists match,
     /// which is decidable because field order is canonical.
     pub fn compatible(&self, got: &Ty, want: &Ty) -> bool {
-        self.type_relation().compatible(got, want)
+        self.type_relation().compatible(got, want) || self.narrows_from_any(got, want)
+    }
+
+    /// An `unknown` where a type is wanted, which is what `any` lets a
+    /// program write everywhere and `tsc` takes without a word. Here it is
+    /// the read `x as T` makes: the cell is tested for the member the type
+    /// names and the program stops on a value that is not it, so a wrong
+    /// answer is never what comes out. A conversion rather than a relation,
+    /// which is why it is here and not in `TypeRelation`: a field holding
+    /// an `unknown` is not a field holding a `string`, and only a value
+    /// crossing into a slot can be tested on the way.
+    pub fn narrows_from_any(&self, got: &Ty, want: &Ty) -> bool {
+        if *got != Ty::Unknown {
+            return false;
+        }
+        let w = want.inner();
+        !matches!(w, Ty::Sum(_) | Ty::Unknown | Ty::Never | Ty::Void | Ty::Described)
+            && crate::ty::unknown_member_for(w).is_some()
     }
 
     /// `compatible` without making a view: whether a value goes into the

@@ -4344,6 +4344,14 @@ impl<'a> Infer<'a> {
                     return (entry.ret)(&Ty::Void);
                 }
                 match g.as_str() {
+                    // `Object.assign(C.prototype, proto)`, which is how a
+                    // program writes members onto a class after declaring
+                    // it: each enumerable property of the source becomes a
+                    // prototype slot of the class, held once per class and
+                    // read by an instance with no member of the name.
+                    "Object" if prop == "assign" && self.prototype_target(c).is_some() => {
+                        return self.tc_proto_assign(c);
+                    }
                     // What `stringify` takes is any type at all and what it
                     // answers depends on which, so neither half is a line of
                     // table: this checks the argument is a type the walk can
@@ -5699,6 +5707,77 @@ impl<'a> Infer<'a> {
         }
         // Anything else must evaluate to a function value.
         self.tc_value_call(c, hint)
+    }
+
+    /// The class whose prototype the call's first argument names,
+    /// `C.prototype` with `C` a class of the program's own.
+    fn prototype_target(&self, c: &'a CallExpression<'a>) -> Option<String> {
+        let first = c.arguments.first()?.as_expression()?;
+        let Expression::StaticMemberExpression(m) = first.without_parentheses() else { return None };
+        if m.property.name.as_str() != "prototype" {
+            return None;
+        }
+        if let Some(c) = self.class_value(&m.object) {
+            return Some(c);
+        }
+        // A class declared inside a function, which is where a factory
+        // writes one and then writes onto its prototype.
+        let Expression::Identifier(id) = m.object.without_parentheses() else { return None };
+        let sym = self.sym_of(id)?;
+        self.a.local_class_symbols.get(&(self.scope, sym)).cloned()
+    }
+
+    /// `Object.assign(C.prototype, ...sources)`: every property of every
+    /// source, less any the program deleted off it, becomes a prototype
+    /// slot of `C`, at the source's type. A name the class already has as
+    /// its own member is not shadowed: a method lives on the prototype
+    /// too, and what the program wrote is what runs.
+    fn tc_proto_assign(&mut self, c: &'a CallExpression<'a>) -> Ty {
+        let Some(class) = self.prototype_target(c) else { return Ty::Error };
+        let mut names: Vec<String> = Vec::new();
+        for arg in c.arguments.iter().skip(1) {
+            let Some(e) = arg.as_expression() else { continue };
+            let t = self.tc_expr(e, None);
+            let Some(idx) = t.named_shape() else {
+                self.err(
+                    e.span(),
+                    format!("`Object.assign` onto a prototype needs a source with a declared layout, got `{}`", self.a.show(&t)),
+                );
+                continue;
+            };
+            let deleted: HashSet<String> = match e.without_parentheses() {
+                Expression::Identifier(id) => self
+                    .sym_of(id)
+                    .and_then(|s| self.deleted.get(&s).cloned())
+                    .unwrap_or_default(),
+                _ => HashSet::default(),
+            };
+            let fields = self.a.shapes[idx as usize].fields.clone();
+            for f in fields {
+                if deleted.contains(&f.name) {
+                    continue;
+                }
+                let own = self.a.classes.get(&class).is_some_and(|ci| {
+                    ci.field(&f.name).is_some()
+                        || ci.methods.contains_key(&f.name)
+                        || ci.getters.contains_key(&f.name)
+                });
+                if own {
+                    continue;
+                }
+                if let Some(ci) = self.a.classes.get_mut(&class) {
+                    match ci.proto.iter_mut().find(|g| g.name == f.name) {
+                        Some(g) => g.ty = f.ty.clone(),
+                        None => ci.proto.push(Field { name: f.name.clone(), ty: f.ty.clone(), repr: Repr::F64 }),
+                    }
+                }
+                if !names.contains(&f.name) {
+                    names.push(f.name.clone());
+                }
+            }
+        }
+        self.a.proto_assigns.insert((self.scope, c.node_id()), (class, names));
+        Ty::Void
     }
 
     /// A call whose callee is a value rather than a name the tables carry: a

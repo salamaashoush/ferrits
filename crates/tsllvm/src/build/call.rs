@@ -1760,16 +1760,13 @@ impl<'a> Builder<'a> {
         recv: Operand,
         recv_ty: &Ty,
     ) {
-        let Some(want) = &f.this_param else { return };
-        // A member declared as a method on a type reads `this` through
-        // that type's own view, which is the object it is called on here.
-        let want: Ty = match (want.as_ref(), recv_ty.inner()) {
-            (Ty::Unknown, Ty::Shape(i) | Ty::Iface(i)) => Ty::Iface(*i),
-            (Ty::Unknown, other) => other.clone(),
-            (w, _) => w.clone(),
-        };
-        let (rv, _, _) = self.convert(RValue::Use(recv), recv_ty.clone(), Repr::F64, &want, Repr::F64);
-        args[0] = self.materialise(rv, want, Repr::F64);
+        if f.this_param.is_none() {
+            return;
+        }
+        // The object as it is: the body reads it through its own view by
+        // the layout number in its header, whichever layout that is.
+        let _ = recv_ty;
+        args[0] = recv;
     }
 
     pub(in crate::build) fn pad_argument_slots(&mut self, args: &mut Vec<Operand>, params: &[Ty], reprs: &[Repr]) {

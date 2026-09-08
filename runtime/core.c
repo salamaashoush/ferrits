@@ -831,7 +831,8 @@ void ts_obj_dup(void *p) {
   if (tsi_rc_read(&h->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN &&
-      (h->kind & TS_KIND_MASK) != TS_OBJ_DESC)
+      (h->kind & TS_KIND_MASK) != TS_OBJ_DESC &&
+      (h->kind & TS_KIND_MASK) != TS_OBJ_IFACE)
     rc_fail("dup of an object with a corrupt kind, probably already freed", p);
 #endif
   tsi_rc_dup(&h->rc);
@@ -846,10 +847,19 @@ int32_t ts_obj_release(void *p) {
   if (tsi_rc_read(&h->rc) == TS_RC_PERSISTENT) return 0;
 #ifdef TS_RC_CHECK
   if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN &&
-      (h->kind & TS_KIND_MASK) != TS_OBJ_DESC)
+      (h->kind & TS_KIND_MASK) != TS_OBJ_DESC &&
+      (h->kind & TS_KIND_MASK) != TS_OBJ_IFACE)
     rc_fail("drop of an object with a corrupt kind, probably already freed", p);
 #endif
   return tsi_rc_release(&h->rc);
+}
+
+// A method read `this` through a view its object has no table for, which
+// is a value of a layout the program never wrote into that type, or no
+// object at all: `undefined` calling a method off its object.
+[[noreturn]] void ts_view_missing(void *p) {
+  if (!p) tsi_throw_named("TypeError", "Cannot read properties of undefined");
+  tsi_throw_named("TypeError", "this object has no view of the type its method reads it as");
 }
 
 // Hand a value to the threads, one layout at a time.

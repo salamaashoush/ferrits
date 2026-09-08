@@ -37,6 +37,18 @@ pub type LocalId = u32;
 pub struct WitnessTable {
     pub receiver: Ty,
     pub entries: Vec<Option<String>>,
+    /// The layout this is a view of, written into the witness's header so
+    /// a method reading `this` through another view can find its table.
+    pub view: Option<u32>,
+}
+
+/// One arm of `ts.view.<shape>`: an object whose header carries this
+/// number, a layout's or a view's, is read through this table.
+#[derive(Clone, Debug)]
+pub struct ViewArm {
+    pub is_view: bool,
+    pub id: u32,
+    pub table: String,
 }
 
 impl WitnessTable {
@@ -647,7 +659,8 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
         }
         RValue::IsInstance { value, .. } | RValue::UnionTag { value, .. }
         | RValue::DescIs { value, .. } | RValue::SumGet { value, .. }
-        | RValue::SumRetag { value, .. } | RValue::IfaceNew { value, .. } => {
+        | RValue::SumRetag { value, .. } | RValue::IfaceNew { value, .. }
+        | RValue::ViewOf { value, .. } => {
             operand_names(value, out);
         }
         RValue::SumNew { value, .. } => operand_names(value, out),
@@ -1243,6 +1256,12 @@ pub enum RValue {
     /// pointer. The table is a module constant naming that value's type's
     /// methods bound to it, and the release for what it carries.
     IfaceNew { value: Operand, vtable: String },
+    /// The witness of a value through a view, chosen by the layout number
+    /// in the value's header: what a method's `this` is, the object it was
+    /// called on being any layout that has the members. `ts.view.<shape>`
+    /// in the emitter is the switch, over every layout the builder found
+    /// to satisfy the view, and it stops the program on one that does not.
+    ViewOf { value: Operand, view: u32 },
     /// The receiver's canonical identity, including closure adapters or
     /// nested views. Reading it is what makes `sink === process.stdout` the comparison it
     /// looks like, TypeScript's coercion being nothing at run time.
@@ -1739,6 +1758,7 @@ impl std::fmt::Display for RValue {
             RValue::DescId(value) => write!(f, "descid {value}"),
             RValue::SumTag(o) => write!(f, "sumtag {o}"),
             RValue::IfaceNew { value, vtable } => write!(f, "witness {value} : {vtable}"),
+            RValue::ViewOf { value, view } => write!(f, "view {value} as object#{view}"),
             RValue::IfaceIdentity(o) => write!(f, "witnessed {o}"),
             RValue::IfaceSlot { witness, slot } => write!(f, "witness {witness}.{slot}"),
             RValue::SumGet { value, ty, .. } => write!(f, "sumget {value} as {ty}"),
