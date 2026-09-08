@@ -633,10 +633,16 @@ impl<'a> Infer<'a> {
     /// in. A class is both a value and a type, so this is not a first match.
     fn local_export(&mut self, name: &str) -> Export<'a> {
         let file = self.file as usize;
+        // A variable declared here shadows a class of the same spelling, and
+        // the class it shadows is a builtin: every file's scope has `Error`
+        // in it, and `export const Error` is what `Schema.Error` is. Reading
+        // the class here made `Schema.Error<Self>(id)` the constructor and
+        // refused the call for not saying `new`.
+        let shadowed = self.top_binding(name).is_some();
         let mut e = Export {
             type_origin: None,
             func: self.a.fn_scope[file].get(name).cloned(),
-            class: self.a.class_scope[file].get(name).cloned(),
+            class: if shadowed { None } else { self.a.class_scope[file].get(name).cloned() },
             shape: self.shape_by_name[file].get(name).copied(),
             alias: self.aliases[file].get(name).copied(),
             generic_alias: self.generic_aliases[file].get(name).cloned(),
@@ -1726,8 +1732,24 @@ impl<'a> Infer<'a> {
             let fields = info.fields.clone();
             return Some(self.intern_shape(fields));
         }
-        if !matches!(base.inner(), Ty::Error | Ty::Fn(_)) {
-            self.err(heritage.span, "a base has to name an object type");
+        match base.inner() {
+            // `Iterable<A>` declares one member, and it is what a derived
+            // interface inherits: `interface Chunk<A> extends Iterable<A>`
+            // is a layout with an `@@iterator` answering the elements, and
+            // its own body may declare it again.
+            Ty::Gen(a) => {
+                let entry = crate::ty::FnTy::new(Vec::new(), Ty::Gen(a.clone()));
+                let field = Field { name: ITERATOR.into(), ty: Ty::Fn(Box::new(entry)), repr: Repr::Int };
+                return Some(self.intern_shape(vec![field]));
+            }
+            // An index signature says the keys are not known, and a base
+            // that is one says nothing a layout can hold: the derived
+            // interface is its own members, which is the rule `&` keeps for
+            // the same pair, and a key only the signature would have typed
+            // is a refusal by name rather than a wrong answer.
+            Ty::Dict(_) => return None,
+            Ty::Error | Ty::Fn(_) => {}
+            _ => self.err(heritage.span, "a base has to name an object type"),
         }
         None
     }
@@ -6371,21 +6393,33 @@ impl<'a> Infer<'a> {
                     Ty::Array(Box::new(Ty::Num))
                 }
             };
-            // A tuple rest is a fixed arity wearing a rest's syntax:
-            // `(...args: [number, string])` takes exactly two arguments and
-            // binds one tuple. The callee still sees one parameter, so what
-            // changes is only what the call site packs into it, and that is
-            // the same tuple a literal `[1, "s"]` builds.
-            if !matches!(t, Ty::Array(_) | Ty::Tuple(_)) {
-                let shown = self.a.show(&t).to_string();
-                self.err(
-                    rest.span,
-                    format!("a rest parameter is an array or a tuple, not `{shown}`"),
-                );
-            }
+            let t = self.rest_param_ty(rest, t);
             out.push(t);
         }
         out
+    }
+
+    /// What a rest parameter binds, from the type it was annotated with.
+    ///
+    /// An array, or a tuple, which is a fixed arity wearing a rest's syntax:
+    /// `(...args: [number, string])` takes exactly two arguments and binds
+    /// one tuple. The callee still sees one parameter, so what changes is
+    /// only what the call site packs into it, and that is the same tuple a
+    /// literal `[1, "s"]` builds. And `...args: any`, which TypeScript reads
+    /// as `any[]` and Effect writes on every `Make` bound; read off the
+    /// spelling, because `any` and `unknown` are one type here and
+    /// `...args: unknown` is an error in both compilers.
+    pub(super) fn rest_param_ty(&mut self, rest: &FormalParameterRest<'a>, t: Ty) -> Ty {
+        if let Some(a) = &rest.type_annotation
+            && matches!(a.type_annotation, TSType::TSAnyKeyword(_))
+        {
+            return Ty::Array(Box::new(Ty::Unknown));
+        }
+        if !matches!(t, Ty::Array(_) | Ty::Tuple(_) | Ty::Error) {
+            let shown = self.a.show(&t).to_string();
+            self.err(rest.span, format!("a rest parameter is an array or a tuple, not `{shown}`"));
+        }
+        t
     }
 
     /// What a generator member hands over, off the return type it declared.

@@ -601,6 +601,23 @@ impl<'a> Infer<'a> {
                                     Some(g) => self
                                         .generic_as_value(&g, id.node_id())
                                         .unwrap_or(Ty::Num),
+                                    // A function declared inside a body,
+                                    // below this use. It is bound where it
+                                    // is written rather than hoisted, and
+                                    // saying so beats the `number` an
+                                    // unbound name answers.
+                                    None if self.local_is_function(id) => {
+                                        self.err(
+                                            id.span,
+                                            format!(
+                                                "`{}` is a function declared below this use; a \
+                                                 nested function is bound where it is written, \
+                                                 so declare it above",
+                                                id.name
+                                            ),
+                                        );
+                                        Ty::Error
+                                    }
                                     None => Ty::Num,
                                 }
                             }
@@ -2189,6 +2206,19 @@ impl<'a> Infer<'a> {
                     self.tc_expr(&m.expression, Some(&Ty::Str));
                     return v;
                 }
+                // `o[k] = v` where the key is known is the store `o.k = v`
+                // is, which is the read's rule written the other way round:
+                // `self[ReferenceTypeId] = ReferenceTypeId` is how Effect
+                // marks a value with the symbol it is keyed by.
+                if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_)) {
+                    let (_, named) = self.keyed_name(&m.expression);
+                    if let Some(name) = named {
+                        return self.tc_member_of(obj.inner().clone(), &name, m.span);
+                    }
+                    let o = self.a.show(&obj);
+                    self.err(m.span, format!("cannot index into `{o}`"));
+                    return Ty::Error;
+                }
                 self.tc_expr(&m.expression, Some(&Ty::Num));
                 match obj {
                     Ty::Array(e) => *e,
@@ -2803,6 +2833,31 @@ impl<'a> Infer<'a> {
         if chained { base.opt() } else { base }
     }
 
+    /// The name a computed key names, where it names one, and the key's type
+    /// either way.
+    ///
+    /// The name comes from the syntax where it is written as one and from the
+    /// index's type otherwise. Both are needed: a string literal expression
+    /// widens to `string` on its own, so the syntax is what carries `o["a"]`,
+    /// while the type is what carries the `k` of `get<T, K extends keyof
+    /// T>(o, k)`, where the literal was settled at the call site. No hint,
+    /// because `Ty::Str` as the expectation is exactly the widening this is
+    /// trying to avoid. What the builder reads back is recorded here: by then
+    /// `erase_literal_types` has turned every `StrLit` into `string`, so the
+    /// name has to be kept rather than re-derived.
+    fn keyed_name(&mut self, key: &'a Expression<'a>) -> (Ty, Option<String>) {
+        let written = self.written_key(key);
+        let k = self.tc_expr(key, None);
+        let named = written.or_else(|| match k.inner() {
+            Ty::StrLit(s) => Some(s.clone()),
+            _ => None,
+        });
+        if let Some(name) = &named {
+            self.set_index_key(key.node_id(), name.clone());
+        }
+        (k, named)
+    }
+
     fn tc_computed_member(
         &mut self,
         m: &'a ComputedMemberExpression<'a>,
@@ -2915,17 +2970,8 @@ impl<'a> Infer<'a> {
             //
             // No hint, because `Ty::Str` as the expectation is exactly the
             // widening this is trying to avoid.
-            let written = self.written_key(&m.expression);
-            let k = self.tc_expr(&m.expression, None);
-            let named = written.or_else(|| match k.inner() {
-                Ty::StrLit(s) => Some(s.clone()),
-                _ => None,
-            });
+            let (k, named) = self.keyed_name(&m.expression);
             if let Some(name) = named {
-                // What the builder reads back: by then `erase_literal_types`
-                // has turned every `StrLit` into `string`, so the name has to
-                // be recorded rather than re-derived.
-                self.set_index_key(m.expression.node_id(), name.clone());
                 return self.tc_member_of(obj.inner().clone(), &name, m.span);
             }
             // A set of keys answers one type only where every field it names
@@ -3966,6 +4012,14 @@ impl<'a> Infer<'a> {
         }
         let (target, want_nonnull, remove) = match test {
             Expression::Identifier(_) | Expression::StaticMemberExpression(_) => {
+                (test, true, Nullish::BOTH)
+            }
+            // `if (options?.make)` is true only where `options` is there and
+            // `make` is, so the branch that took it has both: the path is the
+            // one `options.make` names and the bases below narrow the chain.
+            Expression::ChainExpression(c)
+                if matches!(c.expression, ChainElement::StaticMemberExpression(_)) =>
+            {
                 (test, true, Nullish::BOTH)
             }
             Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {

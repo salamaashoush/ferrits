@@ -22,6 +22,38 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(local), rv));
                 Ok(())
             }
+            // A function declared inside a body: the closure the checker
+            // typed, bound to its name here, the same three statements a
+            // class declaration is.
+            Statement::FunctionDeclaration(f) => {
+                let (Some(fb), Some(id)) = (&f.body, &f.id) else {
+                    return err(self.file, f.span, "a nested function needs a body and a name");
+                };
+                let Some(sym) = self.sym_of(id) else {
+                    return err(self.file, f.span, "a nested function needs a binding");
+                };
+                // One that calls itself captures its own binding, which the
+                // checker boxed: the cell is made before the closure, the way
+                // a `const` whose initialiser captures it is, so the closure
+                // takes the cell and the store below fills it.
+                let boxed = self.a.boxed.contains(&sym);
+                let ty = self.var_ty(sym);
+                let repr = self.var_repr(sym);
+                let local = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+                self.body.locals[local as usize].boxed = boxed;
+                self.body.locals[local as usize].cell = boxed;
+                self.vars.insert(sym, local);
+                self.emit(StmtKind::StorageLive(local));
+                if boxed {
+                    self.emit(StmtKind::Assign(Place::Local(local), RValue::NewCell(zero_of(&ty, repr))));
+                }
+                let (rv, t, r) = self.lambda(f.node_id(), &f.params, LamBody::Block(fb), f.span)?;
+                let (rv, _, _) = self.convert(rv, t, r, &ty, repr);
+                let v = self.materialise(rv, ty, repr);
+                let dest = if boxed { Place::Cell(local) } else { Place::Local(local) };
+                self.emit(StmtKind::Assign(dest, RValue::Use(v)));
+                Ok(())
+            }
             Statement::ExpressionStatement(e) => {
                 // `X.prototype.m = function () { ... }` is the definition site
                 // of an extension and emits nothing: the body is a function of

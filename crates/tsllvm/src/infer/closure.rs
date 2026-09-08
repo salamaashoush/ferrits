@@ -525,15 +525,7 @@ impl<'a> Infer<'a> {
                     }
                 },
             };
-            // A tuple rest is a fixed arity wearing a rest's syntax, and the
-            // callee still sees one parameter either way.
-            if !matches!(t, Ty::Array(_) | Ty::Tuple(_) | Ty::Error) {
-                let shown = self.a.show(&t).to_string();
-                self.err(
-                    rest.span,
-                    format!("a rest parameter is an array or a tuple, not `{shown}`"),
-                );
-            }
+            let t = self.rest_param_ty(rest, t);
             binds.push(t.clone());
             ptys.push(t);
         }

@@ -215,6 +215,14 @@ impl<'a> Infer<'a> {
         Some(self.a.aliased(g))
     }
 
+    /// Whether a name refers to a `function` declaration of this file, which
+    /// the symbol's own flags say without the declaration having been read.
+    pub(super) fn local_is_function(&self, id: &IdentifierReference<'a>) -> bool {
+        let Some(rid) = id.reference_id.get() else { return false };
+        let Some(s) = self.sem().scoping().get_reference(rid).symbol_id() else { return false };
+        self.sem().scoping().symbol_flags(s).is_function()
+    }
+
     pub(super) fn binding_sym(&self, id: &BindingIdentifier<'a>) -> Option<SymbolId> {
         Some(self.global_sym(id.symbol_id.get()?))
     }

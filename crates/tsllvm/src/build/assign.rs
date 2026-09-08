@@ -32,49 +32,39 @@ impl<'a> Builder<'a> {
             let Some(base_local) = o.local() else {
                 return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
             };
-            match ot.inner() {
-                Ty::Shape(idx) => {
-                    let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
-                        return err(self.file, m.span, "unknown object layout");
-                    };
-                    let Some(index) = shape.fields.iter().position(|f| f.name == prop)
-                    else {
-                        return err(self.file, m.span, format!("this object has no field `{prop}`"));
-                    };
-                    let f = shape.fields[index].clone();
-                    Ok((
-                        Place::Field {
-                            base: base_local,
-                            index: index as u32,
-                            owner: FieldOwner::Shape(*idx),
-                        },
-                        f.ty,
-                        f.repr,
-                    ))
-                }
-                Ty::Class(name) => {
-                    let Some(info) = self.a.classes.get(name) else {
-                        return err(self.file, m.span, format!("unknown class `{name}`"));
-                    };
-                    let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
-                        return err(self.file, m.span, format!("`{name}` has no field `{prop}`"));
-                    };
-                    let f = info.fields[index].clone();
-                    Ok((
-                        Place::Field {
-                            base: base_local,
-                            index: index as u32,
-                            owner: FieldOwner::Class(name.clone()),
-                        },
-                        f.ty,
-                        f.repr,
-                    ))
-                }
-                other => err(self.file, 
-                    m.span,
-                    format!("assigning to a field of {other} is not supported yet in the MIR builder"),
-                ),
+            self.field_place(base_local, &ot, &prop, m.span)
+    }
+
+    /// The place a named field of a layout is at: `o.k = v` and `o[k] = v`
+    /// with `k` known both store there.
+    fn field_place(&self, base: crate::mir::LocalId, ot: &Ty, prop: &str, span: Span) -> R<(Place, Ty, Repr)> {
+        match ot.inner() {
+            Ty::Shape(idx) => {
+                let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                    return err(self.file, span, "unknown object layout");
+                };
+                let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
+                    return err(self.file, span, format!("this object has no field `{prop}`"));
+                };
+                let f = shape.fields[index].clone();
+                Ok((Place::Field { base, index: index as u32, owner: FieldOwner::Shape(*idx) }, f.ty, f.repr))
             }
+            Ty::Class(name) => {
+                let Some(info) = self.a.classes.get(name) else {
+                    return err(self.file, span, format!("unknown class `{name}`"));
+                };
+                let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
+                    return err(self.file, span, format!("`{name}` has no field `{prop}`"));
+                };
+                let f = info.fields[index].clone();
+                Ok((Place::Field { base, index: index as u32, owner: FieldOwner::Class(name.clone()) }, f.ty, f.repr))
+            }
+            other => err(
+                self.file,
+                span,
+                format!("assigning to a field of {other} is not supported yet in the MIR builder"),
+            ),
+        }
     }
 
     /// The three things a store into a typed array needs: the payload's local,
@@ -264,12 +254,20 @@ impl<'a> Builder<'a> {
     ) -> R<(Place, Ty, Repr)> {
         let (orv, ot, or_) = self.expr(&m.object)?;
         let o = self.materialise(orv, ot.clone(), or_);
-        let (irv, it, ir) = self.expr(&m.expression)?;
-        let num = it.is_num();
-        let idx = self.materialise(irv, it, ir);
         let Some(base_local) = o.local() else {
             return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
         };
+        // `o[k] = v` where the key is known: the same field `o.k = v` stores
+        // into, with no lookup at run time, and the key is the one the
+        // checker recorded off the index's syntax or type.
+        if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_))
+            && let Some(name) = self.index_key(m.expression.node_id())
+        {
+            return self.field_place(base_local, &ot, &name, m.span);
+        }
+        let (irv, it, ir) = self.expr(&m.expression)?;
+        let num = it.is_num();
+        let idx = self.materialise(irv, it, ir);
         match ot.inner() {
             Ty::Tuple(parts) => {
                 let Expression::NumericLiteral(n) = m.expression.without_parentheses() else {

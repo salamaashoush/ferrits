@@ -1612,8 +1612,58 @@ impl<'a> Infer<'a> {
             | Statement::ExportFromDeclaration(_)
             | Statement::ExportAllDeclaration(_)
             | Statement::ExportDefaultDeclaration(_) => {}
+            // A function declared inside a body is a closure bound to its
+            // name where it is written, the way `const f = function f() {}`
+            // is, and `Context.Service`'s `function KeyClass() {}` is one.
+            // Where it is written and not at the top of the block: a
+            // declaration is hoisted in JavaScript, and a closure made at the
+            // top would capture by value whatever the block had not yet
+            // bound, so a use above the declaration is refused by name
+            // rather than answered with an empty slot.
             Statement::FunctionDeclaration(f) => {
-                self.err(f.span, "nested functions need closure conversion; declare it at top level")
+                let Some(b) = &f.body else {
+                    self.err(f.span, "a nested function needs a body");
+                    return;
+                };
+                if f.generator {
+                    self.err(
+                        f.span,
+                        "a nested generator function is not supported yet: declare it at top level",
+                    );
+                    return;
+                }
+                let Some(id) = &f.id else {
+                    self.err(f.span, "a nested function needs a name");
+                    return;
+                };
+                let Some(sym) = self.binding_sym(id) else { return };
+                if !self.a.var_ty.contains_key(&sym) {
+                    let params = self.param_types(&f.params);
+                    let ret = match &f.return_type {
+                        Some(a) => self.resolve(&a.type_annotation),
+                        None => Ty::Void,
+                    };
+                    self.a.var_ty.insert(sym, Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret))));
+                }
+                // Its own name is being initialised while its body is typed,
+                // which is what makes a capture of it a cell: one that calls
+                // itself is `const f = (() => f())` arriving under another
+                // spelling, the closure being made before the binding holds
+                // it.
+                self.initializing.push(sym);
+                let t = self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+                    me.tc_lambda(
+                        f.node_id(),
+                        &f.params,
+                        LamBody::Block(b),
+                        f.return_type.as_deref(),
+                        f.r#async,
+                        None,
+                        false,
+                    )
+                });
+                self.initializing.pop();
+                self.a.var_ty.insert(sym, t);
             }
             other => self.err(other.span(), "this statement is outside the supported subset"),
         }
