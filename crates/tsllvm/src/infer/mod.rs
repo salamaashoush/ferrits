@@ -191,7 +191,34 @@ pub struct Overload {
     /// Parameters before the first optional one, which is the fewest arguments
     /// this signature accepts.
     pub min_args: usize,
+    /// Whether the last parameter is a rest, which takes every argument past
+    /// the fixed ones.
+    pub rest: bool,
     pub ret: Ty,
+}
+
+impl Overload {
+    /// Whether a call with this many arguments is one this signature takes.
+    pub fn takes(&self, n: usize) -> bool {
+        n >= self.min_args && (self.rest || n <= self.params.len())
+    }
+
+    /// The parameter at a position, reading a rest's element past the fixed
+    /// ones the way `FnTy::argument_type` does.
+    pub fn argument_type(&self, i: usize) -> Option<Ty> {
+        let fixed = self.params.len() - usize::from(self.rest);
+        if i < fixed {
+            return self.params.get(i).cloned();
+        }
+        if !self.rest {
+            return None;
+        }
+        match self.params.last()? {
+            Ty::Array(e) => Some((**e).clone()),
+            Ty::Tuple(parts) => parts.get(i - fixed).cloned(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]

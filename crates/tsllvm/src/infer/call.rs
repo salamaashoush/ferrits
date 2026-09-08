@@ -5858,18 +5858,16 @@ impl<'a> Infer<'a> {
                 }
                 continue;
             }
-            if args.len() < o.min_args || args.len() > o.params.len() {
+            if !o.takes(args.len()) {
                 continue;
             }
+            let wants: Vec<Option<Ty>> = (0..args.len()).map(|j| o.argument_type(j)).collect();
             let got: Vec<Ty> = args
                 .iter()
-                .enumerate()
-                .map(|(j, e)| {
-                    let want = o.params.get(j).cloned();
-                    self.tc_expr(e, want.as_ref())
-                })
+                .zip(&wants)
+                .map(|(e, want)| self.tc_expr(e, want.as_ref()))
                 .collect();
-            if o.params.iter().zip(&got).all(|(w, g)| self.compatible(g, w)) {
+            if wants.iter().zip(&got).all(|(w, g)| w.as_ref().is_some_and(|w| self.compatible(g, w))) {
                 hit = Some((i, None));
                 shown = got;
                 break;
@@ -5959,7 +5957,7 @@ impl<'a> Infer<'a> {
                     let Some(o) = self.a.fn_sets.get(s as usize).and_then(|set| set.get(i)).cloned() else {
                         continue;
                     };
-                    (o.params, o.min_args, false, o.ret)
+                    (o.params, o.min_args, o.rest, o.ret)
                 }
                 None => (concrete.params.clone(), concrete.min_args, concrete.rest, concrete.ret.clone()),
             };

@@ -2222,22 +2222,26 @@ impl<'a> Infer<'a> {
             self.a.fn_sets.push(vec![crate::infer::Overload {
                 params: only.params.clone(),
                 min_args: only.min_args,
+                rest: only.rest,
                 ret: only.ret.clone(),
             }]);
             widest.overloads = Some(idx);
             return Some(widest);
         }
-        if sigs.iter().any(|s| s.rest) {
-            return None;
-        }
-        let arity = sigs.iter().map(|s| s.params.len()).max()?;
+        // A rest among them is widened to: the fixed positions are the
+        // union per position, reading a rest's element past its fixed ones,
+        // and the rest is the union of the rests' elements. `sql` is a
+        // template tag `(strings, ...args)` beside `(value: string)`, and one
+        // entry packing what is past the fixed positions takes both calls.
+        let has_rest = sigs.iter().any(|s| s.rest);
+        let arity = sigs.iter().map(|s| s.params.len() - usize::from(s.rest)).max()?;
         let min = sigs.iter().map(|s| s.min_args).min()?;
-        let mut params: Vec<Ty> = Vec::with_capacity(arity);
+        let mut params: Vec<Ty> = Vec::with_capacity(arity + usize::from(has_rest));
         for i in 0..arity {
             let mut at: Vec<Ty> = Vec::new();
             for s in &sigs {
-                match s.params.get(i) {
-                    Some(p) => at.push(p.clone()),
+                match s.argument_type(i) {
+                    Some(p) => at.push(p),
                     // A signature that stops short leaves the position absent,
                     // which is what a caller writing fewer arguments passes.
                     None => at.push(Ty::Undef),
@@ -2245,18 +2249,34 @@ impl<'a> Infer<'a> {
             }
             params.push(self.join_types(at)?);
         }
+        if has_rest {
+            let mut elems: Vec<Ty> = Vec::new();
+            for s in &sigs {
+                if s.rest && let Some(Ty::Array(e)) = s.params.last().map(|t| t.inner().clone()) {
+                    elems.push(*e);
+                }
+            }
+            // A tuple rest is a fixed arity wearing a rest's syntax and
+            // widens to nothing here; the set stays refused by name.
+            if elems.is_empty() {
+                return None;
+            }
+            let elem = self.join_types(elems)?;
+            params.push(Ty::Array(Box::new(elem)));
+        }
         let ret = self.join_types(sigs.iter().map(|s| s.ret.clone()).collect())?;
         let overloads: Vec<crate::infer::Overload> = sigs
             .iter()
             .map(|s| crate::infer::Overload {
                 params: s.params.clone(),
                 min_args: s.min_args,
+                rest: s.rest,
                 ret: s.ret.clone(),
             })
             .collect();
         let idx = self.a.fn_sets.len() as u32;
         self.a.fn_sets.push(overloads);
-        let mut widest = crate::ty::FnTy::with_rest(params, ret, min, false);
+        let mut widest = crate::ty::FnTy::with_rest(params, ret, min, has_rest);
         widest.overloads = Some(idx);
         Some(widest)
     }
@@ -7835,6 +7855,7 @@ impl<'a> Infer<'a> {
                                         let over = Overload {
                                             params: params.clone(),
                                             min_args: required_args(&f.params),
+                                            rest: f.params.rest.is_some(),
                                             ret: ret.clone(),
                                         };
                                         self.a
@@ -8867,6 +8888,7 @@ impl<'a> Infer<'a> {
                 let over = Overload {
                     params,
                     min_args: required_args(&f.params),
+                    rest: f.params.rest.is_some(),
                     ret,
                 };
                 let key = self.fn_key(&local).cloned().unwrap_or(local);
