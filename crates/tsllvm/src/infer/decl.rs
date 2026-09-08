@@ -5554,11 +5554,18 @@ impl<'a> Infer<'a> {
                 }
                 // A `const` further down the file than the type that names it.
                 // `interface Defect extends decodeTo<Unknown, typeof Json>` is
-                // written five thousand lines above `const Json`, and the walk
-                // that types a value has not reached it. Resolving it from its
-                // own source is what `ensure_const_type` is for, and asking
-                // here is the last thing before saying the name is unknown.
+                // written five thousand lines above `const Json: Codec<Json>`,
+                // and `declare_consts` read that annotation ahead of the walk
+                // and gave it up as provisional, its bases not being filled
+                // yet. Read it again here, in the scope it was written in:
+                // whatever this instantiates is logged against whoever asked,
+                // so an interface built on it is provisional too and is built
+                // again where everything it needs exists. The initialiser is
+                // the last resort, and only once the walk can type one.
                 if let Some(sym) = self.sym_of(id) {
+                    if let Some(t) = self.const_annotation_ty(sym) {
+                        return t;
+                    }
                     self.ensure_const_type(sym);
                     if let Some(t) = self.a.var_ty.get(&sym) {
                         return t.clone();
@@ -6991,6 +6998,24 @@ impl<'a> Infer<'a> {
                 _ => None,
             });
         (found, false)
+    }
+
+    /// The annotation a `const` was declared with, resolved where it was
+    /// written. `None` where there is none, or where resolving it reported
+    /// something: `tc_var_decl` reports that where the file is walked, and a
+    /// second copy from here would name the same line twice.
+    fn const_annotation_ty(&mut self, sym: SymbolId) -> Option<Ty> {
+        let init = self.const_initializers.get(&sym).copied()?;
+        let annotation = init.annotation?;
+        let saved_file = std::mem::replace(&mut self.file, init.file);
+        let saved_types = std::mem::take(&mut self.type_params);
+        let before = self.errors.len();
+        let t = self.resolve(&annotation.type_annotation);
+        let clean = self.errors.len() == before;
+        self.errors.truncate(before);
+        self.type_params = saved_types;
+        self.file = saved_file;
+        clean.then_some(t)
     }
 
     /// The brand that says most about what a layout constructs: the one every
