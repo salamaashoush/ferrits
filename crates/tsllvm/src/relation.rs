@@ -368,6 +368,12 @@ impl TypeRelation<'_> {
         self.same_layout(a, b, &mut Vec::new())
     }
 
+    /// `same_slot` asked from outside: whether a value of one type may sit
+    /// where the other is read, with the same release either way.
+    pub fn shares_slot(&self, a: &Ty, b: &Ty) -> bool {
+        self.same_slot(a, b)
+    }
+
     /// Whether an assertion from `got` to `want` changes the brand and
     /// nothing else, which is how a program makes a branded value at all: a
     /// brand is a signature no value has, so `tsc` refuses every assignment

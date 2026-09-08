@@ -824,6 +824,11 @@ impl<'a> Infer<'a> {
         self.type_relation().compatible(got, want)
     }
 
+    /// Whether one type may sit where the other is read: `TypeRelation::shares_slot`.
+    pub fn shares_slot(&self, a: &Ty, b: &Ty) -> bool {
+        self.type_relation().shares_slot(a, b)
+    }
+
     /// Whether `got as want` is a brand and nothing else: `TypeRelation::rebrand`.
     pub fn rebrand(&self, got: &Ty, want: &Ty) -> bool {
         self.type_relation().rebrand(got, want)

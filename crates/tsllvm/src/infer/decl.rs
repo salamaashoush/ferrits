@@ -1254,8 +1254,18 @@ impl<'a> Infer<'a> {
         // would put a second `C` in the shape table, and `type_ref` reads that
         // before it reads the class, so every `C` in the program became the
         // empty interface.
-        let class_names: HashSet<String> =
-            declarations.classes.iter().map(|(_, name)| name.clone()).collect();
+        //
+        // A class *declaration*. `const AnyOf = class AnyOf ... {}` binds a
+        // value and declares no type, so `interface AnyOf` beside it is the
+        // type that name means, exactly as `tsc` reads it; merging the two
+        // made every `AnyOf` in a type the class, and a union of issues held
+        // a class where its declaration wrote an interface.
+        let class_names: HashSet<String> = declarations
+            .classes
+            .iter()
+            .filter(|(c, _)| c.r#type == ClassType::ClassDeclaration)
+            .map(|(_, name)| name.clone())
+            .collect();
         decls.retain(|(n, stmt)| {
             let Statement::TSInterfaceDeclaration(d) = stmt else { return true };
             if !class_names.contains(n) || d.type_parameters.is_some() {
@@ -2670,6 +2680,16 @@ impl<'a> Infer<'a> {
             }
             Ty::Sum(i) => {
                 for t in self.a.sums[i as usize].members.clone() {
+                    self.collect_member(t, u);
+                }
+            }
+            // A union among the members is its members: `Leaf | Composite`
+            // where `Composite` is `Pair | Many` is the three, which is what
+            // a `&` distributed over it answers one member at a time.
+            Ty::Union(i) => {
+                let members: Vec<Ty> =
+                    self.a.unions[i as usize].members.iter().map(|(_, o)| self.a.member_ty(o)).collect();
+                for t in members {
                     self.collect_member(t, u);
                 }
             }
@@ -5603,6 +5623,37 @@ impl<'a> Infer<'a> {
                     // already has rather than writing it out.
                     // `Parameters<typeof JSON.parse>[1]` is the reviver, and
                     // that is how a program says it takes the same one.
+                    // `typeof Internal.missing`, a member of a file the
+                    // program imported as a namespace: the export's own
+                    // value type, read the way the bare name below is read.
+                    if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
+                        && let TSTypeName::IdentifierReference(ns) = &qn.left
+                        && let Some(sym) = self.sym_of(ns)
+                        && let Some(Dep::File(home)) = self.a.namespaces.get(&sym).copied()
+                    {
+                        let member = qn.right.name.as_str().to_string();
+                        let (var, func) = match self.exports[home as usize].get(&member) {
+                            Some(e) => (e.var, e.func.clone()),
+                            None => (None, None),
+                        };
+                        if let Some(sym) = var {
+                            if let Some(t) = self.a.var_ty.get(&sym) {
+                                return t.clone();
+                            }
+                            if let Some(t) = self.const_annotation_ty(sym) {
+                                return t;
+                            }
+                            self.ensure_const_type(sym);
+                            if let Some(t) = self.a.var_ty.get(&sym) {
+                                return t.clone();
+                            }
+                        }
+                        if let Some(key) = func
+                            && let Some(sig) = self.a.fns.get(&key)
+                        {
+                            return Ty::Fn(Box::new(sig.as_value()));
+                        }
+                    }
                     if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
                         && let TSTypeName::IdentifierReference(surface) = &qn.left
                         && self.sym_of(surface).is_none()
@@ -6035,35 +6086,7 @@ impl<'a> Infer<'a> {
                 // to a union of four patterns. Without the distribution the
                 // union is refused for not being a layout, which is true of
                 // the union and false of every member of it.
-                let union_at = parts.iter().position(|p| {
-                    matches!(p.inner(), Ty::Sum(_) | Ty::Union(_))
-                });
-                if let Some(at) = union_at {
-                    let members = match parts[at].inner() {
-                        Ty::Sum(i) => self.a.sums[*i as usize].members.clone(),
-                        // A tagged union's members are shapes named by their
-                        // tag, which is the index each `(tag, shape)` carries.
-                        Ty::Union(i) => self.a.unions[*i as usize]
-                            .members
-                            .clone()
-                            .iter()
-                            .map(|(_, o)| self.a.member_ty(o))
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    let mut u = UnionParts::default();
-                    for m in members {
-                        let mut with = parts.clone();
-                        with[at] = m;
-                        let joined = self.join_shapes(&with, &written, i.span);
-                        if joined == Ty::Error {
-                            return Ty::Error;
-                        }
-                        self.collect_member(joined, &mut u);
-                    }
-                    return self.assemble_union(i.span, u);
-                }
-                self.join_shapes(&parts, &written, i.span)
+                self.join_distributed(&parts, &written, i.span)
             }            // `v is string` and `asserts v is string`. What the call answers is
             // a `boolean` and nothing respectively; what it *proves* is read
             // off the same annotation by `predicate_of`, which has the
@@ -6115,6 +6138,41 @@ impl<'a> Infer<'a> {
                 Ty::Error
             }
         }
+    }
+
+    /// `&` over parts one of which may be a union, distributed: `{ a } & (B
+    /// | C)` is `({ a } & B) | ({ a } & C)`, which is TypeScript's own rule
+    /// and the shape every AST declaration reaches for. Recursive, because
+    /// a member may be a union itself: `Issue & { input }` where `Issue` is
+    /// a union whose members include one.
+    fn join_distributed(&mut self, parts: &[Ty], written: &[&'a TSType<'a>], span: Span) -> Ty {
+        let union_at = parts.iter().position(|p| matches!(p.inner(), Ty::Sum(_) | Ty::Union(_)));
+        let Some(at) = union_at else {
+            return self.join_shapes(parts, written, span);
+        };
+        let members = match parts[at].inner() {
+            Ty::Sum(i) => self.a.sums[*i as usize].members.clone(),
+            // A tagged union's members are shapes named by their tag, which
+            // is the index each `(tag, shape)` carries.
+            Ty::Union(i) => self.a.unions[*i as usize]
+                .members
+                .clone()
+                .iter()
+                .map(|(_, o)| self.a.member_ty(o))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut u = UnionParts::default();
+        for m in members {
+            let mut with = parts.to_vec();
+            with[at] = m;
+            let joined = self.join_distributed(&with, written, span);
+            if joined == Ty::Error {
+                return Ty::Error;
+            }
+            self.collect_member(joined, &mut u);
+        }
+        self.assemble_union(span, u)
     }
 
     /// Every field of every layout in an intersection, in one layout.
