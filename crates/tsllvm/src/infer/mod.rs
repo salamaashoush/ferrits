@@ -1228,6 +1228,12 @@ pub struct Analysis {
     pub callable_calls: HashMap<(u32, NodeId), CallableOrigin>,
     pub callable_values: HashMap<SymbolId, CallableOrigin>,
     pub static_alias_calls: HashSet<(u32, NodeId)>,
+    /// A call to a function whose whole body is its one parameter, by the
+    /// call's node: `Struct.lambda`'s `(f): L => f as any`. The call is its
+    /// argument, in the checker and in the builder, which is what lets the
+    /// argument keep the type the annotation gives it where the identity's
+    /// own instance could only answer `unknown` for an `any`.
+    pub identity_calls: HashSet<(u32, NodeId)>,
     pub class_base_signatures: HashMap<String, crate::ty::FnTy>,
     /// The wider layouts a slot of each layout may be holding: every pair the
     /// relation licensed by the prefix rule, keyed by the narrower one and

@@ -629,6 +629,14 @@ impl<'a> Builder<'a> {
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
 
+        // A call to an identity is its argument: `Analysis::identity_calls`.
+        if self.a.identity_calls.contains(&(self.scope, node))
+            && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
+        {
+            let (rv, t, r) = self.expr(arg)?;
+            return Ok(self.convert(rv, t, r, &ty, repr));
+        }
+
         if self.a.static_alias_calls.contains(&(self.scope, node))
             && let Some(key) = self.a.call_target.get(&(self.scope, node))
             && let Some(sig) = self.a.fns.get(key).cloned()

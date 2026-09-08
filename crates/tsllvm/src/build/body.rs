@@ -554,6 +554,22 @@ impl<'a> Builder<'a> {
         {
             return Some(GenericSyntax::Arrow(a));
         }
+        // An arrow a `const` under a generic annotation hands to an identity,
+        // `Struct.lambda((self) => ...)`: the checker read it as the const's
+        // body, and the statement it sits in is still a statement here.
+        if let Some(a) = top
+            .iter()
+            .filter_map(|t| t.as_stmt())
+            .filter_map(|s| match s {
+                Statement::VariableDeclaration(v) => Some(v),
+                _ => None,
+            })
+            .flat_map(|v| v.declarations.iter())
+            .filter_map(|d| d.init.as_ref())
+            .find_map(|init| arrow_under(init, node))
+        {
+            return Some(GenericSyntax::Arrow(a));
+        }
         // A static method with type parameters of its own is a generic
         // function that happens to be written inside a class, so its body is
         // one of these and is not at the top level to be found there.
@@ -1284,5 +1300,20 @@ impl<'a> Builder<'a> {
         self.ret_slot_optional = false;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+}
+
+/// The arrow with this node under an initialiser, through casts,
+/// parentheses and a call handing it to an identity.
+fn arrow_under<'a>(e: &'a Expression<'a>, node: NodeId) -> Option<&'a ArrowFunctionExpression<'a>> {
+    match e {
+        Expression::ArrowFunctionExpression(a) if a.node_id() == node => Some(a),
+        Expression::ParenthesizedExpression(p) => arrow_under(&p.expression, node),
+        Expression::TSAsExpression(a) => arrow_under(&a.expression, node),
+        Expression::TSSatisfiesExpression(a) => arrow_under(&a.expression, node),
+        Expression::CallExpression(c) => {
+            c.arguments.iter().filter_map(|a| a.as_expression()).find_map(|a| arrow_under(a, node))
+        }
+        _ => None,
     }
 }

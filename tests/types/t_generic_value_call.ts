@@ -41,6 +41,25 @@ const make: {
   <Self>(id: string): { <const F extends Fields>(tag: string, fields: F): Made<F> }
 } = (id: string) => (tag: string, fields: Fields): any => ({ id, tag, fields });
 
+// An arrow handed to an identity under an annotation naming an interface of
+// one generic call signature: `Struct.lambda((self) => ...)`, where `lambda`
+// is `<L>(f): L => f as any`. The type cannot say the value is the arrow and
+// the callee's body can, so the call is its argument, in the checker and in
+// the builder, and the const is a generic function whose body is the arrow.
+// The phantom `~lambda.in` and `~lambda.out` are `unknown`, which an absent
+// member reads as.
+interface Wrapped<S extends Narrow> { readonly inner: S; readonly note: string }
+interface Lambda { readonly "~lambda.in": unknown; readonly "~lambda.out": unknown }
+interface wrapLambda extends Lambda { <S extends Narrow>(self: S): Wrapped<S> }
+const lambda = <L extends (a: any) => any>(f: (a: Parameters<L>[0]) => ReturnType<L>): L => f as any;
+export const wrap: wrapLambda = lambda<wrapLambda>((self) => ({ inner: self, note: "wrapped" }));
+
+// A generic arrow under a generic annotation naming its parameters alike,
+// which is `Schema.Error`'s spelling: the annotation is the signature.
+const tagged: {
+  <Self = never, Brand = {}>(id: string): { <const F extends Fields>(tag: string, fields: F): Made<F> }
+} = <Self, Brand = {}>(id: string) => (tag: string, fields: Fields): any => ({ id, tag, fields });
+
 const w: Wide = { kind: "w", weight: 2, extra: true };
 const n: number = id(3);
 const s: string = id("s");
@@ -50,5 +69,7 @@ const l = label("u", { a: { kind: "x" }, b: { kind: "n" } });
 const only = label("just");
 const chosen: number = pick.either(7, 8, false);
 const m = make<number>("first")("t", { a: w, b: { kind: "n" } });
+const r = wrap(w);
+const t2 = tagged<string>("second")("u", { only: w });
 console.log(n + 1, s, xs.length, d.tag, d.count, l.tag, l.count, only.length, chosen);
-console.log(m.id, m.tag, m.fields.a.weight, m.fields.b.kind);
+console.log(m.id, m.tag, m.fields.a.weight, m.fields.b.kind, r.inner.weight, r.note, t2.id, t2.fields.only.extra);

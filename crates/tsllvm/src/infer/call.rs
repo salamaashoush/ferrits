@@ -4117,6 +4117,11 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
+        // A call to an identity is its argument: `Analysis::identity_calls`.
+        if let Some(arg) = self.identity_call(c) {
+            self.a.identity_calls.insert((self.scope, c.node_id()));
+            return self.tc_expr(arg, hint);
+        }
         if let Some((generic, public)) = self.generic_alias(&c.callee) {
             if let Some(symbol) = self.value_symbol(&c.callee) { self.a.captured.insert(symbol); }
             if self.cur_fn.is_none()
@@ -4264,6 +4269,16 @@ impl<'a> Infer<'a> {
                     && let Some(symbol) = self.exports[file as usize].get(&prop).and_then(|export| export.var)
                 {
                     self.ensure_const_type(symbol);
+                }
+                // A `const` under a generic annotation is a value too, and a
+                // call by name is the function's: the body compiled for this
+                // call rather than the entry compiled at the bounds.
+                if let Dep::File(file) = dep
+                    && let Some(g) = self.exports[file as usize].get(&prop).and_then(|e| e.generic_fn.clone())
+                    && g.body.is_some()
+                    && matches!(g.decl, GenericSyntax::Sig(_) | GenericSyntax::FnType(_))
+                {
+                    return self.tc_generic_call(c, &g, hint);
                 }
                 if crate::infer::module_value_fn(&self.a, dep, &prop) {
                     return self.tc_value_call(c, hint);
@@ -5631,12 +5646,14 @@ impl<'a> Infer<'a> {
             let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
             // A generic function has no signature yet: which one this call
             // wants is decided from what it was given, and the body it names
-            // is compiled for that answer alone.
-            if !shadowed {
-                let file = self.file as usize;
-                if let Some(g) = self.generic_fns[file].get(&name).cloned() {
-                    return self.tc_generic_call(c, &g, hint);
-                }
+            // is compiled for that answer alone. A `const` under a generic
+            // annotation is a value too, and the value's type is what shadows
+            // here; the call by name is the function's.
+            let file = self.file as usize;
+            if let Some(g) = self.generic_fns[file].get(&name).cloned()
+                && (!shadowed || g.body.is_some() && matches!(g.decl, GenericSyntax::Sig(_) | GenericSyntax::FnType(_)))
+            {
+                return self.tc_generic_call(c, &g, hint);
             }
             if let Some(sig) = self.fn_sig(&name).cloned().filter(|_| !shadowed) {
                 // While `infer_params` is running, a call to a function whose

@@ -2222,7 +2222,7 @@ fn arrow_binding<'a>(v: &'a VariableDeclaration<'a>) -> Option<Top<'a>> {
     if let Some(ann) = &d.type_annotation {
         let init = d.init.as_ref()?;
         let Expression::ArrowFunctionExpression(a) = unwrap_cast(init) else { return None };
-        if a.type_parameters.is_some() || !generic_signature(&ann.type_annotation) {
+        if !generic_signature(&ann.type_annotation) {
             return None;
         }
         return Some(Top::Arrow(a, id.name.as_str(), Some(&ann.type_annotation)));

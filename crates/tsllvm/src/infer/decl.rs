@@ -8462,8 +8462,26 @@ impl<'a> Infer<'a> {
         for (a, local, annotation) in
             crate::loader::top_level(body).iter().filter_map(|t| t.as_signed_arrow())
         {
+            // The annotation's signature where there is one, and the arrow's
+            // own otherwise. An arrow with parameters of its own under a
+            // generic annotation, `<Self, Brand = {}>(identifier) => ...`
+            // under `{ <Self = never, Brand = {}>(identifier: string): ... }`,
+            // is the annotation's where the two name their parameters alike,
+            // the body reading the names the instantiation bound; where they
+            // differ the arrow's own signature is the declaration and the
+            // annotation stays what the value holds.
             let signed = annotation.and_then(signature_syntax);
+            let same_names = |ps: &TSTypeParameterDeclaration<'a>, decl: &crate::infer::GenericSyntax<'a>| {
+                decl.type_parameters().is_some_and(|dps| {
+                    dps.params.len() == ps.params.len()
+                        && dps.params.iter().zip(&ps.params).all(|(x, y)| x.name.name == y.name.name)
+                })
+            };
             let (ps, decl, body) = match (a.type_parameters.as_deref(), signed) {
+                (Some(ps), Some(decl)) if same_names(ps, &decl) => {
+                    let dps = decl.type_parameters().expect("checked");
+                    (dps, decl, Some((self.file, crate::infer::GenericSyntax::Arrow(a))))
+                }
                 (Some(ps), _) => (ps, crate::infer::GenericSyntax::Arrow(a), None),
                 (None, Some(decl)) => match decl.type_parameters() {
                     Some(ps) => (ps, decl, Some((self.file, crate::infer::GenericSyntax::Arrow(a)))),
@@ -8480,6 +8498,48 @@ impl<'a> Infer<'a> {
                     params: type_params_of(ps),
                     decl,
                     body,
+                    inner: Vec::new(),
+                },
+            );
+        }
+        // And to an arrow handed to an identity, under a generic annotation:
+        // `export const optional: optionalLambda = Struct_.lambda((self) =>
+        // ...)`, where `lambda` is `<L>(f): L => f as any`. The type cannot
+        // say the value is the arrow and the callee's body can, so that is
+        // what is read: a callee whose whole body is its one parameter. The
+        // signature is the annotation's one generic call signature, on a
+        // type literal or on an interface, and the arrow is the body. The
+        // const stays a value as well, for the uses that take it as one, and
+        // a call by name compiles the body for that call.
+        for top in crate::loader::top_level(body) {
+            let crate::loader::Top::Stmt(Statement::VariableDeclaration(v)) = top else { continue };
+            if v.kind != VariableDeclarationKind::Const || v.declarations.len() != 1 {
+                continue;
+            }
+            let d = &v.declarations[0];
+            let (BindingPattern::BindingIdentifier(id), Some(ann), Some(init)) =
+                (&d.id, &d.type_annotation, &d.init)
+            else {
+                continue;
+            };
+            let Some(arrow) = self.identity_argument(init) else { continue };
+            let Some(decl) = self.signature_of_annotation(&ann.type_annotation) else { continue };
+            let Some(ps) = decl.type_parameters() else { continue };
+            if arrow.type_parameters.as_deref().is_some_and(|own| {
+                own.params.len() != ps.params.len()
+                    || own.params.iter().zip(&ps.params).any(|(x, y)| x.name.name != y.name.name)
+            }) {
+                continue;
+            }
+            let local = id.name.as_str().to_string();
+            self.generic_fns[file].insert(
+                local.clone(),
+                crate::infer::GenericFn {
+                    file: self.file,
+                    name: local,
+                    params: type_params_of(ps),
+                    decl,
+                    body: Some((self.file, crate::infer::GenericSyntax::Arrow(arrow))),
                     inner: Vec::new(),
                 },
             );
@@ -9163,6 +9223,90 @@ fn base_first(fields: Vec<Field>, base_names: &[String]) -> Vec<Field> {
     }
     ordered.extend(own);
     ordered
+}
+
+impl<'a> Infer<'a> {
+    /// The arrow an initialiser is, through casts and through a call to an
+    /// identity: `f as any` is the whole of `Struct.lambda`'s body, and a
+    /// callee whose body is its one parameter answers its argument.
+    fn identity_argument(&mut self, init: &'a Expression<'a>) -> Option<&'a ArrowFunctionExpression<'a>> {
+        match init.without_parentheses() {
+            Expression::ArrowFunctionExpression(a) => Some(a),
+            Expression::TSAsExpression(a) => self.identity_argument(&a.expression),
+            Expression::TSSatisfiesExpression(a) => self.identity_argument(&a.expression),
+            Expression::CallExpression(c) => {
+                let arg = self.identity_call(c)?;
+                self.identity_argument(arg)
+            }
+            _ => None,
+        }
+    }
+
+    /// The argument a call to an identity answers: a callee whose one
+    /// parameter is the whole of what it returns, through casts.
+    pub(super) fn identity_call(&mut self, c: &'a CallExpression<'a>) -> Option<&'a Expression<'a>> {
+        let [arg] = &c.arguments[..] else { return None };
+        let arg = arg.as_expression()?;
+        // Named directly, and never through a `const` standing for it: a
+        // call through one is checked against the binding's initialisation,
+        // which a call that is its argument would step over.
+        let file = self.file as usize;
+        let g = match c.callee.without_parentheses() {
+            Expression::Identifier(id) => self.generic_fns[file].get(id.name.as_str()).cloned(),
+            Expression::StaticMemberExpression(m) => match self.module_of(&m.object) {
+                Some(Dep::File(home)) => self.exports[home as usize]
+                    .get(m.property.name.as_str())
+                    .and_then(|e| e.generic_fn.clone()),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        let (_, code) = g.code();
+        let params = code.params();
+        let [only] = &params.items[..] else { return None };
+        if params.rest.is_some() {
+            return None;
+        }
+        let BindingPattern::BindingIdentifier(param) = &only.pattern else { return None };
+        let answers = match code.body()? {
+            LamBody::Expr(e) => Some(e),
+            LamBody::Block(b) => match &b.statements[..] {
+                [Statement::ReturnStatement(r)] => r.argument.as_ref(),
+                _ => None,
+            },
+        }?;
+        let mut returned = answers.without_parentheses();
+        while let Expression::TSAsExpression(a) = returned {
+            returned = a.expression.without_parentheses();
+        }
+        let Expression::Identifier(name) = returned else { return None };
+        (name.name == param.name).then_some(arg)
+    }
+
+    /// The one generic call signature an annotation is, written as a type
+    /// or as the name of an interface declaring one beside its members.
+    fn signature_of_annotation(&mut self, t: &'a TSType<'a>) -> Option<crate::infer::GenericSyntax<'a>> {
+        if let Some(decl) = signature_syntax(t) {
+            return Some(decl);
+        }
+        let TSType::TSTypeReference(r) = t else { return None };
+        let TSTypeName::IdentifierReference(id) = &r.type_name else { return None };
+        let file = self.file as usize;
+        let d = self.shape_by_name[file]
+            .get(id.name.as_str())
+            .and_then(|idx| self.interface_declarations.get(idx))
+            .map(|(_, _, d)| *d)
+            .or_else(|| self.generic_shapes[file].get(id.name.as_str()).map(|(_, d)| *d))?;
+        if d.type_parameters.is_some() {
+            return None;
+        }
+        let mut calls = d.body.body.iter().filter_map(|m| match m {
+            TSSignature::TSCallSignatureDeclaration(c) if c.type_parameters.is_some() => Some(c),
+            _ => None,
+        });
+        let (Some(one), None) = (calls.next(), calls.next()) else { return None };
+        Some(crate::infer::GenericSyntax::Sig(one))
+    }
 }
 
 /// The one signature a generic annotation is, as syntax a call can read its

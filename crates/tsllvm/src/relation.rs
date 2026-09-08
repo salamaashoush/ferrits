@@ -238,10 +238,14 @@ impl TypeRelation<'_> {
                     let source = a.properties.map(|got| &self.a.shapes[got as usize]);
                     // The member shape describes names, not offsets into the
                     // closure. A view may omit or reorder source properties.
+                    // A member the source has not got reads as `undefined`,
+                    // which an optional member and an `unknown` one admit:
+                    // `~lambda.in: unknown` is what Effect's `Lambda` marks a
+                    // closure with, and no closure carries it.
                     if !self.a.shapes[want as usize].fields.iter().all(|field| {
                         match source.and_then(|shape| shape.field(&field.name)) {
                             Some((_, found)) => self.compatible(&found.ty, &field.ty),
-                            None => field.ty.is_opt(),
+                            None => field.ty.is_opt() || field.ty == Ty::Unknown,
                         }
                     }) {
                         return false;

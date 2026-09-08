@@ -973,6 +973,10 @@ impl<'a> Infer<'a> {
             // An array's bound is its element's, which is TypeScript's own
             // rule for one and is unsound for a slot and not for a bound.
             (Ty::Array(g), Ty::Array(w)) => self.satisfies_bound(g, w, d + 1),
+            // A tuple's bound is an array's over each of its positions:
+            // `readonly []` is what a schema with no type parameters writes
+            // where the bound says `ReadonlyArray<Constraint>`.
+            (Ty::Tuple(items), Ty::Array(w)) => items.iter().all(|t| self.satisfies_bound(t, w, d + 1)),
             // A record's bound is its value's, on every field a layout
             // brings: `Fields extends Record<PropertyKey, Constraint>` asks
             // that each schema in the literal have `Constraint`'s members,
