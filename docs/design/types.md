@@ -42,11 +42,11 @@ once held a run of fields, and `ts_map_drop` freed something that was never a
 map.
 
 A pointer reused that way is released through the slot's type, which is the
-narrower one, so the relation records every pair it licenses by the prefix
-rule and the emitter reads the record: a layout on either side writes its
-number into the header's `kind` word at allocation, where a union member
-already keeps one, and the narrower layout's release reads it back and runs
-the wider one's. [contract.md](contract.md) carries what that closed.
+narrower one. So the relation records every pair it licenses by the prefix
+rule, and the emitter reads the record twice. A layout on either side writes
+its number into the header's `kind` word at allocation, where a union member
+already keeps one. The narrower layout's release reads it back and runs the
+wider one's. [contract.md](contract.md) carries what that closed.
 
 A layout may carry a brand. `new (_: never): T` is a construct signature
 nothing can invoke, no value of `never` existing, and TypeScript uses the
@@ -788,6 +788,10 @@ it. Site counts over that set, as the work went:
 | an interface that is one index signature, and a base that is a call | 75 |
 | an index signature joined with a layout, and a non-empty array | 58 |
 | a brand as a mark on the layout, and a derived layout beginning with its base's | 60 |
+| `typeof` a `const` below the type that names it | 59 |
+| a nested function, a keyed store, a truthy chain, `...args: any` | 55 |
+| a module's own `Error` shadowing the builtin, and what that reaches | 71 |
+| `Iterable<A>` and an index signature as bases | 67 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -801,13 +805,14 @@ has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
 26,833 sites when this branch began.
 
-**The last four rows are what this branch did after that**, taking 107 to 58.
-An interface whose one member is an index signature is the record its `type`
+**The rows from 107 to 58 are what this branch did after that.** An
+interface whose one member is an index signature is the record its `type`
 spelling already was. A base that is a call names what its construct signature
 makes, and a signature answering a layout gets a class standing for it. An
 index signature joined with a layout is the layout. And `[A, ...Array<A>]` is a
-non-empty array rather than a refusal. All nine corpus programs read the same
-58.
+non-empty array rather than a refusal. The five rows after 58 are the brand
+and what it uncovered, below. All nine corpus programs read the same set at
+every row.
 
 **Two rows before them are not Effect's code.** The reading was 414 sites in 103
 files, and 307 of them were in `@types/node` and the `undici-types` it pulls:
@@ -1040,11 +1045,12 @@ directions against `tsc`.
 
 With those the phantom is gone from Effect's whole reading, `Defect` is a
 `Constraint`, and three sites close. Five open, because the phantom was hiding
-them, and the reading is 60 rather than 58: `Config.ts` has `~type.parameters`
+them, and the reading is 60 rather than 58. `Config.ts` has `~type.parameters`
 as `any` in the base and an array in the derived, which is one slot holding a
-tagged value and a pointer and a refusal this compiler has to make; `typeof
-Json` five thousand lines above `const Json`; and `pipe` missing from a
-branded `Union` where `Constraint` wants it, twice.
+tagged value and a pointer, and a refusal this compiler has to make. `typeof
+Json` is five thousand lines above `const Json`, which the row after it
+closes. And `pipe` is missing from a branded `Union` where `Constraint` wants
+it, twice, which is the frontier below arriving from another end.
 
 The third piece widened how reachable the release invariant in
 [contract.md](contract.md) was, a wider layout in a narrower slot freeing the
@@ -1052,16 +1058,47 @@ wrong size, and the two landed together: the same commit records every
 widening the relation licenses and has the narrower layout's release dispatch
 on the header's layout number.
 
+**The count went up once on purpose.** A module's own `export const Error`
+was read as the builtin class through a namespace import, so
+`Schema.Error<Self>(id)` was a constructor missing `new` and the walk stopped
+there. Resolved correctly, a class extending that call reads the factory's
+body for the class it returns, and the body is `internal/core.ts`'s `Error`:
+an IIFE that builds a class, deletes `toString` off a prototype, assigns onto
+`YieldableError.prototype` and defines a property through `as any`. Sixteen
+sites, every one a refusal this compiler makes by decision, and they were
+always there.
+
+**A generic signature on a value is the frontier now**, and it is most of
+what is left. `Schema.TaggedError<X>(id)(tag, fields)` is a call through a
+`const` whose type is an object of call signatures, and a signature's own
+type parameters are bound to their constraints where it is declared:
+`own_type_params` reads `<const Fields extends Struct.Fields>` as
+`Record<string, Constraint>`, and the call then checks the literal against
+that as a slot. `Constraint` is the fifteen data fields every schema has and
+none of its methods, so it is a subset of every schema's layout and a prefix
+of none under any order, and `satisfies_bound` is the rule that would have
+taken it: a bound asks for the members and never for a slot. Eleven sites are
+that check, five more are the same literal reported as missing what the other
+overload's `Struct` has, and every one of them also answers the erased
+return, `Class<Self, TaggedStruct<string, Record<string, Constraint>>>`, where
+`tsc` answers the fields the literal wrote. What closes it is a signature
+that keeps its type parameters on the value and is instantiated at the call,
+which is what a generic `function` already gets and a `FnTy` has no room
+for.
+
 **An index signature beside named properties**, 1 site left. `Headers` is
 `readonly [TypeId]: TypeId` and `readonly [key: string]: string` in one type,
 which is a layout and a dictionary at once. The join of the two is the layout
-now, so `Simplify<{ _tag: T } & Fields>` and the mapped types over `keyof` of
-one are answered; what stays is a type declaring both itself.
+now, and so is a base that is one; what stays is a type declaring both
+itself.
 
-The tail is 32 sites over 17 files, several behind the brand: `Transaction` has
-no `Service` and `CookiesError` no `reason` because the value carrying them is
-one, `FormData` is a global this compiler has not built, and `typeof Yield`
-names nothing because `Symbol()` is refused.
+The tail is a wall each. `Context.Service`'s implementation is a function
+with its prototype swapped and its members written through `as any`, which
+is the four left in `Context.ts`. `FormData` is a global this compiler has
+not built. `[NodeInspectSymbol]()` is a computed method name over a symbol.
+`A & Brand<Key>` over `bigint` wants the mark a layout now carries on a
+primitive. And `~type.parameters` is `any` in `Config`'s base and an array in
+the derived, one slot holding a tagged value and a pointer.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to

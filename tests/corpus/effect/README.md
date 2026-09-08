@@ -34,7 +34,9 @@ expected stdout and no stderr. Each failing run writes its full result to a
 separate temporary log. A crash, timeout, mismatch, or compilation error fails
 the run; there are no expected native failures or skip exceptions.
 
-Current verified native baseline at compiler `e61c93f4`: **0/9 pass**, all blocked
-by compilation errors. The broader Effect goal is unfinished. This corpus runs
-separately from the dependency-free `just ready` gate so a green compiler gate
-cannot be mistaken for successful Effect execution.
+Current verified native baseline at compiler `12015110`: **0/9 pass**, all
+blocked by compilation errors in the declarations every program reaches through
+`effect`'s index, 67 sites in 17 files, and `docs/design/types.md` says which.
+The broader Effect goal is unfinished. This corpus runs separately from the
+dependency-free `just ready` gate so a green compiler gate cannot be mistaken
+for successful Effect execution.
