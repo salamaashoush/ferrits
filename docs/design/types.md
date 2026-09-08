@@ -1202,7 +1202,7 @@ itself.
 The tail is a wall each. `Context.Service`'s implementation is a function
 with its prototype swapped and its members written through `as any`, which
 is the five left in `Context.ts`, and `internal/core.ts`'s `YieldableError`
-is the same surgery over `globalThis.Error`, sixteen sites in one body and
+is the same surgery over `globalThis.Error`, fifteen sites in one body and
 the `toString` `ConfigError`'s getter cannot find below it. `FormData` is a
 global this compiler has not built. `[NodeInspectSymbol]()` is a computed
 method name over a symbol. And a class standing for a schema, `Schema.Class`'s
