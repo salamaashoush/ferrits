@@ -4098,6 +4098,12 @@ impl<'a> Infer<'a> {
 
     /// `Pick<T, K>` and `Omit<T, K>`, where `K` is a literal or a set of them.
     fn pick_fields(&mut self, span: Span, name: &str, t: Ty, k: Ty) -> Ty {
+        // `string` is every key, which is what `keyof` a record is:
+        // `Omit<T, keyof T & keyof U>` over two records is `Omit<T, string>`,
+        // nothing of `T`, and `Pick` of it is `T`.
+        if matches!(k.inner(), Ty::Str) {
+            return if name == "Pick" { t } else { Ty::Shape(self.intern_shape(Vec::new())) };
+        }
         let Some(keys) = k.string_literals() else {
             self.err(span, format!("`{name}` needs literal keys; `{}` is not a set of them", self.a.show(&k)));
             return t;
