@@ -386,6 +386,21 @@ impl Analysis {
         match expression.without_parentheses() {
             Expression::StaticMemberExpression(member) => {
                 let Expression::Identifier(namespace) = &member.object else { return None };
+                // `globalThis.Error`, which is how a module that declares an
+                // `Error` of its own still names node's: the synthesised
+                // class, under the one namespace that is not a file. Only
+                // the classes node keeps on the global object answer here;
+                // a class of the program's own is not one of them.
+                if matches!(namespace.name.as_str(), "globalThis" | "global")
+                    && symbol(namespace).is_none()
+                {
+                    let name = member.property.name.as_str();
+                    let global = self.builtin_error
+                        && (name == "Error"
+                            || name == "AggregateError"
+                            || self.synth_errors.iter().any(|s| s == name));
+                    return global.then(|| name.to_string()).filter(|n| self.classes.contains_key(n));
+                }
                 exported_class(namespace, member.property.name.as_str())
             }
             Expression::Identifier(id) => {
@@ -591,7 +606,150 @@ impl Analysis {
     /// witness. Everything else is the layout itself, so an options bag stays
     /// a set of offsets and pays nothing.
     pub fn shape_ty(&self, i: u32) -> Ty {
-        if self.is_method_shape(i) { Ty::Iface(i) } else { Ty::Shape(i) }
+        if self.is_method_shape(i) || self.viewed.contains(&i) { Ty::Iface(i) } else { Ty::Shape(i) }
+    }
+
+    /// A type with every layout that is a view read as one, at any depth
+    /// a container or a signature reaches: what the checker records and
+    /// what the builder reads, so that a slot declared as such a layout
+    /// holds the witness it will be handed.
+    pub fn viewed_ty(&self, t: &Ty) -> Ty {
+        if self.viewed.is_empty() {
+            return t.clone();
+        }
+        match t {
+            Ty::Shape(i) if self.viewed.contains(i) => Ty::Iface(*i),
+            Ty::Opt(inner, n) => Ty::Opt(Box::new(self.viewed_ty(inner)), *n),
+            Ty::Array(e) => Ty::Array(Box::new(self.viewed_ty(e))),
+            Ty::NonEmpty(e) => Ty::NonEmpty(Box::new(self.viewed_ty(e))),
+            Ty::Dict(e) => Ty::Dict(Box::new(self.viewed_ty(e))),
+            Ty::Set(e) => Ty::Set(Box::new(self.viewed_ty(e))),
+            Ty::Promise(e) => Ty::Promise(Box::new(self.viewed_ty(e))),
+            Ty::Iter(e) => Ty::Iter(Box::new(self.viewed_ty(e))),
+            Ty::Gen(e) => Ty::Gen(Box::new(self.viewed_ty(e))),
+            Ty::AsyncGen(e) => Ty::AsyncGen(Box::new(self.viewed_ty(e))),
+            Ty::Map(k, v) => Ty::Map(Box::new(self.viewed_ty(k)), Box::new(self.viewed_ty(v))),
+            Ty::Tuple(items) => {
+                let mut out = crate::ty::TupleTy::default();
+                let required = items.required_count();
+                for (i, e) in items.as_slice().iter().enumerate() {
+                    out.push(self.viewed_ty(e), i >= required);
+                }
+                Ty::Tuple(out)
+            }
+            Ty::Fn(f) => {
+                let mut g = (**f).clone();
+                g.params = g.params.iter().map(|p| self.viewed_ty(p)).collect();
+                g.ret = self.viewed_ty(&g.ret);
+                g.this_param = g.this_param.as_ref().map(|t| Box::new(self.viewed_ty(t)));
+                Ty::Fn(Box::new(g))
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// Every type the analysis recorded, read with the views as views. The
+    /// members of a discriminated union stay layouts, a view carrying no
+    /// layout number for the tag to be; `views` never makes one of those.
+    pub fn apply_views(&mut self) {
+        if self.viewed.is_empty() {
+            return;
+        }
+        // The mapping reads only the set, so a copy of it answers while
+        // the rest is rewritten.
+        let mut a = std::mem::take(self);
+        let views = Analysis { viewed: a.viewed.clone(), ..Default::default() };
+        let map = |t: &Ty| views.viewed_ty(t);
+        for t in a.ty.values_mut() {
+            *t = map(t);
+        }
+        for t in a.scoped_ty.values_mut() {
+            *t = map(t);
+        }
+        for t in a.var_ty.values_mut() {
+            *t = map(t);
+        }
+        for t in a.scoped_var_ty.values_mut() {
+            *t = map(t);
+        }
+        for t in a.narrow_call.values_mut() {
+            *t = map(t);
+        }
+        for s in a.fns.values_mut() {
+            s.params = s.params.iter().map(&map).collect();
+            s.ret = map(&s.ret);
+            s.yields = map(&s.yields);
+        }
+        for c in a.classes.values_mut() {
+            for f in c.fields.iter_mut().chain(c.statics.iter_mut()) {
+                f.ty = map(&f.ty);
+            }
+            for s in c.methods.values_mut().chain(c.getters.values_mut()).chain(c.setters.values_mut()) {
+                s.params = s.params.iter().map(&map).collect();
+                s.ret = map(&s.ret);
+                s.yields = map(&s.yields);
+            }
+            if let Some(ctor) = &mut c.ctor {
+                *ctor = ctor.iter().map(&map).collect();
+            }
+            if let Some(surface) = &mut c.constructor_surface
+                && let Ty::Fn(f) = map(&Ty::Fn(Box::new(surface.clone())))
+            {
+                *surface = *f;
+            }
+        }
+        for sh in &mut a.shapes {
+            for f in &mut sh.fields {
+                f.ty = map(&f.ty);
+            }
+        }
+        for set in &mut a.fn_sets {
+            for o in set {
+                o.params = o.params.iter().map(&map).collect();
+                o.ret = map(&o.ret);
+            }
+        }
+        for set in a.overloads.values_mut() {
+            for o in set {
+                o.params = o.params.iter().map(&map).collect();
+                o.ret = map(&o.ret);
+            }
+        }
+        for l in a.lambdas.values_mut() {
+            l.params = l.params.iter().map(&map).collect();
+            l.ret = map(&l.ret);
+            l.captures_this = l.captures_this.as_ref().map(&map);
+            l.this_param = l.this_param.as_ref().map(&map);
+        }
+        for s in &mut a.sums {
+            s.members = s.members.iter().map(&map).collect();
+        }
+        for (p, q) in a.ports.values_mut() {
+            *p = p.as_ref().map(&map);
+            *q = q.as_ref().map(&map);
+        }
+        for (p, q) in a.channels.values_mut() {
+            *p = p.as_ref().map(&map);
+            *q = q.as_ref().map(&map);
+        }
+        for g in a.ext_globals.values_mut() {
+            g.ty = map(&g.ty);
+        }
+        for e in &mut a.ext_bodies {
+            e.recv = map(&e.recv);
+            e.margs = e.margs.iter().map(&map).collect();
+        }
+        for s in a.class_base_signatures.values_mut() {
+            if let Ty::Fn(f) = map(&Ty::Fn(Box::new(s.clone()))) {
+                *s = *f;
+            }
+        }
+        a.tuple_shape = a
+            .tuple_shape
+            .iter()
+            .map(|(k, v)| (k.iter().map(&map).collect(), *v))
+            .collect();
+        *self = a;
     }
 
     /// A type as a reader would write it, which is what an error has to say.
@@ -1275,6 +1433,11 @@ pub struct Analysis {
     /// Recorded rather than recomputed so that only what a program actually
     /// widens pays for either.
     pub widened: HashMap<u32, Vec<u32>>,
+    /// The layouts that are views: every value of one is a witness, its
+    /// members read through a table, because a value of another layout
+    /// was written into it by having the members and not the offsets.
+    /// Decided by one pass of the analysis and read by the next.
+    pub viewed: HashSet<u32>,
     pub class_own_members: HashMap<String, HashSet<String>>,
     pub local_class_symbols: HashMap<(u32, SymbolId), String>,
     pub method_instances: Vec<MethodInstance>,
@@ -1947,6 +2110,11 @@ pub struct Lambda {
     /// in a slot after the receiver exactly as `this` does. `dual`'s
     /// `(self) => body(self, ...arguments)` is the one that wanted it.
     pub captures_arguments: bool,
+    /// The receiver the body takes as its first parameter, for a method
+    /// written in an object literal or a `function(this: T)`: `FnTy::this_param`
+    /// on the type, and a `this` that is whatever the call handed over
+    /// rather than the frame the body was written in.
+    pub this_param: Option<Ty>,
 }
 
 impl Analysis {
@@ -2217,6 +2385,8 @@ pub struct Infer<'a> {
     assuming: std::cell::RefCell<HashSet<(Ty, Ty)>>,
     /// `Analysis::widened`, gathered as the relation answers.
     widened: std::cell::RefCell<HashSet<(u32, u32)>>,
+    /// The layouts the relation made views of this pass: `TypeRelation::viewed`.
+    viewed: std::cell::RefCell<HashSet<u32>>,
     /// Whether literals are being read for a `const` type parameter, which is
     /// what keeps `"number"` a `"number"` rather than a `string`.
     const_ctx: bool,
@@ -2838,6 +3008,7 @@ fn analyze_once<'a>(
         deferred_errs: HashMap::default(),
         assuming: std::cell::RefCell::new(HashSet::default()),
         widened: std::cell::RefCell::new(HashSet::default()),
+        viewed: std::cell::RefCell::new(HashSet::default()),
         const_ctx: false,
         exhaustive: HashSet::default(),
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
@@ -3091,7 +3262,13 @@ fn analyze_once<'a>(
             inf.infer_returns(body);
         }
     }
-    if !inf.errors.is_empty() {
+    // `TSLLVM_NO_CHECKPOINT` reads on past the declarations with errors in
+    // them, for measuring how far a package is from compiling: what the
+    // bodies would say once the declarations are clean. Like
+    // `TSLLVM_MAX_ERRORS`, it is for that and for nothing a program should
+    // depend on; a body typed over a broken declaration reports about the
+    // recovery type as often as about the program.
+    if !inf.errors.is_empty() && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
         *boxed_out = inf.boxed.borrow().iter().cloned().collect();
         return Err(inf.errors);
     }
@@ -3203,6 +3380,34 @@ fn analyze_once<'a>(
 
     *boxed_out = inf.boxed.borrow().iter().cloned().collect();
     inf.a.widened = inf.widened_closed();
+    // The layouts the relation made views of, and then every type the
+    // analysis recorded read with them as views: a decision made at one
+    // assignment holds for the whole program, and the builder reads the
+    // types as if it always had.
+    let viewed = inf.viewed_closed(&inf.a.widened);
+    // A member of a discriminated union is told apart by the layout number
+    // in its header, which a witness has not got, so a layout that is both
+    // is refused by name rather than read wrongly.
+    for i in &viewed {
+        let owner = crate::mir::FieldOwner::Shape(*i);
+        if let Some(u) = inf.a.unions.iter().find(|u| u.members.iter().any(|(_, m)| *m == owner)) {
+            let name = inf.a.show(&Ty::Shape(*i)).to_string();
+            let tag = u.tag.clone();
+            inf.err(
+                Span::default(),
+                format!(
+                    "`{name}` is read through a view, a value of another layout having been \
+                     written into it, and it is also a member of a union tagged by `{tag}`; \
+                     a view carries no tag, so one type cannot be both yet"
+                ),
+            );
+        }
+    }
+    if !inf.errors.is_empty() {
+        return Err(inf.errors);
+    }
+    inf.a.viewed = viewed;
+    inf.a.apply_views();
     Ok(inf.a)
 }
 

@@ -617,30 +617,35 @@ impl<'a> Emitter<'a> {
             // pointer in slot zero and pushes `message` one along. Storing
             // through the bare `this` wrote the message over the vtable, and
             // the first virtual call after that jumped into a string.
-            let slot = self.field_bias(&FieldOwner::Class("Error".into()));
             // `name` is the second field alphabetically, and it holds the
             // literal the builder interned. A literal's count is zero and
             // stays zero, so it needs no reference taken and a subclass
             // assigning over it releases nothing.
-            let name = self
+            let empty = self
                 .strings
                 .iter()
-                .position(|s| s == "Error")
+                .position(|s| s.is_empty())
                 .map_or("null".to_string(), |i| format!("@.str.{i}"));
-            let _ = write!(
-                m,
-                "\ndefine void @ts.Error.ctor(ptr %arg.this, ptr %m) #0 {{\nentry:\n  \
-                 call void @ts_str_dup(ptr %m)\n  \
-                 %msg = getelementptr inbounds %C.Error, ptr %arg.this, i32 0, i32 {slot}\n  \
-                 store ptr %m, ptr %msg\n  \
-                 %np = getelementptr inbounds %C.Error, ptr %arg.this, i32 0, i32 {}\n  \
-                 store ptr {name}, ptr %np\n  ret void\n}}\n",
-                slot + 1,
-            );
+            // `(message?: string, options?: ErrorOptions)`, both optional
+            // and so followed by the count every call appends. A message
+            // left off is the empty string, which is what node's `message`
+            // is then; an options object with a `cause` in it is kept as
+            // the error's own, and the layout it is read from is the one
+            // `ErrorOptions` names, whose one field is `cause`.
+            let options = match self.a.classes.get("Error").and_then(|c| c.ctor.as_ref()).and_then(|p| p.get(1)) {
+                Some(t) => match t.inner() {
+                    Ty::Shape(i) => Some(*i),
+                    _ => None,
+                },
+                None => None,
+            };
+            let dup_unknown = self.tagged_retain(&Ty::Unknown).expect("unknown has a retain");
+            let mut subs = vec!["Error".to_string()];
+            subs.extend(self.a.synth_errors.clone());
             // The subclasses beside it, each storing its own name so that
             // `new RangeError("x").name` is `"RangeError"` rather than the
             // `"Error"` an inherited constructor would have written.
-            for sub in self.a.synth_errors.clone() {
+            for sub in subs {
                 self.rt_used("ts_str_dup");
                 let slot = self.field_bias(&FieldOwner::Class(sub.clone()));
                 let name = self
@@ -648,14 +653,32 @@ impl<'a> Emitter<'a> {
                     .iter()
                     .position(|s| *s == sub)
                     .map_or("null".to_string(), |i| format!("@.str.{i}"));
+                let cause = match options {
+                    Some(o) => format!(
+                        "  %hasopt = icmp ne ptr %o, null\n  \
+                         br i1 %hasopt, label %opt, label %done\n\
+                         opt:\n  \
+                         %cp = getelementptr inbounds %S.{o}, ptr %o, i32 0, i32 0\n  \
+                         %c = load ptr, ptr %cp\n  \
+                         call void @{dup_unknown}(ptr %c)\n  \
+                         %cf = getelementptr inbounds %C.{sub}, ptr %arg.this, i32 0, i32 {}\n  \
+                         store ptr %c, ptr %cf\n  \
+                         br label %done\n\
+                         done:\n",
+                        slot + 2
+                    ),
+                    None => String::new(),
+                };
                 let _ = write!(
                     m,
-                    "\ndefine void @ts.{sub}.ctor(ptr %arg.this, ptr %m) #0 {{\nentry:\n  \
-                     call void @ts_str_dup(ptr %m)\n  \
+                    "\ndefine void @ts.{sub}.ctor(ptr %arg.this, ptr %m, ptr %o, i64 %argc) #0 {{\nentry:\n  \
+                     %has = icmp ne ptr %m, null\n  \
+                     %m1 = select i1 %has, ptr %m, ptr {empty}\n  \
+                     call void @ts_str_dup(ptr %m1)\n  \
                      %msg = getelementptr inbounds %C.{sub}, ptr %arg.this, i32 0, i32 {slot}\n  \
-                     store ptr %m, ptr %msg\n  \
+                     store ptr %m1, ptr %msg\n  \
                      %np = getelementptr inbounds %C.{sub}, ptr %arg.this, i32 0, i32 {}\n  \
-                     store ptr {name}, ptr %np\n  ret void\n}}\n",
+                     store ptr {name}, ptr %np\n{cause}  ret void\n}}\n",
                     slot + 1,
                 );
             }
@@ -1098,9 +1121,15 @@ impl<'a> Emitter<'a> {
             }
             self.rt_used("ts_set_error_layout");
             let (off, name_off, size, vt, ops) = self.error_layout();
+            // And the header word a program-built one carries: an `Error`
+            // holds its `cause` as an `unknown`, which the collector can
+            // follow, so the layout is numbered and traced, and one the
+            // runtime builds has to say so the same way or the collector
+            // refuses it as a root.
+            let kind = self.kind_word(&FieldOwner::Class("Error".into())).unwrap_or(0);
             let _ = writeln!(
                 entry,
-                "  call void @ts_set_error_layout(i64 {off}, i64 {name_off}, i64 {size}, ptr {vt}, ptr {ops})"
+                "  call void @ts_set_error_layout(i64 {off}, i64 {name_off}, i64 {size}, ptr {vt}, ptr {ops}, i64 {kind})"
             );
             // The same for `CancellationError`, which the runtime builds when
             // a task is cancelled with no reason of its own. It is a subclass,
@@ -1149,9 +1178,10 @@ impl<'a> Emitter<'a> {
             }
             if let Some((c_off, c_size, c_vt, c_ops)) = self.cancel_layout() {
                 self.rt_used("ts_set_cancel_layout");
+                let kind = self.kind_word(&FieldOwner::Class("CancellationError".into())).unwrap_or(0);
                 let _ = writeln!(
                     entry,
-                    "  call void @ts_set_cancel_layout(i64 {c_off}, i64 {c_size}, ptr {c_vt}, ptr {c_ops})"
+                    "  call void @ts_set_cancel_layout(i64 {c_off}, i64 {c_size}, ptr {c_vt}, ptr {c_ops}, i64 {kind})"
                 );
             }
         }
@@ -3799,6 +3829,10 @@ impl<'a> Emitter<'a> {
                 }
                 Ty::Dict(v) => children.push(((**v).clone(), true)),
                 Ty::Set(k) => children.push(((**k).clone(), true)),
+                // An `Error` is copied by the runtime, message and name, so
+                // nothing under it is a position here: its `cause` is an
+                // `unknown`, which has no field layout to walk.
+                Ty::Class(c) if c == "Error" => {}
                 other => {
                     if let Some(owner) = self.layout_of(other) {
                         // A class a value may be a *subclass* of is copied by

@@ -15,6 +15,15 @@ pub(crate) struct TypeRelation<'a> {
     pub assuming: &'a RefCell<FxHashSet<(Ty, Ty)>>,
     /// `Analysis::widened`, written as the prefix rule answers.
     pub widened: &'a RefCell<FxHashSet<(u32, u32)>>,
+    /// The layouts a value of another layout was written into by having
+    /// the members and not the offsets: `class FiberImpl implements Fiber`
+    /// into a `Fiber`. Such a layout is a view from then on, every value
+    /// of it a witness, and the analysis runs again knowing it.
+    pub viewed: &'a RefCell<FxHashSet<u32>>,
+    /// Whether a view may be made at all. A question about what a value
+    /// *is*, a record of the entry or a layout of its own, is asked with
+    /// this off, so that the answer is the pointer's and not a view's.
+    pub no_views: bool,
 }
 
 impl TypeRelation<'_> {
@@ -222,7 +231,11 @@ impl TypeRelation<'_> {
             // And a brand the target carries has to be met: a layout without
             // one is `tsc`'s `provides no match for the signature`, which is
             // the whole of what a brand is for.
-            (Ty::Shape(a), Ty::Shape(b)) => self.widens(*a, *b),
+            (Ty::Shape(a), Ty::Shape(b)) => self.widens(*a, *b) || self.views(got, *b),
+            // A class or a witness into a layout of data members: never a
+            // prefix, a class keeping its methods in a table and a witness
+            // its value behind one, so a view is the one way in.
+            (Ty::Class(_) | Ty::Iface(_), Ty::Shape(b)) => self.views(got, *b),
             (g, Ty::Opt(w, _)) => self.compatible(g, w),
             // `never` is the bottom type: nothing ever produces a value of it,
             // so it stands in wherever a value is wanted. `Promise.reject`
@@ -319,6 +332,36 @@ impl TypeRelation<'_> {
     /// The same test the layout rule makes, so what it licenses is what a
     /// slot already licenses: the fields line up by name and each pair shares
     /// a slot, and the pointer is reused rather than converted.
+    /// Whether a value of another layout goes into layout `b` as a view:
+    /// it has every member `b` names, at the types `b` names them, and `b`
+    /// is a layout a view can stand for, which is one with data members of
+    /// its own that no union tags. Answering yes makes `b` a view for the
+    /// whole program, which the next pass of the analysis reads.
+    fn views(&self, got: &Ty, b: u32) -> bool {
+        if self.no_views {
+            return false;
+        }
+        let Some(sh) = self.a.shapes.get(b as usize) else { return false };
+        if sh.fields.is_empty() || sh.null_proto || !sh.brands.is_empty() {
+            return false;
+        }
+        if sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_))) {
+            return false;
+        }
+        let owner = FieldOwner::Shape(b);
+        if self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == owner)) {
+            return false;
+        }
+        if self.a.sums.iter().any(|u| u.members.iter().any(|m| matches!(m, Ty::Shape(i) if *i == b))) {
+            return false;
+        }
+        if !self.satisfies(got, b) {
+            return false;
+        }
+        self.viewed.borrow_mut().insert(b);
+        true
+    }
+
     fn same_iface(&self, got: &Ty, i: u32) -> bool {
         let (Ty::Shape(a) | Ty::Iface(a)) = got.inner() else {
             return false;
@@ -388,7 +431,18 @@ impl TypeRelation<'_> {
         };
         sh.fields.clone().iter().all(|f| {
             let Ty::Fn(_) = f.ty.inner() else {
-                return false;
+                // A data member is read and written through the witness's
+                // table, so the value has to hold one of that name at a
+                // type the member is in both directions: a write through
+                // the view lands in the value's own slot.
+                // One way, as the prefix rule reads a field: a write
+                // through the view lands in the value's own slot, and what
+                // that admits is the value's own type, which is what it
+                // was refused for being wider than before there were views.
+                return match self.data_member(got, &f.name) {
+                    Some(t) => self.compatible(&t, &f.ty),
+                    None => f.ty.is_opt() || f.ty == Ty::Unknown,
+                };
             };
             match self.bound_method(got, &f.name) {
                 Some(sig) => self.compatible(&Ty::Fn(Box::new(sig)), f.ty.inner()),
@@ -403,6 +457,30 @@ impl TypeRelation<'_> {
                 None => f.ty.is_opt() && !self.declares(got, &f.name),
             }
         })
+    }
+
+    /// The type of a data member a value holds under this name: a field of
+    /// a layout, a class or a callable's properties, or a class getter.
+    pub(crate) fn data_member(&self, got: &Ty, name: &str) -> Option<Ty> {
+        match got.inner() {
+            Ty::Class(c) => {
+                let ci = self.a.classes.get(c)?;
+                if !self.a.class_member_visible(c, name) {
+                    return None;
+                }
+                ci.field(name)
+                    .map(|(_, f)| f.ty.clone())
+                    .or_else(|| ci.getters.get(name).map(|g| g.ret.clone()))
+            }
+            Ty::Shape(s) | Ty::Iface(s) => {
+                self.a.shapes.get(*s as usize)?.field(name).map(|(_, f)| f.ty.clone())
+            }
+            Ty::Fn(sig) => sig
+                .properties
+                .and_then(|s| self.a.shapes.get(s as usize))
+                .and_then(|sh| sh.field(name).map(|(_, f)| f.ty.clone())),
+            _ => None,
+        }
     }
 
     /// Whether a value declares anything at all under this name, in whatever
@@ -429,6 +507,13 @@ impl TypeRelation<'_> {
             let s = got.named_shape()?;
             let (_, f) = self.a.shapes.get(s as usize)?.field(name)?;
             let Ty::Fn(sig) = &f.ty else { return None };
+            return Some((**sig).clone());
+        }
+        // A witness reaches a member through its table, and a witness over
+        // one carries a call through that entry.
+        if let Ty::Iface(s) = got.inner() {
+            let (_, f) = self.a.shapes.get(*s as usize)?.field(name)?;
+            let Ty::Fn(sig) = f.ty.inner() else { return None };
             return Some((**sig).clone());
         }
         // A class keeps its methods in a table of its own rather than as

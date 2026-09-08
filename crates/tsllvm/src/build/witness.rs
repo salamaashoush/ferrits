@@ -12,13 +12,44 @@ impl<'a> Builder<'a> {
             receiver: receiver.clone(), entries: Vec::new(),
         });
         let fields = self.a.shapes[shape as usize].fields.clone();
+        // One slot per member, and after them one per member again for the
+        // setters: a data member is read through the first and written
+        // through the second, and a method leaves the second empty.
         let mut entries = Vec::new();
+        let mut setters: Vec<Option<String>> = vec![None; fields.len()];
         for (slot, field) in fields.iter().enumerate() {
-            let Ty::Fn(target) = field.ty.inner() else { entries.push(None); continue };
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened };
+            let viewed = std::cell::RefCell::default();
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
+            let Ty::Fn(target) = field.ty.inner() else {
+                let Some(held) = relation.data_member(receiver, &field.name) else {
+                    entries.push(None);
+                    continue;
+                };
+                let name = format!("{symbol}.{slot}");
+                let saved = self.swap_out();
+                let built = self.witness_getter(&name, receiver, &field.name, &held, &field.ty);
+                self.swap_in(saved);
+                match built {
+                    Ok(body) => self.extra.push(body),
+                    Err(error) => self.refusals.push(error),
+                }
+                entries.push(Some(name));
+                let name = format!("{symbol}.set.{slot}");
+                let saved = self.swap_out();
+                let built = self.witness_setter(&name, receiver, &field.name, &held, &field.ty);
+                self.swap_in(saved);
+                match built {
+                    Ok(body) => {
+                        self.extra.push(body);
+                        setters[slot] = Some(name);
+                    }
+                    Err(error) => self.refusals.push(error),
+                }
+                continue;
+            };
             let Some(source) = relation.bound_method(receiver, &field.name) else {
                 entries.push(None);
                 continue;
@@ -33,7 +64,119 @@ impl<'a> Builder<'a> {
             }
             entries.push(Some(name));
         }
+        if setters.iter().any(Option::is_some) {
+            entries.extend(setters);
+        }
         self.witnesses.get_mut(symbol).expect("registered witness").entries = entries;
+    }
+
+    /// The entry that reads one data member off the value a witness
+    /// carries, answering it as the member's type in the view.
+    fn witness_getter(
+        &mut self, symbol: &str, receiver: &Ty, member: &str, held: &Ty, want: &Ty,
+    ) -> R<Body> {
+        let target = crate::ty::FnTy::new(Vec::new(), want.clone());
+        let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
+        let recv = Operand::Copy(Place::Local(data));
+        let (rv, ty, repr) = self.member_value(recv, receiver, member, held)?;
+        Ok(self.finish_adapter_body(rv, ty, repr, want))
+    }
+
+    /// The entry that writes one data member of the value a witness
+    /// carries, taking it as the member's type in the view.
+    fn witness_setter(
+        &mut self, symbol: &str, receiver: &Ty, member: &str, held: &Ty, want: &Ty,
+    ) -> R<Body> {
+        let target = crate::ty::FnTy::new(vec![want.clone()], Ty::Void);
+        let (data, taken, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
+        let recv = Operand::Copy(Place::Local(data));
+        let value = Operand::Copy(Place::Local(taken[0]));
+        let (rv, _, _) = self.adapt_one(RValue::Use(value), want.clone(), held, Repr::F64);
+        let v = self.materialise(rv, held.clone(), Repr::F64);
+        self.member_store(recv, receiver, member, held, v)?;
+        self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// One data member read off a value of a known layout: a field of a
+    /// layout or a class, a class getter, or a callable's property.
+    fn member_value(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty) -> R<(RValue, Ty, Repr)> {
+        // A view over a view reads through the inner table.
+        if let Ty::Iface(s) = receiver.inner() {
+            let Some((slot, _)) = self.a.shapes[*s as usize].field(member) else {
+                return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
+            };
+            let rv = self.closure_call(
+                Callee::Bound { witness: recv, slot: slot as u32 },
+                Vec::new(),
+                0,
+                held.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, held.clone(), Repr::F64));
+        }
+        if let Ty::Class(class) = receiver.inner()
+            && let Some(g) = self.a.classes.get(class).and_then(|ci| ci.getters.get(member)).cloned()
+            && self.a.classes.get(class).is_some_and(|ci| ci.field(member).is_none())
+        {
+            let slot = crate::infer::VSlot::Get(member.to_string());
+            let callee = self.method_callee(class, &slot, recv.clone(), &g.ll_name);
+            let rv = self.call_with(callee, vec![recv], g.ret.clone(), g.ret_repr);
+            return Ok((rv, g.ret, g.ret_repr));
+        }
+        match self.named_field_value(&recv, receiver, member, self.span)? {
+            Some(read) => Ok(read),
+            None => err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver))),
+        }
+    }
+
+    /// One data member written into a value of a known layout.
+    fn member_store(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty, value: Operand) -> R<()> {
+        if let Ty::Iface(s) = receiver.inner() {
+            let shape = self.a.shapes[*s as usize].clone();
+            let Some((slot, _)) = shape.field(member) else {
+                return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
+            };
+            let rv = self.closure_call(
+                Callee::Bound { witness: recv, slot: (shape.fields.len() + slot) as u32 },
+                vec![value],
+                1,
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(rv));
+            return Ok(());
+        }
+        let (index, owner, repr) = match receiver.inner() {
+            Ty::Shape(shape) => {
+                let Some((index, field)) = self.a.shapes[*shape as usize].field(member) else {
+                    return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
+                };
+                (index as u32, FieldOwner::Shape(*shape), field.repr)
+            }
+            Ty::Class(class) => {
+                if let Some(st) = self.a.classes.get(class).and_then(|ci| ci.setters.get(member)).cloned() {
+                    let slot = crate::infer::VSlot::Set(member.to_string());
+                    let callee = self.method_callee(class, &slot, recv.clone(), &st.ll_name);
+                    let (rv, _, _) = self.convert(RValue::Use(value), held.clone(), Repr::F64, held, st.param_repr.first().copied().unwrap_or(Repr::F64));
+                    let v = self.materialise(rv, held.clone(), st.param_repr.first().copied().unwrap_or(Repr::F64));
+                    let rv = self.call_with(callee, vec![recv, v], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok(());
+                }
+                let Some((index, field)) = self.a.classes.get(class).and_then(|ci| ci.field(member)) else {
+                    return err(self.file, self.span, format!("a witness entry needs `{member}` on `{class}`"));
+                };
+                (index as u32, FieldOwner::Class(class.clone()), field.repr)
+            }
+            _ => return err(self.file, self.span, format!("`{}` has no slot to write `{member}` into", self.a.show(receiver))),
+        };
+        let Some(base) = recv.local() else {
+            return err(self.file, self.span, "a field write needs its receiver in a local");
+        };
+        let (rv, _, _) = self.convert(RValue::Use(value), held.clone(), Repr::F64, held, repr);
+        self.emit(StmtKind::Assign(Place::Field { base, index, owner }, rv));
+        Ok(())
     }
 
     /// Bound closures and interface entries share class dispatch and ABI
@@ -62,9 +205,23 @@ impl<'a> Builder<'a> {
         let recv = Operand::Copy(Place::Local(data));
         let (rv, ret, repr) = if let Ty::Class(class) = receiver {
             self.adapter_method_call(&input, class, member, recv.clone(), recv)
+        } else if let Ty::Iface(s) = receiver {
+            // A method of a view over a view goes through the inner table's
+            // entry, which is bound to the value already.
+            let Some((slot, _)) = self.a.shapes[*s as usize].field(member) else {
+                return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
+            };
+            let args = self.adapter_arguments(&input, source, &[]);
+            (self.closure_call_n(Callee::Bound { witness: recv, slot: slot as u32 }, args,
+                Operand::Copy(Place::Local(count)), source.ret.clone(), Repr::F64),
+                source.ret.clone(), Repr::F64)
         } else if let Some((value, ty, repr)) = self.named_field_value(&recv, receiver, member, self.span)? {
             let callee = self.materialise(value, ty, repr);
-            let args = self.adapter_arguments(&input, source, &[]);
+            let mut args = self.adapter_arguments(&input, source, &[]);
+            if source.this_param.is_some() {
+                args.insert(0, Operand::Const(Const::Undef));
+                self.with_receiver(&mut args, source, recv, receiver);
+            }
             (self.closure_call_n(Callee::Closure(callee), args,
                 Operand::Copy(Place::Local(count)), source.ret.clone(), Repr::F64),
                 source.ret.clone(), Repr::F64)

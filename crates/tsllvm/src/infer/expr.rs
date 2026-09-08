@@ -1392,6 +1392,7 @@ impl<'a> Infer<'a> {
                         f.r#async,
                         hint,
                         true,
+                        None,
                     )
                 })
             }
@@ -1435,6 +1436,7 @@ impl<'a> Infer<'a> {
                     let t = Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret)));
                     self.a.var_ty.insert(sym, t);
                 }
+                let this_param = self.declared_this(f);
                 self.in_own_type_params(f.type_parameters.as_deref(), |me| {
                     me.tc_lambda(
                         e.node_id(),
@@ -1444,6 +1446,7 @@ impl<'a> Infer<'a> {
                         f.r#async,
                         hint,
                         false,
+                        this_param,
                     )
                 })
             }
@@ -1538,6 +1541,7 @@ impl<'a> Infer<'a> {
                 // property is not mistaken for a field of this binding.
                 let bound = std::mem::take(&mut self.bound_to).and_then(|(s, f)| f.is_none().then_some(s));
                 let mut fields: Vec<Field> = Vec::new();
+                let mut pending_methods: Vec<(String, &'a Function<'a>, Option<Ty>)> = Vec::new();
                 for prop in &o.properties {
                     // `{ ...a, y: 2 }`. Every layout here is known at compile
                     // time, so a spread is the source's fields written out in
@@ -1604,6 +1608,20 @@ impl<'a> Infer<'a> {
                         continue;
                     }
                     let fhint = want.as_ref().and_then(|w| w.field(&name)).map(|(_, f)| f.ty.clone());
+                    // A method takes the object it is called on as `this`,
+                    // which is the layout this literal is about to be, so
+                    // its body waits until the other properties have said
+                    // what that is. What goes in its place for now is the
+                    // signature its annotations declare.
+                    if let Some(f) = literal_method(pr) {
+                        let sig = self.provisional_method(f, fhint.as_ref());
+                        pending_methods.push((name.clone(), f, fhint.clone()));
+                        match fields.iter_mut().find(|g| g.name == name) {
+                            Some(g) => g.ty = sig,
+                            None => fields.push(Field { name, ty: sig, repr: Repr::Int }),
+                        }
+                        continue;
+                    }
                     // `const state = { errors: [] }` puts the container one
                     // level below the binding, and `state.errors.push(...)` is
                     // where it says what it holds.
@@ -1632,6 +1650,43 @@ impl<'a> Infer<'a> {
                         None => fields.push(Field { name, ty, repr: Repr::Int }),
                     }
                 }
+                // The methods, each typed with `this` as the layout the
+                // literal takes: the hint's where there is one, else its
+                // own. Its own is not known until the methods have answered
+                // what they return, so without a hint they are typed once
+                // quietly against the provisional layout to learn that, and
+                // then against the layout so learnt, which is the one the
+                // value is built at.
+                if !pending_methods.is_empty() {
+                    let this_ty = match want_shape {
+                        Some(i) => Ty::Iface(i),
+                        None => {
+                            let quiet = std::mem::replace(&mut self.quiet, true);
+                            let provisional = Ty::Iface(self.intern_shape(fields.clone()));
+                            for (name, f, fhint) in &pending_methods {
+                                let ty = self.literal_method_ty(f, fhint.as_ref(), &provisional);
+                                if let Some(g) = fields.iter_mut().find(|g| g.name == *name) {
+                                    g.ty = ty;
+                                }
+                            }
+                            self.quiet = quiet;
+                            Ty::Iface(self.intern_shape(fields.clone()))
+                        }
+                    };
+                    for (name, f, fhint) in &pending_methods {
+                        let ty = self.literal_method_ty(f, fhint.as_ref(), &this_ty);
+                        let ty = match fhint {
+                            Some(w) => {
+                                self.check_assign(f.span, &ty, w);
+                                w.clone()
+                            }
+                            None => ty,
+                        };
+                        if let Some(g) = fields.iter_mut().find(|g| g.name == *name) {
+                            g.ty = ty;
+                        }
+                    }
+                }
                 let written: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
                 // Under a union hint the answer is the member layout, not the
                 // union: assignability takes it the rest of the way, and the
@@ -1639,10 +1694,13 @@ impl<'a> Infer<'a> {
                 let target = want_shape.map(Ty::Shape);
                 if let (Some(w), Some(i)) = (&want, target.as_ref().or(hint.map(|h| h.inner()))) {
                     // Missing optional fields default to null, so the literal
-                    // still has the declared layout.
+                    // still has the declared layout. An `unknown` admits
+                    // `undefined` already, so `cause?: unknown` and `cause:
+                    // unknown` are one field here and its absence is the
+                    // null pointer either way.
                     let mut ok = true;
                     for f in &w.fields {
-                        if !fields.iter().any(|g| g.name == f.name) && !f.ty.is_opt() {
+                        if !fields.iter().any(|g| g.name == f.name) && !f.ty.is_opt() && f.ty != Ty::Unknown {
                             self.err(o.span, format!("missing property `{}`", f.name));
                             ok = false;
                         }
@@ -1697,6 +1755,75 @@ impl<'a> Infer<'a> {
                 Ty::Error
             }
         }
+    }
+
+    /// The `this` a `function(this: T)` declares, resolved.
+    ///
+    /// `this: void` and `this: unknown` say the body reads none, which is
+    /// the idiom a `function` written for `call` and `apply` uses, so they
+    /// declare no receiver and the entry stays an ordinary closure.
+    pub(super) fn declared_this(&mut self, f: &'a Function<'a>) -> Option<Ty> {
+        let tp = f.this_param.as_ref()?;
+        let ann = tp.type_annotation.as_ref()?;
+        let t = self.resolve(&ann.type_annotation);
+        if matches!(t, Ty::Unknown | Ty::Void | Ty::Undef | Ty::Error) {
+            return None;
+        }
+        Some(self.receiver_view(t))
+    }
+
+    /// What a method's `this` is held as: a layout becomes its structural
+    /// view, the object a method is called on being whatever it was copied
+    /// into; a class, a witness and anything else stay what they are.
+    pub(super) fn receiver_view(&mut self, t: Ty) -> Ty {
+        match t.inner() {
+            Ty::Shape(i) => Ty::Iface(*i),
+            _ => t,
+        }
+    }
+
+    /// A method's signature from its annotations alone, ahead of its body:
+    /// the position's where the literal has one, else what is written,
+    /// with `void` standing where nothing says what it answers yet.
+    fn provisional_method(&mut self, f: &'a Function<'a>, fhint: Option<&Ty>) -> Ty {
+        if let Some(h) = fhint
+            && matches!(h.inner(), Ty::Fn(_))
+        {
+            return h.clone();
+        }
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let params = self.param_types(&f.params);
+        self.quiet = quiet;
+        let ret = match &f.return_type {
+            Some(a) => self.resolve(&a.type_annotation),
+            None => Ty::Void,
+        };
+        let min = crate::infer::decl::required_args(&f.params);
+        let mut sig = crate::ty::FnTy::with_rest(params, ret, min, f.params.rest.is_some());
+        sig.this_param = Some(Box::new(Ty::Unknown));
+        Ty::Fn(Box::new(sig))
+    }
+
+    /// A method in an object literal, typed with its receiver: what
+    /// `function(this: T)` declares, else the layout the literal takes.
+    fn literal_method_ty(&mut self, f: &'a Function<'a>, fhint: Option<&Ty>, this_ty: &Ty) -> Ty {
+        let Some(b) = &f.body else {
+            self.err(f.span, "function expression needs a body");
+            return Ty::Error;
+        };
+        let this_param = self.declared_this(f).unwrap_or_else(|| this_ty.clone());
+        self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+            me.tc_lambda(
+                f.node_id(),
+                &f.params,
+                LamBody::Block(b),
+                f.return_type.as_deref(),
+                f.r#async,
+                fhint,
+                false,
+                Some(this_param),
+            )
+        })
     }
 
     fn tc_binary(&mut self, b: &'a BinaryExpression<'a>) -> Ty {
@@ -3181,7 +3308,9 @@ impl<'a> Infer<'a> {
             // else. What `abort` is given here is an `Error`, so that is what
             // comes back out.
             (Ty::Signal, "reason") => Ty::Class("Error".into()).opt(),
-            (Ty::Shape(i), _) => {
+            // A witness reads a member through its table rather than at an
+            // offset, and the member's type is the same either way.
+            (Ty::Shape(i) | Ty::Iface(i), _) => {
                 let sh = &self.a.shapes[*i as usize];
                 match sh.field(prop) {
                     Some((_, f)) => f.ty.clone(),
@@ -3230,7 +3359,10 @@ impl<'a> Infer<'a> {
                         Some(f) => match &common {
                             None => common = Some(f.ty.clone()),
                             Some(t) if *t == f.ty => {}
-                            Some(_) => all = false,
+                            Some(t) => match crate::ty::same_but_receiver(t, &f.ty) {
+                                Some(c) => common = Some(c),
+                                None => all = false,
+                            },
                         },
                         None => all = false,
                     }
@@ -4692,7 +4824,7 @@ impl<'a> Infer<'a> {
                 match &common {
                     None => common = Some(f.ty),
                     Some(t) if *t == f.ty => {}
-                    Some(_) => return None,
+                    Some(t) => common = Some(crate::ty::same_but_receiver(t, &f.ty)?),
                 }
             }
             let ty = common?;
@@ -4911,4 +5043,12 @@ fn union_tag_of<'a>(e: &'a Expression<'a>) -> Option<(&'a Expression<'a>, String
 /// `[]`, which is a list with nothing in it to read a type from.
 fn is_empty_array(e: &Expression<'_>) -> bool {
     matches!(e, Expression::ArrayExpression(a) if a.elements.is_empty())
+}
+
+/// The function a literal's method property is: `m() {}` written as a
+/// method, or `m: function (this: T) {}` declaring its receiver. A property
+/// holding an arrow or a plain `function` is an ordinary closure.
+fn literal_method<'a>(pr: &'a ObjectProperty<'a>) -> Option<&'a Function<'a>> {
+    let Expression::FunctionExpression(f) = &pr.value else { return None };
+    (pr.method || f.this_param.is_some()).then_some(&**f)
 }

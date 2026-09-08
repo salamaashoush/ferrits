@@ -69,12 +69,9 @@ impl<'a> Builder<'a> {
             lam.ret.clone()
         };
 
-        let ty = Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
-            lam.params.clone(),
-            ret,
-            lam.min_args,
-            lam.rest,
-        )));
+        let mut sig = crate::ty::FnTy::with_rest(lam.params.clone(), ret, lam.min_args, lam.rest);
+        sig.this_param = lam.this_param.clone().map(Box::new);
+        let ty = Ty::Fn(Box::new(sig));
         Ok((
             RValue::Closure {
                 func: lam.ll_name.trim_start_matches('@').to_string(),
@@ -385,6 +382,13 @@ impl<'a> Builder<'a> {
                 // concerned; only the field reads know its layout.
                 env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
                 self.body.params.push(env);
+                // The receiver, ahead of the parameters, for a body whose
+                // `this` is whatever the call handed over.
+                if let Some(t) = &lam.this_param {
+                    let l = self.body.new_local(t.clone(), Repr::F64, Some("this".into()));
+                    self.body.params.push(l);
+                    self.this_local = Some(l);
+                }
 
                 for (i, p) in params.items.iter().enumerate() {
                     let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
@@ -488,8 +492,9 @@ impl<'a> Builder<'a> {
             let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
             self.emit(StmtKind::Assign(Place::Local(arr), RValue::Use(made)));
             let recv = Operand::Copy(Place::Local(arr));
+            let shift = 1 + usize::from(lam.this_param.is_some());
             for i in 0..lam.params.len() {
-                let Some(&p) = self.body.params.get(i + 1) else { break };
+                let Some(&p) = self.body.params.get(i + shift) else { break };
                 let have = self.into_temp(
                     RValue::Binary(
                         BinOp::Gt,
@@ -1295,6 +1300,21 @@ impl<'a> Builder<'a> {
         receiver: Ty,
         env_shape: Option<u32>,
     ) -> (LocalId, Vec<LocalId>, LocalId) {
+        let (env, _, taken, count) = self.start_adapter_body_with(func, dst, receiver, env_shape, None);
+        (env, taken, count)
+    }
+
+    /// The same, with the receiver slot a method entry takes after its
+    /// environment: an adapter standing in a method slot is called with the
+    /// object first, and hands it on to a target that takes one.
+    pub(in crate::build) fn start_adapter_body_with(
+        &mut self,
+        func: &str,
+        dst: &crate::ty::FnTy,
+        receiver: Ty,
+        env_shape: Option<u32>,
+        this: Option<Ty>,
+    ) -> (LocalId, Option<LocalId>, Vec<LocalId>, LocalId) {
         self.body = Body::new(func.to_string(), (dst.ret.clone(), Repr::F64));
         self.body.env_shape = env_shape;
         self.vars.clear();
@@ -1304,6 +1324,11 @@ impl<'a> Builder<'a> {
         self.unwind_entry.clear();
         let env = self.body.new_local(receiver, Repr::F64, Some("receiver".into()));
         self.body.params.push(env);
+        let this_local = this.map(|t| {
+            let l = self.body.new_local(t, Repr::F64, Some("this".into()));
+            self.body.params.push(l);
+            l
+        });
         let mut taken = Vec::new();
         for (i, t) in dst.params.iter().enumerate() {
             let l = self.body.new_local(t.clone(), Repr::F64, Some(format!("p{i}")));
@@ -1320,7 +1345,7 @@ impl<'a> Builder<'a> {
         self.reachable.clear();
         self.start_entry(entry);
 
-        (env, taken, count)
+        (env, this_local, taken, count)
     }
 
     /// Adapt source positions once for closure and witness calls alike.
@@ -1372,13 +1397,34 @@ impl<'a> Builder<'a> {
         dst: &crate::ty::FnTy,
         env_shape: u32,
     ) -> Body {
-        let (env, taken, count) = self.start_adapter_body(func, dst, Ty::Undef, Some(env_shape));
+        let this = dst.this_param.as_deref().cloned();
+        let (env, this_local, taken, count) =
+            self.start_adapter_body_with(func, dst, Ty::Undef, Some(env_shape), this);
         let callee = self.into_temp(
             RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
             Ty::Fn(Box::new(src.clone())), Repr::F64,
         );
         let input = AdapterInput { sig: dst, taken: &taken, count };
-        let given = self.adapter_arguments(&input, src, &[]);
+        let mut given = self.adapter_arguments(&input, src, &[]);
+        // A target taking a receiver is handed the one this was called
+        // with, or `undefined` where the slot passes none, which is what a
+        // method called off its object reads.
+        if let Some(want) = src.this_param.as_deref() {
+            let recv = match (this_local, dst.this_param.as_deref()) {
+                (Some(l), Some(have)) => {
+                    let (rv, _, _) = self.convert(
+                        RValue::Use(Operand::Copy(Place::Local(l))),
+                        have.clone(),
+                        Repr::F64,
+                        want,
+                        Repr::F64,
+                    );
+                    self.materialise(rv, want.clone(), Repr::F64)
+                }
+                _ => Operand::Const(Const::Undef),
+            };
+            given.insert(0, recv);
+        }
         let ret = src.ret.clone();
         let rv = self.closure_call_n(Callee::Closure(callee), given,
             Operand::Copy(Place::Local(count)), ret.clone(), Repr::F64);

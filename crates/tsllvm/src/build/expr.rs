@@ -690,7 +690,8 @@ impl<'a> Builder<'a> {
         // witness keeps is the value, which is why comparing two of them is
         // comparing what crossed in.
         if let Ty::Iface(i) = want.inner()
-            && !matches!(ty.inner(), Ty::Iface(_) | Ty::Undef | Ty::Null | Ty::Never)
+            && !matches!(ty.inner(), Ty::Undef | Ty::Null | Ty::Never)
+            && !matches!(ty.inner(), Ty::Iface(j) if j == i)
         {
             return self.witness(rv, ty, repr, *i, want, wr);
         }
@@ -898,7 +899,8 @@ impl<'a> Builder<'a> {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened };
+            let viewed = std::cell::RefCell::default();
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
             self.a.described.iter().filter(|source| {
                 matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target))
                     && relation.compatible(source, &want)
@@ -3355,6 +3357,52 @@ impl<'a> Builder<'a> {
     fn update(&mut self, u: &'a UpdateExpression<'a>) -> R<(RValue, Ty, Repr)> {
         // A field is a place the same way a name is, so `o.n++` is the same
         // three statements with the field's slot in front of them.
+        // A data member of a witness has no place: it is read through the
+        // getter and written through the setter, which is the same three
+        // steps `this.n += 1` takes through them.
+        if let Upd::Member(m) = update_target(&u.argument)
+            && let Some(Ty::Iface(idx)) = self.node_ty_opt(m.object.node_id()).as_ref().map(Ty::inner)
+        {
+            let prop = m.property.name.as_str();
+            let shape = self.a.shapes[*idx as usize].clone();
+            let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
+                return err(self.file, m.span, format!("this object has no field `{prop}`"));
+            };
+            let field = shape.fields[index].clone();
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let recv = self.materialise(orv, ot, or_);
+            let rv = self.closure_call(
+                Callee::Bound { witness: recv.clone(), slot: index as u32 },
+                Vec::new(),
+                0,
+                field.ty.clone(),
+                Repr::F64,
+            );
+            let old = self.materialise(rv, field.ty.clone(), Repr::F64);
+            let op = if u.operator == oxc_syntax::operator::UpdateOperator::Increment {
+                BinOp::Add
+            } else {
+                BinOp::Sub
+            };
+            let next = self.into_temp(
+                RValue::Binary(op, old.clone(), Operand::Const(Const::F64(1.0f64.to_bits()))),
+                field.ty.clone(),
+                Repr::F64,
+            );
+            let store = self.closure_call(
+                Callee::Bound { witness: recv, slot: (shape.fields.len() + index) as u32 },
+                vec![next.clone()],
+                1,
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(store));
+            let result = if u.prefix { next } else { old };
+            let node = u.node_id();
+            let want = self.node_ty(node);
+            let wr = self.node_repr(node);
+            return Ok(self.convert(RValue::Use(result), field.ty, Repr::F64, &want, wr));
+        }
         let (place, ty, repr) = match update_target(&u.argument) {
             Upd::Ident(id) => self.ident_place(id)?,
             Upd::Member(m) => self.member_place(m)?,

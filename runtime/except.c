@@ -185,14 +185,28 @@ size_t tsi_error_name_off = 0;
 size_t tsi_error_size = 0;
 void *tsi_error_vtable = NULL;
 const TsElemOps *tsi_error_ops = NULL;
+// The header word a program-built `Error` carries, or zero for the plain
+// one: the layout is numbered and traced where it holds a `cause`, and a
+// value the collector is offered has to say which layout it is.
+static int32_t error_kind = 0;
 
 void ts_set_error_layout(int64_t off, int64_t name_off, int64_t size, void *vtable,
-                         const TsElemOps *ops) {
+                         const TsElemOps *ops, int64_t kind) {
   tsi_error_msg_off = (size_t)off;
   tsi_error_name_off = (size_t)name_off;
   tsi_error_size = (size_t)size;
   tsi_error_vtable = vtable;
   tsi_error_ops = ops;
+  error_kind = (int32_t)kind;
+}
+
+// A zeroed `Error` with its header and vtable filled in, for every message
+// the runtime builds one around.
+void *tsi_error_alloc(void) {
+  void *e = ts_alloc((int64_t)tsi_error_size);
+  if (error_kind) ts_header(e)->kind = error_kind;
+  if (tsi_error_vtable) memcpy(e, &tsi_error_vtable, sizeof tsi_error_vtable);
+  return e;
 }
 
 // The message of a thrown Error, or NULL when there is none to print. Read
@@ -260,8 +274,7 @@ void tsi_print_error(const char *what, void *exc) {
 void *tsi_error_new(const char *message) {
   if (!tsi_error_size) return NULL;
   TsString *msg = ts_str_new_lit(message);
-  void *e = ts_alloc((int64_t)tsi_error_size);
-  if (tsi_error_vtable) memcpy(e, &tsi_error_vtable, sizeof tsi_error_vtable);
+  void *e = tsi_error_alloc();
   memcpy((char *)e + tsi_error_msg_off, &msg, sizeof msg);
   return e;
 }
@@ -310,8 +323,7 @@ void *tsi_error_named(const char *name, const char *message) {
 [[noreturn]] void tsi_throw_named(const char *name, const char *message) {
   if (!tsi_error_size || !tsi_error_name_off) tsi_throw_message(message);
   TsString *msg = ts_str_new_lit(message);
-  void *err = ts_alloc((int64_t)tsi_error_size);
-  if (tsi_error_vtable) memcpy(err, &tsi_error_vtable, sizeof tsi_error_vtable);
+  void *err = tsi_error_alloc();
   memcpy((char *)err + tsi_error_msg_off, &msg, sizeof msg);
   TsString *own = ts_str_new_lit(name);
   memcpy((char *)err + tsi_error_name_off, &own, sizeof own);
@@ -326,8 +338,7 @@ void *tsi_error_named(const char *name, const char *message) {
     exit(1);
   }
   TsString *msg = ts_str_new_lit(message);
-  void *err = ts_alloc((int64_t)tsi_error_size);
-  if (tsi_error_vtable) memcpy(err, &tsi_error_vtable, sizeof tsi_error_vtable);
+  void *err = tsi_error_alloc();
   memcpy((char *)err + tsi_error_msg_off, &msg, sizeof msg);
   ts_throw(err, tsi_error_ops);
 }

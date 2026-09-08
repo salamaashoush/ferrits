@@ -413,6 +413,48 @@ impl<'a> Builder<'a> {
                 self.function_property_set(function, m.property.name.as_str(), RValue::Use(value.clone()), ty.clone(), repr);
                 return Ok((RValue::Use(value), ty, repr));
             }
+            // A data member of a witness is written through its table: the
+            // entry after the members is the setter, and a compound
+            // assignment reads through the getter first.
+            if let Some(Ty::Iface(idx)) = obj_ty.as_ref().map(Ty::inner) {
+                let prop = m.property.name.as_str();
+                let shape = self.a.shapes[*idx as usize].clone();
+                let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
+                    return err(self.file, m.span, format!("this object has no field `{prop}`"));
+                };
+                let field = shape.fields[index].clone();
+                if matches!(field.ty.inner(), Ty::Fn(_)) {
+                    return err(self.file, m.span, format!("`{prop}` is a method of this view and cannot be assigned"));
+                }
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let recv = self.materialise(orv, ot, or_);
+                let (rv, ty, repr) = if a.operator == AssignmentOperator::Assign {
+                    self.expr_as(&a.right, &field.ty, Repr::F64)?
+                } else {
+                    let rv = self.closure_call(
+                        Callee::Bound { witness: recv.clone(), slot: index as u32 },
+                        Vec::new(),
+                        0,
+                        field.ty.clone(),
+                        Repr::F64,
+                    );
+                    let old = self.materialise(rv, field.ty.clone(), Repr::F64);
+                    let value = self.compound_value(a, old, &field.ty, &field.ty)?;
+                    (RValue::Use(value), field.ty.clone(), Repr::F64)
+                };
+                let value = self.materialise(rv, ty.clone(), repr);
+                let (crv, _, _) = self.convert(RValue::Use(value.clone()), ty.clone(), repr, &field.ty, Repr::F64);
+                let v = self.materialise(crv, field.ty.clone(), Repr::F64);
+                let rv = self.closure_call(
+                    Callee::Bound { witness: recv, slot: (shape.fields.len() + index) as u32 },
+                    vec![v],
+                    1,
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(rv));
+                return Ok((RValue::Use(value), ty, repr));
+            }
             if let Some(Ty::Class(cname)) = obj_ty.map(|t| t.inner().clone()) {
                 let prop = m.property.name.as_str();
                 if let Some(st) =

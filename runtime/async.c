@@ -2917,14 +2917,16 @@ int32_t ts_gen_done(TsGen *g) { return g->done; }
 static size_t cancel_msg_off, cancel_size;
 static void *cancel_vtable;
 static const TsElemOps *cancel_ops;
+static int32_t cancel_kind;
 
 void ts_set_cancel_layout(int64_t off, int64_t size, void *vtable,
-                          const TsElemOps *ops) {
+                          const TsElemOps *ops, int64_t kind) {
   cur_loop()->cancel_armed = 1;
   cancel_msg_off = (size_t)off;
   cancel_size = (size_t)size;
   cancel_vtable = vtable;
   cancel_ops = ops;
+  cancel_kind = (int32_t)kind;
 }
 
 // The value a task cancelled with no reason of its own throws.
@@ -2935,6 +2937,7 @@ static void *cancellation_error(const TsElemOps **ops_out) {
   }
   TsString *msg = ts_str_new_lit("This operation was cancelled");
   void *err = ts_alloc((int64_t)cancel_size);
+  if (cancel_kind) ts_header(err)->kind = cancel_kind;
   if (cancel_vtable) memcpy(err, &cancel_vtable, sizeof cancel_vtable);
   memcpy((char *)err + cancel_msg_off, &msg, sizeof msg);
   *ops_out = cancel_ops;

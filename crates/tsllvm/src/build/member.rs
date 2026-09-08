@@ -215,7 +215,10 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: nullish, then: bail, else_: present });
         self.start(present);
         let Ty::Fn(f) = fty.inner().clone() else { unreachable!("just matched") };
-        let (args, count) = self.closure_args(call, &f)?;
+        let (mut args, count) = self.closure_args(call, &f)?;
+        if f.this_param.is_some() {
+            args.remove(0);
+        }
         let rv =
             self.closure_call_n(
                 Callee::Bound { witness: recv, slot },
@@ -746,6 +749,26 @@ impl<'a> Builder<'a> {
                 Place::Field { base: l, index: index as u32, owner: FieldOwner::Shape(*idx) };
             let f = shape.fields[index].clone();
             return Ok(self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr));
+        }
+        // A data member of a witness is read through its table: the entry
+        // loads the member off whatever layout the witness carries, which is
+        // what lets a method's `this` be any object it was copied into.
+        if let Ty::Iface(idx) = &base {
+            let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
+                return err(self.file, span, "unknown object layout");
+            };
+            let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
+                return err(self.file, span, format!("this object has no field `{prop}`"));
+            };
+            let f = shape.fields[index].clone();
+            let rv = self.closure_call(
+                Callee::Bound { witness: o, slot: index as u32 },
+                Vec::new(),
+                0,
+                f.ty.clone(),
+                Repr::F64,
+            );
+            return Ok(self.convert(rv, f.ty, Repr::F64, &ty, repr));
         }
         if let Ty::Class(name) = &base {
             let Some(info) = self.a.classes.get(name) else {

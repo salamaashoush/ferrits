@@ -82,9 +82,22 @@ impl<'a> Builder<'a> {
         }
         let node = o.node_id();
         let ty = self.node_ty(node);
+        // A literal of a layout that is a view is built at the layout and
+        // handed over as a witness of it, the way any value of that layout
+        // is from then on.
+        if let Ty::Iface(idx) = ty.inner().clone() {
+            let layout = Ty::Shape(idx);
+            let (rv, _, _) = self.object_lit_at(o, idx, layout.clone())?;
+            return Ok(self.convert(rv, layout, Repr::F64, &ty, Repr::F64));
+        }
         let Ty::Shape(idx) = ty.inner().clone() else {
             return err(self.file, o.span, "an object literal of this type is not supported yet in the MIR builder");
         };
+        self.object_lit_at(o, idx, ty)
+    }
+
+    /// The literal built at one layout, whatever type the node answers.
+    fn object_lit_at(&mut self, o: &'a ObjectExpression<'a>, idx: u32, ty: Ty) -> R<(RValue, Ty, Repr)> {
         let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
             return err(self.file, o.span, "unknown object layout");
         };

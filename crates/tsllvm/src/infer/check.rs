@@ -25,6 +25,8 @@ impl<'a> Infer<'a> {
             boxed: &self.boxed,
             assuming: &self.assuming,
             widened: &self.widened,
+            viewed: &self.viewed,
+            no_views: false,
         }
     }
 
@@ -824,6 +826,16 @@ impl<'a> Infer<'a> {
         self.type_relation().compatible(got, want)
     }
 
+    /// `compatible` without making a view: whether a value goes into the
+    /// slot as the pointer it is. What decides a record from a layout at a
+    /// `const` parameter is whether the entries *are* the record's type,
+    /// and a layout that would need a view over it to be is not.
+    pub fn compatible_strict(&self, got: &Ty, want: &Ty) -> bool {
+        let mut relation = self.type_relation();
+        relation.no_views = true;
+        relation.compatible(got, want)
+    }
+
     /// Whether `got as want` is a brand and nothing else: `TypeRelation::rebrand`.
     pub fn rebrand(&self, got: &Ty, want: &Ty) -> bool {
         self.type_relation().rebrand(got, want)
@@ -838,6 +850,50 @@ impl<'a> Infer<'a> {
     /// value that reached a narrow slot through one twin is released
     /// through the other: what a narrow slot may be releasing is every twin
     /// of every layout recorded against every twin of its own.
+    /// The views, closed over what flows into them by pointer: a viewed
+    /// layout's values are witnesses, so every narrower layout the prefix
+    /// rule let one of them into holds a witness too, and so does every
+    /// layout that is the same field list under another index.
+    pub(super) fn viewed_closed(&self, widened: &HashMap<u32, Vec<u32>>) -> HashSet<u32> {
+        let mut viewed: HashSet<u32> = self.viewed.borrow().clone();
+        if viewed.is_empty() {
+            return viewed;
+        }
+        let relation = self.type_relation();
+        let layouts: Vec<u32> =
+            (0..self.a.shapes.len() as u32).filter(|i| !self.a.shapes[*i as usize].iface).collect();
+        loop {
+            let mut grew = false;
+            for (narrow, wides) in widened {
+                if !viewed.contains(narrow) && wides.iter().any(|w| viewed.contains(w)) {
+                    viewed.insert(*narrow);
+                    grew = true;
+                }
+            }
+            let known: Vec<u32> = viewed.iter().copied().collect();
+            for i in &layouts {
+                if viewed.contains(i) {
+                    continue;
+                }
+                let sh = &self.a.shapes[*i as usize];
+                let twin = known.iter().any(|v| {
+                    let other = &self.a.shapes[*v as usize];
+                    other.fields.len() == sh.fields.len()
+                        && other.fields.iter().zip(&sh.fields).all(|(a, b)| a.name == b.name)
+                        && relation.interchangeable(*i, *v)
+                });
+                if twin {
+                    viewed.insert(*i);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        viewed
+    }
+
     pub(super) fn widened_closed(&self) -> HashMap<u32, Vec<u32>> {
         let pairs: Vec<(u32, u32)> = self.widened.borrow().iter().copied().collect();
         if pairs.is_empty() {
@@ -1736,6 +1792,7 @@ impl<'a> Infer<'a> {
                         f.r#async,
                         None,
                         false,
+                        None,
                     )
                 });
                 self.initializing.pop();

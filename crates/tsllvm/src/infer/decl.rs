@@ -2427,9 +2427,20 @@ impl<'a> Infer<'a> {
                         );
                         continue;
                     };
+                    // A member written as a method takes the object it is
+                    // called on as `this`, the way `tsc` reads it. The view
+                    // it reads that through is the type itself, which has
+                    // no index while its members are being read, so
+                    // `unknown` stands for it and a call decides from the
+                    // object it has: `with_receiver` in the builder.
                     // `setup?(ctx): void` is optional the same way
-                    // `setup?: (ctx) => void` is. Dropping the mark made every
-                    // literal that left one out miss a required property.
+                    // `setup?: (ctx) => void` is. Dropping the mark made
+                    // every literal that left one out miss a required
+                    // property.
+                    let mut sig = sig;
+                    if !sig.construct && sig.this_param.is_none() {
+                        sig.this_param = Some(Box::new(Ty::Unknown));
+                    }
                     let mut ty = Ty::Fn(Box::new(sig));
                     if m2.optional {
                         ty = ty.opt_with(Nullish::UNDEF);
@@ -4886,6 +4897,7 @@ impl<'a> Infer<'a> {
                 // What a template tag is handed. `raw` is not carried, so
                 // reaching for it is an error rather than a wrong answer.
                 "TemplateStringsArray" => return Ty::Array(Box::new(Ty::Str)),
+                "ErrorOptions" => return Ty::Shape(self.error_options_shape()),
                 "Promise" => return Ty::Promise(Box::new(arg(self, 0))),
                 // Nothing here is a thenable that is not a promise: a promise
                 // is the one value `await` takes and the one thing a `then`
@@ -5484,7 +5496,7 @@ impl<'a> Infer<'a> {
         self.alias_depth += 1;
         let answer = self.resolve_inner(t);
         self.alias_depth -= 1;
-        answer
+        self.a.viewed_ty(&answer)
     }
 
     fn resolve_inner(&mut self, t: &'a TSType<'a>) -> Ty {
@@ -6318,11 +6330,12 @@ impl<'a> Infer<'a> {
         // The layouts that contributed a name, so a join that is one of them
         // can answer that one rather than a copy of it under a fresh index.
         let mut contributors: Vec<u32> = Vec::new();
-        let callable = parts.iter().any(|part| matches!(part.inner(), Ty::Fn(_)));
         for (p, t) in parts.iter().zip(written) {
             let idx = match p.inner() {
-                Ty::Shape(idx) => *idx,
-                Ty::Iface(idx) if callable => *idx,
+                // A view is its layout's members for the join: what comes
+                // out is a layout of every member, and whether that is
+                // read as a view again is the next pass's to say.
+                Ty::Shape(idx) | Ty::Iface(idx) => *idx,
                 // An index signature says the keys are not known and a layout
                 // beside it says which of them are, and a type here is one or
                 // the other. The layout is what the join answers: a key only
@@ -6734,6 +6747,13 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// `ErrorOptions`, the second thing an `Error` is constructed from:
+    /// `{ cause?: unknown }`, which `lib.es2022.error.d.ts` declares and
+    /// which is the one layout the synthesised constructor reads.
+    pub(super) fn error_options_shape(&mut self) -> u32 {
+        self.intern_shape(vec![Field { name: "cause".into(), ty: Ty::Unknown, repr: Repr::F64 }])
+    }
+
     /// `Error` exists unless the program declares one, so `throw new
     /// Error("...")` and `e.message` work without a prelude file.
     pub(super) fn builtin_error(&mut self) {
@@ -6751,6 +6771,7 @@ impl<'a> Infer<'a> {
             s.insert("Error".into(), "Error".into());
         }
         self.a.class_order.push("Error".into());
+        let options = self.error_options_shape();
         self.a.classes.insert(
             "Error".into(),
             ClassInfo {
@@ -6770,16 +6791,20 @@ impl<'a> Infer<'a> {
                 // what a subclass assigns in its constructor. node reads it
                 // off the prototype; there is no prototype here, so it is a
                 // field the constructor fills.
+                // `cause` is what `new Error(m, { cause })` keeps, node's
+                // own since 16.9, and the null pointer where none was
+                // given, which is how an `unknown` is absent.
                 fields: vec![
                     Field { name: "message".into(), ty: Ty::Str, repr: Repr::F64 },
                     Field { name: "name".into(), ty: Ty::Str, repr: Repr::F64 },
+                    Field { name: "cause".into(), ty: Ty::Unknown, repr: Repr::F64 },
                 ],
                 methods: HashMap::default(),
-                ctor: Some(vec![Ty::Str]),
+                ctor: Some(vec![Ty::Str.opt(), Ty::Shape(options).opt()]),
                 has_ctor: true,
-                ctor_repr: vec![Repr::F64],
-                ctor_min: 1,
-                size: 16,
+                ctor_repr: vec![Repr::F64, Repr::F64],
+                ctor_min: 0,
+                size: 24,
             },
         );
         self.a.classes.get_mut("Error").expect("registered Error").methods.insert(
@@ -6937,6 +6962,7 @@ impl<'a> Infer<'a> {
         if !self.a.builtin_error {
             return;
         }
+        let options = self.error_options_shape();
         for name in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"]
         {
             if self.a.classes.contains_key(name) {
@@ -6968,14 +6994,14 @@ impl<'a> Infer<'a> {
                     setters: HashMap::default(),
                     statics: vec![],
                     static_methods: HashMap::default(),
-                    // `message` and `name` are inherited from `Error` and
-                    // prepended by the hierarchy pass.
+                    // `message`, `name` and `cause` are inherited from
+                    // `Error` and prepended by the hierarchy pass.
                     fields: vec![],
                     methods: HashMap::default(),
-                    ctor: Some(vec![Ty::Str]),
+                    ctor: Some(vec![Ty::Str.opt(), Ty::Shape(options).opt()]),
                     has_ctor: true,
-                    ctor_repr: vec![Repr::F64],
-                    ctor_min: 1,
+                    ctor_repr: vec![Repr::F64, Repr::F64],
+                    ctor_min: 0,
                     size: 8,
                 },
             );

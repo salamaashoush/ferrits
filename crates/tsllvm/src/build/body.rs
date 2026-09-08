@@ -15,6 +15,7 @@ impl<'a> Builder<'a> {
         // finds it by value.
         if self.a.builtin_error {
             self.intern("Error");
+            self.intern("");
             for sub in self.a.synth_errors.clone() {
                 self.intern(&sub);
             }

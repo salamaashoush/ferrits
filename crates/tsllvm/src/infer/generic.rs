@@ -876,7 +876,7 @@ impl<'a> Infer<'a> {
             if let (Some(x), Expression::ObjectExpression(_)) = (entry.get(&n), arg) {
                 let want = x.clone();
                 let own = self.tc_expr(arg, None);
-                let t = if self.compatible(&own, &want) { self.tc_expr(arg, Some(&want)) } else { own };
+                let t = if self.compatible_strict(&own, &want) { self.tc_expr(arg, Some(&want)) } else { own };
                 out.insert(n, t);
                 return;
             }

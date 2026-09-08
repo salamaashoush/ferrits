@@ -80,7 +80,7 @@ pub(super) static MEMBERS: &[Rt] = &[
         f(Flag::NOUNWIND, Flag::LOOP),
     ),
     rt("ts_signal_check", "void", &["ptr"], Flag::LOOP),
-    rt("ts_set_cancel_layout", "void", &["i64", "i64", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_set_cancel_layout", "void", &["i64", "i64", "ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     // Structured concurrency. `collect` and `join` raise the first child
     // failure; `drop` cancels and waits, and the releases it runs are the
     // compiler's own code, which cannot raise.

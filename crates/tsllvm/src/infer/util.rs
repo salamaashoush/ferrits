@@ -267,6 +267,7 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn set_ty(&mut self, node: NodeId, t: Ty) -> Ty {
+        let t = self.a.viewed_ty(&t);
         if self.scope == 0 {
             self.a.ty.insert(node, t.clone());
         } else {

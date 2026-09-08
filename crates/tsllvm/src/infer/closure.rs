@@ -422,6 +422,10 @@ impl<'a> Infer<'a> {
         // `is_arrow`: an arrow takes `arguments` from where it is written
         // rather than from how it is called, so it binds none of its own.
         is_arrow: bool,
+        // The receiver the body takes, for a method in an object literal or
+        // a `function(this: T)`: what `this` is inside, passed by every call
+        // rather than captured from the frame around.
+        this_param: Option<Ty>,
     ) -> Ty {
         // Contextual typing: `xs.map(x => x * 2)` gets `x: number` from the
         // signature of `map`, so the annotation is optional in the common case.
@@ -565,6 +569,10 @@ impl<'a> Infer<'a> {
             }
         }
         self.bind_params(params, &binds);
+        // Before the return is read off the body, which reads `this` too.
+        if let Some(t) = &this_param {
+            self.this_sym.push(t.clone());
+        }
 
         let declared_ret = match ret_ann {
             // `: any` on a closure inside a generic function's instance is
@@ -668,6 +676,7 @@ impl<'a> Infer<'a> {
                 // Both set below, once the body is known to name it.
                 reads_arguments: false,
                 captures_arguments: false,
+                this_param: this_param.clone(),
             },
         );
 
@@ -708,6 +717,9 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        if this_param.is_some() {
+            self.this_sym.pop();
+        }
         let name = self.lam(node).unwrap().ll_name.clone();
         if let Some(class) = self.callable_return_body(&body) {
             self.a.callable_returns.insert(name, class);
@@ -721,8 +733,10 @@ impl<'a> Infer<'a> {
         self.narrowed = outer;
 
         // `this` inside an arrow is the enclosing method's receiver, which is
-        // a value the lifted body cannot otherwise reach.
-        let takes_this = self.this_sym.last().cloned().filter(|_| reads_this(&body));
+        // a value the lifted body cannot otherwise reach. A body with a
+        // receiver of its own takes it from the call instead.
+        let takes_this =
+            self.this_sym.last().cloned().filter(|_| this_param.is_none() && reads_this(&body));
         let caps = self.free_vars(params, &body);
         // A captured variable that is also assigned must be shared, not copied,
         // so it moves into a heap cell that both frames point at.
@@ -749,7 +763,9 @@ impl<'a> Infer<'a> {
         // refused for taking too few.
         let min = crate::infer::decl::type_min_args(params, ptys.len());
         let rest = params.rest.is_some();
-        Ty::Fn(Box::new(crate::ty::FnTy::with_rest(ptys, outer_ret, min, rest)))
+        let mut fty = crate::ty::FnTy::with_rest(ptys, outer_ret, min, rest);
+        fty.this_param = this_param.map(Box::new);
+        Ty::Fn(Box::new(fty))
     }
 }
 

@@ -1227,6 +1227,18 @@ pub struct FnTy {
     /// hand-spelled `(...args: unknown[]) => unknown`, which this compiler
     /// must too.
     pub any: bool,
+    /// The receiver the entry takes, ahead of its parameters: a method
+    /// written in an object literal, a `function(this: T)`, or a method
+    /// member of a type, whose `this` is the object it is called on rather
+    /// than the frame it was written in. `None` is an ordinary closure.
+    ///
+    /// Whether there is one is inside the comparisons below, because it is
+    /// part of the ABI: a call through one passes the receiver first, and a
+    /// body compiled to take one reads its first parameter as `this`. What
+    /// it is, is not: it is the view the body reads `this` through, which
+    /// names the same members whichever layout the object is, and a type
+    /// naming itself in a member would have no key otherwise.
+    pub this_param: Option<Box<Ty>>,
 }
 
 impl FnTy {
@@ -1296,14 +1308,14 @@ impl FnTy {
     /// Every parameter required, which is what a type says where nothing has
     /// told it which ones were written with a `?`.
     pub fn new(params: Vec<Ty>, ret: Ty) -> FnTy {
-        FnTy { properties: None, min_args: params.len(), params, ret, construct: false, abstract_construct: false, rest: false, overloads: None, any: false }
+        FnTy { properties: None, min_args: params.len(), params, ret, construct: false, abstract_construct: false, rest: false, overloads: None, any: false, this_param: None }
     }
 
     /// For a parameter list read off the source, which is the only place that
     /// knows either of these: how few arguments a call may pass, and whether
     /// the last parameter collects the rest of them.
     pub fn with_rest(params: Vec<Ty>, ret: Ty, min_args: usize, rest: bool) -> FnTy {
-        FnTy { properties: None, params, ret, construct: false, abstract_construct: false, min_args, rest, overloads: None, any: false }
+        FnTy { properties: None, params, ret, construct: false, abstract_construct: false, min_args, rest, overloads: None, any: false, this_param: None }
     }
 
     /// `Function`: everything in, packed into one array, and a tagged word
@@ -1319,13 +1331,14 @@ impl FnTy {
             rest: true,
             overloads: None,
             any: true,
+            this_param: None,
         }
     }
 }
 
 impl PartialEq for FnTy {
     fn eq(&self, o: &FnTy) -> bool {
-        self.properties == o.properties && self.params == o.params && self.ret == o.ret && self.rest == o.rest && self.construct == o.construct && self.abstract_construct == o.abstract_construct
+        self.properties == o.properties && self.params == o.params && self.ret == o.ret && self.rest == o.rest && self.construct == o.construct && self.abstract_construct == o.abstract_construct && self.this_param.is_some() == o.this_param.is_some()
     }
 }
 
@@ -1339,6 +1352,7 @@ impl std::hash::Hash for FnTy {
         self.rest.hash(h);
         self.construct.hash(h);
         self.abstract_construct.hash(h);
+        self.this_param.is_some().hash(h);
     }
 }
 
@@ -2160,6 +2174,12 @@ impl std::fmt::Display for Ty {
                 if ft.abstract_construct { f.write_str("abstract ")?; }
                 if ft.construct { f.write_str("new ")?; }
                 f.write_str("(")?;
+                if let Some(t) = &ft.this_param {
+                    write!(f, "this: {t}")?;
+                    if !ft.params.is_empty() {
+                        f.write_str(", ")?;
+                    }
+                }
                 let last = ft.params.len().saturating_sub(1);
                 for (i, p) in ft.params.iter().enumerate() {
                     if i > 0 {
@@ -2178,6 +2198,23 @@ impl std::fmt::Display for Ty {
             }
         }
     }
+}
+
+/// Two function types that differ only in whether the entry takes a
+/// receiver, answered as the one that does.
+///
+/// A method written as a member and the same member written as a property
+/// are one type to `tsc`, and a slot holding either adapts the other in.
+pub fn same_but_receiver(a: &Ty, b: &Ty) -> Option<Ty> {
+    let (Ty::Fn(x), Ty::Fn(y)) = (a.inner(), b.inner()) else { return None };
+    if a.is_opt() != b.is_opt() || x.this_param.is_some() == y.this_param.is_some() {
+        return None;
+    }
+    let mut z = (**x).clone();
+    z.this_param = None;
+    let mut w = (**y).clone();
+    w.this_param = None;
+    (z == w).then(|| if x.this_param.is_some() { a.clone() } else { b.clone() })
 }
 
 /// Whether two types are the same word to a closure's ABI.
@@ -2235,7 +2272,10 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy) -> bool {
     // Rest containers must agree in layout and element representation, not
     // merely in being pointers. A tuple and an array have different headers.
     let rest_layout = !a.rest || !b.rest || a.params.last() == b.params.last();
-    a.rest == b.rest
+    // A receiver is a parameter ahead of the rest, so an entry taking one
+    // and an entry taking none are two ABIs however the parameters agree.
+    a.this_param.is_some() == b.this_param.is_some()
+        && a.rest == b.rest
         && rest_layout
         && widths
         && a.params.iter().zip(&b.params).all(|(x, y)| abi_same(x, y))

@@ -1740,7 +1740,36 @@ impl<'a> Builder<'a> {
         let packed = self.lower_arguments(&c.arguments, c.span, &f.params, &reprs, f.rest)?;
         let mut args = packed.values;
         self.pad_closure_args(&mut args, &f.params);
+        // An entry taking a receiver takes it first. A call that has none,
+        // through a local or a value, hands over `undefined`, which is what
+        // JavaScript gives a method called off its object; a call through
+        // a member replaces it with the object.
+        if f.this_param.is_some() {
+            args.insert(0, Operand::Const(Const::Undef));
+        }
         Ok((args, packed.count))
+    }
+
+    /// The receiver a method entry is called with, in the slot
+    /// `closure_args` reserved for it, converted to the type the entry
+    /// declared it as.
+    pub(in crate::build) fn with_receiver(
+        &mut self,
+        args: &mut [Operand],
+        f: &crate::ty::FnTy,
+        recv: Operand,
+        recv_ty: &Ty,
+    ) {
+        let Some(want) = &f.this_param else { return };
+        // A member declared as a method on a type reads `this` through
+        // that type's own view, which is the object it is called on here.
+        let want: Ty = match (want.as_ref(), recv_ty.inner()) {
+            (Ty::Unknown, Ty::Shape(i) | Ty::Iface(i)) => Ty::Iface(*i),
+            (Ty::Unknown, other) => other.clone(),
+            (w, _) => w.clone(),
+        };
+        let (rv, _, _) = self.convert(RValue::Use(recv), recv_ty.clone(), Repr::F64, &want, Repr::F64);
+        args[0] = self.materialise(rv, want, Repr::F64);
     }
 
     pub(in crate::build) fn pad_argument_slots(&mut self, args: &mut Vec<Operand>, params: &[Ty], reprs: &[Repr]) {
@@ -3223,7 +3252,12 @@ impl<'a> Builder<'a> {
                 let Ty::Fn(sig) = f.ty.inner().clone() else {
                     return err(self.file, m_span, format!("`{base}.{prop}` is not a method"));
                 };
-                let (args, count) = self.closure_args(c, &sig)?;
+                let (mut args, count) = self.closure_args(c, &sig)?;
+                // The witness's entry is bound to its value already, so the
+                // receiver slot a method entry would take is not passed.
+                if sig.this_param.is_some() {
+                    args.remove(0);
+                }
                 let func = Callee::Bound { witness: recv, slot };
                 let rv = self.closure_call_n(func, args, count, ty.clone(), repr);
                 return Ok((rv, ty, repr));
@@ -3292,7 +3326,10 @@ impl<'a> Builder<'a> {
                     Some(f) if callable(&f.ty) => match &held {
                         None => held = Some(f.ty.inner().clone()),
                         Some(t) if *t == *f.ty.inner() => {}
-                        Some(_) => return Ok(None),
+                        Some(t) => match crate::ty::same_but_receiver(t, f.ty.inner()) {
+                            Some(c) => held = Some(c),
+                            None => return Ok(None),
+                        },
                     },
                     _ => return Ok(None),
                 }
@@ -3302,7 +3339,8 @@ impl<'a> Builder<'a> {
             let value =
                 self.union_field(recv, *u, prop, &fty, Repr::F64, c.span)?;
             let held = self.into_temp(value, fty, Repr::F64);
-            let (args, count) = self.closure_args(c, &sig)?;
+            let (mut args, count) = self.closure_args(c, &sig)?;
+            self.with_receiver(&mut args, &sig, recv.clone(), &base);
             let rv =
                 self.closure_call_n(Callee::Closure(held), args, count, sig.ret.clone(), Repr::F64);
             let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone())?;
@@ -3322,7 +3360,8 @@ impl<'a> Builder<'a> {
         // all. Zipping them against the parameters instead passed the first
         // of a rest where the packed array was wanted, so `p.f("x", "y")` on
         // a `(...args: string[]) => number` answered 1.
-        let (args, count) = self.closure_args(c, &sig)?;
+        let (mut args, count) = self.closure_args(c, &sig)?;
+        self.with_receiver(&mut args, &sig, recv.clone(), &base);
         let rv = self.closure_call_n(Callee::Closure(held), args, count, sig.ret.clone(), Repr::F64);
         let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone())?;
         // The caller asked for a type of its own, which for a field call is

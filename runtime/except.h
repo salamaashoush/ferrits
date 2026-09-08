@@ -14,6 +14,7 @@ extern void *tsi_error_vtable;
 extern const TsElemOps *tsi_error_ops;
 
 void tsi_print_error(const char *what, void *exc);
+void *tsi_error_alloc(void);
 [[noreturn]] void ts_throw(void *exc, const TsElemOps *ops);
 
 // Throws the program's own `Error` carrying this message, which is how the

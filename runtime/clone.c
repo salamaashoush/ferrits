@@ -529,8 +529,7 @@ void *ts_clone_error(void *p, void *memo) {
     if (tsi_error_ops) tsi_error_ops->dup(hit);
     return hit;
   }
-  void *d = ts_alloc((int64_t)tsi_error_size);
-  if (tsi_error_vtable) memcpy(d, &tsi_error_vtable, sizeof tsi_error_vtable);
+  void *d = tsi_error_alloc();
   TsString *msg;
   memcpy(&msg, (const char *)p + tsi_error_msg_off, sizeof msg);
   msg = ts_clone_str(msg, memo);
