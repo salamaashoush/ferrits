@@ -2713,11 +2713,25 @@ impl<'a> Infer<'a> {
 
     /// `T[K]`, where `K` may name one key or a set of them.
     fn indexed_access(&mut self, span: Span, obj: &Ty, key: &Ty) -> Ty {
+        // A refusal absorbs: what was wrong with the object was said where
+        // it was, or is deferred with the signature around it.
+        if obj.refused() {
+            return Ty::Error;
+        }
         let one = |me: &mut Self, name: &str| -> Ty {
             match obj.inner() {
-                Ty::Class(_) => match me.class_projection_member(obj, name) {
+                Ty::Class(class) => match me.class_projection_member(obj, name) {
                     Some(member) => member.type_and_repr().0,
                     None if !me.type_params.is_empty() => Ty::Undef,
+                    // A class whose base is an expression the pass after the
+                    // walk resolves has not got the base's members yet:
+                    // `Transaction["Service"]` in a signature read while the
+                    // file is walked. The signature is read again once it
+                    // has, which `sig_deferred` asks for.
+                    None if me.pending_bases.iter().any(|k| k == class) => {
+                        me.sig_deferred = true;
+                        Ty::Error
+                    }
                     None => {
                         me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));
                         Ty::Never
@@ -4025,16 +4039,36 @@ impl<'a> Infer<'a> {
     /// while TypeScript permits a literal indexed type to name one.
     fn class_projection_member(&self, t: &Ty, name: &str) -> Option<ProjectionMember<'_>> {
         let Ty::Class(class) = t.inner() else { return None };
+        self.class_member_up(class, name, 0)
+    }
+
+    /// One class's member by name, and its bases' where the class has not
+    /// been merged with them yet: a local class reads `Boom["reason"]` in a
+    /// method signature before its body is defined and its base flattened.
+    /// The extras a base signature declared for it are searched too.
+    fn class_member_up(&self, class: &str, name: &str, depth: u32) -> Option<ProjectionMember<'_>> {
         let info = self.a.classes.get(class)?;
         if let Some((_, field)) = info.field(name) {
-            Some(ProjectionMember::Field(field))
-        } else if let Some(sig) = info.methods.get(name) {
-            Some(ProjectionMember::Method(sig))
-        } else if let Some(sig) = info.getters.get(name) {
-            Some(ProjectionMember::Getter(sig))
-        } else {
-            info.setters.get(name).map(ProjectionMember::Setter)
+            return Some(ProjectionMember::Field(field));
         }
+        if let Some(sig) = info.methods.get(name) {
+            return Some(ProjectionMember::Method(sig));
+        }
+        if let Some(sig) = info.getters.get(name) {
+            return Some(ProjectionMember::Getter(sig));
+        }
+        if let Some(sig) = info.setters.get(name) {
+            return Some(ProjectionMember::Setter(sig));
+        }
+        if let Some(field) = self.base_extras.get(class).and_then(|fs| fs.iter().find(|f| f.name == name)) {
+            return Some(ProjectionMember::Field(field));
+        }
+        if depth < 32 && !self.flattened.contains(class)
+            && let Some(base) = &info.base
+        {
+            return self.class_member_up(base, name, depth + 1);
+        }
+        None
     }
 
     /// Named properties selected by utility types and enumerated by `keyof`.
@@ -5537,6 +5571,21 @@ impl<'a> Infer<'a> {
                 );
                 sig.construct = true;
                 sig.abstract_construct = c.r#abstract;
+                // `new <A>(args: A) => T & Readonly<A>`, which is what a
+                // tagged-error factory answers and what `class X extends
+                // factory("tag")<{ ... }>` supplies the `A` of on the
+                // heritage clause: filed the way a generic function type is,
+                // so `constructed_base` can read the signature under it.
+                if let Some(member) = self.generic_member(
+                    c.type_parameters.as_deref(),
+                    &c.params,
+                    Some(&c.return_type.type_annotation),
+                ) && let Some(widest) = self.widest_signature(vec![sig.clone()])
+                    && let Some(set) = widest.overloads
+                {
+                    sig.overloads = Some(set);
+                    self.generic_sets.insert(set, vec![Some(member)]);
+                }
                 Ty::Fn(Box::new(sig))
             }
             TSType::TSFunctionType(f) => {
@@ -7076,7 +7125,7 @@ impl<'a> Infer<'a> {
             && self.class_value(&h.expression).is_none()
             && self.generic_class_value(&h.expression).is_none()
         {
-            self.constructed_base(&h.expression, name).0
+            self.constructed_base(&h.expression, h.type_arguments.as_deref(), name).0
         } else { None };
         let base = match runtime_base.or_else(|| self.class_value(&h.expression)) {
             Some(k) => k,
@@ -7130,12 +7179,68 @@ impl<'a> Infer<'a> {
     /// one, and they are the two halves this compiler writes by hand and can
     /// let disagree. They did: only one of them recorded the base signature
     /// against the right name.
-    fn constructed_base(&mut self, expression: &'a Expression<'a>, key: &str) -> (Option<String>, bool) {
+    fn constructed_base(
+        &mut self,
+        expression: &'a Expression<'a>,
+        type_arguments: Option<&'a TSTypeParameterInstantiation<'a>>,
+        key: &str,
+    ) -> (Option<String>, bool) {
         let actual = self.resolve_constructor_class(expression);
         let ty = self.tc_expr(expression, None);
         if matches!(ty, Ty::Error) {
             return (None, true);
         }
+        // `extends factory("tag")<{ reason: R }>` writes the construct
+        // signature's own arguments on the clause. Read under them, the
+        // signature answers the instance the class actually is rather than
+        // the one at the bounds.
+        let ty = match (&ty, type_arguments) {
+            (Ty::Fn(sig), Some(written)) if sig.construct => {
+                let members = sig.overloads.and_then(|set| self.generic_sets.get(&set).cloned());
+                match members.and_then(|ms| ms.into_iter().flatten().next()) {
+                    Some(member) => {
+                        let written: Vec<&'a TSType<'a>> = written.params.iter().collect();
+                        let depth = self.type_params.len();
+                        self.type_params.extend(member.env.iter().cloned());
+                        let bound = self.read_type_args(
+                            expression.span(),
+                            key,
+                            &member.params,
+                            member.file,
+                            &written,
+                            member.decl,
+                            &[],
+                            None,
+                        );
+                        let instantiated = bound.map(|args| {
+                            let save = self.file;
+                            self.file = member.file;
+                            self.type_params.push(args);
+                            let params = self.param_types(member.formal);
+                            let ret = match member.decl.ret {
+                                Some(t) => self.resolve(t),
+                                None => Ty::Void,
+                            };
+                            self.type_params.pop();
+                            self.file = save;
+                            let mut inst = crate::ty::FnTy::with_rest(
+                                params,
+                                ret,
+                                required_args(member.formal),
+                                member.formal.rest.is_some(),
+                            );
+                            inst.construct = true;
+                            inst.properties = sig.properties;
+                            Ty::Fn(Box::new(inst))
+                        });
+                        self.type_params.truncate(depth);
+                        instantiated.unwrap_or(ty)
+                    }
+                    None => ty,
+                }
+            }
+            _ => ty,
+        };
         // A branded layout is a base too. `Context.Service<Self, S>()(id)`
         // answers `ServiceClass & { make }`, whose `new (_: never)` can never
         // be called and still says what a class extending it is made of. The
@@ -7167,7 +7272,7 @@ impl<'a> Infer<'a> {
         let ret = sig.ret.inner().clone();
         let found = actual
             .or_else(|| self.constructor_class(expression))
-            .or_else(|| match ret {
+            .or_else(|| match ret.clone() {
                 Ty::Class(class) => Some(class),
                 // The signature answers a layout with no class carrying it,
                 // which is what a factory typed against an interface gives
@@ -7179,7 +7284,47 @@ impl<'a> Infer<'a> {
                 Ty::Shape(idx) | Ty::Iface(idx) => Some(self.class_for_shape(idx, properties)),
                 _ => None,
             });
+        // What the signature declares beyond what the class the factory
+        // returns carries is the derived class's own: `factory("tag")<{
+        // reason: R }>` answers a class the factory built without `reason`,
+        // which its constructor assigns onto the instance, and the class
+        // extending it is declared to have it. Appended to the derived
+        // class's own fields, so its layout is the base's and then these.
+        //
+        // Kept beside the class rather than written into it: a local class
+        // resolves its base before its body is defined, and defining the
+        // body writes the field list whole. `apply_base_extras` is where
+        // both paths take them.
+        //
+        // Data the base has under no name at all: a method the signature
+        // declares is one the class has as a method, `read()` on a
+        // `Readable` the factory's class implements, and a field beside it
+        // would be a second slot for the name.
+        if let (Some(base), Ty::Shape(idx)) = (&found, &ret) {
+            let declared = self.a.shapes[*idx as usize].fields.clone();
+            let extras: Vec<Field> = declared
+                .into_iter()
+                .filter(|f| !matches!(f.ty.inner(), Ty::Fn(_)))
+                .filter(|f| self.class_member_up(base, &f.name, 0).is_none())
+                .collect();
+            if !extras.is_empty() {
+                self.base_extras.insert(key.to_string(), extras);
+            }
+        }
         (found, false)
+    }
+
+    /// The fields a class's base signature declared beyond the class it
+    /// answers, made the class's own: `constructed_base` says why.
+    fn apply_base_extras(&mut self, key: &str) {
+        let Some(extras) = self.base_extras.remove(key) else { return };
+        if let Some(c) = self.a.classes.get_mut(key) {
+            for f in extras {
+                if !c.fields.iter().any(|d| d.name == f.name) {
+                    c.fields.push(f);
+                }
+            }
+        }
     }
 
     /// The annotation a `const` was declared with, resolved where it was
@@ -7264,6 +7409,32 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The signatures `collect_fns` read while a class they name had its
+    /// base still to resolve, read again now that every base is.
+    pub(super) fn resolve_deferred_sigs(&mut self) {
+        let saved_file = self.file;
+        for (which, file, f) in std::mem::take(&mut self.deferred_sigs) {
+            self.file = file;
+            let params = self.param_types(&f.params);
+            let declared = match &f.return_type {
+                Some(a) => self.resolve(&a.type_annotation),
+                None => Ty::Void,
+            };
+            let ret = if f.generator { Ty::Void } else { unwrap_async(declared, f.r#async) };
+            let sig = match which {
+                DeferredSig::Fn(name) => self.a.fns.get_mut(&name),
+                DeferredSig::Method(class, name) => {
+                    self.a.classes.get_mut(&class).and_then(|c| c.methods.get_mut(&name))
+                }
+            };
+            if let Some(sig) = sig {
+                sig.params = params;
+                sig.ret = ret;
+            }
+        }
+        self.file = saved_file;
+    }
+
     pub(super) fn resolve_base_expressions(&mut self) {
         let saved_file = self.file;
         let saved_scope = self.scope;
@@ -7272,7 +7443,8 @@ impl<'a> Infer<'a> {
             self.file = file;
             self.scope = scope;
             let heritage = class.heritage.as_ref().unwrap();
-            let (base, refused) = self.constructed_base(&heritage.expression, &key);
+            let (base, refused) =
+                self.constructed_base(&heritage.expression, heritage.type_arguments.as_deref(), &key);
             if refused {
                 continue;
             }
@@ -7293,6 +7465,7 @@ impl<'a> Infer<'a> {
                 continue;
             };
             self.set_base(&key, &base);
+            self.apply_base_extras(&key);
             self.register_class_closure(&key, Vec::new(), None, true);
         }
         // A directly named subclass still inherits the evaluated constructor
@@ -7507,6 +7680,7 @@ impl<'a> Infer<'a> {
                             );
                             continue;
                         }
+                        let deferred = std::mem::take(&mut self.sig_deferred);
                         let (params, ret) = match self.declared_member(declared, m) {
                             Some((p, r)) => (p, r.unwrap_or(Ty::Void)),
                             None => {
@@ -7524,6 +7698,9 @@ impl<'a> Infer<'a> {
                         // `fns` like any other function's, which is what makes
                         // the representation fixpoint reach it.
                         let key = format!("{name}.static.{mname}");
+                        if std::mem::replace(&mut self.sig_deferred, deferred) {
+                            self.deferred_sigs.push((DeferredSig::Fn(key.clone()), self.file, f));
+                        }
                         static_methods.insert(mname.clone(), key.clone());
                         let yields = self.yields_of(&ret, f.generator, f.r#async, m.span);
                         let ret = if f.generator { Ty::Void } else { unwrap_async(ret, f.r#async) };
@@ -7569,6 +7746,7 @@ impl<'a> Infer<'a> {
                             }
                             continue;
                         }
+                        let deferred = std::mem::take(&mut self.sig_deferred);
                         let (params, ret_ann) = match self.declared_member(declared, m) {
                             Some(pair) => pair,
                             None => {
@@ -7580,6 +7758,12 @@ impl<'a> Infer<'a> {
                                 (p, r)
                             }
                         };
+                        if std::mem::replace(&mut self.sig_deferred, deferred)
+                            && m.kind == MethodDefinitionKind::Method
+                            && let Some(mname) = self.key_name(&m.key)
+                        {
+                            self.deferred_sigs.push((DeferredSig::Method(name.clone(), mname), self.file, f));
+                        }
                         match m.kind {
                             MethodDefinitionKind::Constructor => {
                                 if f.params.rest.is_some() {
@@ -7823,6 +8007,8 @@ impl<'a> Infer<'a> {
             c.abstract_members = abstract_members;
             c.is_abstract = class.r#abstract;
             c.fields = fields;
+            self.apply_base_extras(&name);
+            let c = self.a.classes.get_mut(&name).unwrap();
             c.methods = methods;
             c.getters = getters;
             c.setters = setters;
@@ -8756,6 +8942,7 @@ impl<'a> Infer<'a> {
                 // diagnostic the parameter has today.
                 None => {
                     let mut missing = Vec::new();
+                    let deferred = std::mem::take(&mut self.sig_deferred);
                     let p = self.param_types_where(&f.params, &mut missing);
                     if !missing.is_empty() {
                         self.defer_params(name.clone(), missing);
@@ -8764,6 +8951,9 @@ impl<'a> Infer<'a> {
                         Some(a) => self.resolve(&a.type_annotation),
                         None => Ty::Void,
                     };
+                    if std::mem::replace(&mut self.sig_deferred, deferred) {
+                        self.deferred_sigs.push((DeferredSig::Fn(name.clone()), self.file, f));
+                    }
                     (p, r)
                 }
             };

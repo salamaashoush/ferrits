@@ -1552,6 +1552,13 @@ impl<'a> GenericSyntax<'a> {
     }
 }
 
+/// A signature read again after every class has its base: a function or a
+/// static, under its key in `Analysis::fns`, or a method under its class.
+pub enum DeferredSig {
+    Fn(String),
+    Method(String, String),
+}
+
 /// Which half of `declare_consts` to run: `Infer::declare_consts` says why
 /// there are two.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2319,6 +2326,14 @@ pub struct Infer<'a> {
     flattened: HashSet<String>,
     class_sources: HashMap<String, (FileId, u32, &'a Class<'a>)>,
     pending_bases: Vec<String>,
+    /// Whether a type read since this was cleared named a member of a class
+    /// whose expression base is still pending, so the signature around it
+    /// is read again after `resolve_base_expressions`: `deferred_sigs`.
+    /// What a class's base signature declared beyond the class it answers,
+    /// by the class's key, until `apply_base_extras` makes them its own.
+    base_extras: HashMap<String, Vec<Field>>,
+    sig_deferred: bool,
+    deferred_sigs: Vec<(DeferredSig, FileId, &'a Function<'a>)>,
     const_initializers: HashMap<SymbolId, ConstInitializer<'a>>,
     /// On-demand value resolution starts after module declarations are bound.
     initializers_ready: bool,
@@ -2728,6 +2743,9 @@ fn analyze_once<'a>(
         flattened: HashSet::default(),
         class_sources: HashMap::default(),
         pending_bases: Vec::new(),
+        base_extras: HashMap::default(),
+        sig_deferred: false,
+        deferred_sigs: Vec::new(),
         const_initializers: HashMap::default(),
         initializers_ready: false,
         resolving_constructors: HashSet::default(),
@@ -2995,6 +3013,7 @@ fn analyze_once<'a>(
         inf.resolve_base_expressions();
     }
     inf.resolve_hierarchy();
+    inf.resolve_deferred_sigs();
     // A parameter with no annotation is settled from the calls that reach it,
     // before anything reads a parameter type: the layouts, the representation
     // fixpoint and the escape analysis all consume these, and a type arriving
