@@ -793,6 +793,11 @@ it. Site counts over that set, as the work went:
 | a module's own `Error` shadowing the builtin, and what that reaches | 71 |
 | `Iterable<A>` and an index signature as bases | 67 |
 | a generic signature on a value bound at each call, and a curried factory compiled for its inner call | 60 |
+| a const typed once its file's interfaces are filled | 49 |
+| an arrow through an identity, a generic arrow under a generic annotation | 44 |
+| `&` over a union in a union, a const's class, `typeof ns.x` | 43 |
+| a class base written as an expression, read where a signature needs it | 39 |
+| `Pick` and `Omit` over `string` and `never` | 37 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -1117,10 +1122,38 @@ yet filled marks the instantiation provisional the way an unfilled base
 does; an annotation read ahead of the walk instantiated `W<Plain>` with
 `S["ast"]` read as `undefined` and kept it, `t_generic_indexed_ahead.ts`.
 
-What is left of the sixteen is `TaggedError` called with a `const` rather than
-a literal, `ReasonFields`, and with a `Union` schema: the inner binding still
-fails the `Struct.Fields` bound for those, and the bound is where to look
-next.
+Three more spellings of the same declaration followed. Effect writes every
+lambda `Struct_.lambda<optionalLambda>((self) => ...)`, where `lambda` is
+`<L>(f): L => f as any`. A callee whose whole body is its one parameter is an
+identity, and a call to one is its argument in the checker and the builder,
+`Analysis::identity_calls`. The arrow it hands over is then the const's body
+under the annotation's one generic call signature, on a type literal or an
+interface. A generic arrow under such an annotation, `Schema.Error`'s
+spelling, takes the annotation's signature where the two name their
+parameters alike. A call through a `const` standing for a generic function
+is not an identity call, the binding's initialisation being what such a call
+is checked against.
+
+The ordering behind it cost more than the binding did. Every const in the
+program was typed before any layout was built, for the string a computed key
+reads across files, and that typed every annotation too: `Str["ast"]` was read
+while `Str` had no fields, the instantiation kept its `undefined`, and
+`UndefinedOr<Str>["ast"]["types"]` stayed that way for the whole program.
+`declare_consts` is two stages now, the names early and the types after the
+file's `define_types`, and the reading went from over a minute to seven
+seconds with it. What propagating provisionality through the reads would have
+cost was measured instead: every enclosing instantiation rebuilt, and the
+same reading did not finish in four minutes.
+
+A class whose base is an expression is read in two more places. A signature
+naming its member while the file is walked, `Transaction["Service"]`, is
+deferred and read again once every base is resolved. And `extends
+factory("tag")<{ reason }>` writes the construct signature's own arguments on
+the heritage clause. A generic construct signature is filed like a generic
+function type and `constructed_base` reads it under those arguments. What it
+declares beyond the class the factory returns is the derived class's own
+field, data only, since a method it declares is one the factory's class has.
+
 
 **An index signature beside named properties**, 1 site left. `Headers` is
 `readonly [TypeId]: TypeId` and `readonly [key: string]: string` in one type,
