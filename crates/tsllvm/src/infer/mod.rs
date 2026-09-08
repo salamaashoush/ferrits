@@ -1453,6 +1453,11 @@ pub struct TypeParam<'a> {
 pub enum GenericSyntax<'a> {
     Fn(&'a Function<'a>),
     Arrow(&'a ArrowFunctionExpression<'a>),
+    /// A signature written as a type, over a body written elsewhere: the
+    /// annotation of `const f: <T>(x: T) => T = (x) => x`, or the one call
+    /// signature of `const f: { <T>(x: T): T } = ...`. Never a body.
+    FnType(&'a TSFunctionType<'a>),
+    Sig(&'a TSCallSignatureDeclaration<'a>),
 }
 
 impl<'a> GenericSyntax<'a> {
@@ -1460,6 +1465,8 @@ impl<'a> GenericSyntax<'a> {
         match self {
             Self::Fn(f) => &f.params,
             Self::Arrow(a) => &a.params,
+            Self::FnType(f) => &f.params,
+            Self::Sig(c) => &c.params,
         }
     }
 
@@ -1467,6 +1474,8 @@ impl<'a> GenericSyntax<'a> {
         match self {
             Self::Fn(f) => f.return_type.as_deref(),
             Self::Arrow(a) => a.return_type.as_deref(),
+            Self::FnType(f) => Some(&f.return_type),
+            Self::Sig(c) => c.return_type.as_deref(),
         }
     }
 
@@ -1474,6 +1483,8 @@ impl<'a> GenericSyntax<'a> {
         match self {
             Self::Fn(f) => f.type_parameters.as_deref(),
             Self::Arrow(a) => a.type_parameters.as_deref(),
+            Self::FnType(f) => f.type_parameters.as_deref(),
+            Self::Sig(c) => c.type_parameters.as_deref(),
         }
     }
 
@@ -1481,6 +1492,7 @@ impl<'a> GenericSyntax<'a> {
         match self {
             Self::Fn(f) => f.r#async,
             Self::Arrow(a) => a.r#async,
+            Self::FnType(_) | Self::Sig(_) => false,
         }
     }
 
@@ -1494,6 +1506,8 @@ impl<'a> GenericSyntax<'a> {
         match self {
             Self::Fn(f) => f.span,
             Self::Arrow(a) => a.span,
+            Self::FnType(f) => f.span,
+            Self::Sig(c) => c.span,
         }
     }
 
@@ -1501,15 +1515,19 @@ impl<'a> GenericSyntax<'a> {
         match self {
             Self::Fn(f) => f.node_id(),
             Self::Arrow(a) => a.node_id(),
+            Self::FnType(f) => f.node_id(),
+            Self::Sig(c) => c.node_id(),
         }
     }
 
-    /// Whether there is a body to compile. An overload signature and a `.d.ts`
-    /// declaration have none; an arrow always has one.
+    /// Whether there is a body to compile. An overload signature, a `.d.ts`
+    /// declaration and a signature written as a type have none; an arrow
+    /// always has one.
     pub fn has_body(&self) -> bool {
         match self {
             Self::Fn(f) => f.body.is_some(),
             Self::Arrow(_) => true,
+            Self::FnType(_) | Self::Sig(_) => false,
         }
     }
 
@@ -1523,6 +1541,7 @@ impl<'a> GenericSyntax<'a> {
                     other.as_expression().expect("an arrow body is a body or an expression"),
                 ),
             }),
+            Self::FnType(_) | Self::Sig(_) => None,
         }
     }
 }
@@ -1538,6 +1557,48 @@ pub struct Decl<'a> {
     /// against. `None` for a `new`, whose answer is the class and not a type
     /// the declaration wrote.
     pub ret: Option<&'a TSType<'a>>,
+    /// Whether the declaration is a signature on a value, whose one entry
+    /// already holds a parameter nothing settles as `unknown`: that is then
+    /// the answer for it, which is what `tsc` infers too. A generic
+    /// `function` is compiled per instantiation and refuses the same.
+    pub on_value: bool,
+}
+
+/// A call signature with type parameters of its own, on a value.
+///
+/// A signature's own parameters are bound to their constraints where the
+/// value's type is read, because a closure is one entry and the entry has
+/// to be typed at something. That is the ABI and it stays; what it loses is
+/// the call. `<const Fields extends Struct.Fields>(tag, fields)` read at its
+/// bound checks the literal against a `Record<string, Constraint>` slot,
+/// where a bound asks for the members, and answers the return at the bound
+/// where `tsc` answers the fields the literal wrote. So the syntax is kept
+/// beside the erased member and read again at each call, the way a generic
+/// `function`'s is: `read_type_args` binds the parameters from the
+/// arguments, the signature is resolved under them, and the call answers
+/// that, recorded in `Analysis::narrow_call` for the builder to read out of
+/// the entry's own answer.
+///
+/// `env` is the type parameters in scope where the signature was read.
+/// `Schema.TaggedError`'s inner signature names the `Self` its outer one
+/// bound, and the outer call is what bound it.
+#[derive(Clone)]
+pub struct GenericMember<'a> {
+    pub file: FileId,
+    pub env: Vec<HashMap<String, Ty>>,
+    pub params: Vec<TypeParam<'a>>,
+    pub formal: &'a FormalParameters<'a>,
+    pub decl: Decl<'a>,
+}
+
+/// A generic member of an overload set resolved for one call: the signature
+/// under the type arguments the call settled.
+#[derive(Clone)]
+pub struct Instantiated {
+    pub params: Vec<Ty>,
+    pub min_args: usize,
+    pub rest: bool,
+    pub ret: Ty,
 }
 
 /// A `function f<T>(x: A): B`, kept whole until a call site says what `T` is.
@@ -1558,6 +1619,18 @@ pub struct GenericFn<'a> {
     /// in the `.d.ts`. Signature and body are then two files, exactly as they
     /// already are for a function that is not generic.
     pub body: Option<(FileId, GenericSyntax<'a>)>,
+    /// The parameters an inner signature declared, where this is a curried
+    /// factory instantiated for one inner call as well as its own.
+    ///
+    /// `TaggedError<Self>(id)(tag, fields)` answers a closure whose signature
+    /// has `<Tag, const Fields>` of its own, and that closure is one body
+    /// compiled once at the bounds unless the outer function is compiled
+    /// again with those bound too. So the inner call instantiates the outer
+    /// with `params` extended by these, and a signature declaring one of
+    /// these names keeps the binding rather than shadowing it with the
+    /// constraint, which is what makes the outer body's declared return the
+    /// concrete signature the inner call is checked against.
+    pub inner: Vec<String>,
 }
 
 impl<'a> GenericFn<'a> {
@@ -2290,6 +2363,17 @@ pub struct Infer<'a> {
     key_unnamed: bool,
     /// The type each parameter in scope stands for, innermost last.
     type_params: Vec<HashMap<String, Ty>>,
+    /// The generic members of each overload set in `Analysis::fn_sets`, by
+    /// the set's index and in its order, `None` for a member with no type
+    /// parameters of its own. `GenericMember` says why they are kept.
+    generic_sets: HashMap<u32, Vec<Option<GenericMember<'a>>>>,
+    /// What each instance of a generic function was made from, by the
+    /// instance's name: the declaration and the arguments. A call through an
+    /// instance's answer reads it to make the instance again with more.
+    instance_args: HashMap<String, (GenericFn<'a>, HashMap<String, Ty>)>,
+    /// `GenericFn::inner` of the instance whose signature or body is being
+    /// read, so `own_type_params` keeps those bindings.
+    composite: Vec<String>,
     /// An `interface C` standing beside a `class C`, by the name both carry.
     ///
     /// TypeScript merges the two and so does this: the interface's properties
@@ -2644,6 +2728,9 @@ fn analyze_once<'a>(
         base_unfilled: false,
         key_unnamed: false,
         type_params: Vec::new(),
+        generic_sets: HashMap::default(),
+        instance_args: HashMap::default(),
+        composite: Vec::new(),
         class_ifaces: vec![HashMap::default(); n],
         ext_decls: HashMap::default(),
         pending_ext: Vec::new(),

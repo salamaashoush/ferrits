@@ -92,15 +92,7 @@ impl TypeRelation<'_> {
             // view; the hole this leaves is `tsc`'s own, a write through the
             // wider view storing something the narrower one would not have
             // taken, and it is a wrong string rather than a wrong layout.
-            (Ty::Dict(a), Ty::Dict(b)) => {
-                // Literal types widened before the slot question, because a
-                // literal string is held exactly as a string and a set of them
-                // exactly as one value of it: `same_slot` asks `counting_ops`,
-                // which names no pair for either and would answer that a
-                // `Record<string, "x" | "y">` is read differently from a
-                // `Record<string, string>`.
-                self.compatible(a, b) && self.same_slot(&a.widen_lits(), &b.widen_lits())
-            }
+            (Ty::Dict(a), Ty::Dict(b)) => self.compatible(a, b) && self.same_slot(a, b),
             (Ty::Shape(i), Ty::Dict(v)) => {
                 let want = (**v).clone().opt();
                 self.a.shapes[*i as usize]
@@ -520,8 +512,13 @@ impl TypeRelation<'_> {
                 | Ty::Unknown,
             ) => false,
             // The rest the runtime counts, and which release a value needs is
-            // decided by its own type rather than by what it holds.
-            _ => crate::rc::counting_ops(g) == crate::rc::counting_ops(w),
+            // decided by its own type rather than by what it holds. Literal
+            // types widened first: a literal string is held exactly as a
+            // string and a set of them exactly as one value of it, and
+            // `counting_ops` names no pair for either, so without this
+            // `{ kind: "x" }` read under `<const T>` shared no slot with the
+            // `{ kind: string }` it is one of.
+            _ => crate::rc::counting_ops(&g.widen_lits()) == crate::rc::counting_ops(&w.widen_lits()),
         }
     }
 

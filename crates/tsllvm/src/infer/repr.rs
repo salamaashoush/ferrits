@@ -232,7 +232,7 @@ impl<'a> Infer<'a> {
                 // instantiation types into the program's own maps the way a
                 // generic function's does. There is no name in scope to look a
                 // signature up by, so the instance list is the only way in.
-                crate::loader::Top::Arrow(a, _) => {
+                crate::loader::Top::Arrow(a, ..) => {
                     let node = a.node_id();
                     let Some(key) = self
                         .a

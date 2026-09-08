@@ -792,6 +792,7 @@ it. Site counts over that set, as the work went:
 | a nested function, a keyed store, a truthy chain, `...args: any` | 55 |
 | a module's own `Error` shadowing the builtin, and what that reaches | 71 |
 | `Iterable<A>` and an index signature as bases | 67 |
+| a generic signature on a value bound at each call, and a curried factory compiled for its inner call | 60 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -1068,23 +1069,58 @@ an IIFE that builds a class, deletes `toString` off a prototype, assigns onto
 sites, every one a refusal this compiler makes by decision, and they were
 always there.
 
-**A generic signature on a value is the frontier now**, and it is most of
-what is left. `Schema.TaggedError<X>(id)(tag, fields)` is a call through a
-`const` whose type is an object of call signatures, and a signature's own
-type parameters are bound to their constraints where it is declared:
-`own_type_params` reads `<const Fields extends Struct.Fields>` as
-`Record<string, Constraint>`, and the call then checks the literal against
-that as a slot. `Constraint` is the fifteen data fields every schema has and
-none of its methods, so it is a subset of every schema's layout and a prefix
-of none under any order, and `satisfies_bound` is the rule that would have
-taken it: a bound asks for the members and never for a slot. Eleven sites are
-that check, five more are the same literal reported as missing what the other
-overload's `Struct` has, and every one of them also answers the erased
-return, `Class<Self, TaggedStruct<string, Record<string, Constraint>>>`, where
-`tsc` answers the fields the literal wrote. What closes it is a signature
-that keeps its type parameters on the value and is instantiated at the call,
-which is what a generic `function` already gets and a `FnTy` has no room
-for.
+**A generic signature on a value** binds its parameters at each call now,
+in three spellings. A signature's own type parameters were bound to their
+constraints where the value's type was read, because a closure is one entry
+and the entry has to be typed at something. So `<const Fields extends
+Struct.Fields>(tag, fields)` checked the literal against a `Record<string,
+Constraint>` slot and answered the return at the bound, where `tsc` answers
+the fields the literal wrote.
+
+A `const` whose annotation is one generic signature over an arrow is a
+generic function: the annotation is the signature and the arrow the body,
+which is the split a `.d.ts` over a plain body already was, and a call
+compiles the body against what it was handed. That is what takes a literal
+of layouts wider than the bound, and an array of numbers unboxed.
+`GenericSyntax::Sig` and `FnType` are the annotation as syntax and the loader
+lifts the declaration out of the statement walk beside a generic arrow.
+
+A curried factory, `TaggedError<Self>(id)(tag, fields)`, is how Effect writes
+every one, and the closure the outer call answers is one body compiled once
+at the inner signature's bounds. So the inner call compiles the outer
+function again with the inner parameters bound beside its own.
+`GenericFn::inner` keeps them bound through the outer's declared return,
+which then resolves to the concrete inner signature. The closure the body
+returns is typed against that: an annotated parameter takes the narrower
+type the instance was made for, and a `: any` return takes the position's,
+checked rather than trusted. The outer call is retargeted to the new
+instance and the inner call is an ordinary call through the concrete
+signature. `curried_call` is the whole of it.
+
+An annotation of several signatures stays a value with one entry, compiled
+at the bounds. A call through it keeps each member's syntax beside the
+erased one, `GenericMember`, binds the member it matches with
+`read_type_args`, types the arguments against what that settled, and answers
+the instantiated result, recorded in `narrow_call` for the builder; a
+parameter nothing settles is `unknown`, which is what the entry holds and
+what `tsc` infers. The arguments still have to fit the entry, and a literal
+is built at the entry's slot, because that body was compiled once.
+`tests/types/t_generic_value_call.ts` is all three.
+
+Beneath those, four rules moved. `satisfies_bound` reads a record bound over
+every entry a layout brings, a union bound as met by any member and a union
+as meeting one where every member does, and a method against a method's
+bound bivariantly, which is how two instantiations of `SchemaAST.Union`
+relate. `same_slot` widens literal types before asking `counting_ops`, which
+named no pair for one. And an indexed read off an interface reserved and not
+yet filled marks the instantiation provisional the way an unfilled base
+does; an annotation read ahead of the walk instantiated `W<Plain>` with
+`S["ast"]` read as `undefined` and kept it, `t_generic_indexed_ahead.ts`.
+
+What is left of the sixteen is `TaggedError` called with a `const` rather than
+a literal, `ReasonFields`, and with a `Union` schema: the inner binding still
+fails the `Struct.Fields` bound for those, and the bound is where to look
+next.
 
 **An index signature beside named properties**, 1 site left. `Headers` is
 `readonly [TypeId]: TypeId` and `readonly [key: string]: string` in one type,

@@ -456,7 +456,25 @@ impl<'a> Infer<'a> {
         let mut binds: Vec<Ty> = Vec::new();
         for (i, p) in params.items.iter().enumerate() {
             let t = match &p.type_annotation {
-                Some(a) => self.resolve(&a.type_annotation),
+                // Inside a generic function's instance, the position says
+                // what the parameter is more exactly than the annotation
+                // does: the annotation is the implementation's bound and the
+                // position is what the instance was made for, which for the
+                // closure a curried factory returns is the layout the inner
+                // call handed over. `GenericFn::inner` is the account of it.
+                Some(a) => {
+                    let declared = self.resolve(&a.type_annotation);
+                    match hint_fn.as_ref().and_then(|f| f.argument_type(i)) {
+                        Some(h)
+                            if !self.type_params.is_empty()
+                                && h != declared
+                                && self.satisfies_bound(&h, &declared, 0) =>
+                        {
+                            h
+                        }
+                        _ => declared,
+                    }
+                }
                 None => match hint_fn.as_ref().and_then(|f| f.argument_type(i)) {
                     Some(t) => t,
                     None => {
@@ -549,7 +567,19 @@ impl<'a> Infer<'a> {
         self.bind_params(params, &binds);
 
         let declared_ret = match ret_ann {
-            Some(a) => Some(self.resolve(&a.type_annotation)),
+            // `: any` on a closure inside a generic function's instance is
+            // the implementation saying nothing, and the position says what
+            // it answers; the body is typed against that rather than
+            // trusted, which is what Effect's factories need of the closure
+            // each returns.
+            Some(a) => match (self.resolve(&a.type_annotation), hint_fn.as_ref()) {
+                (Ty::Unknown, Some(f))
+                    if !self.type_params.is_empty() && f.ret != Ty::Unknown && f.ret != Ty::Never =>
+                {
+                    Some(f.ret.clone())
+                }
+                (t, _) => Some(t),
+            },
             // `Never` in a hint means the caller wants the return type
             // inferred, which is how `map` gets its element type. So does
             // `Awaitable`, and for the same reason: the position accepts the

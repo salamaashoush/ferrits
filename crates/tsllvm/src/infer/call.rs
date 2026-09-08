@@ -4126,7 +4126,7 @@ impl<'a> Infer<'a> {
             {
                 self.err(c.span, "this binding is used before its declaration");
             }
-            let exposed = public.map(|_| self.tc_value_call(c));
+            let exposed = public.map(|_| self.tc_value_call(c, hint));
             let result = self.tc_generic_call(c, &generic, hint);
             self.a.static_alias_calls.insert((self.scope, c.node_id()));
             return exposed.unwrap_or(result);
@@ -4266,7 +4266,7 @@ impl<'a> Infer<'a> {
                     self.ensure_const_type(symbol);
                 }
                 if crate::infer::module_value_fn(&self.a, dep, &prop) {
-                    return self.tc_value_call(c);
+                    return self.tc_value_call(c, hint);
                 }
                 return self.tc_module_call(dep, &prop, c, m.span, hint);
             }
@@ -5424,12 +5424,18 @@ impl<'a> Infer<'a> {
                 // `* 2` on it had a sum where a number was.
                 let mut out = ft.ret.clone();
                 if let Some(set) = ft.overloads
-                    && let Ok(Some(i)) = self.overload_call_fits(c, set)
-                    && let Some(o) = self.a.fn_sets.get(set as usize).and_then(|s| s.get(i))
-                    && o.ret != ft.ret
+                    && let Ok(Some((i, inst))) = self.overload_call_fits(c, set, None)
                 {
-                    out = o.ret.clone();
-                    self.a.narrow_call.insert((self.scope, c.node_id()), out.clone());
+                    let answer = match inst {
+                        Some(inst) => Some(inst.ret),
+                        None => self.a.fn_sets.get(set as usize).and_then(|s| s.get(i)).map(|o| o.ret.clone()),
+                    };
+                    if let Some(answer) = answer
+                        && answer != ft.ret
+                    {
+                        out = answer;
+                        self.a.narrow_call.insert((self.scope, c.node_id()), out.clone());
+                    }
                 }
                 return if optional || make_opt { out.opt() } else { out };
             }
@@ -5675,15 +5681,18 @@ impl<'a> Infer<'a> {
             }
         }
         // Anything else must evaluate to a function value.
-        self.tc_value_call(c)
+        self.tc_value_call(c, hint)
     }
 
     /// A call whose callee is a value rather than a name the tables carry: a
     /// closure in a variable, a field holding one, the answer of another call,
     /// or a `const` a module exported. It is the last thing `tc_call` tries
     /// and the first thing a module member reaching for one needs.
-    fn tc_value_call(&mut self, c: &'a CallExpression<'a>) -> Ty {
+    fn tc_value_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         let callee = self.tc_expr(&c.callee, None);
+        if let Some(t) = self.curried_call(c, &callee, hint) {
+            return t;
+        }
         // A callee whose type is `never` is one an error has already been
         // reported for. Reporting a second here is how one undefined name
         // produced four errors, three of them about the recovery type rather
@@ -5738,8 +5747,13 @@ impl<'a> Infer<'a> {
         // is what the builder reads it back from, so the two halves cannot
         // disagree about which member.
         let mut matched = None;
+        // A generic member resolved for this call, whose parameters are what
+        // the arguments are checked against and whose result is the answer:
+        // the entry's own is the widest, and reading the answer out of it is
+        // the same narrowing an overload's is.
+        let mut instantiated: Option<crate::infer::Instantiated> = None;
         if let Some(set) = ft.overloads {
-            match self.overload_call_fits(c, set) {
+            match self.overload_call_fits(c, set, hint) {
                 Err(()) => {
                     for a in &c.arguments {
                         if let Some(e) = a.as_expression() {
@@ -5748,9 +5762,14 @@ impl<'a> Infer<'a> {
                     }
                     return ft.ret.clone();
                 }
+                Ok(Some((i, Some(inst)))) => {
+                    matched = Some(inst.ret.clone()).filter(|r| *r != ft.ret);
+                    let _ = i;
+                    instantiated = Some(inst);
+                }
                 Ok(i) => {
                     matched = i
-                        .and_then(|i| self.a.fn_sets.get(set as usize)?.get(i))
+                        .and_then(|(i, _)| self.a.fn_sets.get(set as usize)?.get(i))
                         .map(|o| o.ret.clone())
                         .filter(|r| *r != ft.ret);
                 }
@@ -5761,7 +5780,12 @@ impl<'a> Infer<'a> {
         // named function does. Checking argument against parameter by position
         // instead read `f("x", "y")` on a `(...paths: string[]) => string` as
         // a `string` where a `string[]` was wanted.
-        self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, "this function");
+        match &instantiated {
+            Some(inst) => {
+                self.tc_call_args_rest(c, &inst.params, inst.min_args, inst.rest, "this function")
+            }
+            None => self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, "this function"),
+        }
         let ret = ft.ret.clone();
         if let Some(narrow) = matched {
             self.a.narrow_call.insert((self.scope, c.node_id()), narrow.clone());
@@ -5788,11 +5812,35 @@ impl<'a> Infer<'a> {
         &mut self,
         args: &[&'a Expression<'a>],
         overloads: &[crate::infer::Overload],
-    ) -> (Option<usize>, Vec<Ty>) {
+        generic: Option<(&'a CallExpression<'a>, u32, Option<&Ty>)>,
+    ) -> (Option<(usize, Option<crate::infer::Instantiated>)>, Vec<Ty>) {
         let quiet = std::mem::replace(&mut self.quiet, true);
         let mut shown: Vec<Ty> = Vec::new();
         let mut hit = None;
         for (i, o) in overloads.iter().enumerate() {
+            // A member with type parameters of its own is read again for
+            // this call rather than at its bounds: `GenericMember` says why.
+            let member = generic.and_then(|(_, set, _)| {
+                self.generic_sets.get(&set).and_then(|ms| ms.get(i)).cloned().flatten()
+            });
+            if let Some(member) = member
+                && let Some((c, _, hint)) = generic
+            {
+                if let Some(inst) = self.generic_member_fit(c, args, &member, o, hint) {
+                    let got: Vec<Ty> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(j, e)| {
+                            let want = inst.params.get(j).cloned();
+                            self.tc_expr(e, want.as_ref())
+                        })
+                        .collect();
+                    hit = Some((i, Some(inst)));
+                    shown = got;
+                    break;
+                }
+                continue;
+            }
             if args.len() < o.min_args || args.len() > o.params.len() {
                 continue;
             }
@@ -5805,7 +5853,7 @@ impl<'a> Infer<'a> {
                 })
                 .collect();
             if o.params.iter().zip(&got).all(|(w, g)| self.compatible(g, w)) {
-                hit = Some(i);
+                hit = Some((i, None));
                 shown = got;
                 break;
             }
@@ -5821,6 +5869,202 @@ impl<'a> Infer<'a> {
         }
         self.quiet = quiet;
         (hit, shown)
+    }
+
+    /// A call through the answer of a generic function's call, where that
+    /// answer's signature has type parameters of its own: `TaggedError<Self>
+    /// (id)(tag, fields)`, which is how Effect writes every factory.
+    ///
+    /// The closure the outer call answers is one body compiled once, at the
+    /// inner signature's bounds, so what the inner call hands it has to be
+    /// what that body reads, and a literal of layouts is not the record the
+    /// bound names. So the outer function is made again for this call, with
+    /// the inner parameters bound beside its own: `GenericFn::inner` keeps
+    /// them bound through the outer's declared return, which then resolves
+    /// to the concrete inner signature, and the closure the outer body
+    /// returns is typed against that and compiled for it. The outer call is
+    /// retargeted to the new instance, and the inner call is an ordinary
+    /// call through the concrete signature.
+    ///
+    /// `None` where the callee is not that shape, or no member binds, which
+    /// leaves the call to the value path and its entry.
+    fn curried_call(&mut self, c: &'a CallExpression<'a>, callee: &Ty, hint: Option<&Ty>) -> Option<Ty> {
+        let Expression::CallExpression(outer) = c.callee.without_parentheses() else { return None };
+        let Ty::Fn(ft) = callee.inner() else { return None };
+        let set = ft.overloads?;
+        let members = self.generic_sets.get(&set).cloned()?;
+        if members.iter().all(Option::is_none) {
+            return None;
+        }
+        let key = self.a.call_target.get(&(self.scope, outer.node_id())).cloned()?;
+        let (g, outer_args) = self.instance_args.get(&key).cloned()?;
+        let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
+            Some(a) => a.params.iter().collect(),
+            None => Vec::new(),
+        };
+        for (i, member) in members.into_iter().enumerate() {
+            let Some(member) = member else { continue };
+            let depth = self.type_params.len();
+            self.type_params.extend(member.env.iter().cloned());
+            let before = self.errors.len();
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let bound = self.read_type_args(
+                c.span,
+                &g.name,
+                &member.params,
+                member.file,
+                &written,
+                member.decl,
+                &c.arguments,
+                hint,
+            );
+            self.quiet = quiet;
+            self.errors.truncate(before);
+            self.type_params.truncate(depth);
+            let Some(inner_args) = bound else { continue };
+            let mut g2 = g.clone();
+            g2.inner.extend(member.params.iter().map(|p| p.name.clone()));
+            g2.params.extend(member.params.iter().cloned());
+            let mut full = outer_args.clone();
+            full.extend(inner_args);
+            let Some(k2) = self.instantiate_fn(&g2, full, &[], None) else { continue };
+            let Some(sig2) = self.a.fns.get(&k2).cloned() else { continue };
+            let Ty::Fn(concrete) = sig2.ret.inner().clone() else { continue };
+            // The member the call bound is concrete in the new instance's
+            // answer; the others of its set may still be generic, and are not
+            // this call's. It is the same member by position, the set having
+            // been read from the same syntax.
+            let (params, min_args, rest, ret) = match concrete.overloads {
+                Some(s) => {
+                    if self.generic_sets.get(&s).is_some_and(|m| m.get(i).is_some_and(Option::is_some)) {
+                        continue;
+                    }
+                    let Some(o) = self.a.fn_sets.get(s as usize).and_then(|set| set.get(i)).cloned() else {
+                        continue;
+                    };
+                    (o.params, o.min_args, false, o.ret)
+                }
+                None => (concrete.params.clone(), concrete.min_args, concrete.rest, concrete.ret.clone()),
+            };
+            self.a.call_target.insert((self.scope, outer.node_id()), k2);
+            self.set_ty(outer.node_id(), sig2.ret);
+            self.tc_call_args_rest(c, &params, min_args, rest, &format!("`{}`", g.name));
+            if ret != concrete.ret {
+                self.a.narrow_call.insert((self.scope, c.node_id()), ret.clone());
+            }
+            return Some(ret);
+        }
+        None
+    }
+
+    /// Whether a call fits a generic member of an overload set, and the
+    /// signature it fits under: the type parameters bound from the arguments
+    /// the way a generic `function`'s are, then the parameters and the
+    /// result resolved under them in the scope the signature was read in.
+    ///
+    /// Quietly. Whichever member is picked has its arguments typed again
+    /// against the parameters it settled on, so a message from here would
+    /// say the same thing twice, and a member that does not fit is not an
+    /// error in an argument but the absence of a signature for the call.
+    ///
+    /// And the entry's own parameters, which are what the arguments have to
+    /// fit as slots. A closure is one body compiled once, at the bounds, so
+    /// what a call hands it has to be what that body reads: a literal of
+    /// layouts satisfies `Record<string, Constraint>` as a bound and is not
+    /// one at run time, and a body walking it as a record would read fields
+    /// as a table. The instantiation narrows the answer and the parameters a
+    /// literal is typed against; it does not widen the entry.
+    fn generic_member_fit(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        args: &[&'a Expression<'a>],
+        member: &crate::infer::GenericMember<'a>,
+        entry: &crate::infer::Overload,
+        hint: Option<&Ty>,
+    ) -> Option<crate::infer::Instantiated> {
+        let fixed = member.decl.params.len();
+        let min = crate::infer::decl::required_args(member.formal);
+        if args.len() < min || (member.decl.rest.is_none() && args.len() > fixed) {
+            return None;
+        }
+        let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
+            Some(a) => a.params.iter().collect(),
+            None => Vec::new(),
+        };
+        // The scope the signature was read in, over the caller's: its own
+        // names shadow, and a name it does not bind still resolves.
+        let depth = self.type_params.len();
+        self.type_params.extend(member.env.iter().cloned());
+        let before = self.errors.len();
+        let bound = self.read_type_args(
+            c.span,
+            "this function",
+            &member.params,
+            member.file,
+            &written,
+            member.decl,
+            &c.arguments,
+            hint,
+        );
+        let inst = bound.and_then(|args_map| {
+            let save = self.file;
+            self.file = member.file;
+            self.type_params.push(args_map);
+            let mut params = self.param_types(member.formal);
+            let ret = match member.decl.ret {
+                Some(t) => self.resolve(t),
+                None => Ty::Void,
+            };
+            self.type_params.pop();
+            self.file = save;
+            // A literal is a fresh value and is built at whatever layout its
+            // position gives it, so its position is the entry's slot: built
+            // at the instantiation's layout it would carry a `make` whose
+            // sum is tagged one way into a body reading it the other. A
+            // value with a layout of its own has to fit both.
+            for (j, e) in args.iter().enumerate() {
+                if matches!(e, Expression::ObjectExpression(_) | Expression::ArrayExpression(_))
+                    && let Some(slot) = entry.params.get(j)
+                    && j < fixed
+                {
+                    params[j] = slot.clone();
+                }
+            }
+            // Loudly and then forgotten, so a literal that answers its hint's
+            // type with an entry it could not fit is seen to have failed: a
+            // record hint is answered as the record whatever the entries did,
+            // and only the report says otherwise.
+            let quiet = std::mem::replace(&mut self.quiet, false);
+            let clean = self.errors.len();
+            let fits = args.iter().enumerate().all(|(j, e)| {
+                let Some(want) = params.get(j).or_else(|| params.last().filter(|_| member.decl.rest.is_some())) else {
+                    return false;
+                };
+                let want = if j >= fixed {
+                    match want.inner() {
+                        Ty::Array(elem) => (**elem).clone(),
+                        other => other.clone(),
+                    }
+                } else {
+                    want.clone()
+                };
+                let got = self.tc_expr(e, Some(&want));
+                let slot = entry.params.get(j).or_else(|| entry.params.last());
+                self.errors.len() == clean
+                    && self.compatible(&got, &want)
+                    && slot.is_some_and(|slot| self.compatible(&got, slot))
+            });
+            self.quiet = quiet;
+            fits.then_some(crate::infer::Instantiated {
+                min_args: min,
+                rest: member.decl.rest.is_some(),
+                params,
+                ret,
+            })
+        });
+        self.errors.truncate(before);
+        self.type_params.truncate(depth);
+        inst
     }
 
     /// A call against the signatures an overload set declares.
@@ -5867,7 +6111,7 @@ impl<'a> Infer<'a> {
         if args.len() != flat.len() {
             return;
         }
-        let (fits, got) = self.overload_fit(&args, &overloads);
+        let (fits, got) = self.overload_fit(&args, &overloads, None);
         if fits.is_some() {
             return;
         }
@@ -5903,7 +6147,8 @@ impl<'a> Infer<'a> {
         &mut self,
         c: &'a CallExpression<'a>,
         set: u32,
-    ) -> Result<Option<usize>, ()> {
+        hint: Option<&Ty>,
+    ) -> Result<Option<(usize, Option<crate::infer::Instantiated>)>, ()> {
         let Some(overloads) = self.a.fn_sets.get(set as usize).cloned() else {
             return Ok(None);
         };
@@ -5923,7 +6168,7 @@ impl<'a> Infer<'a> {
         if args.len() != flat.len() {
             return Ok(None);
         }
-        let (fits, got) = self.overload_fit(&args, &overloads);
+        let (fits, got) = self.overload_fit(&args, &overloads, Some((c, set, hint)));
         if let Some(i) = fits {
             return Ok(Some(i));
         }

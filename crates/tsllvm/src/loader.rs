@@ -2095,7 +2095,14 @@ pub enum Top<'a> {
     /// declaration the compiler can compile again once a call says what `A`
     /// and `B` are, which is the whole of what makes it a function here rather
     /// than a closure with one entry. A plain arrow stays a value.
-    Arrow(&'a ArrowFunctionExpression<'a>, &'a str),
+    ///
+    /// The third is the annotation, where the type parameters are written on
+    /// it rather than on the arrow: `const f: <T>(x: T) => T = (x) => x`, and
+    /// `const TaggedError: { <Self>(id: string): ... } = (id) => ...`, which
+    /// is how Effect writes every factory. The signature is the annotation's
+    /// and the body is the arrow's, the split a `.d.ts` over a plain body
+    /// already is.
+    Arrow(&'a ArrowFunctionExpression<'a>, &'a str, Option<&'a TSType<'a>>),
 }
 
 impl<'a> Top<'a> {
@@ -2113,7 +2120,15 @@ impl<'a> Top<'a> {
     }
     pub fn as_arrow(self) -> Option<(&'a ArrowFunctionExpression<'a>, &'a str)> {
         match self {
-            Top::Arrow(a, name) => Some((a, name)),
+            Top::Arrow(a, name, _) => Some((a, name)),
+            _ => None,
+        }
+    }
+    /// The same, with the annotation that carries the type parameters where
+    /// the arrow does not.
+    pub fn as_signed_arrow(self) -> Option<(&'a ArrowFunctionExpression<'a>, &'a str, Option<&'a TSType<'a>>)> {
+        match self {
+            Top::Arrow(a, name, ann) => Some((a, name, ann)),
             _ => None,
         }
     }
@@ -2198,15 +2213,47 @@ fn arrow_binding<'a>(v: &'a VariableDeclaration<'a>) -> Option<Top<'a>> {
     }
     let d = &v.declarations[0];
     let BindingPattern::BindingIdentifier(id) = &d.id else { return None };
-    // An annotation says what the slot holds, which is a signature written as
-    // a type and therefore the one entry `generics.md` erases to. What is a
-    // declaration here is the arrow written bare.
-    if d.type_annotation.is_some() {
-        return None;
+    // A generic annotation over an arrow is the same declaration with the
+    // type parameters written on the type: the arrow is the body and the
+    // annotation is the signature, and a call says what the parameters are.
+    // Any other annotation says what a slot holds, which is a signature
+    // written as a type and therefore the one entry `generics.md` erases
+    // to; what is a declaration then is the arrow written bare.
+    if let Some(ann) = &d.type_annotation {
+        let init = d.init.as_ref()?;
+        let Expression::ArrowFunctionExpression(a) = unwrap_cast(init) else { return None };
+        if a.type_parameters.is_some() || !generic_signature(&ann.type_annotation) {
+            return None;
+        }
+        return Some(Top::Arrow(a, id.name.as_str(), Some(&ann.type_annotation)));
     }
     let Some(Expression::ArrowFunctionExpression(a)) = &d.init else { return None };
     a.type_parameters.as_ref()?;
-    Some(Top::Arrow(a, id.name.as_str()))
+    Some(Top::Arrow(a, id.name.as_str(), None))
+}
+
+/// The expression under any `as`, `satisfies` and parentheses around it.
+fn unwrap_cast<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
+    match e {
+        Expression::ParenthesizedExpression(p) => unwrap_cast(&p.expression),
+        Expression::TSAsExpression(a) => unwrap_cast(&a.expression),
+        Expression::TSSatisfiesExpression(a) => unwrap_cast(&a.expression),
+        other => other,
+    }
+}
+
+/// Whether a type is one signature with type parameters of its own: a
+/// function type, or an object type whose one member is a call signature.
+pub fn generic_signature(t: &TSType<'_>) -> bool {
+    match t {
+        TSType::TSFunctionType(f) => f.type_parameters.is_some(),
+        TSType::TSTypeLiteral(l) => matches!(
+            &l.members[..],
+            [TSSignature::TSCallSignatureDeclaration(c)] if c.type_parameters.is_some()
+        ),
+        TSType::TSParenthesizedType(p) => generic_signature(&p.type_annotation),
+        _ => false,
+    }
 }
 
 /// A class declaration always has a name. `export default class {}` is the one

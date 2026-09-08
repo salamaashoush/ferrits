@@ -1927,6 +1927,13 @@ impl<'a> Infer<'a> {
         ps: &'a TSTypeParameterDeclaration<'a>,
     ) -> HashMap<String, Ty> {
         let params = type_params_of(ps);
+        // A name the instance being read was made for keeps that binding:
+        // `GenericFn::inner` says why a curried factory's inner signature
+        // resolves to the concrete one rather than to its own bounds.
+        let params: Vec<crate::infer::TypeParam<'a>> = params
+            .into_iter()
+            .filter(|p| !self.composite.contains(&p.name))
+            .collect();
         // Every name first, because a list may name one of its own later
         // members: `<T extends E, E>` is what `passthroughSupertype` writes,
         // and a type parameter list is one scope rather than a sequence of
@@ -2097,16 +2104,25 @@ impl<'a> Infer<'a> {
         // signature remains a diagnostic in `signature_fields_inner`.
         let construct = !members.iter().any(|m| matches!(m, TSSignature::TSCallSignatureDeclaration(_)));
         let mut sigs: Vec<crate::ty::FnTy> = Vec::new();
+        let mut generics: Vec<Option<crate::infer::GenericMember<'a>>> = Vec::new();
         for m in members {
             let sig = match m {
-                TSSignature::TSCallSignatureDeclaration(c) if !construct => self.declared_signature(
-                    c.type_parameters.as_deref(), &c.params,
-                    c.return_type.as_ref().map(|a| &a.type_annotation),
-                ),
+                TSSignature::TSCallSignatureDeclaration(c) if !construct => {
+                    generics.push(self.generic_member(
+                        c.type_parameters.as_deref(),
+                        &c.params,
+                        c.return_type.as_ref().map(|a| &a.type_annotation),
+                    ));
+                    self.declared_signature(
+                        c.type_parameters.as_deref(), &c.params,
+                        c.return_type.as_ref().map(|a| &a.type_annotation),
+                    )
+                }
                 // A brand is not an entry: nothing can invoke it, so it is
                 // not what makes the type callable, and `brands_of` is what
                 // reads it.
                 TSSignature::TSConstructSignatureDeclaration(c) if construct && !is_brand(c) => {
+                    generics.push(None);
                     self.declared_signature(
                         c.type_parameters.as_deref(), &c.params,
                         c.return_type.as_ref().map(|a| &a.type_annotation),
@@ -2118,11 +2134,45 @@ impl<'a> Infer<'a> {
         }
         let mut sig = match sigs.len() {
             0 => None,
-            1 => sigs.pop(),
+            1 if generics[0].is_none() => sigs.pop(),
             _ => self.widest_signature(sigs),
         }?;
         sig.construct = construct;
+        if generics.iter().any(Option::is_some)
+            && let Some(set) = sig.overloads
+        {
+            self.generic_sets.insert(set, generics);
+        }
         Some(sig)
+    }
+
+    /// The syntax of a signature with type parameters of its own, and the
+    /// scope it is read in, kept for the calls through it: `GenericMember`.
+    /// `None` for a signature with none.
+    fn generic_member(
+        &mut self,
+        tps: Option<&'a TSTypeParameterDeclaration<'a>>,
+        params: &'a FormalParameters<'a>,
+        ret: Option<&'a TSType<'a>>,
+    ) -> Option<crate::infer::GenericMember<'a>> {
+        let tps = tps?;
+        // Under a composite instantiation every parameter here is bound
+        // already, and the signature is the concrete one it resolves to.
+        if tps.params.iter().all(|p| self.composite.contains(&p.name.name.to_string())) {
+            return None;
+        }
+        Some(crate::infer::GenericMember {
+            file: self.file,
+            env: self.type_params.clone(),
+            params: type_params_of(tps),
+            formal: params,
+            decl: crate::infer::Decl {
+                params: &params.items,
+                rest: params.rest.as_ref().and_then(|r| crate::infer::generic::rest_type(r)),
+                ret,
+                on_value: true,
+            },
+        })
     }
 
     /// What the construct signatures nothing can invoke answer, which is the
@@ -2154,6 +2204,19 @@ impl<'a> Infer<'a> {
     /// position may be more members than a cell has tags. Either way the
     /// member stays refused by name, which is the answer it had.
     fn widest_signature(&mut self, sigs: Vec<crate::ty::FnTy>) -> Option<crate::ty::FnTy> {
+        // One signature is its own widest, rest or no rest; it is here at
+        // all so a generic one has a set for its syntax to be filed under.
+        if let [only] = &sigs[..] {
+            let mut widest = only.clone();
+            let idx = self.a.fn_sets.len() as u32;
+            self.a.fn_sets.push(vec![crate::infer::Overload {
+                params: only.params.clone(),
+                min_args: only.min_args,
+                ret: only.ret.clone(),
+            }]);
+            widest.overloads = Some(idx);
+            return Some(widest);
+        }
         if sigs.iter().any(|s| s.rest) {
             return None;
         }
@@ -2644,7 +2707,21 @@ impl<'a> Infer<'a> {
                     Some((_, f)) => f.ty.clone(),
                     // An instantiated constraint can declare an optional
                     // property absent from the concrete argument's layout.
-                    None if !me.type_params.is_empty() => Ty::Undef,
+                    //
+                    // A layout with no fields at all is one `define_types`
+                    // has not reached, and what it lacks says nothing that
+                    // will still be true later: an annotation read ahead of
+                    // the walk instantiated `W<Plain>` with `S["ast"]` read
+                    // as `undefined` and kept it. The instantiation around
+                    // this is provisional, and `instantiate` logs it so
+                    // whoever asked this early can undo it, exactly as an
+                    // unfilled base does.
+                    None if !me.type_params.is_empty() => {
+                        if me.a.shapes[t.named_shape().unwrap() as usize].fields.is_empty() {
+                            me.base_unfilled = true;
+                        }
+                        Ty::Undef
+                    }
                     None => {
                         me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));
                         Ty::Never
@@ -5448,6 +5525,19 @@ impl<'a> Infer<'a> {
                     &f.params,
                     Some(&f.return_type.type_annotation),
                 );
+                // `<T>(x: T) => T` written as a type is the one-member case
+                // of an interface of call signatures, and is filed the same
+                // way so a call through it binds `T`.
+                if let Some(member) = self.generic_member(
+                    f.type_parameters.as_deref(),
+                    &f.params,
+                    Some(&f.return_type.type_annotation),
+                ) && let Some(widest) = self.widest_signature(vec![sig.clone()])
+                    && let Some(set) = widest.overloads
+                {
+                    sig.overloads = Some(set);
+                    self.generic_sets.insert(set, vec![Some(member)]);
+                }
                 // `(...args: any[]) => any` is TypeScript's other spelling of
                 // `Function`, and it has to behave like one: `any` in a
                 // parameter position is bivariant there, so `tsc` takes a
@@ -7354,6 +7444,7 @@ impl<'a> Infer<'a> {
                                     params: type_params_of(ps),
                                     decl: crate::infer::GenericSyntax::Fn(f),
                                     body: None,
+                                    inner: Vec::new(),
                                 },
                             );
                             continue;
@@ -8338,10 +8429,22 @@ impl<'a> Infer<'a> {
         // needs; the alternative is a slot with one entry, which is what
         // `generics.md` erases a signature written as a type to and which
         // answers `unknown` at every call.
-        for (a, local) in
-            crate::loader::top_level(body).iter().filter_map(|t| t.as_arrow())
+        //
+        // Or to an arrow under a generic annotation, where the signature is
+        // the annotation's and the body is the arrow's: the split a `.d.ts`
+        // over a plain body already is, and how Effect writes every factory.
+        for (a, local, annotation) in
+            crate::loader::top_level(body).iter().filter_map(|t| t.as_signed_arrow())
         {
-            let Some(ps) = &a.type_parameters else { continue };
+            let signed = annotation.and_then(signature_syntax);
+            let (ps, decl, body) = match (a.type_parameters.as_deref(), signed) {
+                (Some(ps), _) => (ps, crate::infer::GenericSyntax::Arrow(a), None),
+                (None, Some(decl)) => match decl.type_parameters() {
+                    Some(ps) => (ps, decl, Some((self.file, crate::infer::GenericSyntax::Arrow(a)))),
+                    None => continue,
+                },
+                (None, None) => continue,
+            };
             self.defer_to(local);
             self.generic_fns[file].insert(
                 local.to_string(),
@@ -8349,8 +8452,9 @@ impl<'a> Infer<'a> {
                     file: self.file,
                     name: local.to_string(),
                     params: type_params_of(ps),
-                    decl: crate::infer::GenericSyntax::Arrow(a),
-                    body: None,
+                    decl,
+                    body,
+                    inner: Vec::new(),
                 },
             );
         }
@@ -8468,6 +8572,7 @@ impl<'a> Infer<'a> {
                         params,
                         decl: crate::infer::GenericSyntax::Fn(sig_decl),
                         body: body.map(|(f, d)| (f, crate::infer::GenericSyntax::Fn(d))),
+                        inner: Vec::new(),
                     },
                 );
                 continue;
@@ -9032,6 +9137,20 @@ fn base_first(fields: Vec<Field>, base_names: &[String]) -> Vec<Field> {
     }
     ordered.extend(own);
     ordered
+}
+
+/// The one signature a generic annotation is, as syntax a call can read its
+/// type parameters off: `loader::generic_signature` is the test.
+fn signature_syntax<'a>(t: &'a TSType<'a>) -> Option<crate::infer::GenericSyntax<'a>> {
+    match t {
+        TSType::TSFunctionType(f) => Some(crate::infer::GenericSyntax::FnType(f)),
+        TSType::TSTypeLiteral(l) => match &l.members[..] {
+            [TSSignature::TSCallSignatureDeclaration(c)] => Some(crate::infer::GenericSyntax::Sig(c)),
+            _ => None,
+        },
+        TSType::TSParenthesizedType(p) => signature_syntax(&p.type_annotation),
+        _ => None,
+    }
 }
 
 /// Whether a construct signature is one nothing can invoke: a parameter of

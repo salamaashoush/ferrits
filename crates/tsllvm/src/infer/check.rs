@@ -973,6 +973,45 @@ impl<'a> Infer<'a> {
             // An array's bound is its element's, which is TypeScript's own
             // rule for one and is unsound for a slot and not for a bound.
             (Ty::Array(g), Ty::Array(w)) => self.satisfies_bound(g, w, d + 1),
+            // A record's bound is its value's, on every field a layout
+            // brings: `Fields extends Record<PropertyKey, Constraint>` asks
+            // that each schema in the literal have `Constraint`'s members,
+            // which as a slot it never could, `Constraint` being a subset of
+            // every schema's layout and a prefix of none.
+            (Ty::Shape(gi), Ty::Dict(w)) => {
+                let Some(sh) = self.a.shapes.get(*gi as usize).cloned() else { return false };
+                sh.fields.iter().all(|f| self.satisfies_bound(&f.ty, w, d + 1))
+            }
+            (Ty::Dict(g), Ty::Dict(w)) => self.satisfies_bound(g, w, d + 1),
+            // A union meets a bound where every member does, and a bound that
+            // is a union is met by any of its members: `SchemaAST.Union<X>`
+            // satisfies `AST` through the `Union<AST>` in it, the two being
+            // two instantiations of one interface and neither the other's
+            // slot. `tsc`'s rule for both, and unsound only for a slot.
+            // A method meets a method's bound where each position does,
+            // either way round, which is how `compatible` already reads a
+            // method, and where the answer does: two instantiations of one
+            // interface disagree about `getParser` only in what `A` is.
+            (Ty::Fn(a), Ty::Fn(b)) => {
+                a.construct == b.construct
+                    && (0..a.positional_count().max(b.positional_count())).all(|i| {
+                        match (a.argument_type(i), b.argument_type(i)) {
+                            (Some(x), Some(y)) => {
+                                self.satisfies_bound(&x, &y, d + 1) || self.satisfies_bound(&y, &x, d + 1)
+                            }
+                            _ => true,
+                        }
+                    })
+                    && (b.ret == Ty::Void || self.satisfies_bound(&a.ret, &b.ret, d + 1))
+            }
+            (Ty::Union(_) | Ty::Sum(_), _) => {
+                let Some(members) = self.union_members(got.inner()) else { return false };
+                members.iter().all(|m| self.satisfies_bound(m, want, d + 1))
+            }
+            (_, Ty::Union(_) | Ty::Sum(_)) => {
+                let Some(members) = self.union_members(want.inner()) else { return false };
+                members.iter().any(|m| self.satisfies_bound(got, m, d + 1))
+            }
             // A stream is an async iterable, which is what `for await` over
             // one already is: it goes through the lowering written for an
             // async generator, unchanged, because from the loop's side the two
@@ -994,6 +1033,16 @@ impl<'a> Infer<'a> {
                 })
             }
             _ => false,
+        }
+    }
+
+    /// The members of a discriminated union or a sum, as types.
+    fn union_members(&self, t: &Ty) -> Option<Vec<Ty>> {
+        match t {
+            Ty::Union(u) => Some(
+                self.a.unions.get(*u as usize)?.members.iter().map(|(_, o)| self.a.member_ty(o)).collect(),
+            ),
+            other => self.a.tagged_members(other),
         }
     }
 

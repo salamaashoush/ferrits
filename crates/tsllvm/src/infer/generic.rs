@@ -246,6 +246,7 @@ impl<'a> Infer<'a> {
                 params: Vec::new(),
                 decl: GenericSyntax::Fn(sig),
                 body: Some((decl_file, GenericSyntax::Fn(decl))),
+                inner: Vec::new(),
             },
             None => GenericFn {
                 file: decl_file,
@@ -253,6 +254,7 @@ impl<'a> Infer<'a> {
                 params: Vec::new(),
                 decl: GenericSyntax::Fn(decl),
                 body: None,
+                inner: Vec::new(),
             },
         };
         self.instantiate_fn(&g, HashMap::default(), &over, None)
@@ -314,6 +316,7 @@ impl<'a> Infer<'a> {
                 params: &f.params.items,
                 rest: f.params.rest.as_ref().and_then(|r| rest_type(r)),
                 ret: f.return_type.as_ref().map(|a| &a.type_annotation),
+                on_value: false,
             },
             &c.arguments,
             hint,
@@ -522,6 +525,7 @@ impl<'a> Infer<'a> {
             params: Vec::new(),
             decl: GenericSyntax::Fn(decl),
             body: None,
+            inner: Vec::new(),
         };
         let ret = (!same_ret).then(|| picked.ret.clone());
         self.instantiate_fn(&g, HashMap::default(), &over, ret)
@@ -576,6 +580,7 @@ impl<'a> Infer<'a> {
                 params: &g.decl.params().items,
                 rest: g.decl.params().rest.as_ref().and_then(|r| rest_type(r)),
                 ret: g.decl.return_type().map(|a| &a.type_annotation),
+                on_value: false,
             },
             &c.arguments,
             hint,
@@ -599,7 +604,7 @@ impl<'a> Infer<'a> {
         arguments: &'a [Argument<'a>],
         ctx: Option<&Ty>,
     ) -> Option<HashMap<String, Ty>> {
-        let Decl { params: decl_params, rest: decl_rest, ret: decl_ret } = decl;
+        let Decl { params: decl_params, rest: decl_rest, ret: decl_ret, on_value } = decl;
         let mut out: HashMap<String, Ty> = HashMap::default();
         for (p, w) in gparams.iter().zip(written) {
             let t = self.resolve(w);
@@ -724,6 +729,10 @@ impl<'a> Infer<'a> {
                 let t = self.resolve(cst);
                 self.file = save;
                 out.insert(p.name.clone(), t);
+                continue;
+            }
+            if on_value {
+                out.insert(p.name.clone(), Ty::Unknown);
                 continue;
             }
             self.err(
@@ -856,9 +865,18 @@ impl<'a> Infer<'a> {
             // one. A layout of the same names would be a run of fields at run
             // time, which is a different thing to release and a different
             // thing to index.
+            //
+            // Only where the entries are values of the record: a literal of
+            // schemas under `Fields extends Record<PropertyKey, Constraint>`
+            // has entries that satisfy `Constraint` as a bound and are not
+            // assignable to it as a slot, `Constraint` being a subset of each
+            // one's layout, and `tsc` reads that literal as its own type. So
+            // the literal is read as its own layout first, and the record
+            // reading is taken where that layout is a record of the entry.
             if let (Some(x), Expression::ObjectExpression(_)) = (entry.get(&n), arg) {
                 let want = x.clone();
-                let t = self.tc_expr(arg, Some(&want));
+                let own = self.tc_expr(arg, None);
+                let t = if self.compatible(&own, &want) { self.tc_expr(arg, Some(&want)) } else { own };
                 out.insert(n, t);
                 return;
             }
@@ -1321,10 +1339,12 @@ impl<'a> Infer<'a> {
         );
         let name = self.unique(&mangled);
         self.fn_instances.insert(id, name.clone());
+        self.instance_args.insert(name.clone(), (g.clone(), args.clone()));
 
         let save_file = self.file;
         self.file = g.file;
         self.type_params.push(args.clone());
+        let saved_composite = std::mem::replace(&mut self.composite, g.inner.clone());
         let mut params = self.param_types(g.decl.params());
         for (i, t) in over {
             if let Some(slot) = params.get_mut(*i) {
@@ -1340,6 +1360,7 @@ impl<'a> Infer<'a> {
             (None, Some(a)) => self.resolve(&a.type_annotation),
             (None, None) => Ty::Void,
         };
+        self.composite = saved_composite;
         self.type_params.pop();
         self.file = save_file;
 
@@ -1386,10 +1407,12 @@ impl<'a> Infer<'a> {
                 self.file = body_file;
                 self.scope = scope;
                 self.type_params.push(args.clone());
+                let saved_composite = std::mem::replace(&mut self.composite, g.inner.clone());
                 self.return_inference_depth += 1;
                 let sig = self.a.fns[&name].clone();
                 let found = self.infer_body_return(body, &name, &sig);
                 self.return_inference_depth -= 1;
+                self.composite = saved_composite;
                 self.type_params.pop();
                 self.file = saved_file;
                 self.scope = saved_scope;
@@ -1617,6 +1640,7 @@ impl<'a> Infer<'a> {
                 params: ctor.map(|(items, _)| items.as_slice()).unwrap_or(empty),
                 rest: ctor.and_then(|(_, rest)| rest),
                 ret: None,
+                on_value: false,
             },
             &n.arguments,
             None,
@@ -1683,7 +1707,9 @@ impl<'a> Infer<'a> {
             self.file = body_file;
             self.scope = scope;
             self.type_params.push(args);
+            let saved_composite = std::mem::replace(&mut self.composite, g.inner.clone());
             self.tc_body_of(body, &name, &sig);
+            self.composite = saved_composite;
             self.type_params.pop();
             self.scope = save_scope;
             self.file = save_file;
@@ -1733,7 +1759,7 @@ fn mentions_unsettled(t: &TSType<'_>, names: &[String], out: &HashMap<String, Ty
 }
 
 /// The type a rest parameter declares, if it declares one.
-fn rest_type<'x>(r: &'x FormalParameterRest<'x>) -> Option<&'x TSType<'x>> {
+pub(super) fn rest_type<'x>(r: &'x FormalParameterRest<'x>) -> Option<&'x TSType<'x>> {
     Some(&r.type_annotation.as_ref()?.type_annotation)
 }
 

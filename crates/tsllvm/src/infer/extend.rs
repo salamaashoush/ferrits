@@ -912,7 +912,7 @@ impl<'a> Infer<'a> {
             mtp,
             decl_file,
             &written,
-            Decl { params: items, rest: None, ret: None },
+            Decl { params: items, rest: None, ret: None, on_value: false },
             &c.arguments,
             None,
         );
