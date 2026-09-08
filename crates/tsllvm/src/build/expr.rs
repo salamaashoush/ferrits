@@ -897,7 +897,8 @@ impl<'a> Builder<'a> {
         let sources: Vec<Ty> = {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming };
+            let widened = std::cell::RefCell::default();
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened };
             self.a.described.iter().filter(|source| {
                 matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target))
                     && relation.compatible(source, &want)

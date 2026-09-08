@@ -544,6 +544,7 @@ impl<'a> Infer<'a> {
                     && got != want
                     && !(got.is_num() && want.is_num())
                     && !self.compatible(&got, &want)
+                    && !self.rebrand(&got, &want)
                 {
                     let (g, w) = (self.a.show(&got), self.a.show(&want));
                     self.err(a.span, format!("cannot reinterpret `{g}` as `{w}`"));
@@ -1606,6 +1607,17 @@ impl<'a> Infer<'a> {
                     if ok {
                         if let Ty::Shape(idx) = i {
                             self.note_key_order(*idx, written);
+                        }
+                        // A branded layout is not one a literal can take: the
+                        // brand is a construct signature, and a literal
+                        // provides none, which is what `tsc` says of it. What
+                        // the literal is instead is the same layout without
+                        // the mark, in the same order, so `{ ... } as T` is
+                        // the rebranding `tsc` takes and the assignment is
+                        // the refusal it makes.
+                        if !w.brands.is_empty() {
+                            let (fields, iface) = (w.fields.clone(), w.iface);
+                            return Ty::Shape(self.intern_ordered(fields, iface, Vec::new()));
                         }
                         return i.clone();
                     }

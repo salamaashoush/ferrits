@@ -3362,11 +3362,56 @@ impl<'a> Emitter<'a> {
         }
         let sym = drop_symbol(owner);
         let (fields, size) = self.layout_fields(owner);
+        // The wider layouts a slot of this one may be holding, each with its
+        // own release: the relation put them there by the prefix rule, and
+        // releasing one as this layout would free the wrong size and leave
+        // the fields past the prefix undropped.
+        let wider: Vec<(u32, String)> = match owner {
+            FieldOwner::Shape(i) => self
+                .a
+                .widened
+                .get(i)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| w != i)
+                .map(|w| (w, self.layout_drop(&FieldOwner::Shape(w))))
+                .collect(),
+            _ => Vec::new(),
+        };
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
 
         self.rt_used("ts_obj_release");
         self.rt_used("ts_free");
+        if !wider.is_empty() {
+            // Which layout this is, from the number every one of them wrote
+            // into the header at allocation. A null pointer has no header;
+            // the `null` singleton and a stack object read as this layout
+            // and are persistent, so the release below does nothing to them.
+            // Bits 8 to 27 are the number, and `TS_ID_MASK` in
+            // `runtime/rt.h` is what takes the collector's marks off it.
+            let null = self.t();
+            self.line(format!("{null} = icmp eq ptr %p, null"));
+            self.line(format!("br i1 {null}, label %done, label %which"));
+            self.body.push_str("which:\n");
+            let kp = self.t();
+            self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+            let kind = self.t();
+            self.line(format!("{kind} = load i32, ptr {kp}"));
+            let shifted = self.t();
+            self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+            let tag = self.t();
+            self.line(format!("{tag} = and i32 {shifted}, 1048575"));
+            let arms: Vec<String> = wider.iter().map(|(w, _)| format!("i32 {w}, label %w{w}")).collect();
+            self.line(format!("switch i32 {tag}, label %own [ {} ]", arms.join(" ")));
+            for (w, d) in &wider {
+                let _ = writeln!(self.body, "w{w}:");
+                self.line(format!("call void @{d}(ptr %p)"));
+                self.line("br label %done");
+            }
+            self.body.push_str("own:\n");
+        }
         let dead = self.t();
         self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
         let last = self.t();
@@ -3935,13 +3980,19 @@ impl<'a> Emitter<'a> {
     ///
     /// `ts_alloc` writes `TS_OBJ_PLAIN` already, so this is only stored where
     /// it differs: a member of a discriminated union carries which one it is,
-    /// and a layout the cycle collector can walk carries its number and the bit
-    /// that says the number is there. Nothing else pays for either.
+    /// a layout the cycle collector can walk carries its number and the bit
+    /// that says the number is there, and a layout a narrower slot may hold
+    /// carries its number so the slot can release it as what it is. Nothing
+    /// else pays for any of the three.
     fn kind_word(&self, owner: &FieldOwner) -> Option<u32> {
         let union_member =
             self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| m == owner));
         let traced = self.cyclic.of(owner);
-        if !union_member && traced.is_none() {
+        // And a layout that may be released through a narrower one, or is
+        // the narrower one: `layout_drop_body` reads the number back to run
+        // the release the value actually needs.
+        let widened = matches!(owner, FieldOwner::Shape(i) if self.a.widened_layout(*i));
+        if !union_member && traced.is_none() && !widened {
             return None;
         }
         // One numbering for both, which is what `Analysis::layout_id` is: a

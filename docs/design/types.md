@@ -41,6 +41,29 @@ where they are merely assignable: a slot declared `Record<string, ArgDef>`
 once held a run of fields, and `ts_map_drop` freed something that was never a
 map.
 
+A pointer reused that way is released through the slot's type, which is the
+narrower one, so the relation records every pair it licenses by the prefix
+rule and the emitter reads the record: a layout on either side writes its
+number into the header's `kind` word at allocation, where a union member
+already keeps one, and the narrower layout's release reads it back and runs
+the wider one's. [contract.md](contract.md) carries what that closed.
+
+A layout may carry a brand. `new (_: never): T` is a construct signature
+nothing can invoke, no value of `never` existing, and TypeScript uses the
+form to make a structural type nominal: a plain object is refused where one
+is wanted, `provides no match for the signature`, and `as` is the one way to
+make one. Here the `T` such a signature answers is `Shape::brands`, part of
+the interning key the way `iface` and `null_proto` are, so a branded layout
+and the plain one with the same fields are two layouts holding the same
+bytes. The relation reads it in the prefix rule, a layout without the brand
+refused where one with it is wanted and a branded one going where its fields
+go; a literal written against a branded hint takes the plain layout in the
+branded one's order, so `{ ... } as T` is the rebranding `tsc` takes and the
+assignment is the refusal it makes; and a class extending a branded value is
+made of what the brand answers, `constructed_base` writing the signature back
+out with its one parameter of `never`. The value pays nothing: the signature
+has no entry, so at run time the value is its fields.
+
 Assignability is decided coinductively, so a layout that holds itself has an
 answer, and a two-alias cycle (`type A = { next: B | null }`, `type B = { back:
 A | null }`) reserves layouts for both. A union of layouts is a layout too, so
@@ -764,6 +787,7 @@ it. Site counts over that set, as the work went:
 | `@types/node` describing a surface this compiler is | 107 |
 | an interface that is one index signature, and a base that is a call | 75 |
 | an index signature joined with a layout, and a non-empty array | 58 |
+| a brand as a mark on the layout, and a derived layout beginning with its base's | 60 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -986,44 +1010,47 @@ were a `unique symbol` as a key, which is the reserved spelling above, and
 twenty-one more were a computed key built from a template literal. The rest are
 walls rather than gaps, and the 107 that remain are three of them and a tail.
 
-**A phantom brand**, and it is most of what is left: 25 of the 58 mention
+**A phantom brand** was most of what was left: 25 of the 58 mentioned
 `(new (_: never) => T) & X`. TypeScript's `new (_: never)` is uninstantiable,
 no value of type `never` existing, and libraries use it as a nominal brand.
-Effect's whole schema surface is branded that way, so `Schema.Defect()` is
+Effect's whole schema surface is branded that way, so `Schema.Defect()` was
 typed as a callable value carrying properties where every signature taking one
-wants the interface those properties are. A callable value keeps its properties
-in the closure's own map rather than at a layout's offsets, so relating the two
-is a conversion and not a comparison, and reading one as the other is a wrong
-load. That is the nineteen this document already counted as an interface that
-is callable and has properties, arriving from the other end.
+wants the interface those properties are. A callable value keeps its
+properties in the closure's own map rather than at a layout's offsets, so
+relating the two is a conversion and not a comparison, and reading one as the
+other is a wrong load. That was the nineteen this document already counted as
+an interface that is callable and has properties, arriving from the other end.
 
-Answering the properties instead is the shape of the fix, and it was built far
-enough to say what it costs. Four things have to move together and the fourth
-is why it is not landed.
+Answering the properties instead is what landed, and it is four things that
+had to move together. The brand stops making the interface callable, in one
+place: `call_signature_header` skips a construct signature with a parameter of
+`never`, and `brands_of` reads what it answers into `Shape::brands`, on a
+plain interface, a generic one and a type literal alike. A join every name of
+which came from one layout answers *that* layout rather than an interned copy,
+or, where the join's brands differ from the layout's, a copy in the layout's
+own order; interning a fresh one gave the members back in the canonical order
+rather than the one the base laid them out in. A derived interface's layout
+begins with its base's, which is the rule `inherit_class` already kept and
+`inherit` did not: whether `interface B extends A` was assignable to `A` came
+down to whether `A`'s names sort before `B`'s. And the brand stays in the
+relation without being the value's representation, which is the mark on the
+layout the section above describes and the piece the earlier attempt lacked;
+`tests/types/t_brand.ts` and its two `_reject` siblings pin all three
+directions against `tsc`.
 
-The brand has to stop making the interface callable, which is three places: a
-plain `interface`, a generic one, and `join_shapes` where it arrives as part of
-an intersection. A join every name of which came from one layout has to answer
-*that* layout rather than an interned copy, or the copy comes back in the
-canonical order rather than the one the base laid its members out in. And a
-derived interface's layout has to begin with its base's, which is the rule
-`inherit_class` already keeps and `inherit` did not. Whether `interface B
-extends A` was assignable to `A` came down to whether `A`'s names sort before
-`B`'s: `{ a }` with `{ a, z }` worked and `{ z }` with `{ a, z }` did not.
+With those the phantom is gone from Effect's whole reading, `Defect` is a
+`Constraint`, and three sites close. Five open, because the phantom was hiding
+them, and the reading is 60 rather than 58: `Config.ts` has `~type.parameters`
+as `any` in the base and an array in the derived, which is one slot holding a
+tagged value and a pointer and a refusal this compiler has to make; `typeof
+Json` five thousand lines above `const Json`; and `pipe` missing from a
+branded `Union` where `Constraint` wants it, twice.
 
-With those three the phantom is gone from Effect's whole reading, `Defect` is a
-`Constraint`, and three sites close. Three others open, because the phantom was
-hiding them: `Config.ts` has `~type.parameters` as `any` in the base and an
-array in the derived, which is one slot holding a tagged value and a pointer,
-and that is a refusal this compiler has to make.
-
-The fourth is the one that stops it. A brand is what makes a type nominal, and
-`tsc` refuses a plain object where a branded type is wanted for exactly that
-reason. Dropping the signature accepts it, which is the first rule in
-[contract.md](contract.md). What the brand needs is to stay in the relation
-without being the value's representation, which is a nominal mark on a layout
-and a type this compiler does not have. `just check` is green on the three,
-and the reading is 60 rather than 58, so the count is not what settles it.
+The third piece widened how reachable the release invariant in
+[contract.md](contract.md) was, a wider layout in a narrower slot freeing the
+wrong size, and the two landed together: the same commit records every
+widening the relation licenses and has the narrower layout's release dispatch
+on the header's layout number.
 
 **An index signature beside named properties**, 1 site left. `Headers` is
 `readonly [TypeId]: TypeId` and `readonly [key: string]: string` in one type,

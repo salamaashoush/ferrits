@@ -854,6 +854,14 @@ impl Analysis {
     /// number indexes, and the two run in different passes. A shape and a
     /// tuple are their own index; a class takes one past every shape, from
     /// `union_classes`, and nothing else carries a number at all.
+    /// Whether a value of this layout ever sits in a slot of a narrower one,
+    /// or is one such a slot may hold: `widened` names it on either side. A
+    /// layout this says yes for writes its number into the header when it is
+    /// allocated, which is what a release through the narrower type reads.
+    pub fn widened_layout(&self, i: u32) -> bool {
+        self.widened.contains_key(&i) || self.widened.values().any(|ws| ws.contains(&i))
+    }
+
     pub fn layout_id(&self, owner: &FieldOwner) -> Option<u32> {
         match owner {
             FieldOwner::Shape(i) | FieldOwner::Tuple(i) => Some(*i),
@@ -1221,6 +1229,19 @@ pub struct Analysis {
     pub callable_values: HashMap<SymbolId, CallableOrigin>,
     pub static_alias_calls: HashSet<(u32, NodeId)>,
     pub class_base_signatures: HashMap<String, crate::ty::FnTy>,
+    /// The wider layouts a slot of each layout may be holding: every pair the
+    /// relation licensed by the prefix rule, keyed by the narrower one and
+    /// closed under layouts that are the same under another index.
+    ///
+    /// A release goes by the slot's type, and the slot's type is the
+    /// narrower one, so without this a wider value released through it would
+    /// free the wrong size and leave the fields past the prefix undropped.
+    /// The emitter reads it twice: a layout on either side of a pair writes
+    /// its number into the header at allocation, and a release through the
+    /// narrower one reads the number back and runs the release it names.
+    /// Recorded rather than recomputed so that only what a program actually
+    /// widens pays for either.
+    pub widened: HashMap<u32, Vec<u32>>,
     pub class_own_members: HashMap<String, HashSet<String>>,
     pub local_class_symbols: HashMap<(u32, SymbolId), String>,
     pub method_instances: Vec<MethodInstance>,
@@ -1727,6 +1748,20 @@ pub struct Shape {
     /// the prefix correct: without it the second one would print with a prefix
     /// nothing gave it.
     pub null_proto: bool,
+    /// What the construct signatures nothing can invoke answer: `new (_:
+    /// never): T` needs a value of `never` and there is none, so the form
+    /// is how a library makes a structural type nominal, and Effect brands
+    /// its whole schema surface with one. Every `T` such a signature answers
+    /// is here, sorted, so two spellings of one set are one key.
+    ///
+    /// Part of the interning key, exactly as `iface` and `null_proto` are: a
+    /// branded layout and a plain one with the same fields are two layouts
+    /// holding the same bytes. What that buys is the relation. A layout with
+    /// no brand is refused where a branded one is wanted, which is `tsc`'s
+    /// `provides no match for the signature`, and a branded one goes where
+    /// its fields go. The value itself pays nothing: the signature has no
+    /// entry, so there is nothing for it to be at run time but the fields.
+    pub brands: Vec<Ty>,
 }
 
 impl Shape {
@@ -2059,6 +2094,8 @@ pub struct Infer<'a> {
     /// makes a recursive type decidable: the two are compatible unless some
     /// field reachable from them is not, and that field is still checked.
     assuming: std::cell::RefCell<HashSet<(Ty, Ty)>>,
+    /// `Analysis::widened`, gathered as the relation answers.
+    widened: std::cell::RefCell<HashSet<(u32, u32)>>,
     /// Whether literals are being read for a `const` type parameter, which is
     /// what keeps `"number"` a `"number"` rather than a `string`.
     const_ctx: bool,
@@ -2654,6 +2691,7 @@ fn analyze_once<'a>(
         deferring_at: None,
         deferred_errs: HashMap::default(),
         assuming: std::cell::RefCell::new(HashSet::default()),
+        widened: std::cell::RefCell::new(HashSet::default()),
         const_ctx: false,
         exhaustive: HashSet::default(),
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
@@ -3013,6 +3051,7 @@ fn analyze_once<'a>(
     inf.a.number_union_classes();
 
     *boxed_out = inf.boxed.borrow().iter().cloned().collect();
+    inf.a.widened = inf.widened_closed();
     Ok(inf.a)
 }
 

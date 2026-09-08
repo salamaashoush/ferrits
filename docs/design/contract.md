@@ -256,12 +256,10 @@ no constant folding of float arithmetic.
 Each of these produced a wrong answer, a leak or a double free rather than an
 error when it was broken, which is why it is written down.
 
-**One that is open.** A layout is released at the size and the field list its
-*static* type has, and shape-to-shape assignability is width subtyping: a
-layout that begins with another is one of them. The two do not hold together.
-A value of the wider layout reached through the narrower type is released as
-the narrower one, which frees the wrong size and leaves the fields past the
-prefix undropped:
+**A wider layout in a narrower slot.** A layout is released at the size and
+the field list its *static* type has, and shape-to-shape assignability is
+width subtyping: a layout that begins with another is one of them. The two did
+not hold together, and this was the open one:
 
 ```ts
 interface A { a: string }
@@ -270,15 +268,23 @@ const b: B = { a: "AYE", z: "ZED" };
 const list: A[] = [b];
 ```
 
-`tsllvm run --rc-check` answers `block was allocated as 24 bytes (object) and
-is being freed as 16`. A class in the same position is safe, because a
-polymorphic one carries a vtable whose slot zero is its exact release, which is
-what that slot is for; a shape has no such word and its release is chosen at
-the site. Closing it means giving a shape the same header, which is a layout
-change for every shape a wider one is assignable to, or narrowing the relation
-to layout equality, which refuses a relation every TypeScript program uses.
-Whichever it is, it is a decision about what a shape costs rather than a fix,
-and it is the same wall [types.md](types.md) names under Effect.
+`tsllvm run --rc-check` answered `block was allocated as 24 bytes (object) and
+is being freed as 16`, and the fields past the prefix were never dropped. A
+class in the same position was always safe, because a polymorphic one carries
+a vtable whose slot zero is its exact release; a shape has no such word, and
+giving it one would have been eight bytes on every object. What it has instead
+is the header it already carries: the `kind` word holds a layout number in
+bits 8 to 27 for a member of a discriminated union, and now for every layout
+on either side of a widening the relation licensed. `Analysis::widened` is
+that record, written by the one prefix rule in `relation.rs` and closed over
+layouts that are the same under another index, and `emit.rs` reads it twice:
+`kind_word` writes the number at allocation, and a release through the
+narrower layout reads it back and runs the release it names, exactly as a
+union's does. Nothing outside a widened pair pays for either.
+`tests/conformance/layout_widened_release.ts` is the program above with a
+third layout and a field slot, under the `rc` group. The relation is still
+the only place the rule is written; a second reader of the field lists that
+does not record would reopen this.
 
 **The MIR and reference counting.** `Const::Null` is the `null` value and not a
 null pointer; a helper taking an optional pointer wants `Const::Undef`. Build

@@ -13,6 +13,8 @@ pub(crate) struct TypeRelation<'a> {
     pub a: &'a Analysis,
     pub boxed: &'a RefCell<BTreeSet<Ty>>,
     pub assuming: &'a RefCell<FxHashSet<(Ty, Ty)>>,
+    /// `Analysis::widened`, written as the prefix rule answers.
+    pub widened: &'a RefCell<FxHashSet<(u32, u32)>>,
 }
 
 impl TypeRelation<'_> {
@@ -224,15 +226,11 @@ impl TypeRelation<'_> {
             // fields are the same in a different order is a different layout,
             // and answering it would mean copying the object and losing the
             // identity a caller can observe.
-            (Ty::Shape(a), Ty::Shape(b)) => {
-                let (sa, sb) = (&self.a.shapes[*a as usize], &self.a.shapes[*b as usize]);
-                sa.fields.len() >= sb.fields.len()
-                    && sa
-                        .fields
-                        .iter()
-                        .zip(&sb.fields)
-                        .all(|(x, y)| x.name == y.name && self.same_slot(&x.ty, &y.ty))
-            }
+            //
+            // And a brand the target carries has to be met: a layout without
+            // one is `tsc`'s `provides no match for the signature`, which is
+            // the whole of what a brand is for.
+            (Ty::Shape(a), Ty::Shape(b)) => self.widens(*a, *b),
             (g, Ty::Opt(w, _)) => self.compatible(g, w),
             // `never` is the bottom type: nothing ever produces a value of it,
             // so it stands in wherever a value is wanted. `Promise.reject`
@@ -329,18 +327,63 @@ impl TypeRelation<'_> {
         let (Ty::Shape(a) | Ty::Iface(a)) = got.inner() else {
             return false;
         };
-        let (Some(sa), Some(sb)) = (
-            self.a.shapes.get(*a as usize),
-            self.a.shapes.get(i as usize),
-        ) else {
+        if self.a.shapes.get(*a as usize).is_none() || self.a.shapes.get(i as usize).is_none() {
             return false;
-        };
-        sa.fields.len() >= sb.fields.len()
+        }
+        self.widens(*a, i)
+    }
+
+    /// The prefix rule: whether layout `a` begins with layout `b`, so a
+    /// pointer to the first is a pointer to the second, and meets the brand
+    /// `b` carries. The one place it is written, because the answer is
+    /// recorded: a wider layout in a narrower slot is released through the
+    /// slot's type, and `Analysis::widened` is what lets the emitter release
+    /// it as what it is.
+    fn widens(&self, a: u32, b: u32) -> bool {
+        let (sa, sb) = (&self.a.shapes[a as usize], &self.a.shapes[b as usize]);
+        let holds = sa.fields.len() >= sb.fields.len()
             && sa
                 .fields
                 .iter()
                 .zip(&sb.fields)
                 .all(|(x, y)| x.name == y.name && self.same_slot(&x.ty, &y.ty))
+            && self.branded(a, b);
+        // A witness slot holds no layout, so a pair with an interface on
+        // either side is never released through the narrower type.
+        if holds && sa.fields.len() > sb.fields.len() && !sa.iface && !sb.iface {
+            self.widened.borrow_mut().insert((a, b));
+        }
+        holds
+    }
+
+    /// Whether a value of layout `got` meets every brand layout `want`
+    /// carries, which is what a construct signature nothing can invoke asks
+    /// of a value: that it was declared with one answering something the
+    /// target's answers. `Shape::brands` is what a brand is.
+    fn branded(&self, got: u32, want: u32) -> bool {
+        let (sg, sw) = (&self.a.shapes[got as usize], &self.a.shapes[want as usize]);
+        sw.brands.iter().all(|w| sg.brands.iter().any(|g| self.compatible(g, w)))
+    }
+
+    /// Whether two layouts hold the same things in the same places, which is
+    /// `same_layout` asked from outside: the emitter wants it to know which
+    /// layouts a slot may be releasing.
+    pub fn interchangeable(&self, a: u32, b: u32) -> bool {
+        self.same_layout(a, b, &mut Vec::new())
+    }
+
+    /// Whether an assertion from `got` to `want` changes the brand and
+    /// nothing else, which is how a program makes a branded value at all: a
+    /// brand is a signature no value has, so `tsc` refuses every assignment
+    /// into one and takes `as`, the two types overlapping in the other
+    /// direction. Here the assertion is free exactly where it is that: the
+    /// same fields in the same order under the same slots, so the pointer is
+    /// reused, is released the same way, and only the relation sees a change.
+    pub fn rebrand(&self, got: &Ty, want: &Ty) -> bool {
+        let (Ty::Shape(a), Ty::Shape(b)) = (got.inner(), want.inner()) else { return false };
+        got.is_opt() == want.is_opt()
+            && !self.a.shapes[*b as usize].brands.is_empty()
+            && self.same_layout(*a, *b, &mut Vec::new())
     }
 
     fn satisfies(&self, got: &Ty, i: u32) -> bool {

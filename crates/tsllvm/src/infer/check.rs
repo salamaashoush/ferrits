@@ -20,7 +20,12 @@ enum MemberBody<'a> {
 
 impl<'a> Infer<'a> {
     fn type_relation(&self) -> crate::relation::TypeRelation<'_> {
-        crate::relation::TypeRelation { a: &self.a, boxed: &self.boxed, assuming: &self.assuming }
+        crate::relation::TypeRelation {
+            a: &self.a,
+            boxed: &self.boxed,
+            assuming: &self.assuming,
+            widened: &self.widened,
+        }
     }
 
     pub(super) fn typecheck(&mut self, program: &'a Program<'a>) {
@@ -819,6 +824,54 @@ impl<'a> Infer<'a> {
         self.type_relation().compatible(got, want)
     }
 
+    /// Whether `got as want` is a brand and nothing else: `TypeRelation::rebrand`.
+    pub fn rebrand(&self, got: &Ty, want: &Ty) -> bool {
+        self.type_relation().rebrand(got, want)
+    }
+
+    /// `Analysis::widened`, from the pairs the relation recorded.
+    ///
+    /// Closed under layouts that are the same layout under another index,
+    /// on both sides. Two instantiations of one generic interface are two
+    /// indices holding one field list, and a value of either sits in a slot
+    /// of the other without the relation recording anything, so a wider
+    /// value that reached a narrow slot through one twin is released
+    /// through the other: what a narrow slot may be releasing is every twin
+    /// of every layout recorded against every twin of its own.
+    pub(super) fn widened_closed(&self) -> HashMap<u32, Vec<u32>> {
+        let pairs: Vec<(u32, u32)> = self.widened.borrow().iter().copied().collect();
+        if pairs.is_empty() {
+            return HashMap::default();
+        }
+        let relation = self.type_relation();
+        let layouts: Vec<u32> =
+            (0..self.a.shapes.len() as u32).filter(|i| !self.a.shapes[*i as usize].iface).collect();
+        let twins = |of: u32| -> Vec<u32> {
+            let len = self.a.shapes[of as usize].fields.len();
+            layouts
+                .iter()
+                .copied()
+                .filter(|i| {
+                    *i == of
+                        || (self.a.shapes[*i as usize].fields.len() == len
+                            && relation.interchangeable(*i, of))
+                })
+                .collect()
+        };
+        let mut out: HashMap<u32, Vec<u32>> = HashMap::default();
+        for (wide, narrow) in pairs {
+            let wides = twins(wide);
+            for a in twins(narrow) {
+                out.entry(a).or_default().extend(wides.iter().copied());
+            }
+        }
+        for list in out.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        out
+    }
+
     /// The iteration member a class declares, where it is a generator this
     /// loop can drive. A member under that name that is not one is no answer:
     /// what a `for...of` needs is a state machine to step.
@@ -835,6 +888,19 @@ impl<'a> Infer<'a> {
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
         if !self.compatible(got, want) {
             let (w, g) = (self.a.show(want).to_string(), self.a.show(got).to_string());
+            // The same layout under a brand the value was not given, which is
+            // what `tsc` says of it: the fields are not what is wrong.
+            if self.rebrand(got, want)
+                && let Ty::Shape(i) = want.inner()
+                && let Some(b) = self.a.shapes[*i as usize].brands.first()
+            {
+                let b = self.a.show(b).to_string();
+                self.err(
+                    span,
+                    format!("`{g}` provides no match for the signature `new (_: never): {b}` that `{w}` carries"),
+                );
+                return;
+            }
             // Two layouts can render the same and be different: an interface
             // with a type parameter is a layout per instantiation, and both
             // carry the name it was declared with. Saying which field

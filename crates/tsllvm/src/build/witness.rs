@@ -17,7 +17,8 @@ impl<'a> Builder<'a> {
             let Ty::Fn(target) = field.ty.inner() else { entries.push(None); continue };
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming };
+            let widened = std::cell::RefCell::default();
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened };
             let Some(source) = relation.bound_method(receiver, &field.name) else {
                 entries.push(None);
                 continue;

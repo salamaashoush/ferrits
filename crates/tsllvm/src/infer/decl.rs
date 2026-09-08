@@ -1479,6 +1479,7 @@ impl<'a> Infer<'a> {
             let outer_shape = self.cur_shape;
             self.cur_shape = self.shape_by_name[file].get(name).copied();
             let callable = self.call_signature(&d.body.body);
+            let brands = self.brands_of(&d.body.body);
             self.cur_shape = outer_shape;
             if let Some(mut f) = callable {
                 if let Some(&idx) = self.shape_by_name[file].get(name)
@@ -1544,6 +1545,7 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            sh.brands = merge_brands(std::mem::take(&mut sh.brands), brands);
             if d.extends.is_empty() {
                 continue;
             }
@@ -1607,6 +1609,9 @@ impl<'a> Infer<'a> {
         let own_keys = self.a.shapes[idx as usize].keys.clone();
         let mut keys: Vec<String> = Vec::new();
         let mut conflicts: Vec<Conflict> = Vec::new();
+        // Every name a base holds, so the derived layout can begin with theirs.
+        let mut base_names: Vec<String> = Vec::new();
+        let mut brands: Vec<Ty> = Vec::new();
         for h in clauses {
             let Some(base) = self.heritage_shape(h) else { continue };
             let name = dotted(&h.type_name).unwrap_or_default();
@@ -1623,6 +1628,12 @@ impl<'a> Infer<'a> {
                 seen.pop();
             }
             let inherited = self.a.shapes[base as usize].clone();
+            for f in &inherited.fields {
+                if !base_names.contains(&f.name) {
+                    base_names.push(f.name.clone());
+                }
+            }
+            brands.extend(inherited.brands.iter().cloned());
             Self::merge_base(&mut fields, &mut keys, &inherited, &name, span, &mut conflicts);
         }
         for k in own_keys {
@@ -1630,10 +1641,13 @@ impl<'a> Infer<'a> {
                 keys.push(k);
             }
         }
-        fields.sort_by(layout_cmp);
+        fields = base_first(fields, &base_names);
         let sh = &mut self.a.shapes[idx as usize];
         sh.fields = fields;
         sh.keys = keys;
+        // A brand is inherited the way a member is: the derived interface's
+        // construct signatures are its own and its bases'.
+        sh.brands = merge_brands(std::mem::take(&mut sh.brands), brands);
         // Now that the layout is whole. A member narrowed to the interface
         // being built is the base's member with the same fields at the same
         // offsets, and the walk that decides so has to be able to see them.
@@ -2067,10 +2081,15 @@ impl<'a> Infer<'a> {
                     c.type_parameters.as_deref(), &c.params,
                     c.return_type.as_ref().map(|a| &a.type_annotation),
                 ),
-                TSSignature::TSConstructSignatureDeclaration(c) if construct => self.declared_signature(
-                    c.type_parameters.as_deref(), &c.params,
-                    c.return_type.as_ref().map(|a| &a.type_annotation),
-                ),
+                // A brand is not an entry: nothing can invoke it, so it is
+                // not what makes the type callable, and `brands_of` is what
+                // reads it.
+                TSSignature::TSConstructSignatureDeclaration(c) if construct && !is_brand(c) => {
+                    self.declared_signature(
+                        c.type_parameters.as_deref(), &c.params,
+                        c.return_type.as_ref().map(|a| &a.type_annotation),
+                    )
+                }
                 _ => continue,
             };
             sigs.push(sig);
@@ -2082,6 +2101,28 @@ impl<'a> Infer<'a> {
         }?;
         sig.construct = construct;
         Some(sig)
+    }
+
+    /// What the construct signatures nothing can invoke answer, which is the
+    /// brand a layout carries: `Shape::brands` says what it is for.
+    ///
+    /// Resolved in the same scope the members are, so a generic brand's `T`
+    /// is the argument the instantiation bound.
+    fn brands_of(&mut self, members: &'a [TSSignature<'a>]) -> Vec<Ty> {
+        let mut brands: Vec<Ty> = Vec::new();
+        for m in members {
+            let TSSignature::TSConstructSignatureDeclaration(c) = m else { continue };
+            if !is_brand(c) {
+                continue;
+            }
+            let sig = self.declared_signature(
+                c.type_parameters.as_deref(),
+                &c.params,
+                c.return_type.as_ref().map(|a| &a.type_annotation),
+            );
+            brands.push(sig.ret);
+        }
+        merge_brands(brands, Vec::new())
     }
 
     /// The one entry an overload set has, and the set recorded beside it.
@@ -2261,6 +2302,9 @@ impl<'a> Infer<'a> {
                     "an index signature and named properties in one type have no single \
                      representation; a type is either a layout or a record",
                 ),
+                // A brand is not a member: `brands_of` reads it and the layout
+                // carries it, and there is no entry for a layout to be missing.
+                TSSignature::TSConstructSignatureDeclaration(c) if is_brand(c) => {}
                 other => self.err(
                     other.span(),
                     format!("{} is outside the supported subset", member_kind(other)),
@@ -3291,7 +3335,7 @@ impl<'a> Infer<'a> {
             if let Some(f) = &mut callable
                 && !d.extends.is_empty()
             {
-                let mut fields = self.inherited_fields(&d.extends);
+                let (mut fields, _) = self.inherited_fields(&d.extends);
                 if let Some(properties) = f.properties {
                     for own in self.a.shapes[properties as usize].fields.clone() {
                         match fields.iter_mut().find(|field| field.name == own.name) {
@@ -3337,17 +3381,20 @@ impl<'a> Infer<'a> {
         // plain ones: the arguments do not exist until there is a use.
         let outer_unfilled = std::mem::take(&mut self.base_unfilled);
         let outer_unnamed = std::mem::take(&mut self.key_unnamed);
-        let inherited = self.inherited_fields(&d.extends);
+        let (inherited, inherited_brands) = self.inherited_fields(&d.extends);
         let value = self.index_value(&d.body.body);
         let built = match value {
             Some(v) => Some(Ty::Dict(Box::new(v))),
             None => {
                 let outer = self.cur_shape.replace(idx);
                 let own = self.signature_fields(&d.body.body);
+                let brands = self.brands_of(&d.body.body);
                 self.cur_shape = outer;
                 // The base first, which is the order the declaration reads in
                 // and the order `{ ...base, ...own }` enumerates in. A name
                 // the derived interface declares again is the derived one's.
+                let base_names: Vec<String> =
+                    inherited.iter().map(|f| f.name.clone()).collect();
                 let mut fields = inherited;
                 for f in own {
                     match fields.iter().position(|b: &Field| b.name == f.name) {
@@ -3356,7 +3403,7 @@ impl<'a> Infer<'a> {
                     }
                 }
                 let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
-                fields.sort_by(layout_cmp);
+                fields = base_first(fields, &base_names);
                 // Whether a value satisfies it or has it, read off the members
                 // the way a plain interface reads it. The reservation says
                 // witness so that a cycle through one is not a layout no class
@@ -3369,6 +3416,7 @@ impl<'a> Infer<'a> {
                 sh.iface = methods;
                 sh.fields = fields;
                 sh.keys = keys;
+                sh.brands = merge_brands(brands, inherited_brands);
                 None
             }
         };
@@ -3395,8 +3443,9 @@ impl<'a> Infer<'a> {
     /// imported `$ZodType` are both a type reference and neither is a name in
     /// this file's interface table. A clause that does not resolve to a layout
     /// contributes nothing and says so once.
-    fn inherited_fields(&mut self, extends: &'a [TSInterfaceHeritage<'a>]) -> Vec<Field> {
+    fn inherited_fields(&mut self, extends: &'a [TSInterfaceHeritage<'a>]) -> (Vec<Field>, Vec<Ty>) {
         let mut out: Vec<Field> = Vec::new();
+        let mut brands: Vec<Ty> = Vec::new();
         for heritage in extends {
             let Some(bi) = self.heritage_shape(heritage) else { continue };
             // A base with no members yet is one `define_types` has not
@@ -3412,8 +3461,9 @@ impl<'a> Infer<'a> {
                     None => out.push(f),
                 }
             }
+            brands.extend(self.a.shapes[bi as usize].brands.iter().cloned());
         }
-        out
+        (out, merge_brands(brands, Vec::new()))
     }
 
     /// The arguments a use gives a generic declaration, filled out with the
@@ -4072,7 +4122,29 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, false, false, Vec::new())
+        self.intern_layout(fields, false, false, Vec::new(), Vec::new(), false)
+    }
+
+    /// The same, for a type literal, which says two more things. Whether
+    /// every member was written as a method, which is interned apart from
+    /// the layout with the same field types and is what keeps a record of
+    /// function-typed properties a record. And the brand it carries, which
+    /// `Shape::brands` says is part of the key: `{ new (_: never): T }` has
+    /// no field and is not the empty layout.
+    pub(super) fn intern_branded(&mut self, fields: Vec<Field>, iface: bool, brands: Vec<Ty>) -> u32 {
+        self.intern_layout(fields, iface, false, Vec::new(), brands, false)
+    }
+
+    /// The same, for a layout whose order is already decided.
+    ///
+    /// A join every name of which came from one layout is that layout, and
+    /// where it cannot answer that layout itself, its brand being a different
+    /// set, what it answers has to begin the way the contributor does or a
+    /// value of it is not one of the contributor. So the fields arrive in the
+    /// contributor's order and are not sorted; the key is the sequence, and a
+    /// sorted layout that happens to read the same is the same layout.
+    pub(super) fn intern_ordered(&mut self, fields: Vec<Field>, iface: bool, brands: Vec<Ty>) -> u32 {
+        self.intern_layout(fields, iface, false, Vec::new(), brands, true)
     }
 
     /// The same, for a layout standing for an object made without a
@@ -4081,7 +4153,7 @@ impl<'a> Infer<'a> {
     /// literal that happens to have those fields print differently, and one
     /// layout cannot print two ways.
     pub(super) fn intern_row(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, false, true, Vec::new())
+        self.intern_layout(fields, false, true, Vec::new(), Vec::new(), false)
     }
 
     /// The same, for a row whose cells sqlite described.
@@ -4097,14 +4169,7 @@ impl<'a> Infer<'a> {
         fields: Vec<Field>,
         cells: Vec<crate::infer::Cell>,
     ) -> u32 {
-        self.intern_layout(fields, false, true, cells)
-    }
-
-    /// The same, for a type every member of which was written as a method.
-    /// Interned apart from the layout with the same field types, which is what
-    /// keeps a record of function-typed properties a record.
-    pub(super) fn intern_iface(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, true, false, Vec::new())
+        self.intern_layout(fields, false, true, cells, Vec::new(), false)
     }
 
     fn intern_layout(
@@ -4113,6 +4178,8 @@ impl<'a> Infer<'a> {
         iface: bool,
         null_proto: bool,
         cells: Vec<crate::infer::Cell>,
+        brands: Vec<Ty>,
+        ordered: bool,
     ) -> u32 {
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
         // The cells travel with the fields through the sort, so what is
@@ -4124,7 +4191,9 @@ impl<'a> Infer<'a> {
         } else {
             fields.into_iter().map(|f| (f, crate::infer::Cell::Any)).collect()
         };
-        pairs.sort_by(|a, b| layout_cmp(&a.0, &b.0));
+        if !ordered {
+            pairs.sort_by(|a, b| layout_cmp(&a.0, &b.0));
+        }
         let cells: Vec<crate::infer::Cell> = pairs.iter().map(|p| p.1).collect();
         let fields: Vec<Field> = pairs.into_iter().map(|p| p.0).collect();
         let mark = if iface {
@@ -4134,11 +4203,14 @@ impl<'a> Infer<'a> {
         } else {
             ""
         };
-        let key: Vec<(String, Ty)> = fields
+        let mut key: Vec<(String, Ty)> = fields
             .iter()
             .zip(&cells)
             .map(|(f, c)| (format!("{mark}{}{}", cell_mark(*c), f.name), f.ty.clone()))
             .collect();
+        // Under a name no property can have, so a brand and a field never
+        // read as one key.
+        key.extend(brands.iter().map(|b| ("\u{0}new".to_string(), b.clone())));
         if let Some(i) = self.shape_intern.get(&key) {
             let sh = &mut self.a.shapes[*i as usize];
             match merge_keys(&sh.keys, &keys) {
@@ -4156,6 +4228,7 @@ impl<'a> Infer<'a> {
             keys,
             key_conflict: false,
             null_proto,
+            brands,
         });
         self.shape_intern.insert(key, idx);
         if described {
@@ -5333,11 +5406,8 @@ impl<'a> Infer<'a> {
                 }
                 let methods = Self::all_methods(&l.members);
                 let fields = self.signature_fields(&l.members);
-                let i = if methods {
-                    self.intern_iface(fields)
-                } else {
-                    self.intern_shape(fields)
-                };
+                let brands = self.brands_of(&l.members);
+                let i = self.intern_branded(fields, methods, brands);
                 self.a.shape_ty(i)
             }
             TSType::TSConstructorType(c) => {
@@ -5481,6 +5551,18 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(sig) = self.fn_sig(&name) {
                     return Ty::Fn(Box::new(sig.as_value()));
+                }
+                // A `const` further down the file than the type that names it.
+                // `interface Defect extends decodeTo<Unknown, typeof Json>` is
+                // written five thousand lines above `const Json`, and the walk
+                // that types a value has not reached it. Resolving it from its
+                // own source is what `ensure_const_type` is for, and asking
+                // here is the last thing before saying the name is unknown.
+                if let Some(sym) = self.sym_of(id) {
+                    self.ensure_const_type(sym);
+                    if let Some(t) = self.a.var_ty.get(&sym) {
+                        return t.clone();
+                    }
                 }
                 self.err(q.span, format!("`typeof {name}` names nothing this file declares"));
                 Ty::Error
@@ -5928,7 +6010,13 @@ impl<'a> Infer<'a> {
         // keys. Read after the loop, because a join of nothing but index
         // signatures is one and a join with a layout in it is the layout.
         let mut indexed: Vec<Ty> = Vec::new();
+        // Every brand a part carries, which the join carries too: a value of
+        // `A & B` is a value of both, so it has to satisfy what either asks.
+        let mut brands: Vec<Ty> = Vec::new();
         let mut named = 0usize;
+        // The layouts that contributed a name, so a join that is one of them
+        // can answer that one rather than a copy of it under a fresh index.
+        let mut contributors: Vec<u32> = Vec::new();
         let callable = parts.iter().any(|part| matches!(part.inner(), Ty::Fn(_)));
         for (p, t) in parts.iter().zip(written) {
             let idx = match p.inner() {
@@ -5964,6 +6052,12 @@ impl<'a> Infer<'a> {
             };
             named += 1;
             let from = self.a.shapes[idx as usize].clone();
+            brands.extend(from.brands.iter().cloned());
+            // Only a part that brings a name of its own. A brand's layout is
+            // empty, so it is not what the join could be answering.
+            if !from.fields.is_empty() && !contributors.contains(&idx) {
+                contributors.push(idx);
+            }
             // In the order the shape enumerates rather than the order it lays
             // out, because that is what the result enumerates in and
             // `intern_shape` reads the order it is given.
@@ -6043,11 +6137,44 @@ impl<'a> Infer<'a> {
             if !fields.is_empty() { signature.properties = Some(self.intern_shape(fields)); }
             return Ty::Fn(Box::new(signature));
         }
+        let brands = merge_brands(brands, Vec::new());
         if fields.is_empty() {
+            if !brands.is_empty() {
+                return Ty::Shape(self.intern_branded(fields, false, brands));
+            }
             self.err(span, "`&` with nothing on either side has no layout");
             return Ty::Error;
         }
-        Ty::Shape(self.intern_shape(fields))
+        // A join every name of which came from one layout *is* that layout, and
+        // answering it keeps the offsets it already has. `Brand<T> & Defect` is
+        // the case: a brand contributes no name, so the join is `Defect`, and
+        // interning a copy instead gave the members back in the canonical
+        // order rather than the one the base laid them out in, which is what
+        // stopped the copy being assignable to `Defect`'s own base.
+        //
+        // Unless the brands differ, which is that same example: the join asks
+        // for what `Brand<T>` asks for and `Defect` alone does not, so it is a
+        // layout of its own, and one that begins the way `Defect` does.
+        if let [only] = contributors[..]
+            && self.a.shapes[only as usize].fields.len() == fields.len()
+            // By name rather than in order: the join reads each part in the
+            // order it enumerates and the layout is in the order it lays out,
+            // and having the same names with the same types is what makes the
+            // two the same layout.
+            && fields.iter().all(|f| {
+                self.a.shapes[only as usize]
+                    .field(&f.name)
+                    .is_some_and(|(_, own)| own.ty == f.ty && own.repr == f.repr)
+            })
+        {
+            let own = &self.a.shapes[only as usize];
+            if own.brands == brands {
+                return Ty::Shape(only);
+            }
+            let (fields, iface) = (own.fields.clone(), own.iface);
+            return Ty::Shape(self.intern_ordered(fields, iface, brands));
+        }
+        Ty::Shape(self.intern_branded(fields, false, brands))
     }
 
     /// What a `true` from this function proves, where its return type says so.
@@ -6820,13 +6947,35 @@ impl<'a> Infer<'a> {
         if matches!(ty, Ty::Error) {
             return (None, true);
         }
-        let Ty::Fn(sig) = ty else { return (None, false) };
+        // A branded layout is a base too. `Context.Service<Self, S>()(id)`
+        // answers `ServiceClass & { make }`, whose `new (_: never)` can never
+        // be called and still says what a class extending it is made of. The
+        // signature is the brand's, written back out: one parameter of
+        // `never`, so a `new` through the derived class is refused the way
+        // `tsc` refuses it, and the members are the whole layout, which for
+        // that join is every static the base has and not the half the brand
+        // was written on.
+        let (sig, properties) = match ty {
+            Ty::Fn(sig) => {
+                let properties = sig.properties;
+                (sig, properties)
+            }
+            Ty::Shape(idx) | Ty::Iface(idx) => match self.narrowest_brand(idx) {
+                Some(ret) => {
+                    let mut sig = crate::ty::FnTy::new(vec![Ty::Never], ret);
+                    sig.construct = true;
+                    sig.properties = Some(idx);
+                    (Box::new(sig), Some(idx))
+                }
+                None => return (None, false),
+            },
+            _ => return (None, false),
+        };
         if !sig.construct {
             return (None, false);
         }
         self.a.class_base_signatures.insert(key.to_string(), (*sig).clone());
         let ret = sig.ret.inner().clone();
-        let properties = sig.properties;
         let found = actual
             .or_else(|| self.constructor_class(expression))
             .or_else(|| match ret {
@@ -6842,6 +6991,19 @@ impl<'a> Infer<'a> {
                 _ => None,
             });
         (found, false)
+    }
+
+    /// The brand that says most about what a layout constructs: the one every
+    /// other brand it carries would take. `Opaque<Self, S>` carries its own
+    /// `S["Type"] & Brand` and the `{}` it inherits from `Bottom`, and a class
+    /// extending one is made of the first.
+    fn narrowest_brand(&mut self, idx: u32) -> Option<Ty> {
+        let brands = self.a.shapes.get(idx as usize)?.brands.clone();
+        let narrowest = brands
+            .iter()
+            .find(|b| brands.iter().all(|o| o == *b || self.compatible(b, o)))
+            .or(brands.first())?;
+        Some(narrowest.clone())
     }
 
     /// A class standing for the layout a construct signature answers.
@@ -8785,6 +8947,59 @@ pub(super) fn required_args(params: &FormalParameters<'_>) -> usize {
 /// one and a call through it checked argument against parameter by position.
 /// `FnTy::rest` is that way, so the minimum is now the ordinary one and
 /// `join("-")` compiles.
+/// A derived layout begins with its base's, which is the rule a class already
+/// keeps: `inherit_class` writes `b.fields` before the class's own and says
+/// why. An interface sorted the two together, so whether `interface B extends
+/// A` was assignable to `A` came down to whether `A`'s names sort before
+/// `B`'s, and `{ z }` with `{ a, z }` shares no prefix.
+///
+/// Only the names the bases did not give it are sorted. Theirs keep the order
+/// the base laid them out in, so the prefix holds at every depth and a read
+/// through the base type is at the offset the base has.
+fn base_first(fields: Vec<Field>, base_names: &[String]) -> Vec<Field> {
+    if base_names.is_empty() {
+        let mut fields = fields;
+        fields.sort_by(layout_cmp);
+        return fields;
+    }
+    let mut own: Vec<Field> =
+        fields.iter().filter(|f| !base_names.contains(&f.name)).cloned().collect();
+    own.sort_by(layout_cmp);
+    let mut ordered: Vec<Field> = Vec::with_capacity(fields.len());
+    for name in base_names {
+        if let Some(f) = fields.iter().find(|f| f.name == *name) {
+            ordered.push(f.clone());
+        }
+    }
+    ordered.extend(own);
+    ordered
+}
+
+/// Whether a construct signature is one nothing can invoke: a parameter of
+/// `never`, which no value has. TypeScript uses the form as a brand, and
+/// `Shape::brands` is where one lands.
+///
+/// Read off the spelling rather than the resolved type, because the two
+/// readers of it walk the members before any is resolved, and one predicate
+/// is what keeps them agreeing about which member is a brand.
+fn is_brand(c: &TSConstructSignatureDeclaration<'_>) -> bool {
+    c.params.items.iter().any(|p| {
+        p.type_annotation
+            .as_ref()
+            .is_some_and(|a| matches!(a.type_annotation, TSType::TSNeverKeyword(_)))
+    })
+}
+
+/// Two sets of brands as one, sorted and without repeats, so that the order
+/// the parts of a join or the clauses of an `extends` were written in does
+/// not make two keys of one set.
+fn merge_brands(mut own: Vec<Ty>, inherited: Vec<Ty>) -> Vec<Ty> {
+    own.extend(inherited);
+    own.sort();
+    own.dedup();
+    own
+}
+
 pub(super) fn type_min_args(params: &FormalParameters<'_>, _total: usize) -> usize {
     required_args(params)
 }
