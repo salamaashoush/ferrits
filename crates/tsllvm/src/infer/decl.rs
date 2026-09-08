@@ -1692,6 +1692,26 @@ impl<'a> Infer<'a> {
     fn heritage_shape(&mut self, heritage: &'a TSInterfaceHeritage<'a>) -> Option<u32> {
         let base = self.named_ty(heritage.span, &heritage.type_name, heritage.type_arguments.as_deref());
         if let Some(shape) = base.named_shape() { return Some(shape); }
+        // A class is an object type, and a program saying so is ordinary:
+        // `interface YieldableError extends Error` is what Effect writes for
+        // the error protocol every one of its failures joins, and node's own
+        // `Error` is a class here rather than a layout. What the interface
+        // inherits is the class's data members, which is what a value of it
+        // has to carry; the surface's own methods are reached through the
+        // receiver as they are on any value of that class.
+        // Only once the class has members. A program's own class is reserved
+        // blank and filled by `define_classes`, which runs after this file's
+        // `define_types`, so taking a blank one here would inherit nothing and
+        // say so nowhere. A class declared in a file this one imports is whole
+        // by now, and so is every class this compiler declares itself, which
+        // is the case Effect needs.
+        if let Ty::Class(name) = base.inner()
+            && let Some(info) = self.a.classes.get(name)
+            && (!info.fields.is_empty() || !info.methods.is_empty() || info.has_ctor)
+        {
+            let fields = info.fields.clone();
+            return Some(self.intern_shape(fields));
+        }
         if !matches!(base.inner(), Ty::Error | Ty::Fn(_)) {
             self.err(heritage.span, "a base has to name an object type");
         }
