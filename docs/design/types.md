@@ -762,6 +762,8 @@ it. Site counts over that set, as the work went:
 | `Exclude` over a non-set, and `keyof` of `unknown` | 138 |
 | an ambient module declared in more than one file | 122 |
 | `@types/node` describing a surface this compiler is | 107 |
+| an interface that is one index signature, and a base that is a call | 75 |
+| an index signature joined with a layout, and a non-empty array | 58 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -775,7 +777,15 @@ has had no expression checked at all. Effect is the first library big enough
 for the difference to matter: with the checkpoint lifted, the same set read
 26,833 sites when this branch began.
 
-**The last two rows are not Effect's code.** The reading was 414 sites in 103
+**The last four rows are what this branch did after that**, taking 107 to 58.
+An interface whose one member is an index signature is the record its `type`
+spelling already was. A base that is a call names what its construct signature
+makes, and a signature answering a layout gets a class standing for it. An
+index signature joined with a layout is the layout. And `[A, ...Array<A>]` is a
+non-empty array rather than a refusal. All nine corpus programs read the same
+58.
+
+**Two rows before them are not Effect's code.** The reading was 414 sites in 103
 files, and 307 of them were in `@types/node` and the `undici-types` it pulls:
 declarations of node's surface, in files no program imports from, describing
 what `crates/tsllvm/src/api/` already describes. `dep` has always answered a
@@ -976,34 +986,42 @@ were a `unique symbol` as a key, which is the reserved spelling above, and
 twenty-one more were a computed key built from a template literal. The rest are
 walls rather than gaps, and the 107 that remain are three of them and a tail.
 
-**A base that is a call**, 14 sites and the 11 in `SqlError.ts` behind them.
-`class X extends Context.Service<X, S>()(id, opts)` and
-`class X extends Schema.TaggedError<X>(id)(tag, fields)` name a base whose type
-is `ServiceClass<...> & { readonly make: ... }`: an interface carrying a
-`new(_: never)` signature, intersected with an object type. The factory is a
-`const` over an implementation cast to `any`, so there is no declaration for
-the closed world to compile again and the base is a class value the program
-makes while it runs. `resolve_base_expressions` wants a `Ty::Fn` whose
-`construct` is set and a concrete class to name; an intersection is neither,
-which is what `(new (never) => { }) & Defect` reads as at every call that
-passes one.
+**A phantom brand**, and it is most of what is left: 25 of the 58 mention
+`(new (_: never) => T) & X`. TypeScript's `new (_: never)` is uninstantiable,
+no value of type `never` existing, and libraries use it as a nominal brand.
+Effect's whole schema surface is branded that way, so `Schema.Defect()` is
+typed as a callable value carrying properties where every signature taking one
+wants the interface those properties are. A callable value keeps its properties
+in the closure's own map rather than at a layout's offsets, so relating the two
+is a conversion and not a comparison, and reading one as the other is a wrong
+load. That is the nineteen this document already counted as an interface that
+is callable and has properties, arriving from the other end.
 
-**An index signature beside named properties**, 6 sites directly and the 11
-mapped-type sites and much of the 10 `&` ones as cascades of it. `Struct.Fields`
-is a `Record<string, Schema.Top>`, so `keyof F` in
-`{ readonly [K in keyof F]: F[K][S] }` is `<refused>` before the mapped type is
-reached. A type here is a layout or a dictionary and this asks to be both.
+Answering the properties instead is the shape of the fix and it does not stand
+alone. Tried, the type becomes `{ kind: string; defect: true }` and the
+comparison against `Constraint` still fails, because a layout here is a fixed
+set of offsets and assignability is width subtyping over the alphabetical order
+`intern_layout` canonicalises every shape into. `interface Defect extends
+Constraint` shares no prefix with `Constraint` whenever the base's names sort
+after the derived's, so whether a derived interface is assignable to its base
+comes down to name luck: `{ a }` and `{ a, z }` work and `{ z }` and `{ a, z }`
+do not. A class does not have that problem, `inherit_class` writing the base's
+fields before its own on purpose, and doing the same for an interface was tried
+too: it fixes the named case and breaks the anonymous one, `intern_layout`
+sorting every literal type the other way. The three have to move together, and
+what moves with them is [contract.md](contract.md)'s open invariant, since the
+relation they are making work is the one whose release frees the wrong size.
 
-**An open variadic tuple**, 18 sites. `[A, ...Array<A>]` is every schema
-library's non-empty array. It is an array at run time and a minimum length the
-checker has no way to hold: `TupleTy` is a required prefix over a fixed list,
-and answering `A[]` accepts the `[]` that `tsc` refuses, which is the first
-rule in [contract.md](contract.md) rather than a trade to make.
+**An index signature beside named properties**, 1 site left. `Headers` is
+`readonly [TypeId]: TypeId` and `readonly [key: string]: string` in one type,
+which is a layout and a dictionary at once. The join of the two is the layout
+now, so `Simplify<{ _tag: T } & Fields>` and the mapped types over `keyof` of
+one are answered; what stays is a type declaring both itself.
 
-The tail is 36 sites over 30 files, several of them behind those three:
-`Transaction` has no `Service` because its base is a call, `CookiesError` has
-no `reason` for the same reason, and `typeof Yield` names nothing because
-`Symbol()` is refused.
+The tail is 32 sites over 17 files, several behind the brand: `Transaction` has
+no `Service` and `CookiesError` no `reason` because the value carrying them is
+one, `FormData` is a global this compiler has not built, and `typeof Yield`
+names nothing because `Symbol()` is refused.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to

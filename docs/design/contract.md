@@ -256,6 +256,30 @@ no constant folding of float arithmetic.
 Each of these produced a wrong answer, a leak or a double free rather than an
 error when it was broken, which is why it is written down.
 
+**One that is open.** A layout is released at the size and the field list its
+*static* type has, and shape-to-shape assignability is width subtyping: a
+layout that begins with another is one of them. The two do not hold together.
+A value of the wider layout reached through the narrower type is released as
+the narrower one, which frees the wrong size and leaves the fields past the
+prefix undropped:
+
+```ts
+interface A { a: string }
+interface B extends A { z: string }
+const b: B = { a: "AYE", z: "ZED" };
+const list: A[] = [b];
+```
+
+`tsllvm run --rc-check` answers `block was allocated as 24 bytes (object) and
+is being freed as 16`. A class in the same position is safe, because a
+polymorphic one carries a vtable whose slot zero is its exact release, which is
+what that slot is for; a shape has no such word and its release is chosen at
+the site. Closing it means giving a shape the same header, which is a layout
+change for every shape a wider one is assignable to, or narrowing the relation
+to layout equality, which refuses a relation every TypeScript program uses.
+Whichever it is, it is a decision about what a shape costs rather than a fix,
+and it is the same wall [types.md](types.md) names under Effect.
+
 **The MIR and reference counting.** `Const::Null` is the `null` value and not a
 null pointer; a helper taking an optional pointer wants `Const::Undef`. Build
 with `Operand::Copy` and let `rc.rs` prove the moves, since a hand-written
