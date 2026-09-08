@@ -798,6 +798,9 @@ it. Site counts over that set, as the work went:
 | `&` over a union in a union, a const's class, `typeof ns.x` | 43 |
 | a class base written as an expression, read where a signature needs it | 39 |
 | `Pick` and `Omit` over `string` and `never` | 37 |
+| an overload set with a rest signature widened | 35 |
+| a primitive beside a brand, and `unknown` yielding in a join | 32 |
+| a class's statics from its base signature, a `const` list as a tuple | 30 |
 
 Over half of the first reading is one shape: a method in an interface, a call
 signature and a `(a: A) => B` written as a type each resolved with their own
@@ -1155,6 +1158,41 @@ declares beyond the class the factory returns is the derived class's own
 field, data only, since a method it declares is one the factory's class has.
 
 
+An overload set with a rest signature among its members widens to one
+entry, where before it widened to nothing and every value of that type was
+refused by name. The fixed positions are the union per position, reading a
+rest's element past its own fixed ones, and the rest is the union of the
+rests' elements; `Overload` carries the rest beside its minimum, so
+`sql(strings, ...args)` beside `sql(value)` takes both calls,
+`t_overload_rest_widened.ts`. A tuple rest still widens to nothing.
+
+A primitive beside layouts in an `&` is the primitive. `bigint & Brand<"Size">`
+is how Effect brands one, and the field the brand declares is never in the
+value; a property hung on a primitive is then refused where it is read, by
+name, rather than the type it was read through. And a name on both sides of
+an `&` where one side is `unknown` is the other side, `T & unknown` being
+`T`: that is a rule about the two types rather than about a value of one in
+a slot of the other, which `compatible` had been asked and had refused for
+an array of layouts against an `unknown` cell. `Constraint` declares
+`"~type.parameters": any` under every schema that says which parameters it
+has, `t_join_unknown_field.ts`.
+
+A class whose base is an expression carries the base signature's members as
+its statics. `Class<Self, S>` declares `Type`, `identifier` and `fields`
+beside its `new`, and `(typeof ConnectionError)["Type"]` is how
+`Schema.Union` reads what a member decodes to; `class_value_type` answers
+the class as a value and under `typeof` alike, reading `class_base_signatures`
+the moment the base resolves, ahead of the hierarchy pass, and marking an
+instantiation provisional where the base has not resolved at all. Under a
+`const` parameter a list whose elements are of different types is the tuple
+of them, which is what `tsc` reads for every list there and what
+`Schema.Union([ConnectionError, AuthenticationError])` hands a `const
+Members`; a list of one type stays the array it was, and a call to an
+identity with a `const` parameter is the instantiation rather than its
+argument. A class declared inside a function settles an unannotated field
+from its initialiser the way a top-level one does, the pass having run
+before it existed, `t_local_class_field_init.ts`.
+
 **An index signature beside named properties**, 1 site left. `Headers` is
 `readonly [TypeId]: TypeId` and `readonly [key: string]: string` in one type,
 which is a layout and a dictionary at once. The join of the two is the layout
@@ -1163,11 +1201,13 @@ itself.
 
 The tail is a wall each. `Context.Service`'s implementation is a function
 with its prototype swapped and its members written through `as any`, which
-is the four left in `Context.ts`. `FormData` is a global this compiler has
-not built. `[NodeInspectSymbol]()` is a computed method name over a symbol.
-`A & Brand<Key>` over `bigint` wants the mark a layout now carries on a
-primitive. And `~type.parameters` is `any` in `Config`'s base and an array in
-the derived, one slot holding a tagged value and a pointer.
+is the five left in `Context.ts`, and `internal/core.ts`'s `YieldableError`
+is the same surgery over `globalThis.Error`, sixteen sites in one body and
+the `toString` `ConfigError`'s getter cannot find below it. `FormData` is a
+global this compiler has not built. `[NodeInspectSymbol]()` is a computed
+method name over a symbol. And a class standing for a schema, `Schema.Class`'s
+design, is a constructor whose statics are read through `Constraint` as a
+layout, which a closure with statics is not.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to

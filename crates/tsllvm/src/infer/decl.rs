@@ -2207,6 +2207,35 @@ impl<'a> Infer<'a> {
         merge_brands(brands, Vec::new())
     }
 
+    /// A class read as a value: its constructor, carrying its statics.
+    ///
+    /// A class whose base is an expression carries the base signature's
+    /// members as its statics: `Class<Self, S>` declares `Type` and `fields`
+    /// beside its `new`, and `(typeof ConnectionError)["Type"]` is how
+    /// Effect's `Schema.Union` reads what a member decodes to. The signature
+    /// is on record the moment the base resolves, ahead of the hierarchy pass
+    /// that hands it to the class; before the base resolves at all there is
+    /// nothing to read, and whoever asked is told to ask again.
+    pub(super) fn class_value_type(&mut self, key: &str) -> crate::ty::FnTy {
+        let info = &self.a.classes[key];
+        let mut sig = info.constructor_type();
+        if sig.properties.is_none() {
+            if let Some(surface) = self.a.class_base_signatures.get(key) {
+                if info.ctor.is_none() && info.constructor_surface.is_none() {
+                    sig = surface.clone();
+                    sig.ret = Ty::Class(key.to_string());
+                    sig.abstract_construct = info.is_abstract;
+                } else {
+                    sig.properties = surface.properties;
+                }
+            } else if self.pending_bases.iter().any(|k| k == key) {
+                self.base_unfilled = true;
+                self.sig_deferred = true;
+            }
+        }
+        sig
+    }
+
     /// The one entry an overload set has, and the set recorded beside it.
     ///
     /// `None` where the widest cannot be built: a rest among them has no
@@ -2782,6 +2811,13 @@ impl<'a> Infer<'a> {
                     }
                 },
                 Ty::Dict(v) => (**v).clone().opt(),
+                // A constructor with no members on it yet, under a
+                // parameter: a class whose base has not resolved, which
+                // `typeof` marked provisional, so this layout is built
+                // again once it has.
+                Ty::Fn(sig) if sig.construct && sig.properties.is_none() && !me.type_params.is_empty() => {
+                    Ty::Undef
+                }
                 // `T["length"]`, which is how a signature's arity is written
                 // as a type: `dual` takes a
                 // `Parameters<DataFirst>["length"]` and switches on it. A
@@ -5784,8 +5820,8 @@ impl<'a> Infer<'a> {
                         return Ty::Str;
                     }
                 }
-                if let Some(info) = self.class_key(&name).and_then(|key| self.a.classes.get(key)) {
-                    return Ty::Fn(Box::new(info.constructor_type()));
+                if let Some(key) = self.class_key(&name).cloned() {
+                    return Ty::Fn(Box::new(self.class_value_type(&key)));
                 }
                 if let Some(sig) = self.fn_sig(&name) {
                     return Ty::Fn(Box::new(sig.as_value()));
@@ -6154,6 +6190,19 @@ impl<'a> Infer<'a> {
                     if rest_empty {
                         return one;
                     }
+                    // A primitive beside layouts is the primitive: `bigint &
+                    // Brand<"Size">` is how Effect brands one, and the field
+                    // the brand declares is never in the value, which is a
+                    // number at run time and nothing else. A property hung on
+                    // a primitive is then refused where it is read, by name,
+                    // rather than the type it was read through.
+                    if matches!(
+                        one.inner(),
+                        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_)
+                            | Ty::Bool | Ty::BoolLit(_) | Ty::BigInt | Ty::Symbol
+                    ) {
+                        return one;
+                    }
                 }
                 // `{ a } & (B | C)` is `({ a } & B) | ({ a } & C)`, which is
                 // TypeScript's own rule and the shape every AST declaration
@@ -6323,6 +6372,18 @@ impl<'a> Infer<'a> {
                 // empty tuple, every `[]` being an array of them.
                 match fields.iter().position(|own| own.name == f.name) {
                     Some(k) if fields[k].ty == f.ty => {}
+                    // `T & unknown` is `T`, and that is a rule about the two
+                    // types rather than about a value of one sitting in a
+                    // slot of the other: an array of layouts does not cross
+                    // into an `unknown` cell, and it need not, because the
+                    // join's field is the array. Effect's `Constraint`
+                    // declares `"~type.parameters": any` under every schema
+                    // that says which parameters it has.
+                    Some(k) if fields[k].ty == Ty::Unknown => {
+                        fields[k].ty = f.ty.clone();
+                        fields[k].repr = f.repr;
+                    }
+                    Some(_) if f.ty == Ty::Unknown => {}
                     Some(k) if narrower(&f.ty, &fields[k].ty) => {
                         fields[k].ty = f.ty.clone();
                         fields[k].repr = f.repr;
@@ -7107,6 +7168,31 @@ impl<'a> Infer<'a> {
             field.ty = ty.clone();
         }
         if let Some(sym) = binding { self.set_var_ty(sym, ty.clone()); }
+        // A field whose initialiser has to be typed, `readonly cause =
+        // this.reason`, is settled the way a top-level class's is, which
+        // ran before this class existed: the same pass, once more, over
+        // whatever is still the recovery type. Reported here for the same
+        // reason, the report after that pass having been and gone.
+        if self.initializers_ready {
+            self.infer_members();
+            let held = std::mem::take(&mut self.pending_fields);
+            for (class, field, file, span) in held {
+                if class != key {
+                    self.pending_fields.push((class, field, file, span));
+                    continue;
+                }
+                let said = self.a.classes[&key]
+                    .field(&field)
+                    .is_some_and(|(_, f)| !matches!(f.ty, Ty::Error));
+                if !said {
+                    self.err(
+                        span,
+                        "a field needs a type annotation, or an initialiser simple enough to \
+                         read one from",
+                    );
+                }
+            }
+        }
         let previous = self.cur_class.clone();
         self.tc_class_body(class, &key);
         self.cur_class = previous;
@@ -9537,6 +9623,13 @@ impl<'a> Infer<'a> {
             },
             _ => None,
         }?;
+        // A `const` parameter reads its argument for the literal types it
+        // was written with, and a list of different ones as the tuple of
+        // them: that is an answer the argument typed on its own would not
+        // give, so the call is the instantiation it would be anyway.
+        if g.params.iter().any(|p| p.is_const) {
+            return None;
+        }
         let (_, code) = g.code();
         let params = code.params();
         let [only] = &params.items[..] else { return None };

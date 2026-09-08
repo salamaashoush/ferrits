@@ -348,9 +348,9 @@ impl<'a> Infer<'a> {
 
     fn tc_expr_inner(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
         if let Some(class) = self.class_value(e)
-            && let Some(info) = self.a.classes.get(&class)
+            && self.a.classes.contains_key(&class)
         {
-            return Ty::Fn(Box::new(info.constructor_type()));
+            return Ty::Fn(Box::new(self.class_value_type(&class)));
         }
         match e {
             Expression::NullLiteral(_) => Ty::Null,
@@ -1231,8 +1231,19 @@ impl<'a> Infer<'a> {
                 // literal is holding two and has no element type at all.
                 let annotated = elem.is_some();
                 let mut inferred = elem;
+                // Under a `const` type parameter a literal whose elements
+                // are of different types is the tuple of them, which is what
+                // `tsc` reads for every array literal there: `Schema.Union([
+                // ConnectionError, AuthenticationError ])` hands a `const
+                // Members` a list of two constructors, and the annotation
+                // beside it names the tuple. A list of one type stays the
+                // array it always was, so nothing already compiled changes.
+                let mut parts: Vec<Ty> = Vec::new();
+                let mut spread = false;
+                let mut tuple = false;
                 for el in &a.elements {
                     if let ArrayExpressionElement::SpreadElement(sp) = el {
+                        spread = true;
                         let t = self.tc_expr(&sp.argument, None);
                         let e = match t.inner() {
                             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
@@ -1303,7 +1314,21 @@ impl<'a> Infer<'a> {
                         self.err(a.span, "array holes are not supported");
                         continue;
                     };
-                    let t = self.tc_expr(x, inferred.as_ref());
+                    // Its own type first under a `const` parameter, because
+                    // a literal typed against the first element's layout
+                    // takes that layout and reports the difference, and
+                    // whether it differs is the question.
+                    let own = match &inferred {
+                        Some(w) if self.const_ctx && !annotated && !spread => {
+                            let own = self.tc_expr(x, None);
+                            (!self.compatible(&own, w)).then_some(own)
+                        }
+                        _ => None,
+                    };
+                    let t = match own {
+                        Some(own) => own,
+                        None => self.tc_expr(x, inferred.as_ref()),
+                    };
                     // Under a `const` type parameter the elements keep the
                     // literal types they were written with, so a list of
                     // different ones is the set of them rather than a
@@ -1316,11 +1341,18 @@ impl<'a> Infer<'a> {
                             inferred = Some(joined);
                             continue;
                         }
+                    parts.push(t.clone());
                     match &inferred {
                         Some(w) if annotated => self.check(x.span(), &t, w),
+                        Some(w) if self.const_ctx && !spread && !self.compatible(&t, w) => {
+                            tuple = true;
+                        }
                         Some(w) => self.check_element(x.span(), &t, w),
                         None => inferred = Some(t),
                     }
+                }
+                if tuple && !spread {
+                    return Ty::tuple(parts);
                 }
                 match inferred {
                     // A literal with an element written in it is non-empty,

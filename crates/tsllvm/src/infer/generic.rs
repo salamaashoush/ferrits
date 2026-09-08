@@ -889,6 +889,17 @@ impl<'a> Infer<'a> {
             // The constraint is resolved with what is settled so far in
             // scope, because `keyof T` says nothing until `T` does, and the
             // parameters are read left to right so `T` is already in `out`.
+            // A list under a `const` parameter is read as its own type
+            // first: elements of different types make it the tuple of them,
+            // which no hint read off an array constraint would say, and a
+            // list of one type is the array it always was.
+            if self.const_ctx && matches!(arg, Expression::ArrayExpression(_)) {
+                let own = self.tc_expr(arg, None);
+                if matches!(own.inner(), Ty::Tuple(_)) {
+                    out.insert(n, own);
+                    return;
+                }
+            }
             let hint = self.literal_constraint(&n, g_params, decl_file, out);
             let t = self.tc_expr(arg, hint.as_ref());
             out.insert(n, t);
