@@ -14,6 +14,8 @@
 //! because a reference resolves through the file's own scoping table and that
 //! table cannot be renumbered.
 
+mod normalize;
+
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
@@ -1868,10 +1870,11 @@ impl<'a> Loader<'a> {
     /// Give a program its own lexical scope and disjoint node and symbol ids.
     /// This is independent of how its AST was obtained.
     fn register_program(
-        &mut self, path: PathBuf, source: &'a str, program: Program<'a>, json: bool,
+        &mut self, path: PathBuf, source: &'a str, mut program: Program<'a>, json: bool,
         ambient: Option<String>,
     ) -> FileId {
         let id = self.units.len() as FileId;
+        normalize::assertions(&mut program, self.alloc);
         let source_type = program.source_type;
         let program: &'a Program<'a> = self.alloc.alloc(program);
         // The node table is what makes the renumbering below possible: without

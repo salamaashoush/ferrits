@@ -167,7 +167,6 @@ impl<'a> FreshCheck<'_, 'a> {
             Expression::TSAsExpression(p) => self.answers_fresh(&p.expression),
             Expression::TSSatisfiesExpression(p) => self.answers_fresh(&p.expression),
             Expression::TSNonNullExpression(p) => self.answers_fresh(&p.expression),
-            Expression::TSTypeAssertion(p) => self.answers_fresh(&p.expression),
             _ => false,
         }
     }
@@ -931,7 +930,6 @@ impl<'a> Infer<'a> {
             Expression::TSAsExpression(p) => self.esc_expr(&p.expression, sc, out),
             Expression::TSSatisfiesExpression(p) => self.esc_expr(&p.expression, sc, out),
             Expression::TSNonNullExpression(p) => self.esc_expr(&p.expression, sc, out),
-            Expression::TSTypeAssertion(p) => self.esc_expr(&p.expression, sc, out),
             Expression::TSInstantiationExpression(p) => self.esc_expr(&p.expression, sc, out),
             Expression::ChainExpression(c) => match &c.expression {
                 ChainElement::CallExpression(x) => self.esc_call(x, sc, out),

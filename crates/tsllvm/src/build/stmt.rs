@@ -2091,7 +2091,6 @@ impl<'a> Builder<'a> {
             Expression::TSAsExpression(p) => self.return_into(slot, &p.expression, flag),
             Expression::TSSatisfiesExpression(p) => self.return_into(slot, &p.expression, flag),
             Expression::TSNonNullExpression(p) => self.return_into(slot, &p.expression, flag),
-            Expression::TSTypeAssertion(p) => self.return_into(slot, &p.expression, flag),
             // `undefined`, where the declared answer admits it. Nothing is
             // written and the variant says so.
             Expression::Identifier(id)

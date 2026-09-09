@@ -10104,11 +10104,6 @@ pub fn cast_to_any<'a, 'b>(e: &'b Expression<'a>) -> Option<&'b Expression<'a>> 
         {
             Some(&a.expression)
         }
-        Expression::TSTypeAssertion(a)
-            if matches!(a.type_annotation, TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_)) =>
-        {
-            Some(&a.expression)
-        }
         _ => None,
     }
 }
