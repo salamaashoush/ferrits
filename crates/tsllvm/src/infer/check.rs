@@ -847,7 +847,16 @@ impl<'a> Infer<'a> {
 
     /// Record both the result's type and any field adapters its runtime
     /// representation requires. All generic and overloaded calls share this.
-    pub(super) fn record_narrow_result(&mut self, node: NodeId, from: &Ty, to: &Ty) {
+    pub(super) fn record_narrow_result(&mut self, node: NodeId, span: Span, from: &Ty, to: &Ty) {
+        // Array identity includes its element storage. Relabelling an erased
+        // array changes neither its cells nor the operations that release
+        // them; a copied conversion would also break aliases and mutations.
+        if matches!((from.inner(), to.inner()), (Ty::Array(_), Ty::Array(_)))
+            && !self.compatible_strict(from, to)
+        {
+            self.err(span, "narrowing this generic array result requires a shared view of its element storage");
+            return;
+        }
         self.type_relation().narrowing_view(from, to);
         self.a.narrow_call.insert((self.scope, node), to.clone());
     }

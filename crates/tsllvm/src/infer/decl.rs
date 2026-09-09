@@ -2040,6 +2040,25 @@ impl<'a> Infer<'a> {
         crate::ty::FnTy::with_rest(ptys, r, min, params.rest.is_some())
     }
 
+    /// Keep the generic declaration beside a callable's erased ABI. Function
+    /// types, constructor types and inferred function fields use the same
+    /// overload machinery when a call supplies concrete type arguments.
+    fn attach_generic_signature(
+        &mut self,
+        sig: &mut crate::ty::FnTy,
+        tps: Option<&'a TSTypeParameterDeclaration<'a>>,
+        params: &'a FormalParameters<'a>,
+        ret: Option<&'a TSType<'a>>,
+    ) {
+        if let Some(member) = self.generic_member(tps, params, ret)
+            && let Some(widest) = self.widest_signature(vec![sig.clone()])
+            && let Some(set) = widest.overloads
+        {
+            sig.overloads = Some(set);
+            self.generic_sets.insert(set, vec![Some(member)]);
+        }
+    }
+
     /// Close a speculative resolution and forget only instances that read
     /// unfinished declarations. Keep both representation caches in step.
     fn discard_provisional_instances(&mut self, outer: Option<Vec<InstantiationKey>>) -> bool {
@@ -5675,16 +5694,12 @@ impl<'a> Infer<'a> {
                 // factory("tag")<{ ... }>` supplies the `A` of on the
                 // heritage clause: filed the way a generic function type is,
                 // so `constructed_base` can read the signature under it.
-                if let Some(member) = self.generic_member(
+                self.attach_generic_signature(
+                    &mut sig,
                     c.type_parameters.as_deref(),
                     &c.params,
                     Some(&c.return_type.type_annotation),
-                ) && let Some(widest) = self.widest_signature(vec![sig.clone()])
-                    && let Some(set) = widest.overloads
-                {
-                    sig.overloads = Some(set);
-                    self.generic_sets.insert(set, vec![Some(member)]);
-                }
+                );
                 Ty::Fn(Box::new(sig))
             }
             TSType::TSFunctionType(f) => {
@@ -5696,16 +5711,12 @@ impl<'a> Infer<'a> {
                 // `<T>(x: T) => T` written as a type is the one-member case
                 // of an interface of call signatures, and is filed the same
                 // way so a call through it binds `T`.
-                if let Some(member) = self.generic_member(
+                self.attach_generic_signature(
+                    &mut sig,
                     f.type_parameters.as_deref(),
                     &f.params,
                     Some(&f.return_type.type_annotation),
-                ) && let Some(widest) = self.widest_signature(vec![sig.clone()])
-                    && let Some(set) = widest.overloads
-                {
-                    sig.overloads = Some(set);
-                    self.generic_sets.insert(set, vec![Some(member)]);
-                }
+                );
                 // `(...args: any[]) => any` is TypeScript's other spelling of
                 // `Function`, and it has to behave like one: `any` in a
                 // parameter position is bivariant there, so `tsc` takes a
@@ -6607,15 +6618,15 @@ impl<'a> Infer<'a> {
     /// written in the other syntax, and `TSFunctionType` above resolves the
     /// same three things from the same three places.
     ///
-    /// Generic, because a type parameter has no scope here to be bound in, and
-    /// unannotated, because either half missing is a body to type.
+    /// Missing annotations still require body inference. Generic parameters
+    /// use the same declaration scope and call metadata as function types.
     fn self_describing_fn(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
         let (params, ret, generic) = match e {
             Expression::ArrowFunctionExpression(a) => {
-                (&a.params, &a.return_type, a.type_parameters.is_some())
+                (&a.params, &a.return_type, a.type_parameters.as_deref())
             }
             Expression::FunctionExpression(f) => {
-                (&f.params, &f.return_type, f.type_parameters.is_some())
+                (&f.params, &f.return_type, f.type_parameters.as_deref())
             }
             _ => return None,
         };
@@ -6625,31 +6636,35 @@ impl<'a> Infer<'a> {
         // annotated or read from here. Reading it would widen that to a shape
         // the program never spelled; the refusal is what the field message
         // already says.
-        if generic || params.rest.is_some() {
+        if params.rest.is_some() {
             return None;
         }
         let ret = ret.as_ref()?;
-        let mut missing = Vec::new();
-        let mut ps = self.param_types_where(params, &mut missing);
-        if !missing.is_empty() || ps.contains(&PENDING) {
-            return None;
-        }
-        // A default makes the parameter absent-able in the ABI, because that
-        // is what the caller pads with and what the body tests before
-        // replacing it. `tc_lambda` writes the same thing for the same reason,
-        // and the two have to agree or the caller pads a slot the callee reads
-        // as a number: `add(1)` over `(a: number, b: number = 10)` answered
-        // `1` where node answers `11`.
-        for (i, p) in params.items.iter().enumerate() {
-            if p.initializer.is_some()
-                && let Some(t) = ps.get_mut(i)
-            {
-                *t = t.clone().opt_with(crate::ty::Nullish::UNDEF);
+        let mut sig = self.in_own_type_params(generic, |me| {
+            let mut missing = Vec::new();
+            let mut ps = me.param_types_where(params, &mut missing);
+            if !missing.is_empty() || ps.contains(&PENDING) {
+                return None;
             }
-        }
-        let ret = self.resolve(&ret.type_annotation);
-        let min = required_args(params);
-        Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(ps, ret, min, false))))
+            // A default makes the parameter absent-able in the ABI, because that
+            // is what the caller pads with and what the body tests before
+            // replacing it. `tc_lambda` writes the same thing for the same reason,
+            // and the two have to agree or the caller pads a slot the callee reads
+            // as a number: `add(1)` over `(a: number, b: number = 10)` answered
+            // `1` where node answers `11`.
+            for (i, p) in params.items.iter().enumerate() {
+                if p.initializer.is_some()
+                    && let Some(t) = ps.get_mut(i)
+                {
+                    *t = t.clone().opt_with(crate::ty::Nullish::UNDEF);
+                }
+            }
+            let ret = me.resolve(&ret.type_annotation);
+            let min = required_args(params);
+            Some(crate::ty::FnTy::with_rest(ps, ret, min, false))
+        })?;
+        self.attach_generic_signature(&mut sig, generic, params, Some(&ret.type_annotation));
+        Some(Ty::Fn(Box::new(sig)))
     }
 
     pub(super) fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {

@@ -5491,7 +5491,7 @@ impl<'a> Infer<'a> {
                         && answer != ft.ret
                     {
                         out = answer;
-                        self.record_narrow_result(c.node_id(), &ft.ret, &out);
+                        self.record_narrow_result(c.node_id(), c.span, &ft.ret, &out);
                     }
                 }
                 return if optional || make_opt { out.opt() } else { out };
@@ -5969,7 +5969,7 @@ impl<'a> Infer<'a> {
         }
         let ret = ft.ret.clone();
         if let Some(narrow) = matched {
-            self.record_narrow_result(c.node_id(), &ret, &narrow);
+            self.record_narrow_result(c.node_id(), c.span, &ret, &narrow);
             return if c.optional && callee.is_opt() { narrow.opt() } else { narrow };
         }
         if c.optional && callee.is_opt() { ret.opt() } else { ret }
@@ -6129,7 +6129,7 @@ impl<'a> Infer<'a> {
             self.set_ty(outer.node_id(), sig2.ret);
             self.tc_call_args_rest(c, &params, min_args, rest, &format!("`{}`", g.name));
             if ret != concrete.ret {
-                self.record_narrow_result(c.node_id(), &concrete.ret, &ret);
+                self.record_narrow_result(c.node_id(), c.span, &concrete.ret, &ret);
             }
             return Some(ret);
         }
