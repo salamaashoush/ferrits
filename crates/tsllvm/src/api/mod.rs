@@ -25,6 +25,15 @@
 
 use crate::ty::Ty;
 
+/// Properties outside a function's dynamic own-property store.
+pub(crate) fn function_property_needs_descriptor(name: &str) -> bool {
+    matches!(name, "name" | "length" | "prototype" | "caller" | "arguments"
+        | "constructor" | "__proto__" | "__defineGetter__" | "__defineSetter__"
+        | "__lookupGetter__" | "__lookupSetter__")
+        || find("Function.prototype", name).is_some()
+        || find("Object.prototype", name).is_some()
+}
+
 /// One argument to the runtime helper.
 #[derive(Clone, Copy, Debug)]
 pub enum Arg {

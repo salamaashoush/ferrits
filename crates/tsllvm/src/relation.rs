@@ -367,7 +367,7 @@ impl TypeRelation<'_> {
             return false;
         }
         if !narrowing && sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_)))
-            && sh.fields.iter().any(|f| self.data_member(got, &f.name).is_none())
+            && sh.fields.iter().any(|f| self.a.data_member(got, &f.name).is_none())
         {
             return false;
         }
@@ -506,19 +506,19 @@ impl TypeRelation<'_> {
                 // through the view lands in the value's own slot, and what
                 // that admits is the value's own type, which is what it
                 // was refused for being wider than before there were views.
-                return match self.data_member(got, &f.name) {
+                return match self.a.data_member(got, &f.name) {
                     Some(t) => self.compatible(&t, &f.ty)
                         || (narrowing && self.compatible(&f.ty, &t)),
                     None => !narrowing && (f.ty.is_opt() || f.ty == Ty::Unknown),
                 };
             };
-            if let Some(held) = self.data_member(got, &f.name)
+            if let Some(held) = self.a.data_member(got, &f.name)
                 && matches!(held.inner(), Ty::Fn(_))
             {
                 return self.compatible(&held, &f.ty)
                     || (narrowing && self.compatible(&f.ty, &held));
             }
-            match self.bound_method(got, &f.name) {
+            match self.a.bound_method(got, &f.name) {
                 Some(sig) => self.compatible(&Ty::Fn(Box::new(sig)), f.ty.inner()),
                 // A member the interface declared optional need not be there,
                 // which is the whole of what `flush?(): void` says. What it
@@ -528,35 +528,10 @@ impl TypeRelation<'_> {
                 // and skipped a `?.()` the value should have taken. The same
                 // member declared required is already refused here, so this
                 // only makes the two agree.
-                None => (narrowing && self.data_member(got, &f.name) == Some(Ty::Unknown))
+                None => (narrowing && self.a.data_member(got, &f.name) == Some(Ty::Unknown))
                     || (f.ty.is_opt() && !self.declares(got, &f.name)),
             }
         })
-    }
-
-    /// The type of a data member a value holds under this name: a field of
-    /// a layout, a class or a callable's properties, or a class getter.
-    pub(crate) fn data_member(&self, got: &Ty, name: &str) -> Option<Ty> {
-        match got.inner() {
-            Ty::Class(c) => {
-                let ci = self.a.classes.get(c)?;
-                if !self.a.class_member_visible(c, name) {
-                    return None;
-                }
-                ci.field(name)
-                    .map(|(_, f)| f.ty.clone())
-                    .or_else(|| ci.getters.get(name).map(|g| g.ret.clone()))
-                    .or_else(|| self.a.proto_slot(c, name).map(|(_, f)| f.ty))
-            }
-            Ty::Shape(s) | Ty::Iface(s) => {
-                self.a.shapes.get(*s as usize)?.field(name).map(|(_, f)| f.ty.clone())
-            }
-            Ty::Fn(sig) => sig
-                .properties
-                .and_then(|s| self.a.shapes.get(s as usize))
-                .and_then(|sh| sh.field(name).map(|(_, f)| f.ty.clone())),
-            _ => None,
-        }
     }
 
     /// Whether a value declares anything at all under this name, in whatever
@@ -575,38 +550,6 @@ impl TypeRelation<'_> {
                 .is_some_and(|sh| sh.field(name).is_some()),
             other => crate::api::method(other, name).is_some(),
         }
-    }
-
-    pub(crate) fn bound_method(&self, got: &Ty, name: &str) -> Option<crate::ty::FnTy> {
-        // Callable data is read through the same member lookup for layouts,
-        // views, classes, getters, and function properties.
-        if let Some(held) = self.data_member(got, name) {
-            return match held.inner() {
-                Ty::Fn(sig) => Some((**sig).clone()),
-                _ => None,
-            };
-        }
-        // A class keeps its methods in a table of its own rather than as
-        // fields, so a witness over one carries a call to the member the class
-        // declared. Without this a `class Sq implements Shape` was not a
-        // `Shape`, which is the ordinary way a program writes one.
-        if let Ty::Class(c) = got.inner() {
-            if !self.a.class_member_visible(c, name) {
-                return None;
-            }
-            if let Some(sig) = self.a.classes.get(c)?.methods.get(name) {
-                return Some(sig.as_value());
-            }
-            return None;
-        }
-        let m = crate::api::method(got.inner(), name)?;
-        if !crate::api::thunkable(m) {
-            return None;
-        }
-        Some(crate::ty::FnTy::new(
-            (m.params)(got.inner()),
-            (m.ret)(got.inner()),
-        ))
     }
 
     /// Whether a value of `got` can sit in a slot declared `want` with the

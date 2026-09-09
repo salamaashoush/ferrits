@@ -39,6 +39,8 @@ pub struct WitnessTable {
     /// Ordinary adapter returning the receiver as an owned unknown.
     pub value: Option<String>,
     pub entries: Vec<Option<String>>,
+    /// Requested dynamic property operations, after the declared member rows.
+    pub properties: Vec<Option<String>>,
     /// The layout this is a view of, written into the witness's header so
     /// a method reading `this` through another view can find its table.
     pub view: Option<u32>,

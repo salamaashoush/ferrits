@@ -562,6 +562,63 @@ impl Analysis {
         }
     }
 
+    /// The type of a data member a value holds under this name: a field of
+    /// a layout, a class or a callable's properties, or a class getter.
+    pub fn data_member(&self, got: &Ty, name: &str) -> Option<Ty> {
+        match got.inner() {
+            Ty::Class(c) => {
+                let ci = self.classes.get(c)?;
+                if !self.class_member_visible(c, name) {
+                    return None;
+                }
+                ci.field(name)
+                    .map(|(_, f)| f.ty.clone())
+                    .or_else(|| ci.getters.get(name).map(|g| g.ret.clone()))
+                    .or_else(|| self.proto_slot(c, name).map(|(_, f)| f.ty))
+            }
+            Ty::Shape(s) | Ty::Iface(s) => {
+                self.shapes.get(*s as usize)?.field(name).map(|(_, f)| f.ty.clone())
+            }
+            Ty::Fn(sig) => sig
+                .properties
+                .and_then(|s| self.shapes.get(s as usize))
+                .and_then(|sh| sh.field(name).map(|(_, f)| f.ty.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn bound_method(&self, got: &Ty, name: &str) -> Option<crate::ty::FnTy> {
+        // Callable data is read through the same member lookup for layouts,
+        // views, classes, getters, and function properties.
+        if let Some(held) = self.data_member(got, name) {
+            return match held.inner() {
+                Ty::Fn(sig) => Some((**sig).clone()),
+                _ => None,
+            };
+        }
+        // A class keeps its methods in a table of its own rather than as
+        // fields, so a witness over one carries a call to the member the class
+        // declared. Without this a `class Sq implements Shape` was not a
+        // `Shape`, which is the ordinary way a program writes one.
+        if let Ty::Class(c) = got.inner() {
+            if !self.class_member_visible(c, name) {
+                return None;
+            }
+            if let Some(sig) = self.classes.get(c)?.methods.get(name) {
+                return Some(sig.as_value());
+            }
+            return None;
+        }
+        let m = crate::api::method(got.inner(), name)?;
+        if !crate::api::thunkable(m) {
+            return None;
+        }
+        Some(crate::ty::FnTy::new(
+            (m.params)(got.inner()),
+            (m.ret)(got.inner()),
+        ))
+    }
+
     /// Whether one member of a tagged type has a field of this name.
     ///
     /// A member that is not an object has no fields, which is the answer for
@@ -2122,6 +2179,11 @@ impl Shape {
 
     pub fn witness_set_slot(&self, field: usize) -> u32 {
         (2 * self.fields.len() + field) as u32
+    }
+
+    /// Dynamic property operations follow the declared call/get/set rows.
+    pub fn witness_property_slot(&self, operation: usize) -> u32 {
+        (3 * self.fields.len() + operation) as u32
     }
 
     pub fn field(&self, name: &str) -> Option<(usize, &Field)> {

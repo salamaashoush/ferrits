@@ -482,6 +482,11 @@ impl<'a> Builder<'a> {
         }
     }
 
+    pub(in crate::build) fn require_property_receiver(&mut self, value: Operand) {
+        let check = self.rt_call("ts_require_property_receiver", vec![value], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(check));
+    }
+
     pub(in crate::build) fn function_property_get(&mut self, function: Operand, name: &str, ty: &Ty, repr: Repr) -> (RValue, Ty, Repr) {
         let name = Operand::Const(Const::Str(self.intern(name)));
         let value = self.rt_call("ts_function_property_get", vec![function, name], Ty::Unknown, Repr::F64);
@@ -548,6 +553,13 @@ impl<'a> Builder<'a> {
         let base = ot.inner().widen_lits();
         if matches!(&base, Ty::Fn(signature) if self.a.cast_reads.contains(&node) || signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
             return Ok(self.function_property_get(o, prop, &ty, repr));
+        }
+
+        if let Ty::Iface(view) = &base
+            && self.a.cast_reads.contains(&node)
+        {
+            let (rv, got, r) = self.view_property_get(o, *view, prop);
+            return Ok(self.convert(rv, got, r, &ty, repr));
         }
 
         // An object the addon made, whose member is a call across the

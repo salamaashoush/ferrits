@@ -1508,7 +1508,7 @@ impl<'a> Emitter<'a> {
             None => "ptr null".to_string(),
         });
         slots.push(table.value.as_ref().map_or_else(|| "ptr null".into(), |name| format!("ptr @{name}")));
-        slots.extend(table.entries.iter().map(|entry| match entry {
+        slots.extend(table.entries.iter().chain(&table.properties).map(|entry| match entry {
             Some(name) => format!("ptr @{name}"),
             None => "ptr null".to_string(),
         }));

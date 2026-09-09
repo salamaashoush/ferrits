@@ -24,6 +24,16 @@ function classCycle(i: number): unknown {
   sink += view.call(2);
   return view;
 }
+type DynamicView = { key: string };
+function dynamicCycle(i: number): void {
+  const fn = () => i;
+  const view = fn as any as DynamicView;
+  view.key = "dynamic-" + i;
+  (view as any).self = view;
+  (view as any).callback = () => view.key;
+  const read = (view as any).callback as () => string;
+  sink += read().length;
+}
 const turns = Number(process.argv[2] ?? "500");
-for (let i = 0; i < turns; i++) { cycle(); classCycle(i); }
+for (let i = 0; i < turns; i++) { cycle(); classCycle(i); dynamicCycle(i); }
 console.log(sink);

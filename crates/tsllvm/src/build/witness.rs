@@ -3,6 +3,9 @@
 use super::*;
 use super::lambda::AdapterInput;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PropertyAccess { Read, Write }
+
 impl<'a> Builder<'a> {
     pub(in crate::build) fn ensure_witness_table(&mut self, symbol: &str, receiver: &Ty, shape: u32) {
         if self.witnesses.contains_key(symbol) { return; }
@@ -10,7 +13,7 @@ impl<'a> Builder<'a> {
         // same table while building an argument or return conversion.
         self.witnesses.insert(symbol.to_string(), WitnessTable {
             receiver: receiver.clone(), value: None,
-            entries: Vec::new(), view: Some(shape),
+            entries: Vec::new(), properties: Vec::new(), view: Some(shape),
         });
         if self.erased_views.contains(&shape) {
             self.ensure_witness_value(symbol);
@@ -22,15 +25,10 @@ impl<'a> Builder<'a> {
         let mut getters = vec![None; fields.len()];
         let mut setters = vec![None; fields.len()];
         for (slot, field) in fields.iter().enumerate() {
-            let boxed = std::cell::RefCell::default();
-            let assuming = std::cell::RefCell::default();
-            let widened = std::cell::RefCell::default();
-            let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
-            let held = relation.data_member(receiver, &field.name)
+            let held = self.a.data_member(receiver, &field.name)
                 .or_else(|| matches!(receiver.inner(), Ty::Fn(_)).then_some(Ty::Unknown));
             if let Ty::Fn(target) = field.ty.inner() {
-                let source = relation.bound_method(receiver, &field.name).or_else(|| {
+                let source = self.a.bound_method(receiver, &field.name).or_else(|| {
                     (held == Some(Ty::Unknown)).then(|| (**target).clone())
                 });
                 if let Some(source) = source {
@@ -47,7 +45,7 @@ impl<'a> Builder<'a> {
             }
             // Actual method declarations have call entries; data fields have
             // getters even when absent, in which case they yield undefined.
-            if held.is_some() || relation.bound_method(receiver, &field.name).is_none() {
+            if held.is_some() || self.a.bound_method(receiver, &field.name).is_none() {
                 let name = format!("{symbol}.get.{slot}");
                 let saved = self.swap_out();
                 let built = self.witness_getter(&name, receiver, &field.name, held.as_ref(), &field.ty);
@@ -80,6 +78,70 @@ impl<'a> Builder<'a> {
         entries.extend(getters);
         entries.extend(setters);
         self.witnesses.get_mut(symbol).expect("registered witness").entries = entries;
+        let count = self.view_properties.get(&shape).map_or(0, Vec::len);
+        for index in 0..count { self.ensure_view_property(symbol, shape, index); }
+    }
+
+    /// Extend the table only with property operations the program requests.
+    /// Existing and future receivers share the same stable slots.
+    fn view_property_slot(&mut self, view: u32, name: &str, access: PropertyAccess) -> u32 {
+        let properties = self.view_properties.entry(view).or_default();
+        let index = match properties.iter().position(|(n, a)| n == name && *a == access) {
+            Some(index) => index,
+            None => { properties.push((name.to_string(), access)); properties.len() - 1 }
+        };
+        let tables: Vec<_> = self.witnesses.iter()
+            .filter(|(_, table)| table.view == Some(view))
+            .map(|(symbol, _)| symbol.clone()).collect();
+        for symbol in tables { self.ensure_view_property(&symbol, view, index); }
+        self.a.shapes[view as usize].witness_property_slot(index)
+    }
+
+    fn ensure_view_property(&mut self, symbol: &str, view: u32, index: usize) {
+        let (member, access) = self.view_properties[&view][index].clone();
+        let table = self.witnesses.get_mut(symbol).expect("registered witness");
+        if table.properties.get(index).is_some_and(Option::is_some) { return; }
+        table.properties.resize(table.properties.len().max(index + 1), None);
+        let name = format!("{symbol}.property.{index}");
+        table.properties[index] = Some(name.clone());
+        let receiver = table.receiver.clone();
+        if matches!(receiver.inner(), Ty::Fn(_)) && crate::api::function_property_needs_descriptor(&member) {
+            self.refuse("intrinsic function properties require their property descriptors");
+            return;
+        }
+        let held = self.a.data_member(&receiver, &member)
+            .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Iface(_)).then_some(Ty::Unknown));
+        if held.is_none() && access == PropertyAccess::Read && self.a.bound_method(&receiver, &member).is_some() {
+            self.refuse(format!("method `{member}` has no property-value adapter"));
+            return;
+        }
+        let saved = self.swap_out();
+        let built = match access {
+            PropertyAccess::Read => self.witness_getter(&name, &receiver, &member, held.as_ref(), &Ty::Unknown),
+            PropertyAccess::Write => match held {
+                Some(held) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
+                None => err(self.file, self.span, format!("`{}` has no storage for dynamic property `{member}`", self.a.show(&receiver))),
+            },
+        };
+        self.swap_in(saved);
+        match built {
+            Ok(body) => self.extra.push(body),
+            Err(error) => self.refusals.push(error),
+        }
+    }
+
+    pub(in crate::build) fn view_property_get(&mut self, recv: Operand, view: u32, name: &str) -> (RValue, Ty, Repr) {
+        let slot = self.view_property_slot(view, name, PropertyAccess::Read);
+        self.require_property_receiver(recv.clone());
+        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Unknown, Repr::F64);
+        (rv, Ty::Unknown, Repr::F64)
+    }
+
+    pub(in crate::build) fn view_property_set(&mut self, recv: Operand, view: u32, name: &str, value: Operand) {
+        let slot = self.view_property_slot(view, name, PropertyAccess::Write);
+        self.require_property_receiver(recv.clone());
+        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, vec![value], 1, Ty::Void, Repr::F64);
+        self.emit(StmtKind::Eval(rv));
     }
 
     /// Request erasure only for views that actually cross this boundary.
@@ -149,7 +211,8 @@ impl<'a> Builder<'a> {
         if let Ty::Iface(s) = receiver.inner() {
             let shape = self.a.shapes[*s as usize].clone();
             let Some((slot, _)) = shape.field(member) else {
-                return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
+                let (rv, ty, repr) = self.view_property_get(recv, *s, member);
+                return Ok(self.convert(rv, ty, repr, held, Repr::F64));
             };
             let slot = shape.witness_get_slot(slot);
             let rv = self.closure_call(
@@ -188,7 +251,10 @@ impl<'a> Builder<'a> {
         if let Ty::Iface(s) = receiver.inner() {
             let shape = self.a.shapes[*s as usize].clone();
             let Some((slot, _)) = shape.field(member) else {
-                return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
+                let (rv, ty, repr) = self.convert(RValue::Use(value), held.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                let value = self.materialise(rv, ty, repr);
+                self.view_property_set(recv, *s, member, value);
+                return Ok(());
             };
             let rv = self.closure_call(
                 Callee::Bound { witness: recv, slot: shape.witness_set_slot(slot) },

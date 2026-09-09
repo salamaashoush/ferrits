@@ -431,6 +431,9 @@ impl<'a> Builder<'a> {
         } else {
             let (rv, ty, repr) = if matches!(base, Ty::Fn(_)) {
                 self.function_property_get(receiver.clone(), &name, &field.ty, Repr::F64)
+            } else if dynamic {
+                let Ty::Iface(view) = base else { unreachable!("a property receiver") };
+                self.view_property_get(receiver.clone(), view, &name)
             } else {
                 self.member_value(receiver.clone(), &base, &name, &field.ty)?
             };
@@ -441,6 +444,9 @@ impl<'a> Builder<'a> {
         let value = self.materialise(rv, ty.clone(), repr);
         if matches!(base, Ty::Fn(_)) {
             self.function_property_set(receiver, &name, RValue::Use(value.clone()), ty.clone(), repr);
+        } else if dynamic {
+            let Ty::Iface(view) = base else { unreachable!("a property receiver") };
+            self.view_property_set(receiver, view, &name, value.clone());
         } else {
             self.member_store(receiver, &base, &name, &field.ty, value.clone())?;
         }

@@ -708,7 +708,7 @@ fn build_via_mir(
     // the reachability walk discovers only the implementations they call.
     for table in b.witnesses.values() {
         roots.extend(table.value.iter().cloned());
-        roots.extend(table.entries.iter().flatten().cloned());
+        roots.extend(table.entries.iter().chain(&table.properties).flatten().cloned());
     }
     let virt = |class: &str, slot: u32| -> Vec<String> {
         let Some(ci) = analysis.classes.get(class) else { return Vec::new() };

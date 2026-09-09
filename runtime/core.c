@@ -1016,11 +1016,14 @@ void tsi_function_properties_finish(void) {
   tsi_collect_cycles();
 }
 
-static TsClosureRef *function_property_receiver(void *value) {
-  TsClosureRef *closure = ts_closure_identity(value);
-  if (!closure || (void *)closure == tsi_null)
+void ts_require_property_receiver(void *value) {
+  if (!value || value == tsi_null)
     tsi_throw_named("TypeError", "cannot access a property of null or undefined");
-  return closure;
+}
+
+static TsClosureRef *function_property_receiver(void *value) {
+  ts_require_property_receiver(value);
+  return ts_closure_identity(value);
 }
 
 void ts_function_property_set(void *value, TsString *name, void *property,

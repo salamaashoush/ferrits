@@ -1008,6 +1008,7 @@ typedef struct TsIface {
   void *data;
   void *const *vt;
 } TsIface;
+void ts_require_property_receiver(void *value);
 void *ts_iface_identity(void *w);
 void *ts_iface_value(void *w);
 void ts_iface_drop(void *p);

@@ -2327,8 +2327,10 @@ impl<'a> Infer<'a> {
                         return Ty::Error;
                     }
                 }
-                if self.cast_function_member(&m.object, m.node_id()) {
-                    self.check_function_property(m.property.name.as_str(), m.span);
+                if let Some(receiver) = self.cast_property_member(&m.object, m.node_id()) {
+                    if matches!(receiver.inner(), Ty::Fn(_)) {
+                        self.check_function_property(m.property.name.as_str(), m.span);
+                    }
                     return Ty::Unknown;
                 }
                 let obj = self.tc_expr(&m.object, None);
@@ -2397,10 +2399,11 @@ impl<'a> Infer<'a> {
                 self.tc_member_of(obj.inner().clone(), &name, p.span)
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
-                if self.cast_function_member(&m.object, m.node_id()) {
+                if let Some(receiver) = self.cast_property_member(&m.object, m.node_id()) {
                     let (_, name) = self.keyed_name(&m.expression);
-                    if let Some(name) = name { self.check_function_property(&name, m.span); }
-                    else { self.err(m.span, "this function property needs a known key"); }
+                    if let Some(name) = name {
+                        if matches!(receiver.inner(), Ty::Fn(_)) { self.check_function_property(&name, m.span); }
+                    } else { self.err(m.span, "this property operation needs a known key"); }
                     return Ty::Unknown;
                 }
                 let obj = self.tc_expr(&m.object, None);
@@ -2950,29 +2953,28 @@ impl<'a> Infer<'a> {
         // The dynamic own-property store does not contain intrinsic metadata
         // or inherited methods. Do not report those existing properties as
         // absent until their descriptors participate in this lookup.
-        if matches!(name, "name" | "length" | "prototype" | "caller" | "arguments"
-            | "constructor" | "__proto__" | "__defineGetter__" | "__defineSetter__"
-            | "__lookupGetter__" | "__lookupSetter__")
-            || crate::api::find("Function.prototype", name).is_some()
-            || crate::api::find("Object.prototype", name).is_some()
+        if crate::api::function_property_needs_descriptor(name)
         {
             self.err(span, "intrinsic function properties require their property descriptors");
         }
     }
 
-    /// A cast changes the property contract, not a known function's storage.
-    /// Keep its receiver available to the shared function-property operations.
-    fn cast_function_member(&mut self, object: &'a Expression<'a>, node: NodeId) -> bool {
-        let Some(inner) = super::cast_to_any(object) else { return false };
-        if !matches!(self.tc_expr(inner, None).inner(), Ty::Fn(_)) { return false; }
+    /// Preserve storage through an erased function or structural view.
+    /// Dynamic properties use the receiver's shared property operations.
+    fn cast_property_member(&mut self, object: &'a Expression<'a>, node: NodeId) -> Option<Ty> {
+        let inner = super::cast_to_any(object)?;
+        let receiver = self.tc_expr(inner, None);
+        if !matches!(receiver.inner(), Ty::Fn(_) | Ty::Iface(_) | Ty::Shape(_)) { return None; }
+        // Views are settled after all bodies have been checked. Accept the
+        // erased contract now; lowering uses that final storage decision.
         self.a.cast_reads.insert(node);
-        true
+        Some(receiver)
     }
 
     fn tc_static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
         let prop = m.property.name.as_str().to_string();
-        if self.cast_function_member(&m.object, m.node_id()) {
-            self.check_function_property(&prop, m.span);
+        if let Some(receiver) = self.cast_property_member(&m.object, m.node_id()) {
+            if matches!(receiver.inner(), Ty::Fn(_)) { self.check_function_property(&prop, m.span); }
             return Ty::Unknown;
         }
         // `globalThis.x`, where `x` is a global the program declared. Read
@@ -3114,10 +3116,11 @@ impl<'a> Infer<'a> {
         m: &'a ComputedMemberExpression<'a>,
         node: NodeId,
     ) -> Ty {
-        if self.cast_function_member(&m.object, node) {
+        if let Some(receiver) = self.cast_property_member(&m.object, node) {
             let (_, name) = self.keyed_name(&m.expression);
-            if let Some(name) = name { self.check_function_property(&name, m.span); }
-            else { self.err(m.span, "this function property needs a known key"); }
+            if let Some(name) = name {
+                if matches!(receiver.inner(), Ty::Fn(_)) { self.check_function_property(&name, m.span); }
+            } else { self.err(m.span, "this property operation needs a known key"); }
             return Ty::Unknown;
         }
         if let Some(e) = self.enum_value(&m.object) {
