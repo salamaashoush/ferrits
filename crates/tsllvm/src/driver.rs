@@ -707,6 +707,7 @@ fn build_via_mir(
     // Witness entries are ordinary MIR bodies. Root the table's entries;
     // the reachability walk discovers only the implementations they call.
     for table in b.witnesses.values() {
+        roots.extend(table.value.iter().cloned());
         roots.extend(table.entries.iter().flatten().cloned());
     }
     let virt = |class: &str, slot: u32| -> Vec<String> {

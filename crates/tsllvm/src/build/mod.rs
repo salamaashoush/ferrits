@@ -353,6 +353,8 @@ pub struct Builder<'a> {
     /// under. Entries are ordinary MIR adapter bodies; the emitter only
     /// writes their symbols and the receiver release into the table.
     pub witnesses: std::collections::BTreeMap<String, crate::mir::WitnessTable>,
+    /// Views whose receiver escapes through an unknown value.
+    erased_views: std::collections::BTreeSet<u32>,
     /// Per view, the tables `ts.view.<shape>` switches over: `ensure_views`.
     pub views: std::collections::BTreeMap<u32, Vec<crate::mir::ViewArm>>,
     /// Whether anything indexed a string, so the emitter writes the inline

@@ -443,6 +443,14 @@ impl<'a> Builder<'a> {
         if matches!(want, Ty::Void | Ty::Never) || (ty == *want && repr == wr) {
             return (rv, ty, repr);
         }
+        if let Ty::Iface(shape) = ty.inner()
+            && matches!(want.inner(), Ty::Unknown | Ty::Class(_))
+        {
+            self.erase_view(*shape);
+            let value = self.materialise(rv, ty, repr);
+            let erased = self.rt_call("ts_iface_value", vec![value], Ty::Unknown, Repr::F64);
+            return self.convert(erased, Ty::Unknown, Repr::F64, want, wr);
+        }
         // A value where a `boolean` is wanted is the truth of it. Nothing but
         // a callback whose declared return is `boolean` reaches here with a
         // type that is not one, the checker refusing the rest, and there it is
@@ -2003,7 +2011,9 @@ impl<'a> Builder<'a> {
             // An `unknown` answers from the id its described box carries.
             // Every other member answers false, which the emitted test says by
             // checking the tag before it reads anything.
-            if lt.inner() == &Ty::Unknown {
+            if matches!(lt.inner(), Ty::Unknown | Ty::Iface(_)) {
+                let (rv, ty, repr) = self.convert(RValue::Use(v), lt, lr, &Ty::Unknown, Repr::F64);
+                let v = self.materialise(rv, ty, repr);
                 let tag = self.desc_tag(&Ty::Unknown);
                 return Ok((
                     RValue::DescIs { value: v, ask: crate::mir::DescAsk::Class(target), tag },

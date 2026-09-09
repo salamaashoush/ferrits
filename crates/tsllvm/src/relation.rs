@@ -420,7 +420,9 @@ impl TypeRelation<'_> {
             && self.branded(a, b);
         // A witness slot holds no layout, so a pair with an interface on
         // either side is never released through the narrower type.
-        if holds && sa.fields.len() > sb.fields.len() && !sa.iface && !sb.iface {
+        // Equal-sized layouts can have different runtime identities too.
+        // Their release and collector must agree on the allocation's header.
+        if holds && a != b && !sa.iface && !sb.iface {
             self.widened.borrow_mut().insert((a, b));
         }
         holds

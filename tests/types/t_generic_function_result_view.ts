@@ -49,3 +49,9 @@ function cycle(): void {
   console.log(box.value(4));
 }
 cycle();
+
+// Boxing this view must retain its receiver's descriptor. The receiver was
+// allocated under an interchangeable generic layout; collection and release
+// must use that allocation's header consistently.
+const exposed: unknown = box;
+console.log(typeof exposed);

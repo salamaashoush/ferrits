@@ -87,6 +87,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A witness: the value that crossed into a structural type, and letting go
     // of one. Slot zero of its table is the release for that value.
     rt("ts_iface_identity", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_iface_value", "ptr", &["ptr"], Flag::NONE),
     rt("ts_iface_drop", "void", &["ptr"], Flag::NOUNWIND),
     // A tagged value compared with one of its members, for the two members
     // whose equality is not their pointer's: a string compares by content and

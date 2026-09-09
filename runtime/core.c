@@ -957,6 +957,14 @@ void *ts_iface_identity(void *p) {
   return identity ? identity(w->data) : w->data;
 }
 
+// Return an owned tagged value through the receiver's normal conversion.
+void *ts_iface_value(void *p) {
+  if (!p || p == tsi_null) return p;
+  TsIface *w = p;
+  void *(*value)(void *, int64_t) = (void *(*)(void *, int64_t))w->vt[2];
+  return value(w->data, 0);
+}
+
 void ts_iface_drop(void *p) {
   if (!ts_obj_release(p)) return;
   TsIface *w = p;

@@ -1001,13 +1001,15 @@ void *ts_closure_new(void *code, void *env);
 // `sink === process.stdout` the comparison it looks like.
 //
 // Slot zero releases `data`; slot one optionally returns its canonical
-// identity. Member entries begin at two (mir::WitnessTable::HEADER_SLOTS).
+// identity; slot two returns an owned unknown through the receiver adapter.
+// Member entries begin at three (mir::WitnessTable::HEADER_SLOTS).
 // The identity operation borrows the receiver and the returned pointer.
 typedef struct TsIface {
   void *data;
   void *const *vt;
 } TsIface;
 void *ts_iface_identity(void *w);
+void *ts_iface_value(void *w);
 void ts_iface_drop(void *p);
 void ts_closure_drop(void *p);
 void ts_box_drop(void *p);

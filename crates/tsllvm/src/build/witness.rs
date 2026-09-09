@@ -9,8 +9,12 @@ impl<'a> Builder<'a> {
         // Register before adapting recursive signatures, which may need this
         // same table while building an argument or return conversion.
         self.witnesses.insert(symbol.to_string(), WitnessTable {
-            receiver: receiver.clone(), entries: Vec::new(), view: Some(shape),
+            receiver: receiver.clone(), value: None,
+            entries: Vec::new(), view: Some(shape),
         });
+        if self.erased_views.contains(&shape) {
+            self.ensure_witness_value(symbol);
+        }
         let fields = self.a.shapes[shape as usize].fields.clone();
         // Calls, reads, and writes have distinct rows even for functions.
         // Resolve each member once, then build its supported operations.
@@ -75,6 +79,35 @@ impl<'a> Builder<'a> {
         entries.extend(getters);
         entries.extend(setters);
         self.witnesses.get_mut(symbol).expect("registered witness").entries = entries;
+    }
+
+    /// Request erasure only for views that actually cross this boundary.
+    /// Tables created later pick up the same request in ensure_witness_table.
+    pub(in crate::build) fn erase_view(&mut self, shape: u32) {
+        if !self.erased_views.insert(shape) { return; }
+        let tables: Vec<_> = self.witnesses.iter()
+            .filter(|(_, table)| table.view == Some(shape))
+            .map(|(symbol, _)| symbol.clone()).collect();
+        for symbol in tables { self.ensure_witness_value(&symbol); }
+    }
+
+    fn ensure_witness_value(&mut self, symbol: &str) {
+        let table = self.witnesses.get_mut(symbol).expect("registered witness");
+        if table.value.is_some() { return; }
+        let name = format!("{symbol}.value");
+        table.value = Some(name.clone());
+        let receiver = table.receiver.clone();
+        // Reuse normal return conversion and ownership, including erasure of
+        // nested views. Register first because those requests can recur.
+        let saved = self.swap_out();
+        let target = crate::ty::FnTy::new(Vec::new(), Ty::Unknown);
+        let (data, _, _) = self.start_adapter_body(&name, &target, receiver.clone(), None);
+        let body = self.finish_adapter_body(
+            RValue::Use(Operand::Copy(Place::Local(data))),
+            receiver, Repr::F64, &Ty::Unknown,
+        );
+        self.swap_in(saved);
+        self.extra.push(body);
     }
 
     /// The entry that reads one data member off the value a witness

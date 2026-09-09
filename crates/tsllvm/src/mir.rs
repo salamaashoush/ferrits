@@ -36,6 +36,8 @@ pub type LocalId = u32;
 #[derive(Clone, Debug)]
 pub struct WitnessTable {
     pub receiver: Ty,
+    /// Ordinary adapter returning the receiver as an owned unknown.
+    pub value: Option<String>,
     pub entries: Vec<Option<String>>,
     /// The layout this is a view of, written into the witness's header so
     /// a method reading `this` through another view can find its table.
@@ -52,8 +54,8 @@ pub struct ViewArm {
 }
 
 impl WitnessTable {
-    /// Release and canonical identity operations precede member entries.
-    pub const HEADER_SLOTS: u32 = 2;
+    /// Release, canonical identity, and value erasure precede member entries.
+    pub const HEADER_SLOTS: u32 = 3;
 }
 
 /// A function body. Methods, lambdas and the module's top level are all one of

@@ -397,7 +397,14 @@ impl Graph<'_> {
                     }
                 }
             }
-            Ty::Shape(i) | Ty::Iface(i) => push(FieldOwner::Shape(*i), out),
+            Ty::Shape(i) | Ty::Iface(i) => {
+                push(FieldOwner::Shape(*i), out);
+                // A structural slot can contain any recorded prefix-compatible
+                // allocation, including another index with the same fields.
+                for wider in self.a.widened.get(i).into_iter().flatten() {
+                    push(FieldOwner::Shape(*wider), out);
+                }
+            }
             Ty::Tuple(items) => {
                 if let Some(i) = self.a.tuple_shape.get(items.as_slice()) {
                     push(FieldOwner::Tuple(*i), out);

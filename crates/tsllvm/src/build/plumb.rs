@@ -41,6 +41,7 @@ impl<'a> Builder<'a> {
             fn_adapters: HashMap::default(),
             arguments_local: None,
             witnesses: std::collections::BTreeMap::new(),
+            erased_views: std::collections::BTreeSet::new(),
             views: std::collections::BTreeMap::new(),
             str_index_used: false,
             cleanups: Vec::new(),

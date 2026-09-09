@@ -1872,6 +1872,9 @@ impl<'a> Infer<'a> {
         // so it is read before either side is typed as one.
         if b.operator == B::Instanceof {
             let l = self.tc_expr(&b.left, None);
+            if matches!(l.inner(), Ty::Shape(_) | Ty::Iface(_)) {
+                self.compatible(&l, &Ty::Unknown);
+            }
             // The right may name a builtin type rather than a class, which is
             // the only test that tells two object members of a sum apart:
             // `typeof` answers "object" for both, so a `string | ArrayBuffer |
@@ -1935,7 +1938,7 @@ impl<'a> Infer<'a> {
                 // A sum answers from the tag it already carries, the same way
                 // `in` does: which members are the class named is decided
                 // there, and both branches say something.
-                Ty::Class(_) | Ty::Unknown | Ty::Sum(_) => {}
+                Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Unknown | Ty::Sum(_) => {}
                 other => {
                     let shown = self.a.show(other);
                     self.err(
@@ -4160,7 +4163,7 @@ impl<'a> Infer<'a> {
                 // An `unknown` narrows to the class outright: what the test
                 // asked is exactly what the box records, so there is no
                 // hierarchy to walk and no declared type to compare against.
-                if cur.inner() == &Ty::Unknown {
+                if matches!(cur.inner(), Ty::Unknown | Ty::Shape(_) | Ty::Iface(_)) {
                     let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
                     return vec![(key, prev)];
                 }
