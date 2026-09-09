@@ -1252,10 +1252,12 @@ impl<'a> Infer<'a> {
                 let mut parts: Vec<Ty> = Vec::new();
                 let mut spread = false;
                 let mut tuple = false;
+                let mut minimum = 0;
                 for el in &a.elements {
                     if let ArrayExpressionElement::SpreadElement(sp) = el {
                         spread = true;
                         let t = self.tc_expr(&sp.argument, None);
+                        minimum += t.minimum_len();
                         let e = match t.inner() {
                             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
                             Ty::TypedArray(p) => p.elem_ty(),
@@ -1325,6 +1327,7 @@ impl<'a> Infer<'a> {
                         self.err(a.span, "array holes are not supported");
                         continue;
                     };
+                    minimum += 1;
                     // Its own type first under a `const` parameter, because
                     // a literal typed against the first element's layout
                     // takes that layout and reports the difference, and
@@ -1366,16 +1369,13 @@ impl<'a> Infer<'a> {
                     return Ty::tuple(parts);
                 }
                 match inferred {
-                    // A literal with an element written in it is non-empty,
-                    // and where that is what the position wanted it is what
-                    // the literal is. Only a written element counts: a spread
-                    // may be of an empty array, which is the `[...xs]` that
-                    // `tsc` also refuses here.
+                    // Each written element contributes one required position;
+                    // a spread contributes only its guaranteed minimum.
                     Some(t)
-                        if matches!(hint.map(Ty::peel_opt), Some(Ty::NonEmpty(_)))
-                            && a.elements.iter().any(|el| el.as_expression().is_some()) =>
+                        if matches!(hint.map(Ty::peel_opt), Some(Ty::ArrayMin(..)))
+                            && minimum > 0 =>
                     {
-                        Ty::NonEmpty(Box::new(Ty::Array(Box::new(t))))
+                        Ty::ArrayMin(Box::new(Ty::Array(Box::new(t))), minimum)
                     }
                     Some(t) => Ty::Array(Box::new(t)),
                     // Nothing in it and nothing around it saying what it

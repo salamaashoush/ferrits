@@ -5548,7 +5548,7 @@ impl<'a> Infer<'a> {
                 let mut elems = crate::ty::TupleTy::default();
                 let last = t.element_types.len().saturating_sub(1);
                 // Set where a rest last is an array, and read after the loop.
-                let mut open: Option<Ty> = None;
+                let mut open: Option<(Ty, usize)> = None;
                 for (i, m) in t.element_types.iter().enumerate() {
                     match m {
                         TSTupleElement::TSOptionalType(o) => {
@@ -5568,7 +5568,7 @@ impl<'a> Infer<'a> {
                         // A rest last has nothing after it to be at an
                         // offset, and where the fixed positions hold the
                         // array's own element type the whole thing is
-                        // `Ty::NonEmpty` over that array: the same array at
+                        // `Ty::ArrayMin` over that array: the same array at
                         // run time, and a type an `A[]` is not assignable to,
                         // which is the `Source has 0 element(s) but target
                         // requires 1` that answering the array outright took.
@@ -5584,7 +5584,7 @@ impl<'a> Infer<'a> {
                             let e = self.resolve(&r.type_annotation);
                             match e.inner() {
                                 Ty::Tuple(items) => elems.extend(items),
-                                Ty::Array(elem) if i == last => open = Some((**elem).clone()),
+                                Ty::Array(elem) if i == last => open = Some(((**elem).clone(), e.minimum_len())),
                                 other => {
                                     let shown = self.a.show(other).to_string();
                                     self.err(
@@ -5607,13 +5607,11 @@ impl<'a> Infer<'a> {
                         },
                     }
                 }
-                if let Some(elem) = open {
+                if let Some((elem, rest_minimum)) = open {
                     let array = Ty::Array(Box::new(elem.clone()));
-                    if elems.is_empty() {
-                        return array;
-                    }
                     if elems.iter().all(|e| *e == elem) {
-                        return Ty::NonEmpty(Box::new(array));
+                        let minimum = elems.required_count() + rest_minimum;
+                        return if minimum == 0 { array } else { Ty::ArrayMin(Box::new(array), minimum) };
                     }
                     let shown = self.a.show(&array).to_string();
                     self.err(

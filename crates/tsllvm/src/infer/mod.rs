@@ -662,7 +662,7 @@ impl Analysis {
             Ty::Shape(i) if self.viewed.contains(i) => Ty::Iface(*i),
             Ty::Opt(inner, n) => Ty::Opt(Box::new(self.viewed_ty(inner)), *n),
             Ty::Array(e) => Ty::Array(Box::new(self.viewed_ty(e))),
-            Ty::NonEmpty(e) => Ty::NonEmpty(Box::new(self.viewed_ty(e))),
+            Ty::ArrayMin(e, minimum) => Ty::ArrayMin(Box::new(self.viewed_ty(e)), *minimum),
             Ty::Dict(e) => Ty::Dict(Box::new(self.viewed_ty(e))),
             Ty::Set(e) => Ty::Set(Box::new(self.viewed_ty(e))),
             Ty::Promise(e) => Ty::Promise(Box::new(self.viewed_ty(e))),

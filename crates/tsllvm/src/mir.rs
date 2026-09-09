@@ -1479,7 +1479,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         // describes, so letting go of it is letting go of that too.
         | Ty::Described
         // Its inner type is the array it is, and an array is counted.
-        | Ty::NonEmpty(_)
+        | Ty::ArrayMin(..)
         | Ty::Array(_)
         | Ty::TypedArray(_)
         // Counted before the runtime can count them, which is the staging

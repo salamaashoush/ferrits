@@ -1,0 +1,17 @@
+type AtLeastTwo<T> = [T, T, ...T[]];
+type AtLeastOne<T> = [T, ...T[]];
+const two: AtLeastTwo<number> = [1, 2];
+const many: AtLeastTwo<number> = [3, 4, 5];
+const narrower: AtLeastOne<number> = many;
+const array: number[] = two;
+array[0] = 9;
+console.log(two.join(","), many.join(","), narrower === many, array === two);
+const copied: AtLeastTwo<number> = [...two];
+const fixed: [number, number] = [7, 8];
+const spliced: AtLeastTwo<number> = [...fixed];
+console.log(copied.join(","), spliced.join(","));
+type Copy<T> = [...AtLeastTwo<T>];
+type Three<T> = [T, ...AtLeastTwo<T>];
+const clone: Copy<string> = ["a", "b"];
+const three: Three<string> = ["c", "d", "e"];
+console.log(clone.join(","), three.join(","));
