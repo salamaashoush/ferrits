@@ -406,13 +406,21 @@ fn hash_units(units: &[&Unit], root: &Path, hash: &mut impl std::hash::Hasher) {
     }
 }
 
+fn object_cache_hit(cache: &Path, units: &[&Unit]) -> bool {
+    if !units.iter().all(|u| cache.join(&u.obj).is_file()) { return false; }
+    // A hit is about to be used by the archiver. The next partition may
+    // miss and sweep this same parent before archiving starts.
+    touch(cache);
+    true
+}
+
 /// The objects themselves, compiled if they are not already there.
 ///
 /// Reached only when the archive made of them is missing, which is what makes
 /// the lock below rare: on a machine that has built this runtime once, every
 /// later build answers from the archive and never comes here at all.
 fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
-    if units.iter().all(|u| cache.join(&u.obj).is_file()) {
+    if object_cache_hit(&cache, units) {
         return cache;
     }
     // Whatever a previous run abandoned, on the way past, and whatever nobody
@@ -443,7 +451,7 @@ fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
         // the lock over is what stops a cancelled run in one worktree from
         // stalling every build in the next.
         loop {
-            if units.iter().all(|u| cache.join(&u.obj).is_file()) {
+            if object_cache_hit(&cache, units) {
                 return cache;
             }
             if !lock.is_dir() {
@@ -452,7 +460,7 @@ fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
                 // the second look fifteen waiters all lose that race at once,
                 // which is most of the duplicated compiling this exists to
                 // remove.
-                if units.iter().all(|u| cache.join(&u.obj).is_file()) {
+                if object_cache_hit(&cache, units) {
                     return cache;
                 }
                 break;
@@ -677,4 +685,27 @@ mod tests {
         assert_ne!(key("/cache/runtime/one", "-I/external/a"), key("/cache/runtime/one", "-I/external/b"));
         assert_ne!(key("/cache/runtime/one", "-DNAME=/cache/runtime/one"), key("/cache/runtime/two", "-DNAME=/cache/runtime/two"));
     }
+    #[test]
+    fn reused_object_partition_survives_the_next_partition_sweep() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let serial = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("tsllvm-object-hit-{}-{serial}", std::process::id()));
+        let cache = root.join("vendor");
+        std::fs::create_dir_all(&cache).unwrap();
+        let unit = Unit {
+            src: root.join("probe.c"), name: "probe.c".into(), obj: "probe.o".into(),
+            flags: Vec::new(), vendored: true, cxx: false,
+        };
+        std::fs::write(cache.join(&unit.obj), b"object").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        std::fs::File::open(&cache).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+        assert!(object_cache_hit(&cache, &[&unit]));
+        // A project-cache miss sweeps the common parent after the vendor hit.
+        sweep_stale(&root, Duration::from_secs(3600));
+        let survived = cache.join(&unit.obj).is_file();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(survived, "the project-cache sweep removed a reused vendor object");
+    }
+
 }
