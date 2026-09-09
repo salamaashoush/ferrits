@@ -2775,10 +2775,13 @@ impl<'a> Infer<'a> {
     /// rather than a class. A name the program bound to a variable of its own
     /// is that variable and not the builtin, which is the rule `class_value`
     /// follows for the same reason.
-    pub(super) fn builtin_value(&self, e: &'a Expression<'a>) -> Option<Ty> {
+    pub(super) fn builtin_value(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
         let Expression::Identifier(id) = e else { return None };
         if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
             return None;
+        }
+        if id.name == "FormData" {
+            return Some(self.formdata_ty());
         }
         crate::ty::builtin_named(id.name.as_str())
     }

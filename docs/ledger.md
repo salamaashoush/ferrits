@@ -9,10 +9,10 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2818** built
+- **2829** built
 - **239** declared and refused by name
 - **1457** refused, and not in the API table at all
-- **514** on a type that does not exist here
+- **503** on a type that does not exist here
 - **164** on a module this compiler does not implement
 - **629** known to the checker, no probe could call them
 - 5821 members in all
@@ -634,9 +634,10 @@ which is the `conformance` group's question.
 
 - `File.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 
-### `FormData`: 0 of 12 built
+### `FormData`: 10 of 12 built
 
-12 members, one reason: unknown class `FormData`
+- `FormData.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `FormData.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 
 ### `Headers`: 10 of 12 built
 
@@ -891,7 +892,7 @@ which is the `conformance` group's question.
 
 - `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 
-### `globals`: 30 of 66 built
+### `globals`: 31 of 66 built
 
 - `BroadcastChannel` no-type: unknown class `BroadcastChannel`
 - `ByteLengthQueuingStrategy` unclear: `ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry
@@ -901,7 +902,6 @@ which is the `conformance` group's question.
 - `CryptoKey` declared: `CryptoKey` is declared but not implemented yet
 - `DOMException` no-type: unknown class `DOMException`
 - `ErrorEvent` declared: `ErrorEvent` is declared but not implemented yet
-- `FormData` no-type: unknown class `FormData`
 - `MessageEvent` declared: `MessageEvent` is declared but not implemented yet
 - `Navigator` no-type: `navigator` is not defined
 - `Performance` no-type: `performance` is a type here rather than a value: there is no `performance` to call or read, only values that are one

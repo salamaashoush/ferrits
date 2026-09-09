@@ -669,7 +669,7 @@ pub fn is_raw<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let v = b.materialise(rv, at.clone(), r);
     if at.inner() == &Ty::Unknown {
         let tag = b.desc_tag(&Ty::Unknown);
-        let ask = crate::mir::DescAsk::Builtin(Ty::RawJson);
+        let ask = crate::mir::DescAsk::builtin(Ty::RawJson);
         return Ok((RValue::DescIs { value: v, ask, tag }, Ty::Bool, Repr::Int));
     }
     let answer = at.inner() == &Ty::RawJson;

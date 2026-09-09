@@ -1101,6 +1101,14 @@ pub enum DescAsk {
     Word(&'static str),
 }
 
+impl DescAsk {
+    /// Brand tests ignore the entry union carried by FormData's static type.
+    /// Canonicalizing here also gives descriptor helpers one identity.
+    pub fn builtin(ty: Ty) -> Self {
+        Self::Builtin(match ty { Ty::FormData(_) => Ty::FormData(0), other => other })
+    }
+}
+
 /// Whether constructing a closure creates a new JavaScript function identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClosureKind {
@@ -1593,6 +1601,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::TextEncoderStream
         | Ty::Url
         | Ty::RawJson
+        | Ty::FormData(_)
         | Ty::SearchParams
         | Ty::NumberFormat
         | Ty::ListFormat

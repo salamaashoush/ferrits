@@ -35,10 +35,10 @@
   ],
   "counts": {
     "all": {
-      "built": 2818,
+      "built": 2829,
       "declared": 239,
       "undeclared": 1457,
-      "no-type": 514,
+      "no-type": 503,
       "no-module": 164,
       "unclear": 629,
       "total": 5821
@@ -54,10 +54,10 @@
         "total": 951
       },
       "web": {
-        "built": 178,
+        "built": 189,
         "declared": 21,
         "undeclared": 48,
-        "no-type": 214,
+        "no-type": 203,
         "no-module": 0,
         "unclear": 117,
         "total": 578
@@ -65308,7 +65308,7 @@
       "name": "Symbol(Symbol.iterator)",
       "kind": "class",
       "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -65321,7 +65321,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -65333,8 +65333,7 @@
       "surface": "FormData.prototype",
       "name": "append",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -65346,8 +65345,7 @@
       "surface": "FormData.prototype",
       "name": "delete",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -65359,8 +65357,7 @@
       "surface": "FormData.prototype",
       "name": "entries",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -65372,8 +65369,7 @@
       "surface": "FormData.prototype",
       "name": "forEach",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -65385,8 +65381,7 @@
       "surface": "FormData.prototype",
       "name": "get",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -65398,8 +65393,7 @@
       "surface": "FormData.prototype",
       "name": "getAll",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -65411,8 +65405,7 @@
       "surface": "FormData.prototype",
       "name": "has",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -65424,8 +65417,7 @@
       "surface": "FormData.prototype",
       "name": "keys",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -65437,8 +65429,7 @@
       "surface": "FormData.prototype",
       "name": "set",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -65450,8 +65441,7 @@
       "surface": "FormData.prototype",
       "name": "values",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
@@ -70226,8 +70216,7 @@
       "surface": "globals",
       "name": "FormData",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "unknown class `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],

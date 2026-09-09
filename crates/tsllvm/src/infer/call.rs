@@ -3117,6 +3117,15 @@ impl<'a> Infer<'a> {
             }
             return Ty::Segmenter(words);
         }
+        if cname == "FormData" {
+            for arg in &n.arguments {
+                if let Some(expr) = arg.as_expression() { self.tc_expr(expr, None); }
+            }
+            if !n.arguments.is_empty() {
+                self.err(n.span, "FormData from a DOM form is not available in this host");
+            }
+            return self.formdata_ty();
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let most = if cname == "URL" { 2 } else { 1 };
             for i in 0..most {

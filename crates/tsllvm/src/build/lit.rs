@@ -787,6 +787,45 @@ impl<'a> Builder<'a> {
         Operand::Copy(Place::Local(out))
     }
 
+    /// Web API string conversion uses ToString, which rejects Symbols.
+    /// Keep the conversion itself shared with explicit String(value).
+    pub(in crate::build) fn to_implicit_string(&mut self, value: Operand, ty: &Ty, repr: Repr, span: Span) -> R<Operand> {
+        if matches!(ty.inner(), Ty::Symbol | Ty::UniqueSym(_) | Ty::Unknown | Ty::Sum(_)) {
+            let (rv, t, r) = self.type_of(RValue::Use(value.clone()), ty.clone(), repr)?;
+            let kind = self.materialise(rv, t, r);
+            let symbol = self.intern("symbol");
+            let test = self.rt_call("ts_str_eq", vec![kind, Operand::Const(Const::Str(symbol))], Ty::Bool, Repr::Int);
+            let test = self.into_temp(test, Ty::Bool, Repr::Int);
+            let check = self.rt_call("ts_str_require_implicit", vec![test], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(check));
+        }
+        self.to_string_op(value, ty, repr, span)
+    }
+
+    /// An optional Web API string keeps undefined absent; null converts to
+    /// "null". Arguments arrive already evaluated, preserving call ordering.
+    pub(in crate::build) fn to_optional_string(&mut self, value: Operand, ty: &Ty, repr: Repr, span: Span) -> R<Operand> {
+        if *ty == Ty::Undef || *ty == Ty::Void { return Ok(Operand::Const(Const::Undef)); }
+        if *ty != Ty::Unknown && !ty.nullish().is_some_and(|n| n.undef) {
+            return self.to_implicit_string(value, ty, repr, span);
+        }
+        let out = self.temp(Ty::Str.opt(), Repr::F64);
+        let gone = self.fresh();
+        let here = self.fresh();
+        let end = self.fresh();
+        let absent = self.into_temp(RValue::Binary(BinOp::Eq, value.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: absent, then: gone, else_: here });
+        self.start(gone);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+        self.terminate(Term::Goto(end));
+        self.start(here);
+        let string = self.to_implicit_string(value, ty, repr, span)?;
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(string)));
+        self.terminate(Term::Goto(end));
+        self.start(end);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
     /// The string form of a value.
     ///
     /// This used to answer a type it had no conversion for with the value
@@ -899,7 +938,7 @@ impl<'a> Builder<'a> {
             // symbol has: node throws a `TypeError` for `` `${sym}` `` and
             // for `sym + ""`, so this reaches only where the program asked
             // for the string by name.
-            (Ty::Symbol, _) => {
+            (Ty::Symbol | Ty::UniqueSym(_), _) => {
                 let rv = self.rt_call("ts_symbol_to_string", vec![o], Ty::Str, Repr::F64);
                 return Ok(self.into_temp(rv, Ty::Str, Repr::F64));
             }

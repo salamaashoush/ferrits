@@ -335,6 +335,21 @@ static TsBlob *as_file(TsBlob *b, TsString *name, double when) {
   return b;
 }
 
+TsBlob *tsi_blob_as_file(TsBlob *blob, TsString *filename) {
+  if (blob->is_file && !filename) {
+    ts_blob_dup(blob);
+    return blob;
+  }
+  TsBlob *copy = tsi_blob_copy(blob);
+  ts_str_drop(copy->name);
+  copy->name = NULL;
+  TsString *name = filename;
+  if (!name) name = ts_str_new_lit("blob");
+  as_file(copy, name, blob->is_file ? blob->last_modified : (double)NAN);
+  if (!filename) ts_str_drop(name);
+  return copy;
+}
+
 TsBlob *ts_file_from_strings(TsArray *parts, TsString *type, TsString *name, double when) {
   return as_file(ts_blob_from_strings(parts, type), name, when);
 }

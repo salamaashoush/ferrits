@@ -1526,15 +1526,43 @@ TsString *ts_num_to_precision(double v, double digits, int32_t has_digits) {
 
 // ---------------------------------------------------------------- iterators
 //
-// Backed by the dense entry snapshot the collections already build. Iterators
-// are single-pass, so consuming one advances its cursor permanently.
+// Array-backed and source-driven cursors share stepping and ownership.
+// Source metadata determines whether completion is permanent.
 
 typedef struct TsIter {
   int32_t rc;
   int32_t kind;
   TsArray *items;
   int64_t pos;
+  int64_t drained_end;
+  const TsIterSource *source;
+  const TsElemOps *elements;
+  uint64_t current;
+  int32_t has_current;
+  _Alignas(8) char state[];
 } TsIter;
+
+TsIter *tsi_iter_source_new(const TsIterSource *source, const TsElemOps *elements) {
+  TsIter *it = tsi_bump_k(sizeof(*it) + source->state_size, TS_K_MISC);
+  memset(it, 0, sizeof(*it) + source->state_size);
+  it->rc = 1;
+  it->kind = TS_OBJ_ITER;
+  it->source = source;
+  it->elements = elements;
+  return it;
+}
+
+void *tsi_iter_source_state(TsIter *it) { return it->state; }
+
+static void iter_clear_current(TsIter *it) {
+  if (!it->has_current) return;
+  if (it->elements && it->elements->drop) {
+    void *value;
+    memcpy(&value, &it->current, sizeof(value));
+    it->elements->drop(value);
+  }
+  it->has_current = 0;
+}
 
 /// An iterator keeps the array it walks, so it takes a reference to it. The
 /// snapshot `Map.keys()` builds has no other owner once the expression that
@@ -1546,6 +1574,11 @@ TsIter *ts_iter_new(TsArray *a) {
   it->kind = TS_OBJ_ITER;
   it->items = a;
   it->pos = 0;
+  it->drained_end = 0;
+  it->source = NULL;
+  it->elements = a->eops;
+  it->current = 0;
+  it->has_current = 0;
   ts_array_dup(a);
   return it;
 }
@@ -1568,19 +1601,39 @@ void ts_iter_drop(TsIter *it) {
     rc_fail("drop of an iterator with a corrupt kind, probably already freed", it);
 #endif
   if (--it->rc > 0) return;
-  ts_array_drop(it->items);
-  it->items = NULL;
-  tsi_bump_free(it, sizeof(TsIter));
+  size_t size = sizeof(*it);
+  iter_clear_current(it);
+  if (it->source) {
+    if (it->source->drop) it->source->drop(it->state);
+    size += it->source->state_size;
+  } else {
+    ts_array_drop(it->items);
+  }
+  tsi_bump_free(it, size);
 }
 
 /// The elements not yet consumed, as an array; the iterator is left exhausted.
+void *ts_iter_next_slot(TsIter *it);
+
 TsArray *ts_iter_rest(TsIter *it) {
+  if (it->source) {
+    TsArray *out = ts_array_new(sizeof(uint64_t), 0, it->elements);
+    void *slot;
+    while ((slot = ts_iter_next_slot(it))) {
+      uint64_t value;
+      memcpy(&value, slot, sizeof(value));
+      if (it->elements && it->elements->dup) it->elements->dup((void *)(uintptr_t)value);
+      memcpy(ts_array_push_slot(out), &value, sizeof(value));
+    }
+    return out;
+  }
   TsArray *a = it->items;
   int64_t n = it->pos < 0 ? 0 : a->len - it->pos;
   if (n < 0) n = 0;
   TsArray *out = ts_array_new(a->elem_size, n, a->eops);
   if (n) memcpy(out->data, a->data + it->pos * a->elem_size, (size_t)(n * a->elem_size));
   array_retain_all(out);
+  if (it->pos >= 0) it->drained_end = a->len;
   it->pos = -1;
   return out;
 }
@@ -1595,7 +1648,7 @@ TsArray *ts_iter_rest(TsIter *it) {
 // belongs that far past where it was rather than at the end.
 void ts_iter_seek_back(TsIter *it, int64_t unconsumed) {
   if (unconsumed <= 0) return;
-  int64_t n = it->items->len;
+  int64_t n = it->drained_end;
   int64_t pos = n - unconsumed;
   it->pos = pos < 0 ? 0 : (pos > n ? n : pos);
 }
@@ -1621,7 +1674,19 @@ int64_t ts_iter_limit(double n) {
 void *ts_iter_next_slot(TsIter *it) {
   // Once done, an iterator stays done even if its backing array grows.
   if (it->pos < 0) return NULL;
+  if (it->source) {
+    iter_clear_current(it);
+    if (!it->source->next(it->state, it->pos, &it->current)) {
+      it->drained_end = it->pos;
+      if (it->source->terminal) it->pos = -1;
+      return NULL;
+    }
+    it->pos++;
+    it->has_current = 1;
+    return &it->current;
+  }
   if (it->pos >= it->items->len) {
+    it->drained_end = it->pos;
     it->pos = -1;
     return NULL;
   }

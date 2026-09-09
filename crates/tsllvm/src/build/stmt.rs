@@ -1523,6 +1523,11 @@ impl<'a> Builder<'a> {
         match subject_ty.inner().clone() {
             Ty::Gen(e) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Generator),
             Ty::Iter(e) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Iterator),
+            Ty::FormData(value) => {
+                let (rv, ty, repr) = self.formdata_iterator(subject, &Ty::Sum(value), 2, s.span)?;
+                let iterator = self.materialise(rv, ty, repr);
+                return self.for_of_sync(s, d, iterator, Ty::tuple(vec![Ty::Str, Ty::Sum(value)]), SyncIterator::Iterator);
+            }
             _ => {}
         }
         if let Some((step, elem)) = Self::async_steps(&subject_ty) {

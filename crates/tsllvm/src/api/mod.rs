@@ -438,6 +438,7 @@ pub fn key_of(t: &Ty) -> Ty {
 pub fn val_of(t: &Ty) -> Ty {
     match t.inner() {
         Ty::Map(_, v) => (**v).clone(),
+        Ty::FormData(id) => Ty::Sum(*id),
         // What an `AsyncLocalStorage` stores, which is the whole of what a
         // `run` takes and a `getStore` answers.
         Ty::AsyncLocalStorage(v) => (**v).clone(),

@@ -86,6 +86,7 @@ void ts_str_drop(TsString *s);
 // sound for a string because a string here is immutable. `collections.c` has
 // it, beside the array walk that shares one element at a time.
 void ts_share_str(void *p);
+void ts_str_require_implicit(int32_t symbol);
 int32_t ts_str_eq(TsString *a, TsString *b);
 int32_t ts_str_cmp(TsString *a, TsString *b);
 int64_t tsi_clamp_index(double v, int64_t len);

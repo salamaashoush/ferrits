@@ -329,7 +329,7 @@ pub fn palette(surface: &str) -> Vec<&'static str> {
         "globals" => &["() => {}", "1"],
         "URL" => &["\"http://example.com/\""],
         "URL.prototype" | "TextEncoder.prototype" => &["\"a\""],
-        "URLSearchParams.prototype" | "Headers.prototype" => &["\"a\"", "\"1\""],
+        "URLSearchParams.prototype" | "Headers.prototype" | "FormData.prototype" => &["\"a\"", "\"1\""],
         "Response" => &["\"x\""],
         "Blob.prototype" => &["0", "1"],
         "TextDecoder.prototype" => &["new Uint8Array(4)"],

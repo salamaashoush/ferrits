@@ -4,6 +4,7 @@
 use super::{Flag, Rt, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_str_require_implicit", "void", &["i32"], Flag::NONE),
     rt("ts_str_concat", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // The pieces of a template literal or an `a + b + c` chain, as a stack
     // array the emitter fills. One call where folding pairwise was k-1.

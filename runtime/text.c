@@ -1715,18 +1715,48 @@ TsString *ts_str_from_code_point(TsArray *a) {
   return tsi_str_from_buf(buf, (size_t)n * 4 + 1, o - buf, u16);
 }
 
-// `String.prototype.isWellFormed`, which asks whether the string holds a lone
-// surrogate. This runtime keeps strings as UTF-8, which cannot spell one at
-// all, so the answer is always yes and the pair below is the identity. Saying
-// so here is what keeps the two of them from looking unwritten.
+void ts_str_require_implicit(int32_t symbol) {
+  if (symbol) tsi_throw_named("TypeError", "Cannot convert a Symbol value to a string");
+}
+
+// Strings can contain WTF-8 surrogate code units (for example split(""))
+// as well as ordinary UTF-8. Locate a lone surrogate without allocating.
+static int64_t lone_surrogate(const char *data, int64_t len, int64_t from) {
+  for (int64_t i = from; i + 2 < len; i++) {
+    const unsigned char *p = (const unsigned char *)data + i;
+    if (p[0] != 0xED || p[1] < 0xA0 || p[1] > 0xBF) continue;
+    // A high followed by a low is a valid UTF-16 pair even if the rope
+    // stored the two code units separately instead of a four-byte scalar.
+    if (p[1] < 0xB0 && i + 5 < len && p[3] == 0xED && p[4] >= 0xB0 && p[4] <= 0xBF) {
+      i += 5;
+      continue;
+    }
+    return i;
+  }
+  return -1;
+}
+
 int32_t ts_str_is_well_formed(TsString *s) {
-  (void)s;
-  return 1;
+  return lone_surrogate(ts_str_flatten(s), s->len, 0) < 0;
 }
 
 TsString *ts_str_to_well_formed(TsString *s) {
-  ts_str_dup(s);
-  return s;
+  const char *data = ts_str_flatten(s);
+  int64_t at = lone_surrogate(data, s->len, 0);
+  if (at < 0) {
+    ts_str_dup(s);
+    return s;
+  }
+  char *out = bump((size_t)s->len + 1);
+  memcpy(out, data, (size_t)s->len + 1);
+  do {
+    // A surrogate and U+FFFD both occupy three bytes and one code unit.
+    out[at] = (char)0xEF;
+    out[at + 1] = (char)0xBF;
+    out[at + 2] = (char)0xBD;
+    at = lone_surrogate(data, s->len, at + 3);
+  } while (at >= 0);
+  return tsi_str_known(out, s->len, s->u16len);
 }
 
 int32_t ts_str_cmp(TsString *a, TsString *b) {

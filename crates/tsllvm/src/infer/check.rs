@@ -1572,6 +1572,7 @@ impl<'a> Infer<'a> {
                     // The same pairs a `Map` walks, and for the same reason:
                     // a query is a list of name and value.
                     Ty::SearchParams => Ty::tuple(vec![Ty::Str, Ty::Str]),
+                    Ty::FormData(value) => Ty::tuple(vec![Ty::Str, Ty::Sum(*value)]),
                     // Segments walk as the records they hold. Which record it
                     // is came from the granularity written at the call, which
                     // is why the type carries it.

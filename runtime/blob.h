@@ -16,6 +16,8 @@ extern const TsElemOps ts_elem_blob;
 // structured clone of one is. `===` against the source is false, which is
 // node's answer too.
 TsBlob *tsi_blob_copy(const TsBlob *b);
+// Normalize an entry value to File, preserving an existing File when no filename is supplied.
+TsBlob *tsi_blob_as_file(TsBlob *blob, TsString *filename);
 
 // One blob over bytes the caller already has, which is what a body read off a
 // wire is.

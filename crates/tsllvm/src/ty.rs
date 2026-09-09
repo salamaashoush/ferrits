@@ -830,6 +830,8 @@ pub enum Ty {
     /// `Socket` and `Listener` are.
     Url,
     SearchParams,
+    /// Ordered entries, carrying the interned string | File value type.
+    FormData(u32),
     /// `Intl.NumberFormat`, which is a locale and a set of digit options
     /// settled once and read on every `format`.
     ///
@@ -1883,6 +1885,7 @@ impl Ty {
             | Ty::TextDecoderStream
             | Ty::TextEncoderStream
             | Ty::Url
+            | Ty::FormData(_)
             | Ty::SearchParams
             | Ty::NumberFormat
             | Ty::ListFormat
@@ -2107,6 +2110,7 @@ impl std::fmt::Display for Ty {
             Ty::PluralRules => f.write_str("Intl.PluralRules"),
             Ty::RawJson => f.write_str("RawJSON"),
             Ty::SearchParams => f.write_str("URLSearchParams"),
+            Ty::FormData(_) => f.write_str("FormData"),
             Ty::Headers => f.write_str("Headers"),
             Ty::TextDecoder => f.write_str("TextDecoder"),
             Ty::StringDecoder => f.write_str("StringDecoder"),
@@ -2577,6 +2581,7 @@ pub static BUILTINS: &[Builtin] = &[
     // a hidden slot and a `rawJSON` property nobody may read, and neither is a
     // member a program calls.
     b(Ty::RawJson, None, ("ts_str_dup", "ts_str_drop"), "@ts_elem_str"),
+    b(Ty::FormData(0), Some("FormData.prototype"), ("ts_formdata_dup", "ts_formdata_drop"), "@ts_elem_formdata"),
     b(Ty::SearchParams, Some("URLSearchParams.prototype"), ("ts_params_dup", "ts_params_drop"), "@ts_elem_params"),
     b(Ty::NumberFormat, Some("Intl.NumberFormat.prototype"), ("ts_intl_number_dup", "ts_intl_number_drop"), "@ts_elem_number_format"),
     b(Ty::ListFormat, Some("Intl.ListFormat.prototype"), ("ts_intl_list_dup", "ts_intl_list_drop"), "@ts_elem_list_format"),
@@ -2750,9 +2755,12 @@ pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
     if let (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8)) = (m, named) {
         return true;
     }
-    // A promise is a promise whatever it settles on, which is what the value
-    // is at run time: the type it carries is the checker's and no tag holds it.
-    if let (Ty::Promise(_), Ty::Promise(_)) = (m, named) {
+    // Payload types belong to the checker; they do not change the brand.
+    // File inherits Blob's brand as well as having its own.
+    if let (Ty::Promise(_), Ty::Promise(_))
+        | (Ty::FormData(_), Ty::FormData(_))
+        | (Ty::File, Ty::Blob) = (m, named)
+    {
         return true;
     }
     // And the two ends of a port, for the same reason: what crosses is the

@@ -2502,6 +2502,10 @@ impl<'a> Infer<'a> {
         fields
     }
 
+    pub(super) fn formdata_ty(&mut self) -> Ty {
+        Ty::FormData(self.intern_sum(vec![Ty::Str, Ty::File]))
+    }
+
     /// Containers give recursion a finite representation: their element type
     /// can refer to a reserved union without embedding that union's layout.
     fn in_type_container(&mut self, resolve: impl FnOnce(&mut Self) -> Ty) -> Ty {
@@ -4614,6 +4618,7 @@ impl<'a> Infer<'a> {
                     }
                     // The same for a query, whose pairs are always strings.
                     Ty::SearchParams => out.push(Ty::tuple(vec![Ty::Str, Ty::Str])),
+                    Ty::FormData(value) => out.push(Ty::tuple(vec![Ty::Str, Ty::Sum(*value)])),
                     Ty::Fn(f) => {
                         for p in &f.params {
                             walk(p, out);
@@ -5115,6 +5120,8 @@ impl<'a> Infer<'a> {
                 // hold one in an annotation.
                 "RawJSON" => return Ty::RawJson,
                 "URLSearchParams" => return Ty::SearchParams,
+                "FormData" => return self.formdata_ty(),
+                "FormDataEntryValue" => return Ty::Sum(self.intern_sum(vec![Ty::Str, Ty::File])),
                 "Headers" => return Ty::Headers,
                 "Blob" => return Ty::Blob,
                 // A blob with a name and a modification time, which is what

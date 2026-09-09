@@ -22,7 +22,7 @@ compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    695       102          11      104          0       39    951
-Web APIs                      178        21          48      214          0      117    578
+Web APIs                      189        21          48      203          0      117    578
 node modules and globals      798        88        1398      196        164      473   3117
 tsllvm: modules              1147        28           0        0          0        0   1175
 

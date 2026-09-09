@@ -1283,6 +1283,15 @@ impl<'a> Builder<'a> {
                 self.rt_call("ts_intl_datetime_new", args, Ty::DateTimeFormat, Repr::F64);
             return Ok((rv, Ty::DateTimeFormat, Repr::F64));
         }
+        if cname == "FormData" {
+            let ty = self.node_ty(n.node_id());
+            let Ty::FormData(value) = &ty else { return err(self.file, n.span, "FormData needs its entry type"); };
+            let Some((_, string_tag)) = self.a.slot_of(&Ty::Sum(*value), &Ty::Str) else { return err(self.file, n.span, "FormData string tag is missing"); };
+            let Some((_, file_tag)) = self.a.slot_of(&Ty::Sum(*value), &Ty::File) else { return err(self.file, n.span, "FormData File tag is missing"); };
+            let args = vec![Operand::Const(Const::ElemOps(Ty::Sum(*value))),
+                Operand::Const(Const::Int(string_tag as i64)), Operand::Const(Const::Int(file_tag as i64))];
+            return Ok((self.rt_call("ts_formdata_new", args, ty.clone(), Repr::F64), ty, Repr::F64));
+        }
         if cname == "URL" || cname == "URLSearchParams" {
             let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };
             let most = if cname == "URL" { 2 } else { 1 };

@@ -991,7 +991,7 @@ impl<'a> Builder<'a> {
         for source in sources {
             let Ty::Fn(signature) = &source else { continue };
             let tag = self.desc_tag(of);
-            let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Builtin(source.clone()), tag }, Ty::Bool, Repr::Int);
+            let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::builtin(source.clone()), tag }, Ty::Bool, Repr::Int);
             let adapt = self.fresh();
             let next = self.fresh();
             self.terminate(Term::If { cond: matches, then: adapt, else_: next });
@@ -1168,7 +1168,7 @@ impl<'a> Builder<'a> {
             let ask = match want.inner() {
                 Ty::Class(c) => Some(crate::mir::DescAsk::Class(c.clone())),
                 other if crate::ty::boxable(other) && !matches!(other, Ty::Fn(_)) => {
-                    Some(crate::mir::DescAsk::Builtin(other.clone()))
+                    Some(crate::mir::DescAsk::builtin(other.clone()))
                 }
                 _ => None,
             };
@@ -2735,7 +2735,7 @@ impl<'a> Builder<'a> {
     /// operand is evaluated only for its effects. A nullish type is the one
     /// case with two answers: `undefined` is its own word, and `null` reports
     /// `object` as it does in JavaScript.
-    fn type_of(&mut self, rv: RValue, t: Ty, r: Repr) -> R<(RValue, Ty, Repr)> {
+    pub(in crate::build) fn type_of(&mut self, rv: RValue, t: Ty, r: Repr) -> R<(RValue, Ty, Repr)> {
         let base = type_of_name(t.inner());
         let n = t.nullish();
         let test_undef = n.is_some_and(|n| n.undef) && base != "undefined";
@@ -2836,9 +2836,17 @@ impl<'a> Builder<'a> {
         } else {
             self.expr(arg)?
         };
+        let v = self.materialise(rv, t.clone(), r);
+        self.instance_value_test(v, &t, named)
+    }
+
+    /// Test a value that has already been evaluated, sharing instanceof's
+    /// tagged and described-value dispatch with builtin argument coercions.
+    pub(in crate::build) fn instance_value_test(
+        &mut self, v: Operand, t: &Ty, named: &Ty,
+    ) -> R<(RValue, Ty, Repr)> {
         let of = t.inner().clone();
         let members = self.a.tagged_members(&of);
-        let v = self.materialise(rv, t.clone(), r);
         let Some(members) = members else {
             // One `TsEvent` under five surfaces, so which one a value declared
             // `Event` is, is a field on it rather than its type. This is the
@@ -2861,7 +2869,7 @@ impl<'a> Builder<'a> {
             }
             // Null is not an instance of anything, so a type that admits it
             // keeps a test where the rest of the answer is settled.
-            let nullish = self.is_nullish(v, &t);
+            let nullish = self.is_nullish(v, t);
             return Ok((RValue::Unary(UnOp::Not, nullish), Ty::Bool, Repr::Int));
         };
         let tags: Vec<i64> = members
@@ -2905,7 +2913,7 @@ impl<'a> Builder<'a> {
                     value: v.clone(),
                     ask: match named {
                         Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
-                        other => crate::mir::DescAsk::Builtin(other.clone()),
+                        other => crate::mir::DescAsk::builtin(other.clone()),
                     },
                     tag: self.desc_tag(&of),
                 },

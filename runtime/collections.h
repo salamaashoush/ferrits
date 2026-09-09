@@ -79,6 +79,18 @@ void tsi_map_trace(TsMap *m, TsVisit visit);
 void tsi_map_release(TsMap *m);
 void tsi_map_free_blocks(TsMap *m);
 
+// Source-backed cursors share the same driver and ownership as array cursors.
+// State lives inline after the iterator and is released by its source.
+typedef struct TsIterSource {
+  size_t state_size;
+  // Web IDL cursors may resume after a done result; ECMAScript cursors do not.
+  int32_t terminal;
+  int32_t (*next)(void *state, int64_t position, uint64_t *value);
+  void (*drop)(void *state);
+} TsIterSource;
+TsIter *tsi_iter_source_new(const TsIterSource *source, const TsElemOps *elements);
+void *tsi_iter_source_state(TsIter *iterator);
+
 TsIter *ts_iter_new(TsArray *a);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
