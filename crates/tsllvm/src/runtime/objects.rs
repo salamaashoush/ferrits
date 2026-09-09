@@ -176,8 +176,8 @@ pub fn runtime_objects(
     // is what makes the split sound rather than merely convenient.
     let (vendor_units, own_units): (Vec<&Unit>, Vec<&Unit>) =
         units.iter().partition(|u| u.vendored);
-    let vendor_dir = object_key(&vendor_units, "v", tc);
-    let own_dir = object_key(&own_units, "p", tc);
+    let vendor_dir = object_key(&vendor_units, "v", env!("TSLLVM_VENDOR_KEY"), tc);
+    let own_dir = object_key(&own_units, "p", env!("TSLLVM_NATIVE_KEY"), tc);
 
     // One archive rather than a list of objects, because the linker pulls a
     // member out of an archive only when something still needs it. A hello
@@ -359,30 +359,51 @@ const RUNTIME_ARCHIVE: &str = "libtsruntime.a";
 
 /// Where a set of objects lives, by a key that is their contents.
 ///
-/// The key covers the compiler, the flags, the unit names and every source
-/// and header those units can see. The last of those is the pack's own key:
-/// the tree under `runtime_dir` is unpacked from this binary under a name
-/// that is a hash of the packed bytes, so the pack key stands for every file
-/// in it and nothing outside it. Hashing the files themselves was 18 MB read
-/// and hashed on every build, 14 of a hello world's 54 milliseconds, to learn
-/// what the directory's name already said. A unit added to the list changes
-/// nothing under `runtime/`, which is why the names are in it too.
+/// The key covers the toolchain, semantic flags, unit names, and a content
+/// identity computed while packing the compiler. Vendor objects depend on
+/// vendor input; project objects also depend on vendor headers. TypeScript
+/// libraries shipped in the same pack do not invalidate native objects.
+/// Extraction paths are normalized together with the source paths seen by
+/// the C compiler, so moving an unchanged partition preserves its identity.
 ///
 /// Answering without building is what lets the caller ask for the archive
 /// first. The archive's name is made of these two keys and nothing else, so it
 /// is knowable before a single object exists, and the objects are only ever
 /// wanted to make one.
-fn object_key(units: &[&Unit], tag: &str, tc: &Toolchain) -> PathBuf {
+fn object_key(units: &[&Unit], tag: &str, content: &str, tc: &Toolchain) -> PathBuf {
     use std::hash::{Hash, Hasher};
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
     tc.hash_into(&mut h);
-    for u in units {
-        u.obj.hash(&mut h);
-        u.flags.hash(&mut h);
-    }
-    env!("TSLLVM_PACK_KEY").hash(&mut h);
+    hash_units(units, &runtime_dir(), &mut h);
+    content.hash(&mut h);
     cache_root().join("objects").join(format!("{tag}-{:016x}", h.finish()))
+}
+
+fn hash_units(units: &[&Unit], root: &Path, hash: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    let mapping = super::units::source_prefix_map(root);
+    for unit in units {
+        unit.name.hash(hash);
+        unit.obj.hash(hash);
+        unit.cxx.hash(hash);
+        unit.flags.len().hash(hash);
+        for flag in &unit.flags {
+            if flag == &mapping {
+                0u8.hash(hash);
+            } else if let Some(path) = flag.strip_prefix("-I")
+                && let Ok(relative) = Path::new(path).strip_prefix(root)
+            {
+                1u8.hash(hash);
+                relative.hash(hash);
+            } else {
+                // Macro values and other arbitrary strings are semantic input,
+                // even when they happen to contain the extraction directory.
+                2u8.hash(hash);
+                flag.hash(hash);
+            }
+        }
+    }
 }
 
 /// The objects themselves, compiled if they are not already there.
@@ -619,4 +640,41 @@ pub enum IcuSlice {
     Named(Vec<String>),
     /// Every locale ICU carries.
     Full,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::Hasher;
+
+    fn key(root: &str, extra: &str) -> u64 {
+        let unit = Unit {
+            src: Path::new(root).join("vendor/probe.c"),
+            name: "vendor/probe.c".into(),
+            obj: "vendor_probe.c.o".into(),
+            flags: vec![format!("-I{root}/vendor"), super::super::units::source_prefix_map(Path::new(root)), extra.into()],
+            vendored: true,
+            cxx: false,
+        };
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        hash_units(&[&unit], Path::new(root), &mut hash);
+        hash.finish()
+    }
+
+    #[test]
+    fn runtime_object_key_ignores_extraction_location() {
+        assert_eq!(key("/cache/runtime/one", "-O2"), key("/cache/runtime/two", "-O2"));
+    }
+
+    #[test]
+    fn runtime_object_key_does_not_confuse_literal_paths_with_normalized_paths() {
+        assert_ne!(key("/cache/runtime/one", "-I$runtime/vendor"), key("/cache/runtime/one", "-I/cache/runtime/one/vendor"));
+    }
+
+    #[test]
+    fn runtime_object_key_preserves_semantic_flags() {
+        assert_ne!(key("/cache/runtime/one", "-O1"), key("/cache/runtime/one", "-O2"));
+        assert_ne!(key("/cache/runtime/one", "-I/external/a"), key("/cache/runtime/one", "-I/external/b"));
+        assert_ne!(key("/cache/runtime/one", "-DNAME=/cache/runtime/one"), key("/cache/runtime/two", "-DNAME=/cache/runtime/two"));
+    }
 }

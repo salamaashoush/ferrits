@@ -23,6 +23,9 @@
 //! directory and writes the lines, so the file is the whole of the change.
 use std::io::Write;
 
+#[path = "src/runtime/content_key.rs"]
+mod content_key;
+
 fn main() {
     registry("src/api", "api_registry.rs", Some("Member"));
     registry("src/rt", "rt_registry.rs", Some("Rt"));
@@ -84,6 +87,7 @@ fn main() {
     // with permissions, owners and timestamps in it, none of which survive
     // being written back out anyway.
     let mut raw: Vec<u8> = Vec::new();
+    let mut content_keys = content_key::ContentKeys::default();
     let named = files
         .iter()
         .map(|f| (f, f.strip_prefix(root).expect("under runtime/").to_path_buf()))
@@ -93,6 +97,9 @@ fn main() {
     for (f, rel) in named {
         let rel = rel.to_string_lossy().into_owned();
         let data = std::fs::read(f).unwrap_or_else(|e| panic!("reading {}: {e}", f.display()));
+        if f.starts_with(root) {
+            content_keys.add_runtime_source(std::path::Path::new(&rel), &data);
+        }
         raw.extend_from_slice(&u32::try_from(rel.len()).expect("path length").to_le_bytes());
         raw.extend_from_slice(rel.as_bytes());
         raw.extend_from_slice(&u32::try_from(data.len()).expect("file length").to_le_bytes());
@@ -107,6 +114,9 @@ fn main() {
     // The uncompressed length, so the extractor allocates once rather than
     // growing, and a content key so a new compiler extracts beside the old one
     // rather than over it.
+    let (native_key, vendor_key) = content_keys.finish();
+    println!("cargo:rustc-env=TSLLVM_NATIVE_KEY={native_key:016x}");
+    println!("cargo:rustc-env=TSLLVM_VENDOR_KEY={vendor_key:016x}");
     println!("cargo:rustc-env=TSLLVM_PACK_RAW_LEN={}", raw.len());
     println!("cargo:rustc-env=TSLLVM_PACK_KEY={:016x}", key(&packed));
 }

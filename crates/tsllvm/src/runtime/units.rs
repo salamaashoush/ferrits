@@ -31,11 +31,9 @@ impl Unit {
             name: name.to_string(),
             obj: format!("{}.o", name.replace('/', "_")),
             flags: flags.to_vec(),
-            // By path rather than by list: `dtoa.cpp` and `math.cpp` sit
-            // beside the vendored C++ in `VENDOR_CXX_UNITS` and are this
-            // project's own, so the list cannot answer this and the directory
-            // can.
-            vendored: src.components().any(|c| c.as_os_str() == "vendor"),
+            // The relative source path is the partition boundary. Parent
+            // directories in the user's cache must not affect ownership.
+            vendored: Path::new(name).starts_with("vendor"),
             cxx: matches!(
                 src.extension().and_then(|e| e.to_str()),
                 Some("cc") | Some("cpp") | Some("cxx")
@@ -366,7 +364,17 @@ pub fn runtime_units(
         });
     }
 
+    // Source-location macros and debug paths must agree when an unchanged
+    // partition is reused from a different extraction of the runtime pack.
+    let mapping = source_prefix_map(&super::pack::runtime_dir());
+    for unit in &mut units {
+        unit.flags.push(mapping.clone());
+    }
     units
+}
+
+pub(super) fn source_prefix_map(root: &Path) -> String {
+    format!("-ffile-prefix-map={}=/tsllvm/runtime", root.display())
 }
 
 /// The runtime's translation units, in the order a reader should meet them.
@@ -1088,3 +1096,16 @@ pub const VENDOR_CXX_UNITS: [&str; 5] =
 /// state and have no I/O, so `-fno-exceptions` says what is already true of
 /// them rather than taking anything away.
 pub const CXX_THROWS: &[&str] = &["vendor/ada/ada.cpp"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_uses_the_relative_source_path() {
+        let project = Unit::new(Path::new("/home/vendor/cache/core.c"), "core.c", &[]);
+        assert!(!project.vendored);
+        let library = Unit::new(Path::new("/cache/vendor/lib/a.c"), "vendor/lib/a.c", &[]);
+        assert!(library.vendored);
+    }
+}

@@ -4,3 +4,6 @@
 pub mod objects;
 pub mod pack;
 pub mod units;
+
+#[cfg(test)]
+mod content_key;

@@ -81,6 +81,9 @@ void tsi_map_free_blocks(TsMap *m);
 
 // Source-backed cursors share the same driver and ownership as array cursors.
 // State lives inline after the iterator and is released by its source.
+// A successful next writes an owned value; the shared driver releases it
+// after the consumer advances. A done result leaves the position unchanged
+// unless the source declares completion terminal.
 typedef struct TsIterSource {
   size_t state_size;
   // Web IDL cursors may resume after a done result; ECMAScript cursors do not.
