@@ -27,7 +27,8 @@ impl<'a> Builder<'a> {
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
             let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
-            let held = relation.data_member(receiver, &field.name);
+            let held = relation.data_member(receiver, &field.name)
+                .or_else(|| matches!(receiver.inner(), Ty::Fn(_)).then_some(Ty::Unknown));
             if let Ty::Fn(target) = field.ty.inner() {
                 let source = relation.bound_method(receiver, &field.name).or_else(|| {
                     (held == Some(Ty::Unknown)).then(|| (**target).clone())
@@ -159,6 +160,9 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             return Ok((rv, held.clone(), Repr::F64));
+        }
+        if matches!(receiver.inner(), Ty::Fn(_)) {
+            return Ok(self.function_property_get(recv, member, held, Repr::F64));
         }
         if let Ty::Class(class) = receiver.inner()
             && let Some(g) = self.a.classes.get(class).and_then(|ci| ci.getters.get(member)).cloned()

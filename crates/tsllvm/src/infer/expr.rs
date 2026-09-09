@@ -530,6 +530,18 @@ impl<'a> Infer<'a> {
                 // name. That is what `next as Record<string, unknown>` after a
                 // `typeof` test means, and the alternative to it is a wrong
                 // load rather than a missing feature.
+                // An explicitly erased function keeps closure storage under
+                // its asserted property contract. Fixed object offsets cannot
+                // represent that value; all accesses must use a witness.
+                if let Ty::Shape(shape) | Ty::Iface(shape) = want.inner()
+                    && let Some(source) = super::cast_to_any(&a.expression)
+                    && matches!(self.tc_expr(source, None).inner(), Ty::Fn(_))
+                {
+                    let names: Vec<_> = self.a.shapes[*shape as usize].fields.iter()
+                        .map(|f| f.name.clone()).collect();
+                    for name in names { self.check_function_property(&name, a.span); }
+                    self.viewed.borrow_mut().insert(*shape);
+                }
                 let narrowing = matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
                     && self.tagged_member_of(&got, &want).is_some();
                 // `x as T` where `x` is `T | undefined` is `x!` written the
@@ -832,10 +844,14 @@ impl<'a> Infer<'a> {
                     }
                     UnaryOperator::BitwiseNot if a.inner() == &Ty::BigInt => Ty::BigInt,
                     UnaryOperator::BitwiseNot => Ty::Num,
-                    // `typeof` reads a tag no value here carries, so it is the
-                    // static type spelled out. That is strictly better than an
-                    // engine, which has to look.
-                    UnaryOperator::Typeof => Ty::Str,
+                    UnaryOperator::Typeof => {
+                        // A structural contract can become a view later in
+                        // inference. Its receiver decides the runtime word.
+                        if matches!(a.inner(), Ty::Shape(_) | Ty::Iface(_)) {
+                            self.compatible(&a, &Ty::Unknown);
+                        }
+                        Ty::Str
+                    },
                     UnaryOperator::Void => Ty::Undef,
                     // A declared field has a fixed offset and cannot go away,
                     // so there is nothing to remove. What a program means by

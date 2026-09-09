@@ -105,6 +105,10 @@ impl<'a> Builder<'a> {
                     {
                         self.checked_narrow(rv, got, r, &w)
                     }
+                    Some(w) if matches!(w.inner(), Ty::Iface(_)) => {
+                        let wr = self.node_repr(e.node_id());
+                        Ok(self.convert(rv, got, r, &w, wr))
+                    }
                     // `T | undefined as T`, which is `x!` written the other
                     // way round. A payload that is not a pointer is in a box,
                     // so this is the read back out of it rather than a
@@ -2746,6 +2750,10 @@ impl<'a> Builder<'a> {
     /// case with two answers: `undefined` is its own word, and `null` reports
     /// `object` as it does in JavaScript.
     pub(in crate::build) fn type_of(&mut self, rv: RValue, t: Ty, r: Repr) -> R<(RValue, Ty, Repr)> {
+        if matches!(t.inner(), Ty::Iface(_)) {
+            let (rv, t, r) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+            return self.type_of(rv, t, r);
+        }
         let base = type_of_name(t.inner());
         let n = t.nullish();
         let test_undef = n.is_some_and(|n| n.undef) && base != "undefined";
@@ -2855,6 +2863,11 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn instance_value_test(
         &mut self, v: Operand, t: &Ty, named: &Ty,
     ) -> R<(RValue, Ty, Repr)> {
+        if matches!(t.inner(), Ty::Iface(_)) {
+            let (rv, ty, repr) = self.convert(RValue::Use(v), t.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let value = self.materialise(rv, ty.clone(), repr);
+            return self.instance_value_test(value, &ty, named);
+        }
         let of = t.inner().clone();
         let members = self.a.tagged_members(&of);
         let Some(members) = members else {
@@ -2988,6 +3001,10 @@ impl<'a> Builder<'a> {
         } else {
             self.expr(arg)?
         };
+
+        let (rv, t, r) = if matches!(t.inner(), Ty::Iface(_)) {
+            self.convert(rv, t, r, &Ty::Unknown, Repr::F64)
+        } else { (rv, t, r) };
 
         // Whatever the read produced is what carries the tags, which is the
         // declared type when the narrowing was skipped and the narrowed one

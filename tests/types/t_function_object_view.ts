@@ -1,0 +1,20 @@
+function make(label: string): () => string { return () => label; }
+type Ref = { key: string; defaultValue: unknown; make?: () => number };
+const fn = make("captured");
+const view = fn as any as Ref;
+view.key = "service";
+view.defaultValue = 123;
+view.make = () => 42;
+console.log(fn(), view.key, view.defaultValue, fn === (view as any));
+console.log(view.make?.(), typeof view, typeof (view as unknown));
+(fn as any as Ref).key = "updated";
+console.log(view.key, fn());
+const direct: unknown = view;
+console.log(typeof direct, typeof view === "function", typeof (view as unknown) === "function");
+const other = make("second");
+const second = other as unknown as Ref;
+second.key = "second-key";
+second.defaultValue = "value";
+let selected = view;
+selected[(selected = second, "key")] = "first-key";
+console.log(view.key, second.key, fn(), other());
