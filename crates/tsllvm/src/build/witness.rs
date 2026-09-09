@@ -24,19 +24,17 @@ impl<'a> Builder<'a> {
             let viewed = std::cell::RefCell::default();
             let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
             let Ty::Fn(target) = field.ty.inner() else {
-                let Some(held) = relation.data_member(receiver, &field.name) else {
-                    entries.push(None);
-                    continue;
-                };
+                let held = relation.data_member(receiver, &field.name);
                 let name = format!("{symbol}.{slot}");
                 let saved = self.swap_out();
-                let built = self.witness_getter(&name, receiver, &field.name, &held, &field.ty);
+                let built = self.witness_getter(&name, receiver, &field.name, held.as_ref(), &field.ty);
                 self.swap_in(saved);
                 match built {
                     Ok(body) => self.extra.push(body),
                     Err(error) => self.refusals.push(error),
                 }
                 entries.push(Some(name));
+                let Some(held) = held else { continue };
                 // A prototype slot is the class's, not the instance's: a
                 // write through the view would make an own property in
                 // JavaScript, which no instance here has room for, so the
@@ -79,10 +77,10 @@ impl<'a> Builder<'a> {
             // holds a getter for the closure itself, for a read of the
             // member as a value where the value holds one: what
             // `Object.assign` from a witness copies.
-            if relation.data_member(receiver, &field.name).is_some() {
+            if let Some(held) = relation.data_member(receiver, &field.name) {
                 let name = format!("{symbol}.get.{slot}");
                 let saved = self.swap_out();
-                let built = self.witness_getter(&name, receiver, &field.name, &field.ty, &field.ty);
+                let built = self.witness_getter(&name, receiver, &field.name, Some(&held), &field.ty);
                 self.swap_in(saved);
                 if let Ok(body) = built {
                     self.extra.push(body);
@@ -99,12 +97,15 @@ impl<'a> Builder<'a> {
     /// The entry that reads one data member off the value a witness
     /// carries, answering it as the member's type in the view.
     fn witness_getter(
-        &mut self, symbol: &str, receiver: &Ty, member: &str, held: &Ty, want: &Ty,
+        &mut self, symbol: &str, receiver: &Ty, member: &str, held: Option<&Ty>, want: &Ty,
     ) -> R<Body> {
         let target = crate::ty::FnTy::new(Vec::new(), want.clone());
         let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
         let recv = Operand::Copy(Place::Local(data));
-        let (rv, ty, repr) = self.member_value(recv, receiver, member, held)?;
+        let (rv, ty, repr) = match held {
+            Some(held) => self.member_value(recv, receiver, member, held)?,
+            None => (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64),
+        };
         Ok(self.finish_adapter_body(rv, ty, repr, want))
     }
 
