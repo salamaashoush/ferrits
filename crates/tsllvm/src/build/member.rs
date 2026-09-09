@@ -154,7 +154,9 @@ impl<'a> Builder<'a> {
     ) -> R<Option<(RValue, Ty, Repr)>> {
         let (recv, bty, _) = base;
         let prop = m.property.name.as_str();
-        if let Ty::Iface(i) = bty.inner() {
+        if let Ty::Iface(i) = bty.inner()
+            && self.a.shapes[*i as usize].iface
+        {
             return self.optional_witness_call(recv.clone(), *i, prop, call, bail);
         }
         let Some((value, fty, repr)) = self.named_field_value(recv, bty, prop, m.span)? else { return Ok(None) };
@@ -497,6 +499,13 @@ impl<'a> Builder<'a> {
     /// Read a declared field through the value's storage representation.
     /// Calls and optional calls use this same lookup as ordinary field reads.
     pub(in crate::build) fn named_field_value(&mut self, recv: &Operand, base: &Ty, name: &str, span: Span) -> R<Option<(RValue, Ty, Repr)>> {
+        if let Ty::Iface(shape) = base.inner()
+            && !self.a.shapes[*shape as usize].iface
+        {
+            let Some((_, field)) = self.a.shapes[*shape as usize].field(name) else { return Ok(None) };
+            let held = field.ty.clone();
+            return self.member_value(recv.clone(), base, name, &held).map(Some);
+        }
         if let Ty::Fn(signature) = base.inner() {
             let Some(shape) = signature.properties else { return Ok(None) };
             let Some((_, field)) = self.a.shapes[shape as usize].field(name) else { return Ok(None) };
@@ -778,8 +787,11 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, format!("this object has no field `{prop}`"));
             };
             let f = shape.fields[index].clone();
+            if shape.iface && matches!(f.ty.inner(), Ty::Fn(_)) {
+                return err(self.file, span, "reading a method through this view requires an unbound function adapter");
+            }
             let rv = self.closure_call(
-                Callee::Bound { witness: o, slot: index as u32 },
+                Callee::Bound { witness: o, slot: shape.witness_get_slot(index) },
                 Vec::new(),
                 0,
                 f.ty.clone(),
@@ -1010,7 +1022,7 @@ impl<'a> Builder<'a> {
         // *type* rather than its syntax, because the case this exists for is
         // `get<T, K extends keyof T>(o, k)`, where the index is a parameter
         // and the literal is what this instantiation settled `K` on.
-        if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Fn(_)) {
+        if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_)) {
             let Some(name) = self.evaluated_index_key(index)? else {
                 return err(
                     self.file,

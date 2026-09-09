@@ -366,7 +366,7 @@ impl TypeRelation<'_> {
         if sh.fields.is_empty() || sh.null_proto || !sh.brands.is_empty() {
             return false;
         }
-        if sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_))) {
+        if !narrowing && sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_))) {
             return false;
         }
         // A member of a discriminated union is told apart by the layout
@@ -388,7 +388,7 @@ impl TypeRelation<'_> {
     /// reads than its runtime entry returns. Keep the object behind a view;
     /// each getter checks and converts its field, and writes go back to it.
     pub(crate) fn narrowing_view(&self, got: &Ty, want: &Ty) -> bool {
-        let Ty::Shape(shape) = want.inner() else { return false };
+        let (Ty::Shape(shape) | Ty::Iface(shape)) = want.inner() else { return false };
         matches!(got.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
             && got != want && self.views(got, *shape, true)
     }
@@ -496,7 +496,8 @@ impl TypeRelation<'_> {
                 // and skipped a `?.()` the value should have taken. The same
                 // member declared required is already refused here, so this
                 // only makes the two agree.
-                None => f.ty.is_opt() && !self.declares(got, &f.name),
+                None => (narrowing && self.data_member(got, &f.name) == Some(Ty::Unknown))
+                    || (f.ty.is_opt() && !self.declares(got, &f.name)),
             }
         })
     }

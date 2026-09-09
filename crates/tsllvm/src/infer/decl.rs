@@ -1879,7 +1879,10 @@ impl<'a> Infer<'a> {
         if let Some(s) = written_string(e) {
             return Some(s);
         }
-        match e {
+        match e.without_parentheses() {
+            Expression::SequenceExpression(sequence) => {
+                sequence.expressions.last().and_then(|last| self.written_key(last))
+            }
             Expression::CallExpression(c) => symbol_for_key(c),
             Expression::Identifier(id) => {
                 let sym = self.sym_of(id)?;

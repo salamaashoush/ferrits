@@ -2111,6 +2111,17 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// Witness rows have separate call, read, and write operations. A
+    /// function-valued data field needs all three; its setter cannot share
+    /// the slot used to read the closure.
+    pub fn witness_get_slot(&self, field: usize) -> u32 {
+        (self.fields.len() + field) as u32
+    }
+
+    pub fn witness_set_slot(&self, field: usize) -> u32 {
+        (2 * self.fields.len() + field) as u32
+    }
+
     pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
         self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
     }

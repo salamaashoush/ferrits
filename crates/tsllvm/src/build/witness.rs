@@ -12,20 +12,38 @@ impl<'a> Builder<'a> {
             receiver: receiver.clone(), entries: Vec::new(), view: Some(shape),
         });
         let fields = self.a.shapes[shape as usize].fields.clone();
-        // One slot per member, and after them one per member again for the
-        // setters: a data member is read through the first and written
-        // through the second, and a method leaves the second empty.
-        let mut entries = Vec::new();
-        let mut setters: Vec<Option<String>> = vec![None; fields.len()];
+        // Calls, reads, and writes have distinct rows even for functions.
+        // Resolve each member once, then build its supported operations.
+        let mut calls = vec![None; fields.len()];
+        let mut getters = vec![None; fields.len()];
+        let mut setters = vec![None; fields.len()];
         for (slot, field) in fields.iter().enumerate() {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
             let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
-            let Ty::Fn(target) = field.ty.inner() else {
-                let held = relation.data_member(receiver, &field.name);
-                let name = format!("{symbol}.{slot}");
+            let held = relation.data_member(receiver, &field.name);
+            if let Ty::Fn(target) = field.ty.inner() {
+                let source = relation.bound_method(receiver, &field.name).or_else(|| {
+                    (held == Some(Ty::Unknown)).then(|| (**target).clone())
+                });
+                if let Some(source) = source {
+                    let name = format!("{symbol}.{slot}");
+                    let saved = self.swap_out();
+                    let built = self.witness_entry(&name, receiver, &field.name, held.as_ref(), &source, target);
+                    self.swap_in(saved);
+                    match built {
+                        Ok(body) => self.extra.push(body),
+                        Err(error) => self.refusals.push(error),
+                    }
+                    calls[slot] = Some(name);
+                }
+            }
+            // Actual method declarations have call entries; data fields have
+            // getters even when absent, in which case they yield undefined.
+            if held.is_some() || relation.bound_method(receiver, &field.name).is_none() {
+                let name = format!("{symbol}.get.{slot}");
                 let saved = self.swap_out();
                 let built = self.witness_getter(&name, receiver, &field.name, held.as_ref(), &field.ty);
                 self.swap_in(saved);
@@ -33,64 +51,29 @@ impl<'a> Builder<'a> {
                     Ok(body) => self.extra.push(body),
                     Err(error) => self.refusals.push(error),
                 }
-                entries.push(Some(name));
-                let Some(held) = held else { continue };
-                // A prototype slot is the class's, not the instance's: a
-                // write through the view would make an own property in
-                // JavaScript, which no instance here has room for, so the
-                // view has no setter for it. A getter with no setter beside
-                // it is the same: nothing writes the name.
-                let unwritable = matches!(receiver.inner(), Ty::Class(c)
-                    if self.a.classes.get(c).is_some_and(|ci| ci.field(&field.name).is_none() && !ci.setters.contains_key(&field.name))
-                        && (self.a.proto_slot(c, &field.name).is_some()
-                            || self.a.classes.get(c).is_some_and(|ci| ci.getters.contains_key(&field.name))));
-                if unwritable {
-                    continue;
-                }
-                let name = format!("{symbol}.set.{slot}");
-                let saved = self.swap_out();
-                let built = self.witness_setter(&name, receiver, &field.name, &held, &field.ty);
-                self.swap_in(saved);
-                match built {
-                    Ok(body) => {
-                        self.extra.push(body);
-                        setters[slot] = Some(name);
-                    }
-                    Err(error) => self.refusals.push(error),
-                }
-                continue;
-            };
-            let Some(source) = relation.bound_method(receiver, &field.name) else {
-                entries.push(None);
-                continue;
-            };
-            let name = format!("{symbol}.{slot}");
+                getters[slot] = Some(name);
+            }
+            let Some(held) = held else { continue };
+            let unwritable = matches!(receiver.inner(), Ty::Class(c)
+                if self.a.classes.get(c).is_some_and(|ci| ci.field(&field.name).is_none() && !ci.setters.contains_key(&field.name))
+                    && (self.a.proto_slot(c, &field.name).is_some()
+                        || self.a.classes.get(c).is_some_and(|ci| ci.getters.contains_key(&field.name))));
+            if unwritable { continue; }
+            let name = format!("{symbol}.set.{slot}");
             let saved = self.swap_out();
-            let built = self.witness_entry(&name, receiver, &field.name, &source, target);
+            let built = self.witness_setter(&name, receiver, &field.name, &held, &field.ty);
             self.swap_in(saved);
             match built {
-                Ok(body) => self.extra.push(body),
-                Err(error) => self.refusals.push(error),
-            }
-            entries.push(Some(name));
-            // A function-typed member has no setter, so its second slot
-            // holds a getter for the closure itself, for a read of the
-            // member as a value where the value holds one: what
-            // `Object.assign` from a witness copies.
-            if let Some(held) = relation.data_member(receiver, &field.name) {
-                let name = format!("{symbol}.get.{slot}");
-                let saved = self.swap_out();
-                let built = self.witness_getter(&name, receiver, &field.name, Some(&held), &field.ty);
-                self.swap_in(saved);
-                if let Ok(body) = built {
+                Ok(body) => {
                     self.extra.push(body);
                     setters[slot] = Some(name);
                 }
+                Err(error) => self.refusals.push(error),
             }
         }
-        if setters.iter().any(Option::is_some) {
-            entries.extend(setters);
-        }
+        let mut entries = calls;
+        entries.extend(getters);
+        entries.extend(setters);
         self.witnesses.get_mut(symbol).expect("registered witness").entries = entries;
     }
 
@@ -128,17 +111,15 @@ impl<'a> Builder<'a> {
     /// One data member read off a value of a known layout: a field of a
     /// layout or a class, a class getter, or a callable's property.
     pub(in crate::build) fn member_value(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty) -> R<(RValue, Ty, Repr)> {
-        // A view over a view reads through the inner table: a data member
-        // through its getter, a function-typed one through the getter its
-        // second slot holds, the first being the method bound to the value.
+        // Views compose through the same getter row for every data type.
         if let Ty::Iface(s) = receiver.inner() {
             let shape = self.a.shapes[*s as usize].clone();
-            let Some((slot, f)) = shape.field(member) else {
+            let Some((slot, _)) = shape.field(member) else {
                 return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
             };
-            let slot = if matches!(f.ty.inner(), Ty::Fn(_)) { shape.fields.len() + slot } else { slot };
+            let slot = shape.witness_get_slot(slot);
             let rv = self.closure_call(
-                Callee::Bound { witness: recv, slot: slot as u32 },
+                Callee::Bound { witness: recv, slot },
                 Vec::new(),
                 0,
                 held.clone(),
@@ -162,14 +143,18 @@ impl<'a> Builder<'a> {
     }
 
     /// One data member written into a value of a known layout.
-    fn member_store(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty, value: Operand) -> R<()> {
+    pub(in crate::build) fn member_store(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty, value: Operand) -> R<()> {
+        if matches!(receiver.inner(), Ty::Fn(_)) {
+            self.function_property_set(recv, member, RValue::Use(value), held.clone(), Repr::F64);
+            return Ok(());
+        }
         if let Ty::Iface(s) = receiver.inner() {
             let shape = self.a.shapes[*s as usize].clone();
             let Some((slot, _)) = shape.field(member) else {
                 return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
             };
             let rv = self.closure_call(
-                Callee::Bound { witness: recv, slot: (shape.fields.len() + slot) as u32 },
+                Callee::Bound { witness: recv, slot: shape.witness_set_slot(slot) },
                 vec![value],
                 1,
                 Ty::Void,
@@ -281,7 +266,7 @@ impl<'a> Builder<'a> {
     }
 
     fn witness_entry(
-        &mut self, symbol: &str, receiver: &Ty, member: &str,
+        &mut self, symbol: &str, receiver: &Ty, member: &str, held: Option<&Ty>,
         source: &crate::ty::FnTy, target: &crate::ty::FnTy,
     ) -> R<Body> {
         let (data, taken, count) = self.start_adapter_body(symbol, target, receiver.clone(), None);
@@ -305,7 +290,9 @@ impl<'a> Builder<'a> {
             (self.closure_call_n(Callee::Closure(callee), args,
                 Operand::Copy(Place::Local(count)), source.ret.clone(), Repr::F64),
                 source.ret.clone(), Repr::F64)
-        } else if let Ty::Iface(s) = receiver {
+        } else if let Ty::Iface(s) = receiver
+            && held.is_some_and(|ty| matches!(ty.inner(), Ty::Fn(_)))
+        {
             // A method of a view over a view goes through the inner table's
             // entry, which is bound to the value already.
             let Some((slot, _)) = self.a.shapes[*s as usize].field(member) else {
@@ -315,7 +302,10 @@ impl<'a> Builder<'a> {
             (self.closure_call_n(Callee::Bound { witness: recv, slot: slot as u32 }, args,
                 Operand::Copy(Place::Local(count)), source.ret.clone(), Repr::F64),
                 source.ret.clone(), Repr::F64)
-        } else if let Some((value, ty, repr)) = self.named_field_value(&recv, receiver, member, self.span)? {
+        } else if let Some(held) = held {
+            let (value, ty, repr) = self.member_value(recv.clone(), receiver, member, held)?;
+            let callable = Ty::Fn(Box::new(source.clone()));
+            let (value, ty, repr) = self.adapt_one(value, ty, &callable, repr);
             let callee = self.materialise(value, ty, repr);
             let mut args = self.adapter_arguments(&input, source, &[]);
             if source.this_param.is_some() {

@@ -3516,7 +3516,7 @@ impl<'a> Builder<'a> {
             let (orv, ot, or_) = self.expr(&m.object)?;
             let recv = self.materialise(orv, ot, or_);
             let rv = self.closure_call(
-                Callee::Bound { witness: recv.clone(), slot: index as u32 },
+                Callee::Bound { witness: recv.clone(), slot: shape.witness_get_slot(index) },
                 Vec::new(),
                 0,
                 field.ty.clone(),
@@ -3534,7 +3534,7 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             let store = self.closure_call(
-                Callee::Bound { witness: recv, slot: (shape.fields.len() + index) as u32 },
+                Callee::Bound { witness: recv, slot: shape.witness_set_slot(index) },
                 vec![next.clone()],
                 1,
                 Ty::Void,
