@@ -2590,32 +2590,20 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call(helper, vec![v], Ty::BigInt, Repr::F64);
             return Ok((rv, Ty::BigInt, Repr::F64));
         }
-        // `+s` and `-s` over anything that is not already a number are the
-        // conversion `Number(s)` is, which is what the operator means and what
-        // `+process.argv[2]` rests on. A number falls through to the arms
-        // below, where unary plus is the value and negation is one
-        // instruction.
-        if matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus) {
-            let at = self.node_ty_opt(u.argument.node_id()).map(|t| t.inner().clone());
-            if matches!(
-                at,
-                Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Bool | Ty::BoolLit(_))
-            ) {
-                let (rv, t, r) = self.expr(&u.argument)?;
-                let o = self.materialise(rv, t.clone(), r);
-                let (rv, t, r) = self.to_number_op(o, &t, r, repr, u.argument.span())?;
-                if u.operator == UnaryOperator::UnaryPlus {
-                    return Ok((rv, t, r));
-                }
-                let v = self.materialise(rv, t.clone(), r);
-                return Ok((RValue::Unary(UnOp::Neg, v), t, r));
-            }
-        }
         let op = match u.operator {
-            UnaryOperator::UnaryNegation => UnOp::Neg,
+            UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus => {
+                // Share Number's conversion path. Numeric operands retain
+                // the representation already proved by the analysis.
+                let (rv, t, r) = self.expr(&u.argument)?;
+                let value = self.materialise(rv, t.clone(), r);
+                let numeric_repr = if t.is_num() { repr } else { Repr::F64 };
+                let (rv, t, r) = self.to_number_op(value, &t, r, numeric_repr, u.argument.span())?;
+                if u.operator == UnaryOperator::UnaryPlus { return Ok((rv, t, r)); }
+                let value = self.materialise(rv, t.clone(), r);
+                return Ok((RValue::Unary(UnOp::Neg, value), t, r));
+            }
             UnaryOperator::LogicalNot => UnOp::Not,
             UnaryOperator::BitwiseNot => UnOp::BitNot,
-            UnaryOperator::UnaryPlus => return self.expr(&u.argument),
             UnaryOperator::Typeof => {
                 let (rv, t, r) = self.expr(&u.argument)?;
                 return self.type_of(rv, t, r);
@@ -2717,8 +2705,11 @@ impl<'a> Builder<'a> {
         let (rv, t, r) = self.expr(&u.argument)?;
         let v = self.materialise(rv, t.clone(), r);
         if matches!(op, UnOp::BitNot) {
-            // Like the binary bitwise operators, complement is 32-bit.
-            let i = self.to_wrapped_int(v);
+            // Complement performs the same numeric conversion before its
+            // 32-bit wrapping, including for strings and nullish values.
+            let (rv, nt, nr) = self.to_number_op(v, &t, r, Repr::F64, u.argument.span())?;
+            let number = self.materialise(rv, nt, nr);
+            let i = self.to_wrapped_int(number);
             let w = self.into_temp(RValue::Unary(UnOp::Trunc32, i), Ty::Num, Repr::Int);
             let n = self.into_temp(RValue::Unary(UnOp::BitNot, w), Ty::Num, Repr::Int);
             return Ok(self.convert(

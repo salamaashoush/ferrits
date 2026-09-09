@@ -688,7 +688,7 @@ impl<'a> Builder<'a> {
         let strs = Ty::Array(Box::new(Ty::Str));
         let kind = crate::rt::elem_kind(elem.inner(), elem_repr == Repr::Int);
         // 2 is `K_PTR`, which is every element the runtime cannot spell.
-        if kind != 2 {
+        if kind != 2 && elem.nullish().is_none() {
             let rv = self.rt_call(
                 "ts_array_join",
                 vec![arr, sep, Operand::Const(Const::Int(i64::from(kind)))],
@@ -735,7 +735,25 @@ impl<'a> Builder<'a> {
         let at = Operand::Copy(Place::Local(idx));
         let read = RValue::Load(Place::Index { base, index: Box::new(at.clone()) });
         let e = self.into_temp(read, elem.clone(), elem_repr);
-        let text = self.to_string_op(e, elem, elem_repr, span)?;
+        // Join treats null and undefined as empty entries; ordinary string
+        // conversion spells them out. Keep that distinction here for every
+        // caller of join, including array-to-number conversion.
+        let text = self.temp(Ty::Str, Repr::F64);
+        let absent = self.is_nullish(e.clone(), elem);
+        let empty = self.fresh();
+        let present = self.fresh();
+        let next = self.fresh();
+        self.terminate(Term::If { cond: absent, then: empty, else_: present });
+        self.start(empty);
+        let blank = self.intern("");
+        self.emit(StmtKind::Assign(Place::Local(text), RValue::Use(Operand::Const(Const::Str(blank)))));
+        self.terminate(Term::Goto(next));
+        self.start(present);
+        let value = self.to_string_op(e, elem, elem_repr, span)?;
+        self.emit(StmtKind::Assign(Place::Local(text), RValue::Use(value)));
+        self.terminate(Term::Goto(next));
+        self.start(next);
+        let text = Operand::Copy(Place::Local(text));
         self.emit(StmtKind::Assign(
             Place::Index { base: out, index: Box::new(at) },
             RValue::Use(text),
@@ -973,6 +991,13 @@ impl<'a> Builder<'a> {
             Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
                 let rv = self.rt_call("ts_str_to_num", vec![o], Ty::Num, want);
                 Ok((rv, Ty::Num, want))
+            }
+            // Built-in array conversion first uses its shared string form:
+            // an empty array is zero, a singleton its element's numeric text,
+            // and multiple elements normally produce NaN.
+            Ty::Array(_) | Ty::TypedArray(_) => {
+                let text = self.to_string_op(o, ty, repr, span)?;
+                self.to_number_op(text, &Ty::Str, Repr::F64, want, span)
             }
             // Already a number, so the call is the representation change and
             // nothing else.

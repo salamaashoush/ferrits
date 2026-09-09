@@ -833,6 +833,7 @@ impl<'a> Infer<'a> {
                             && !matches!(
                                 a.inner(),
                                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Bool | Ty::BoolLit(_)
+                                    | Ty::Array(_) | Ty::TypedArray(_)
                             )
                         {
                             self.err(u.span, format!("expected `number`, found `{a}`"));
