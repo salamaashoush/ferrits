@@ -16,6 +16,7 @@ impl<'a> Builder<'a> {
             entries: vec![None; 3 * self.a.shapes[shape as usize].fields.len()],
             properties: Vec::new(), view: Some(shape),
         });
+        self.view_tables.entry(shape).or_default().insert(symbol.to_string());
         if self.erased_views.contains(&shape) {
             self.ensure_witness_value(symbol);
         }
@@ -25,6 +26,13 @@ impl<'a> Builder<'a> {
         for index in 0..count { self.ensure_view_property(symbol, shape, index); }
     }
 
+    /// Requests only visit receivers of this view. Keep the index alongside
+    /// table registration so erasure, declared entries, and dynamic properties
+    /// share one lookup instead of scanning every table for each operation.
+    fn tables_of_view(&self, view: u32) -> Vec<String> {
+        self.view_tables.get(&view).into_iter().flatten().cloned().collect()
+    }
+
     /// Every bound call passes through this request, including calls emitted by
     /// adapters. Existing and future receivers therefore build the same slots,
     /// and nested views propagate demand without a separate reachability pass.
@@ -32,9 +40,7 @@ impl<'a> Builder<'a> {
         let declared = 3 * self.a.shapes[view as usize].fields.len();
         if entry as usize >= declared { return; } // Dynamic properties have their own requests.
         if !self.view_entries.entry(view).or_default().insert(entry) { return; }
-        let tables: Vec<_> = self.witnesses.iter()
-            .filter(|(_, table)| table.view == Some(view))
-            .map(|(symbol, _)| symbol.clone()).collect();
+        let tables = self.tables_of_view(view);
         for symbol in tables { self.ensure_witness_entry(&symbol, view, entry); }
     }
 
@@ -46,7 +52,9 @@ impl<'a> Builder<'a> {
         let receiver = self.witnesses[symbol].receiver.clone();
         let held = self.a.data_member(&receiver, &field.name)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_)).then_some(Ty::Unknown));
-        let source = self.a.bound_method(&receiver, &field.name);
+        let source = if operation == 0 || (operation == 1 && held.is_none()) {
+            self.a.bound_method(&receiver, &field.name)
+        } else { None };
         let name = match operation {
             0 => format!("{symbol}.{slot}"),
             1 => format!("{symbol}.get.{slot}"),
@@ -93,9 +101,7 @@ impl<'a> Builder<'a> {
             Some(index) => index,
             None => { properties.push((name.to_string(), access)); properties.len() - 1 }
         };
-        let tables: Vec<_> = self.witnesses.iter()
-            .filter(|(_, table)| table.view == Some(view))
-            .map(|(symbol, _)| symbol.clone()).collect();
+        let tables = self.tables_of_view(view);
         for symbol in tables { self.ensure_view_property(&symbol, view, index); }
         self.a.shapes[view as usize].witness_property_slot(index)
     }
@@ -147,9 +153,7 @@ impl<'a> Builder<'a> {
     /// Tables created later pick up the same request in ensure_witness_table.
     pub(in crate::build) fn erase_view(&mut self, shape: u32) {
         if !self.erased_views.insert(shape) { return; }
-        let tables: Vec<_> = self.witnesses.iter()
-            .filter(|(_, table)| table.view == Some(shape))
-            .map(|(symbol, _)| symbol.clone()).collect();
+        let tables = self.tables_of_view(shape);
         for symbol in tables { self.ensure_witness_value(&symbol); }
     }
 

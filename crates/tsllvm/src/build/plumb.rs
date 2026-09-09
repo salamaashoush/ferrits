@@ -43,6 +43,7 @@ impl<'a> Builder<'a> {
             witnesses: std::collections::BTreeMap::new(),
             erased_views: std::collections::BTreeSet::new(),
             view_entries: std::collections::BTreeMap::new(),
+            view_tables: std::collections::BTreeMap::new(),
             view_properties: std::collections::BTreeMap::new(),
             views: std::collections::BTreeMap::new(),
             str_index_used: false,

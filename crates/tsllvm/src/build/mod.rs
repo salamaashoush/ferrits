@@ -356,6 +356,7 @@ pub struct Builder<'a> {
     /// Views whose receiver escapes through an unknown value.
     erased_views: std::collections::BTreeSet<u32>,
     view_entries: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>>,
+    view_tables: std::collections::BTreeMap<u32, std::collections::BTreeSet<String>>,
     view_properties: std::collections::BTreeMap<u32, Vec<(String, witness::PropertyAccess)>>,
     /// Per view, the tables `ts.view.<shape>` switches over: `ensure_views`.
     pub views: std::collections::BTreeMap<u32, Vec<crate::mir::ViewArm>>,
