@@ -90,16 +90,16 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         match e {
             ChainElement::StaticMemberExpression(m) => {
-                let base = self.chain_base(&m.object, m.optional, bail)?;
+                let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
                 self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)
             }
             ChainElement::ComputedMemberExpression(m) => {
-                let base = self.chain_base(&m.object, m.optional, bail)?;
+                let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
                 self.index_on(base, &m.expression, m.node_id(), m.span)
             }
             ChainElement::CallExpression(call) => {
                 if let Expression::StaticMemberExpression(m) = &call.callee {
-                    let base = self.chain_base(&m.object, m.optional, bail)?;
+                    let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
                     // `o.m?.()` puts the link on the property rather than on
                     // the object in front of it, so what is tested is the
                     // function the field holds and not `o`.
@@ -257,11 +257,11 @@ impl<'a> Builder<'a> {
                 self.expr(object)?
             }
             Expression::StaticMemberExpression(m) => {
-                let base = self.chain_base(&m.object, m.optional, bail)?;
+                let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
                 self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)?
             }
             Expression::ComputedMemberExpression(m) => {
-                let base = self.chain_base(&m.object, m.optional, bail)?;
+                let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
                 self.index_on(base, &m.expression, m.node_id(), m.span)?
             }
             other => self.expr(other)?,
@@ -400,7 +400,8 @@ impl<'a> Builder<'a> {
         {
             return Ok(out);
         }
-        let (orv, ot, or_) = self.expr(&m.object)?;
+        let object = self.property_receiver(&m.object, m.node_id());
+        let (orv, ot, or_) = self.expr(object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         self.member_on((o, ot, or_), prop, node, m.span)
     }
@@ -471,6 +472,14 @@ impl<'a> Builder<'a> {
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
+    pub(in crate::build) fn property_receiver(&self, object: &'a Expression<'a>, node: NodeId) -> &'a Expression<'a> {
+        if self.a.cast_reads.contains(&node) {
+            crate::infer::cast_to_any(object).unwrap_or(object)
+        } else {
+            object
+        }
+    }
+
     pub(in crate::build) fn function_property_get(&mut self, function: Operand, name: &str, ty: &Ty, repr: Repr) -> (RValue, Ty, Repr) {
         let name = Operand::Const(Const::Str(self.intern(name)));
         let value = self.rt_call("ts_function_property_get", vec![function, name], Ty::Unknown, Repr::F64);
@@ -528,7 +537,7 @@ impl<'a> Builder<'a> {
         // arm for it: `p.length` was "not supported yet in the MIR builder" on
         // a value that is a string.
         let base = ot.inner().widen_lits();
-        if matches!(&base, Ty::Fn(signature) if signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
+        if matches!(&base, Ty::Fn(signature) if self.a.cast_reads.contains(&node) || signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
             return Ok(self.function_property_get(o, prop, &ty, repr));
         }
 
@@ -873,11 +882,7 @@ impl<'a> Builder<'a> {
         // `(x as any)[k]` read through the cast, which the checker decided
         // is the member `x` has under `k`: the cast is not evaluated, the
         // value being `x`'s the whole time.
-        let object = if self.a.cast_reads.contains(&m.node_id()) {
-            crate::infer::cast_to_any(&m.object).unwrap_or(&m.object)
-        } else {
-            &m.object
-        };
+        let object = self.property_receiver(&m.object, m.node_id());
         let (orv, ot, or_) = self.expr(object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         self.index_on((o, ot, or_), &m.expression, m.node_id(), m.span)
@@ -891,6 +896,8 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         let (o, ot, _or) = recv;
+        let impure = self.rest_impure(std::iter::once(Some(index)));
+        let o = self.snapshot(o, &ot, _or, impure);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
         // A union whose members are all arrays, which the checker types as the
@@ -1003,7 +1010,7 @@ impl<'a> Builder<'a> {
         // *type* rather than its syntax, because the case this exists for is
         // `get<T, K extends keyof T>(o, k)`, where the index is a parameter
         // and the literal is what this instantiation settled `K` on.
-        if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_)) {
+        if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Fn(_)) {
             let Some(name) = self.evaluated_index_key(index)? else {
                 return err(
                     self.file,

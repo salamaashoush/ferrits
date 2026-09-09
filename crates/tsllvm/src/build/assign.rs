@@ -386,33 +386,59 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn assign_function_property(&mut self, a: &'a AssignmentExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+        let (object, node, name, key) = if let Some(m) = static_target(&a.left) {
+            (&m.object, m.node_id(), Some(m.property.name.to_string()), None)
+        } else if let Some(m) = computed_target(&a.left) {
+            (&m.object, m.node_id(), None, Some(&m.expression))
+        } else {
+            return Ok(None);
+        };
+        let object = self.property_receiver(object, node);
+        let Some(Ty::Fn(signature)) = self.node_ty_opt(object.node_id()).map(|ty| ty.inner().clone()) else { return Ok(None) };
+        let dynamic = self.a.cast_reads.contains(&node);
+        if !dynamic && signature.properties.is_none() { return Ok(None); }
+        let (rv, ty, repr) = self.expr(object)?;
+        let function = self.materialise(rv, ty.clone(), repr);
+        let impure = self.rest_impure(std::iter::once(Some(&a.right)).chain(key.map(Some)));
+        let function = self.snapshot(function, &ty, repr, impure);
+        let name = match (name, key) {
+            (Some(name), _) => name,
+            (_, Some(key)) => match self.evaluated_index_key(key)? {
+                Some(name) => name,
+                None => return err(self.file, a.span, "this function property needs a known key"),
+            },
+            _ => unreachable!("a member has a written or computed name"),
+        };
+        let field = if dynamic {
+            crate::infer::Field { name: name.clone(), ty: Ty::Unknown, repr: Repr::F64 }
+        } else {
+            let field = signature.properties.and_then(|properties| self.a.shapes[properties as usize].field(&name).map(|(_, field)| field.clone()));
+            let Some(field) = field else { return err(self.file, a.span, format!("this function has no property `{name}`")) };
+            field
+        };
+        let (rv, ty, repr) = if a.operator == AssignmentOperator::Assign {
+            self.expr_as(&a.right, &field.ty, field.repr)?
+        } else {
+            let (rv, ty, repr) = self.function_property_get(function.clone(), &name, &field.ty, Repr::F64);
+            let old = self.materialise(rv, ty, repr);
+            let value = self.compound_value(a, old, &field.ty, &field.ty)?;
+            (RValue::Use(value), field.ty.clone(), Repr::F64)
+        };
+        let value = self.materialise(rv, ty.clone(), repr);
+        self.function_property_set(function, &name, RValue::Use(value.clone()), ty.clone(), repr);
+        Ok(Some((RValue::Use(value), ty, repr)))
+    }
+
     pub(in crate::build) fn assign(&mut self, a: &'a AssignmentExpression<'a>) -> R<(RValue, Ty, Repr)> {
         // Taken rather than read, because the right hand side is built from
         // here and an assignment inside it answers for itself.
         let discard = std::mem::take(&mut self.discard);
+        if let Some(result) = self.assign_function_property(a)? { return Ok(result); }
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.
         if let Some(m) = static_target(&a.left) {
             let obj_ty = self.node_ty_opt(m.object.node_id());
-            if let Some(Ty::Fn(signature)) = obj_ty.as_ref().map(Ty::inner)
-                && let Some(properties) = signature.properties
-                && let Some((_, field)) = self.a.shapes[properties as usize].field(m.property.name.as_str())
-            {
-                let field = field.clone();
-                let (rv, ty, repr) = self.expr(&m.object)?;
-                let function = self.materialise(rv, ty, repr);
-                let (rv, ty, repr) = if a.operator == AssignmentOperator::Assign {
-                    self.expr_as(&a.right, &field.ty, field.repr)?
-                } else {
-                    let (rv, ty, repr) = self.function_property_get(function.clone(), m.property.name.as_str(), &field.ty, Repr::F64);
-                    let old = self.materialise(rv, ty, repr);
-                    let value = self.compound_value(a, old, &field.ty, &field.ty)?;
-                    (RValue::Use(value), field.ty.clone(), Repr::F64)
-                };
-                let value = self.materialise(rv, ty.clone(), repr);
-                self.function_property_set(function, m.property.name.as_str(), RValue::Use(value.clone()), ty.clone(), repr);
-                return Ok((RValue::Use(value), ty, repr));
-            }
             // A data member of a witness is written through its table: the
             // entry after the members is the setter, and a compound
             // assignment reads through the getter first.

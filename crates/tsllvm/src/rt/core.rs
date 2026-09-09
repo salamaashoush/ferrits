@@ -80,9 +80,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_set_unknown_layout", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_identity", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_function_property_set", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_function_property_get", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_function_property_has", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_function_property_set", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_function_property_get", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_function_property_has", "i32", &["ptr", "ptr"], Flag::NONE),
     rt("ts_check_initialized", "void", &["ptr", "ptr"], Flag::NONE),
     // A witness: the value that crossed into a structural type, and letting go
     // of one. Slot zero of its table is the release for that value.

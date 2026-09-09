@@ -2308,6 +2308,10 @@ impl<'a> Infer<'a> {
                         return Ty::Error;
                     }
                 }
+                if self.cast_function_member(&m.object, m.node_id()) {
+                    self.check_function_property(m.property.name.as_str(), m.span);
+                    return Ty::Unknown;
+                }
                 let obj = self.tc_expr(&m.object, None);
                 let prop = m.property.name.as_str();
                 if let Ty::Class(c) = obj.inner() {
@@ -2374,6 +2378,12 @@ impl<'a> Infer<'a> {
                 self.tc_member_of(obj.inner().clone(), &name, p.span)
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
+                if self.cast_function_member(&m.object, m.node_id()) {
+                    let (_, name) = self.keyed_name(&m.expression);
+                    if let Some(name) = name { self.check_function_property(&name, m.span); }
+                    else { self.err(m.span, "this function property needs a known key"); }
+                    return Ty::Unknown;
+                }
                 let obj = self.tc_expr(&m.object, None);
                 if let Ty::Dict(v) = obj.inner() {
                     let v = (**v).clone();
@@ -2384,7 +2394,7 @@ impl<'a> Infer<'a> {
                 // is, which is the read's rule written the other way round:
                 // `self[ReferenceTypeId] = ReferenceTypeId` is how Effect
                 // marks a value with the symbol it is keyed by.
-                if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_)) {
+                if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_)) {
                     let (_, named) = self.keyed_name(&m.expression);
                     if let Some(name) = named {
                         return self.tc_member_of(obj.inner().clone(), &name, m.span);
@@ -2914,8 +2924,35 @@ impl<'a> Infer<'a> {
         Ty::Error
     }
 
+    fn check_function_property(&mut self, name: &str, span: Span) {
+        // The dynamic own-property store does not contain intrinsic metadata
+        // or inherited methods. Do not report those existing properties as
+        // absent until their descriptors participate in this lookup.
+        if matches!(name, "name" | "length" | "prototype" | "caller" | "arguments"
+            | "constructor" | "__proto__" | "__defineGetter__" | "__defineSetter__"
+            | "__lookupGetter__" | "__lookupSetter__")
+            || crate::api::find("Function.prototype", name).is_some()
+            || crate::api::find("Object.prototype", name).is_some()
+        {
+            self.err(span, "intrinsic function properties require their property descriptors");
+        }
+    }
+
+    /// A cast changes the property contract, not a known function's storage.
+    /// Keep its receiver available to the shared function-property operations.
+    fn cast_function_member(&mut self, object: &'a Expression<'a>, node: NodeId) -> bool {
+        let Some(inner) = super::cast_to_any(object) else { return false };
+        if !matches!(self.tc_expr(inner, None).inner(), Ty::Fn(_)) { return false; }
+        self.a.cast_reads.insert(node);
+        true
+    }
+
     fn tc_static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
         let prop = m.property.name.as_str().to_string();
+        if self.cast_function_member(&m.object, m.node_id()) {
+            self.check_function_property(&prop, m.span);
+            return Ty::Unknown;
+        }
         // `globalThis.x`, where `x` is a global the program declared. Read
         // before the object is typed, `globalThis` not being a value here: it
         // is the same slot the bare name reads and the two cannot disagree.
@@ -3055,6 +3092,12 @@ impl<'a> Infer<'a> {
         m: &'a ComputedMemberExpression<'a>,
         node: NodeId,
     ) -> Ty {
+        if self.cast_function_member(&m.object, node) {
+            let (_, name) = self.keyed_name(&m.expression);
+            if let Some(name) = name { self.check_function_property(&name, m.span); }
+            else { self.err(m.span, "this function property needs a known key"); }
+            return Ty::Unknown;
+        }
         if let Some(e) = self.enum_value(&m.object) {
             let info = self.a.enums[&e].clone();
             if let Some(name) = string_literal(&m.expression) {
@@ -3174,7 +3217,7 @@ impl<'a> Infer<'a> {
         // type rather than failing to index the layout, and the key stays a
         // literal to be read here because `literal_constraint` declined to
         // widen it at the call site.
-        if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_)) {
+        if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_)) {
             // The key comes from the syntax where it is written as one and
             // from the index's type otherwise. Both are needed: a string
             // literal expression widens to `string` on its own, so the syntax

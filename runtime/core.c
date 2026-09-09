@@ -1000,9 +1000,16 @@ void tsi_function_properties_finish(void) {
   tsi_collect_cycles();
 }
 
+static TsClosureRef *function_property_receiver(void *value) {
+  TsClosureRef *closure = ts_closure_identity(value);
+  if (!closure || (void *)closure == tsi_null)
+    tsi_throw_named("TypeError", "cannot access a property of null or undefined");
+  return closure;
+}
+
 void ts_function_property_set(void *value, TsString *name, void *property,
                               const TsElemOps *ops) {
-  TsClosureRef *closure = ts_closure_identity(value);
+  TsClosureRef *closure = function_property_receiver(value);
   if (!closure->properties) {
     closure->properties = ts_map_new(1, &ts_elem_str, ops);
     // Static function values live for the thread. Their properties still own
@@ -1021,7 +1028,7 @@ void ts_function_property_set(void *value, TsString *name, void *property,
 }
 
 void *ts_function_property_get(void *value, TsString *name) {
-  TsClosureRef *closure = ts_closure_identity(value);
+  TsClosureRef *closure = function_property_receiver(value);
   TsMap *properties = closure->properties;
   if (!properties) return NULL;
   uint64_t *slot = ts_map_slot(properties, 0, name);
@@ -1034,7 +1041,7 @@ void *ts_function_property_get(void *value, TsString *name) {
 }
 
 int32_t ts_function_property_has(void *value, TsString *name) {
-  TsClosureRef *closure = ts_closure_identity(value);
+  TsClosureRef *closure = function_property_receiver(value);
   return closure->properties && ts_map_slot(closure->properties, 0, name) != NULL;
 }
 
