@@ -537,9 +537,6 @@ impl<'a> Infer<'a> {
                     && let Some(source) = super::cast_to_any(&a.expression)
                     && matches!(self.tc_expr(source, None).inner(), Ty::Fn(_))
                 {
-                    let names: Vec<_> = self.a.shapes[*shape as usize].fields.iter()
-                        .map(|f| f.name.clone()).collect();
-                    for name in names { self.check_function_property(&name, a.span); }
                     self.viewed.borrow_mut().insert(*shape);
                 }
                 let narrowing = matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)

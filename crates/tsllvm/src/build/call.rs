@@ -395,6 +395,15 @@ impl<'a> Builder<'a> {
     }
 
     fn call_raw(&mut self, func: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
+        if let Callee::Bound { witness, slot } = &func {
+            if let Some(local) = witness.local()
+                && let Ty::Iface(view) = self.body.ty_of(local).inner()
+            {
+                self.request_view_entry(*view, *slot);
+            } else {
+                self.refuse("a bound call requires a structural view receiver");
+            }
+        }
         match self.unwind_target() {
             None => RValue::Call { func, args },
             Some(unwind) => {

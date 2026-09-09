@@ -487,13 +487,21 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(check));
     }
 
+    fn check_function_property_storage(&mut self, name: &str) {
+        if crate::api::function_property_needs_descriptor(name) {
+            self.refuse("intrinsic function properties require their property descriptors");
+        }
+    }
+
     pub(in crate::build) fn function_property_get(&mut self, function: Operand, name: &str, ty: &Ty, repr: Repr) -> (RValue, Ty, Repr) {
+        self.check_function_property_storage(name);
         let name = Operand::Const(Const::Str(self.intern(name)));
         let value = self.rt_call("ts_function_property_get", vec![function, name], Ty::Unknown, Repr::F64);
         self.convert(value, Ty::Unknown, Repr::F64, ty, repr)
     }
 
     pub(in crate::build) fn function_property_set(&mut self, function: Operand, name: &str, value: RValue, ty: Ty, repr: Repr) {
+        self.check_function_property_storage(name);
         let (value, ty, repr) = self.convert(value, ty, repr, &Ty::Unknown, Repr::F64);
         let value = self.materialise(value, ty, repr);
         let name = Operand::Const(Const::Str(self.intern(name)));

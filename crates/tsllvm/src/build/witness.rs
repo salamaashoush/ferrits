@@ -9,77 +9,80 @@ pub(super) enum PropertyAccess { Read, Write }
 impl<'a> Builder<'a> {
     pub(in crate::build) fn ensure_witness_table(&mut self, symbol: &str, receiver: &Ty, shape: u32) {
         if self.witnesses.contains_key(symbol) { return; }
-        // Register before adapting recursive signatures, which may need this
-        // same table while building an argument or return conversion.
+        // Register before adapting recursive signatures. Stable declared slots
+        // remain null until a call, read, or write actually requests them.
         self.witnesses.insert(symbol.to_string(), WitnessTable {
             receiver: receiver.clone(), value: None,
-            entries: Vec::new(), properties: Vec::new(), view: Some(shape),
+            entries: vec![None; 3 * self.a.shapes[shape as usize].fields.len()],
+            properties: Vec::new(), view: Some(shape),
         });
         if self.erased_views.contains(&shape) {
             self.ensure_witness_value(symbol);
         }
-        let fields = self.a.shapes[shape as usize].fields.clone();
-        // Calls, reads, and writes have distinct rows even for functions.
-        // Resolve each member once, then build its supported operations.
-        let mut calls = vec![None; fields.len()];
-        let mut getters = vec![None; fields.len()];
-        let mut setters = vec![None; fields.len()];
-        for (slot, field) in fields.iter().enumerate() {
-            let held = self.a.data_member(receiver, &field.name)
-                .or_else(|| matches!(receiver.inner(), Ty::Fn(_)).then_some(Ty::Unknown));
-            if let Ty::Fn(target) = field.ty.inner() {
-                let source = self.a.bound_method(receiver, &field.name).or_else(|| {
-                    (held == Some(Ty::Unknown)).then(|| (**target).clone())
-                });
-                if let Some(source) = source {
-                    let name = format!("{symbol}.{slot}");
-                    let saved = self.swap_out();
-                    let built = self.witness_entry(&name, receiver, &field.name, held.as_ref(), &source, target);
-                    self.swap_in(saved);
-                    match built {
-                        Ok(body) => self.extra.push(body),
-                        Err(error) => self.refusals.push(error),
-                    }
-                    calls[slot] = Some(name);
-                }
-            }
-            // Actual method declarations have call entries; data fields have
-            // getters even when absent, in which case they yield undefined.
-            if held.is_some() || self.a.bound_method(receiver, &field.name).is_none() {
-                let name = format!("{symbol}.get.{slot}");
-                let saved = self.swap_out();
-                let built = self.witness_getter(&name, receiver, &field.name, held.as_ref(), &field.ty);
-                self.swap_in(saved);
-                match built {
-                    Ok(body) => self.extra.push(body),
-                    Err(error) => self.refusals.push(error),
-                }
-                getters[slot] = Some(name);
-            }
-            let Some(held) = held else { continue };
-            let unwritable = matches!(receiver.inner(), Ty::Class(c)
-                if self.a.classes.get(c).is_some_and(|ci| ci.field(&field.name).is_none() && !ci.setters.contains_key(&field.name))
-                    && (self.a.proto_slot(c, &field.name).is_some()
-                        || self.a.classes.get(c).is_some_and(|ci| ci.getters.contains_key(&field.name))));
-            if unwritable { continue; }
-            let name = format!("{symbol}.set.{slot}");
-            let saved = self.swap_out();
-            let built = self.witness_setter(&name, receiver, &field.name, &held, &field.ty);
-            self.swap_in(saved);
-            match built {
-                Ok(body) => {
-                    self.extra.push(body);
-                    setters[slot] = Some(name);
-                }
-                Err(error) => self.refusals.push(error),
-            }
-        }
-        let mut entries = calls;
-        entries.extend(getters);
-        entries.extend(setters);
-        self.witnesses.get_mut(symbol).expect("registered witness").entries = entries;
+        let entries = self.view_entries.get(&shape).cloned().unwrap_or_default();
+        for entry in entries { self.ensure_witness_entry(symbol, shape, entry); }
         let count = self.view_properties.get(&shape).map_or(0, Vec::len);
         for index in 0..count { self.ensure_view_property(symbol, shape, index); }
+    }
+
+    /// Every bound call passes through this request, including calls emitted by
+    /// adapters. Existing and future receivers therefore build the same slots,
+    /// and nested views propagate demand without a separate reachability pass.
+    pub(in crate::build) fn request_view_entry(&mut self, view: u32, entry: u32) {
+        let declared = 3 * self.a.shapes[view as usize].fields.len();
+        if entry as usize >= declared { return; } // Dynamic properties have their own requests.
+        if !self.view_entries.entry(view).or_default().insert(entry) { return; }
+        let tables: Vec<_> = self.witnesses.iter()
+            .filter(|(_, table)| table.view == Some(view))
+            .map(|(symbol, _)| symbol.clone()).collect();
+        for symbol in tables { self.ensure_witness_entry(&symbol, view, entry); }
+    }
+
+    fn ensure_witness_entry(&mut self, symbol: &str, view: u32, entry: u32) {
+        let count = self.a.shapes[view as usize].fields.len();
+        let slot = entry as usize % count;
+        let operation = entry as usize / count;
+        let field = self.a.shapes[view as usize].fields[slot].clone();
+        let receiver = self.witnesses[symbol].receiver.clone();
+        let held = self.a.data_member(&receiver, &field.name)
+            .or_else(|| matches!(receiver.inner(), Ty::Fn(_)).then_some(Ty::Unknown));
+        let source = self.a.bound_method(&receiver, &field.name);
+        let name = match operation {
+            0 => format!("{symbol}.{slot}"),
+            1 => format!("{symbol}.get.{slot}"),
+            2 => format!("{symbol}.set.{slot}"),
+            _ => unreachable!("a declared witness slot"),
+        };
+        let table = self.witnesses.get_mut(symbol).expect("registered witness");
+        if table.entries[entry as usize].is_some() { return; }
+        table.entries[entry as usize] = Some(name.clone());
+        let saved = self.swap_out();
+        let built = match operation {
+            0 => match field.ty.inner() {
+                Ty::Fn(target) => {
+                    let source = source.or_else(|| (held == Some(Ty::Unknown)).then(|| (**target).clone()));
+                    source.map(|source| self.witness_entry(&name, &receiver, &field.name, held.as_ref(), &source, target))
+                }
+                _ => None,
+            },
+            1 if held.is_some() || source.is_none() => {
+                Some(self.witness_getter(&name, &receiver, &field.name, held.as_ref(), &field.ty))
+            }
+            2 => {
+                let unwritable = matches!(receiver.inner(), Ty::Class(c)
+                    if self.a.classes.get(c).is_some_and(|ci| ci.field(&field.name).is_none() && !ci.setters.contains_key(&field.name))
+                        && (self.a.proto_slot(c, &field.name).is_some()
+                            || self.a.classes.get(c).is_some_and(|ci| ci.getters.contains_key(&field.name))));
+                held.filter(|_| !unwritable).map(|held| self.witness_setter(&name, &receiver, &field.name, &held, &field.ty))
+            }
+            _ => None,
+        };
+        self.swap_in(saved);
+        match built {
+            Some(Ok(body)) => self.extra.push(body),
+            Some(Err(error)) => self.refusals.push(error),
+            None => self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = None,
+        }
     }
 
     /// Extend the table only with property operations the program requests.
@@ -105,10 +108,6 @@ impl<'a> Builder<'a> {
         let name = format!("{symbol}.property.{index}");
         table.properties[index] = Some(name.clone());
         let receiver = table.receiver.clone();
-        if matches!(receiver.inner(), Ty::Fn(_)) && crate::api::function_property_needs_descriptor(&member) {
-            self.refuse("intrinsic function properties require their property descriptors");
-            return;
-        }
         let held = self.a.data_member(&receiver, &member)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Iface(_)).then_some(Ty::Unknown));
         if held.is_none() && access == PropertyAccess::Read && self.a.bound_method(&receiver, &member).is_some() {
