@@ -182,14 +182,19 @@ impl<'a> Builder<'a> {
         self.a.key_names.get(&e.node_id()).cloned()
     }
 
-    /// The field a computed index names, where checking settled which one.
-    pub(in crate::build) fn index_key(&self, id: NodeId) -> Option<String> {
-        if self.scope != 0
-            && let Some(k) = self.a.scoped_index_key.get(&(self.scope, id))
-        {
-            return Some(k.clone());
+    /// Resolve a known field and evaluate its index exactly once. A literal
+    /// type fixes the offset, but calls that produce that key still run.
+    pub(in crate::build) fn evaluated_index_key(&mut self, index: &'a Expression<'a>) -> R<Option<String>> {
+        let id = index.node_id();
+        let key = self.a.scoped_index_key.get(&(self.scope, id))
+            .filter(|_| self.scope != 0)
+            .or_else(|| self.a.index_key.get(&id))
+            .cloned();
+        if key.is_some() {
+            let (rv, ty, repr) = self.expr(index)?;
+            self.materialise(rv, ty, repr);
         }
-        self.a.index_key.get(&id).cloned()
+        Ok(key)
     }
 
     pub(in crate::build) fn node_repr_opt(&self, id: NodeId) -> Option<Repr> {

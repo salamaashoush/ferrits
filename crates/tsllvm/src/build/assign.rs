@@ -261,7 +261,7 @@ impl<'a> Builder<'a> {
         // into, with no lookup at run time, and the key is the one the
         // checker recorded off the index's syntax or type.
         if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_))
-            && let Some(name) = self.index_key(m.expression.node_id())
+            && let Some(name) = self.evaluated_index_key(&m.expression)?
         {
             return self.field_place(base_local, &ot, &name, m.span);
         }

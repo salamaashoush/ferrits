@@ -1004,7 +1004,7 @@ impl<'a> Builder<'a> {
         // `get<T, K extends keyof T>(o, k)`, where the index is a parameter
         // and the literal is what this instantiation settled `K` on.
         if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_)) {
-            let Some(name) = self.index_key(index.node_id()) else {
+            let Some(name) = self.evaluated_index_key(index)? else {
                 return err(
                     self.file,
                     span,

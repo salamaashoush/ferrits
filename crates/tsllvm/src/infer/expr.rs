@@ -3096,6 +3096,7 @@ impl<'a> Infer<'a> {
             };
             if has {
                 let t = self.tc_expr(inner, None);
+                self.tc_expr(&m.expression, None);
                 self.set_index_key(m.expression.node_id(), name.clone());
                 self.a.cast_reads.insert(node);
                 return self.tc_member_of(t.inner().clone(), &name, m.span);
