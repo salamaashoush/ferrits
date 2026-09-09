@@ -999,10 +999,12 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   return &e->val;
 }
 
-void tsi_map_set_value(TsMap *m, double kn, TsString *ks, void *value) {
+void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits) {
+  void *value;
+  memcpy(&value, &bits, sizeof value);
   if (m->vops && m->vops->dup) m->vops->dup(value);
   uint64_t *slot = ts_map_insert(m, kn, ks);
-  memcpy(slot, &value, sizeof value);
+  *slot = bits;
 }
 
 int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
@@ -1870,8 +1872,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
     MapEntry *e = &from->entries[i];
     // Snapshot before mutation: into and from may be the same table, and
     // replacing an entry releases and clears its previous value.
-    void *value;
-    memcpy(&value, &e->val, sizeof value);
-    tsi_map_set_value(into, e->kn, e->ks, value);
+    uint64_t value = e->val;
+    ts_map_set_value(into, e->kn, e->ks, value);
   }
 }

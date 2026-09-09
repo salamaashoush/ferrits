@@ -1242,7 +1242,7 @@ fn read_row<'a>(
                 b.rt_call("ts_pg_column_name", vec![stmt.clone(), at.clone()], Ty::Str, Repr::F64);
             let name = b.into_temp(name, Ty::Str, Repr::F64);
             let value = read_field(b, stmt, at, &cell)?;
-            b.dict_set(row.clone(), name, value, &cell);
+            b.dict_set(row.clone(), name, value);
             let next = b.into_temp(
                 RValue::Binary(
                     BinOp::Add,

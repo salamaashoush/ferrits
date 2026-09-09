@@ -42,10 +42,9 @@ impl<'a> Builder<'a> {
         recv: Operand,
         key: Operand,
         value: Operand,
-        vty: &Ty,
     ) {
         let (kn, ks) = (Operand::Const(Const::F64(0)), key);
-        self.map_store(recv, kn, ks, vty, Some(value));
+        self.map_store(recv, kn, ks, Some(value));
     }
 
     /// `{ a: 1, b: 2 }` where a record is what is wanted.
@@ -108,7 +107,7 @@ impl<'a> Builder<'a> {
                             let (rv, t, r) = self.convert(rv, t, r, vty, Repr::F64);
                             let v = self.materialise(rv, t, r);
                             let i = self.intern(&f.name);
-                            self.dict_set(d.clone(), Operand::Const(Const::Str(i)), v, vty);
+                            self.dict_set(d.clone(), Operand::Const(Const::Str(i)), v);
                         }
                     }
                     _ => {
@@ -132,7 +131,7 @@ impl<'a> Builder<'a> {
             let i = self.intern(&name);
             let (rv, t, r) = self.expr_as(&prop.value, vty, Repr::F64)?;
             let v = self.materialise(rv, t, r);
-            self.dict_set(d.clone(), Operand::Const(Const::Str(i)), v, vty);
+            self.dict_set(d.clone(), Operand::Const(Const::Str(i)), v);
         }
         Ok((RValue::Use(d), ty, Repr::F64))
     }

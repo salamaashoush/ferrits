@@ -731,7 +731,7 @@ pub fn from_entries<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     let load = RValue::Load(Place::Field { base: pbase, index: 1, owner: FieldOwner::Tuple(ti) });
     let (rv, t, r) = b.convert(load, parts[1].clone(), Repr::F64, &vty, Repr::F64);
     let value = b.materialise(rv, t, r);
-    b.dict_set(d.clone(), key, value, &vty);
+    b.dict_set(d.clone(), key, value);
     let next = b.into_temp(
         RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1))),
         Ty::Num,

@@ -143,7 +143,7 @@ impl<'a> Builder<'a> {
                     let (rv, t, r) = self.expr_as(e, kty, Repr::F64)?;
                     let o = self.materialise(rv, t, r);
                     let (kn, ks) = self.map_key(o, kty);
-                    self.map_store(recv.clone(), kn, ks, vty, None);
+                    self.map_store(recv.clone(), kn, ks, None);
                     continue;
                 }
                 // A pair written out is two expressions, so neither the tuple
@@ -166,7 +166,7 @@ impl<'a> Builder<'a> {
                 let (kn, ks) = self.map_key(ko, kty);
                 let (vrv, vt, vr) = self.expr_as(v, vty, Repr::F64)?;
                 let vo = self.materialise(vrv, vt, vr);
-                self.map_store(recv.clone(), kn, ks, vty, Some(vo));
+                self.map_store(recv.clone(), kn, ks, Some(vo));
             }
             return Ok(());
         }
@@ -236,7 +236,7 @@ impl<'a> Builder<'a> {
             let (o, t, r) = self.convert(RValue::Use(item), elem, er, kty, Repr::F64);
             let o = self.materialise(o, t, r);
             let (kn, ks) = self.map_key(o, kty);
-            self.map_store(recv.clone(), kn, ks, vty, None);
+            self.map_store(recv.clone(), kn, ks, None);
         } else {
             let Ty::Tuple(items) = elem.inner().clone() else {
                 return err(self.file, span, "a `Map`'s entries are `[key, value]` pairs");
@@ -275,7 +275,7 @@ impl<'a> Builder<'a> {
             let (kn, ks) = self.map_key(ko, kty);
             let (vo, vt, vr2) = self.convert(RValue::Use(v), items[1].clone(), vr, vty, Repr::F64);
             let vo = self.materialise(vo, vt, vr2);
-            self.map_store(recv.clone(), kn, ks, vty, Some(vo));
+            self.map_store(recv.clone(), kn, ks, Some(vo));
         }
         self.emit(StmtKind::Assign(
             Place::Local(idx),
@@ -471,29 +471,27 @@ impl<'a> Builder<'a> {
     /// value already built.
     ///
     /// A `Set` passes no value: its slot holds a placeholder, because what a
-    /// set answers is whether the key is there. `held` is what decides whether
-    /// the slot owns a reference or carries raw bits, which is the same
-    /// question a map element asks anywhere else.
+    /// set answers is whether the key is there. The table's element operations
+    /// retain the incoming value before releasing any overwritten value.
     pub(in crate::build) fn map_store(
         &mut self,
         recv: Operand,
         kn: Operand,
         ks: Operand,
-        vty: &Ty,
         value: Option<Operand>,
     ) {
-        let held = value.is_some() && crate::rc::runtime_counts(vty);
-        let (slot_ty, slot_repr) =
-            if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
-        let slot = self.slot_temp(slot_ty, slot_repr, &recv);
-        let call = self.rt_call("ts_map_insert", vec![recv, kn, ks], Ty::Num, Repr::Int);
-        self.emit(StmtKind::Assign(Place::Local(slot), call));
-        let stored = match value {
+        let bits = match value {
             None => Operand::Const(Const::Int(0)),
-            Some(v) if held => v,
-            Some(v) => self.into_temp(RValue::ToBits(v), Ty::Num, Repr::Int),
+            Some(value) => {
+                let rv = RValue::ToBits(value.clone());
+                match value.local() {
+                    Some(from) => self.borrow_temp(rv, Ty::Num, Repr::Int, from),
+                    None => self.into_temp(rv, Ty::Num, Repr::Int),
+                }
+            }
         };
-        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(stored)));
+        let call = self.rt_call("ts_map_set_value", vec![recv, kn, ks, bits], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
     }
 
     /// Reading one entry back, as the value or `undefined` when the key is not
@@ -622,7 +620,7 @@ impl<'a> Builder<'a> {
         } else {
             made
         };
-        self.map_store(recv, kn, ks, vty, Some(value.clone()));
+        self.map_store(recv, kn, ks, Some(value.clone()));
         let (conv, _, _) = self.convert(RValue::Use(value), vty.clone(), Repr::F64, &ty, repr);
         self.emit(StmtKind::Assign(Place::Local(out), conv));
         self.terminate(Term::Goto(join));
@@ -683,7 +681,7 @@ impl<'a> Builder<'a> {
                     let (rv, t, r) = self.expr_as(e, &vty, Repr::F64)?;
                     Some(self.materialise(rv, t, r))
                 };
-                self.map_store(recv.clone(), kn, ks, &vty, value);
+                self.map_store(recv.clone(), kn, ks, value);
                 Ok((RValue::Use(recv), ty, repr))
             }
             "has" => {

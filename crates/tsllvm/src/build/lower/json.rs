@@ -455,29 +455,6 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// A value the walk only reads.
-    ///
-    /// Nothing in the walk keeps a reference past the call it hands one to,
-    /// and nothing in it can mutate the object a value came out of: the calls
-    /// are all `ts_json_*` and a replacer, which is the only way a program's
-    /// own code could run in the middle, is refused. So counting these is an
-    /// increment and a release per value that buys nothing, and on a list of
-    /// rows it was four of them per row.
-    ///
-    /// `rc.rs` elides the same thing for a straight run with no call in it,
-    /// which this is the opposite of. What makes it sound here is that the
-    /// walk is emitted rather than written: the container is a local that
-    /// outlives every use of what came out of it, and this is the code that
-    /// knows so.
-    pub(in crate::build) fn borrow_temp(&mut self, rv: RValue, ty: Ty, repr: Repr, from: LocalId) -> Operand {
-        let o = self.into_temp(rv, ty, repr);
-        if let Some(l) = o.local() {
-            self.body.locals[l as usize].borrowed = true;
-            self.body.locals[l as usize].borrows = Some(from);
-        }
-        o
-    }
-
     /// One property of a layout. A field holding `undefined` takes its name
     /// with it, which is the one place the two nullish values differ.
     fn json_field(

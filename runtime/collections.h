@@ -43,7 +43,7 @@ int32_t tsi_map_is_null_proto(const TsMap *m);
 uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 // Borrow a value, retaining it before releasing the previous entry.
-void tsi_map_set_value(TsMap *m, double kn, TsString *ks, void *value);
+void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits);
 // Removing an entry, which releases the key and the value through the tables
 // the map was made with. A `Set` of objects is keyed by the pointer, so this
 // is how a socket leaves `wss.clients`.

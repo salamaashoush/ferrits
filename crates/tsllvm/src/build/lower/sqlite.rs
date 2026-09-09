@@ -505,7 +505,7 @@ pub fn read_row<'a>(
             );
             let name = b.into_temp(name, Ty::Str, Repr::F64);
             let value = read_cell(b, stmt, at, &cell, Cell::Any, bigints)?;
-            b.dict_set(row.clone(), name, value, &cell);
+            b.dict_set(row.clone(), name, value);
             let next = b.into_temp(
                 RValue::Binary(
                     BinOp::Add,

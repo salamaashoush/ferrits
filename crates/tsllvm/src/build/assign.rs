@@ -610,7 +610,7 @@ impl<'a> Builder<'a> {
                 if a.operator == AssignmentOperator::Assign {
                     let (vrv, vt, vr) = self.expr_as(&a.right, &v, Repr::F64)?;
                     let val = self.materialise(vrv, vt, vr);
-                    self.dict_set(d, k, val.clone(), &v);
+                    self.dict_set(d, k, val.clone());
                     return Ok((RValue::Use(val), (*v).clone(), Repr::F64));
                 }
                 // `m[k] += 1`, which is a read and a write rather than a
@@ -783,7 +783,7 @@ impl<'a> Builder<'a> {
         let (val, ty, repr) = self.compound_value(a, old, &opt, Repr::F64, &vty, Repr::F64)?;
         let (stored, st, sr) = self.convert(RValue::Use(val.clone()), ty.clone(), repr, v, Repr::F64);
         let stored = self.materialise(stored, st, sr);
-        self.dict_set(d, k, stored, v);
+        self.dict_set(d, k, stored);
         Ok((val, ty, repr))
     }
 

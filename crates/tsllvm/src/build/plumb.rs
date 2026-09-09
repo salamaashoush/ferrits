@@ -675,6 +675,18 @@ impl<'a> Builder<'a> {
     }
 
 
+    /// A borrowed value whose uses keep its source alive. Callers must ensure
+    /// the source continues to own the value throughout those uses, as in
+    /// emitted JSON walks or raw bits passed to a borrowing runtime helper.
+    pub(in crate::build) fn borrow_temp(&mut self, rv: RValue, ty: Ty, repr: Repr, from: LocalId) -> Operand {
+        let o = self.into_temp(rv, ty, repr);
+        if let Some(l) = o.local() {
+            self.body.locals[l as usize].borrowed = true;
+            self.body.locals[l as usize].borrows = Some(from);
+        }
+        o
+    }
+
     pub(in crate::build) fn rt_call_args(&self, name: &'static str, args: Vec<Operand>) -> RValue {
         RValue::Call { func: Callee::Runtime(name), args }
     }

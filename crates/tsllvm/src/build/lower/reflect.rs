@@ -113,7 +113,7 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 let key = key_of(b, &cx, 1)?;
                 let (rv, t, r) = b.expr_as(ve, &v, Repr::F64)?;
                 let val = b.materialise(rv, t, r);
-                b.dict_set(o, key, val, &v);
+                b.dict_set(o, key, val);
                 return Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int));
             }
             let Some(name) = name else {

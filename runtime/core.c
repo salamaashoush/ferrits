@@ -1046,7 +1046,7 @@ void ts_function_property_set(void *value, TsString *name, void *property,
       function_properties_roots = root;
     }
   }
-  tsi_map_set_value(closure->properties, 0, name, property);
+  ts_map_set_value(closure->properties, 0, name, (uint64_t)(uintptr_t)property);
 }
 
 void *ts_function_property_get(void *value, TsString *name) {

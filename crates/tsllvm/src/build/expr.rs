@@ -849,7 +849,7 @@ impl<'a> Builder<'a> {
                     );
                     let val = self.materialise(crv, ct, cr);
                     let key = Operand::Const(Const::Str(self.intern(&f.name)));
-                    self.dict_set(d.clone(), key, val, &vty);
+                    self.dict_set(d.clone(), key, val);
                     if let Some(join) = done {
                         self.terminate(Term::Goto(join));
                         self.start(join);

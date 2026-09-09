@@ -1,0 +1,17 @@
+const maps = new Map<string, { text: string }>();
+maps.set('a', { text: 'alive-' + (process.argv[2] ?? 'x') });
+maps.set('a', maps.get('a')!);
+console.log(maps.get('a')!.text);
+const records: Record<string, { text: string }> = { a: { text: 'record' } };
+records.a = records.a!;
+console.log(records.a!.text);
+const nums = new Map<string, number>();
+nums.set('a', 1.25); nums.set('b', NaN); nums.set('c', -0);
+console.log(nums.get('a'), nums.get('b'), Object.is(nums.get('c'), -0));
+const values = new Map<string, unknown>();
+values.set('a', { text: 'unknown' });
+values.set('a', values.get('a'));
+console.log(JSON.stringify(values.get('a')));
+const set = new Set([{ text: 'set' }]);
+console.log(set.size);
+export {};
