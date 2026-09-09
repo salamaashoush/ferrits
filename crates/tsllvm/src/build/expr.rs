@@ -2436,10 +2436,10 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> (RValue, Ty, Repr) {
-        let (l, lt, lr) = left;
-        let (r, rt, rr) = right;
-        let li = self.coerce(l, lt, lr, Repr::Int);
-        let ri = self.coerce(r, rt, rr, Repr::Int);
+        let (l, _, _) = left;
+        let (r, _, _) = right;
+        let li = self.to_wrapped_int(l);
+        let ri = self.to_wrapped_int(r);
         let wrap = if op == BinOp::UShr { UnOp::ToUint32 } else { UnOp::Trunc32 };
         let a = self.into_temp(RValue::Unary(wrap, li), Ty::Num, Repr::Int);
         // Only the low five bits of a shift count are used.
@@ -2718,7 +2718,7 @@ impl<'a> Builder<'a> {
         let v = self.materialise(rv, t.clone(), r);
         if matches!(op, UnOp::BitNot) {
             // Like the binary bitwise operators, complement is 32-bit.
-            let i = self.coerce(v, t, r, Repr::Int);
+            let i = self.to_wrapped_int(v);
             let w = self.into_temp(RValue::Unary(UnOp::Trunc32, i), Ty::Num, Repr::Int);
             let n = self.into_temp(RValue::Unary(UnOp::BitNot, w), Ty::Num, Repr::Int);
             return Ok(self.convert(
@@ -3558,19 +3558,13 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             let old = self.materialise(rv, field.ty.clone(), Repr::F64);
-            let op = if u.operator == oxc_syntax::operator::UpdateOperator::Increment {
-                BinOp::Add
-            } else {
-                BinOp::Sub
-            };
-            let next = self.into_temp(
-                RValue::Binary(op, old.clone(), Operand::Const(Const::F64(1.0f64.to_bits()))),
-                field.ty.clone(),
-                Repr::F64,
-            );
+            let wr = self.node_repr(u.node_id());
+            let (old, next) = self.update_number(u, old, &field.ty, Repr::F64, wr)?;
+            let (stored, st, sr) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &field.ty, Repr::F64);
+            let stored = self.materialise(stored, st, sr);
             let store = self.closure_call(
                 Callee::Bound { witness: recv, slot: shape.witness_set_slot(index) },
-                vec![next.clone()],
+                vec![stored],
                 1,
                 Ty::Void,
                 Repr::Int,
@@ -3580,7 +3574,7 @@ impl<'a> Builder<'a> {
             let node = u.node_id();
             let want = self.node_ty(node);
             let wr = self.node_repr(node);
-            return Ok(self.convert(RValue::Use(result), field.ty, Repr::F64, &want, wr));
+            return Ok(self.convert(RValue::Use(result), Ty::Num, wr, &want, wr));
         }
         let (place, ty, repr) = match update_target(&u.argument) {
             Upd::Ident(id) => self.ident_place(id)?,
@@ -3618,12 +3612,25 @@ impl<'a> Builder<'a> {
             }
         };
 
-        let old = if u.prefix {
-            None
-        } else {
-            Some(self.into_temp(RValue::Use(Operand::Copy(place.clone())), ty.clone(), repr))
-        };
-        let one = match repr {
+        let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+        let wr = self.node_repr(u.node_id());
+        let (old, next) = self.update_number(u, old, &ty, repr, wr)?;
+        let (stored, _, _) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &ty, repr);
+        self.emit(StmtKind::Assign(place, stored));
+        let result = if u.prefix { next } else { old };
+        Ok((RValue::Use(result), Ty::Num, wr))
+    }
+
+    /// Updates operate on the numeric value, independently of how the target
+    /// stores it. Keep both numeric results so prefix and postfix never expose
+    /// a nullable storage box as a number.
+    fn update_number(
+        &mut self, u: &UpdateExpression<'a>, old: Operand, ty: &Ty,
+        repr: Repr, want: Repr,
+    ) -> R<(Operand, Operand)> {
+        let (rv, nt, nr) = self.to_number_op(old, ty, repr, want, u.span)?;
+        let old = self.materialise(rv, nt, nr);
+        let one = match want {
             Repr::Int => Const::Int(1),
             Repr::F64 => Const::F64(1.0f64.to_bits()),
         };
@@ -3632,15 +3639,10 @@ impl<'a> Builder<'a> {
         } else {
             BinOp::Sub
         };
-        self.emit(StmtKind::Assign(
-            place.clone(),
-            RValue::Binary(op, Operand::Copy(place.clone()), Operand::Const(one)),
-        ));
-        let result = match old {
-            Some(o) => o,
-            None => Operand::Copy(place),
-        };
-        Ok((RValue::Use(result), ty, repr))
+        let next = self.into_temp(
+            RValue::Binary(op, old.clone(), Operand::Const(one)), Ty::Num, want,
+        );
+        Ok((old, next))
     }
 }
 

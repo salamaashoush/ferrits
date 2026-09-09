@@ -438,17 +438,21 @@ impl<'a> Builder<'a> {
                 self.member_value(receiver.clone(), &base, &name, &field.ty)?
             };
             let old = self.materialise(rv, ty, repr);
-            let value = self.compound_value(a, old, &field.ty, &field.ty)?;
-            (RValue::Use(value), field.ty.clone(), Repr::F64)
+            let (value, ty, repr) = self.compound_value(a, old, &field.ty, repr, &field.ty, field.repr)?;
+            (RValue::Use(value), ty, repr)
         };
         let value = self.materialise(rv, ty.clone(), repr);
         if matches!(base, Ty::Fn(_)) {
             self.function_property_set(receiver, &name, RValue::Use(value.clone()), ty.clone(), repr);
         } else if dynamic {
             let Ty::Iface(view) = base else { unreachable!("a property receiver") };
-            self.view_property_set(receiver, view, &name, value.clone());
+            let (stored, st, sr) = self.convert(RValue::Use(value.clone()), ty.clone(), repr, &Ty::Unknown, Repr::F64);
+            let stored = self.materialise(stored, st, sr);
+            self.view_property_set(receiver, view, &name, stored);
         } else {
-            self.member_store(receiver, &base, &name, &field.ty, value.clone())?;
+            let (stored, st, sr) = self.convert(RValue::Use(value.clone()), ty.clone(), repr, &field.ty, field.repr);
+            let stored = self.materialise(stored, st, sr);
+            self.member_store(receiver, &base, &name, &field.ty, stored)?;
         }
         Ok(Some((RValue::Use(value), ty, repr)))
     }
@@ -616,8 +620,8 @@ impl<'a> Builder<'a> {
                 // program wrote is that the object and the key are evaluated
                 // once, which is what JavaScript promises and what `m[f()] +=
                 // 1` can see.
-                let val = self.dict_rmw(a, d, k, &v)?;
-                return Ok((RValue::Use(val), (*v).clone(), Repr::F64));
+                let (val, ty, repr) = self.dict_rmw(a, d, k, &v)?;
+                return Ok((RValue::Use(val), ty, repr));
             }
         }
         // A typed array is fixed length, so a store outside it is dropped: it
@@ -729,84 +733,11 @@ impl<'a> Builder<'a> {
                 let wr = self.node_repr(node);
                 return Ok(self.convert(RValue::Load(place), ty, repr, &want, wr));
             }
-            op => {
-                // A `bigint` is a heap value of no fixed width, so every
-                // operator on one is a call rather than an instruction. Sent
-                // to the same eleven helpers the binary form uses, because
-                // `x op= y` is `x = x op y`: without this the compound form
-                // emitted a numeric `add` over two pointers and the module
-                // failed to assemble.
-                if ty.inner() == &Ty::BigInt {
-                    let bop = match op {
-                        AssignmentOperator::Addition => BinaryOperator::Addition,
-                        AssignmentOperator::Subtraction => BinaryOperator::Subtraction,
-                        AssignmentOperator::Multiplication => BinaryOperator::Multiplication,
-                        AssignmentOperator::Division => BinaryOperator::Division,
-                        AssignmentOperator::Remainder => BinaryOperator::Remainder,
-                        AssignmentOperator::Exponential => BinaryOperator::Exponential,
-                        AssignmentOperator::BitwiseAnd => BinaryOperator::BitwiseAnd,
-                        AssignmentOperator::BitwiseOR => BinaryOperator::BitwiseOR,
-                        AssignmentOperator::BitwiseXOR => BinaryOperator::BitwiseXOR,
-                        AssignmentOperator::ShiftLeft => BinaryOperator::ShiftLeft,
-                        AssignmentOperator::ShiftRight => BinaryOperator::ShiftRight,
-                        other => {
-                            return err(self.file, a.span, format!(
-                                "`{}` is not defined for a `bigint`", other.as_str()));
-                        }
-                    };
-                    let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
-                    let (rrv, rt, rr) = self.expr_as(&a.right, &ty, repr)?;
-                    let r = self.materialise(rrv, rt, rr);
-                    let (rv, _, _) = self.bigint_assign(bop, old, r)?;
-                    self.store_into(&place, rv, &ty, repr);
-                    if discard {
-                        return Ok(discarded());
-                    }
-                    return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
-                }
-                // `x op= y` is `x = x op y`, so every operator the binary
-                // form has belongs here. Five of the twelve were missing, so
-                // `a &= 1` and `a **= 2` were refused where `a & 1` and
-                // `a ** 2` were not.
-                let bin = match op {
-                    AssignmentOperator::Addition if ty == Ty::Str => BinOp::Concat,
-                    AssignmentOperator::Addition => BinOp::Add,
-                    AssignmentOperator::Subtraction => BinOp::Sub,
-                    AssignmentOperator::Multiplication => BinOp::Mul,
-                    AssignmentOperator::Division => BinOp::Div,
-                    AssignmentOperator::Remainder => BinOp::Rem,
-                    AssignmentOperator::BitwiseAnd => BinOp::BitAnd,
-                    AssignmentOperator::BitwiseOR => BinOp::BitOr,
-                    AssignmentOperator::BitwiseXOR => BinOp::BitXor,
-                    AssignmentOperator::ShiftLeft => BinOp::Shl,
-                    AssignmentOperator::ShiftRight => BinOp::Shr,
-                    AssignmentOperator::ShiftRightZeroFill => BinOp::UShr,
-                    // Exponentiation is an intrinsic rather than a `BinOp`,
-                    // and `Math.pow` is the same call with the same reduction
-                    // for a squaring.
-                    AssignmentOperator::Exponential => {
-                        let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
-                        let old = self.coerce(old, Ty::Num, repr, Repr::F64);
-                        let (rrv, rt, rr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
-                        let r = self.materialise(rrv, rt, rr);
-                        let call = RValue::Call {
-                            func: Callee::Intrinsic("llvm.pow.f64".into(), "double"),
-                            args: vec![old, r],
-                        };
-                        let (rv, _, _) = self.convert(call, Ty::Num, Repr::F64, &ty, repr);
-                        self.emit(StmtKind::Assign(place.clone(), rv));
-                        return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
-                    }
-                    other => {
-                        return err(self.file, a.span, format!("`{}` is not supported yet in the MIR builder", other.as_str()))
-                    }
-                };
-                // `acc += x` is the same append as `acc = acc + x`, and it
-                // needs the target read once rather than into a temporary the
-                // append would then see a second reference through.
-                if bin == BinOp::Concat
-                    && matches!(place, Place::Local(_))
-                    && self.pure_expr(&a.right)
+            _ => {
+                // Keep the append optimisation while sharing the arithmetic
+                // and coercions with property and dictionary assignments.
+                if a.operator == AssignmentOperator::Addition && ty == Ty::Str
+                    && matches!(place, Place::Local(_)) && self.pure_expr(&a.right)
                 {
                     let (rrv, rt, rr) = self.expr(&a.right)?;
                     let r = self.materialise(rrv, rt.clone(), rr);
@@ -815,31 +746,11 @@ impl<'a> Builder<'a> {
                     self.emit(StmtKind::Assign(place.clone(), rv));
                     return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
                 }
-                // JavaScript reads the target before it evaluates the right
-                // hand side, so `acc += f()` uses the value `acc` had on the
-                // way in even when `f` assigns to it. Reading it in the
-                // statement that stores the result would read it afterwards.
                 let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
-                let (rrv, rt, rr) = if bin == BinOp::Concat {
-                    self.expr(&a.right)?
-                } else if elem_store {
-                    self.elem_as(&a.right, &ty, repr)?
-                } else {
-                    self.expr_as(&a.right, &ty, repr)?
-                };
-                let r = self.materialise(rrv, rt.clone(), rr);
-                let r = if bin == BinOp::Concat {
-                    self.to_string_op(r, &rt, rr, a.right.span())?
-                } else {
-                    r
-                };
-                if is_bitwise(bin) {
-                    let (rv, _, _) =
-                        self.bitwise(bin, (old, ty.clone(), repr), (r, rt, rr), ty.clone(), repr);
-                    rv
-                } else {
-                    RValue::Binary(bin, old, r)
-                }
+                let (value, vt, vr) = self.compound_value(a, old, &ty, repr, &ty, repr)?;
+                let (stored, _, _) = self.convert(RValue::Use(value.clone()), vt.clone(), vr, &ty, repr);
+                self.store_into(&place, stored, &ty, repr);
+                return if discard { Ok(discarded()) } else { Ok((RValue::Use(value), vt, vr)) };
             }
         };
         self.store_into(&place, rv, &ty, repr);
@@ -859,7 +770,7 @@ impl<'a> Builder<'a> {
         d: Operand,
         k: Operand,
         v: &Ty,
-    ) -> R<Operand> {
+    ) -> R<(Operand, Ty, Repr)> {
         let vty = v.clone();
         // Read as what a read answers, which is the value *or* `undefined`: a
         // key the table has not got is what `m[w] += 1` hits on the first turn
@@ -869,63 +780,63 @@ impl<'a> Builder<'a> {
         let opt = vty.clone().opt();
         let read = self.dict_get(d.clone(), k.clone(), &vty, opt.clone(), Repr::F64);
         let old = self.into_temp(read, opt.clone(), Repr::F64);
-        let val = self.compound_value(a, old, &opt, &vty)?;
-        self.dict_set(d, k, val.clone(), v);
-        Ok(val)
+        let (val, ty, repr) = self.compound_value(a, old, &opt, Repr::F64, &vty, Repr::F64)?;
+        let (stored, st, sr) = self.convert(RValue::Use(val.clone()), ty.clone(), repr, v, Repr::F64);
+        let stored = self.materialise(stored, st, sr);
+        self.dict_set(d, k, stored, v);
+        Ok((val, ty, repr))
     }
 
-    /// Arithmetic over a property value, shared by dictionaries and functions.
-    /// The caller reads before this evaluates the right side, then stores once.
+    /// The arithmetic and coercions for every compound assignment. Callers
+    /// capture the target and read it before evaluating the right side here;
+    /// storage conversion is separate from the expression's numeric result.
     fn compound_value(
-        &mut self,
-        a: &'a AssignmentExpression<'a>,
-        old: Operand,
-        old_ty: &Ty,
-        value_ty: &Ty,
-    ) -> R<Operand> {
-        let opt = old_ty.clone();
-        let vty = value_ty.clone();
-        let (rrv, rt, rr) = self.expr_as(&a.right, &vty, Repr::F64)?;
-        let r = self.materialise(rrv, rt.clone(), rr);
-        let rv = if vty.inner() == &Ty::BigInt {
+        &mut self, a: &'a AssignmentExpression<'a>, old: Operand,
+        old_ty: &Ty, old_repr: Repr, value_ty: &Ty, value_repr: Repr,
+    ) -> R<(Operand, Ty, Repr)> {
+        let ty = match value_ty.inner() {
+            Ty::BigInt => Ty::BigInt,
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+            _ => Ty::Num,
+        };
+        let (rrv, rt, rr) = self.expr(&a.right)?;
+        let right = self.materialise(rrv, rt.clone(), rr);
+        let (rv, repr) = if ty == Ty::BigInt {
             let Some(op) = binary_of(a.operator) else {
                 return err(self.file, a.span, format!(
                     "`{}` is not defined for a `bigint`", a.operator.as_str()));
             };
-            self.bigint_assign(op, old, r)?.0
-        } else if vty.inner() == &Ty::Str {
+            (self.bigint_assign(op, old, right)?.0, Repr::F64)
+        } else if ty == Ty::Str {
             if a.operator != AssignmentOperator::Addition {
                 return err(self.file, a.span, format!(
                     "`{}` is not defined for a `string`", a.operator.as_str()));
             }
-            let old = self.to_string_op(old, &opt, Repr::F64, a.span)?;
-            let r = self.to_string_op(r, &rt, rr, a.right.span())?;
-            RValue::AppendN(vec![old, r])
-        } else if a.operator == AssignmentOperator::Exponential {
-            // The one arithmetic operator that is an intrinsic rather than a
-            // `BinOp`, exactly as it is for every other target.
-            let (orv, ot, or_) = self.to_number_op(old, &opt, Repr::F64, Repr::F64, a.span)?;
-            let old = self.materialise(orv, ot, or_);
-            RValue::Call {
-                func: Callee::Intrinsic("llvm.pow.f64".into(), "double"),
-                args: vec![old, r],
-            }
+            let old = self.to_string_op(old, old_ty, old_repr, a.span)?;
+            let right = self.to_string_op(right, &rt, rr, a.right.span())?;
+            (RValue::AppendN(vec![old, right]), Repr::F64)
         } else {
-            let Some(bin) = compound_binop(a.operator) else {
-                return err(self.file, a.span, format!(
-                    "`{}` into a record is not supported yet in the MIR builder",
-                    a.operator.as_str()));
-            };
-            let (orv, ot, or_) = self.to_number_op(old, &opt, Repr::F64, Repr::F64, a.span)?;
+            let repr = if a.operator == AssignmentOperator::Exponential { Repr::F64 } else { value_repr };
+            let (orv, ot, or_) = self.to_number_op(old, old_ty, old_repr, repr, a.span)?;
             let old = self.materialise(orv, ot, or_);
-            if is_bitwise(bin) {
-                self.bitwise(bin, (old, vty.clone(), Repr::F64), (r, rt, rr), vty.clone(), Repr::F64).0
+            let (rrv, rt, rr) = self.to_number_op(right, &rt, rr, repr, a.right.span())?;
+            let right = self.materialise(rrv, rt.clone(), rr);
+            let rv = if a.operator == AssignmentOperator::Exponential {
+                RValue::Call { func: Callee::Intrinsic("llvm.pow.f64".into(), "double"), args: vec![old, right] }
             } else {
-                RValue::Binary(bin, old, r)
-            }
+                let Some(bin) = compound_binop(a.operator) else {
+                    return err(self.file, a.span, format!("`{}` is not a compound arithmetic operator", a.operator.as_str()));
+                };
+                if is_bitwise(bin) {
+                    self.bitwise(bin, (old, Ty::Num, repr), (right, rt, rr), Ty::Num, repr).0
+                } else {
+                    RValue::Binary(bin, old, right)
+                }
+            };
+            (rv, repr)
         };
-        let val = self.materialise(rv, vty.clone(), Repr::F64);
-        Ok(val)
+        let value = self.materialise(rv, ty.clone(), repr);
+        Ok((value, ty, repr))
     }
 }
 
