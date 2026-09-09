@@ -198,26 +198,14 @@ pub struct Overload {
 }
 
 impl Overload {
-    /// Whether a call with this many arguments is one this signature takes.
-    pub fn takes(&self, n: usize) -> bool {
-        n >= self.min_args && (self.rest || n <= self.params.len())
+    fn arguments(&self) -> crate::ty::ArgumentTypes<'_> {
+        crate::ty::ArgumentTypes { params: &self.params, min_args: self.min_args, rest: self.rest }
     }
 
-    /// The parameter at a position, reading a rest's element past the fixed
-    /// ones the way `FnTy::argument_type` does.
+    pub fn takes(&self, n: usize) -> bool { self.arguments().takes(n) }
+
     pub fn argument_type(&self, i: usize) -> Option<Ty> {
-        let fixed = self.params.len() - usize::from(self.rest);
-        if i < fixed {
-            return self.params.get(i).cloned();
-        }
-        if !self.rest {
-            return None;
-        }
-        match self.params.last()? {
-            Ty::Array(e) => Some((**e).clone()),
-            Ty::Tuple(parts) => parts.get(i - fixed).cloned(),
-            _ => None,
-        }
+        self.arguments().argument_type(i).cloned()
     }
 }
 

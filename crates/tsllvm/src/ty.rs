@@ -1238,6 +1238,55 @@ pub struct FnTy {
     pub this_param: Option<Box<Ty>>,
 }
 
+/// Parameter positions shared by call checking, overload selection and
+/// argument packing. A rest tuple has a bounded length; a constrained array
+/// has a minimum length and an unbounded tail.
+#[derive(Clone, Copy)]
+pub struct ArgumentTypes<'s> {
+    pub params: &'s [Ty],
+    pub min_args: usize,
+    pub rest: bool,
+}
+
+impl<'s> ArgumentTypes<'s> {
+    pub fn fixed_count(self) -> usize { self.params.len() - usize::from(self.rest) }
+
+    pub fn rest_type(self) -> Option<&'s Ty> {
+        self.params.last().filter(|_| self.rest)
+    }
+
+    pub fn argument_type(self, index: usize) -> Option<&'s Ty> {
+        let fixed = self.fixed_count();
+        if index < fixed { return self.params.get(index); }
+        match self.rest_type()?.inner() {
+            Ty::Array(element) => Some(element),
+            Ty::Tuple(parts) => parts.get(index - fixed),
+            _ => None,
+        }
+    }
+
+    pub fn required_count(self) -> usize {
+        self.rest_type().filter(|rest| rest.minimum_len() > 0).map_or(self.min_args, |rest|
+            self.min_args.max(self.fixed_count() + rest.minimum_len()))
+    }
+
+    pub fn maximum_count(self) -> Option<usize> {
+        match self.rest_type().map(Ty::inner) {
+            Some(Ty::Tuple(parts)) => Some(self.fixed_count() + parts.len()),
+            Some(_) => None,
+            None => Some(self.params.len()),
+        }
+    }
+
+    pub fn takes(self, count: usize) -> bool {
+        count >= self.required_count() && self.maximum_count().is_none_or(|max| count <= max)
+    }
+
+    pub fn positional_count(self) -> usize {
+        self.maximum_count().unwrap_or_else(|| self.params.len().max(self.required_count()))
+    }
+}
+
 impl FnTy {
     pub fn parameter_tuple(&self, start: usize) -> TupleTy {
         let mut tuple = TupleTy::default();
@@ -1256,20 +1305,11 @@ impl FnTy {
     /// array type there bound `a` to the whole array and `f("abc")` on a
     /// `(a) => a.length` answered 1 where node answers 3.
     pub fn argument_type(&self, i: usize) -> Option<Ty> {
-        let fixed = self.params.len() - usize::from(self.rest);
-        if i < fixed {
-            return self.params.get(i).cloned();
-        }
-        if !self.rest {
-            return None;
-        }
-        match self.params.last()? {
-            Ty::Array(e) => Some((**e).clone()),
-            // A tuple rest is a fixed arity wearing a rest's syntax, so the
-            // position it names is the tuple's own.
-            Ty::Tuple(parts) => parts.get(i - fixed).cloned(),
-            _ => None,
-        }
+        self.arguments().argument_type(i).cloned()
+    }
+
+    pub fn arguments(&self) -> ArgumentTypes<'_> {
+        ArgumentTypes { params: &self.params, min_args: self.min_args, rest: self.rest }
     }
 
     /// A constructor, or a chain of factory calls ending in one.
@@ -1282,25 +1322,13 @@ impl FnTy {
 
     /// Positions named by the signature, expanding a tuple rest. An array
     /// rest contributes one position whose type also applies beyond it.
-    pub fn positional_count(&self) -> usize {
-        match self.params.last() {
-            Some(Ty::Tuple(parts)) if self.rest => self.params.len() - 1 + parts.len(),
-            _ => self.params.len(),
-        }
-    }
+    pub fn positional_count(&self) -> usize { self.arguments().positional_count() }
 
     pub fn unbounded_rest(&self) -> bool {
-        self.rest && matches!(self.params.last(), Some(Ty::Array(_)))
+        self.arguments().rest_type().is_some_and(|t| matches!(t.inner(), Ty::Array(_)))
     }
 
-    pub fn required_count(&self) -> usize {
-        match self.params.last() {
-            Some(Ty::Tuple(parts)) if self.rest => self.min_args.max(
-                self.params.len() - 1 + parts.required_count()
-            ),
-            _ => self.min_args,
-        }
-    }
+    pub fn required_count(&self) -> usize { self.arguments().required_count() }
 
     /// Every parameter required, which is what a type says where nothing has
     /// told it which ones were written with a `?`.

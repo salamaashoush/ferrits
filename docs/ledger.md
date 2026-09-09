@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2816** built
+- **2818** built
 - **239** declared and refused by name
-- **1458** refused, and not in the API table at all
+- **1457** refused, and not in the API table at all
 - **514** on a type that does not exist here
 - **164** on a module this compiler does not implement
-- **630** known to the checker, no probe could call them
+- **629** known to the checker, no probe could call them
 - 5821 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -98,7 +98,7 @@ which is the `conformance` group's question.
 - `trailing comma in parameters and arguments` built
 
 
-### ES2018: 2 of 6 built
+### ES2018: 3 of 6 built
 
 **async iteration**, 1 of 1.
 - `for await over an async generator` built
@@ -106,10 +106,10 @@ which is the `conformance` group's question.
 **object rest and spread**, 0 of 1.
 - `object spread and rest` undeclared: rest properties are not supported
 
-**regexp**, 1 of 4.
+**regexp**, 2 of 4.
 - `dotAll flag` built
 - `lookbehind` undeclared: this pattern is not supported: a lookbehind `(?<` needs a backtracking stack, which this compiler does not have yet
-- `named capture groups` undeclared: reading `y` off Record<string, string | undefined> is not supported yet in the MIR builder
+- `named capture groups` built
 - `unicode property escapes` undeclared: this pattern is not supported: the `u` flag is not supported yet
 
 
@@ -155,15 +155,15 @@ which is the `conformance` group's question.
 - `1_000_000` unclear: Invalid Character `_`
 
 
-### ES2022: 3 of 6 built
+### ES2022: 4 of 6 built
 
 **class fields**, 2 of 3.
 - `#x in obj` unclear: this expression is outside the supported subset
 - `private methods and static blocks` built
 - `public and private fields` built
 
-**error cause**, 0 of 1.
-- `new Error with a cause` unclear: `new Error` expects 1..1 argument(s), got 2
+**error cause**, 1 of 1.
+- `new Error with a cause` built
 
 **regexp**, 0 of 1.
 - `match indices flag d` undeclared: this pattern is not supported: the `d` flag is not supported yet
@@ -263,14 +263,14 @@ which is the `conformance` group's question.
 - `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `Temporal.PlainDate.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.PlainDate.prototype.toZonedDateTime` unclear: `PlainDate.toZonedDateTime` expects 1..1 argument(s), got 2
+- `Temporal.PlainDate.prototype.toZonedDateTime` unclear: `PlainDate.toZonedDateTime` expects 1 argument(s), got 2
 - `Temporal.PlainDateTime.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Temporal.PlainMonthDay.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Temporal.PlainTime.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `Temporal.PlainYearMonth.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `compare` unclear: expected `ZonedDateTime`, found `string`
 - `Temporal.ZonedDateTime.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1..1 argument(s), got 2
+- `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1 argument(s), got 2
 
 
 ### standard library through ES2025: 399 of 616 built

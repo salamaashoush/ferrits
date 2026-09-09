@@ -35,22 +35,22 @@
   ],
   "counts": {
     "all": {
-      "built": 2816,
+      "built": 2818,
       "declared": 239,
-      "undeclared": 1458,
+      "undeclared": 1457,
       "no-type": 514,
       "no-module": 164,
-      "unclear": 630,
+      "unclear": 629,
       "total": 5821
     },
     "realms": {
       "ecmascript": {
-        "built": 693,
+        "built": 695,
         "declared": 102,
-        "undeclared": 12,
+        "undeclared": 11,
         "no-type": 104,
         "no-module": 0,
-        "unclear": 40,
+        "unclear": 39,
         "total": 951
       },
       "web": {
@@ -95,7 +95,7 @@
         "total": 3
       },
       "ES2018": {
-        "built": 2,
+        "built": 3,
         "total": 6
       },
       "ES2019": {
@@ -111,7 +111,7 @@
         "total": 2
       },
       "ES2022": {
-        "built": 3,
+        "built": 4,
         "total": 6
       },
       "ES2023": {
@@ -594,8 +594,7 @@
       "surface": "(syntax)",
       "name": "named capture groups",
       "kind": "syntax",
-      "verdict": "undeclared",
-      "reason": "reading `y` off Record<string, string | undefined> is not supported yet in the MIR builder",
+      "verdict": "built",
       "edition": 2018,
       "proposal": "regexp",
       "source": "probe"
@@ -617,8 +616,7 @@
       "surface": "(syntax)",
       "name": "new Error with a cause",
       "kind": "syntax",
-      "verdict": "unclear",
-      "reason": "`new Error` expects 1..1 argument(s), got 2",
+      "verdict": "built",
       "edition": 2022,
       "proposal": "error cause",
       "source": "probe"
@@ -10294,7 +10292,7 @@
       "name": "toZonedDateTime",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "`PlainDate.toZonedDateTime` expects 1..1 argument(s), got 2",
+      "reason": "`PlainDate.toZonedDateTime` expects 1 argument(s), got 2",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -12116,7 +12114,7 @@
       "name": "getTimeZoneTransition",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "`ZonedDateTime.getTimeZoneTransition` expects 1..1 argument(s), got 2",
+      "reason": "`ZonedDateTime.getTimeZoneTransition` expects 1 argument(s), got 2",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [

@@ -6732,7 +6732,7 @@ impl<'a> Infer<'a> {
         {
             return Ty::Array(Box::new(Ty::Unknown));
         }
-        if !matches!(t, Ty::Array(_) | Ty::Tuple(_) | Ty::Error) {
+        if !matches!(t, Ty::Array(_) | Ty::ArrayMin(..) | Ty::Tuple(_) | Ty::Error) {
             let shown = self.a.show(&t).to_string();
             self.err(rest.span, format!("a rest parameter is an array or a tuple, not `{shown}`"));
         }
@@ -9624,7 +9624,7 @@ pub(super) enum Flat<'a> {
     /// A spread of an array, whose length is not known where the call is
     /// compiled. It stands for however many arguments there turn out to be, so
     /// it is only a call at all where a rest parameter is what receives them.
-    Rest(Span, Ty),
+    Rest(Span, Ty, usize),
 }
 
 fn export_name(n: &ModuleExportName<'_>) -> String {

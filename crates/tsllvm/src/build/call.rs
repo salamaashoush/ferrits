@@ -34,7 +34,7 @@ struct ArgumentPack<'s> {
 impl<'s> ArgumentPack<'s> {
     fn new(params: &'s [Ty], reprs: &'s [Repr], rest: bool) -> Self {
         Self {
-            params, reprs, rest: rest.then(|| params.last()).flatten(),
+            params, reprs, rest: rest.then(|| params.last()).flatten().map(Ty::inner),
             fixed: params.len() - usize::from(rest), index: 0,
             count: Operand::Const(Const::Int(0)),
             out: Vec::new(), items: Vec::new(), array: None, dynamic: None, positions: (0, 0),
@@ -51,16 +51,14 @@ impl<'s> ArgumentPack<'s> {
     fn expected(&self, b: &Builder<'_>) -> Option<(Ty, Repr)> { self.type_at(b, self.index) }
 
     fn type_at(&self, b: &Builder<'_>, index: usize) -> Option<(Ty, Repr)> {
-        if index < self.fixed {
-            return Some((self.params[index].clone(),
-                self.reprs.get(index).copied().unwrap_or(Repr::F64)));
-        }
-        match self.rest {
-            Some(Ty::Tuple(parts)) => parts.get(index - self.fixed)
-                .map(|t| (t.clone(), Repr::F64)),
-            Some(Ty::Array(elem)) => Some(((**elem).clone(), b.elem_r(elem))),
-            _ => None,
-        }
+        let args = crate::ty::ArgumentTypes { params: self.params, min_args: 0, rest: self.rest.is_some() };
+        let ty = args.argument_type(index)?;
+        let repr = if index < self.fixed {
+            self.reprs.get(index).copied().unwrap_or(Repr::F64)
+        } else if matches!(self.rest, Some(Ty::Array(_))) {
+            b.elem_r(ty)
+        } else { Repr::F64 };
+        Some((ty.clone(), repr))
     }
 
     fn enable_dynamic(&mut self, b: &mut Builder<'_>) {

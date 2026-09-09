@@ -3,11 +3,7 @@
 
 use super::*;
 
-struct ArgumentTypes<'s> {
-    params: &'s [Ty],
-    min_args: usize,
-    rest: bool,
-}
+use crate::ty::ArgumentTypes;
 
 /// What `api::Ret` is given: the call's argument types, whatever was written
 /// in angle brackets, and the checker itself for the two rules that intern.
@@ -3484,7 +3480,7 @@ impl<'a> Infer<'a> {
                 Flat::Spread(span, t) => self.check(*span, t, want),
                 // A constructor has no rest parameter here, so there is
                 // nothing that could take one.
-                Flat::Rest(span, _) => self.err(
+                Flat::Rest(span, _, _) => self.err(
                     *span,
                     "a spread argument must either have a tuple type or be passed to a rest parameter",
                 ),
@@ -6402,67 +6398,22 @@ impl<'a> Infer<'a> {
         sig: ArgumentTypes<'_>,
         what: &str,
     ) {
-        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
+        let fixed = sig.fixed_count();
         let Some(flat) = self.flat_arguments(arguments, span) else { return };
-        let n = flat.len();
-        // A spread of an array stands for however many arguments it holds, so
-        // the count is not known and only the rule about where it may land is
-        // worth reporting.
         let unknown_len = flat.iter().any(|f| matches!(f, Flat::Rest(..)));
-        // A rest whose type is a tuple has a length, so the call has an exact
-        // arity rather than an open one: `(...args: [number, string])` takes
-        // two and nothing else. Reported here because `sig.rest` otherwise
-        // means there is no upper bound at all.
-        let tuple_rest = match sig.params.last() {
-            Some(Ty::Tuple(parts)) if sig.rest => Some((parts.required_count(), parts.len())),
-            _ => None,
-        };
-        if let (Some((least, len)), false) = (tuple_rest, unknown_len) {
-            let min = sig.min_args.max(fixed + least);
-            let max = fixed + len;
-            if n < min || n > max {
-                let want = if min == max { max.to_string() } else { format!("{min}..{max}") };
-                self.err(
-                    span,
-                    format!("{what} expects {want} argument(s), got {n}"),
-                );
-            }
-        } else if unknown_len {
-            // fall through to the per-argument checks below
-        } else if n < sig.min_args {
-            self.err(
-                span,
-                format!("{what} expects at least {} argument(s), got {n}", sig.min_args),
-            );
-        } else if !sig.rest && n > sig.params.len() {
-            self.err(
-                span,
-                format!(
-                    "{what} expects {}..{} argument(s), got {n}",
-                    sig.min_args,
-                    sig.params.len()
-                ),
-            );
+        let n: usize = flat.iter().map(|f| match f {
+            Flat::Rest(_, _, minimum) => *minimum,
+            _ => 1,
+        }).sum();
+        let min = sig.required_count();
+        if n < min {
+            self.err(span, format!("{what} expects at least {min} argument(s), got {n}"));
+        } else if !unknown_len && let Some(max) = sig.maximum_count() && n > max {
+            let want = if min == max { max.to_string() } else { format!("{min}..{max}") };
+            self.err(span, format!("{what} expects {want} argument(s), got {n}"));
         }
-        let rest_elem = match sig.params.last() {
-            Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
-            _ => None,
-        };
-        // Past the fixed parameters a tuple rest wants its element at that
-        // position, where an array rest wants its element type for all of
-        // them.
-        let rest_parts = match sig.params.last() {
-            Some(Ty::Tuple(parts)) if sig.rest => Some(parts.clone()),
-            _ => None,
-        };
         for (i, arg) in flat.iter().enumerate() {
-            let want = if i < fixed {
-                sig.params.get(i).cloned()
-            } else if let Some(parts) = &rest_parts {
-                parts.get(i - fixed).cloned()
-            } else {
-                rest_elem.clone()
-            };
+            let want = sig.argument_type(i).cloned();
             match arg {
                 Flat::Expr(e) => match want {
                     Some(w) => {
@@ -6482,7 +6433,7 @@ impl<'a> Infer<'a> {
                 // call passes a fixed number of arguments, so a spread whose
                 // length is not known can only be the one a rest parameter
                 // collects.
-                Flat::Rest(span, t) => {
+                Flat::Rest(span, t, _) => {
                     if !sig.rest || i < fixed {
                         self.err(
                             *span,
@@ -6606,7 +6557,7 @@ impl<'a> Infer<'a> {
                         // there turn out to be. `tc_sig_call` is what knows
                         // whether this landed in one.
                         other => match other.clone().into_elem() {
-                            Some(e) => out.push(Flat::Rest(sp.span, e)),
+                            Some(e) => out.push(Flat::Rest(sp.span, e, t.minimum_len())),
                             None => {
                                 let shown = self.a.show(other);
                                 self.err(
