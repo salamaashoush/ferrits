@@ -1576,12 +1576,12 @@ void ts_iter_drop(TsIter *it) {
 /// The elements not yet consumed, as an array; the iterator is left exhausted.
 TsArray *ts_iter_rest(TsIter *it) {
   TsArray *a = it->items;
-  int64_t n = a->len - it->pos;
+  int64_t n = it->pos < 0 ? 0 : a->len - it->pos;
   if (n < 0) n = 0;
   TsArray *out = ts_array_new(a->elem_size, n, a->eops);
-  memcpy(out->data, a->data + it->pos * a->elem_size, (size_t)(n * a->elem_size));
+  if (n) memcpy(out->data, a->data + it->pos * a->elem_size, (size_t)(n * a->elem_size));
   array_retain_all(out);
-  it->pos = a->len;
+  it->pos = -1;
   return out;
 }
 
@@ -1594,6 +1594,7 @@ TsArray *ts_iter_rest(TsIter *it) {
 // fused loop knows how many of the copy it actually read, so the cursor
 // belongs that far past where it was rather than at the end.
 void ts_iter_seek_back(TsIter *it, int64_t unconsumed) {
+  if (unconsumed <= 0) return;
   int64_t n = it->items->len;
   int64_t pos = n - unconsumed;
   it->pos = pos < 0 ? 0 : (pos > n ? n : pos);
@@ -1618,7 +1619,12 @@ int64_t ts_iter_limit(double n) {
 }
 
 void *ts_iter_next_slot(TsIter *it) {
-  if (it->pos >= it->items->len) return NULL;
+  // Once done, an iterator stays done even if its backing array grows.
+  if (it->pos < 0) return NULL;
+  if (it->pos >= it->items->len) {
+    it->pos = -1;
+    return NULL;
+  }
   return it->items->data + it->pos++ * it->items->elem_size;
 }
 

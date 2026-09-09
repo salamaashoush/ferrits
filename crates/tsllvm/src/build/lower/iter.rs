@@ -237,13 +237,9 @@ impl<'a> Builder<'a> {
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
-    pub(in crate::build) fn iter_next(&mut self, recv: Operand, elem: Ty, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
-        let Ty::Shape(idx) = ty.inner().clone() else {
-            return err(self.file, span, "an iterator result needs an object type");
-        };
-        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
-            return err(self.file, span, "unknown object layout");
-        };
+    /// Advance once and retain the owner of the borrowed element slot.
+    /// Explicit next(), for-of, and delegation use this same operation.
+    pub(in crate::build) fn iterator_step(&mut self, recv: Operand, elem: &Ty) -> (LocalId, Operand) {
         // The payload is one eight-byte slot whatever it holds, which is what
         // lets one helper serve every element type.
         let slot = self.slot_temp(elem.clone(), Repr::F64, &recv);
@@ -258,6 +254,17 @@ impl<'a> Builder<'a> {
             Ty::Bool,
             Repr::Int,
         );
+        (slot, done)
+    }
+
+    pub(in crate::build) fn iter_next(&mut self, recv: Operand, elem: Ty, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
+        let Ty::Shape(idx) = ty.inner().clone() else {
+            return err(self.file, span, "an iterator result needs an object type");
+        };
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(self.file, span, "unknown object layout");
+        };
+        let (slot, done) = self.iterator_step(recv, &elem);
 
         let vty = elem.clone().opt();
         let value = self.temp(vty.clone(), Repr::F64);

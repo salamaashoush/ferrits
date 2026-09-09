@@ -3,6 +3,12 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum SyncIterator {
+    Generator,
+    Iterator,
+}
+
 impl<'a> Builder<'a> {
     pub(in crate::build) fn stmt(&mut self, stmt: &'a Statement<'a>) -> R<()> {
         self.span = stmt.span();
@@ -1130,12 +1136,38 @@ impl<'a> Builder<'a> {
         Ok(Some((held, elem, sig.is_async)))
     }
 
-    fn for_of_generator(
+    /// Advance a synchronous producer, branch on completion, and load the
+    /// yielded value only on the successful edge.
+    fn sync_iteration_step(
+        &mut self, subject: Operand, elem: &Ty, kind: SyncIterator,
+        yielded: BlockId, end: BlockId,
+    ) -> Operand {
+        match kind {
+            SyncIterator::Generator => {
+                let call = self.rt_call("ts_gen_next", vec![subject.clone()], Ty::Bool, Repr::Int);
+                let got = self.into_temp(call, Ty::Bool, Repr::Int);
+                self.terminate(Term::If { cond: got, then: yielded, else_: end });
+                self.start(yielded);
+                let call = self.rt_call("ts_gen_value", vec![subject], Ty::Num, Repr::Int);
+                let bits = self.into_temp(call, Ty::Num, Repr::Int);
+                self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64)
+            }
+            SyncIterator::Iterator => {
+                let (slot, done) = self.iterator_step(subject, elem);
+                self.terminate(Term::If { cond: done, then: end, else_: yielded });
+                self.start(yielded);
+                self.into_temp(RValue::Load(Place::Cell(slot)), elem.clone(), Repr::F64)
+            }
+        }
+    }
+
+    fn for_of_sync(
         &mut self,
         s: &'a ForOfStatement<'a>,
         d: &'a VariableDeclarator<'a>,
         subject: Operand,
         elem: Ty,
+        kind: SyncIterator,
     ) -> R<()> {
         let head = self.fresh();
         let body_b = self.fresh();
@@ -1143,19 +1175,8 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let call = self.rt_call("ts_gen_next", vec![subject.clone()], Ty::Bool, Repr::Int);
-        let got = self.into_temp(call, Ty::Bool, Repr::Int);
-        self.terminate(Term::If { cond: got, then: body_b, else_: end });
-
-        self.start(body_b);
-        let bits = self.into_temp(
-            self.rt_call_args("ts_gen_value", vec![subject]),
-            Ty::Num,
-            Repr::Int,
-        );
-        self.used_rt.insert("ts_gen_value");
+        let raw = self.sync_iteration_step(subject, &elem, kind, body_b, end);
         let er = self.elem_r(&elem);
-        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
         let v = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &elem, er);
         let v = self.materialise(v.0, elem.clone(), er);
         // `for await` over a generator that is not async is the same
@@ -1361,7 +1382,8 @@ impl<'a> Builder<'a> {
         let (rv, ity, ir) = self.expr(inner)?;
         let subject = self.materialise(rv, ity.clone(), ir);
         match ity.inner().clone() {
-            Ty::Gen(e) => self.delegate_generator(subject, *e),
+            Ty::Gen(e) => self.delegate_sync(subject, *e, SyncIterator::Generator),
+            Ty::Iter(e) => self.delegate_sync(subject, *e, SyncIterator::Iterator),
             Ty::AsyncGen(e) => self.delegate_async_generator(subject, *e, span),
             _ => self.delegate_snapshot(subject, ity, span),
         }
@@ -1372,12 +1394,6 @@ impl<'a> Builder<'a> {
     fn delegate_snapshot(&mut self, subject: Operand, ity: Ty, span: Span) -> R<()> {
         let (subject, elem) = match ity.inner().clone() {
             Ty::Array(e) => (subject, *e),
-            Ty::Iter(e) => {
-                self.runtime_array(&e, "iterating", span)?;
-                let arr = Ty::Array(e.clone());
-                let rv = self.rt_call("ts_iter_rest", vec![subject], arr.clone(), Repr::F64);
-                (self.materialise(rv, arr, Repr::F64), *e)
-            }
             Ty::Set(e) => {
                 self.runtime_array(&e, "iterating", span)?;
                 let arr = Ty::Array(e.clone());
@@ -1435,25 +1451,14 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn delegate_generator(&mut self, subject: Operand, elem: Ty) -> R<()> {
+    fn delegate_sync(&mut self, subject: Operand, elem: Ty, kind: SyncIterator) -> R<()> {
         let head = self.fresh();
         let body_b = self.fresh();
         let exit = self.fresh();
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let call = self.rt_call("ts_gen_next", vec![subject.clone()], Ty::Bool, Repr::Int);
-        let got = self.into_temp(call, Ty::Bool, Repr::Int);
-        self.terminate(Term::If { cond: got, then: body_b, else_: exit });
-
-        self.start(body_b);
-        let bits = self.into_temp(
-            self.rt_call_args("ts_gen_value", vec![subject]),
-            Ty::Num,
-            Repr::Int,
-        );
-        self.used_rt.insert("ts_gen_value");
-        let v = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        let v = self.sync_iteration_step(subject, &elem, kind, body_b, exit);
         self.hand_over(v, elem, Repr::F64);
         self.terminate(Term::Goto(head));
 
@@ -1515,14 +1520,10 @@ impl<'a> Builder<'a> {
         };
         let (rv, subject_ty, sr) = self.expr(&s.right)?;
         let subject = self.materialise(rv, subject_ty.clone(), sr);
-        // An iterator is drained into an array once, rather than resumed per
-        // turn: the runtime already builds the backing array, and walking it by
-        // index keeps the loop the same shape as any other for-of.
-        // A generator is walked lazily: it may be endless, and running it to
-        // the end to build an array would not terminate. Every other subject
-        // here is a snapshot the runtime already has.
-        if let Ty::Gen(e) = subject_ty.inner().clone() {
-            return self.for_of_generator(s, d, subject, *e);
+        match subject_ty.inner().clone() {
+            Ty::Gen(e) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Generator),
+            Ty::Iter(e) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Iterator),
+            _ => {}
         }
         if let Some((step, elem)) = Self::async_steps(&subject_ty) {
             return self.for_of_async_generator(s, d, subject, elem, step);
@@ -1554,17 +1555,10 @@ impl<'a> Builder<'a> {
             return if is_async {
                 self.for_of_async_generator(s, d, held, elem, StepPair::AGEN)
             } else {
-                self.for_of_generator(s, d, held, elem)
+                self.for_of_sync(s, d, held, elem, SyncIterator::Generator)
             };
         }
         let (subject, subject_ty) = match subject_ty.inner().clone() {
-            Ty::Iter(e) => {
-                self.runtime_array(&e, "iterating", s.span)?;
-                let arr_ty = Ty::Array(e);
-                let rv = self.rt_call("ts_iter_rest", vec![subject], arr_ty.clone(), Repr::F64);
-                let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
-                (v, arr_ty)
-            }
             Ty::Str => {
                 let arr_ty = Ty::Array(Box::new(Ty::Str));
                 let rv = self.rt_call("ts_str_chars", vec![subject], arr_ty.clone(), Repr::F64);
