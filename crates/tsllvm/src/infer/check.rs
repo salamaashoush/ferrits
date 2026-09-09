@@ -129,12 +129,20 @@ impl<'a> Infer<'a> {
         found
     }
 
+    /// Reading an unfinished field postpones the whole inference attempt,
+    /// including a generic call that would otherwise cache its recovery type.
+    pub(super) fn inferred_field_type(&mut self, ty: Ty) -> Ty {
+        if ty == Ty::Error && self.inferring_members { self.member_read_pending = true; }
+        ty
+    }
+
     /// Settle member types before layouts and representation inference consume
     /// them. Each successful step replaces an unresolved type, so termination
     /// depends on progress rather than a limit on dependency-chain length.
     pub(super) fn infer_members(&mut self) {
         if self.inferring_members { return; }
         self.inferring_members = true;
+        let outer_pending = std::mem::take(&mut self.member_read_pending);
         let file = self.file;
         let scope = self.scope;
         let params = std::mem::take(&mut self.type_params);
@@ -181,6 +189,15 @@ impl<'a> Infer<'a> {
                         }
                         _ => continue,
                     };
+                    if let MemberBody::Method(method) = body {
+                        let info = &self.a.classes[&key];
+                        let table = if method.kind == MethodDefinitionKind::Get { &info.getters } else { &info.methods };
+                        if let Some(sig) = table.get(&name)
+                            && matches!(sig.ret, Ty::Void | Ty::Error)
+                        {
+                            self.pending_member_returns.insert(sig.ll_name.clone());
+                        }
+                    }
                     pending.push(PendingMember { file, scope, class: key.clone(), name, body });
                     added = true;
                 }
@@ -227,6 +244,7 @@ impl<'a> Infer<'a> {
                     }
                 };
                 let quiet = std::mem::replace(&mut self.quiet, true);
+                self.member_read_pending = false;
                 self.this_sym.push(Ty::Class(member.class.clone()));
                 let found = match member.body {
                     MemberBody::Method(method) => {
@@ -242,13 +260,18 @@ impl<'a> Infer<'a> {
                 };
                 self.this_sym.pop();
                 self.quiet = quiet;
-                let Some(ty) = found else { return false };
-                if matches!(ty, Ty::Error | Ty::Never) || ty == PENDING
-                    || (signature.is_some() && ty == Ty::Void)
-                {
+                if std::mem::take(&mut self.member_read_pending) { return true; }
+                let Some(ty) = found else {
+                    if let Some(sig) = &signature {
+                        changed |= self.pending_member_returns.remove(&sig.ll_name);
+                    }
+                    return false;
+                };
+                if matches!(ty, Ty::Error | Ty::Never) || ty == PENDING {
                     return true;
                 }
                 if let Some(sig) = signature {
+                    self.pending_member_returns.remove(&sig.ll_name);
                     if let Some(views) = aliases.get(&sig.ll_name) {
                         for (class, name, is_get) in views {
                             let Some(info) = self.a.classes.get_mut(class) else { continue };
@@ -274,6 +297,8 @@ impl<'a> Infer<'a> {
         self.scope = scope;
         self.file = file;
         self.inferring_members = false;
+        self.pending_member_returns.clear();
+        self.member_read_pending = outer_pending;
     }
 
     /// What a parameter is, where it did not say, from the calls that reach it.

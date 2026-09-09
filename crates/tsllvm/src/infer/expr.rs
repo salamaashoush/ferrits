@@ -3498,11 +3498,11 @@ impl<'a> Infer<'a> {
                     self.err(m_span, format!("`{c}` has no property `{prop}`"));
                     return Ty::Error;
                 }
-                if let Some(g) = self.a.classes.get(c).and_then(|ci| ci.getters.get(prop)) {
-                    return g.ret.clone();
+                if let Some(g) = self.a.classes.get(c).and_then(|ci| ci.getters.get(prop)).cloned() {
+                    return self.inferred_call_result(&g);
                 }
                 match self.a.classes.get(c).and_then(|ci| ci.field(prop)) {
-                    Some((_, f)) => f.ty.clone(),
+                    Some((_, f)) => self.inferred_field_type(f.ty.clone()),
                     // A method read rather than called. JavaScript hands back
                     // a function with no receiver, so calling it reads `this`
                     // as `undefined` and throws; answering a bound one here
@@ -4889,7 +4889,7 @@ impl<'a> Infer<'a> {
     /// `o.m?.()` needs the second half: the type is `(() => T) | undefined`,
     /// which matching `Ty::Fn` exactly does not see, so the property looked
     /// like it was not there at all.
-    pub(super) fn callable_field(&self, recv: &Ty, prop: &str) -> Option<(Box<crate::ty::FnTy>, bool)> {
+    pub(super) fn callable_field(&mut self, recv: &Ty, prop: &str) -> Option<(Box<crate::ty::FnTy>, bool)> {
         // A field every member of a union declares at one type is readable
         // without narrowing, and one holding a function is callable for the
         // same reason: the read is the switch over the tag the object already
@@ -4910,7 +4910,7 @@ impl<'a> Infer<'a> {
                     Some(t) => common = Some(crate::ty::same_but_receiver(t, &f.ty)?),
                 }
             }
-            let ty = common?;
+            let ty = self.inferred_field_type(common?);
             return match ty.inner() {
                 Ty::Fn(f) => Some((f.clone(), ty.is_opt())),
                 _ => None,
@@ -4939,6 +4939,7 @@ impl<'a> Infer<'a> {
                 &proto
             }
         };
+        let ty = self.inferred_field_type(ty.clone());
         match ty.inner() {
             Ty::Fn(f) => Some((f.clone(), ty.is_opt())),
             _ => None,

@@ -1300,6 +1300,7 @@ impl<'a> Infer<'a> {
         over: &[(usize, Ty)],
         ret_over: Option<Ty>,
     ) -> Option<String> {
+        if self.member_read_pending { return None; }
         // The layout a parameter was handed is part of what picks a body, the
         // same way a type argument is: two call sites passing different
         // layouts to one structural parameter need two bodies.

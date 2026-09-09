@@ -3404,6 +3404,7 @@ impl<'a> Infer<'a> {
         written: &[&'a TSType<'a>],
         home: FileId,
     ) -> Ty {
+        if self.member_read_pending { return Ty::Error; }
         // The tables are the declaring file's and the arguments are this
         // file's. `bind_type_args` already keeps those apart, resolving a
         // default or a constraint in `g.file` and what was written at the use

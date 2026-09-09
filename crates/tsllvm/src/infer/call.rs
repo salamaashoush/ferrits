@@ -4113,7 +4113,7 @@ impl<'a> Infer<'a> {
             return Ty::Error;
         };
         let what = format!("`{cls}[{shown}]`");
-        let out = sig.call_result();
+        let out = self.inferred_call_result(&sig);
         self.tc_call_args_min(c, &sig.params, sig.min_args, out, &what)
     }
 
@@ -4200,7 +4200,7 @@ impl<'a> Infer<'a> {
                 && let Some(sg) = self.a.static_method(&cls, &name)
             {
                 let what = format!("`{cls}[{}]`", shown_key(&name));
-                let out = sg.call_result();
+                let out = self.inferred_call_result(&sg);
                 return self.tc_call_args_min(c, &sg.params, sg.min_args, out, &what);
             }
             let quiet = std::mem::replace(&mut self.quiet, true);
@@ -4272,7 +4272,7 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 };
                 self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super` method");
-                return sig.call_result();
+                return self.inferred_call_result(&sig);
             }
             // `util.types.isDate(x)`, whose object is a namespace inside a
             // module rather than a module. The surface is named for the whole
@@ -4339,7 +4339,7 @@ impl<'a> Infer<'a> {
                 // `sig_result` rather than `sg.ret`: a generator's body
                 // returns nothing and what a call to one answers is the state
                 // machine, exactly as for a free `function*`.
-                let out = sg.call_result();
+                let out = self.inferred_call_result(&sg);
                 return self.tc_call_args_min(c, &sg.params, sg.min_args, out, &what);
             }
             if let Some(g) = self.global_name(&m.object) {
@@ -5528,11 +5528,14 @@ impl<'a> Infer<'a> {
                     self.check_overload_set(c, &prop, &format!("{class}.{prop}"));
                 }
                 let result = self.tc_sig_call(c, &first, &prop);
-                if methods.iter().all(|(_, sig)| sig.call_result() == result) {
+                if methods.iter().all(|(_, sig)| self.inferred_call_result(sig) == result) {
                     return if make_opt { result.opt() } else { result };
                 }
                 let mut returns = UnionParts::default();
-                for (_, sig) in methods { self.collect_member(sig.call_result(), &mut returns); }
+                for (_, sig) in methods {
+                    let result = self.inferred_call_result(&sig);
+                    self.collect_member(result, &mut returns);
+                }
                 let out = self.assemble_union(c.span, returns);
                 return if make_opt { out.opt() } else { out };
             }
@@ -6368,9 +6371,17 @@ impl<'a> Infer<'a> {
         Err(())
     }
 
+    /// A pending return is a dependency, never a final `void` answer.
+    pub(super) fn inferred_call_result(&mut self, sig: &FnSig) -> Ty {
+        if self.pending_member_returns.contains(&sig.ll_name) {
+            self.member_read_pending = true;
+            Ty::Error
+        } else { sig.call_result() }
+    }
+
     pub(super) fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {
         self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, what);
-        sig.call_result()
+        self.inferred_call_result(sig)
     }
 
     /// A call checked against a parameter list whose last entry may be a rest.

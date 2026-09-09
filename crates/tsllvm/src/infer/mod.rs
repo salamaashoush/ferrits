@@ -2752,6 +2752,9 @@ pub struct Infer<'a> {
     /// against an unrelated one, at whatever line the offset happened to
     /// land on.
     inferring_members: bool,
+    /// Return types a member inference attempt must wait for.
+    pending_member_returns: HashSet<String>,
+    member_read_pending: bool,
     pending_getters: Vec<(String, String, FileId, Span)>,
     /// The fields whose type only their initialiser knows, waiting for a pass
     /// that may ask it. The layout is sorted by name and every slot is one
@@ -2978,6 +2981,8 @@ fn analyze_once<'a>(
         quiet: false,
         runs_elsewhere: false,
         inferring_members: false,
+        pending_member_returns: HashSet::default(),
+        member_read_pending: false,
         pending_getters: Vec::new(),
         pending_fields: Vec::new(),
         file: 0,
