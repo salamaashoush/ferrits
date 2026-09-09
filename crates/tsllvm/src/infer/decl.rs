@@ -6303,6 +6303,14 @@ impl<'a> Infer<'a> {
     /// a member may be a union itself: `Issue & { input }` where `Issue` is
     /// a union whose members include one.
     fn join_distributed(&mut self, parts: &[Ty], written: &[&'a TSType<'a>], span: Span) -> Ty {
+        // An intersection of the same type keeps that type's representation,
+        // including class identity and private members. Apply this before
+        // distribution and again for each distributed branch.
+        if let Some(first) = parts.first()
+            && parts.iter().all(|part| part == first)
+        {
+            return first.clone();
+        }
         let union_at = parts.iter().position(|p| matches!(p.inner(), Ty::Sum(_) | Ty::Union(_)));
         let Some(at) = union_at else {
             return self.join_shapes(parts, written, span);
