@@ -1316,6 +1316,11 @@ impl<'a> Builder<'a> {
         if want == ret {
             return Ok((rv, ret, Repr::F64));
         }
+        if matches!(ret.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
+            && matches!(want.inner(), Ty::Iface(_))
+        {
+            return Ok(self.convert(rv, ret, Repr::F64, &want, Repr::F64));
+        }
         let (rv, ty, r) = self.checked_narrow(rv, ret, Repr::F64, &want)?;
         Ok((rv, ty, r))
     }

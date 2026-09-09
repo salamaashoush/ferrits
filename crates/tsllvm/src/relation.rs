@@ -252,11 +252,11 @@ impl TypeRelation<'_> {
             // And a brand the target carries has to be met: a layout without
             // one is `tsc`'s `provides no match for the signature`, which is
             // the whole of what a brand is for.
-            (Ty::Shape(a), Ty::Shape(b)) => self.widens(*a, *b) || self.views(got, *b),
+            (Ty::Shape(a), Ty::Shape(b)) => self.widens(*a, *b) || self.views(got, *b, false),
             // A class or a witness into a layout of data members: never a
             // prefix, a class keeping its methods in a table and a witness
             // its value behind one, so a view is the one way in.
-            (Ty::Class(_) | Ty::Iface(_), Ty::Shape(b)) => self.views(got, *b),
+            (Ty::Class(_) | Ty::Iface(_), Ty::Shape(b)) => self.views(got, *b, false),
             (g, Ty::Opt(w, _)) => self.compatible(g, w),
             // `never` is the bottom type: nothing ever produces a value of it,
             // so it stands in wherever a value is wanted. `Promise.reject`
@@ -358,7 +358,7 @@ impl TypeRelation<'_> {
     /// is a layout a view can stand for, which is one with data members of
     /// its own that no union tags. Answering yes makes `b` a view for the
     /// whole program, which the next pass of the analysis reads.
-    fn views(&self, got: &Ty, b: u32) -> bool {
+    fn views(&self, got: &Ty, b: u32, narrowing: bool) -> bool {
         if self.no_views {
             return false;
         }
@@ -377,11 +377,20 @@ impl TypeRelation<'_> {
         if self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == owner)) {
             return false;
         }
-        if !self.satisfies(got, b) {
+        if !self.satisfies_with(got, b, narrowing) {
             return false;
         }
         self.viewed.borrow_mut().insert(b);
         true
+    }
+
+    /// A result promised by a generic signature can require narrower field
+    /// reads than its runtime entry returns. Keep the object behind a view;
+    /// each getter checks and converts its field, and writes go back to it.
+    pub(crate) fn narrowing_view(&self, got: &Ty, want: &Ty) -> bool {
+        let Ty::Shape(shape) = want.inner() else { return false };
+        matches!(got.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
+            && got != want && self.views(got, *shape, true)
     }
 
     fn same_iface(&self, got: &Ty, i: u32) -> bool {
@@ -454,6 +463,10 @@ impl TypeRelation<'_> {
     }
 
     fn satisfies(&self, got: &Ty, i: u32) -> bool {
+        self.satisfies_with(got, i, false)
+    }
+
+    fn satisfies_with(&self, got: &Ty, i: u32, narrowing: bool) -> bool {
         let Some(sh) = self.a.shapes.get(i as usize) else {
             return false;
         };
@@ -468,8 +481,9 @@ impl TypeRelation<'_> {
                 // that admits is the value's own type, which is what it
                 // was refused for being wider than before there were views.
                 return match self.data_member(got, &f.name) {
-                    Some(t) => self.compatible(&t, &f.ty),
-                    None => f.ty.is_opt() || f.ty == Ty::Unknown,
+                    Some(t) => self.compatible(&t, &f.ty)
+                        || (narrowing && self.compatible(&f.ty, &t)),
+                    None => !narrowing && (f.ty.is_opt() || f.ty == Ty::Unknown),
                 };
             };
             match self.bound_method(got, &f.name) {

@@ -845,6 +845,13 @@ impl<'a> Infer<'a> {
         );
     }
 
+    /// Record both the result's type and any field adapters its runtime
+    /// representation requires. All generic and overloaded calls share this.
+    pub(super) fn record_narrow_result(&mut self, node: NodeId, from: &Ty, to: &Ty) {
+        self.type_relation().narrowing_view(from, to);
+        self.a.narrow_call.insert((self.scope, node), to.clone());
+    }
+
     /// Structural compatibility. Shapes match when their field lists match,
     /// which is decidable because field order is canonical.
     pub fn compatible(&self, got: &Ty, want: &Ty) -> bool {
