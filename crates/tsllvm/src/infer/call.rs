@@ -819,10 +819,15 @@ impl<'a> Infer<'a> {
             // assign them in. A `#private` field is not a property.
             Ty::Class(c) => {
                 let ci = self.a.classes.get(c)?;
-                let fields = ci.fields.clone();
+                // What `toJSON` answers is what is written, where the class
+                // has one, which is the standard's own rule.
+                if let Some(sig) = ci.methods.get("toJSON").filter(|s| s.min_args == 0) {
+                    let ret = sig.ret.clone();
+                    return self.json_unwritable(&ret, seen);
+                }
+                let fields: Vec<Field> = ci.fields.iter().filter(|f| ci.json_field(&f.name)).cloned().collect();
                 fields
                     .iter()
-                    .filter(|f| !f.name.starts_with('#'))
                     .find_map(|f| self.json_unwritable(&f.ty, seen))
             }
             // A record is an object, so what it writes is its entries. Every
@@ -4144,6 +4149,13 @@ impl<'a> Infer<'a> {
         if self.is_ext_define(c) {
             return Ty::Void;
         }
+        // `Object.defineProperty(x, k, { value })` on an instance, which
+        // stores the field the class declared for `k`: the constructor's
+        // pre-scan declared it where the call is on `this`, and a class
+        // declares the rest. The descriptor's flags were read there.
+        if let Some(t) = self.tc_define_own(c) {
+            return t;
+        }
         // `this.#m(...)`. A private member is reachable only from inside the
         // class that declares it, so the call is exact and needs none of the
         // dispatch below.
@@ -4202,6 +4214,23 @@ impl<'a> Infer<'a> {
                 && self.a.classes.get(cls).is_some_and(|ci| ci.methods.contains_key(&name))
             {
                 return self.tc_symbol_call(c, &m.object, &name, m.span);
+            }
+            // A layout holding the member in a slot, which is `o.m(...)`
+            // under the name the key spells: a closure the field holds,
+            // called through it.
+            if let Some((ft, declared_opt)) = self.callable_field(recv.inner(), &name) {
+                self.tc_expr(&m.object, None);
+                if ft.construct {
+                    self.err(c.span, "a constructor must be invoked with `new`");
+                    return Ty::Error;
+                }
+                let what = format!("`[{}]`", shown_key(&name));
+                self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, &what);
+                if declared_opt && !c.optional {
+                    self.err(c.span, format!("{what} may be undefined; call it with `?.()`"));
+                }
+                let out = ft.ret.clone();
+                return if c.optional && declared_opt { out.opt() } else { out };
             }
         }
         if matches!(&c.callee, Expression::Super(_)) {
@@ -4351,6 +4380,15 @@ impl<'a> Infer<'a> {
                     // read by an instance with no member of the name.
                     "Object" if prop == "assign" && self.prototype_target(c).is_some() => {
                         return self.tc_proto_assign(c);
+                    }
+                    // `Symbol.for("s")` with the key written out is one
+                    // symbol, the registry's, and its type says which: a
+                    // `unique symbol` under the spelling `[k]` names a slot
+                    // by. The call still runs; only the answer narrows.
+                    "Symbol" if prop == "for" && crate::infer::symbol_for_key(c).is_some() => {
+                        let name = crate::infer::symbol_for_key(c).expect("checked");
+                        self.tc_surface_call(&g, &prop, c, m.span);
+                        return Ty::UniqueSym(name);
                     }
                     // What `stringify` takes is any type at all and what it
                     // answers depends on which, so neither half is a line of
@@ -5778,6 +5816,54 @@ impl<'a> Infer<'a> {
         }
         self.a.proto_assigns.insert((self.scope, c.node_id()), (class, names));
         Ty::Void
+    }
+
+    /// `Object.defineProperty(x, k, { value, ... })` where `x` is an instance
+    /// of a class with a field `k`: the value is checked against the field
+    /// and the call is that store. Answers nothing where the target is not
+    /// one, which leaves the table to say what a descriptor cannot do here.
+    fn tc_define_own(&mut self, c: &'a CallExpression<'a>) -> Option<Ty> {
+        let (target, key, descriptor) = crate::infer::define_property_call(c)?;
+        if let Expression::StaticMemberExpression(m) = &c.callee
+            && let Expression::Identifier(id) = &m.object
+            && self.sym_of(id).is_some()
+        {
+            return None;
+        }
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let t = self.tc_expr(target, None);
+        self.quiet = quiet;
+        let Ty::Class(class) = t.inner().clone() else { return None };
+        let name = self.key_name_of(key)?;
+        self.tc_expr(target, None);
+        let Some((_, field)) = self.a.classes.get(&class).and_then(|ci| ci.field(&name)).map(|(i, f)| (i, f.clone())) else {
+            self.err(
+                c.span,
+                format!(
+                    "`{class}` has no property `{}`: a property `Object.defineProperty` puts on an instance is one the class declares, or one its constructor defines the same way",
+                    shown_key(&name)
+                ),
+            );
+            return Some(Ty::Error);
+        };
+        for prop in &descriptor.properties {
+            let ObjectPropertyKind::ObjectProperty(pr) = prop else { continue };
+            match crate::infer::prop_name(&pr.key).as_deref() {
+                Some("value") => {
+                    let got = self.tc_expr(&pr.value, Some(&field.ty));
+                    self.check(pr.value.span(), &got, &field.ty);
+                }
+                Some("writable" | "enumerable" | "configurable") => {
+                    let got = self.tc_expr(&pr.value, Some(&Ty::Bool));
+                    self.check(pr.value.span(), &got, &Ty::Bool);
+                }
+                _ => {
+                    self.err(pr.span, "a property descriptor here has `value`, `writable`, `enumerable` and `configurable`");
+                }
+            }
+        }
+        self.a.own_defines.insert((self.scope, c.node_id()), (class.clone(), name));
+        Some(Ty::Class(class))
     }
 
     /// A call whose callee is a value rather than a name the tables carry: a

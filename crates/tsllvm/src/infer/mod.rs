@@ -54,7 +54,7 @@ pub use ports::{crossable, crossable_pointer, port_property};
 pub use closure::LamBody;
 pub use call::{written_name, written_prop};
 pub use sql::{Cell, SqlColumn};
-pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, is_integral, is_param_property, prop_name, symbolic};
+pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, symbol_for_key, is_symbol_new, cast_to_any, define_property_call, is_integral, is_param_property, prop_name, symbolic};
 pub use call::shown_key;
 pub use expr::MATH_INTEGRAL;
 
@@ -332,6 +332,11 @@ pub struct ClassInfo {
     /// instance that has no member of the name itself. A closure in one
     /// takes the instance as its receiver.
     pub proto: Vec<Field>,
+    /// Fields that are not enumerable: what `Object.defineProperty(this, k,
+    /// { value, enumerable: false })` in the constructor put there, and
+    /// `Error`'s own `message`, `name` and `cause`, which node keeps off
+    /// `JSON.stringify`, `Object.keys` and a spread.
+    pub hidden: HashSet<String>,
     /// Method name to the key `fns` holds its signature under, so the
     /// representation fixpoint sees a static call like any other call.
     pub static_methods: HashMap<String, String>,
@@ -371,6 +376,18 @@ impl ClassInfo {
 
     pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
         self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
+    }
+
+    /// Whether a field is an own enumerable property: what a spread and
+    /// `Object.keys` list. A `#private` field is not a property at all.
+    pub fn enumerable(&self, name: &str) -> bool {
+        !name.starts_with('#') && !self.hidden.contains(name)
+    }
+
+    /// The same, for what `JSON.stringify` writes, which also leaves a
+    /// symbol-keyed property out.
+    pub fn json_field(&self, name: &str) -> bool {
+        self.enumerable(name) && !name.starts_with("@@")
     }
 
     pub fn r#static(&self, name: &str) -> Option<&Field> {
@@ -1111,6 +1128,34 @@ impl Analysis {
     }
 
     /// A union member's fields, wherever the layout keeps them.
+    /// The own enumerable properties a spread of a value copies, in the
+    /// order it enumerates them: a layout's in the order its properties came
+    /// in rather than layout order, which is alphabetical, since `{ ...p }`
+    /// for a `{ x, y, tag }` claimed `tag, x, y` and cost `Object.keys` an
+    /// answer; a class's in declaration order, base first, leaving out a
+    /// `#private` one and one defined not to enumerate. A view's are the
+    /// layout's it describes.
+    pub fn enumerable_fields(&self, t: &Ty) -> Option<Vec<Field>> {
+        match t {
+            Ty::Shape(i) | Ty::Iface(i) => {
+                let src = self.shapes.get(*i as usize)?;
+                Some(if src.keys.is_empty() {
+                    src.fields.clone()
+                } else {
+                    src.keys
+                        .iter()
+                        .filter_map(|k| src.fields.iter().find(|f| &f.name == k).cloned())
+                        .collect()
+                })
+            }
+            Ty::Class(c) => {
+                let ci = self.classes.get(c)?;
+                Some(ci.fields.iter().filter(|f| ci.enumerable(&f.name)).cloned().collect())
+            }
+            _ => None,
+        }
+    }
+
     pub fn member_fields(&self, owner: &FieldOwner) -> Vec<Field> {
         match owner {
             FieldOwner::Class(c) => {
@@ -1307,6 +1352,12 @@ pub struct Analysis {
     /// `Object.assign(C.prototype, source)` calls, by node: the class and
     /// the names copied, for the builder to store into the slots.
     pub proto_assigns: HashMap<(u32, NodeId), (String, Vec<String>)>,
+    /// `(x as any)[k]` read through the cast: the member `x` has under `k`,
+    /// which is what the cast was hiding from `tsc` and not from the value.
+    pub cast_reads: HashSet<NodeId>,
+    /// `Object.defineProperty(x, k, { value })` calls that store a field of
+    /// `x`'s class, which the constructor's pre-scan declared.
+    pub own_defines: HashMap<(u32, NodeId), (String, String)>,
     /// True when `Error` was synthesised rather than declared.
     pub builtin_error: bool,
     /// The standard error subclasses synthesised beside it, in declaration

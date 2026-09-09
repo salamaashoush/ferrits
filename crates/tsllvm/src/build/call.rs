@@ -661,6 +661,34 @@ impl<'a> Builder<'a> {
         if self.is_ext_define(c) {
             return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
         }
+        // `Object.defineProperty(x, k, { value })` on an instance is the
+        // store into the field the class declared for `k`, and answers `x`.
+        if let Some((class, name)) = self.a.own_defines.get(&(self.scope, c.node_id())).cloned()
+            && let Some((target, _, descriptor)) = crate::infer::define_property_call(c)
+        {
+            let (rv, tt, tr) = self.expr(target)?;
+            let recv = self.materialise(rv, tt.clone(), tr);
+            let Some(base) = recv.local() else {
+                return err(self.file, c.span, "a property defined on an instance needs the instance in a local");
+            };
+            let Some((index, field)) = self.a.classes.get(&class).and_then(|ci| ci.field(&name)).map(|(i, f)| (i, f.clone())) else {
+                return err(self.file, c.span, format!("`{class}` has no field `{name}`"));
+            };
+            let value = descriptor.properties.iter().find_map(|p| match p {
+                ObjectPropertyKind::ObjectProperty(pr) if crate::infer::prop_name(&pr.key).as_deref() == Some("value") => Some(&pr.value),
+                _ => None,
+            });
+            let Some(value) = value else {
+                return err(self.file, c.span, "a property defined on an instance needs a `value`");
+            };
+            let (rv, t, r) = self.expr_as(value, &field.ty, field.repr)?;
+            let v = self.materialise(rv, t, r);
+            self.emit(StmtKind::Assign(
+                Place::Field { base, index: index as u32, owner: FieldOwner::Class(class) },
+                RValue::Use(v),
+            ));
+            return Ok((RValue::Use(recv), tt, tr));
+        }
 
         // Before the member walk below, because the receiver of `bind` is
         // `c.m`, and a method read on its own is not a place this can load
@@ -693,17 +721,17 @@ impl<'a> Builder<'a> {
             }
             let (rv, rt, rr) = self.expr(&m.object)?;
             let recv = self.materialise(rv, rt.clone(), rr);
-            let Ty::Class(cls) = rt.inner().clone() else {
-                return err(self.file, m.span, format!("`{rt}` has no `[{}]`",
-                    crate::infer::shown_key(name)));
+            // A receiver that is not a class holds the member in a slot the
+            // way it holds `o.m`, so `o[k](...)` is `o.m(...)` under the
+            // name the key spells.
+            let method = match rt.inner() {
+                Ty::Class(cls) => self.a.classes.get(cls).and_then(|ci| ci.methods.get(name)).cloned(),
+                _ => None,
+            };
+            let (Ty::Class(cls), Some(sig)) = (rt.inner().clone(), method) else {
+                return self.method_on((recv, rt, rr), name, c, ty, repr, m.span);
             };
             let member = crate::infer::VSlot::Method(name.to_string());
-            let Some(sig) =
-                self.a.classes.get(&cls).and_then(|ci| ci.methods.get(name)).cloned()
-            else {
-                return err(self.file, m.span, format!("`{cls}` has no `[{}]`",
-                    crate::infer::shown_key(name)));
-            };
             let mut args = vec![recv.clone()];
             args.extend(self.args_for(c, &sig)?);
             let func = match self.virtual_slot(&cls, &member) {

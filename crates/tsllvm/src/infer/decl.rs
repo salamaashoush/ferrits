@@ -1848,7 +1848,7 @@ impl<'a> Infer<'a> {
         let name = match self.written_key(e) {
             Some(s) => s,
             None => match self.key_literal(e)? {
-                Ty::StrLit(v) => v,
+                Ty::StrLit(v) | Ty::UniqueSym(v) => v,
                 Ty::NumSet(vs) if vs.len() == 1 => vs[0].to_string(),
                 _ => return None,
             },
@@ -1880,9 +1880,20 @@ impl<'a> Infer<'a> {
             return Some(s);
         }
         match e {
+            Expression::CallExpression(c) => symbol_for_key(c),
             Expression::Identifier(id) => {
                 let sym = self.sym_of(id)?;
-                self.a.const_str.get(&sym).cloned()
+                if let Some(text) = self.a.const_str.get(&sym) {
+                    return Some(text.clone());
+                }
+                // A `const` inside a function, which the module-level pass
+                // never saw: its symbol is read off the declarator, the
+                // spelling being the declaration's own.
+                let d = self.const_declarator(id)?;
+                match self.unique_symbol_init(d)? {
+                    Ty::UniqueSym(text) => Some(text),
+                    _ => None,
+                }
             }
             // A template whose every hole is itself a name this reads, which
             // is one step past the empty template `written_string` answers:
@@ -2362,7 +2373,7 @@ impl<'a> Infer<'a> {
             HashMap::default();
         for m in members {
             if let TSSignature::TSMethodSignature(m2) = m
-                && let Some(name) = prop_name(&m2.key)
+                && let Some(name) = self.key_name(&m2.key)
             {
                 overloads.entry(name).or_default().push(m2);
             }
@@ -2400,7 +2411,7 @@ impl<'a> Infer<'a> {
                     fields.push(Field { name, ty, repr: Repr::Int });
                 }
                 TSSignature::TSMethodSignature(m2) => {
-                    let Some(name) = prop_name(&m2.key) else { continue };
+                    let Some(name) = self.key_name(&m2.key) else { continue };
                     if !done.insert(name.clone()) {
                         continue;
                     }
@@ -2611,6 +2622,11 @@ impl<'a> Infer<'a> {
     pub(super) fn assemble_union(&mut self, span: Span, u: UnionParts) -> Ty {
         let UnionParts { n, mut lits, mut nums, mut members } = u;
         Self::normalize_boolean_members(&mut members);
+        // `symbol` swallows a unique symbol the way `string` swallows a
+        // string literal: a symbol beside the type it is one of is that type.
+        if members.contains(&Ty::Symbol) {
+            members.retain(|m| !matches!(m, Ty::UniqueSym(_)));
+        }
         if !lits.is_empty() {
             lits.sort();
             lits.dedup();
@@ -2853,7 +2869,7 @@ impl<'a> Infer<'a> {
             }
         };
         match key {
-            Ty::StrLit(n) => one(self, n),
+            Ty::StrLit(n) | Ty::UniqueSym(n) => one(self, n),
             Ty::StrSet(ns) => {
                 let ns = ns.clone();
                 let mut u = UnionParts::default();
@@ -5876,25 +5892,21 @@ impl<'a> Infer<'a> {
             {
                 self.resolve(&o.type_annotation)
             }
-            // `unique symbol` is a brand: a name that is a property key and
-            // nothing else, which is what a library writes `declare const
-            // TypeId: unique symbol` for. Every property key here is a string,
-            // so the answer is a spelling no identifier and no string a
-            // program writes can collide with, the way `@@iterator` and
-            // `#private` already are, and one per declaration because that is
-            // what `unique` means. `key_literal` then reads it off the
-            // binding's own type and the layout has a slot at that name.
-            //
-            // The divergence is that reading the name as a value answers the
-            // spelling rather than a symbol, and `typeof` it answers
-            // `"string"`. Nothing reachable has both: a `unique symbol` is
-            // either `declare`d, which defines no value at run time at all, or
-            // it comes from `Symbol()`, which is refused where it is written.
+            // `unique symbol` is one symbol, known by name: a spelling no
+            // identifier and no string a program writes can collide with, the
+            // way `@@iterator` and `#private` already are, and one per
+            // declaration because that is what `unique` means. `key_literal`
+            // reads it off the binding's own type and the layout has a slot
+            // at that name; as a value it is a symbol like any other, so
+            // `typeof` answers `"symbol"` and `x === k` compares pointers.
+            // A `const` initialised from `Symbol.for("s")` takes the
+            // registry's name instead, since that is the identity node gives
+            // it, which `tc_var_decl` settles.
             TSType::TSTypeOperatorType(o)
                 if o.operator == TSTypeOperatorOperator::Unique
                     && matches!(o.type_annotation, TSType::TSSymbolKeyword(_)) =>
             {
-                Ty::StrLit(format!("@@unique:{}:{}", self.file, o.span.start))
+                Ty::UniqueSym(format!("@@unique:{}:{}", self.file, o.span.start))
             }
             // `keyof T` is the set of names, which is a set of string literals
             // for a layout and `string` for a record, whose keys are not known
@@ -6810,6 +6822,9 @@ impl<'a> Infer<'a> {
                     Field { name: "name".into(), ty: Ty::Str, repr: Repr::F64 },
                     Field { name: "cause".into(), ty: Ty::Unknown, repr: Repr::F64 },
                 ],
+                // None of the three enumerates in node: `JSON.stringify(new
+                // Error("x"))` is `{}`, and a spread of one copies nothing.
+                hidden: ["message", "name", "cause"].into_iter().map(String::from).collect(),
                 methods: HashMap::default(),
                 ctor: Some(vec![Ty::Str.opt(), Ty::Shape(options).opt()]),
                 has_ctor: true,
@@ -6884,6 +6899,7 @@ impl<'a> Infer<'a> {
                 setters: HashMap::default(),
                 statics: vec![],
                 proto: vec![],
+                hidden: HashSet::default(),
                 static_methods: HashMap::default(),
                 // `message` is inherited from `Error` and prepended by the
                 // hierarchy pass, so only the new field is named here.
@@ -6949,6 +6965,7 @@ impl<'a> Infer<'a> {
                 setters: HashMap::default(),
                 statics: vec![],
                 proto: vec![],
+                hidden: HashSet::default(),
                 static_methods: HashMap::default(),
                 // `message` is inherited and prepended by the hierarchy pass.
                 fields: vec![],
@@ -7007,6 +7024,7 @@ impl<'a> Infer<'a> {
                     setters: HashMap::default(),
                     statics: vec![],
                     proto: vec![],
+                    hidden: HashSet::default(),
                     static_methods: HashMap::default(),
                     // `message`, `name` and `cause` are inherited from
                     // `Error` and prepended by the hierarchy pass.
@@ -7664,6 +7682,7 @@ impl<'a> Infer<'a> {
             // their members nowhere else.
             let declared = self.class_typed_by(local);
             let mut fields: Vec<Field> = Vec::new();
+            let mut hidden: HashSet<String> = HashSet::default();
             let mut methods = HashMap::default();
             let mut getters = HashMap::default();
             let mut setters = HashMap::default();
@@ -7682,20 +7701,16 @@ impl<'a> Infer<'a> {
             // an overload signature, not an abstract member: the set says
             // which calls the name accepts and the body is what runs. A class
             // with no body for the name at all is abstract in the usual way.
-            let implemented: HashSet<String> = class
-                .body
-                .body
-                .iter()
-                .filter_map(|el| match el {
-                    ClassElement::MethodDefinition(m)
-                        if m.kind == MethodDefinitionKind::Method
-                            && m.value.body.is_some() =>
-                    {
-                        field_name(&m.key)
-                    }
-                    _ => None,
-                })
-                .collect();
+            let mut implemented: HashSet<String> = HashSet::default();
+            for el in &class.body.body {
+                if let ClassElement::MethodDefinition(m) = el
+                    && m.kind == MethodDefinitionKind::Method
+                    && m.value.body.is_some()
+                    && let Some(n) = self.key_name(&m.key)
+                {
+                    implemented.insert(n);
+                }
+            }
             for el in &class.body.body {
                 match el {
                     ClassElement::PropertyDefinition(p) => {
@@ -7947,6 +7962,18 @@ impl<'a> Infer<'a> {
                                         fields.push(Field { name, ty, repr: Repr::Int });
                                     }
                                 }
+                                // `Object.defineProperty(this, k, { value,
+                                // enumerable: false })` in the body declares
+                                // a field the same way `this.k = value`
+                                // would, and one that does not enumerate.
+                                for (fname, ty, enumerable) in self.defined_own_fields(f, &params) {
+                                    if !fields.iter().any(|f| f.name == fname) {
+                                        fields.push(Field { name: fname.clone(), ty, repr: Repr::Int });
+                                    }
+                                    if !enumerable {
+                                        hidden.insert(fname);
+                                    }
+                                }
                                 ctor_repr = vec![Repr::Int; params.len()];
                                 ctor_min = required_args(&f.params);
                                 ctor = Some(params);
@@ -8012,7 +8039,7 @@ impl<'a> Infer<'a> {
                                 );
                             }
                             MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
-                                let Some(pname) = prop_name(&m.key) else { continue };
+                                let Some(pname) = self.key_name(&m.key) else { continue };
                                 let is_get = m.kind == MethodDefinitionKind::Get;
                                 let ret = match ret_ann {
                                     Some(t) => t,
@@ -8108,7 +8135,7 @@ impl<'a> Infer<'a> {
                 for member in &iface.body.body {
                     match member {
                         TSSignature::TSPropertySignature(p) => {
-                            let Some(fname) = field_name(&p.key) else { continue };
+                            let Some(fname) = self.key_name(&p.key) else { continue };
                             if fields.iter().any(|f| f.name == fname)
                                 || statics.iter().any(|f| f.name == fname)
                             {
@@ -8125,7 +8152,7 @@ impl<'a> Infer<'a> {
                             extra.push(Field { name: fname, ty, repr: Repr::Int });
                         }
                         TSSignature::TSMethodSignature(m) => {
-                            let Some(mname) = field_name(&m.key) else { continue };
+                            let Some(mname) = self.key_name(&m.key) else { continue };
                             if !methods.contains_key(&mname) {
                                 self.err(
                                     m.span,
@@ -8160,6 +8187,7 @@ impl<'a> Infer<'a> {
             c.abstract_members = abstract_members;
             c.is_abstract = class.r#abstract;
             c.fields = fields;
+            c.hidden = hidden;
             self.apply_base_extras(&name);
             let c = self.a.classes.get_mut(&name).unwrap();
             c.methods = methods;
@@ -8227,6 +8255,7 @@ impl<'a> Infer<'a> {
         // Base fields come first so the prefix layouts agree.
         let own = std::mem::take(&mut c.fields);
         let mut fields = b.fields.clone();
+        c.hidden.extend(b.hidden.iter().cloned());
         c.field_origins = b.field_origins.clone();
         for field in &b.fields {
             c.field_origins.entry(field.name.clone()).or_insert_with(|| base.clone());
@@ -8463,6 +8492,76 @@ impl<'a> Infer<'a> {
         })
     }
 
+    /// The fields a constructor body defines with `Object.defineProperty(this,
+    /// k, { value, ... })`, each with its type and whether it enumerates.
+    ///
+    /// The value is read rather than typed, this running before any body is:
+    /// a parameter has its declared type, a literal its own, and a field
+    /// already declared the class's. Anything else is refused by name, since
+    /// a slot has to have a type before an instance is laid out.
+    fn defined_own_fields(&mut self, f: &'a Function<'a>, params: &[Ty]) -> Vec<(String, Ty, bool)> {
+        let Some(body) = &f.body else { return Vec::new() };
+        let mut calls: Vec<&'a CallExpression<'a>> = Vec::new();
+        for st in &body.statements {
+            define_property_calls(st, &mut calls);
+        }
+        let mut out: Vec<(String, Ty, bool)> = Vec::new();
+        for c in calls {
+            let Some((target, key, descriptor)) = define_property_call(c) else { continue };
+            if !matches!(target.without_parentheses(), Expression::ThisExpression(_)) {
+                continue;
+            }
+            let Some(name) = self.key_name_of(key) else {
+                self.err(key.span(), "a property defined on `this` needs a key the program wrote: a string, a `const` bound to one, or a unique symbol");
+                continue;
+            };
+            let mut value: Option<&'a Expression<'a>> = None;
+            let mut enumerable = false;
+            for prop in &descriptor.properties {
+                let ObjectPropertyKind::ObjectProperty(pr) = prop else {
+                    self.err(prop.span(), "a property descriptor is written out, not spread");
+                    continue;
+                };
+                match prop_name(&pr.key).as_deref() {
+                    Some("value") => value = Some(&pr.value),
+                    Some("enumerable") => {
+                        enumerable = matches!(pr.value.without_parentheses(), Expression::BooleanLiteral(b) if b.value);
+                    }
+                    Some("writable" | "configurable") => {}
+                    Some("get" | "set") => {
+                        self.err(pr.span, "an accessor defined on `this` is a getter or setter the class declares; write one");
+                    }
+                    _ => self.err(pr.span, "a property descriptor has `value`, `writable`, `enumerable` and `configurable`"),
+                }
+            }
+            let Some(value) = value else {
+                self.err(descriptor.span, "a property defined on `this` needs a `value`");
+                continue;
+            };
+            let ty = match value.without_parentheses() {
+                Expression::Identifier(id) => f
+                    .params
+                    .items
+                    .iter()
+                    .position(|p| matches!(&p.pattern, BindingPattern::BindingIdentifier(b) if b.name == id.name))
+                    .and_then(|i| params.get(i).cloned()),
+                Expression::StaticMemberExpression(m) if matches!(m.object, Expression::ThisExpression(_)) => {
+                    out.iter().find(|(n, _, _)| *n == m.property.name.as_str()).map(|(_, t, _)| t.clone())
+                }
+                other => literal_ty(other),
+            };
+            let Some(ty) = ty else {
+                self.err(
+                    value.span(),
+                    "the value of a property defined on `this` needs a type this pass can read before any body is typed: a constructor parameter, a literal, or a field declared above it",
+                );
+                continue;
+            };
+            out.push((name, ty, enumerable));
+        }
+        out
+    }
+
     /// What a declared class says one member takes and answers, resolved in
     /// the declaration's own scope, because a type it names is in scope there
     /// and not here.
@@ -8625,6 +8724,20 @@ impl<'a> Infer<'a> {
                     self.a.const_str.insert(sym, text.clone());
                     self.a.const_str_at.insert((self.file, id.name.as_str().to_string()), text);
                 }
+                // A `const` bound to a symbol made where it is written is
+                // that symbol, named: another file's `[Mod.key]` reads the
+                // name before this file is walked, and the walk settles the
+                // same type again.
+                if v.kind == VariableDeclarationKind::Const
+                    && !matches!(&d.type_annotation, Some(a) if !matches!(a.type_annotation, TSType::TSTypeOperatorType(_)))
+                    && let Some(u) = self.unique_symbol_init(d)
+                {
+                    if let Ty::UniqueSym(text) = &u {
+                        self.a.const_str.insert(sym, text.clone());
+                        self.a.const_str_at.insert((self.file, id.name.as_str().to_string()), text.clone());
+                    }
+                    self.a.var_ty.insert(sym, u);
+                }
                 // `declare const TypeId: unique symbol` has no initialiser to
                 // read and the annotation is the whole of what it says, and a
                 // computed key reads it before this file's types are filled.
@@ -8636,6 +8749,20 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+    }
+
+    /// The `unique symbol` a `const` initialised from `Symbol.for("s")` or
+    /// `Symbol()` is: the registry's name for the first, since two files
+    /// asking for one key get one symbol, and this declaration's own for the
+    /// second, which is what `tsc` types `typeof k` as in both cases.
+    pub(super) fn unique_symbol_init(&self, d: &VariableDeclarator<'a>) -> Option<Ty> {
+        let init = d.init.as_ref()?;
+        if let Expression::CallExpression(c) = init
+            && let Some(key) = symbol_for_key(c)
+        {
+            return Some(Ty::UniqueSym(key));
+        }
+        is_symbol_new(init).then(|| Ty::UniqueSym(format!("@@unique:{}:{}", self.file, d.span.start)))
     }
 
     /// The second half of `declare_consts`: what one `const` is, from its
@@ -8691,7 +8818,7 @@ impl<'a> Infer<'a> {
                 // annotation is the whole of what it says. Recorded under the
                 // file and the name as well, so `Unify.typeSymbol` through a
                 // namespace import reaches it the way `Internal.TypeId` does.
-                if let Some(Ty::StrLit(text)) = &t
+                if let Some(Ty::StrLit(text) | Ty::UniqueSym(text)) = &t
                     && !self.a.const_str.contains_key(&sym)
                 {
                     self.a.const_str.insert(sym, text.clone());
@@ -9816,7 +9943,99 @@ pub fn well_known_symbol(m: &oxc_ast::ast::StaticMemberExpression<'_>) -> Option
 /// How a well-known symbol's member is written back to the reader, which is
 /// the source spelling rather than the name it is filed under.
 pub fn symbol_spelling(name: &str) -> String {
+    if let Some(key) = name.strip_prefix("@@sym:") {
+        return format!("Symbol.for({key:?})");
+    }
     format!("Symbol.{}", name.trim_start_matches('@'))
+}
+
+/// Every `Object.defineProperty(...)` written as a statement under one,
+/// through the blocks a constructor body puts one in.
+fn define_property_calls<'a, 'b>(st: &'b Statement<'a>, out: &mut Vec<&'b CallExpression<'a>>) {
+    match st {
+        Statement::ExpressionStatement(e) => {
+            if let Expression::CallExpression(c) = e.expression.without_parentheses()
+                && define_property_call(c).is_some()
+            {
+                out.push(c);
+            }
+        }
+        Statement::BlockStatement(b) => b.body.iter().for_each(|s| define_property_calls(s, out)),
+        Statement::IfStatement(i) => {
+            define_property_calls(&i.consequent, out);
+            if let Some(a) = &i.alternate {
+                define_property_calls(a, out);
+            }
+        }
+        Statement::TryStatement(t) => {
+            t.block.body.iter().for_each(|s| define_property_calls(s, out));
+            if let Some(h) = &t.handler {
+                h.body.body.iter().for_each(|s| define_property_calls(s, out));
+            }
+            if let Some(f) = &t.finalizer {
+                f.body.iter().for_each(|s| define_property_calls(s, out));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `x as any` and `x as unknown`, answering `x`: the cast tells `tsc` to
+/// stop looking and changes nothing about the value, so a read through it
+/// is a read of `x`.
+pub fn cast_to_any<'a, 'b>(e: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
+    match e.without_parentheses() {
+        Expression::TSAsExpression(a)
+            if matches!(a.type_annotation, TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_)) =>
+        {
+            Some(&a.expression)
+        }
+        Expression::TSTypeAssertion(a)
+            if matches!(a.type_annotation, TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_)) =>
+        {
+            Some(&a.expression)
+        }
+        _ => None,
+    }
+}
+
+/// `Object.defineProperty(target, key, descriptor)` written with its three
+/// arguments, as the three expressions.
+pub fn define_property_call<'a, 'b>(
+    c: &'b CallExpression<'a>,
+) -> Option<(&'b Expression<'a>, &'b Expression<'a>, &'b ObjectExpression<'a>)> {
+    let Expression::StaticMemberExpression(m) = &c.callee else { return None };
+    if !m.object.is_specific_id("Object") || m.property.name != "defineProperty" || c.arguments.len() != 3 {
+        return None;
+    }
+    let target = c.arguments[0].as_expression()?;
+    let key = c.arguments[1].as_expression()?;
+    let Expression::ObjectExpression(descriptor) = c.arguments[2].as_expression()?.without_parentheses() else {
+        return None;
+    };
+    Some((target, key, descriptor))
+}
+
+/// The name `Symbol.for("s")` keys a property under, where `s` is written out.
+///
+/// `@@sym:s`, one per registry string, so two files asking the registry for
+/// one key name one slot, exactly as node hands them one symbol.
+pub fn symbol_for_key(c: &CallExpression<'_>) -> Option<String> {
+    let Expression::StaticMemberExpression(m) = &c.callee else { return None };
+    if !m.object.is_specific_id("Symbol") || m.property.name != "for" || c.arguments.len() != 1 {
+        return None;
+    }
+    let key = written_string(c.arguments[0].as_expression()?)?;
+    Some(format!("@@sym:{key}"))
+}
+
+/// Whether an expression is `Symbol()` or `Symbol("d")`.
+///
+/// A symbol made once where it is written, which a `const` bound to it names
+/// under `@@unique:<file>:<offset>`, the spelling a `declare const` takes.
+pub fn is_symbol_new(e: &Expression<'_>) -> bool {
+    let Expression::CallExpression(c) = e else { return false };
+    c.callee.is_specific_id("Symbol") && c.arguments.len() <= 1
 }
 
 /// The name `[Symbol.iterator]` is declared and looked up under.
@@ -9861,6 +10080,7 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
         setters: HashMap::default(),
         statics: vec![],
         proto: vec![],
+        hidden: HashSet::default(),
         static_methods: HashMap::default(),
         fields: vec![],
         methods: HashMap::default(),

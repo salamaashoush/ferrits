@@ -1491,6 +1491,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::DataView
         | Ty::BigInt
         | Ty::Symbol
+        | Ty::UniqueSym(_)
         | Ty::Class(_)
         | Ty::Shape(_)
         | Ty::Fn(_)

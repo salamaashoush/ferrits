@@ -588,7 +588,7 @@ impl<'a> Infer<'a> {
                     self.cur_fn = prev;
                 }
                 MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
-                    let Some(pname) = prop_name(&m.key) else {
+                    let Some(pname) = crate::infer::member_name(&self.a, &m.key) else {
                         self.cur_class = None;
                         self.this_sym.pop();
                         continue;

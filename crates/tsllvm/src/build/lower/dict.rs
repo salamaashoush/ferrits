@@ -68,21 +68,62 @@ impl<'a> Builder<'a> {
             let ObjectPropertyKind::ObjectProperty(prop) = p else {
                 let ObjectPropertyKind::SpreadProperty(sp) = p else { continue };
                 let (rv, st, sr) = self.expr(&sp.argument)?;
-                if !matches!(st.inner(), Ty::Dict(_)) {
-                    return err(
-                        self.file,
-                        sp.span,
-                        format!("spreading `{st}` into a record needs a record"),
-                    );
+                let src = self.materialise(rv, st.clone(), sr);
+                // A source that may be absent spreads nothing then, which
+                // is what `{ ...undefined }` does: the copy is skipped over.
+                let (skip, join) = if st.is_opt() {
+                    let absent = self.is_nullish(src.clone(), &st);
+                    let copy = self.fresh();
+                    let join = self.fresh();
+                    self.terminate(Term::If { cond: absent, then: join, else_: copy });
+                    self.start(copy);
+                    (true, Some(join))
+                } else {
+                    (false, None)
+                };
+                match st.inner() {
+                    Ty::Dict(_) => {
+                        let call = self.rt_call(
+                            "ts_map_extend",
+                            vec![d.clone(), src],
+                            Ty::Void,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Eval(call));
+                    }
+                    // A value with a layout spreads its own enumerable
+                    // properties in, each read the way `o.k` reads it and
+                    // stored under its name.
+                    Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) => {
+                        let inner = st.inner().clone();
+                        for f in self.a.enumerable_fields(&inner).unwrap_or_default() {
+                            let read = if let Ty::Iface(_) = &inner {
+                                Some(self.member_value(src.clone(), &inner, &f.name, &f.ty)?)
+                            } else {
+                                self.named_field_value(&src, &inner, &f.name, sp.span)?
+                            };
+                            let Some((rv, t, r)) = read else {
+                                return err(self.file, sp.span, format!("spreading `{st}` cannot read `{}`", f.name));
+                            };
+                            let (rv, t, r) = self.convert(rv, t, r, vty, Repr::F64);
+                            let v = self.materialise(rv, t, r);
+                            let i = self.intern(&f.name);
+                            self.dict_set(d.clone(), Operand::Const(Const::Str(i)), v, vty);
+                        }
+                    }
+                    _ => {
+                        return err(
+                            self.file,
+                            sp.span,
+                            format!("spreading `{st}` into a record needs a record"),
+                        );
+                    }
                 }
-                let src = self.materialise(rv, st, sr);
-                let call = self.rt_call(
-                    "ts_map_extend",
-                    vec![d.clone(), src],
-                    Ty::Void,
-                    Repr::Int,
-                );
-                self.emit(StmtKind::Eval(call));
+                if skip {
+                    let join = join.expect("join block");
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                }
                 continue;
             };
             let Some(name) = crate::infer::prop_name(&prop.key) else {

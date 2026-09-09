@@ -164,7 +164,7 @@ impl<'a> Infer<'a> {
                             if !method.r#static && !method.value.generator
                                 && method.value.return_type.is_none()
                                 && matches!(method.kind, MethodDefinitionKind::Get | MethodDefinitionKind::Method) => {
-                            let Some(name) = crate::infer::prop_name(&method.key) else { continue };
+                            let Some(name) = crate::infer::member_name(&self.a, &method.key) else { continue };
                             (name, MemberBody::Method(method))
                         }
                         ClassElement::PropertyDefinition(field)
@@ -736,7 +736,7 @@ impl<'a> Infer<'a> {
                     self.cur_fn = prev;
                 }
                 MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
-                    let Some(pname) = prop_name(&m.key) else {
+                    let Some(pname) = crate::infer::member_name(&self.a, &m.key) else {
                         self.cur_class = None;
                         self.this_sym.pop();
                         return;
@@ -2068,7 +2068,26 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+            // `const k = Symbol.for("s")` is the one symbol it names, and an
+            // annotation saying `unique symbol` said no more than that: the
+            // initialiser is typed for its own sake and the binding takes
+            // the name, which is what `[k]` and `x === k` read. One
+            // annotated `symbol` is a symbol like any other, as `tsc` says.
+            let unique = (decl.kind == VariableDeclarationKind::Const)
+                .then(|| self.unique_symbol_init(d))
+                .flatten()
+                .filter(|_| match &d.type_annotation {
+                    Some(a) => matches!(self.resolve(&a.type_annotation), Ty::UniqueSym(_)),
+                    None => true,
+                });
             let ty = match (&d.type_annotation, &d.init) {
+                (_, Some(e)) if unique.is_some() => {
+                    let u = unique.clone().expect("checked");
+                    self.pre_bind(id, &u, decl.kind);
+                    self.init_scope(id, |me| me.tc_expr(e, None));
+                    self.a.ty.insert(e.node_id(), u.clone());
+                    u
+                }
                 (Some(a), Some(e)) => {
                     let want = self.resolve(&a.type_annotation);
                     // Bound before the initializer is typed, not after.

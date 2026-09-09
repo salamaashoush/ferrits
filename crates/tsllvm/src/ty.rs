@@ -94,6 +94,13 @@ pub enum Ty {
     /// value, so the identity is the pointer and two `Symbol("a")` are two
     /// symbols. The description is a label `toString` reads and never a key.
     Symbol,
+    /// A `unique symbol`: one symbol, known by the name it keys a property
+    /// under. `Symbol.for("s")` is `@@sym:s`, one per registry string, and
+    /// `Symbol()` or a `declare const` is `@@unique:<file>:<offset>`, one per
+    /// declaration. Held exactly as a `symbol` is; what it buys is that
+    /// `[k]` names a slot and `x === k` narrows, the way a string literal
+    /// type does for a string.
+    UniqueSym(String),
     Bool,
     Str,
     Void,
@@ -1418,7 +1425,7 @@ impl Ty {
                 Ty::Num | Ty::NumSet(_) => 1,
                 Ty::Bool | Ty::BoolLit(_) => 2,
                 Ty::BigInt => 3,
-                Ty::Symbol => 4,
+                Ty::Symbol | Ty::UniqueSym(_) => 4,
                 _ => return None,
             })
         }
@@ -1434,7 +1441,8 @@ impl Ty {
         Some(match (self, other) {
             (Self::Str, ty) | (ty, Self::Str)
                 | (Self::Num, ty) | (ty, Self::Num)
-                | (Self::Bool, ty) | (ty, Self::Bool) => ty.clone(),
+                | (Self::Bool, ty) | (ty, Self::Bool)
+                | (Self::Symbol, ty) | (ty, Self::Symbol) => ty.clone(),
             (Self::NumSet(left), Self::NumSet(right)) => {
                 let values = overlap(left, right);
                 if values.is_empty() { Self::Never } else { Self::NumSet(values) }
@@ -1630,6 +1638,7 @@ impl Ty {
             Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
             Ty::NumSet(_) => Ty::Num,
             Ty::BoolLit(_) => Ty::Bool,
+            Ty::UniqueSym(_) => Ty::Symbol,
             Ty::Opt(t, n) => Ty::Opt(Box::new(t.widen_lits()), *n),
             other => other.clone(),
         }
@@ -1761,6 +1770,7 @@ impl Ty {
             | Ty::DataView
             | Ty::RawJson
             | Ty::Symbol
+            | Ty::UniqueSym(_)
             | Ty::Class(_)
             | Ty::Shape(_)
             | Ty::Iface(_)
@@ -1922,6 +1932,7 @@ impl Ty {
             // Nothing goes the other way: widening `string` back to a literal
             // would accept every string where one value was meant.
             (Ty::StrLit(_) | Ty::StrSet(_), Ty::Str) => true,
+            (Ty::UniqueSym(_), Ty::Symbol) => true,
             // A literal boolean is a `boolean`. Nothing goes the other way:
             // widening `boolean` back would accept `true` where `false` was
             // meant.
@@ -2103,6 +2114,10 @@ impl std::fmt::Display for Ty {
             Ty::Unknown => f.write_str("unknown"),
             Ty::BigInt => f.write_str("bigint"),
             Ty::Symbol => f.write_str("symbol"),
+            Ty::UniqueSym(name) => match name.strip_prefix("@@sym:") {
+                Some(key) => write!(f, "Symbol.for({key:?})"),
+                None => f.write_str("unique symbol"),
+            },
             Ty::ArrayBuffer => f.write_str("ArrayBuffer"),
             Ty::SharedArrayBuffer => f.write_str("SharedArrayBuffer"),
             Ty::DataView => f.write_str("DataView"),
@@ -2561,6 +2576,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::RegExp, Some("RegExp.prototype"), ("ts_regexp_dup", "ts_regexp_drop"), "@ts_elem_regexp"),
     b(Ty::BigInt, Some("BigInt.prototype"), ("ts_bigint_dup", "ts_bigint_drop"), "@ts_elem_bigint"),
     b(Ty::Symbol, Some("Symbol.prototype"), ("ts_symbol_dup", "ts_symbol_drop"), "@ts_elem_symbol"),
+    b(Ty::UniqueSym(String::new()), Some("Symbol.prototype"), ("ts_symbol_dup", "ts_symbol_drop"), "@ts_elem_symbol"),
     b(Ty::ArrayBuffer, Some("ArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),
     b(Ty::SharedArrayBuffer, Some("SharedArrayBuffer.prototype"), ("ts_buffer_dup", "ts_buffer_drop"), "@ts_elem_buffer"),
     // The same `TsArray` a typed array is, under a surface that has no width
@@ -2734,7 +2750,7 @@ pub fn type_of_name(t: &Ty) -> &'static str {
     match t {
         Ty::Num => "number",
         Ty::BigInt => "bigint",
-        Ty::Symbol => "symbol",
+        Ty::Symbol | Ty::UniqueSym(_) => "symbol",
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "string",
         Ty::NumSet(_) => "number",
         Ty::BoolLit(_) => "boolean",

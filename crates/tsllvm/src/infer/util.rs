@@ -2,6 +2,7 @@
 //! order, and the lookups that answer out of `Analysis`.
 
 use super::*;
+use oxc_ast::AstKind;
 
 /// How many diagnostics one run reports before it stops collecting.
 ///
@@ -185,6 +186,19 @@ impl<'a> Infer<'a> {
     /// every table in `Analysis` is keyed on.
     fn global_sym(&self, s: SymbolId) -> SymbolId {
         SymbolId::from_usize(s.index() + self.graph.unit(self.file).sym_base)
+    }
+
+    /// The `const` declarator a name in this file is bound by, at any depth:
+    /// what a reader reaching a binding before its body is typed has to look
+    /// at, `const k = Symbol.for("s")` inside a function being one.
+    pub(super) fn const_declarator(&self, id: &IdentifierReference<'a>) -> Option<&'a VariableDeclarator<'a>> {
+        let rid = id.reference_id.get()?;
+        let local = self.sem().scoping().get_reference(rid).symbol_id()?;
+        let node = self.sem().scoping().symbol_declaration(local);
+        let AstKind::VariableDeclarator(d) = self.sem().nodes().get_node(node).kind() else { return None };
+        let parent = self.sem().nodes().parent_node(node);
+        let AstKind::VariableDeclaration(v) = parent.kind() else { return None };
+        (v.kind == VariableDeclarationKind::Const).then_some(d)
     }
 
     /// The file a namespace name reaches, whether the program imported it or

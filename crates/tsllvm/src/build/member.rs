@@ -870,7 +870,15 @@ impl<'a> Builder<'a> {
                 m.span,
             );
         }
-        let (orv, ot, or_) = self.expr(&m.object)?;
+        // `(x as any)[k]` read through the cast, which the checker decided
+        // is the member `x` has under `k`: the cast is not evaluated, the
+        // value being `x`'s the whole time.
+        let object = if self.a.cast_reads.contains(&m.node_id()) {
+            crate::infer::cast_to_any(&m.object).unwrap_or(&m.object)
+        } else {
+            &m.object
+        };
+        let (orv, ot, or_) = self.expr(object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         self.index_on((o, ot, or_), &m.expression, m.node_id(), m.span)
     }

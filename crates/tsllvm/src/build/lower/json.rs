@@ -401,6 +401,22 @@ impl<'a> Builder<'a> {
                 let Some(ci) = self.a.classes.get(cname).cloned() else {
                     return err(self.file, span, format!("unknown class `{cname}`"));
                 };
+                // A class with a `toJSON` writes what that answers, which is
+                // the standard's rule and how a class says what it looks
+                // like serialised. Through the vtable, so a subclass's own
+                // answer is the one written.
+                if let Some(sig) = ci.methods.get("toJSON").filter(|s| s.min_args == 0).cloned() {
+                    let slot = crate::infer::VSlot::Method("toJSON".into());
+                    let callee = self.method_callee(cname, &slot, v.clone(), &sig.ll_name);
+                    let mut args = vec![v];
+                    if !sig.rest && !sig.params.is_empty() {
+                        self.pad_argument_slots(&mut args, &sig.params, &sig.param_repr);
+                        args.push(Operand::Const(Const::Int(0)));
+                    }
+                    let rv = self.call_with(callee, args, sig.ret.clone(), sig.ret_repr);
+                    let out = self.into_temp(rv, sig.ret.clone(), sig.ret_repr);
+                    return self.json_write(w, out, &sig.ret, sig.ret_repr, span);
+                }
                 let Some(base) = v.local() else {
                     return err(self.file, span, "writing this object is not supported yet in the MIR builder");
                 };
@@ -409,7 +425,7 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(open));
                 let mut lead = self.json_compact.then_some("");
                 for (i, f) in ci.fields.iter().enumerate() {
-                    if f.name.starts_with('#') {
+                    if !ci.json_field(&f.name) {
                         continue;
                     }
                     let f = f.clone();

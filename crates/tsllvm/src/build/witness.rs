@@ -40,11 +40,13 @@ impl<'a> Builder<'a> {
                 // A prototype slot is the class's, not the instance's: a
                 // write through the view would make an own property in
                 // JavaScript, which no instance here has room for, so the
-                // view has no setter for it.
-                let on_proto = matches!(receiver.inner(), Ty::Class(c)
+                // view has no setter for it. A getter with no setter beside
+                // it is the same: nothing writes the name.
+                let unwritable = matches!(receiver.inner(), Ty::Class(c)
                     if self.a.classes.get(c).is_some_and(|ci| ci.field(&field.name).is_none() && !ci.setters.contains_key(&field.name))
-                        && self.a.proto_slot(c, &field.name).is_some());
-                if on_proto {
+                        && (self.a.proto_slot(c, &field.name).is_some()
+                            || self.a.classes.get(c).is_some_and(|ci| ci.getters.contains_key(&field.name))));
+                if unwritable {
                     continue;
                 }
                 let name = format!("{symbol}.set.{slot}");

@@ -121,6 +121,31 @@ impl<'a> Builder<'a> {
                 };
                 let (rv, sty, sr) = self.expr(&sp.argument)?;
                 let src = self.materialise(rv, sty.clone(), sr);
+                // A class instance or a view spreads its enumerable
+                // properties, each read the way `o.k` reads it; a layout's
+                // presence word is what the loop below carries, and neither
+                // of these records one.
+                if let Ty::Class(_) | Ty::Iface(_) = sty.inner() {
+                    let inner = sty.inner().clone();
+                    for f in self.a.enumerable_fields(&inner).unwrap_or_default() {
+                        let Some(at) = shape.fields.iter().position(|g| g.name == f.name) else {
+                            continue;
+                        };
+                        let read = if let Ty::Iface(_) = &inner {
+                            Some(self.member_value(src.clone(), &inner, &f.name, &f.ty)?)
+                        } else {
+                            self.named_field_value(&src, &inner, &f.name, sp.span)?
+                        };
+                        let Some((rv, t, r)) = read else {
+                            return err(self.file, sp.span, format!("spreading `{sty}` cannot read `{}`", f.name));
+                        };
+                        let want = shape.fields[at].clone();
+                        let (rv, t, r) = self.convert(rv, t, r, &want.ty, want.repr);
+                        values[at] = Some(self.materialise(rv, t, r));
+                        written |= 1u32 << at;
+                    }
+                    continue;
+                }
                 let Ty::Shape(si) = sty.inner().clone() else {
                     return err(self.file, sp.span, format!("spreading `{sty}` needs a declared layout"));
                 };

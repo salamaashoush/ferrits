@@ -1489,6 +1489,14 @@ impl<'a> Infer<'a> {
                                     let w = (**w).clone();
                                     self.check(sp.span, &w, &v);
                                 }
+                                // A value with a layout spreads its own
+                                // enumerable properties in, each a value
+                                // the record has to hold.
+                                other if self.a.enumerable_fields(other).is_some() => {
+                                    for f in self.a.enumerable_fields(other).expect("checked") {
+                                        self.check(sp.span, &f.ty, &v);
+                                    }
+                                }
                                 other => self.err(
                                     sp.span,
                                     format!("spreading `{}` into a record needs a record", self.a.show(other)),
@@ -1562,32 +1570,28 @@ impl<'a> Infer<'a> {
                     let ObjectPropertyKind::ObjectProperty(pr) = prop else {
                         let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
                         let from = self.tc_expr(&sp.argument, None);
-                        let Ty::Shape(i) = from.inner() else {
+                        let Some(order) = self.a.enumerable_fields(from.inner()) else {
                             self.err(
                                 sp.span,
                                 format!("spreading `{}` needs an object with a declared layout", self.a.show(&from)),
                             );
                             continue;
                         };
-                        let Some(src) = self.a.shapes.get(*i as usize).cloned() else { continue };
-                        // In the source's enumeration order, not its layout
-                        // order. A spread keeps the order the properties came
-                        // in, and layout order is alphabetical: `{ ...p }` for
-                        // a `{ x, y, tag }` claimed `tag, x, y`, which
-                        // conflicted with every literal that wrote the same
-                        // shape out and cost `Object.keys` an answer.
-                        let order: Vec<&Field> = if src.keys.is_empty() {
-                            src.fields.iter().collect()
-                        } else {
-                            src.keys
-                                .iter()
-                                .filter_map(|k| src.fields.iter().find(|f| &f.name == k))
-                                .collect()
-                        };
+                        // Absent, the source spreads nothing, and the layout
+                        // would then hold every property it claims as
+                        // present: a value the source may not be is not one
+                        // this literal can be laid out from.
+                        if from.is_opt() {
+                            self.err(
+                                sp.span,
+                                format!("spreading `{}` may spread nothing; narrow it, or write `?? {{}}` where a record is wanted", self.a.show(&from)),
+                            );
+                            continue;
+                        }
                         for f in order {
                             match fields.iter_mut().find(|g| g.name == f.name) {
                                 Some(g) => g.ty = f.ty.clone(),
-                                None => fields.push(f.clone()),
+                                None => fields.push(f),
                             }
                         }
                         continue;
@@ -3075,6 +3079,28 @@ impl<'a> Infer<'a> {
             self.tc_expr(&m.expression, Some(&Ty::Num));
             return Ty::Str;
         }
+        // `(x as any)[k]`: the cast tells `tsc` to stop looking and changes
+        // nothing about the value, so where `x` has a member under the name
+        // `k` spells, the read is that member's. `Data.Error.toJSON` reads
+        // the arguments it hid on the instance this way.
+        if let Some(inner) = crate::infer::cast_to_any(&m.object)
+            && let Some(name) = self.written_key(&m.expression)
+        {
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let t = self.tc_expr(inner, None);
+            self.quiet = quiet;
+            let has = match t.inner() {
+                Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_some()),
+                Ty::Shape(i) | Ty::Iface(i) => self.a.shapes[*i as usize].field(&name).is_some(),
+                _ => false,
+            };
+            if has {
+                let t = self.tc_expr(inner, None);
+                self.set_index_key(m.expression.node_id(), name.clone());
+                self.a.cast_reads.insert(node);
+                return self.tc_member_of(t.inner().clone(), &name, m.span);
+            }
+        }
         let obj = self.tc_expr(&m.object, None);
         if obj.is_opt() && !m.optional {
             self.err(m.span, format!("`{}` may be null; use `?.`, `!`, or narrow it", self.a.show(&obj)));
@@ -4165,6 +4191,28 @@ impl<'a> Infer<'a> {
                 .or_else(|| lit(&b.left).map(|l| (&b.right, l)));
             if let Some((target, want)) = pair
                 && let Some(r) = self.narrow_str_set(target, &want, eq == positive)
+            {
+                return r;
+            }
+        }
+        // `x === k` where `k` is a unique symbol decides a member of a sum
+        // the way a string literal decides a set: `take(list) === Empty` is
+        // how a sentinel is told from the element beside it. The other
+        // branch keeps a plain `symbol`, which may be any symbol at all.
+        if let Expression::BinaryExpression(b) = test
+            && matches!(b.operator, B::StrictEquality | B::StrictInequality)
+        {
+            let keep = (b.operator == B::StrictEquality) == positive;
+            let unique = |me: &Self, e: &Expression<'a>| {
+                me.written_key(e).filter(|k| k.starts_with("@@sym:") || k.starts_with("@@unique:"))
+            };
+            let pair = unique(self, &b.right)
+                .map(|k| (&b.left, k))
+                .or_else(|| unique(self, &b.left).map(|k| (&b.right, k)));
+            if let Some((target, k)) = pair
+                && let Some(r) = self.narrow_shape(target, keep, |t| {
+                    matches!(t, Ty::UniqueSym(n) if *n == k) || (keep && *t == Ty::Symbol)
+                })
             {
                 return r;
             }
