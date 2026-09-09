@@ -826,7 +826,43 @@ fn overwrites_a_counted_slot(body: &Body, slots: &Slots) -> bool {
     })
 }
 
+/// Give direct slot-to-slot copies a local lifetime. Loads borrow from their
+/// source owner; the ordinary local rules then retain that value before the
+/// destination releases its old value, including when both slots alias.
+fn materialize_slot_copies(body: &mut Body, slots: &Slots) {
+    for b in 0..body.blocks.len() {
+        let stmts = std::mem::take(&mut body.blocks[b].stmts);
+        let mut out = Vec::with_capacity(stmts.len());
+        for mut st in stmts {
+            if let StmtKind::Assign(destination, rv) = &mut st.kind
+                && !matches!(destination, Place::Local(_))
+            {
+                let source = match rv {
+                    RValue::Load(place) | RValue::Use(Operand::Copy(place)) => Some(place),
+                    _ => None,
+                };
+                if let Some(source) = source
+                    && !matches!(source, Place::Local(_) | Place::Cell(_))
+                    && let Some((ty, cell)) = slots.overwritten(body, source)
+                {
+                    let temp = body.new_temp(ty, Repr::F64);
+                    body.locals[temp as usize].cell = cell;
+                    body.locals[temp as usize].boxed = cell;
+                    out.push(Stmt::new(
+                        StmtKind::Assign(Place::Local(temp), RValue::Load(source.clone())),
+                        st.span,
+                    ));
+                    *rv = RValue::Use(Operand::Copy(Place::Local(temp)));
+                }
+            }
+            out.push(st);
+        }
+        body.blocks[b].stmts = out;
+    }
+}
+
 pub fn insert(body: &mut Body, slots: &Slots) -> Report {
+    materialize_slot_copies(body, slots);
     mark_frame_locals(body);
     mark_borrowed_params(body);
     mark_global_borrows(body, slots);

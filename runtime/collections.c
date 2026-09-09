@@ -999,6 +999,12 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   return &e->val;
 }
 
+void tsi_map_set_value(TsMap *m, double kn, TsString *ks, void *value) {
+  if (m->vops && m->vops->dup) m->vops->dup(value);
+  uint64_t *slot = ts_map_insert(m, kn, ks);
+  memcpy(slot, &value, sizeof value);
+}
+
 int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
   uint32_t h = map_hash(m, kn, ks);
   uint64_t slot = h & (uint64_t)(m->index_cap - 1);
@@ -1862,16 +1868,10 @@ void ts_map_extend(TsMap *into, TsMap *from) {
   for (int64_t i = 0; i < from->used; i++) {
     if (!from->entries[i].live) continue;
     MapEntry *e = &from->entries[i];
-    void *slot = ts_map_insert(into, e->kn, e->ks);
-    // The slot holds whatever the map holds: a counted value takes a
-    // reference, and raw bits are copied as they are.
-    if (into->vops && into->vops->dup) {
-      void *v;
-      memcpy(&v, &e->val, 8);
-      into->vops->dup(v);
-      memcpy(slot, &v, 8);
-    } else {
-      memcpy(slot, &e->val, 8);
-    }
+    // Snapshot before mutation: into and from may be the same table, and
+    // replacing an entry releases and clears its previous value.
+    void *value;
+    memcpy(&value, &e->val, sizeof value);
+    tsi_map_set_value(into, e->kn, e->ks, value);
   }
 }

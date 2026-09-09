@@ -244,6 +244,16 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let Some(target) = args.first() else {
         return Err("`Object.assign` needs a target".into());
     };
+    if let Ty::Dict(value) = target.inner() {
+        for source in &args[1..] {
+            match source.inner() {
+                Ty::Null | Ty::Undef | Ty::Void => {}
+                Ty::Dict(other) if other == value => {}
+                _ => return Err(format!("`Object.assign` into `{target}` needs records with the same value type; got `{source}`")),
+            }
+        }
+        return Ok(target.clone());
+    }
     // A class's layout is declared and cannot grow a property, so the merged
     // form does not arise for one: either every source fits, and this is the
     // mutating form, or the lowering names the property that does not. Its

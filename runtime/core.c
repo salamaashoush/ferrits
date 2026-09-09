@@ -1046,9 +1046,7 @@ void ts_function_property_set(void *value, TsString *name, void *property,
       function_properties_roots = root;
     }
   }
-  if (ops && ops->dup) ops->dup(property);
-  uint64_t *slot = ts_map_insert(closure->properties, 0, name);
-  memcpy(slot, &property, sizeof(property));
+  tsi_map_set_value(closure->properties, 0, name, property);
 }
 
 void *ts_function_property_get(void *value, TsString *name) {

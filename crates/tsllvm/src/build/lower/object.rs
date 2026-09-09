@@ -421,6 +421,41 @@ impl<'a> Builder<'a> {
             }
             return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
         }
+        if let Ty::Dict(value_ty) = self.node_ty(first.node_id()).inner().clone() {
+            // Evaluate all arguments before copying any property. Snapshot
+            // references that later arguments may reassign, preserving aliases.
+            let mut values = Vec::new();
+            for (index, expression) in args.iter().enumerate() {
+                let (rv, at, ar) = self.expr(expression)?;
+                let value = self.materialise(rv, at.clone(), ar);
+                let impure = self.rest_impure(args[index + 1..].iter().map(|e| Some(*e)));
+                let value = self.snapshot(value, &at, ar, impure);
+                values.push((value, at));
+            }
+            let target = values[0].0.clone();
+            self.require_property_receiver(target.clone());
+            for (source, source_ty) in values.into_iter().skip(1) {
+                if matches!(source_ty.inner(), Ty::Null | Ty::Undef | Ty::Void) { continue; }
+                if !matches!(source_ty.inner(), Ty::Dict(value) if **value == *value_ty) {
+                    return err(self.file, span, "record assignment requires matching value representations");
+                }
+                let join = if source_ty.is_opt() {
+                    let absent = self.is_nullish(source.clone(), &source_ty);
+                    let copy = self.fresh();
+                    let join = self.fresh();
+                    self.terminate(Term::If { cond: absent, then: join, else_: copy });
+                    self.start(copy);
+                    Some(join)
+                } else { None };
+                let copy = self.rt_call("ts_map_extend", vec![target.clone(), source], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(copy));
+                if let Some(join) = join {
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                }
+            }
+            return Ok((RValue::Use(target), ty, Repr::F64));
+        }
         if matches!(self.node_ty(first.node_id()).inner(), Ty::Fn(_)) {
             let (rv, at, ar) = self.expr(first)?;
             let target = self.materialise(rv, at, ar);
